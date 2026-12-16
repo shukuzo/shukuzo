@@ -611,15 +611,19 @@ async fn sql(built: &Built) {
 
     let owner = Head::new(Arc::clone(store));
     let finalized = store.finalized(None).unwrap().unwrap();
-    let refused = Session::try_new(&owner, finalized, 64 << 20)
+    let mut reader = Session::try_new(&owner, finalized, 64 << 20)
         .unwrap()
         .execute(
             &format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}"),
             Vec::new(),
         )
         .await
-        .err()
-        .expect("key changes cannot be inferred from a bootstrap snapshot");
+        .unwrap();
+    let refused = tokio::task::spawn_blocking(move || reader.next())
+        .await
+        .unwrap()
+        .expect("key changes cannot be inferred from a bootstrap snapshot")
+        .unwrap_err();
     let start = shukuzo_store::import::keys_after(from);
     assert!(
         shukuzo_core::error::report(&refused).contains(&format!(

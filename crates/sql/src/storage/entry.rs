@@ -48,6 +48,15 @@ impl Slot {
     }
 }
 
+fn empty_values(
+    data_type: &arrow::datatypes::DataType,
+    len: usize,
+    mut charge: Charge,
+) -> Result<ArrayRef> {
+    let empty = shukuzo_core::decode::null_column(data_type, len, &mut charge).map_err(invalid)?;
+    schema::output::array(&empty, charge).map_err(error::external("entry value"))
+}
+
 impl Reader<'_> {
     /// Reads each group of keys once, restoring argument order before decoding their values.
     pub(crate) fn values(&self, keys: &[ColumnarValue], blocks: &UInt32Array) -> Result<ArrayRef> {
@@ -62,9 +71,22 @@ impl Reader<'_> {
         let mut values = Vec::new();
         work.reserve(&mut values, blocks.len()).map_err(lookup::memory)?;
         values.resize_with(blocks.len(), || None);
-        for group in requests.chunk_by(|left, right| left.declared.first == right.declared.first) {
-            let declared = &group.first().expect("a group holds at least one request").declared;
-            let binding = declared.binding(&declared.storage().value)?;
+        let mut pending = requests.as_slice();
+        // Bound: each group includes the first outstanding request.
+        while let Some(first) = pending.first() {
+            let declared = &first.declared;
+            let mut scratch = work.split(0);
+            let (span, resolved) = declared.resolve(self.view, first.block, &mut scratch)?;
+            let count = pending.partition_point(|request| {
+                request.declared.first == declared.first && request.block <= *span.end()
+            });
+            let (group, rest) =
+                pending.split_at_checked(count).expect("the group is a prefix of the requests");
+            pending = rest;
+            let storage = resolved.storage();
+            let binding = resolved
+                .bind(&storage.root.value, &storage.definitions)
+                .map_err(error::external("declarations"))?;
             let program = Program::declared(&binding, &selection, &mut work)
                 .map_err(error::external("entry value"))?;
             self.read(keys, group, declared, runs.len(), &mut values, &mut work)?;
@@ -72,13 +94,7 @@ impl Reader<'_> {
             runs.push((program, declared.storage().default_value()));
         }
         let Some((first, _)) = runs.first() else {
-            let empty = shukuzo_core::decode::null_column(
-                domain.field().data_type(),
-                blocks.len(),
-                &mut charge,
-            )
-            .map_err(invalid)?;
-            return schema::output::array(&empty, charge).map_err(error::external("entry value"));
+            return empty_values(domain.field().data_type(), blocks.len(), charge);
         };
         let mut errors = if domain.uses_errors() { Some(self.errors(&mut work)) } else { None };
         let mut decoder = first.decoder(blocks.len(), &mut charge).map_err(invalid)?;
@@ -142,10 +158,10 @@ impl Reader<'_> {
                 )));
             }
             let Some(declared) = self.history.at(self.name, block, work)? else { continue };
-            self.columns.require(block, self.name, &(0..=head), self.history.declarations())?;
+            self.columns.require(self.view, block, None, work)?;
             requests.push(Request { index, block, declared });
         }
-        requests.sort_unstable_by_key(|row| row.declared.first);
+        requests.sort_unstable_by_key(|row| row.block);
         Ok(requests)
     }
 

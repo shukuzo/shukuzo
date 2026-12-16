@@ -2723,9 +2723,17 @@ fn keys_rows(
     let history = Arc::new(store.history(&finalized, &[requested], None).unwrap());
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let occurrence = crate::import::Occurrence::Keys;
-    let prepared = store
-        .prepare_lookup(history, index.clone(), occurrence, blocks, &budget, &|| true)
+    let (prepared, refusal) = store
+        .prepare_lookup(
+            history,
+            index.clone(),
+            occurrence,
+            blocks,
+            crate::import::Direction::Forward,
+            &budget,
+        )
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     let mut charge = budget.charge(0).unwrap();
     crate::import::index::prepare::tests::collect(&prepared, &[], usize::MAX, &mut charge).unwrap()
 }
@@ -2924,9 +2932,17 @@ fn one_state_window_keeps_no_index_file_below_it() {
         )
         .unwrap();
     let before = reopened.revision();
-    let prepared = reopened
-        .prepare_lookup(Arc::new(history), index, occurrence, at..=at, &budget, &|| true)
+    let (prepared, refusal) = reopened
+        .prepare_lookup(
+            Arc::new(history),
+            index,
+            occurrence,
+            at..=at,
+            crate::import::Direction::Forward,
+            &budget,
+        )
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     assert_eq!(reopened.revision(), before, "a lookup publishes nothing");
     let mut charge = budget.charge(0).unwrap();
     assert_eq!(

@@ -149,6 +149,13 @@ pub enum Definition {
     Outer(Arc<Wire<Tree>>),
     /// The declared sources and members of an index.
     Index(Domain),
+    /// The unique event record source and signer path, without registry positions.
+    Sources {
+        /// The event record entry.
+        event: Option<StorageName>,
+        /// The path of the signer's account within the address.
+        signer: Option<String>,
+    },
 }
 
 impl Definition {
@@ -178,6 +185,10 @@ impl Definition {
                 Self::Outer(Arc::new(decode(bytes, charge)?))
             }
             Kind::Index => Self::Index(decode(bytes, charge)?),
+            Kind::Sources => {
+                let (event, signer) = decode(bytes, charge)?;
+                Self::Sources { event, signer }
+            }
             Kind::Extension => {
                 let wire = decode::<Wire<Envelope<Tree>>>(bytes, charge)?;
                 if !wire
@@ -212,6 +223,7 @@ impl Definition {
             Self::Api(wire) => references.method(&wire.root, &wire.definitions),
             Self::View(wire) => references.method(&wire.root.0, &wire.definitions),
             Self::Outer(wire) => references.wire(wire),
+            Self::Sources { event: _, signer: _ } => {}
             Self::Index(domain) => {
                 for candidate in &domain.candidates {
                     references.wire(candidate);
@@ -236,7 +248,7 @@ const DEPTH: u16 = 3 * scale::MAX_DEPTH + 2;
 /// The levels one body of a stored declaration may nest, root included.
 pub(crate) const WALK: Depth = Depth(DEPTH + 1);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct References {
     pub calls: bool,
     pub events: bool,

@@ -13,7 +13,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::datasource;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{
@@ -33,16 +33,16 @@ use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::SchemaError;
 use shukuzo_core::schema::alignment::{AlignmentError, FieldMode, Shape};
 use shukuzo_store::availability::Provenance;
-use shukuzo_store::code::declared::{EventRecord, Kind, Resolved, StorageName};
+use shukuzo_store::code::declared::{EventRecord, Kind, Outcomes, Resolved, StorageName};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, History, Occurrence};
 use shukuzo_store::{ErrorKind, ReadView, StoreError, schema};
 
-use crate::lookup::{self, Prepared};
+use crate::lookup::{self, Request};
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{block, calls, error, history, session, status, table};
+use crate::{block, calls, error, history, session, status, storage, table};
 
 /// Maximum pallet tag values tracked in an event runtime's direct-event table.
 const PALLET_TAGS_LEN: usize = 256;
@@ -68,12 +68,13 @@ pub(crate) struct Witness {
     pub tags: [u8; 2],
 }
 
-/// Validated event runs in the statement's pinned publication.
+/// Event source changes in the statement's pinned publication.
 pub(crate) struct Reader {
     view: ReadView,
     head: Finalized,
-    runs: Vec<Run>,
-    single: Option<Resolved>,
+    blocks: RangeInclusive<u32>,
+    written: String,
+    sources: storage::Rows<shukuzo_store::code::declared::Row>,
     allocation: Charge,
 }
 
@@ -91,16 +92,25 @@ pub(crate) struct RecordScan {
     allocation: Charge,
 }
 
-const _: () = assert!(
-    size_of::<Run>() <= 1024,
-    "event runs are stored in a Vec per reader; bound their inline footprint",
-);
-
 #[derive(Clone, Copy)]
 enum Selected {
     All,
     Arm([u8; 2]),
     Absent,
+}
+
+fn require(
+    history: &History,
+    entry: Entry,
+    blocks: RangeInclusive<u32>,
+    allocation: &mut Charge,
+) -> Result<()> {
+    let mut scratch = allocation.split(0);
+    scratch
+        .grow(REQUIRE_SCRATCH_LEN * (size_of::<Entry>() + 2 * size_of::<usize>()))
+        .map_err(StoreError::from)
+        .map_err(at_block(*blocks.start()))?;
+    history.require(&BTreeSet::from([entry]), blocks, None).map_err(error::external("events"))
 }
 
 impl Reader {
@@ -109,65 +119,43 @@ impl Reader {
         blocks: RangeInclusive<u32>,
         written: &dyn fmt::Display,
     ) -> Result<Self> {
-        let history = statement.captured();
-        let mut allocation =
-            history::charge(&history, size_of::<Self>()).map_err(error::external("events"))?;
-        let mut runs: Vec<Run> = Vec::new();
-        if !blocks.is_empty() {
-            let mut declarations = allocation.split(0);
-            let declared = error::declared::Rule::Events.read(
-                &statement.view,
-                &blocks,
-                written,
-                &mut declarations,
-            )?;
-            let mut previous = None;
-            for selected in declared {
-                let first = (*selected.blocks.start()).max(*blocks.start());
-                let span = first..=(*selected.blocks.end()).min(*blocks.end());
-                let outcomes =
-                    selected.resolution.expect("the read requires a declared event source");
-                if previous == Some(outcomes.identity)
-                    && let Some(run) = runs.last_mut()
-                    && run.blocks.end().checked_add(1) == Some(first)
-                {
-                    run.blocks = *run.blocks.start()..=*span.end();
-                    continue;
-                }
-                previous = Some(outcomes.identity);
-                let name = outcomes
-                    .events
-                    .expect("the event source is declared")
-                    .pop()
-                    .expect("the read requires one event entry");
-                allocation.absorb(declarations.split(name.pallet.len() + name.name.len()));
-                let run = Run { blocks: span, name, selected: Selected::All };
-                keep(&mut runs, run, &mut allocation).map_err(at_block(first))?;
-            }
-            drop(declarations);
-            for run in &runs {
-                let first = *run.blocks.start();
-                let mut scratch = allocation.split(0);
-                scratch
-                    .grow(REQUIRE_SCRATCH_LEN * (size_of::<Entry>() + 2 * size_of::<usize>()))
-                    .map_err(StoreError::from)
-                    .map_err(at_block(first))?;
-                history
-                    .require(&BTreeSet::from([run.source()]), run.blocks.clone(), None)
-                    .map_err(error::external("events"))?;
-            }
-        }
+        let mut allocation = statement.declaration_charge()?;
+        let sources = storage::Rows::timeline(
+            &statement.view,
+            Kind::Sources,
+            "",
+            "",
+            &blocks,
+            &mut allocation,
+        )?;
+        let written = format!("{written}");
+        allocation.grow(size_of::<Self>() + written.len()).map_err(memory)?;
         Ok(Self {
             view: statement.view.clone(),
             head: statement.tables.head.clone(),
-            runs,
-            single: None,
+            blocks,
+            written,
+            sources,
             allocation,
         })
     }
 
-    pub(crate) fn runs(&self) -> &[Run] {
-        &self.runs
+    pub(crate) fn enter(
+        &self,
+        block: u32,
+        first: error::declared::Rule,
+        charge: &mut Charge,
+    ) -> Result<Run> {
+        let selected = first.enter(&self.view, block, &self.written, charge)?;
+        if matches!(first, error::declared::Rule::Account) {
+            error::declared::Rule::Events.check(&self.view, &selected, &self.written, charge)?;
+        }
+        let blocks = crate::preparation::overlap(selected.blocks, &self.blocks)
+            .expect("the runtime covers the next block");
+        Ok(Run::new(
+            blocks,
+            selected.resolution.expect("the read requires a declared event source"),
+        ))
     }
 
     pub(crate) const fn view(&self) -> &ReadView {
@@ -178,10 +166,40 @@ impl Reader {
         &self.head
     }
 
-    pub(crate) fn run(&self, block: u32) -> Option<&Run> {
-        self.runs
-            .get(self.runs.partition_point(|run| *run.blocks.end() < block))
-            .filter(|run| run.blocks.contains(&block))
+    pub(crate) fn require_sources(
+        &self,
+        history: &History,
+        blocks: &RangeInclusive<u32>,
+        charge: &mut Charge,
+    ) -> Result<()> {
+        self.view.require_state_range(&self.head, blocks).map_err(error::external("events"))?;
+        for (source, name) in self.sources() {
+            if let Some(span) = crate::preparation::overlap(source, blocks) {
+                require(history, Entry::Main(Key::Prefix(name.prefix)), span, charge)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sources(&self) -> impl Iterator<Item = (RangeInclusive<u32>, &StorageName)> {
+        self.sources
+            .typed(&self.blocks)
+            .filter_map(|(_, blocks, row)| row.sources().0.map(|name| (blocks, name)))
+    }
+
+    fn entries(&self) -> BTreeSet<Entry> {
+        self.sources().map(|(_, name)| Entry::Main(Key::Prefix(name.prefix))).collect()
+    }
+
+    fn capture(&self, blocks: &RangeInclusive<u32>, charge: &mut Charge) -> Result<History> {
+        let request =
+            shukuzo_store::import::Requested { entries: self.entries(), blocks: blocks.clone() };
+        let history = self
+            .view
+            .history(&self.head, &[request], charge.budget())
+            .map_err(error::external("tables"))?;
+        self.require_sources(&history, blocks, charge)?;
+        Ok(history)
     }
 
     fn admit(&self) -> Result<Charge> {
@@ -335,22 +353,24 @@ fn visit_record<'input, F: FnMut(Record<'input>) -> Result<()>>(
 }
 
 impl Run {
-    pub(crate) const fn blocks(&self) -> &RangeInclusive<u32> {
-        &self.blocks
-    }
-
     pub(crate) const fn source(&self) -> Entry {
         Entry::Main(Key::Prefix(self.name.prefix))
     }
 
     pub(crate) fn scan(&self, reader: &Reader, charge: &mut Charge) -> Result<RecordScan> {
         let mut allocation = charge.split(0);
-        let storage = match &reader.single {
-            Some(storage) => storage.clone(),
-            None => self.storage(&reader.view, &mut allocation)?,
-        };
+        let storage = self.storage(&reader.view, &mut allocation)?;
         RecordScan::try_new(storage, self.selected, allocation)
             .map_err(|failure| run_error(*self.blocks.start(), *self.blocks.end(), failure))
+    }
+
+    fn new(blocks: RangeInclusive<u32>, outcomes: Outcomes) -> Self {
+        let name = outcomes
+            .events
+            .expect("the event source is declared")
+            .pop()
+            .expect("the read requires one event entry");
+        Self { blocks, name, selected: Selected::All }
     }
 
     fn storage(&self, view: &ReadView, charge: &mut Charge) -> Result<Resolved> {
@@ -418,22 +438,23 @@ pub(crate) fn fields(
     charge: &mut Charge,
 ) -> Result<SchemaRef> {
     let mut scratch = charge.split(0);
-    let mut runs =
-        view.runtime_runs(&(head..=head), &mut scratch).map_err(error::external("events"))?;
-    let Some(run) = runs.pop() else { return Ok(base_schema()) };
-    let Ok(outcomes) = run.resolution else { return Ok(base_schema()) };
-    let Some(source) = outcomes.event_source() else { return Ok(base_schema()) };
-    let storage = match view.storage_at(source, head, &mut scratch) {
-        Ok(storage) => storage,
-        Err(StoreError::RecordMismatch | StoreError::UnreadDeclaration(_)) => {
-            return Ok(base_schema());
-        }
-        Err(error) => return Err(error::external("events")(error)),
+    let blocks = head..=head;
+    let sources = view
+        .timeline(Kind::Sources, "", "", &blocks, &mut scratch)
+        .map_err(error::external("events"))?;
+    let Some(source) = sources.last().and_then(|row| row.sources().0) else {
+        return Ok(base_schema());
     };
-    let EventRecord { record, event: _, position: direct } = match storage.event_record() {
-        Ok(record) => record,
-        Err(StoreError::UnsupportedEventShape) => return Ok(base_schema()),
-        Err(error) => return Err(error::external("events")(error)),
+    let rows = view
+        .timeline(Kind::Storage, &source.pallet, &source.name, &blocks, &mut scratch)
+        .map_err(error::external("events"))?;
+    let Some(Ok(Some(definition))) =
+        rows.last().map(shukuzo_store::code::declared::Row::definition)
+    else {
+        return Ok(base_schema());
+    };
+    let Ok(EventRecord { record, event: _, position: direct }) = EventRecord::of(definition) else {
+        return Ok(base_schema());
     };
     let (selection, _owner) = Shape::bound("record", &record, &mut scratch)
         .and_then(|shape| shape.finish(FieldMode::Public))
@@ -449,44 +470,54 @@ fn view(statement: &Statement, table: EventsTable, entries: BTreeSet<Entry>) -> 
     status::table(statement, plan.build()?, Some(entries), blocks)
 }
 
-/// Ordinary `events`: reads `System.Events` as `Versions(AsOf)` per runtime identity via one seed
-/// lookup and one D1 write walk. A span reuses its decoded value when no predicate remains.
+#[derive(Clone, Copy)]
+pub(crate) enum RecordFields {
+    Fixed,
+    Aligned,
+}
+
+pub(crate) fn fixed(projection: &storage::Projection) -> bool {
+    projection.columns.as_ref().is_some_and(|columns| {
+        columns.iter().all(|name| {
+            matches!(name.as_str(), "block" | "timestamp" | "event" | "pallet" | "name" | "encoded")
+        })
+    })
+}
+
 pub(crate) fn ordinary(
     statement: &Statement,
-    written: &dyn fmt::Display,
+    written: &TableReference,
     blocks: RangeInclusive<u32>,
     arm: Option<&calls::Arm>,
+    fields: RecordFields,
+    catalogue: SchemaRef,
 ) -> Result<ViewTable> {
-    let mut reader = Reader::open(statement, blocks.clone(), written)?;
+    let reader = Reader::open(statement, blocks.clone(), written)?;
     let typed = match arm {
-        Some(arm) => {
-            let runs = calls::Runs::try_new(
-                &statement.view,
-                Kind::Event,
-                arm,
-                &blocks,
-                &mut statement.declaration_charge()?,
-            )?;
-            for run in &mut reader.runs {
-                run.selected = match runs.indices(*run.blocks.start()) {
-                    Some(tags) => Selected::Arm(tags),
-                    None => Selected::Absent,
-                };
-            }
-            Some(runs)
-        }
+        Some(arm) => Some(calls::Runs::try_new(
+            &statement.view,
+            Kind::Event,
+            arm,
+            &blocks,
+            &mut statement.declaration_charge()?,
+        )?),
         None => None,
     };
-    let input = Input::try_new(statement, reader, typed)?;
-    let payload = input.typed.as_ref().map(|runs| Arc::clone(runs.aligned().field()));
-    let schema = block::time::fields(&schema_of(&input.selection, input.direct, payload)?);
-    let entries: BTreeSet<_> = input.reader.runs().iter().map(Run::source).collect();
+    let input = Input::try_new(statement, reader, typed, fields)?;
+    let schema = match &input.record {
+        Some((selection, direct)) => {
+            let payload = input.typed.as_ref().map(|runs| Arc::clone(runs.aligned().field()));
+            block::time::fields(&schema_of(selection, *direct, payload)?)
+        }
+        None => catalogue,
+    };
+    let entries = input.reader.entries();
     let table = EventsTable {
         input: Arc::new(input),
         output: None,
-        mode: ScanMode::Ordinary(statement.captured()),
+        mode: ScanMode::Ordinary,
         schema,
-        blocks: blocks.clone(),
+        blocks,
     };
     view(statement, table, entries)
 }
@@ -504,22 +535,19 @@ pub(crate) fn indexed(
             fields(&statement.view, statement.tables.head.header().number, None, &mut charge)?;
         return Ok(ViewTable::new(table::empty(empty)?, None));
     }
-    {
-        let mut charge =
-            history::charge(&statement.captured(), 0).map_err(error::external("events"))?;
-        let _ =
-            error::declared::Rule::Account.read(&statement.view, &blocks, &written, &mut charge)?;
-    }
     let reader = Reader::open(statement, blocks.clone(), &written)?;
-    let prepared = Prepared::try_new(statement, &entry, Occurrence::Events, value, blocks.clone())?;
-    let input = Input::try_new(statement, reader, None)?;
-    let schema = schema_of(&input.selection, input.direct, None)?;
-    let mut entries: BTreeSet<_> = input.reader.runs().iter().map(Run::source).collect();
+    let request = Request::new(statement, &entry, Occurrence::Events, value);
+    let input = Input::try_new(statement, reader, None, RecordFields::Aligned)?;
+    let schema = match &input.record {
+        Some((selection, direct)) => schema_of(selection, *direct, None)?,
+        None => base_schema(),
+    };
+    let mut entries = input.reader.entries();
     let _ = entries.insert(entry);
     let table = EventsTable {
         input: Arc::new(input),
         output: None,
-        mode: ScanMode::Indexed(Arc::new(prepared)),
+        mode: ScanMode::Indexed(Arc::new(request)),
         schema,
         blocks: blocks.clone(),
     };
@@ -529,11 +557,12 @@ pub(crate) fn indexed(
 struct Input {
     reader: Reader,
     typed: Option<calls::Runs>,
-    selection: Selection,
-    direct: usize,
+    record: Option<(Selection, usize)>,
+    first: Option<u32>,
 }
 
 struct Compiled {
+    run: Run,
     records: RecordScan,
     decoding: Decoding,
 }
@@ -545,6 +574,7 @@ struct Decoding {
 }
 
 struct Programs {
+    sources: Vec<Source>,
     record: Option<Program>,
     value: Option<calls::Payload>,
 }
@@ -552,70 +582,104 @@ struct Programs {
 impl Input {
     fn try_new(
         statement: &Statement,
-        mut reader: Reader,
+        reader: Reader,
         typed: Option<calls::Runs>,
+        fields: RecordFields,
     ) -> Result<Self> {
-        let mut aligned: Option<(Shape, usize)> = None;
-        for run in &reader.runs {
-            let mut scratch = reader.allocation.split(0);
-            let storage = run.storage(&reader.view, &mut scratch)?;
-            let EventRecord { record, event: _, position: direct } = storage
-                .event_record()
-                .map_err(|failure| run_error(*run.blocks.start(), *run.blocks.end(), failure))?;
-            let _ = storage
-                .event_keyed()
-                .map_err(|failure| run_error(*run.blocks.start(), *run.blocks.end(), failure))?;
-            let next =
-                Shape::bound("record", &record, &mut scratch).map_err(error::external("events"))?;
-            let shape = match aligned {
-                Some((shape, _)) => match shape.merge(next) {
-                    Err(AlignmentError::IncompatibleMember(_)) => {
-                        return Err(error::external("events")(AlignmentError::Incompatible));
-                    }
-                    Err(failure) => return Err(error::external("events")(failure)),
-                    Ok(merged) => merged,
-                },
-                None => next,
-            };
-            aligned = Some((shape, direct));
-            if reader.runs.len() == 1 {
-                reader.single = Some(storage);
-                reader.allocation.absorb(scratch);
+        let mut input = Self { reader, typed, record: None, first: None };
+        if matches!(fields, RecordFields::Fixed) {
+            return Ok(input);
+        }
+        let mut scratch = input.reader.admit()?;
+        let mut records = Vec::new();
+        for (blocks, name) in input.reader.sources() {
+            let rows = storage::Rows::timeline(
+                &input.reader.view,
+                Kind::Storage,
+                &name.pallet,
+                &name.name,
+                &blocks,
+                &mut scratch,
+            )?;
+            for (_, span, row) in rows.typed(&blocks) {
+                if let Ok(Some(definition)) = row.definition() {
+                    keep(&mut records, (*span.start(), Arc::clone(definition)), &mut scratch)
+                        .map_err(at_block(*span.start()))?;
+                }
             }
         }
-        let Some((shape, direct)) = aligned else {
-            return Err(error::external("events")(AlignmentError::Empty));
-        };
-        let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
-        let mode = if ss58.is_some() { FieldMode::Public } else { FieldMode::WithoutSs58 };
-        let (selection, owner) = shape.finish(mode).map_err(error::external("events"))?;
-        statement.retain_field(owner);
-        Ok(Self { reader, typed, selection: selection.with_ss58(ss58), direct })
+        let mut fold = storage::Fold::new(String::from("record"), Vec::new());
+        let mut direct = None;
+        let mut start = 0;
+        for (index, (_, definition)) in records.iter().enumerate().rev() {
+            let Ok(record) = EventRecord::of(definition) else { continue };
+            let _ = direct.get_or_insert(record.position);
+            if fold
+                .push(index, definition, &record.record, &mut scratch)
+                .map_err(error::external("events"))?
+                .is_some()
+            {
+                start = index + 1;
+                input.first = Some(records.get(start).expect("the newest record aligns").0);
+                break;
+            }
+        }
+        if let Some(direct) = direct {
+            let shape = fold.finish(start, &mut scratch).map_err(error::external("events"))?;
+            let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
+            let (selection, owner) =
+                shape.finish(FieldMode::Public).map_err(error::external("events"))?;
+            statement.retain_field(owner);
+            input.record = Some((selection.with_ss58(ss58), direct));
+        }
+        Ok(input)
     }
 
-    fn projection(&self, schema: SchemaRef, value: Option<Arc<Selection>>) -> Result<Projection> {
-        let mut paths = Vec::new();
-        let mut columns = Vec::new();
-        let mut slot = 0;
-        for (index, field) in members(self.selection.field())?.iter().enumerate() {
-            if index == self.direct {
-                let selected = members(field)?.iter().enumerate().filter(|(_, member)| {
-                    member.name() != "encoded" && schema.fields().find(member.name()).is_some()
-                });
-                let start = paths.len();
-                for (child, (position, member)) in selected.enumerate() {
-                    paths.push(vec![index, position]);
-                    columns.push((member.name().as_str(), Source::Event { slot, child }));
-                }
-                if paths.len() > start {
-                    slot += 1;
-                }
-            } else if schema.fields().find(field.name()).is_some() {
-                paths.push(vec![index]);
-                columns.push((field.name().as_str(), Source::Record(slot)));
-                slot += 1;
-            }
+    fn enter(&self, block: u32, first: error::declared::Rule, charge: &mut Charge) -> Result<Run> {
+        let mut run = self.reader.enter(block, first, charge)?;
+        if self.first.is_some_and(|boundary| block < boundary) {
+            return Err(error::external("events")(AlignmentError::Incompatible));
         }
+        if let Some(typed) = &self.typed {
+            typed.check(block, charge)?;
+            run.selected = match typed.indices(block) {
+                Some(tags) => Selected::Arm(tags),
+                None => Selected::Absent,
+            };
+        }
+        Ok(run)
+    }
+}
+
+impl Projection {
+    fn layout(
+        &self,
+        input: &Input,
+        records: &mut RecordScan,
+    ) -> Result<(Vec<Source>, Option<Selection>)> {
+        let schema = &self.schema;
+        let local;
+        let _field_guard;
+        let aligned = if let Some(aligned) = &input.record {
+            Some(aligned)
+        } else if schema.fields().find("name").is_some() || schema.fields().find("pallet").is_some()
+        {
+            let EventRecord { record, position, event: _ } =
+                records.storage.event_record().map_err(error::external("events"))?;
+            let (selection, owner) = Shape::bound("record", &record, &mut records.allocation)
+                .and_then(|shape| shape.finish(FieldMode::Public))
+                .map_err(error::external("events"))?;
+            local = (selection, position);
+            _field_guard = owner;
+            Some(&local)
+        } else {
+            None
+        };
+        let mut columns = Vec::new();
+        let selection = match aligned {
+            Some((selection, direct)) => self.columns(selection, *direct, &mut columns)?,
+            None => None,
+        };
         let sources = schema
             .fields()
             .iter()
@@ -634,19 +698,51 @@ impl Input {
                 }
             })
             .collect();
-        let selection = if paths.is_empty() {
+        Ok((sources, selection))
+    }
+
+    fn columns<'field>(
+        &self,
+        selection: &'field Selection,
+        direct: usize,
+        columns: &mut Vec<(&'field str, Source)>,
+    ) -> Result<Option<Selection>> {
+        let schema = &self.schema;
+        let mut paths = Vec::new();
+        let mut slot = 0;
+
+        for (index, field) in members(selection.field())?.iter().enumerate() {
+            if index == direct {
+                let selected = members(field)?.iter().enumerate().filter(|(_, member)| {
+                    member.name() != "encoded" && schema.fields().find(member.name()).is_some()
+                });
+                let start = paths.len();
+                for (child, (position, member)) in selected.enumerate() {
+                    paths.push(vec![index, position]);
+                    columns.push((member.name().as_str(), Source::Event { slot, child }));
+                }
+                if paths.len() > start {
+                    slot += 1;
+                }
+            } else if schema.fields().find(field.name()).is_some() {
+                paths.push(vec![index]);
+                columns.push((field.name().as_str(), Source::Record(slot)));
+                slot += 1;
+            }
+        }
+
+        let selected = if paths.is_empty() {
             None
         } else {
             let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-            Some(self.selection.project(&paths).map_err(error::external("events"))?)
+            Some(selection.project(&paths).map_err(error::external("events"))?)
         };
-        Ok(Projection { schema, sources, selection, value })
+        Ok(selected)
     }
-}
 
-impl Projection {
     fn compile(&self, input: &Input, run: &Run, records: &mut RecordScan) -> Result<Programs> {
-        let record = if let Some(selection) = &self.selection {
+        let (sources, selected) = self.layout(input, records)?;
+        let record = if let Some(selection) = &selected {
             let EventRecord { record, event: _, position: _ } =
                 records.storage.event_record().map_err(error::external("events"))?;
             Some(
@@ -667,14 +763,12 @@ impl Projection {
         } else {
             None
         };
-        Ok(Programs { record, value })
+        Ok(Programs { sources, record, value })
     }
 }
 
 struct Projection {
     schema: SchemaRef,
-    sources: Vec<Source>,
-    selection: Option<Selection>,
     value: Option<Arc<Selection>>,
 }
 
@@ -696,8 +790,8 @@ const _: () = assert!(
 
 #[derive(Clone)]
 enum ScanMode {
-    Ordinary(Arc<History>),
-    Indexed(Arc<Prepared>),
+    Ordinary,
+    Indexed(Arc<Request>),
 }
 
 #[derive(Clone)]
@@ -788,7 +882,7 @@ impl EventsTable {
         let schema = Arc::new(Schema::new(fields));
         let expression = state
             .create_physical_expr(written.clone(), &DFSchema::try_from(Arc::clone(&schema))?)?;
-        let columns = self.input.projection(schema, value)?;
+        let columns = Projection { schema, value };
         Ok(Some(Arc::new(Predicate { columns, expression, written })))
     }
 }
@@ -842,7 +936,7 @@ impl TableProvider for EventsTable {
         Ok(Arc::new(EventsScan {
             input: Arc::clone(&self.input),
             mode: self.mode.clone(),
-            output: Arc::new(self.input.projection(projected_schema, self.output.clone())?),
+            output: Arc::new(Projection { schema: projected_schema, value: self.output.clone() }),
             predicate: self.predicate(state, filters)?,
             blocks: selected,
             direction: Direction::Forward,
@@ -903,7 +997,7 @@ impl fmt::Debug for EventsScan {
 impl DisplayAs for EventsScan {
     fn fmt_as(&self, _display: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.mode {
-            ScanMode::Ordinary(_) => "Events",
+            ScanMode::Ordinary => "Events",
             ScanMode::Indexed(_) => "IndexedEvents",
         };
         write!(f, "{kind}: blocks={}..={}", self.blocks.start(), self.blocks.end())
@@ -976,7 +1070,7 @@ impl ExecutionPlan for EventsScan {
         }
         let control = context.session_config().get_extension::<StatementControl>();
         match &self.mode {
-            ScanMode::Ordinary(_) => Ok(self.execute_ordinary(context, control)),
+            ScanMode::Ordinary => Ok(self.execute_ordinary(context, control)),
             ScanMode::Indexed(indexed) => {
                 Ok(self.execute_indexed(Arc::clone(indexed), context, control))
             }
@@ -986,24 +1080,14 @@ impl ExecutionPlan for EventsScan {
 
 impl EventsScan {
     pub(crate) fn describe(&self) -> Result<String> {
-        let runtimes = self
-            .input
-            .reader
-            .runs()
-            .iter()
-            .filter(|run| {
-                run.blocks.start() <= self.blocks.end() && self.blocks.start() <= run.blocks.end()
-            })
-            .count();
-        let mut detail =
-            format!("events {}", session::execution::blocks(&self.blocks, Some(runtimes)));
+        let mut detail = format!("events {}", session::execution::blocks(&self.blocks));
         if matches!(self.mode, ScanMode::Indexed(_)) {
             detail.push_str(", index key given");
         }
         if let Some(predicate) = &self.predicate {
             let written = history::ValuePaths::describe(predicate.written.clone())?;
             write!(detail, ", WHERE {written}").expect("writing to a string succeeds");
-        } else if self.output.sources.is_empty() {
+        } else if self.output.schema.fields().is_empty() {
             detail.push_str(", no column decoded");
         }
         Ok(detail)
@@ -1026,48 +1110,63 @@ impl EventsScan {
 
     fn execute_indexed(
         &self,
-        indexed: Arc<Prepared>,
+        indexed: Arc<Request>,
         context: Arc<TaskContext>,
         control: Option<Arc<StatementControl>>,
     ) -> SendableRecordBatchStream {
         let mut scan = self.clone();
-        let cursor_control = control.clone();
+        let pool = Arc::clone(context.memory_pool());
         table::published_stream(
             "indexed event rows",
             Arc::clone(&self.output.schema),
             context,
             move |_| {
-                let cursor = indexed.grouped::<Witness>(
-                    Some(scan.blocks.clone()),
+                let mut admit = scan.input.reader.admit()?;
+                let first = match scan.direction {
+                    Direction::Forward => *scan.blocks.start(),
+                    Direction::Reverse => *scan.blocks.end(),
+                };
+                let active = scan.indexed_run(first, &mut admit)?;
+                let mut prepared = indexed.prepare(
+                    scan.blocks.clone(),
                     scan.direction,
-                    cursor_control,
+                    scan.limit,
+                    &pool,
+                    Some(&scan.input.reader),
                 )?;
-                let admit = scan.input.reader.admit()?;
+                let cursor = prepared
+                    .enter(active.run.blocks.clone(), Some(active.run.source()), control.clone())?
+                    .grouped();
                 let mut state = IndexedCursor {
+                    prepared,
                     cursor,
                     queue: VecDeque::new(),
-                    peeked: None,
                     admit,
-                    active: None,
+                    active,
                     done: false,
                 };
                 Ok(core::iter::from_fn(move || {
-                    poll_indexed_batch(&mut state, &mut scan, control.as_deref())
+                    poll_indexed_batch(&mut state, &mut scan, control.as_ref())
                 }))
             },
         )
     }
 
+    fn indexed_run(&self, block: u32, admit: &mut Charge) -> Result<Compiled> {
+        let run = self.input.enter(block, error::declared::Rule::Account, &mut admit.split(0))?;
+        self.compile(run, admit)
+    }
+
     fn repeat(&self, block: u32, batch: &RecordBatch, admit: &mut Charge) -> Result<RecordBatch> {
         let mut columns = Vec::from(batch.columns());
-        for (position, source) in self.output.sources.iter().enumerate() {
+        for (position, field) in self.output.schema.fields().iter().enumerate() {
             let mut window = admit.split(0);
-            let column: ArrayRef = match source {
-                Source::Block => {
+            let column: ArrayRef = match field.name().as_str() {
+                "block" => {
                     window.grow(batch.num_rows() * size_of::<u32>()).map_err(memory)?;
                     Arc::new(UInt32Array::from(vec![block; batch.num_rows()]))
                 }
-                Source::Timestamp => {
+                "timestamp" => {
                     let mut scratch = window.split(0);
                     scratch.grow(batch.num_rows() * size_of::<u32>()).map_err(memory)?;
                     history::timestamp_column(
@@ -1076,13 +1175,7 @@ impl EventsScan {
                         &mut window,
                     )?
                 }
-                Source::Index
-                | Source::Value
-                | Source::Encoded
-                | Source::Event { slot: _, child: _ }
-                | Source::Record(_) => {
-                    continue;
-                }
+                _ => continue,
             };
             *columns.get_mut(position).expect("one output per projected source") =
                 schema::output::array(&column, window).map_err(error::external("events"))?;
@@ -1094,11 +1187,11 @@ impl EventsScan {
         )?)
     }
 
-    fn compile(&self, run: &Run, charge: &mut Charge) -> Result<Compiled> {
+    fn compile(&self, run: Run, charge: &mut Charge) -> Result<Compiled> {
         let mut records = run.scan(&self.input.reader, charge)?;
-        let output = self.output.compile(&self.input, run, &mut records)?;
+        let output = self.output.compile(&self.input, &run, &mut records)?;
         let predicate = if let Some(predicate) = &self.predicate {
-            let programs = predicate.columns.compile(&self.input, run, &mut records)?;
+            let programs = predicate.columns.compile(&self.input, &run, &mut records)?;
             Some((Arc::clone(predicate), programs))
         } else {
             None
@@ -1111,14 +1204,14 @@ impl EventsScan {
             charge.split(0),
         );
         let decoding = Decoding { output, predicate, errors };
-        Ok(Compiled { records, decoding })
+        Ok(Compiled { run, records, decoding })
     }
 }
 
 fn poll_indexed_batch(
     state: &mut IndexedCursor,
     scan: &mut EventsScan,
-    control: Option<&StatementControl>,
+    control: Option<&Arc<StatementControl>>,
 ) -> Option<Result<RecordBatch>> {
     if state.done || scan.limit == Some(0) {
         return None;
@@ -1160,7 +1253,6 @@ struct PendingRepeat {
 
 /// Active state for walking one runtime identity `Run` over `span`.
 struct ActiveRun {
-    compiled: Compiled,
     span: RangeInclusive<u32>,
     writes: history::KeyWrites,
     write_buffer: VecDeque<history::KeyWrite>,
@@ -1178,7 +1270,9 @@ struct EventsStream {
     control: Option<Arc<StatementControl>>,
     batch_rows: NonZeroUsize,
     admit: Charge,
-    remaining_runs: core::ops::Range<usize>,
+    remaining: Option<RangeInclusive<u32>>,
+    captured: Option<Arc<History>>,
+    compiled: Option<Compiled>,
     active_run: Option<ActiveRun>,
     singles: Vec<(u32, Vec<u8>)>,
     singles_charge: Charge,
@@ -1196,9 +1290,7 @@ impl EventsStream {
         batch_size: NonZeroUsize,
     ) -> Result<Self> {
         let mut admit = scan.input.reader.admit()?;
-        let runs = scan.input.reader.runs();
-        let first = runs.partition_point(|run| run.blocks.end() < scan.blocks.start());
-        let end = runs.partition_point(|run| run.blocks.start() <= scan.blocks.end());
+        let remaining = Some(scan.blocks.clone());
         let row_limit = schema::batch_rows(&scan.output.schema).min(batch_size.get());
         let rows = row_limit.min(scan.limit.unwrap_or(row_limit));
         let batch_rows = NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN);
@@ -1209,7 +1301,9 @@ impl EventsStream {
             control,
             batch_rows,
             admit,
-            remaining_runs: first..end,
+            remaining,
+            captured: None,
+            compiled: None,
             active_run: None,
             singles: Vec::new(),
             singles_charge,
@@ -1258,12 +1352,10 @@ impl EventsStream {
                 return Ok(Some(batch));
             }
             if self.active_run.is_none() {
-                let next = match self.scan.direction {
-                    Direction::Forward => self.remaining_runs.next(),
-                    Direction::Reverse => self.remaining_runs.next_back(),
-                };
-                let Some(run_index) = next else { return Ok(None) };
-                self.active_run = self.open_run(run_index)?;
+                if self.remaining.is_none() {
+                    return Ok(None);
+                }
+                self.active_run = self.open_run()?;
                 continue;
             }
             let next = self.next_value_span()?;
@@ -1275,6 +1367,12 @@ impl EventsStream {
             }
             let batch = self.flush_singles()?;
             self.active_run = None;
+            let current = self.compiled.as_ref().expect("the run is bound");
+            if self.remaining.as_ref().is_none_or(|range| {
+                crate::preparation::overlap(current.run.blocks.clone(), range).is_none()
+            }) {
+                self.compiled = None;
+            }
             if batch.is_some() {
                 return Ok(batch);
             }
@@ -1307,8 +1405,8 @@ impl EventsStream {
                 self.scan.repeat(block, batch, &mut self.admit).map(Some)
             }
             Repeated::Stored { bytes, hold } => {
-                let active = self.active_run.as_mut().expect("the pending span has an active run");
-                let batch = active.compiled.single(&self.scan, block, bytes, hold)?;
+                let compiled = self.compiled.as_mut().expect("the pending span has an active run");
+                let batch = compiled.single(&self.scan, block, bytes, hold)?;
                 // Only a predicate can distinguish blocks covered by the same value.
                 if self.scan.predicate.is_none() {
                     if let Some(decoded) = &batch {
@@ -1349,7 +1447,7 @@ impl EventsStream {
         if self.singles.is_empty() {
             return Ok(None);
         }
-        let active = self.active_run.as_mut().expect("pending singles belong to the active run");
+        let compiled = self.compiled.as_mut().expect("pending singles belong to the active run");
         let items = core::mem::take(&mut self.singles);
         let held = core::mem::replace(&mut self.singles_charge, self.admit.split(0));
         self.singles_bytes = 0;
@@ -1357,7 +1455,7 @@ impl EventsStream {
         let mut rows = Candidates::new(&mut self.admit);
         for (block, bytes) in &items {
             open_records(
-                &active.compiled.records,
+                &compiled.records,
                 *block,
                 Some(bytes),
                 None,
@@ -1365,7 +1463,7 @@ impl EventsStream {
                 |records, _| rows.append(records),
             )?;
         }
-        let batch = active.compiled.decoding.batch(&self.scan, rows, &mut self.admit)?;
+        let batch = compiled.decoding.batch(&self.scan, rows, &mut self.admit)?;
         drop(items);
         drop(held);
         Ok(batch)
@@ -1460,44 +1558,98 @@ impl EventsStream {
         Ok(None)
     }
 
-    fn open_run(&mut self, run_index: usize) -> Result<Option<ActiveRun>> {
-        let run = self
-            .scan
-            .input
-            .reader
-            .runs()
-            .get(run_index)
-            .expect("the scan queued a prepared event run");
-        if let Some(typed) = &self.scan.input.typed {
-            typed.check(*run.blocks.start())?;
+    fn enter(&mut self, range: &RangeInclusive<u32>) -> Result<(Entry, RangeInclusive<u32>)> {
+        let (entry, interval) = match &self.compiled {
+            Some(current) => (current.run.source(), current.run.blocks.clone()),
+            None => {
+                let block = match self.scan.direction {
+                    Direction::Forward => *range.start(),
+                    Direction::Reverse => *range.end(),
+                };
+                let run = self.scan.input.enter(
+                    block,
+                    error::declared::Rule::Events,
+                    &mut self.admit.split(0),
+                )?;
+                let input = (run.source(), run.blocks.clone());
+                if !matches!(run.selected, Selected::Absent) {
+                    self.compiled = Some(self.scan.compile(run, &mut self.admit)?);
+                }
+                input
+            }
+        };
+        let blocks = crate::preparation::overlap(interval, range).expect("the run meets the scan");
+        Ok((entry, blocks))
+    }
+
+    fn cover(
+        &mut self,
+        entry: &Entry,
+        blocks: &RangeInclusive<u32>,
+    ) -> Result<Option<(Arc<History>, RangeInclusive<u32>)>> {
+        let reader = &self.scan.input.reader;
+        if self.scan.limit.is_none() && self.captured.is_none() {
+            let history = reader.capture(&self.scan.blocks, &mut self.admit)?;
+            self.captured = Some(Arc::new(history));
         }
-        if matches!(run.selected, Selected::Absent) {
+        let mut part = blocks.clone();
+        // Bound: an absent arm passes one covered part of this runtime per iteration.
+        loop {
+            let (captured, span) = match &self.captured {
+                Some(history) => (Arc::clone(history), part.clone()),
+                None => {
+                    let (history, span) = history::capture(
+                        &reader.view,
+                        &reader.head,
+                        entry,
+                        &part,
+                        Some(self.scan.direction),
+                        self.admit.budget(),
+                    )?;
+                    reader
+                        .view
+                        .require_state_range(&reader.head, &span)
+                        .map_err(error::external("events"))?;
+                    require(&history, entry.clone(), span.clone(), &mut self.admit)?;
+                    (Arc::new(history), span)
+                }
+            };
+            if self.compiled.is_some() {
+                return Ok(Some((captured, span)));
+            }
+            let Some(next) = history::after(&part, &span, self.scan.direction) else {
+                return Ok(None);
+            };
+            part = next;
+        }
+    }
+
+    fn open_run(&mut self) -> Result<Option<ActiveRun>> {
+        let range = self.remaining.take().expect("the scan has another block");
+        let (entry, blocks) = self.enter(&range)?;
+        let Some((captured, span)) = self.cover(&entry, &blocks)? else {
+            self.remaining = history::after(&range, &blocks, self.scan.direction);
             return Ok(None);
-        }
-        let span = crate::preparation::overlap(run.blocks().clone(), &self.scan.blocks)
-            .expect("queued run overlaps the scan blocks");
+        };
+        self.remaining = history::after(&range, &span, self.scan.direction);
+        let reader = &self.scan.input.reader;
+        let current = self.compiled.as_ref().expect("the run is bound");
         let first = *span.start();
         let last = *span.end();
         let after_first = if first < last { (first + 1)..=last } else { RangeInclusive::new(1, 0) };
-        let ScanMode::Ordinary(captured) = &self.scan.mode else {
-            return Err(DataFusionError::Internal(String::from(
-                "ordinary events stream requires captured history",
-            )));
-        };
         let writes = history::key_writes(
-            &self.scan.input.reader.view,
-            &self.scan.input.reader.head,
-            Arc::clone(captured),
+            &reader.view,
+            &reader.head,
+            captured,
             history::KeyWriteSpec {
-                entry: run.source(),
-                key: &run.name.prefix,
+                entry,
+                key: &current.run.name.prefix,
                 blocks: &after_first,
                 direction: self.scan.direction,
             },
             &self.pool,
             self.control.clone(),
         )?;
-        let compiled = self.scan.compile(run, &mut self.admit)?;
         let (forward_active, reverse_end) = match self.scan.direction {
             Direction::Forward => {
                 let (seed, hold) = self.seed_at(first)?;
@@ -1506,7 +1658,6 @@ impl EventsStream {
             Direction::Reverse => (None, Some(last)),
         };
         Ok(Some(ActiveRun {
-            compiled,
             span,
             writes,
             write_buffer: VecDeque::new(),
@@ -1518,13 +1669,13 @@ impl EventsStream {
     }
 
     fn seed_at(&mut self, block: u32) -> Result<(Option<Vec<u8>>, Charge)> {
-        let run = self.scan.input.reader.run(block).expect("a seed belongs to a prepared run");
+        let current = self.compiled.as_ref().expect("a seed belongs to the current run");
         let mut scratch = self.admit.split(0);
         let mut rows = history::as_of_pairs(
             self.scan.input.reader.view(),
             self.scan.input.reader.head(),
-            &run.source(),
-            &[(Some(&run.name.prefix), block)],
+            &current.run.source(),
+            &[(Some(&current.run.name.prefix), block)],
             Provenance::Applied,
             &mut scratch,
             self.control.as_deref(),
@@ -1684,8 +1835,8 @@ impl Programs {
     ) -> Result<RecordBatch> {
         let record = self.records(rows, errors, window)?;
         let record = record.as_ref().map(arrow::array::AsArray::as_struct);
-        let mut columns = Vec::with_capacity(projection.sources.len());
-        for source in &projection.sources {
+        let mut columns = Vec::with_capacity(self.sources.len());
+        for source in &self.sources {
             let column: ArrayRef = match *source {
                 Source::Block => {
                     window.grow(rows.len() * size_of::<u32>()).map_err(memory)?;
@@ -1750,17 +1901,16 @@ const _: () = assert!(
 );
 
 struct PendingGroup {
-    run_at: usize,
     block: u32,
     witnesses: Vec<(u32, Witness)>,
 }
 
 struct IndexedCursor {
+    prepared: lookup::Prepared,
     cursor: lookup::GroupedCursor<Witness>,
     queue: VecDeque<IndexedItem>,
-    peeked: Option<PendingGroup>,
     admit: Charge,
-    active: Option<(usize, Compiled)>,
+    active: Compiled,
     done: bool,
 }
 
@@ -1801,55 +1951,34 @@ fn refill_indexed_queue(
 ) -> Result<()> {
     let input = &scan.input;
     let mut pending: Vec<PendingGroup> = Vec::new();
-    let mut target_run: Option<usize> = None;
-    if let Some(group) = state.peeked.take() {
-        target_run = Some(group.run_at);
-        pending.push(group);
-    }
     let groups = scan.limit.unwrap_or(INDEXED_PAIR_BATCH_LEN).min(INDEXED_PAIR_BATCH_LEN);
     // Bound: collects at most `INDEXED_PAIR_BATCH_LEN` groups of one run from the finite cursor.
     while pending.len() < groups {
+        let source = state.active.run.source();
         let Some(lookup::Group { block, rows }) =
-            state.cursor.next_group(|row, prefix| witness(&input.reader, row, prefix))?
+            state.cursor.next_group(|row, prefix| witness(&source, row, prefix))?
         else {
             break;
         };
-        let run_at = input.reader.runs().partition_point(|run| *run.blocks().end() < block);
-        if input.reader.run(block).is_none() {
-            return Err(DataFusionError::Internal(format!(
-                "missing prepared event run for block {block}"
-            )));
-        }
-        let group = PendingGroup { run_at, block, witnesses: Vec::from(rows) };
-        if let Some(expected_run) = target_run
-            && run_at != expected_run
-        {
-            state.peeked = Some(group);
-            break;
-        }
-        target_run = Some(run_at);
-        pending.push(group);
+        pending.push(PendingGroup { block, witnesses: Vec::from(rows) });
     }
-    let Some(run_at) = target_run else { return Ok(()) };
-    let run = input.reader.runs().get(run_at).expect("run index names a prepared event run");
-    if state.active.as_ref().is_none_or(|(index, _)| *index != run_at) {
-        state.active = None;
-        state.active = Some((run_at, scan.compile(run, &mut state.admit)?));
-    }
-    let first_block = pending.first().expect("a target run has a group").block;
-    let pairs: Vec<_> =
-        pending.iter().map(|group| (Some(run.name.prefix.as_slice()), group.block)).collect();
+    let Some(first) = pending.first() else { return Ok(()) };
+    let current = &state.active;
+    let pairs: Vec<_> = pending
+        .iter()
+        .map(|group| (Some(current.run.name.prefix.as_slice()), group.block))
+        .collect();
     let mut scratch = state.admit.split(0);
     let rows = history::as_of_pairs(
         &input.reader.view,
         &input.reader.head,
-        &run.source(),
+        &current.run.source(),
         &pairs,
         Provenance::Reported,
         &mut scratch,
         control,
     )
-    .map_err(|failure| failure.context(format!("events at block {first_block}")))?;
+    .map_err(|failure| failure.context(format!("events at block {}", first.block)))?;
     // reason: `as_of_pairs` returns one slot per submitted `(key, block)` pair in order.
     for (group, row) in pending.into_iter().zip(rows) {
         state.queue.push_back(IndexedItem { block: group.block, witnesses: group.witnesses, row });
@@ -1860,23 +1989,31 @@ fn refill_indexed_queue(
 fn next_indexed_batch(
     state: &mut IndexedCursor,
     scan: &EventsScan,
-    control: Option<&StatementControl>,
+    control: Option<&Arc<StatementControl>>,
 ) -> Result<Option<RecordBatch>> {
     // Bound: each pass consumes one queued group or refills from the finite cursor until a batch emits.
     loop {
         if state.queue.is_empty() {
-            refill_indexed_queue(state, scan, control)?;
+            refill_indexed_queue(state, scan, control.map(AsRef::as_ref))?;
         }
-        let Some(item) = state.queue.pop_front() else { return Ok(None) };
-        let (_, run) = state.active.as_mut().expect("queued groups belong to the active run");
-        if let Some(batch) = run.batch_from_row(&item, scan, &mut state.admit)? {
+        let Some(item) = state.queue.pop_front() else {
+            let Some(block) = state.prepared.block()? else { return Ok(None) };
+            state.active = scan.indexed_run(block, &mut state.admit)?;
+            let run = &state.active.run;
+            state.cursor = state
+                .prepared
+                .enter(run.blocks.clone(), Some(run.source()), control.cloned())?
+                .grouped();
+            continue;
+        };
+        if let Some(batch) = state.active.batch_from_row(&item, scan, &mut state.admit)? {
             return Ok(Some(batch));
         }
     }
 }
 
 fn witness(
-    reader: &Reader,
+    source: &Entry,
     row: &shukuzo_store::file::Row,
     prefix: &[u8],
 ) -> Result<(u32, Witness)> {
@@ -1885,11 +2022,10 @@ fn witness(
         return Err(mismatch(row.block, 0));
     };
     let index = Compact::<u32>::decode(&mut rest).map_err(error::external("event ordinal"))?.0;
-    let source = reader.run(row.block).map(Run::source);
     let present = shukuzo_store::file::storage(row.payload())
         .map_err(error::external("event posting"))?
         .is_some();
-    if !rest.is_empty() || source != Some(entry) || !present {
+    if !rest.is_empty() || *source != entry || !present {
         return Err(mismatch(row.block, index));
     }
     Ok((row.block, Witness { index, tags: *tags }))

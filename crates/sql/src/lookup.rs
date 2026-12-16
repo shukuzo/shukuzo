@@ -1,164 +1,310 @@
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, ArrayRef};
 use arrow::datatypes::Field;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use parity_scale_codec::{Compact, Decode as _};
-use shukuzo_core::memory::{Charge, MemoryError};
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::declared::{Held, Kind, Resolved};
-use shukuzo_store::import::{self, Direction, History, Index, Occurrence};
-use shukuzo_store::{StoreError, file};
+use shukuzo_store::finality::Finalized;
+use shukuzo_store::import::{self, Direction, History, Index, Occurrence, Requested};
+use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
 use crate::{error, history, relation};
 
 pub(crate) struct Prepared {
-    index: Index,
-    seeks: Vec<Seek>,
-    charge: Charge,
+    request: Arc<Request>,
+    query: Arc<Budget>,
+    direction: Direction,
+    remaining: Option<RangeInclusive<u32>>,
+    whole: Option<Arc<Index>>,
+    refusal: Option<StoreError>,
 }
 
-struct Seek {
-    blocks: RangeInclusive<u32>,
-    prefix: Vec<u8>,
+pub(crate) struct Request {
+    view: ReadView,
+    head: Finalized,
+    entry: Entry,
+    occurrence: Occurrence,
+    value: ScalarValue,
 }
 
-const _: () = assert!(
-    size_of::<Seek>()
-        <= size_of::<RangeInclusive<u32>>() + size_of::<Vec<u8>>() + size_of::<usize>(),
-    "a seek holds one interval and one account prefix",
-);
-
-impl Prepared {
-    pub(crate) fn try_new(
+impl Request {
+    pub(crate) fn new(
         statement: &Statement,
         entry: &Entry,
         occurrence: Occurrence,
         value: &ScalarValue,
+    ) -> Self {
+        Self {
+            view: statement.view.clone(),
+            head: statement.tables.head.clone(),
+            entry: entry.clone(),
+            occurrence,
+            value: value.clone(),
+        }
+    }
+
+    pub(crate) fn prepare(
+        self: &Arc<Self>,
         blocks: RangeInclusive<u32>,
-    ) -> Result<Self> {
-        let history = statement.captured();
-        let format = statement.tables.store.chain().ss58_format();
-        let query = history::query_for(&statement.pool, "lookup preparation")?;
-        let mut charge = query.charge(size_of::<Self>()).map_err(memory)?;
-        let mut seeks = Vec::new();
-        let mut next = Some(*blocks.start());
+        direction: Direction,
+        fetch: Option<usize>,
+        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        events: Option<&crate::events::Reader>,
+    ) -> Result<Prepared> {
+        let query = history::query_for(pool, "lookup preparation")?;
+        let mut prepared = Prepared {
+            request: Arc::clone(self),
+            query,
+            direction,
+            remaining: Some(blocks.clone()),
+            whole: None,
+            refusal: None,
+        };
+        if fetch.is_none() {
+            let source =
+                if self.occurrence == Occurrence::Signers { Some(Entry::Extrinsics) } else { None };
+            let index = prepared.capture(blocks, None, source, events)?;
+            prepared.require()?;
+            prepared.whole = Some(index);
+        }
+        Ok(prepared)
+    }
+}
+
+impl Prepared {
+    pub(crate) fn charge(&self) -> Result<Charge> {
+        self.query.charge(0).map_err(memory)
+    }
+
+    pub(crate) fn block(&mut self) -> Result<Option<u32>> {
+        self.require()?;
+        Ok(self.remaining.as_ref().map(|range| match self.direction {
+            Direction::Forward => *range.start(),
+            Direction::Reverse => *range.end(),
+        }))
+    }
+
+    pub(crate) fn keys(
+        &mut self,
+        control: Option<Arc<StatementControl>>,
+    ) -> Result<Option<PostingCursor>> {
+        let Some(block) = self.block()? else { return Ok(None) };
+        let (run, _) = self.request.view.selection(block).map_err(error::external("lookup"))?;
+        self.enter(run, None, control).map(Some)
+    }
+
+    pub(crate) fn enter(
+        &mut self,
+        run: RangeInclusive<u32>,
+        source: Option<Entry>,
+        control: Option<Arc<StatementControl>>,
+    ) -> Result<PostingCursor> {
+        let remaining = self.remaining.take().expect("the lookup has another block");
+        let span = crate::preparation::overlap(run, &remaining).expect("the run meets this scan");
+        let (index, blocks) = match &self.whole {
+            Some(index) => (Arc::clone(index), span),
+            None => {
+                let index = self.capture(span, Some(self.direction), source, None)?;
+                let blocks = index.blocks();
+                (index, blocks)
+            }
+        };
+        self.remaining = history::after(&remaining, &blocks, self.direction);
+        let mut scan = self.query.charge(size_of::<PostingCursor>()).map_err(memory)?;
+        let first = *blocks.start();
+        let request = &self.request;
+        let prefix = encode(
+            &index.history(),
+            &request.entry,
+            request.occurrence,
+            &request.value,
+            request.view.store().chain().ss58_format(),
+            first,
+            &mut scan,
+        )?;
+        let cursor = index
+            .cursor_in(blocks, &prefix, self.direction, usize::MAX, &scan)
+            .map_err(error::external("lookup"))?;
+        Ok(PostingCursor {
+            index,
+            first,
+            prefix,
+            cursor,
+            counted: 0,
+            names: None,
+            previous: None,
+            scan,
+            control,
+        })
+    }
+
+    pub(crate) fn skip(mut self) -> Result<()> {
+        if self.whole.is_some() {
+            return Ok(());
+        }
+        let blocks = self.remaining.take().expect("the scan has not entered this input");
+        let _ = self.capture(blocks, Some(self.direction), Some(Entry::Extrinsics), None)?;
+        self.require()
+    }
+
+    fn require(&mut self) -> Result<()> {
+        let Some(error) = self.refusal.take() else { return Ok(()) };
+        if let StoreError::MissingParentState { block } | StoreError::UnknownIndex { block } = error
+        {
+            return Err(unindexed(&self.request, &self.query, block)?);
+        }
+        if let StoreError::MissingHistory { block: _ } = error {
+            let name = if self.request.occurrence == Occurrence::Signers {
+                "extrinsics"
+            } else {
+                "events"
+            };
+            return Err(error::external(name)(error));
+        }
+        Err(failure(error))
+    }
+
+    fn coverage(
+        &self,
+        history: &History,
+        source: Entry,
+        blocks: RangeInclusive<u32>,
+        fetch: Option<Direction>,
+    ) -> Result<(RangeInclusive<u32>, Option<StoreError>)> {
+        let name =
+            if self.request.occurrence == Occurrence::Signers { "extrinsics" } else { "events" };
+        let span = history::extent(history, &source, blocks.clone(), fetch)
+            .map_err(error::external(name))?;
+        history
+            .require(&BTreeSet::from([source]), span.clone(), Some(&self.query))
+            .map_err(error::external(name))?;
+        let refusal =
+            history::after(&blocks, &span, self.direction).map(|rest| StoreError::MissingHistory {
+                block: match self.direction {
+                    Direction::Forward => *rest.start(),
+                    Direction::Reverse => *rest.end(),
+                },
+            });
+        Ok((span, refusal))
+    }
+
+    fn capture(
+        &mut self,
+        mut blocks: RangeInclusive<u32>,
+        fetch: Option<Direction>,
+        source: Option<Entry>,
+        events: Option<&crate::events::Reader>,
+    ) -> Result<Arc<Index>> {
+        let direction = fetch.unwrap_or(Direction::Forward);
+        let request = &self.request;
+        let entry = &request.entry;
+        let occurrence = request.occurrence;
+        let query = &self.query;
+        let input = Requested { entries: BTreeSet::from([entry.clone()]), blocks: blocks.clone() };
+        let history = Arc::new(
+            request
+                .view
+                .history(&request.head, &[input], Some(query))
+                .map_err(error::external("lookup"))?,
+        );
+        if let Some(source) = source {
+            (blocks, self.refusal) = self.coverage(&history, source, blocks, fetch)?;
+        }
+        if occurrence == Occurrence::Keys
+            && direction == Direction::Reverse
+            && let Some(parent) = history.first()
+            && parent != 0
+            && blocks.contains(&parent)
+            && parent < *blocks.end()
+        {
+            self.refusal = Some(StoreError::MissingParentState { block: parent });
+            blocks = import::keys_after(parent)..=*blocks.end();
+        }
         for (span, indexed) in history.lookup_runs(entry, blocks.clone()) {
-            let first = *span.start();
-            if next != Some(first) || !indexed {
-                return Err(unindexed(statement, entry, occurrence, next.unwrap_or(first))?);
+            if indexed {
+                continue;
             }
-            let prefix = encode(&history, entry, occurrence, value, format, first, &mut charge)?;
-            if seeks.len() == seeks.capacity() {
-                let additional = seeks.capacity().max(1);
-                charge.reserve(&mut seeks, additional).map_err(memory)?;
+            if direction == Direction::Reverse && span.end() != blocks.end() {
+                self.refusal = Some(StoreError::UnknownIndex { block: *span.end() });
+                blocks = *span.end() + 1..=*blocks.end();
+                continue;
             }
-            seeks.push(Seek { blocks: span.clone(), prefix });
-            next = span.end().checked_add(1);
+            let block = match direction {
+                Direction::Forward => *span.start(),
+                Direction::Reverse => *span.end(),
+            };
+            if let Some(reader) = events {
+                let _ = reader.enter(block, error::declared::Rule::Account, &mut self.charge()?)?;
+            }
+            return Err(unindexed(request, query, block)?);
         }
-        if let Some(first) = next.filter(|first| first <= blocks.end()) {
-            return Err(unindexed(statement, entry, occurrence, first)?);
+        if let Some(reader) = events {
+            reader.require_sources(&history, &blocks, &mut self.charge()?)?;
         }
-        let index = match statement.tables.store.prepare_lookup(
+        let (index, refusal) = match request.view.store().prepare_lookup(
             history,
             entry.clone(),
             occurrence,
             blocks,
-            &query,
-            &|| true,
-        ) {
-            Ok(index) => index,
-            Err(StoreError::MissingParentState { block }) if occurrence == Occurrence::Keys => {
-                return Err(unindexed(statement, entry, occurrence, block)?);
-            }
-            Err(
-                error @ (StoreError::MissingIndexRows { index: _, block: _ }
-                | StoreError::KeysPending { block: _ }),
-            ) => {
-                return Err(error::converted(error));
-            }
-            Err(error) => return Err(error::external("lookup")(error)),
-        };
-        Ok(Self { index, seeks, charge })
-    }
-
-    /// An owned cursor advancing one matched posting row per call across seeks and files.
-    pub(crate) fn cursor(
-        self: &Arc<Self>,
-        direction: Direction,
-        control: Option<Arc<StatementControl>>,
-    ) -> Result<PostingCursor> {
-        self.open(None, direction, control)
-    }
-
-    pub(crate) fn grouped<T>(
-        self: &Arc<Self>,
-        blocks: Option<RangeInclusive<u32>>,
-        direction: Direction,
-        control: Option<Arc<StatementControl>>,
-    ) -> Result<GroupedCursor<T>> {
-        Ok(GroupedCursor {
-            cursor: self.open(blocks, direction, control)?,
-            rows: Vec::new(),
-            charge: empty_charge(&self.charge)?,
-        })
-    }
-
-    fn open(
-        self: &Arc<Self>,
-        blocks: Option<RangeInclusive<u32>>,
-        direction: Direction,
-        control: Option<Arc<StatementControl>>,
-    ) -> Result<PostingCursor> {
-        Ok(PostingCursor {
-            prepared: Arc::clone(self),
-            blocks,
             direction,
-            seeks: 0..self.seeks.len(),
-            current: None,
-            scan: empty_charge(&self.charge)?,
-            control,
-        })
+            query,
+        ) {
+            Ok(prepared) => prepared,
+            Err(StoreError::MissingParentState { block }) if occurrence == Occurrence::Keys => {
+                return Err(unindexed(request, query, block)?);
+            }
+            Err(error) => return Err(failure(error)),
+        };
+        if let Some(error) = refusal {
+            self.refusal = Some(error);
+        }
+        Ok(Arc::new(index))
     }
 }
 
-/// One matched posting row with the seek that produced it and its output charge.
+fn failure(error: StoreError) -> DataFusionError {
+    if matches!(
+        error,
+        StoreError::MissingIndexRows { index: _, block: _ } | StoreError::KeysPending { block: _ }
+    ) {
+        return error::converted(error);
+    }
+    error::external("lookup")(error)
+}
+
 pub(crate) struct MatchedRow {
     pub row: file::Row,
-    pub seek: usize,
     pub charge: Charge,
 }
 
-/// Pulls matched posting rows one at a time across the prepared seeks without a background thread.
+/// One seek in the runtime the scan has entered.
 pub(crate) struct PostingCursor {
-    prepared: Arc<Prepared>,
-    blocks: Option<RangeInclusive<u32>>,
-    direction: Direction,
-    seeks: core::ops::Range<usize>,
-    current: Option<PostingSeek>,
+    index: Arc<Index>,
+    first: u32,
+    prefix: Vec<u8>,
+    cursor: import::Candidates,
+    counted: u64,
+    names: Option<(RangeInclusive<u32>, Resolved, Charge)>,
+    previous: Option<(Resolved, Charge)>,
     scan: Charge,
     control: Option<Arc<StatementControl>>,
 }
 
-struct PostingSeek {
-    cursor: import::Candidates,
-    counted: u64,
-    seek: usize,
-    names: Option<(RangeInclusive<u32>, Resolved, Charge)>,
-    previous: Option<(Resolved, Charge)>,
-}
-
 impl PostingCursor {
-    pub(crate) fn charge(&self) -> Result<Charge> {
-        empty_charge(&self.prepared.charge)
+    pub(crate) fn history(&self) -> Arc<History> {
+        self.index.history()
     }
 
-    pub(crate) fn prefix(&self, seek: usize) -> &[u8] {
-        &self.prepared.seeks.get(seek).expect("posting cursor yielded a prepared seek").prefix
+    pub(crate) fn prefix(&self) -> &[u8] {
+        &self.prefix
     }
 
     pub(crate) fn source_name(
@@ -166,25 +312,23 @@ impl PostingCursor {
         block: u32,
         prefix: &[u8],
     ) -> Result<Option<(&str, &str)>, StoreError> {
-        let active = self.current.as_mut().expect("the posting row belongs to an open seek");
-        let seek = self.prepared.seeks.get(active.seek).expect("the seek was prepared");
-        let first = *seek.blocks.start();
+        let first = self.first;
         // Removals at the boundary can interleave with additions throughout its first block.
         let previous = block < first;
-        if active.names.as_ref().is_none_or(|(range, _, _)| !range.contains(&block))
-            && !(previous && active.previous.is_some())
+        if self.names.as_ref().is_none_or(|(range, _, _)| !range.contains(&block))
+            && !(previous && self.previous.is_some())
         {
             let mut charge = self.scan.split(0);
-            let (range, index) = self.prepared.index.source_names(block, &mut charge)?;
+            let (range, index) = self.index.source_names(block, &mut charge)?;
             if range.contains(&first) {
-                active.names = Some((range, index, charge));
+                self.names = Some((range, index, charge));
             } else {
-                active.previous = Some((index, charge));
+                self.previous = Some((index, charge));
             }
         }
-        let index = match &active.previous {
+        let index = match &self.previous {
             Some((index, _)) if previous => index,
-            _ => &active.names.as_ref().expect("the posting run is open").1,
+            _ => &self.names.as_ref().expect("the posting run is open").1,
         };
         Ok(index
             .domain()
@@ -195,51 +339,22 @@ impl PostingCursor {
     }
 
     pub(crate) fn next_row(&mut self) -> Option<Result<MatchedRow>> {
-        // Bound: each pass returns a row or consumes one of the prepared seeks.
-        loop {
-            if let Some(active) = &mut self.current {
-                let found = active.cursor.advance(&self.prepared.index, &self.scan);
-                let total = active.cursor.read_bytes();
-                if let Some(control) = &self.control {
-                    control.add_bytes_fetched(total.saturating_sub(active.counted));
-                }
-                active.counted = total;
-                if let Some(row) = found {
-                    return Some(
-                        row.map(|(row, charge)| MatchedRow { row, seek: active.seek, charge })
-                            .map_err(error::external("lookup")),
-                    );
-                }
-                self.current = None;
-            }
-            let seek = match self.direction {
-                Direction::Forward => self.seeks.next()?,
-                Direction::Reverse => self.seeks.next_back()?,
-            };
-            let selected = self.prepared.seeks.get(seek).expect("the seek was prepared");
-            let mut blocks = selected.blocks.clone();
-            if let Some(filter) = &self.blocks {
-                blocks =
-                    (*blocks.start()).max(*filter.start())..=(*blocks.end()).min(*filter.end());
-                if blocks.is_empty() {
-                    continue;
-                }
-            }
-            let cursor = self.prepared.index.cursor_in(
-                blocks,
-                &selected.prefix,
-                self.direction,
-                usize::MAX,
-                &self.scan,
-            );
-            match cursor {
-                Ok(cursor) => {
-                    self.current =
-                        Some(PostingSeek { cursor, counted: 0, seek, names: None, previous: None })
-                }
-                Err(error) => return Some(Err(error::external("lookup")(error))),
-            }
+        let found = self.cursor.advance(&self.index, &self.scan);
+        let total = self.cursor.read_bytes();
+        if let Some(control) = &self.control {
+            control.add_bytes_fetched(total.saturating_sub(self.counted));
         }
+        self.counted = total;
+        Some(
+            found?
+                .map(|(row, charge)| MatchedRow { row, charge })
+                .map_err(error::external("lookup")),
+        )
+    }
+
+    pub(crate) fn grouped<T>(mut self) -> GroupedCursor<T> {
+        let charge = self.scan.split(0);
+        GroupedCursor { cursor: self, rows: Vec::new(), charge }
     }
 }
 
@@ -283,7 +398,7 @@ impl<T> GroupedCursor<T> {
         // Bound: one block's occurrences or the requested number of rows.
         while let Some(found) = self.cursor.next_row() {
             let matched = found?;
-            let row = locate(&matched.row, self.cursor.prefix(matched.seek))?;
+            let row = locate(&matched.row, self.cursor.prefix())?;
             if self.rows.len() == self.rows.capacity() {
                 let additional = self.rows.capacity().max(1);
                 self.charge.reserve(&mut self.rows, additional).map_err(memory)?;
@@ -291,13 +406,7 @@ impl<T> GroupedCursor<T> {
             self.rows.push(row);
             let full = match bound {
                 Some(limit) => self.rows.len() == limit.get(),
-                None => !self
-                    .cursor
-                    .current
-                    .as_ref()
-                    .expect("a row has an active seek")
-                    .cursor
-                    .continues(),
+                None => !self.cursor.cursor.continues(),
             };
             if full {
                 break;
@@ -320,14 +429,6 @@ pub(crate) fn source<'row>(row: &'row file::Row, prefix: &[u8]) -> Result<(Entry
 
 fn invalid_source() -> DataFusionError {
     error::external("lookup")(StoreError::UnexpectedKey)
-}
-
-fn empty_charge(charge: &Charge) -> Result<Charge> {
-    charge
-        .budget()
-        .ok_or(StoreError::MissingAdmission)
-        .and_then(|budget| budget.charge(0).map_err(StoreError::from))
-        .map_err(error::external("lookup"))
 }
 
 fn encode(
@@ -374,20 +475,16 @@ fn literal(value: &ScalarValue, field: &Field, charge: &mut Charge) -> Result<Ar
     Ok(array)
 }
 
-fn unindexed(
-    statement: &Statement,
-    entry: &Entry,
-    occurrence: Occurrence,
-    block: u32,
-) -> Result<DataFusionError> {
-    let head = statement.tables.head.header().number;
+fn unindexed(request: &Request, query: &Arc<Budget>, block: u32) -> Result<DataFusionError> {
+    let head = request.head.header().number;
+    let entry = &request.entry;
+    let occurrence = request.occurrence;
     let Entry::Index(path) = entry else {
         return Err(error::external("lookup")(StoreError::InvalidSource));
     };
-    let query = history::query(&statement.pool)?;
     let mut charge = query.charge(0).map_err(memory)?;
     let (through, _) = shukuzo_store::code::state(head);
-    let rows = statement
+    let rows = request
         .view
         .declarations(Kind::Index, "", &format!("{path}"), through, &mut charge)
         .map_err(error::external("lookup"))?;
@@ -420,15 +517,14 @@ fn unindexed(
             }
         }
     }
-    let history = statement.captured();
     let covered = match start {
-        Some(first) => {
-            history.indexed_from(entry, occurrence, first).map_err(error::external("lookup"))?
-        }
+        Some(first) => import::indexed_from(&request.view, &request.head, entry, occurrence, first)
+            .map_err(error::external("lookup"))?,
         None => None,
     };
     let cause = if occurrence == Occurrence::Keys
-        && history.first().is_some_and(|first| block <= first && block != 0)
+        && block != 0
+        && block <= request.view.first_history_point().map_err(error::external("lookup"))?
     {
         format!("keys at block {block} have no typed parent state")
     } else {

@@ -119,12 +119,11 @@ async fn arguments_use_indexed_key_domains() {
     );
     assert_eq!(tests::rows(&mut session, &text).await, found);
     let foreign = account.to_ss58check_with_version(105_u16.into());
-    let error =
-        session.prepare(&text.replace(&address, &foreign), Vec::new(), false).await.err().unwrap();
+    let error = tests::first_error(&session, &text.replace(&address, &foreign)).await;
     assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     for invalid in ["NULL", "7", "X'03'"] {
         let sql = format!("SELECT key FROM keys({invalid}) WHERE block BETWEEN 4094 AND 4095");
-        let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
+        let error = tests::first_error(&session, &sql).await;
         let report = shukuzo_core::error::report(&error);
         assert!(report.contains("invalid lookup value at block 4094"), "{report}");
     }
@@ -175,10 +174,9 @@ async fn needs_its_sources() {
     let mut session = Session::try_new(&Head::new(store), head, 64 << 20).unwrap();
     let keys = tests::rows(&mut session, &format!("SELECT * FROM {QUERY}")).await;
     assert_eq!(keys.num_rows(), 2);
-    let error = session.prepare(
+    let error = tests::first_error(&session,
         "SELECT extrinsic FROM extrinsics WHERE block = 4094 AND address.\"Id\" = '5C7C2Z5sWbytvHpuLTvzKunJpfgokjk1expression'",
-        Vec::new(), false,
-    ).await.map(|(plan, _)| plan).unwrap_err();
+    ).await;
     assert_eq!(
         crate::error::wording(&error).to_string(),
         "extrinsics: no history is kept at block 4094; `shukuzo status` names the history this store keeps"
@@ -198,8 +196,7 @@ async fn keys_before_the_first_typed_parent_name_their_start() {
             "SELECT count(*) FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN {from} AND 4095"
         )
     };
-    let error =
-        session.prepare(&query(first), Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
+    let error = tests::first_error(&session, &query(first)).await;
     let report = shukuzo_core::error::report(&error);
     assert!(
         report.contains(&format!(
@@ -454,11 +451,17 @@ async fn layout<R: TypeInfo + Encode + 'static>(
         blocks: 4094..=4094,
     };
     let history = store.history(&head, &[request], Some(&budget)).unwrap();
-    let prepared = store
-        .prepare_lookup(Arc::new(history), entry, Occurrence::Events, 4094..=4094, &budget, &|| {
-            true
-        })
+    let (prepared, refusal) = store
+        .prepare_lookup(
+            Arc::new(history),
+            entry,
+            Occurrence::Events,
+            4094..=4094,
+            shukuzo_store::import::Direction::Forward,
+            &budget,
+        )
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     let charge = shukuzo_core::memory::Charge::default();
     let mut cursor = prepared
         .cursor_in(4094..=4094, &[], shukuzo_store::import::Direction::Forward, usize::MAX, &charge)
@@ -799,9 +802,7 @@ fn records_with<
     charge: &mut shukuzo_core::memory::Charge,
     body: F,
 ) -> datafusion::common::Result<R> {
-    let run = reader.run(block).ok_or_else(|| {
-        crate::error::external("events")(shukuzo_store::StoreError::MissingHistory { block })
-    })?;
+    let run = reader.enter(block, crate::error::declared::Rule::Events, charge)?;
     let Entry::Main(prefix) = run.source() else {
         return Err(crate::error::external("events")(shukuzo_store::StoreError::MissingHistory {
             block,
@@ -1018,9 +1019,17 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
         };
         for blocks in prepared {
             let history = Arc::new(capture(blocks.clone()));
-            let _ = store
-                .prepare_lookup(history, entry.clone(), Occurrence::Keys, blocks, &budget, &|| true)
+            let (_, refusal) = store
+                .prepare_lookup(
+                    history,
+                    entry.clone(),
+                    Occurrence::Keys,
+                    blocks,
+                    shukuzo_store::import::Direction::Forward,
+                    &budget,
+                )
                 .unwrap();
+            assert!(refusal.is_none(), "{refusal:?}");
         }
         let _ = capture(2..=5)
             .files(&entry, 2..=5, |source, _| {
@@ -1103,7 +1112,7 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
     assert_eq!(indexed, ordinary);
     assert_eq!(indexed.column(2).as_primitive::<UInt32Type>().values(), &[0, 2, 0]);
     let sql = format!("SELECT * FROM events('{foreign}') WHERE block BETWEEN 0 AND 3");
-    let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
+    let error = tests::first_error(&session, &sql).await;
     assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     let empty =
         tests::rows(&mut session, &format!("SELECT * FROM events('{account}') WHERE block = 3"))
@@ -1167,11 +1176,15 @@ async fn public_event_lookup_refuses_a_late_bad_record_for_an_absent_value() {
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     assert_eq!(tests::close(&store), Some(0..=0));
     runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    let session = tests::session(&store, 64 << 20).await;
-    let error = session.prepare(
-        "SELECT * FROM events(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 1 AND 1 LIMIT 0",
-        Vec::new(), false,
-    ).await.map(|(plan, _)| plan).unwrap_err();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT * FROM events(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 1 AND 1";
+    let empty = tests::rows(&mut session, &format!("{sql} LIMIT 0")).await;
+    assert_eq!(empty.num_rows(), 0);
+    assert_eq!(
+        empty.schema(),
+        tests::rows(&mut session, "SELECT * FROM events WHERE block = 1 LIMIT 0").await.schema()
+    );
+    let error = tests::first_error(&session, sql).await;
     assert_eq!(
         crate::error::wording(&error).to_string(),
         "The events index has no rows for block 1, which this store keeps. Lookups over ranges without that block answer."
@@ -1556,10 +1569,8 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
     .await;
     assert_eq!(positions.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
 
-    for (first, range) in [
-        (4095, "block 4095 (1 block, 1 runtime)"),
-        (4094, "blocks 4094 to 4095 (2 blocks, 2 runtimes)"),
-    ] {
+    for (first, range) in [(4095, "block 4095 (1 block)"), (4094, "blocks 4094 to 4095 (2 blocks)")]
+    {
         let sql = format!(
             "EXPLAIN SELECT extensions FROM extrinsics WHERE block BETWEEN {first} AND 4095 AND address.\"Id\" = '{addr}'"
         );
@@ -1599,17 +1610,24 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
             &[],
             false,
         );
-        let session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store, 64 << 20).await;
         for (written, sql) in [
-            ("events", "SELECT * FROM events WHERE block = 4094 LIMIT 0"),
-            ("public.events", "SELECT * FROM public.events WHERE block = 4094 LIMIT 0"),
-            (
-                "events(X'00')",
-                "SELECT * FROM events(X'00') WHERE block BETWEEN 4094 AND 4094 LIMIT 0",
-            ),
+            ("events", "SELECT * FROM events WHERE block = 4094"),
+            ("public.events", "SELECT * FROM public.events WHERE block = 4094"),
+            ("events(X'00')", "SELECT * FROM events(X'00') WHERE block BETWEEN 4094 AND 4094"),
         ] {
-            let error =
-                session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
+            let empty = tests::rows(&mut session, &format!("{sql} LIMIT 0")).await;
+            assert_eq!(empty.num_rows(), 0);
+            assert_eq!(
+                empty
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<Vec<_>>(),
+                ["block", "timestamp", "event"]
+            );
+            let error = tests::first_error(&session, sql).await;
             let detail = if duplicate {
                 "2 storage entries holding its event records, Ledger.Events and Ledger.Different. Read them as the tables Ledger.Events and Ledger.Different."
             } else {
@@ -1955,5 +1973,64 @@ async fn statement_control_counts_events_blocks_read_across_equal_runs() {
         let rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
         assert_eq!(rows, expected_rows, "{sql}");
         assert_eq!(control.blocks_read(), expected_blocks, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn absent_arms_require_the_history_the_scan_passes() {
+    let (directory, store, document) = store();
+    drop(store);
+    let events = Entry::Main(Entry::of(&prefix("Events")).into_owned());
+    let count = tests::forget(
+        directory.path(),
+        &[
+            Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
+            Kind::Storage(file::Storage::Snapshot(Entry::Extrinsics)),
+            Kind::Storage(file::Storage::Changes(events.clone())),
+            Kind::Storage(file::Storage::Snapshot(events)),
+        ],
+    );
+    assert!(count > 0);
+    let store = tests::reopen(directory.path(), &document);
+    let session = tests::session(&store, 64 << 20).await;
+    for sql in [
+        "SELECT * FROM calls.Renamed.Empty WHERE block = 4094",
+        "SELECT * FROM calls.Renamed.Empty WHERE block = 4094 ORDER BY block DESC LIMIT 5",
+        "SELECT * FROM events.Renamed.Stored WHERE block = 4094 ORDER BY block DESC LIMIT 5",
+    ] {
+        let refused = tests::first_error(&session, sql).await;
+        let text = crate::error::wording(&refused).to_string();
+        assert!(text.contains("no history is kept at block 4094"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn lookup_refusals_name_the_first_uncovered_block() {
+    let old = tests::code(Vec::new());
+    let code = events_code();
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+    let (_directory, store, _, _document) = tests::bootstrapped(
+        old,
+        vec![state; 3],
+        [Vec::new(), Vec::new(), Vec::new()],
+        &tests::Setup { format: Some(42), snapshots: &[], close: true },
+    );
+    let account = "03".repeat(32);
+    let session = tests::session(&store, 64 << 20).await;
+    for (sql, expected) in [
+        (
+            format!(
+                "SELECT * FROM events(X'{account}') WHERE block BETWEEN 4093 AND 4095 ORDER BY block DESC"
+            ),
+            "over blocks 4093 to 4093: the runtime of these blocks (spec 1) declares no sp_core::crypto::AccountId32",
+        ),
+        (
+            format!("SELECT block FROM keys(X'{account}') LIMIT 1"),
+            "is not indexed at block 0; lookup can start at block 4094",
+        ),
+    ] {
+        let refused = tests::first_error(&session, &sql).await;
+        let text = crate::error::wording(&refused).to_string();
+        assert!(text.contains(expected), "{text}");
     }
 }

@@ -17,10 +17,9 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Blocks, Direction, History, cursor};
 use shukuzo_store::{ReadView, StoreError, schema};
 
-use crate::error;
 use crate::history::{self, Input, Read, Scan, Typed};
-use crate::lookup::{self, Prepared};
 use crate::session::control::StatementControl;
+use crate::{error, lookup};
 
 /// Number of read counters of a scan: bytes, payloads, metadata and cached reads.
 pub(crate) const READ_COUNTERS: usize = 4;
@@ -459,12 +458,13 @@ pub(crate) fn rows(
 ) -> Result<Source> {
     let typed = input.typed.as_deref();
     match &input.read {
+        Read::Bodies { view: _, head: _, blocks: _, pool: _ } => {
+            unreachable!("the scan bound the body input to its files")
+        }
         Read::File { view, kind, blocks, allocation: _ } => {
             file_rows(&FileInput { index, view, kind, typed }, blocks, admitting, reading)
         }
-        Read::Indexed { postings, bodies, blocks } => {
-            indexed_rows(index, postings, bodies, blocks, reading)
-        }
+        Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
         Read::Point {
             view,
             head,
@@ -498,7 +498,7 @@ pub(crate) fn rows(
 
 struct FileInput<'input> {
     index: usize,
-    view: &'input Arc<History>,
+    view: &'input History,
     kind: &'input Storage,
     typed: Option<&'input Typed>,
 }
@@ -523,9 +523,10 @@ fn file_rows(
     let Reading { context, scan, counters, batch_size: _ } = reading;
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     let memory = MemoryConsumer::new("history input").register(context.memory_pool());
+    let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
     let mut cursor = view
         .scan(&Kind::Storage(kind.clone()), blocks.clone())
-        .map_err(error::external("history"))?;
+        .map_err(error::external(relation))?;
     let direction = scan.map(|scan| scan.reverse).unwrap_or(Direction::Forward);
     cursor.select_reverse(direction).map_err(error::external("history"))?;
     if let Some(typed) = typed {
@@ -566,22 +567,20 @@ fn file_rows(
     Ok(Source::File(reader))
 }
 
-/// The extrinsics `postings` name within `blocks`, read from `bodies` in the scan's order.
-fn indexed_rows(
+/// The extrinsics `postings` name within `blocks`, read in the scan's order.
+pub(crate) fn indexed_rows(
     index: usize,
-    postings: &Arc<Prepared>,
-    bodies: &Arc<Blocks>,
+    postings: &mut lookup::Prepared,
     blocks: &RangeInclusive<u32>,
     reading: Reading<'_>,
 ) -> Result<Source> {
-    let Reading { context, scan, counters, batch_size: _ } = reading;
-    let direction = scan.map(|scan| scan.reverse).unwrap_or(Direction::Forward);
+    let Reading { context, scan: _, counters, batch_size: _ } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
-    let cursor = postings.grouped::<u32>(Some(blocks.clone()), direction, control.clone())?;
+    let cursor = postings.enter(blocks.clone(), Some(Entry::Extrinsics), control.clone())?;
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
-        bodies: Arc::clone(bodies),
-        cursor,
+        bodies: cursor.history().blocks(),
+        cursor: cursor.grouped(),
         counters,
         control,
     })))

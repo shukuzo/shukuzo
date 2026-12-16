@@ -23,38 +23,45 @@ fn join(names: &[String], conjunction: &str) -> String {
 }
 
 impl Rule {
-    pub(crate) fn read(
+    pub(crate) fn enter(
         self,
         view: &ReadView,
-        blocks: &RangeInclusive<u32>,
+        block: u32,
         written: &dyn core::fmt::Display,
         charge: &mut Charge,
-    ) -> Result<Vec<Run>> {
-        let runs = view.runtime_runs(blocks, charge).map_err(error::external("declarations"))?;
-        let mut start = *blocks.start();
-        for run in &runs {
-            if *run.blocks.start() > start {
-                return Err(self.missing(view, start));
-            }
-            start = run.blocks.end().saturating_add(1);
-            if run.resolution.as_ref().is_ok_and(|outcomes| self.accepts(outcomes)) {
-                continue;
-            }
-            let mut next = None;
-            view.visit_runtimes(&(start..=u32::MAX), charge, |later, _owner| {
-                if later.resolution.as_ref().is_ok_and(|outcomes| self.accepts(outcomes)) {
-                    next = Some(*later.blocks.start());
-                    return Ok(false);
-                }
-                Ok(true)
-            })
-            .map_err(error::external("declarations"))?;
-            return Err(error::converted(self.refusal(run, written, next)));
+    ) -> Result<Run> {
+        let Some(run) = view
+            .runtime_runs(&(block..=block), charge)
+            .map_err(error::external("declarations"))?
+            .pop()
+        else {
+            return Err(self.missing(view, block));
+        };
+        self.check(view, &run, written, charge)?;
+        Ok(run)
+    }
+
+    pub(crate) fn check(
+        self,
+        view: &ReadView,
+        run: &Run,
+        written: &dyn core::fmt::Display,
+        charge: &mut Charge,
+    ) -> Result<()> {
+        if run.resolution.as_ref().is_ok_and(|outcomes| self.accepts(outcomes)) {
+            return Ok(());
         }
-        if start <= *blocks.end() {
-            return Err(self.missing(view, start));
-        }
-        Ok(runs)
+        let mut next = None;
+        let start = run.blocks.end().saturating_add(1);
+        view.visit_runtimes(&(start..=u32::MAX), charge, |later, _owner| {
+            if later.resolution.as_ref().is_ok_and(|outcomes| self.accepts(outcomes)) {
+                next = Some(*later.blocks.start());
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .map_err(error::external("declarations"))?;
+        Err(error::converted(self.refusal(run, written, next)))
     }
 
     pub(crate) fn refusal(

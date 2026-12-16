@@ -334,7 +334,7 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
     assert_eq!(count.column(0).as_primitive::<Int64Type>().value(0), 2);
     for name in ["calls.Ledger.Store", "events.Ledger.Stored"] {
         let sql = format!("SELECT value FROM {name} WHERE block = 4094");
-        let error = session.prepare(&sql, Vec::new(), false).await.expect_err("unread metadata");
+        let error = tests::first_error(&session, &sql).await;
         assert_eq!(
             crate::error::wording(&error).to_string(),
             format!(
@@ -342,15 +342,11 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
             )
         );
     }
-    let failure = session
-        .prepare(
-            "SELECT extensions FROM extrinsics WHERE block BETWEEN 4093 AND 4095",
-            Vec::new(),
-            false,
-        )
-        .await
-        .err()
-        .unwrap();
+    let failure = tests::first_error(
+        &session,
+        "SELECT extensions FROM extrinsics WHERE block BETWEEN 4093 AND 4095",
+    )
+    .await;
     let words = crate::error::wording(&failure).to_string();
     for expected in [
         "extensions",
@@ -528,12 +524,9 @@ async fn events_and_extrinsics_preserve_values() {
     )
     .await;
     assert_eq!(through_projection.num_rows(), 4);
-    let refused = match opened.prepare("SELECT count(*) FROM extrinsics", Vec::new(), false).await {
-        Ok(_) => panic!("the partial history has no body at block 1"),
-        Err(error) => crate::error::wording(&error).to_string(),
-    };
+    let error = tests::first_error(&opened, "SELECT count(*) FROM extrinsics").await;
     assert_eq!(
-        refused,
+        crate::error::wording(&error).to_string(),
         "extrinsics: no history is kept at block 1; `shukuzo status` names the history this store keeps"
     );
     // reason: the body's four extrinsics cross a batch of two. The whole-value scan emits

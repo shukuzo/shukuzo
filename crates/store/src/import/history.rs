@@ -49,6 +49,53 @@ pub struct History {
     charge: shukuzo_core::memory::Charge,
 }
 
+/// The suffix through the selected head with rows for this declared index.
+/// A refusal must not name a new start inside another gap.
+pub fn indexed_from(
+    view: &crate::ReadView,
+    head: &Finalized,
+    entry: &Entry,
+    occurrence: Occurrence,
+    start: u32,
+) -> Result<Option<u32>, StoreError> {
+    let last = head.header().number;
+    let latest = view.committed();
+    let facts = &latest.published;
+    let mut first = match occurrence.floor() {
+        index::identity::Floor::Bodies => start,
+        index::identity::Floor::State => start.max(facts.first_kept),
+    };
+    if occurrence == Occurrence::Keys {
+        first = first.max(keys_after(view.first_history_point()?));
+    }
+    let physical = occurrence.entry(entry)?;
+    let overlays = latest.sources.iter().flat_map(|(_, _, source)| source.overlays());
+    for block in overlays.take_while(|block| block.number() <= last) {
+        match block.occurrences().0.get(&physical) {
+            Some(index::Rows::Ready(_)) => {}
+            Some(index::Rows::Pending) => return Ok(None),
+            None => {
+                let Some(next) = block.number().checked_add(1) else { return Ok(None) };
+                first = first.max(next);
+            }
+        }
+    }
+    let kind = Kind::Storage(Storage::Changes(physical));
+    let public = latest.public_catalogue();
+    let mut through = last.min(facts.drained());
+    // Bound: each covering region removes its full interval from the remaining suffix.
+    while through >= first {
+        let Some((key, _)) = index::prepare::covered(&facts.catalogue, &kind, through)
+            .filter(|(key, _)| public.row(key).is_ok())
+        else {
+            return Ok(through.checked_add(1).filter(|next| *next <= last));
+        };
+        let Some(before) = key.1.checked_sub(1) else { break };
+        through = before;
+    }
+    Ok(if first <= last { Some(first) } else { None })
+}
+
 impl fmt::Debug for History {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("History").field("blocks", &self.blocks).finish_non_exhaustive()
@@ -122,15 +169,6 @@ impl Iterator for LookupRuns<'_> {
     }
 }
 
-/// An input whose physical source is selected by execution metadata in the captured publication.
-#[derive(Debug, Clone)]
-pub enum LookupSource {
-    /// The storage entry holding the runtime's events.
-    Events(RangeInclusive<u32>),
-    /// Potential signer indexes selected from the runtime's declared account type.
-    Signers(RangeInclusive<u32>),
-}
-
 /// The entries one input of a capture reads and the blocks it reads them at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requested {
@@ -181,14 +219,13 @@ pub(crate) fn capture(
     view: &crate::ReadView,
     head: &Finalized,
     inputs: &[Requested],
-    lookups: &[LookupSource],
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
 ) -> Result<History, StoreError> {
     let Some(Requested { entries: _, blocks: first }) = inputs.first() else {
         return Err(StoreError::InvalidRange);
     };
     let mut charge = crate::import::charge(budget, 0)?;
-    let capture = Capture { view, head, budget, lookups };
+    let capture = Capture { view, head, budget };
     let pinned = pin(&capture, inputs, first, &mut charge)?;
     finish(&capture, pinned, charge)
 }
@@ -202,7 +239,6 @@ struct Capture<'store> {
     head: &'store Finalized,
     /// The budget the capture charges, if any.
     budget: Option<&'store Arc<shukuzo_core::memory::Budget>>,
-    lookups: &'store [LookupSource],
 }
 
 /// What a capture holds once its first block is leased and its sources are bound.
@@ -224,20 +260,12 @@ fn pin(
     first: &RangeInclusive<u32>,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<Pinned, StoreError> {
-    let Capture { view, head, budget, lookups: _ } = *capture;
+    let Capture { view, head, budget } = *capture;
     let store = view.store();
     let published = view.committed();
     let mut selection = select(head, inputs, first, charge)?;
     let end = *selection.blocks.end();
-    lookup_inputs(capture, &mut selection, charge)?;
-    let mut file_charge = crate::import::charge(budget, 0)?;
-    let (mut inventory, mut from, mut physical) = availability::selection::files(
-        published,
-        &selection.entries,
-        &selection.blocks,
-        &mut file_charge,
-    )?;
-    let indices = index_inputs(view, from..=end, &mut selection.entries, charge)?;
+    let indices = index_inputs(view, selection.blocks.clone(), &mut selection.entries, charge)?;
     let mut scoped = Vec::new();
     let mut scoped_charge = crate::import::charge(budget, 0)?;
     if !indices.indexed.is_empty() {
@@ -245,22 +273,18 @@ fn pin(
             keep_input(&mut scoped, entry, &mut scoped_charge)?;
         }
         for logical in indices.indexed.keys() {
-            let keys = Occurrence::Keys.entry(logical)?;
-            keep_input(&mut scoped, &keys, &mut scoped_charge)?;
+            for occurrence in Occurrence::ALL {
+                keep_input(&mut scoped, &occurrence.entry(logical)?, &mut scoped_charge)?;
+            }
         }
-        drop((inventory, file_charge));
-        file_charge = crate::import::charge(budget, 0)?;
-        (inventory, from, physical) = availability::selection::files(
-            published,
-            &scoped,
-            &selection.blocks,
-            &mut file_charge,
-        )?;
     }
-    charge.absorb(file_charge);
     let Selection { entries, blocks: requested } = selection;
-    let blocks = from..=end;
     let names = if scoped.is_empty() { entries.as_slice() } else { scoped.as_slice() };
+    let mut file_charge = crate::import::charge(budget, 0)?;
+    let (inventory, from, physical) =
+        availability::selection::files(published, names, &requested, &mut file_charge)?;
+    charge.absorb(file_charge);
+    let blocks = from..=end;
     let sources = Arc::new(published.history(
         names,
         &(physical..=end),
@@ -278,43 +302,6 @@ fn pin(
         origin,
         indices,
     })
-}
-
-fn lookup_inputs(
-    capture: &Capture<'_>,
-    selection: &mut Selection,
-    charge: &mut shukuzo_core::memory::Charge,
-) -> Result<(), StoreError> {
-    let Capture { view, head, budget: _, lookups } = *capture;
-    if lookups.is_empty() {
-        return Ok(());
-    }
-    let first = *selection.blocks.start();
-    let last = *selection.blocks.end();
-    for lookup in lookups {
-        let range = match lookup {
-            LookupSource::Events(range) | LookupSource::Signers(range) => range,
-        };
-        let Some(blocks) = within(range.clone(), &(first..=last.min(head.header().number))) else {
-            continue;
-        };
-        let mut working = charge.split(0);
-        view.visit_runtimes(&blocks, &mut working, |run, _owner| {
-            let Ok(outcomes) = run.resolution else { return Ok(true) };
-            let entry = match lookup {
-                LookupSource::Events(_) => outcomes.event(),
-                LookupSource::Signers(_) => outcomes
-                    .signer()
-                    .map(|_| Entry::Index(shukuzo_core::schema::declaration::account_path())),
-            };
-            if let Some(entry) = entry {
-                keep_input(&mut selection.entries, &entry, charge)?;
-            }
-            Ok(true)
-        })?;
-    }
-    selection.blocks = first.saturating_sub(1)..=last;
-    Ok(())
 }
 
 fn index_inputs(
@@ -440,7 +427,7 @@ fn finish(
     pinned: Pinned,
     charge: shukuzo_core::memory::Charge,
 ) -> Result<History, StoreError> {
-    let Capture { view, head, budget, lookups: _ } = *capture;
+    let Capture { view, head, budget } = *capture;
     let store = view.store();
     let published = view.committed();
     let Pinned { entries, blocks, asked, sources, inventory, hold, origin, indices } = pinned;
@@ -489,6 +476,10 @@ impl History {
 
     pub(crate) fn core(&self) -> &Arc<crate::store::Core> {
         &self.core
+    }
+
+    pub(crate) fn sources(&self) -> &crate::store::Committed {
+        &self.sources
     }
 
     /// Block reads share this capture's logical body availability and revisions.
@@ -699,54 +690,6 @@ impl History {
         LookupRuns { ranges, blocks }
     }
 
-    /// The suffix through the selected head with rows for this declared index.
-    /// A refusal must not name a new start inside another gap.
-    pub fn indexed_from(
-        &self,
-        entry: &Entry,
-        occurrence: Occurrence,
-        start: u32,
-    ) -> Result<Option<u32>, StoreError> {
-        let last = self.head.header().number;
-        let latest = self.core.published.load();
-        let facts = &latest.published;
-        let mut first = match occurrence.floor() {
-            index::identity::Floor::Bodies => start,
-            index::identity::Floor::State => start.max(facts.first_kept),
-        };
-        if occurrence == Occurrence::Keys
-            && let Some(history) = self.first
-        {
-            first = first.max(keys_after(history));
-        }
-        let physical = occurrence.entry(entry)?;
-        let overlays = latest.sources.iter().flat_map(|(_, _, source)| source.overlays());
-        for block in overlays.take_while(|block| block.number() <= last) {
-            match block.occurrences().0.get(&physical) {
-                Some(index::Rows::Ready(_)) => {}
-                Some(index::Rows::Pending) => return Ok(None),
-                None => {
-                    let Some(next) = block.number().checked_add(1) else { return Ok(None) };
-                    first = first.max(next);
-                }
-            }
-        }
-        let kind = Kind::Storage(Storage::Changes(physical));
-        let public = latest.public_catalogue();
-        let mut through = last.min(facts.drained());
-        // Bound: each covering region removes its full interval from the remaining suffix.
-        while through >= first {
-            let Some((key, _)) = index::prepare::covered(&facts.catalogue, &kind, through)
-                .filter(|(key, _)| public.row(key).is_ok())
-            else {
-                return Ok(through.checked_add(1).filter(|next| *next <= last));
-            };
-            let Some(before) = key.1.checked_sub(1) else { break };
-            through = before;
-        }
-        Ok(if first <= last { Some(first) } else { None })
-    }
-
     pub(crate) fn lookup_items(
         &self,
         entry: &Entry,
@@ -949,15 +892,9 @@ impl History {
         Ok(())
     }
 
-    /// Refuses `block`, the first block a client's read serves, below the first state the
-    /// capture's publication keeps: a read serves no block there, whatever bodies it holds.
-    pub fn kept_from(&self, block: u32) -> Result<(), StoreError> {
-        self.sources.published.kept_from(block)
-    }
-
     /// The blocks of `blocks` at which the capture keeps `entry`, ascending and disjoint:
-    /// for a storage entry or an index those whose state the store keeps, for bodies those the
-    /// capture holds them at.
+    /// for a storage entry or an index those whose state the store keeps, for bodies those a
+    /// read serves.
     pub fn kept(
         &self,
         entry: &Entry,
@@ -970,7 +907,8 @@ impl History {
                 .map(|part| part.map(|part| part.blocks))
                 .collect();
         }
-        let held = (*blocks.start()).max(*self.blocks.start())..=*blocks.end();
+        let first = (*blocks.start()).max(*self.blocks.start());
+        let held = self.sources.published.served_from(first)..=*blocks.end();
         if held.is_empty() {
             return Ok(Vec::new());
         }
@@ -1308,7 +1246,7 @@ impl History {
         blocks: RangeInclusive<u32>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<Rows, StoreError> {
-        self.kept_from(*blocks.start())?;
+        self.sources.published.kept_from(*blocks.start())?;
         let requested = BTreeSet::from([Entry::Extrinsics]);
         let rows = self.windowed(&requested, blocks, &requested, budget)?;
         availability::require(&rows, &requested)?;

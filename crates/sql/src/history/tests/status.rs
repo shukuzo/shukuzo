@@ -385,14 +385,8 @@ async fn empty_history_preserves_status_inputs() {
         )
         .await
         .unwrap();
-    let selected = crate::history::capture_sources(
-        &statement.captured(),
-        &entry,
-        4093..=4095,
-        4093,
-        crate::history::InputHistory::All,
-    )
-    .unwrap();
+    let selected =
+        crate::history::capture_sources(&statement.captured(), &entry, 4093..=4095, 4093).unwrap();
     assert!(selected.files.is_empty());
     assert!(selected.open.is_none());
     let expected = serde_json::json!({

@@ -1630,18 +1630,24 @@ fn lookup_rows(
         )
         .unwrap();
     let budget = crate::budget();
-    let prepared = store
+    let (prepared, refusal) = store
         .prepare_lookup(
             Arc::new(history),
             index(),
             Occurrence::Keys,
-            blocks.clone(),
+            blocks,
+            shukuzo_store::import::Direction::Forward,
             &budget,
-            &|| true,
         )
         .unwrap();
-    let (mut rows, _) =
-        lookup_candidates(&prepared, blocks, prefix, usize::MAX, &mut budget.charge(0).unwrap());
+    assert!(refusal.is_none(), "{refusal:?}");
+    let (mut rows, _) = lookup_candidates(
+        &prepared,
+        prepared.blocks(),
+        prefix,
+        usize::MAX,
+        &mut budget.charge(0).unwrap(),
+    );
     rows.sort_unstable_by(|left, right| (left.key(), left.block).cmp(&(right.key(), right.block)));
     rows
 }
@@ -1688,9 +1694,15 @@ fn prepare_kind(
         }],
         None,
     )?;
-    store
-        .prepare_lookup(Arc::new(history), index(), occurrence, blocks, &crate::budget(), &|| true)
-        .map(drop)
+    let (_, refusal) = store.prepare_lookup(
+        Arc::new(history),
+        index(),
+        occurrence,
+        blocks,
+        shukuzo_store::import::Direction::Forward,
+        &crate::budget(),
+    )?;
+    refusal.map(Err).unwrap_or(Ok(()))
 }
 
 const ALICE: [u8; 32] = [3; 32];
@@ -1930,8 +1942,8 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
             index(),
             Occurrence::Keys,
             blocks.clone(),
+            shukuzo_store::import::Direction::Forward,
             &small,
-            &|| true,
         ) {
             Ok(_) => panic!("Index construction must receive its own bounded resource"),
             Err(error) => error,
@@ -1941,36 +1953,21 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
             store.pin(&kind, *blocks.start()),
             Err(ref error) if error.kind() == ErrorKind::Unavailable
         );
-        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
-        let error = match store.prepare_lookup(
-            Arc::clone(&history),
-            index(),
-            Occurrence::Keys,
-            blocks.clone(),
-            &budget,
-            &|| false,
-        ) {
-            Ok(_) => panic!("cancelled Index preparation must not publish coverage"),
-            Err(error) => error,
-        };
-        assert_eq!(error.kind(), ErrorKind::Request);
-        assert_matches!(
-            store.pin(&kind, *blocks.start()),
-            Err(ref error) if error.kind() == ErrorKind::Unavailable
-        );
         let lookup = Arc::new(
             shukuzo_core::memory::Budget::try_new(shukuzo_store::import::BATCH_BYTES / 2).unwrap(),
         );
-        let complete = store
+        let (complete, refusal) = store
             .prepare_lookup(
                 Arc::clone(&history),
                 index(),
                 Occurrence::Keys,
                 blocks.clone(),
+                shukuzo_store::import::Direction::Forward,
                 &lookup,
-                &|| true,
             )
             .expect("open blocks prepare within a lookup's own budget");
+        assert!(refusal.is_none(), "{refusal:?}");
+        assert_eq!(complete.blocks(), blocks);
         let mut charge = lookup.charge(0).unwrap();
         let (mut rows, bytes) =
             lookup_candidates(&complete, blocks.clone(), &[], usize::MAX, &mut charge);
@@ -2098,9 +2095,18 @@ fn overlapping_event_index_preparations_survive_reopen() {
     };
     let budget = crate::budget();
     let prepare = |store: &Arc<Store>, captured, blocks| {
-        store
-            .prepare_lookup(captured, index(), Occurrence::Events, blocks, &budget, &|| true)
-            .unwrap()
+        let (index, refusal) = store
+            .prepare_lookup(
+                captured,
+                index(),
+                Occurrence::Events,
+                blocks,
+                shukuzo_store::import::Direction::Forward,
+                &budget,
+            )
+            .unwrap();
+        assert!(refusal.is_none(), "{refusal:?}");
+        index
     };
     let read = |store: &Arc<Store>| {
         let complete = prepare(store, capture(store), 12..=15);

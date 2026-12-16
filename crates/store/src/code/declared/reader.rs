@@ -118,15 +118,9 @@ impl Resolved {
 
     /// The event source's record, its unique direct event member, and that member's field index.
     pub fn event_record(&self) -> Result<EventRecord<'_>, StoreError> {
-        let Definition::Storage { entry, prefix: _ } = self.definition.as_ref() else {
-            return Err(StoreError::UnsupportedEventShape);
-        };
-        let (tree, mut direct) = crate::schema::events::members(&entry.root.value)
-            .ok_or(StoreError::UnsupportedEventShape)?;
-        let (Some((position, event)), None) = (direct.next(), direct.next()) else {
-            return Err(StoreError::UnsupportedEventShape);
-        };
-        Ok(EventRecord { record: self.bind(tree, &entry.definitions)?, event, position })
+        let mut record = EventRecord::of(&self.definition)?;
+        record.record = self.bind(record.record.tree, record.record.definitions)?;
+        Ok(record)
     }
 
     /// Which outer event pallet indices wrap a pallet event enum.
@@ -150,6 +144,22 @@ pub struct EventRecord<'tree> {
     pub event: &'tree Tree,
     /// The member's position in the record.
     pub position: usize,
+}
+
+impl<'tree> EventRecord<'tree> {
+    /// The event record's own shape, before binding any outer declarations.
+    pub fn of(definition: &'tree Definition) -> Result<Self, StoreError> {
+        let Definition::Storage { entry, prefix: _ } = definition else {
+            return Err(StoreError::UnsupportedEventShape);
+        };
+        let (tree, mut direct) = crate::schema::events::members(&entry.root.value)
+            .ok_or(StoreError::UnsupportedEventShape)?;
+        let (Some((position, event)), None) = (direct.next(), direct.next()) else {
+            return Err(StoreError::UnsupportedEventShape);
+        };
+        let record = Binding { tree, definitions: &entry.definitions, outer: [None, None] };
+        Ok(Self { record, event, position })
+    }
 }
 
 /// A former prefix of this name, still present in storage after the declaration changed.
@@ -188,11 +198,73 @@ fn retained(
     Ok(held)
 }
 
-struct Row {
+/// A name's own change point. Outer declarations belong to the runtime that reads the value.
+#[derive(Debug)]
+pub struct Row {
     state: u32,
     definition: Result<Option<Arc<Definition>>, Arc<Unread>>,
     references: References,
     retained: Vec<[u8; code::HASH_BYTES]>,
+}
+
+impl Row {
+    /// The first source state of this change.
+    pub const fn state(&self) -> u32 {
+        self.state
+    }
+
+    /// The name's declaration, absence or reason it could not be read.
+    pub const fn definition(&self) -> &Result<Option<Arc<Definition>>, Arc<Unread>> {
+        &self.definition
+    }
+
+    /// The event entry and signer path in a sources row.
+    pub fn sources(&self) -> (Option<&StorageName>, Option<&str>) {
+        match &self.definition {
+            Ok(Some(definition)) => {
+                let Definition::Sources { event, signer } = definition.as_ref() else {
+                    unreachable!("a sources row declares the event entry and signer path")
+                };
+                (event.as_ref(), signer.as_deref())
+            }
+            Ok(None) => (None, None),
+            Err(_) => unreachable!("a missing or unreadable runtime clears its sources"),
+        }
+    }
+
+    /// Binds this change's symbolic references inside the runtime executing `block`.
+    pub fn bind(
+        &self,
+        view: &ReadView,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<(RangeInclusive<u32>, Held), StoreError> {
+        let read = &view.committed().read;
+        let (head, _) = view.head().ok_or(StoreError::MissingHead)?;
+        let mut selected = None;
+        visit(read, &(block..=block), head, |blocks, runtime| {
+            selected = Some((blocks, runtime));
+            Ok(false)
+        })?;
+        let (blocks, runtime) = selected.ok_or(StoreError::MissingHistory { block })?;
+        let Runtime::Read(code) = runtime else {
+            return Ok((blocks, Held::Untyped(runtime.code())));
+        };
+        let table = read.open_table(code::declared::DECLARATIONS)?;
+        let mut input = Input::Recorded { table: &table, state: code::state(block).0 };
+        let mut scratch = charge.split(0);
+        let resolved = input.resolve(self, &mut OuterCache::default(), &mut scratch)?;
+        charge.absorb(scratch);
+        Ok((
+            blocks,
+            Held::Typed { declared: resolved.map(|bound| (bound, code)), retained: Vec::new() },
+        ))
+    }
+
+    /// Earlier physical prefixes which still hold rows for the name.
+    pub fn retained(&self) -> &[[u8; code::HASH_BYTES]] {
+        &self.retained
+    }
 }
 
 fn at(rows: &[Row], state: u32) -> Option<&Row> {
@@ -210,7 +282,7 @@ fn readable(
         return Ok(Some(states.clone()));
     }
     let mut first = None;
-    for selection in code::declared::selections(table, *states.end())?.rev() {
+    for selection in code::declared::selections(table, states.clone())?.rev() {
         let (state, runtime) = selection?;
         if matches!(runtime, Runtime::Read(_)) {
             first = Some(state.max(start)..=*states.end());
@@ -222,7 +294,7 @@ fn readable(
     Ok(first)
 }
 
-fn steps(
+pub(crate) fn steps(
     table: &DeclarationsTable,
     kind: Kind,
     pallet: &str,
@@ -412,8 +484,8 @@ pub(crate) fn read(
     }
     let mut rows = Vec::new();
     // Name, family and retained-prefix steps are all written at selection boundaries.
-    let mut selected = code::declared::selections(table, *states.end())?.peekable();
-    if !matches!(selected.peek(), Some(Ok((0, _)))) {
+    let mut selected = code::declared::selections(table, states.clone())?.peekable();
+    if !matches!(selected.peek(), Some(Ok((state, _))) if state <= states.start()) {
         history::push(&mut rows, (0, Held::Untyped(None)), charge)?;
     }
     for selection in selected {
@@ -665,10 +737,19 @@ impl Input<'_> {
     ) -> Result<Option<Resolved>, StoreError> {
         let row = self.load(kind, pallet, member, charge)?;
         let Some(row) = row else { return Ok(None) };
-        let definition = match row.definition {
-            Err(reason) => return Err(StoreError::UnreadDeclaration(Box::new((*reason).clone()))),
+        self.resolve(&row, outers, charge)
+    }
+
+    fn resolve(
+        &mut self,
+        row: &Row,
+        outers: &mut OuterCache,
+        charge: &mut Charge,
+    ) -> Result<Option<Resolved>, StoreError> {
+        let definition = match &row.definition {
+            Err(reason) => return Err(StoreError::UnreadDeclaration(Box::new((**reason).clone()))),
             Ok(None) => return Ok(None),
-            Ok(Some(held)) => held,
+            Ok(Some(held)) => Arc::clone(held),
         };
         let outer =
             dependencies(row.references, |outer_kind| outers.load(self, outer_kind, charge))?;
@@ -700,7 +781,7 @@ pub(crate) fn storage_at(
     name: &StorageName,
     charge: &mut Charge,
 ) -> Result<Resolved, StoreError> {
-    let selected = code::declared::selections(table, state)?.next_back().transpose()?;
+    let selected = code::declared::selections(table, 0..=state)?.next_back().transpose()?;
     let Some((_, Runtime::Read(_))) = selected else { return Err(StoreError::RecordMismatch) };
     let mut input = Input::Recorded { table, state };
     let mut kept = charge.split(0);
@@ -963,7 +1044,9 @@ pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, Store
     let table = read.open_table(code::declared::DECLARATIONS)?;
     let mut current = Runtime::Missing;
     let mut first = 0;
-    for selection in code::declared::selections(&table, code::state(head).0)? {
+    for selection in
+        code::declared::selections(&table, code::state(*blocks.start()).0..=code::state(head).0)?
+    {
         let (state, runtime) = selection?;
         if state != 0 {
             if state >= *blocks.start() && !emit(first..=state, current)? {
@@ -1014,7 +1097,7 @@ pub(crate) fn post_state_runtime(
     let table = read.open_table(code::declared::DECLARATIONS)?;
     let mut current: Option<(u32, Runtime)> = None;
     let mut end = head;
-    for selection in code::declared::selections(&table, head)? {
+    for selection in code::declared::selections(&table, block..=head)? {
         let (state, runtime) = selection?;
         if state <= block {
             current = Some((state, runtime));
@@ -1298,7 +1381,7 @@ pub(crate) fn errors_at(
     let mut valid_from = 0;
     let mut valid_until = head;
     let mut active = None;
-    for row in code::declared::selections(table, head)? {
+    for row in code::declared::selections(table, state..=head)? {
         let (at, runtime) = row?;
         if at <= state {
             valid_from = at;

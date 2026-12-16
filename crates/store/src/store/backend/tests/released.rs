@@ -895,16 +895,17 @@ fn check_typed_lookup(
         history.lookup_metadata(store, outside..=outside),
         Err(crate::StoreError::MissingHistory { block }) if block == last + 1
     ));
-    let prepared = store
+    let (prepared, refusal) = store
         .prepare_lookup(
             Arc::clone(history),
             index.clone(),
             Occurrence::Keys,
             blocks.clone(),
+            crate::import::Direction::Forward,
             budget,
-            &|| true,
         )
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     let mut membership = Vec::new();
     let mut charge = budget.charge(0).unwrap();
     for row in

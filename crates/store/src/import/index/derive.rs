@@ -65,7 +65,7 @@ fn supported<T>(result: Result<T, StoreError>) -> Result<Option<T>, StoreError> 
 impl Schema {
     fn at(write: &redb::WriteTransaction, state: u32) -> Result<(u32, Self), StoreError> {
         let declarations = write.open_table(declared::DECLARATIONS)?;
-        let selected = declared::selections(&declarations, state)?.next_back().transpose()?;
+        let selected = declared::selections(&declarations, 0..=state)?.next_back().transpose()?;
         let Some((from, Runtime::Read(hash))) = selected else {
             return Ok((state, Self::default()));
         };

@@ -272,7 +272,7 @@ impl Scan {
             return None;
         }
         let range = self.source.selected(self.source.limit)?;
-        Some(session::execution::blocks(&range, None))
+        Some(session::execution::blocks(&range))
     }
 }
 

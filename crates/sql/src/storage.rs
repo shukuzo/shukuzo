@@ -124,8 +124,12 @@ impl KeyPart {
         }
         let name = format!("key_{root}");
         let tree = declared.storage().keys.get(root).expect("each reversible hasher has a key");
-        let mut native = schema::alignment::Shape::bound(&name, &declared.binding(tree)?, charge)
-            .map_err(error::external("storage key declaration"))?;
+        let mut native = schema::alignment::Shape::bound(
+            &name,
+            &shukuzo_core::decode::program::declared::Binding::from(tree),
+            charge,
+        )
+        .map_err(error::external("storage key declaration"))?;
         let (field, owner) =
             native.argument().map_err(error::external("storage key declaration"))?;
         let values = if value.data_type().is_nested() {
@@ -237,8 +241,7 @@ impl KeyPart {
     }
 }
 
-/// The columns of `name` over `from_range` (filtered to `blocks`), typed by folding backwards from
-/// `*from_range.end()` and refusing if `blocks` crosses an incompatible change.
+/// The columns of a changes scan and its first incompatible declaration.
 pub(crate) fn align(
     statement: &Statement,
     name: &TableReference,
@@ -247,15 +250,13 @@ pub(crate) fn align(
     chain: &[Arc<Declaration>],
     projection: &Projection,
 ) -> Result<Arc<Aligned>> {
-    Ok(Arc::new(alignment::columns(
-        Some(statement),
-        name,
-        *from_range.end(),
-        Some(blocks),
-        from_range,
-        chain,
-        projection,
-    )?))
+    let mut aligned = alignment::columns(Some(statement), name, from_range, chain, projection)?;
+    let mut charge = statement.declaration_charge()?;
+    let gap = Rows::gap(&statement.view, blocks, &mut charge)?;
+    if let Some(span) = gap {
+        aligned.unread(name, span);
+    }
+    Ok(Arc::new(aligned))
 }
 
 /// The columns of a read of `name` at `block`, folding backwards through `block`.
@@ -266,15 +267,7 @@ pub(crate) fn point_shape(
     block: u32,
 ) -> Result<Arc<Aligned>> {
     let span = block..=block;
-    let columns = alignment::columns(
-        statement,
-        name,
-        block,
-        Some(&span),
-        &span,
-        chain,
-        &Projection::default(),
-    )?;
+    let columns = alignment::columns(statement, name, &span, chain, &Projection::default())?;
     Ok(Arc::new(columns))
 }
 
@@ -286,8 +279,7 @@ pub(crate) fn chain_shape(
     chain: &[Arc<Declaration>],
 ) -> Result<Arc<Aligned>> {
     let blocks = 0..=last;
-    let aligned =
-        alignment::columns(statement, name, last, None, &blocks, chain, &Projection::default())?;
+    let aligned = alignment::columns(statement, name, &blocks, chain, &Projection::default())?;
     Ok(Arc::new(aligned))
 }
 

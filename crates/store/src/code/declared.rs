@@ -19,7 +19,7 @@ pub use definition::{Arm, Constant, Definition, Domain, Hashers, Method, Storage
 use parity_scale_codec::{Decode, Encode};
 pub use reader::{
     DefinitionRun, Definitions, ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, EventRecord,
-    Resolved, Retained, UnreadError, ValueUse,
+    Resolved, Retained, Row, UnreadError, ValueUse,
 };
 use redb::{ReadableTable as _, TableDefinition, WriteTransaction};
 pub use shukuzo_core::extrinsic::Envelope;
@@ -99,6 +99,9 @@ pub enum Kind {
     OuterEvent,
     /// The reversible storage key sources and all declarations at one path.
     Index,
+    /// Every readable runtime declares the pair of optional event entry and signer path.
+    /// A gap in this timeline marks missing or unreadable metadata.
+    Sources,
 }
 
 impl Kind {
@@ -115,6 +118,7 @@ impl Kind {
             Self::OuterCall => 8,
             Self::OuterEvent => 9,
             Self::Index => 10,
+            Self::Sources => 11,
         }
     }
 
@@ -131,6 +135,7 @@ impl Kind {
             8 => Ok(Self::OuterCall),
             9 => Ok(Self::OuterEvent),
             10 => Ok(Self::Index),
+            11 => Ok(Self::Sources),
             _ => Err(StoreError::RecordMismatch),
         }
     }
@@ -268,9 +273,12 @@ pub struct Run {
 
 /// The code selected from a state, including a code whose metadata cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub(crate) enum Runtime {
+pub enum Runtime {
+    /// Code with readable metadata.
     Read([u8; code::HASH_BYTES]),
+    /// Code whose metadata could not be read.
     Unread([u8; code::HASH_BYTES]),
+    /// No code is recorded for the state.
     Missing,
 }
 
@@ -407,6 +415,8 @@ impl History {
         if let Some(next) = next {
             let resumed = in_force(&self.selected, next).cloned().unwrap_or(Runtime::Missing);
             let _ = self.selected.insert(next, resumed);
+            // A newly inserted source must end even when the next runtime is unreadable.
+            let _ = self.names.entry(Name::new(Kind::Sources, "", "")).or_default();
             for (&at, selected) in self.selected.range(next..) {
                 if matches!(selected, Runtime::Read(_)) {
                     after = Some(at);
@@ -415,34 +425,37 @@ impl History {
             }
         }
         self.selected.retain(|at, _| *at < first || next.is_some_and(|end| *at >= end));
-        for steps in self.names.values_mut() {
-            if let Some(at) = after {
+        for (name, steps) in &mut self.names {
+            let resume = if name.kind == Kind::Sources { next } else { after };
+            if let Some(at) = resume {
                 let resumed = in_force(steps, at).cloned().unwrap_or(None);
                 let _ = steps.insert(at, resumed);
             }
-            steps.retain(|at, _| *at < first || after.is_some_and(|end| *at >= end));
+            steps.retain(|at, _| *at < first || resume.is_some_and(|end| *at >= end));
         }
         after
     }
 
     fn select(&mut self, at: u32, admission: Admission, after: Option<u32>) {
         let Admission { runtime, names } = admission;
-        if matches!(runtime, Runtime::Read(_)) {
-            for (name, steps) in &mut self.names {
-                if !names.contains_key(name) && in_force(steps, at).is_some_and(Option::is_some) {
-                    let _ = steps.insert(at, None);
-                }
+        for (name, steps) in &mut self.names {
+            let known = matches!(runtime, Runtime::Read(_)) || name.kind == Kind::Sources;
+            if known
+                && !names.contains_key(name)
+                && in_force(steps, at).is_some_and(Option::is_some)
+            {
+                let _ = steps.insert(at, None);
             }
-            for (name, declaration) in names {
-                let steps = self.names.entry(name).or_default();
-                if in_force(steps, at).and_then(Option::as_deref) == Some(&declaration) {
-                    continue;
-                }
-                if let Some(end) = after {
-                    let _ = steps.entry(end).or_insert(None);
-                }
-                let _ = steps.insert(at, Some(Arc::new(declaration)));
+        }
+        for (name, declaration) in names {
+            let steps = self.names.entry(name).or_default();
+            if in_force(steps, at).and_then(Option::as_deref) == Some(&declaration) {
+                continue;
             }
+            if let Some(end) = after {
+                let _ = steps.entry(end).or_insert(None);
+            }
+            let _ = steps.insert(at, Some(Arc::new(declaration)));
         }
         let _ = self.selected.insert(at, runtime);
     }
@@ -472,7 +485,8 @@ impl History {
                 | Kind::View
                 | Kind::OuterCall
                 | Kind::OuterEvent
-                | Kind::Index => Vec::new(),
+                | Kind::Index
+                | Kind::Sources => Vec::new(),
             };
             let changes: BTreeSet<u32> = steps
                 .keys()
@@ -626,7 +640,7 @@ pub(crate) fn names<
     let mut names = BTreeMap::<String, BTreeSet<String>>::new();
     // Missing and unread runtimes leave the preceding name steps in place.
     let mut from = None;
-    for selection in selections(table, *states.end())?.rev() {
+    for selection in selections(table, states.clone())?.rev() {
         let (state, runtime) = selection?;
         if matches!(runtime, Runtime::Read(_)) {
             from = Some(state.max(*states.start()));
@@ -678,10 +692,19 @@ pub(crate) fn selections<
     R: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
 >(
     table: &R,
-    through: u32,
+    states: core::ops::RangeInclusive<u32>,
 ) -> Result<impl DoubleEndedIterator<Item = Result<(u32, Runtime), StoreError>>, StoreError> {
     let runtime = (Kind::Storage.tag(), "");
-    Ok(table.range((runtime, ("", 0))..=(runtime, ("", through)))?.map(selection))
+    let (first, last) = states.into_inner();
+    let start = if first != 0
+        && let Some((previous, _)) =
+            table.range((runtime, ("", 0))..=(runtime, ("", first)))?.next_back().transpose()?
+    {
+        previous.value().1.1
+    } else {
+        first
+    };
+    Ok(table.range((runtime, ("", start))..=(runtime, ("", last)))?.map(selection))
 }
 
 /// An uninterrupted interval executed by one code, even if its metadata is unreadable.
@@ -707,7 +730,7 @@ pub fn executed_codes(
         let source = run.value.ok_or(StoreError::MissingCode { block })?;
         let hash = if source.replacement_possible() {
             let table = view.committed().read.open_table(DECLARATIONS)?;
-            let (_, runtime) = selections(&table, source.state)?
+            let (_, runtime) = selections(&table, 0..=source.state)?
                 .next_back()
                 .transpose()?
                 .ok_or(StoreError::MissingCode { block })?;

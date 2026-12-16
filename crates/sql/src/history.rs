@@ -38,7 +38,7 @@ use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::limits::Depth;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::History;
+use shukuzo_store::import::{Direction, History};
 use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::error::{self, SqlError};
@@ -62,6 +62,7 @@ pub(crate) fn changes(
     blocks: RangeInclusive<u32>,
     keys: &[(usize, ScalarValue)],
     aligned: &Arc<crate::storage::Aligned>,
+    selected: &Arc<crate::storage::Declaration>,
 ) -> Result<ViewTable> {
     let captured = statement.captured();
     let mut entries = BTreeSet::new();
@@ -72,9 +73,25 @@ pub(crate) fn changes(
         leading.push(value.clone());
     }
     let leading = Arc::<[ScalarValue]>::from(leading);
+    let first = aligned.first().unwrap_or(0);
+    if *blocks.start() < first {
+        reads.push(Input {
+            typed: Some(point_typed(Arc::clone(selected), Some(Arc::clone(aligned)))),
+            read: Read::File {
+                view: Arc::clone(&captured),
+                kind: file::Storage::Changes(selected.entry.clone()),
+                blocks: *blocks.start()..=(*blocks.end()).min(first - 1),
+                allocation: None,
+            },
+        });
+    }
     for crate::storage::Run { span, declared, removed } in runs {
         let entry = &declared.entry;
         let _ = entries.insert(entry.clone());
+        let span = (*span.start()).max(first)..=*span.end();
+        if span.is_empty() {
+            continue;
+        }
         let lookup =
             crate::storage::lookup(statement, &declared, keys, crate::storage::KeyScope::Prefix)?;
         let prefix = match lookup {
@@ -98,22 +115,17 @@ pub(crate) fn changes(
         } else {
             vec![span.clone()]
         };
-        let relation = Relation::Changes {
-            aligned: Arc::clone(aligned),
+        let typed = Arc::new(Typed {
+            declared: Declared::Storage(Arc::clone(&declared)),
             prefix,
             keys: Arc::clone(&leading),
+            aligned: Some(Arc::clone(aligned)),
             removed,
-        };
-        let typed = typed(&relation, Some(Arc::clone(&declared)))?;
+        });
         for part in sub_spans {
-            let Inputs { files, open, allocation } = capture_sources(
-                &captured,
-                entry,
-                part.clone(),
-                *part.start(),
-                relation.input_history(),
-            )?;
-            reads.extend(inputs(&captured, entry, &part, typed.as_ref(), files, open, &allocation));
+            let Inputs { files, open, allocation } =
+                capture_sources(&captured, entry, part.clone(), *part.start())?;
+            reads.extend(inputs(&captured, entry, &part, Some(&typed), files, open, &allocation));
         }
     }
     // Each run's rows decode under its own declaration; one scan reads them all.
@@ -146,50 +158,94 @@ pub(crate) fn as_of_pairs(
     Ok(rows)
 }
 
+/// With a fetch, bind one file up to the first gap. Otherwise bind the entire input.
+pub(crate) fn capture(
+    view: &ReadView,
+    head: &Finalized,
+    entry: &Entry,
+    blocks: &RangeInclusive<u32>,
+    fetch: Option<Direction>,
+    budget: Option<&Arc<Budget>>,
+) -> Result<(History, RangeInclusive<u32>)> {
+    let width = view.store().chain().blocks_per_file();
+    let (first, last) = (*blocks.start(), *blocks.end());
+    let span = match fetch {
+        Some(Direction::Forward) => {
+            first..=last.min((first / width * width).saturating_add(width - 1))
+        }
+        Some(Direction::Reverse) => first.max(last / width * width)..=last,
+        None => blocks.clone(),
+    };
+    let request = shukuzo_store::import::Requested {
+        entries: BTreeSet::from([entry.clone()]),
+        blocks: span.clone(),
+    };
+    let history = view.history(head, &[request], budget).map_err(error::external("tables"))?;
+    let name = if *entry == Entry::Extrinsics { "extrinsics" } else { "events" };
+    let span = extent(&history, entry, span, fetch).map_err(error::external(name))?;
+    Ok((history, span))
+}
+
+/// Stop before a gap a fetch might never reach. At the gap the store checks the next block alone.
+pub(crate) fn extent(
+    captured: &History,
+    entry: &Entry,
+    span: RangeInclusive<u32>,
+    fetch: Option<Direction>,
+) -> Result<RangeInclusive<u32>, StoreError> {
+    let Some(direction) = fetch else { return Ok(span) };
+    let block = match direction {
+        Direction::Forward => *span.start(),
+        Direction::Reverse => *span.end(),
+    };
+    let kept = captured.kept(entry, span)?;
+    Ok(kept.into_iter().find(|part| part.contains(&block)).unwrap_or(block..=block))
+}
+
+pub(crate) fn after(
+    blocks: &RangeInclusive<u32>,
+    span: &RangeInclusive<u32>,
+    direction: Direction,
+) -> Option<RangeInclusive<u32>> {
+    if blocks == span {
+        return None;
+    }
+    Some(match direction {
+        Direction::Forward => *span.end() + 1..=*blocks.end(),
+        Direction::Reverse => *blocks.start()..=*span.start() - 1,
+    })
+}
+
 pub(crate) enum Relation {
     /// The stable block and ordinal fields, which need no typed body declaration.
     BodyPositions,
+    Calls {
+        schema: SchemaRef,
+        name: datafusion::common::TableReference,
+    },
     /// The envelope members requested by a body statement, aligned across its code runs.
     AlignedBodies {
         aligned: Arc<crate::storage::Aligned>,
         source: crate::storage::BodySource,
         calls: Option<Arc<crate::calls::Read>>,
     },
-    /// Committed whole-item writes, optionally for one encoded suffix.
-    Changes {
-        aligned: Arc<crate::storage::Aligned>,
-        prefix: Vec<u8>,
-        keys: Arc<[ScalarValue]>,
-        removed: Option<Arc<str>>,
-    },
 }
 
 impl Relation {
     fn fields(&self) -> SchemaRef {
         let base = match self {
+            Self::Calls { schema, name: _ } => return Arc::clone(schema),
             Self::BodyPositions => table::body_fields(&shukuzo_store::schema::extrinsics(
                 &arrow::datatypes::Field::new("value", DataType::Binary, true),
             )),
             Self::AlignedBodies { aligned, source: _, calls: None } => {
                 table::body_fields(&aligned.fields())
             }
-            Self::Changes { aligned, prefix: _, keys: _, removed: _ }
-            | Self::AlignedBodies { aligned, source: _, calls: Some(_) } => {
+            Self::AlignedBodies { aligned, source: _, calls: Some(_) } => {
                 table::views(&aligned.fields())
             }
         };
         if base.index_of("block").is_ok() { block::time::fields(&base) } else { base }
-    }
-
-    /// The versions a read of this relation captures: the writes for committed changes, every
-    /// version otherwise.
-    const fn input_history(&self) -> InputHistory {
-        match self {
-            Self::Changes { aligned: _, prefix: _, keys: _, removed: _ } => InputHistory::Writes,
-            Self::BodyPositions | Self::AlignedBodies { aligned: _, source: _, calls: _ } => {
-                InputHistory::All
-            }
-        }
     }
 }
 
@@ -303,70 +359,42 @@ fn entry_prefix(entry: &Entry) -> Vec<u8> {
     }
 }
 
-/// Reads `entry` over `blocks` from block `from`. `postings` divides the blocks into runs of a
-/// signer's extrinsics, each read through its postings where it has them and from its bodies
-/// where it has none; without runs the blocks are read as one.
-struct ScanRange<'entry> {
-    entry: &'entry Entry,
-    blocks: RangeInclusive<u32>,
-    from: u32,
-    schema: SchemaRef,
-    input_history: InputHistory,
-}
-
+/// Reads bodies directly or through the signer's postings where its index is declared.
 pub(crate) fn read(
     statement: &Statement,
-    entry: &Entry,
     blocks: RangeInclusive<u32>,
-    from: u32,
     relation: &Relation,
-    point: Option<Arc<crate::storage::Declaration>>,
-    postings: Vec<(RangeInclusive<u32>, Option<crate::lookup::Prepared>)>,
-) -> Result<(RangeInclusive<u32>, LogicalPlan)> {
-    let range = ScanRange {
-        entry,
-        blocks,
-        from,
-        schema: relation.fields(),
-        input_history: relation.input_history(),
-    };
-    read_with_typed(statement, range, postings, |_| typed(relation, point))
-}
-
-fn read_with_typed<F: FnOnce(&RangeInclusive<u32>) -> Result<Option<Arc<Typed>>>>(
-    statement: &Statement,
-    range: ScanRange<'_>,
-    postings: Vec<(RangeInclusive<u32>, Option<crate::lookup::Prepared>)>,
-    resolve_typed: F,
-) -> Result<(RangeInclusive<u32>, LogicalPlan)> {
-    let ScanRange { entry, blocks, from, schema, input_history } = range;
-    let captured = statement.captured();
-    let runs = if postings.is_empty() { vec![(blocks.clone(), None)] } else { postings };
-    let mut main = Vec::new();
-    for (run, indexed) in runs {
-        if let Some(indexed) = indexed {
-            let read = Read::Indexed {
-                postings: Arc::new(indexed),
-                bodies: captured.blocks(),
-                blocks: run,
-            };
-            main.push(Input { typed: None, read });
-            continue;
+    mut postings: Vec<(RangeInclusive<u32>, Option<crate::lookup::Request>)>,
+) -> Result<LogicalPlan> {
+    let typed = match relation {
+        Relation::BodyPositions => None,
+        Relation::Calls { name, schema: _ } => Some(bodies(
+            crate::storage::BodySource::new(&statement.view, name, None),
+            Some(Arc::new(crate::calls::Read::default())),
+            None,
+        )),
+        Relation::AlignedBodies { aligned, source, calls } => {
+            Some(bodies(source.clone(), calls.clone(), Some(Arc::clone(aligned))))
         }
-        // reason: a later run reads its blocks from its first.
-        let first = if run.start() == blocks.start() { from } else { *run.start() };
-        let Inputs { files, open, allocation } =
-            capture_sources(&captured, entry, run.clone(), first, input_history)?;
-        main.extend(inputs(&captured, entry, &run, None, files, open, &allocation));
+    };
+    if postings.is_empty() {
+        postings.push((blocks, None));
     }
-    // reason: the capture refuses blocks the store does not keep before their typing is read.
-    let typed = resolve_typed(&blocks)?;
-    for input in &mut main {
-        input.typed.clone_from(&typed);
+    let head = Arc::new(statement.tables.head.clone());
+    let mut inputs = Vec::with_capacity(postings.len());
+    for (span, request) in postings {
+        let read = match request {
+            Some(request) => Read::Indexed { postings: Arc::new(request), blocks: span },
+            None => Read::Bodies {
+                view: statement.view.clone(),
+                head: Arc::clone(&head),
+                blocks: span,
+                pool: Arc::clone(&statement.pool),
+            },
+        };
+        inputs.push(Input { typed: typed.clone(), read });
     }
-    let plan =
-        if main.is_empty() { table::empty(schema)? } else { scan(statement, &schema, main)? };
-    Ok((blocks, plan))
+    scan(statement, &relation.fields(), inputs)
 }
 
 /// The reads of `entry` over `blocks`: each group of `files` from its first block, then the open
@@ -399,33 +427,6 @@ fn inputs(
         });
     }
     inputs
-}
-
-/// The typed decoding of a read over `blocks`, when `relation` is typed.
-fn typed(
-    relation: &Relation,
-    point: Option<Arc<crate::storage::Declaration>>,
-) -> Result<Option<Arc<Typed>>> {
-    match relation {
-        Relation::BodyPositions => Ok(None),
-        Relation::Changes { aligned, prefix, keys, removed } => {
-            let Some(declared) = point else {
-                return Err(DataFusionError::Internal(String::from(
-                    "storage changes require a declaration",
-                )));
-            };
-            Ok(Some(Arc::new(Typed {
-                declared: Declared::Storage(declared),
-                prefix: prefix.clone(),
-                keys: Arc::clone(keys),
-                aligned: Some(Arc::clone(aligned)),
-                removed: removed.clone(),
-            })))
-        }
-        Relation::AlignedBodies { aligned, source, calls } => {
-            Ok(Some(bodies(source.clone(), calls.clone(), Some(Arc::clone(aligned)))))
-        }
-    }
 }
 
 fn bodies(
@@ -520,18 +521,11 @@ fn entry_bytes(entry: &Entry) -> Result<usize> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InputHistory {
-    All,
-    Writes,
-}
-
 fn capture_sources(
     captured: &History,
     entry: &Entry,
     blocks: RangeInclusive<u32>,
     from: u32,
-    history: InputHistory,
 ) -> Result<Inputs> {
     let required = if from == 0
         && !matches!(entry, Entry::Extrinsics)
@@ -558,13 +552,7 @@ fn capture_sources(
     let mut files = Vec::new();
     captured
         .scan_sources(entry, required, |kind, span| {
-            let skip_snapshot = match history {
-                InputHistory::Writes => {
-                    matches!(kind, file::Storage::Snapshot(_)) && *span.start() != 0
-                }
-                InputHistory::All => false,
-            };
-            if skip_snapshot {
+            if matches!(kind, file::Storage::Snapshot(_)) && *span.start() != 0 {
                 return Ok(());
             }
             // Source partitions and three recipe copies coexist through execution.
@@ -650,6 +638,12 @@ struct Input {
 
 #[derive(Clone)]
 enum Read {
+    Bodies {
+        view: ReadView,
+        head: Arc<Finalized>,
+        blocks: RangeInclusive<u32>,
+        pool: Arc<dyn MemoryPool>,
+    },
     Point {
         /// The pinned publication used on poll for bounded `AsOf` scans and exact lookups.
         view: ReadView,
@@ -674,12 +668,8 @@ enum Read {
         #[expect(dead_code, reason = "holds the charge for the captured files")]
         allocation: Option<Arc<Charge>>,
     },
-    /// The extrinsics a signer's postings name within `blocks`, read from `bodies`.
-    Indexed {
-        postings: Arc<crate::lookup::Prepared>,
-        bodies: Arc<shukuzo_store::import::Blocks>,
-        blocks: RangeInclusive<u32>,
-    },
+    /// The extrinsics a signer's postings name within `blocks`.
+    Indexed { postings: Arc<crate::lookup::Request>, blocks: RangeInclusive<u32> },
 }
 
 const _: () = assert!(size_of::<Input>() <= 512, "an input is copied into every plan of a scan");
@@ -767,9 +757,8 @@ impl HistoryTable {
             reason = "inputs that start at the same block keep the order their sources were selected in"
         )]
         inputs.sort_by_key(|input| input.blocks().map(|blocks| *blocks.start()));
-        let uses_errors =
-            inputs.iter().any(|input| input.typed.as_deref().is_some_and(Typed::uses_errors));
-        let view = if include_timestamp || uses_errors { self.view.clone() } else { None };
+        let typed = inputs.iter().any(|input| input.typed.is_some());
+        let view = if include_timestamp || typed { self.view.clone() } else { None };
         let source = Arc::new(Self {
             inputs,
             schema,
@@ -802,7 +791,7 @@ impl HistoryTable {
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: limit,
             exclude_empty: filters.iter().any(present_index) && self.drops_absent(),
-            reverse: shukuzo_store::import::Direction::Forward,
+            reverse: Direction::Forward,
             pruning: Vec::new(),
         });
         match projection.filter(|_| !decoded) {
@@ -844,7 +833,7 @@ impl HistoryTable {
             if let Some(runs) = input.calls() {
                 input.split_calls(runs, &mut inputs);
             } else {
-                inputs.push(input);
+                input.split_window(&mut inputs);
             }
         }
         Ok(inputs)
@@ -867,8 +856,9 @@ impl HistoryTable {
         check_time: TimeCheck,
     ) -> Result<bool> {
         match &mut input.read {
-            Read::File { blocks, view: _, kind: _, allocation: _ }
-            | Read::Indexed { blocks, postings: _, bodies: _ } => {
+            Read::Bodies { blocks, view: _, head: _, pool: _ }
+            | Read::File { blocks, view: _, kind: _, allocation: _ }
+            | Read::Indexed { blocks, postings: _ } => {
                 if blocks.is_empty() {
                     return Ok(false);
                 }
@@ -1021,13 +1011,15 @@ impl HistoryTable {
         self.inputs.iter().all(|input| {
             matches!(
                 input.read,
-                Read::File {
-                    kind: file::Storage::Changes(Entry::Extrinsics)
-                        | file::Storage::Snapshot(Entry::Extrinsics),
-                    view: _,
-                    blocks: _,
-                    allocation: _
-                } | Read::Indexed { postings: _, bodies: _, blocks: _ }
+                Read::Bodies { blocks: _, view: _, head: _, pool: _ }
+                    | Read::File {
+                        kind: file::Storage::Changes(Entry::Extrinsics)
+                            | file::Storage::Snapshot(Entry::Extrinsics),
+                        view: _,
+                        blocks: _,
+                        allocation: _
+                    }
+                    | Read::Indexed { postings: _, blocks: _ }
             )
         })
     }
@@ -1137,7 +1129,7 @@ pub(crate) struct Scan {
     metrics: ExecutionPlanMetricsSet,
     fetch: Option<usize>,
     exclude_empty: bool,
-    reverse: shukuzo_store::import::Direction,
+    reverse: Direction,
     pruning: Vec<Arc<dyn PhysicalExpr>>,
 }
 
@@ -1165,8 +1157,7 @@ impl Scan {
             if selected.ranges().next().is_none() {
                 return Ok(None);
             }
-            let runs = self.runtimes(&selected)?;
-            detail.push_str(&session::execution::spans(selected.ranges(), runs));
+            detail.push_str(&session::execution::spans(selected.ranges()));
             if keys.is_some() {
                 detail.push_str(", filter on several keys computed during execution");
             }
@@ -1205,49 +1196,6 @@ impl Scan {
         Ok(count)
     }
 
-    fn runtimes(&self, selected: &BlockSet) -> Result<Option<usize>> {
-        let mut declarations = BTreeSet::new();
-        for input in &self.source.inputs {
-            let Some(typed) = &input.typed else { return Ok(None) };
-            if typed.removed.is_some()
-                || input.blocks().is_some_and(|range| !overlaps(selected, range))
-            {
-                continue;
-            }
-            match &typed.declared {
-                Declared::Storage(storage) => {
-                    let _ = declarations.insert(storage.first);
-                }
-                Declared::Bodies { source: crate::storage::BodySource::One(_), calls: _ } => {
-                    return Ok(Some(1));
-                }
-                Declared::Bodies { source: crate::storage::BodySource::Runs(view), calls: _ } => {
-                    return self.body_runtimes(view, selected).map(Some);
-                }
-            }
-        }
-        Ok(if declarations.is_empty() { None } else { Some(declarations.len()) })
-    }
-
-    fn body_runtimes(&self, view: &ReadView, selected: &BlockSet) -> Result<usize> {
-        let mut spans = selected.ranges();
-        let first = spans.next().expect("a scan describes a nonempty block set");
-        let last = spans.fold(*first.end(), |_, span| *span.end());
-        let mut count = 0;
-        let mut charge = query(&self.source.pool)?
-            .charge(0)
-            .map_err(StoreError::from)
-            .map_err(error::external("history"))?;
-        view.visit_runtimes(&(*first.start()..=last), &mut charge, |run, _| {
-            if overlaps(selected, &run.blocks) {
-                count += 1;
-            }
-            Ok(true)
-        })
-        .map_err(error::external("history"))?;
-        Ok(count)
-    }
-
     fn planned_blocks(&self, point: Option<u32>) -> Result<BlockSet> {
         let mut spans = BlockSet::default();
         if let Some(block) = point {
@@ -1269,10 +1217,6 @@ impl Scan {
         }
         Ok(spans)
     }
-}
-
-fn overlaps(selected: &BlockSet, blocks: &RangeInclusive<u32>) -> bool {
-    selected.ranges().any(|range| crate::preparation::overlap(range, blocks).is_some())
 }
 
 /// An admitted comparison changes truth only at an integer literal or just above it.
@@ -1742,21 +1686,36 @@ impl Input {
     /// Keep the incompatible part as its own input. A limit can end before it is opened.
     fn split_calls(&self, runs: &crate::calls::Runs, inputs: &mut Vec<Self>) {
         let range = self.blocks().expect("a call reads bodies over a block range");
-        let spans = runs.spans();
-        let first = spans.partition_point(|(span, _)| span.end() < range.start());
-        let selected = spans.iter().skip(first).take_while(|(span, _)| span.start() <= range.end());
-        let boundary = runs.boundary().map(|last| 0..=last);
-        for span in boundary.into_iter().chain(selected.map(|(span, _)| span.clone())) {
-            let Some(part) = crate::preparation::overlap(span, range) else { continue };
+        runs.parts(range, |part| {
             let mut input = self.clone();
-            let (Read::File { blocks, view: _, kind: _, allocation: _ }
-            | Read::Indexed { blocks, postings: _, bodies: _ }) = &mut input.read
-            else {
-                unreachable!("a call reads a file or an indexed body")
-            };
-            *blocks = part;
-            inputs.push(input);
+            input.restrict(part);
+            input.split_window(inputs);
+        });
+    }
+
+    fn split_window(mut self, inputs: &mut Vec<Self>) {
+        if let Some(aligned) = self.typed.as_ref().and_then(|typed| typed.aligned.as_deref())
+            && let Some(first) = aligned.first()
+            && let Some(range) = self.blocks().cloned()
+            && *range.start() < first
+            && first <= *range.end()
+        {
+            let mut earlier = self.clone();
+            earlier.restrict(*range.start()..=first - 1);
+            inputs.push(earlier);
+            self.restrict(first..=*range.end());
         }
+        inputs.push(self);
+    }
+
+    fn restrict(&mut self, part: RangeInclusive<u32>) {
+        let (Read::Bodies { blocks, view: _, head: _, pool: _ }
+        | Read::File { blocks, view: _, kind: _, allocation: _ }
+        | Read::Indexed { blocks, postings: _ }) = &mut self.read
+        else {
+            unreachable!("a body input spans a block range")
+        };
+        *blocks = part;
     }
 
     fn point_read(&self) -> Option<(u32, bool)> {
@@ -1781,13 +1740,14 @@ impl Input {
 
     /// Whether this input reads its rows through index postings.
     const fn indexed(&self) -> bool {
-        matches!(self.read, Read::Indexed { postings: _, bodies: _, blocks: _ })
+        matches!(self.read, Read::Indexed { postings: _, blocks: _ })
     }
 
     fn blocks(&self) -> Option<&RangeInclusive<u32>> {
         match &self.read {
-            Read::File { blocks, view: _, kind: _, allocation: _ }
-            | Read::Indexed { blocks, postings: _, bodies: _ } => Some(blocks),
+            Read::Bodies { blocks, view: _, head: _, pool: _ }
+            | Read::File { blocks, view: _, kind: _, allocation: _ }
+            | Read::Indexed { blocks, postings: _ } => Some(blocks),
             Read::Point {
                 view: _,
                 head: _,

@@ -1078,8 +1078,11 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
         tests::peer(&document, &headers, &states, &bodies, 3, |_| Pruning::default());
     let session = tests::session(&receiver, 64 << 20).await;
     let body_sql = "SELECT block, extrinsic FROM extrinsics WHERE block=4095";
-    let error = session.prepare(body_sql, Vec::new(), false).await.err().unwrap();
-    assert!(shukuzo_core::error::report(&error).contains("block 4095"), "{error}");
+    let error = tests::first_error(&session, body_sql).await;
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "extrinsics: no history is kept at block 4095; `shukuzo status` names the history this store keeps"
+    );
     let sql = "SELECT block, hash FROM blocks WHERE block=4095 UNION ALL SELECT block, hash FROM blocks WHERE block=4095";
     let (logical, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();

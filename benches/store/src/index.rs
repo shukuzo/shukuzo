@@ -27,16 +27,17 @@ fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> us
         blocks: blocks.clone(),
     }];
     let history = store.history(&head, &inputs, Some(&budget)).unwrap();
-    let index = store
+    let (index, refusal) = store
         .prepare_lookup(
             Arc::new(history),
             entry,
             Occurrence::Keys,
             blocks.clone(),
+            Direction::Forward,
             &budget,
-            &|| true,
         )
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     let admit = budget.charge(0).unwrap();
     let mut cursor =
         index.cursor_in(blocks, account, Direction::Forward, usize::MAX, &admit).unwrap();

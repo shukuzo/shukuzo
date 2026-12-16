@@ -162,15 +162,6 @@ impl Declaration {
         Self::compile(Shape::bound(name, source, charge)?, source, charge)
     }
 
-    /// Builds a declaration whose root already reserves NULL for absence (such as a storage value).
-    pub fn bound_reserved(
-        name: &str,
-        source: &Binding<'_>,
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        Self::compile(Shape::bound_reserved(name, source, charge)?, source, charge)
-    }
-
     /// The unprojected shape that describes the local wire encoding.
     pub const fn native(&self) -> &Shape {
         &self.shape
@@ -527,8 +518,6 @@ pub enum FieldMode {
     Call,
     /// Columns use the chain's public representation.
     Public,
-    /// Public columns on a chain without an SS58 format cannot display accounts.
-    WithoutSs58,
     /// Leaves keep their wire representation.
     Wire,
 }
@@ -1322,11 +1311,10 @@ impl Leaf {
             Self::Primitive(primitive) => primitive_datatype(primitive),
             Self::Account => match mode {
                 FieldMode::Public | FieldMode::Call => DataType::Utf8View,
-                FieldMode::WithoutSs58 => return Err(AlignmentError::MissingSs58Format),
                 FieldMode::Wire => DataType::FixedSizeBinary(32),
             },
             Self::ModuleError => match mode {
-                FieldMode::Public | FieldMode::WithoutSs58 | FieldMode::Call => {
+                FieldMode::Public | FieldMode::Call => {
                     let pallet = simple_field("pallet", DataType::Utf8View, &mut owner.allocation)?;
                     let name = simple_field("name", DataType::Utf8View, &mut owner.allocation)?;
                     let value = simple_field("value", DataType::Utf8View, &mut owner.allocation)?;

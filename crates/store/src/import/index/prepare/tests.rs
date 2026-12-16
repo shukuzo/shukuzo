@@ -56,26 +56,22 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
     for (capture, entry) in
         [(foreign_history, index.clone()), (Arc::clone(&history), Entry::Extrinsics)]
     {
-        let calls = AtomicUsize::new(0);
         let error = store
-            .prepare_lookup(capture, entry, Occurrence::Keys, blocks.clone(), &budget, &|| {
-                let _ = calls.fetch_add(1, Ordering::Relaxed);
-                true
-            })
+            .prepare_lookup(
+                capture,
+                entry,
+                Occurrence::Keys,
+                blocks.clone(),
+                Direction::Forward,
+                &budget,
+            )
             .unwrap_err();
         assert!(matches!(error, crate::StoreError::InvalidSource), "{error}");
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!((finalization::snapshot(&store), finalization::snapshot(&foreign)), before);
         assert!(Arc::ptr_eq(&store.core().published.load_full(), &published.0));
         assert!(Arc::ptr_eq(&foreign.core().published.load_full(), &published.1));
         assert_eq!(budget.remaining(), budget.limit());
     }
-    let error = store
-        .prepare_lookup(history, index, Occurrence::Keys, blocks, &budget, &|| false)
-        .unwrap_err();
-    assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
-    assert_eq!((finalization::snapshot(&store), finalization::snapshot(&foreign)), before);
-    assert_eq!(budget.remaining(), budget.limit());
 }
 
 pub(crate) fn files(
@@ -196,8 +192,10 @@ fn prepared(
     Arc<Budget>,
 ) {
     let Captured { directory, store, history, entry, blocks, budget } = captured(first, count, 32);
-    let index =
-        store.prepare_lookup(history, entry, Occurrence::Keys, blocks, &budget, &|| true).unwrap();
+    let (index, refusal) = store
+        .prepare_lookup(history, entry, Occurrence::Keys, blocks, Direction::Forward, &budget)
+        .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     (directory, store, index, budget)
 }
 
@@ -206,16 +204,17 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
         captured(33, 256, 32);
     let descriptors = store.core().open_files.get();
-    let closed = store
+    let (closed, refusal) = store
         .prepare_lookup(
             Arc::clone(&history),
             entry.clone(),
             Occurrence::Keys,
             33..=287,
+            Direction::Forward,
             &budget,
-            &|| true,
         )
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     let closed_hashes = files(&closed, 33..=287)
         .map(|(kind, range)| {
             let kind = crate::file::Kind::Storage(kind.clone());
@@ -234,16 +233,17 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let admit = Charge::default();
     // Four spans end at 63, 127, 255 and 287. Block 288 is still open.
     for (count, expected_files) in [(1, 1), (16, 1), (256, 4)] {
-        let index = store
+        let (index, refusal) = store
             .prepare_lookup(
                 Arc::clone(&history),
                 entry.clone(),
                 Occurrence::Keys,
                 33..=33 + count - 1,
+                Direction::Forward,
                 &budget,
-                &|| true,
             )
             .unwrap();
+        assert!(refusal.is_none(), "{refusal:?}");
         assert_eq!(files(&index, 33..=33 + count - 1).count(), expected_files, "blocks={count}");
         let source = Entry::Main(
             Entry::of(&storage::encode_storage_key_prefix("Kept", "Written")).into_owned(),
@@ -343,16 +343,17 @@ fn prepared_prefix_rows_release_partial_reservations_on_external_refusal() {
         })
         .unwrap(),
     );
-    let index = store
+    let (index, refusal) = store
         .prepare_lookup(
             Arc::clone(&captured.history),
             captured.entry.clone(),
             Occurrence::Keys,
-            captured.blocks.clone(),
+            captured.blocks(),
+            Direction::Forward,
             &prepared,
-            &|| true,
         )
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     let before = prepared.remaining();
     let prefix = account(3).encode();
     ceiling.store(prepared.limit() - before + prefix.len(), Ordering::Relaxed);
@@ -429,8 +430,10 @@ fn native_prepared(
 {
     let Captured { directory, store, history, entry, blocks: span, budget } =
         captured(3, blocks.end().saturating_sub(2).max(4), 4096);
-    let mut index =
-        store.prepare_lookup(history, entry, Occurrence::Keys, span, &budget, &|| true).unwrap();
+    let (mut index, refusal) = store
+        .prepare_lookup(history, entry, Occurrence::Keys, span, Direction::Forward, &budget)
+        .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     let physical = Occurrence::Keys.entry(&index.entry).unwrap();
     let file_kind = crate::file::Kind::Storage(crate::file::Storage::Changes(physical.clone()));
     let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
@@ -706,9 +709,10 @@ fn lookups_before_the_start_refuse_as_unavailable() {
 fn owned_cursor_steps_across_closed_and_open_pieces_and_releases_on_drop() {
     let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
         captured(33, 256, 32);
-    let index = store
-        .prepare_lookup(history, entry, Occurrence::Keys, 33..=288, &budget, &|| true)
+    let (index, refusal) = store
+        .prepare_lookup(history, entry, Occurrence::Keys, 33..=288, Direction::Forward, &budget)
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     let before = budget.remaining();
     let admit = budget.charge(0).unwrap();
     let mut cursor =

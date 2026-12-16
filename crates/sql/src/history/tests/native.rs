@@ -68,10 +68,7 @@ async fn reader_preserves_pool_and_logical_lease() {
         view: None,
     };
     let native = source.scan(session.state(), Some(&vec![block]), &[], None).await.unwrap();
-    let (_, plan) =
-        tests::raw_read(&tests::statement(&session, [entry.clone()]), &entry, 4093..=4093, 4093)
-            .unwrap();
-    let table = datafusion::catalog::view::ViewTable::new(plan, None);
+    let table = tests::snapshot(&session, entry, 4093, schema);
     let context = tests::context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();
     let current = context.sql("SELECT block FROM rows").await.unwrap();

@@ -1972,6 +1972,18 @@ fn bodies_leave_by_their_own_count() {
         let published = store.core().published.load_full();
         let recorded = if state_files { 0 } else { 8096 };
         assert_eq!(published.published.first_kept, recorded, "{states:?} {blocks:?}");
+        if !state_files && body_files {
+            let head = store.finalized(None).unwrap().unwrap();
+            let inputs = [crate::import::Requested {
+                entries: std::collections::BTreeSet::from([Entry::Extrinsics]),
+                blocks: 8095..=8096,
+            }];
+            let capture = store.history(&head, &inputs, None).unwrap();
+            assert_eq!(
+                capture.kept(&Entry::Extrinsics, 8095..=8096).unwrap(),
+                core::slice::from_ref(&(8096..=8096))
+            );
+        }
         assert_eq!(store.prune().unwrap(), first, "a second pass removes nothing more");
         assert_eq!(has(&store, &bodies(), 4000), body_files, "{states:?} {blocks:?}");
     }

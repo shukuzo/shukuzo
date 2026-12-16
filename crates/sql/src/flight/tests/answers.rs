@@ -230,10 +230,10 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let point = format!(
         "SELECT key_0 FROM SubtensorModule.Keys VERSION AS OF {first} WHERE key_0 = 1 AND key_1 = 2"
     );
-    let detail = format!("SubtensorModule.Keys block {first} (1 block, 1 runtime), key given");
+    let detail = format!("SubtensorModule.Keys block {first} (1 block), key given");
     explain(&server, &point, &[("reads", &detail), ("holds", "nothing")]).await;
     let events = format!("SELECT block FROM events(X'{}') WHERE block = {first}", "03".repeat(32));
-    let detail = format!("events block {first} (1 block, 1 runtime), index key given");
+    let detail = format!("events block {first} (1 block), index key given");
     explain(&server, &events, &[("reads", &detail), ("holds", "nothing")]).await;
     let first = shukuzo_store::import::keys_after(first);
     let keys = format!("SELECT block FROM keys(X'{}') WHERE block = {first}", "03".repeat(32));
@@ -245,7 +245,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let changes = format!(
         "(SELECT block FROM changes.SubtensorModule.Keys WHERE block BETWEEN {first} AND {last})"
     );
-    let detail = format!("SubtensorModule.Keys blocks {first} to {last} (100 blocks, 1 runtime)");
+    let detail = format!("SubtensorModule.Keys blocks {first} to {last} (100 blocks)");
     explain(
         &server,
         &format!("SELECT block FROM {changes}"),
@@ -263,7 +263,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let low = first + 4;
     let high = first + 94;
     let sql = format!("SELECT block FROM {changes} WHERE block = {low} OR block = {high}");
-    let sparse = format!("SubtensorModule.Keys blocks {low}, {high} (2 blocks, 1 runtime)");
+    let sparse = format!("SubtensorModule.Keys blocks {low}, {high} (2 blocks)");
     explain(&server, &sql, &[("reads", &sparse), ("holds", "nothing")]).await;
 
     let sql = format!(
@@ -271,8 +271,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
            AND (block = {low} OR block = {high})
            AND address."Id" = '5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT'"#
     );
-    let indexed =
-        format!("extrinsics blocks {low} to {high} (91 blocks, 1 runtime), signer key given");
+    let indexed = format!("extrinsics blocks {low} to {high} (91 blocks), signer key given");
     explain(&server, &sql, &[("reads", &indexed), ("holds", "nothing")]).await;
 
     // The join builds on the left and pushes its keys into the scan on the right.
@@ -464,8 +463,7 @@ async fn analyze_reports_the_same_measurements_as_the_trailer() {
     explain(&server, &times, &[("holds", "nothing")]).await;
     analyze(&server, &times, 0).await;
     let events = format!("SELECT count(*) FROM events WHERE block BETWEEN {first} AND {last}");
-    let detail =
-        format!("events blocks {first} to {last} (2 blocks, 1 runtime), no column decoded");
+    let detail = format!("events blocks {first} to {last} (2 blocks), no column decoded");
     explain(&server, &events, &[("reads", &detail), ("holds", "nothing")]).await;
     explain(&server, "SELECT * FROM (VALUES (1, 'a')) AS t(k, v)", &[("holds", "nothing")]).await;
     explain(

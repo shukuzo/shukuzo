@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
+use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+use datafusion::physical_plan::SortOrderPushdownResult;
 use futures::TryStreamExt as _;
 use parity_scale_codec::Encode as _;
 use sp_core::crypto::AccountId32;
@@ -70,6 +72,40 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
         stored.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values().as_ref(),
         &[17, 29]
     );
+
+    for (block, order) in [(4095, ""), (4094, " ORDER BY c.block DESC")] {
+        let sql = format!(
+            "SELECT c.block FROM (SELECT block FROM blocks WHERE block = {block}) b \
+            JOIN calls.Ledger.Store c ON c.block = b.block WHERE c.block BETWEEN 4094 AND 4095{order}"
+        );
+        let (plan, stream) = tests::executed(&session, &sql).await;
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let found = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+        assert_eq!(
+            found.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(),
+            &[block]
+        );
+        if order.is_empty() {
+            continue;
+        }
+        // A join can supply its own order. Apply the same order to its filtered scan.
+        let mut reversed = None;
+        let _ = plan
+            .apply(|node| {
+                if node.downcast_ref::<crate::history::Scan>().is_some() {
+                    let key = node.properties().output_ordering().unwrap().first().clone().desc();
+                    reversed = Some(node.try_pushdown_sort(&[key])?);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        let Some(SortOrderPushdownResult::Exact { inner }) = reversed else {
+            panic!("the call scan orders by block")
+        };
+        let rows =
+            datafusion::physical_plan::collect(inner, session.state().task_ctx()).await.unwrap();
+        assert_eq!(rows, batches);
+    }
 }
 
 /// The ledger's calls after an upgrade that gave `Store` a second field.
@@ -373,3 +409,38 @@ async fn aliased_payload_reads_multiple_fields_with_one_scan() {
 
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]
 mod reindexed;
+
+#[tokio::test]
+async fn call_changes_only_consider_unread_runtimes_in_the_scan() {
+    let address = scale_info::meta_type::<MultiAddress<AccountId32, u32>>();
+    let runtime = |spec, meta: frame_metadata::v15::RuntimeMetadataV15| {
+        shukuzo_test_support::runtime::metadata_code(spec, 1, meta.into())
+    };
+    let before = runtime(1, bodies::metadata(address, Vec::new()));
+    let after =
+        runtime(4, bodies::calling::<upgraded::Ledger, upgraded::Call>(address, Vec::new()));
+    let mut absent = bodies::metadata(address, Vec::new());
+    absent.pallets[0].name = String::from("Other");
+    let unread = tests::runtimes::failing();
+    for ([second, third], first, expected) in [
+        ([runtime(2, absent), unread.clone()], 4094, ["4096", "runtime call failed"]),
+        ([unread, before.clone()], 4096, ["4097", "spec 4"]),
+    ] {
+        let states = [before.clone(), second, third, after.clone(), after.clone()]
+            .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
+        let (_directory, store, _, _) = tests::bootstrapped::<5>(
+            before.clone(),
+            Vec::from(states),
+            Default::default(),
+            &tests::Setup { format: None, snapshots: &[], close: false },
+        );
+        let session = tests::session(&store, 64 << 20).await;
+        let sql =
+            format!("SELECT value FROM calls.Ledger.Store WHERE block BETWEEN {first} AND 4097");
+        let error = tests::first_error(&session, &sql).await;
+        let text = crate::error::wording(&error).to_string();
+        for part in expected {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+}

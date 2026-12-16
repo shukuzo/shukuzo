@@ -1,16 +1,26 @@
 use core::num::NonZeroUsize;
+use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use shukuzo_core::memory::Charge;
+use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{Row, Storage, Version};
 use shukuzo_store::import::Direction;
 
 use crate::history::decode::{self, Emptiness};
 use crate::history::native::{self, Counters};
 use crate::history::{self, HistoryTable, Read, Scan};
+
+enum Prepared {
+    Bodies(history::Input),
+    Indexed(crate::lookup::Prepared),
+}
+
+const _: () = assert!(size_of::<Prepared>() <= 512, "a scan holds one capture per remaining input");
 
 struct Projection {
     source: Arc<HistoryTable>,
@@ -21,6 +31,8 @@ struct Projection {
     batch_size: NonZeroUsize,
     reverse: Direction,
     next_input: usize,
+    prepared: Vec<Prepared>,
+    remaining: Option<RangeInclusive<u32>>,
     rows: Option<native::Source>,
     decoder: Option<decode::Batches>,
     active: Option<Box<decode::Recipe>>,
@@ -50,7 +62,8 @@ impl Projection {
         versions: &[Version<'_>],
         bound: NonZeroUsize,
     ) -> Result<decode::Batches> {
-        let Some(input) = self.source.inputs.get(index) else {
+        let source = Arc::clone(&self.source);
+        let Some(input) = source.inputs.get(index) else {
             unreachable!("native rows are tagged with an input of the source")
         };
         let (entry, empty, point_block) = match &input.read {
@@ -75,34 +88,201 @@ impl Projection {
                 provenance: _,
                 inputs: _,
             } => (entry, Emptiness::Kept, Some(*block)),
-            Read::Indexed { postings: _, bodies: _, blocks: _ } => {
-                unreachable!("indexed rows decode as raw bodies")
+            Read::Bodies { view: _, head: _, blocks: _, pool: _ }
+            | Read::Indexed { postings: _, blocks: _ } => {
+                unreachable!("body scans do not deliver owned rows")
             }
         };
         decode::versions(
             versions,
             entry,
             input.typed.as_deref(),
-            decode::Decoding {
-                scan: self.scan.as_ref(),
-                active: &mut self.active,
-                paths: self.source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
-                fields: &self.source.schema,
-                decoded: self.output.split(0),
-                batch_size: bound,
-                empty,
-                ss58: self.source.ss58,
-                errors: self.errors.as_mut(),
-                point_block,
-                view: self.source.view.as_ref(),
-            },
+            self.decoding(bound, empty, point_block),
         )
     }
 
+    fn decoding(
+        &mut self,
+        bound: NonZeroUsize,
+        empty: Emptiness,
+        point_block: Option<u32>,
+    ) -> decode::Decoding<'_> {
+        decode::Decoding {
+            scan: self.scan.as_ref(),
+            active: &mut self.active,
+            paths: self.source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
+            fields: &self.source.schema,
+            decoded: self.output.split(0),
+            batch_size: bound,
+            empty,
+            ss58: self.source.ss58,
+            errors: self.errors.as_mut(),
+            point_block,
+            view: self.source.view.as_ref(),
+        }
+    }
+
+    fn prepare_inputs(
+        &mut self,
+        source: &HistoryTable,
+        index: usize,
+        fetch: Option<usize>,
+    ) -> Result<()> {
+        let indices = match (fetch, self.reverse) {
+            (Some(_), _) => index..index + 1,
+            (None, Direction::Forward) => index..source.inputs.len(),
+            (None, Direction::Reverse) => 0..index + 1,
+        };
+        for input in source.inputs.get(indices).expect("the scan selects its inputs") {
+            let prepared = match &input.read {
+                Read::Indexed { postings, blocks } => Prepared::Indexed(postings.prepare(
+                    blocks.clone(),
+                    self.reverse,
+                    fetch,
+                    self.context.memory_pool(),
+                    None,
+                )?),
+                Read::Bodies { view, head, blocks, pool } => {
+                    let range = self.remaining.as_ref().unwrap_or(blocks);
+                    let (captured, span) = history::capture(
+                        view,
+                        head,
+                        &Entry::Extrinsics,
+                        range,
+                        fetch.map(|_| self.reverse),
+                        Some(&history::query(pool)?),
+                    )?;
+                    self.remaining = history::after(range, &span, self.reverse);
+                    if fetch.is_none() && source.inputs.len() > 1 {
+                        captured
+                            .require(&BTreeSet::from([Entry::Extrinsics]), span.clone(), None)
+                            .map_err(crate::error::external("extrinsics"))?;
+                    }
+                    Prepared::Bodies(history::Input {
+                        typed: input.typed.clone(),
+                        read: Read::File {
+                            view: Arc::new(captured),
+                            kind: Storage::Changes(Entry::Extrinsics),
+                            blocks: span,
+                            allocation: None,
+                        },
+                    })
+                }
+                Read::Point {
+                    view: _,
+                    head: _,
+                    sources: _,
+                    entry: _,
+                    block: _,
+                    blocks: _,
+                    prefix: _,
+                    exact: _,
+                    provenance: _,
+                    inputs: _,
+                }
+                | Read::File { view: _, kind: _, blocks: _, allocation: _ } => {
+                    unreachable!("body scans read only bodies")
+                }
+            };
+            self.output.reserve(&mut self.prepared, 1).map_err(crate::lookup::memory)?;
+            self.prepared.push(prepared);
+        }
+        if self.reverse == Direction::Forward {
+            self.prepared.reverse();
+        }
+        Ok(())
+    }
+
+    /// A scan still passes the blocks in which a call is absent.
+    fn pass(&self, input: &Read, blocks: RangeInclusive<u32>, fetch: Option<usize>) -> Result<()> {
+        if let Read::Indexed { postings, blocks: _ } = input {
+            return postings
+                .prepare(blocks, self.reverse, fetch, self.context.memory_pool(), None)?
+                .skip();
+        }
+        let Read::Bodies { view, head, blocks: _, pool } = input else {
+            unreachable!("a call reads bodies")
+        };
+        let query = history::query(pool)?;
+        let mut remaining = Some(blocks);
+        // Bound: each iteration requires one more covered part of this runtime.
+        while let Some(range) = remaining {
+            let (history, span) = history::capture(
+                view,
+                head,
+                &Entry::Extrinsics,
+                &range,
+                fetch.map(|_| self.reverse),
+                Some(&query),
+            )?;
+            remaining = history::after(&range, &span, self.reverse);
+            history
+                .require(&BTreeSet::from([Entry::Extrinsics]), span, None)
+                .map_err(crate::error::external("extrinsics"))?;
+        }
+        Ok(())
+    }
+
+    /// Enter the declaration before checking the coverage the scan is certain to need.
+    fn enter(&mut self, source: &HistoryTable, index: usize, bound: NonZeroUsize) -> Result<bool> {
+        let input = source.inputs.get(index).expect("the scan selects its inputs");
+        if let Some(aligned) = input.typed.as_ref().and_then(|typed| typed.aligned.as_deref())
+            && let Some(range) = input.blocks()
+            && let Some(view) = &source.view
+        {
+            let body = input.typed.as_ref().and_then(|typed| match &typed.declared {
+                history::Declared::Bodies { source: body, calls: _ } => Some(body),
+                history::Declared::Storage(_) => None,
+            });
+            aligned.require(view, *range.start(), body, &mut self.output)?;
+        }
+        let (Read::Bodies { blocks, view: _, head: _, pool: _ }
+        | Read::Indexed { blocks, postings: _ }) = &input.read
+        else {
+            return Ok(true);
+        };
+        let range = self.remaining.as_ref().unwrap_or(blocks);
+        let fetch = self.scan.as_ref().and_then(|scan| scan.fetch);
+        if let Some(runs) = input.calls()
+            && let Some(passed) = runs.skip(range, self.reverse, &mut self.output)?
+        {
+            let remaining = history::after(range, &passed, self.reverse);
+            if fetch.is_some() {
+                self.pass(&input.read, passed, fetch)?;
+            } else if source.inputs.len() == 1 && self.remaining.is_none() {
+                self.pass(&input.read, blocks.clone(), None)?;
+            } else if source.inputs.len() > 1 && self.prepared.is_empty() {
+                self.prepare_inputs(source, index, None)?;
+            }
+            self.remaining = remaining;
+            return Ok(false);
+        }
+        let entered = self.prepared.last_mut();
+        let opening = entered.is_none();
+        if let Some(typed) = input.typed.as_deref() {
+            let block = match entered {
+                Some(Prepared::Indexed(prepared)) => {
+                    let Some(block) = prepared.block()? else { return Ok(false) };
+                    block
+                }
+                None | Some(Prepared::Bodies(_)) => match self.reverse {
+                    Direction::Forward => *range.start(),
+                    Direction::Reverse => *range.end(),
+                },
+            };
+            self.active = Some(self.decoding(bound, Emptiness::Kept, None).recipe(typed, block)?);
+        }
+        if opening {
+            self.prepare_inputs(source, index, fetch)?;
+        }
+        Ok(true)
+    }
+
     fn next_native(&mut self, bound: NonZeroUsize) -> Result<Option<native::Source>> {
+        let source = Arc::clone(&self.source);
+        let count = source.inputs.len();
         // Bound: consume one input per pass until one is selected, none remain or an error occurs.
         loop {
-            let count = self.source.inputs.len();
             if self.next_input >= count {
                 return Ok(None);
             }
@@ -111,31 +291,44 @@ impl Projection {
             } else {
                 self.next_input
             };
-            self.next_input += 1;
-            let Some(input) = self.source.inputs.get(index) else {
-                unreachable!("the index is below the input count")
-            };
+            let input = source.inputs.get(index).expect("the index is below the input count");
             let admitting = match &self.scan {
                 Some(scan) => history::admitting(&scan.pruning)?,
                 None => Vec::new(),
             };
-            if !history::selected(input, &admitting)? {
+            let admitted = history::selected(input, &admitting)?;
+            if !admitted || !self.enter(&source, index, bound)? {
+                if admitted && self.remaining.is_some() {
+                    continue;
+                }
+                self.remaining = None;
+                let _ = self.prepared.pop();
+                self.next_input += 1;
                 continue;
             }
-            if let Some(runs) = input.calls() {
-                runs.check(*input.blocks().expect("a call reads a block range").start())?;
+            let reading = native::Reading {
+                context: &self.context,
+                scan: self.scan.as_ref(),
+                counters: self.counters.clone(),
+                batch_size: bound,
+            };
+            if let Some(Prepared::Indexed(prepared)) = self.prepared.last_mut() {
+                let Some(decode::Recipe::Body { blocks, projection: _ }) = self.active.as_deref()
+                else {
+                    unreachable!("signer postings have an envelope")
+                };
+                return native::indexed_rows(index, prepared, blocks, reading).map(Some);
             }
-            let rows = native::rows(
-                index,
-                input,
-                admitting,
-                native::Reading {
-                    context: &self.context,
-                    scan: self.scan.as_ref(),
-                    counters: self.counters.clone(),
-                    batch_size: bound,
-                },
-            )?;
+            let bound_input = self.prepared.pop();
+            let selected = match &bound_input {
+                Some(Prepared::Bodies(captured)) => captured,
+                None => input,
+                Some(Prepared::Indexed(_)) => unreachable!("an index has its own cursor"),
+            };
+            let rows = native::rows(index, selected, admitting, reading)?;
+            if self.remaining.is_none() {
+                self.next_input += 1;
+            }
             return Ok(Some(rows));
         }
     }
@@ -152,14 +345,29 @@ impl Projection {
         let Some(input) = source.inputs.get(rows.index()) else {
             unreachable!("the cursor indexes a source input")
         };
-        let Read::File {
-            kind: Storage::Changes(entry) | Storage::Snapshot(entry),
-            view: _,
-            blocks: _,
-            allocation: _,
-        } = &input.read
-        else {
-            unreachable!("file rows read files")
+        let entry = match &input.read {
+            Read::Bodies { view: _, head: _, blocks: _, pool: _ } => &Entry::Extrinsics,
+            Read::File {
+                kind: Storage::Changes(entry) | Storage::Snapshot(entry),
+                view: _,
+                blocks: _,
+                allocation: _,
+            } => entry,
+            Read::Point {
+                entry: _,
+                view: _,
+                head: _,
+                sources: _,
+                block: _,
+                blocks: _,
+                prefix: _,
+                exact: _,
+                provenance: _,
+                inputs: _,
+            }
+            | Read::Indexed { postings: _, blocks: _ } => {
+                unreachable!("file rows read files")
+            }
         };
         let excluded = scan.is_some_and(|scan| scan.exclude_empty);
         let empty = if excluded { Emptiness::Excluded } else { Emptiness::Kept };
@@ -356,6 +564,8 @@ pub(crate) fn batches(
         batch_size,
         reverse,
         next_input: 0,
+        prepared: Vec::new(),
+        remaining: None,
         rows: None,
         decoder: None,
         active: None,

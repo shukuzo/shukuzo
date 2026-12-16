@@ -354,7 +354,10 @@ impl<'declaration> Description<'declaration> {
             },
             Definition::Api(method) => Self::method(&method.root),
             Definition::View(method) => Self::method(&method.root.0),
-            Definition::Extension(_) | Definition::Outer(_) | Definition::Index(_) => {
+            Definition::Extension(_)
+            | Definition::Outer(_)
+            | Definition::Index(_)
+            | Definition::Sources { event: _, signer: _ } => {
                 unreachable!("only public declaration kinds have metadata rows")
             }
         }

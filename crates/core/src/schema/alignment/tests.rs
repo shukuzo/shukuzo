@@ -180,9 +180,15 @@ fn aligned_lists_preserve_option_depth_and_widen_present_values() {
 
 #[test]
 fn account_types_do_not_align_with_undistinguished_bytes() {
-    let account = declare::<sp_core::crypto::AccountId32>(1, false);
-    let shape = account.shape(&[], &mut Charge::default()).unwrap();
-    assert!(matches!(shape.finish(FieldMode::WithoutSs58), Err(AlignmentError::MissingSs58Format)));
+    let mut charge = Charge::default();
+    let source = wire::<sp_core::crypto::AccountId32>(false);
+    let account = Declaration::bound("value", &(&source).into(), &mut charge).unwrap();
+    let shape = account.shape(&[], &mut charge).unwrap();
+    let (selection, _owner) = shape.finish(FieldMode::Public).unwrap();
+    assert!(matches!(
+        Program::declared(&(&source).into(), &selection, &mut charge),
+        Err(AlignmentError::MissingSs58Format)
+    ));
     let bytes = declare::<[u8; 32]>(2, true);
     assert!(matches!(Domain::try_new(&[account, bytes]), Err(AlignmentError::Incompatible)));
 }

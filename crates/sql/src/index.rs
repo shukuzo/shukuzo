@@ -18,7 +18,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
 use shukuzo_store::import::{Direction, Occurrence};
 
-use crate::lookup::{self, Prepared};
+use crate::lookup::{self, Request};
 use crate::session::control::StatementControl;
 use crate::session::execution::reader::Reader;
 use crate::status;
@@ -43,13 +43,11 @@ pub(crate) fn table(
     blocks: RangeInclusive<u32>,
 ) -> Result<ViewTable> {
     let schema = fields();
-    let operator = if blocks.is_empty() {
+    if blocks.is_empty() {
         return Ok(ViewTable::new(crate::table::empty(schema)?, None));
-    } else {
-        let prepared =
-            Prepared::try_new(statement, &entry, Occurrence::Keys, value, blocks.clone())?;
-        Relation { schema, prepared: Arc::new(prepared) }
-    };
+    }
+    let request = Arc::new(Request::new(statement, &entry, Occurrence::Keys, value));
+    let operator = Relation { schema, request };
     let table = Reader::keys(operator, blocks.clone());
     let plan = LogicalPlanBuilder::scan(
         NAME,
@@ -63,7 +61,7 @@ pub(crate) fn table(
 #[derive(Clone)]
 pub(crate) struct Relation {
     schema: SchemaRef,
-    prepared: Arc<Prepared>,
+    request: Arc<Request>,
 }
 
 impl fmt::Debug for Relation {
@@ -80,18 +78,22 @@ impl Relation {
     pub(crate) fn execute(
         &self,
         context: Arc<TaskContext>,
+        blocks: RangeInclusive<u32>,
         direction: Direction,
         fetch: Option<usize>,
     ) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
-        let prepared = Arc::clone(&self.prepared);
+        let request = Arc::clone(&self.request);
+        let pool = Arc::clone(context.memory_pool());
         let batch_rows = context.session_config().batch_size().max(1);
         let control = context.session_config().get_extension::<StatementControl>();
         crate::table::stream("indexed storage keys", Arc::clone(&schema), context, move |_output| {
-            let cursor = prepared.cursor(direction, control)?;
-            let admit = cursor.charge()?;
+            let prepared = request.prepare(blocks, direction, fetch, &pool, None)?;
+            let admit = prepared.charge()?;
             Ok(KeyBatches {
-                cursor,
+                prepared,
+                cursor: None,
+                control,
                 schema,
                 rows: Rows::default(),
                 admit,
@@ -103,7 +105,9 @@ impl Relation {
 }
 
 struct KeyBatches {
-    cursor: lookup::PostingCursor,
+    prepared: lookup::Prepared,
+    cursor: Option<lookup::PostingCursor>,
+    control: Option<Arc<StatementControl>>,
     schema: SchemaRef,
     rows: Rows,
     admit: Charge,
@@ -113,7 +117,8 @@ struct KeyBatches {
 
 impl KeyBatches {
     fn push_matched(&mut self, matched: &lookup::MatchedRow) -> Result<usize> {
-        let prefix = self.cursor.prefix(matched.seek);
+        let cursor = self.cursor.as_mut().expect("a matching key belongs to the open run");
+        let prefix = cursor.prefix();
         let (source, suffix) = lookup::source(&matched.row, prefix)?;
         let Entry::Main(key) = &source else {
             return Err(crate::error::external("index key")(StoreError::UnexpectedKey));
@@ -122,8 +127,7 @@ impl KeyBatches {
             .map_err(crate::error::external("index posting"))?
             .is_some();
         let state = matched.row.block.saturating_sub(u32::from(!present));
-        let Some((pallet, name)) = self
-            .cursor
+        let Some((pallet, name)) = cursor
             .source_name(state, key.bytes())
             .map_err(crate::error::external("index key name"))?
         else {
@@ -142,18 +146,25 @@ impl KeyBatches {
             return Ok(None);
         }
         let mut batch_bytes: usize = 0;
-        // Bound: each pass consumes one posting row up to batch_rows or BATCH_BYTES.
+        // Bound: each pass consumes a posting or ends a run.
         while self.rows.block.len() < self.batch_rows.min(self.remaining)
             && batch_bytes < crate::table::BATCH_BYTES
         {
-            let Some(next) = self.cursor.next_row() else {
-                self.remaining = self.rows.block.len();
-                break;
-            };
-            let matched = next?;
-            let bytes = self.push_matched(&matched)?;
-            drop(matched.charge);
-            batch_bytes = batch_bytes.saturating_add(bytes);
+            if self.cursor.is_none() {
+                if !self.rows.block.is_empty() {
+                    break;
+                }
+                self.cursor = self.prepared.keys(self.control.clone())?;
+            }
+            let Some(cursor) = &mut self.cursor else { return Ok(None) };
+            if let Some(next) = cursor.next_row() {
+                let matched = next?;
+                let bytes = self.push_matched(&matched)?;
+                drop(matched.charge);
+                batch_bytes = batch_bytes.saturating_add(bytes);
+            } else {
+                self.cursor = None;
+            }
         }
         if self.rows.block.is_empty() {
             return Ok(None);

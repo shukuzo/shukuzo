@@ -1,5 +1,6 @@
 use core::ops::RangeInclusive;
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
@@ -9,7 +10,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Column, FieldMode, Shape};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::ReadView;
-use shukuzo_store::code::declared::{Definition, Held, Resolved};
+use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
 
 use crate::tables::Statement;
 use crate::{error, storage};
@@ -57,27 +58,58 @@ impl Aligned {
         Ok(())
     }
 
-    pub(crate) fn require<
-        'declarations,
-        I: Iterator<Item = &'declarations Arc<storage::Declaration>>,
-    >(
-        &self,
-        block: u32,
-        name: &TableReference,
-        blocks: &RangeInclusive<u32>,
-        declarations: I,
-    ) -> Result<()> {
-        if let Some(boundary) = &self.boundary
-            && block < boundary.first
-        {
-            let slice: Vec<_> = declarations.skip(boundary.index).collect();
-            return Err(format_failure(name, blocks, &slice, &boundary.failure)?);
+    pub(crate) fn first(&self) -> Option<u32> {
+        match self.boundary.as_deref()? {
+            Boundary::Change(change) => Some(change.first),
+            Boundary::Unread { span, name: _ } => span.end().checked_add(1),
         }
-        Ok(())
+    }
+
+    pub(crate) fn require(
+        &self,
+        view: &ReadView,
+        block: u32,
+        source: Option<&BodySource>,
+        charge: &mut Charge,
+    ) -> Result<()> {
+        let Some(boundary) = self.boundary.as_deref() else { return Ok(()) };
+        let mut scratch = charge.split(0);
+        let change = match boundary {
+            Boundary::Unread { span, name } if block <= *span.end() => {
+                return storage::declared::readable(view, name, *span.start(), &mut scratch);
+            }
+            Boundary::Change(change) if block < change.first => change,
+            Boundary::Change(_) | Boundary::Unread { span: _, name: _ } => return Ok(()),
+        };
+        if let Some(source) = source
+            && let Some(span) = storage::Rows::gap(
+                view,
+                &(change.earlier.max(*change.blocks.start())..=change.later),
+                &mut scratch,
+            )?
+        {
+            let _ = source.open(*span.start(), &mut scratch)?;
+        }
+        let earlier = runtime(view, change.earlier, &mut scratch)?;
+        let later = runtime(view, change.later, &mut scratch)?;
+        Err(changed(
+            &change.column,
+            &change.member,
+            Some(&change.blocks),
+            change.later,
+            (earlier.spec, change.left.clone()),
+            (later.spec, change.right.clone()),
+        ))
     }
 
     pub(crate) const fn uses_errors(&self) -> bool {
         self.uses_errors
+    }
+
+    pub(crate) fn unread(&mut self, name: &TableReference, span: RangeInclusive<u32>) {
+        if self.first().is_none_or(|first| span.end().saturating_add(1) >= first) {
+            self.boundary = Some(Box::new(Boundary::Unread { span, name: name.clone() }));
+        }
     }
 
     fn new(
@@ -90,19 +122,15 @@ impl Aligned {
     }
 }
 
-/// Folds declarations of `name` backwards from `from_block`, stopping at
-/// the first incompatible declaration. If `check_blocks` is given and reaches before the maximal
-/// compatible run, refuses with the exact disagreement.
+/// Folds declarations backwards from the selected block to the first incompatible change.
 pub(crate) fn columns(
     statement: Option<&Statement>,
     name: &TableReference,
-    from_block: u32,
-    check_blocks: Option<&RangeInclusive<u32>>,
-    message_blocks: &RangeInclusive<u32>,
+    blocks: &RangeInclusive<u32>,
     chain: &[Arc<storage::Declaration>],
     projection: &Projection,
 ) -> Result<Aligned> {
-    let end = chain.partition_point(|declared| declared.first <= from_block);
+    let end = chain.partition_point(|declared| declared.first <= *blocks.end());
     let eligible = chain.get(..end).expect("the partition lies within the chain");
     let Some(latest) = eligible.last() else {
         return Err(DataFusionError::Plan(format!("no storage declaration for {name}")));
@@ -118,16 +146,21 @@ pub(crate) fn columns(
     let paths = if projection.uses("value") { projection.paths("value") } else { Vec::new() };
     let mut value = Fold::value(paths);
     let mut boundary = None;
+    let mut start = 0;
     for (index, declared) in eligible.iter().enumerate().rev() {
         let failure =
             extend(index, declared, &hashers, &mut keys, &mut value, projection, &mut charge)?;
         if let Some(failure) = failure {
-            let first = eligible.get(index + 1).expect("the newest declaration aligns").first;
-            boundary = Some(Box::new(Boundary { first, index, failure }));
+            start = index + 1;
+            boundary = Some(Box::new(Boundary::Change(Change::storage(
+                name,
+                blocks,
+                eligible.get(index..).expect("the older declaration is in the chain"),
+                failure,
+            ))));
             break;
         }
     }
-    let start = boundary.as_ref().map(|change| change.index + 1).unwrap_or(0);
     let mut output = Vec::with_capacity(hashers.len() + 2);
     let mut domains = BTreeMap::new();
     // reason: each hasher has one key column.
@@ -153,11 +186,6 @@ pub(crate) fn columns(
     output.push(Arc::new(domain.field().as_ref().clone().with_nullable(true)));
     let _ = domains.insert(String::from("value"), domain);
     let aligned = Aligned::new(Arc::new(Schema::new(output)), domains, boundary);
-    if let Some(requested) = check_blocks
-        && !requested.is_empty()
-    {
-        aligned.require(*requested.start(), name, message_blocks, eligible.iter())?;
-    }
     if let Some(statement) = statement {
         for column in aligned.domains.values() {
             statement.retain_field(column.field_with_owner().1);
@@ -166,12 +194,66 @@ pub(crate) fn columns(
     Ok(aligned)
 }
 
-/// A scalar call supplies its block only after the result has been typed.
+/// Only an input on the older side of the boundary needs the runtime versions for this refusal.
 #[derive(Debug)]
-struct Boundary {
+enum Boundary {
+    Change(Change),
+    Unread { span: RangeInclusive<u32>, name: TableReference },
+}
+
+#[derive(Debug)]
+struct Change {
     first: u32,
-    index: usize,
-    failure: WindowFailure,
+    column: String,
+    blocks: RangeInclusive<u32>,
+    member: Vec<String>,
+    earlier: u32,
+    later: u32,
+    left: String,
+    right: String,
+}
+
+impl Change {
+    fn storage(
+        name: &TableReference,
+        blocks: &RangeInclusive<u32>,
+        window: &[Arc<storage::Declaration>],
+        failure: WindowFailure,
+    ) -> Self {
+        let [older, newer, ..] = window else { unreachable!("a change joins two declarations") };
+        let earlier = older.first;
+        let first = newer.first;
+        let mut member = Vec::new();
+        let mut later = first;
+        let (column, left, right) = match failure {
+            WindowFailure::KeyArity(column) => {
+                (column, format!("{:?}", older.hashers()), format!("{:?}", newer.hashers()))
+            }
+            WindowFailure::Hasher { column, position } => (
+                column,
+                format!("{:?}", older.hashers().get(position)),
+                format!("{:?}", newer.hashers().get(position)),
+            ),
+            WindowFailure::Types { column, difference } => {
+                member = difference.member;
+                later = window
+                    .get(difference.after - difference.before)
+                    .expect("the index names a declaration")
+                    .first;
+                (column, difference.left, difference.right)
+            }
+        };
+        Self {
+            first,
+            column: format!("{name}.{column}"),
+            blocks: blocks.clone(),
+            member,
+            earlier,
+            later,
+            left,
+            right,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -248,11 +330,7 @@ impl<'tree> Fold<'tree> {
         binding: &Binding<'tree>,
         charge: &mut Charge,
     ) -> Result<Option<Disagreement>, AlignmentError> {
-        if let (Some(previous), Some((_, last))) = (self.definition, self.runs.last())
-            && Arc::ptr_eq(previous, definition)
-            && last.outer.map(|outer| outer.map(Arc::as_ptr))
-                == binding.outer.map(|outer| outer.map(Arc::as_ptr))
-        {
+        if self.definition.is_some_and(|previous| Arc::ptr_eq(previous, definition)) {
             return Ok(None);
         }
         self.definition = Some(definition);
@@ -303,9 +381,9 @@ impl<'tree> Fold<'tree> {
         tree: &'tree Tree,
         charge: &mut Charge,
     ) -> Result<Option<WindowFailure>> {
-        let binding = declared.binding(tree)?;
+        let binding = Binding::from(tree);
         let change = self
-            .push(index, declared.resolved.definition(), &binding, charge)
+            .push(index, declared.definition(), &binding, charge)
             .map_err(error::external("storage declaration"))?;
         Ok(change.map(|difference| WindowFailure::Types {
             column: self.name.clone(),
@@ -334,8 +412,7 @@ impl<'tree> Fold<'tree> {
         let mut runs = self.runs.iter().rev();
         let &(before, first) = runs.next().expect("a failed merge has two declarations");
         let mut shape = self.projected(&first, charge)?;
-        let mut after = before + 1;
-        for &(last, next) in runs {
+        for &(after, next) in runs {
             let projected = self.projected(&next, charge)?;
             match shape.merge(projected) {
                 Ok(merged) => shape = merged,
@@ -351,7 +428,6 @@ impl<'tree> Fold<'tree> {
                 }
                 Err(error) => return Err(error),
             }
-            after = last + 1;
         }
         unreachable!("compatibility is independent of declaration order")
     }
@@ -372,37 +448,6 @@ const _: () = assert!(
     "a disagreement holds two positions, a member path and two descriptions",
 );
 
-fn format_failure(
-    name: &TableReference,
-    blocks: &RangeInclusive<u32>,
-    window: &[&Arc<storage::Declaration>],
-    failure: &WindowFailure,
-) -> Result<DataFusionError> {
-    match failure {
-        WindowFailure::KeyArity(column) => {
-            refuse(name, column, blocks, window, |declared| format!("{:?}", declared.hashers()))
-        }
-        WindowFailure::Hasher { column, position } => {
-            refuse(name, column, blocks, window, |declared| {
-                format!("{:?}", declared.hashers().get(*position))
-            })
-        }
-        WindowFailure::Types { column, difference } => {
-            let Disagreement { before, after, member, left, right } = difference.as_ref();
-            let earlier = window.first().expect("the first declaration failed to align");
-            let later = window.get(after - before).expect("the index names a declaration");
-            Ok(changed(
-                &format!("{name}.{column}"),
-                member,
-                Some(blocks),
-                later.first,
-                (earlier.spec()?, left.clone()),
-                (later.spec()?, right.clone()),
-            ))
-        }
-    }
-}
-
 fn column_charge(statement: Option<&Statement>) -> Result<Charge> {
     let Some(statement) = statement else { return Ok(Charge::default()) };
     let allocation =
@@ -416,52 +461,72 @@ pub(crate) fn runtime(
     block: u32,
     charge: &mut Charge,
 ) -> Result<shukuzo_store::code::declared::Run> {
-    let mut runs =
-        view.runtime_runs(&(block..=block), charge).map_err(error::external("runtime"))?;
-    Ok(runs.pop().expect("the payload has a runtime"))
+    view.runtime_runs(&(block..=block), charge)
+        .and_then(|mut runs| runs.pop().ok_or(shukuzo_store::StoreError::MissingMetadata { block }))
+        .map_err(error::external("runtime"))
 }
 
 #[derive(Clone)]
-pub(crate) enum BodySource {
-    One(Arc<BodyDeclaration>),
-    Runs(ReadView),
+pub(crate) struct BodySource {
+    view: ReadView,
+    name: Arc<TableReference>,
+    columns: Option<&'static str>,
 }
 
 impl BodySource {
+    pub(crate) fn new(
+        view: &ReadView,
+        name: &TableReference,
+        columns: Option<&'static str>,
+    ) -> Self {
+        Self { view: view.clone(), name: Arc::new(name.clone()), columns }
+    }
+
     pub(crate) fn open(&self, block: u32, charge: &mut Charge) -> Result<Arc<BodyDeclaration>> {
-        match self {
-            Self::One(body) => Ok(Arc::clone(body)),
-            Self::Runs(view) => {
-                BodyDeclaration::read(view, block, &"extrinsics", None, charge.split(0))?.shared()
-            }
-        }
+        let mut scratch = charge.split(0);
+        let mut allocation = charge.split(0);
+        let call = if self.columns.is_none() {
+            Some(error::declared::Rule::Call.enter(&self.view, block, &self.name, &mut scratch)?)
+        } else {
+            None
+        };
+        let resolved =
+            BodyDeclaration::resolve(&self.view, block, &self.name, self.columns, &mut allocation)?;
+        let blocks = match call {
+            Some(run) => run.blocks,
+            None => self.view.selection(block).map_err(error::external("runtime"))?.0,
+        };
+        let mut declared = BodyDeclaration { blocks, resolved, charge: allocation };
+        declared
+            .charge
+            .grow(size_of::<BodyDeclaration>() + 2 * size_of::<usize>())
+            .map_err(error::external("declarations"))?;
+        Ok(Arc::new(declared))
     }
 }
 
 pub(crate) struct BodyDeclaration {
     pub blocks: RangeInclusive<u32>,
-    pub spec: u32,
     pub resolved: Resolved,
     pub charge: Charge,
 }
 
 impl BodyDeclaration {
-    pub(crate) fn read(
+    fn resolve(
         view: &ReadView,
         first: u32,
         name: &dyn core::fmt::Display,
         columns: Option<&str>,
-        mut charge: Charge,
-    ) -> Result<Self> {
+        charge: &mut Charge,
+    ) -> Result<Resolved> {
         crate::probe::count(crate::probe::Site::BodyRead { store: view.store() }, 1);
-        let mut rows = view
-            .extensions(&(first..=first), &mut charge)
-            .map_err(error::external("declarations"))?;
+        let mut rows =
+            view.extensions(&(first..=first), charge).map_err(error::external("declarations"))?;
         let (_, held) = rows.pop().expect("one declaration outcome at a point");
         if let Some(written) = columns
             && !matches!(held, Held::Typed { declared: Some(_), retained: _ })
         {
-            return Err(error::declared::envelope(view, first, written, &held, &mut charge)?);
+            return Err(error::declared::envelope(view, first, written, &held, charge)?);
         }
         let resolved = match held {
             Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
@@ -477,7 +542,7 @@ impl BodyDeclaration {
                     name,
                     "an envelope",
                     held.reason(),
-                    &mut charge,
+                    charge,
                 )?);
             }
             Held::Untyped(None) => {
@@ -486,47 +551,18 @@ impl BodyDeclaration {
                 )));
             }
         };
-        let run = runtime(view, first, &mut charge.split(0))?;
-        Ok(Self { blocks: run.blocks, spec: run.spec, resolved, charge })
-    }
-
-    pub(crate) fn envelope(
-        &self,
-    ) -> &shukuzo_core::schema::declaration::Wire<shukuzo_core::extrinsic::Envelope<Tree>> {
-        let Definition::Extension(envelope) = self.resolved.definition().as_ref() else {
-            unreachable!("body declaration holds an extension envelope")
-        };
-        envelope
-    }
-    fn shared(mut self) -> Result<Arc<Self>> {
-        self.charge
-            .grow(size_of::<Self>() + 2 * size_of::<usize>())
-            .map_err(error::external("declarations"))?;
-        Ok(Arc::new(self))
+        Ok(resolved)
     }
 }
 
 /// The session block gives the envelope its declared types. Positions do not need an envelope.
 pub(crate) fn body_fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<SchemaRef> {
     let mut scratch = charge.split(0);
-    let mut rows =
-        view.extensions(&(head..=head), &mut scratch).map_err(error::external("tables"))?;
-    let Some((_, Held::Typed { declared: Some((resolved, code)), retained: _ })) = rows.pop()
-    else {
-        let members = ["address", "extensions"].map(|name| Field::new(name, DataType::Null, true));
-        let value = Field::new("value", DataType::Struct(Fields::from(Vec::from(members))), true);
-        return Ok(shukuzo_store::schema::extrinsics(&value));
-    };
-    let spec = view.store().runtime_version(&code).map_err(error::external("tables"))?.spec_version;
-    let declaration = BodyDeclaration { blocks: head..=head, spec, resolved, charge: scratch };
-    let aligned = align_bodies(
-        None,
-        &(head..=head),
-        [Ok(Arc::new(declaration))],
-        &Projection::default(),
-        None,
-        charge,
-    )?;
+    let blocks = head..=head;
+    let rows = view
+        .timeline(Kind::Extension, "", "", &blocks, &mut scratch)
+        .map_err(error::external("tables"))?;
+    let aligned = align_bodies(None, &blocks, &rows, &Projection::default(), None, charge)?;
     Ok(aligned.fields())
 }
 
@@ -535,90 +571,130 @@ pub(crate) fn bodies(
     name: &TableReference,
     blocks: &RangeInclusive<u32>,
     projection: &Projection,
-    columns: Option<&str>,
+    columns: Option<&'static str>,
     calls: Option<&crate::calls::Read>,
 ) -> Result<(Aligned, BodySource)> {
     let mut charge = statement.declaration_charge()?;
-    // Genesis has no body.
-    let mut first = Some((*blocks.start()).max(1));
-    let mut source = BodySource::Runs(statement.view.clone());
-    let declarations = core::iter::from_fn(|| {
-        let block = first.take().filter(|block| block <= blocks.end())?;
-        let result = BodyDeclaration::read(&statement.view, block, name, columns, charge.split(0))
-            .and_then(BodyDeclaration::shared);
-        if let Ok(run) = &result {
-            if block == *blocks.start() && run.blocks.contains(blocks.end()) {
-                source = BodySource::One(Arc::clone(run));
-            }
-            first = run.blocks.end().checked_add(1);
-        }
-        Some(result)
-    });
+    let rows = if projection.uses("address") || projection.uses("extensions") {
+        statement
+            .view
+            .timeline(Kind::Extension, "", "", blocks, &mut charge)
+            .map_err(error::external("declarations"))?
+    } else {
+        Vec::new()
+    };
     let memory =
         datafusion::execution::memory_pool::MemoryConsumer::new("aligned extrinsic fields")
             .register(&statement.pool);
     let mut fields = crate::table::charge(Arc::new(memory))?;
-    let aligned = align_bodies(
-        Some((statement, name)),
-        blocks,
-        declarations,
-        projection,
-        calls,
-        &mut fields,
-    )?;
-    Ok((aligned, source))
+    let aligned =
+        align_bodies(Some((statement, name)), blocks, &rows, projection, calls, &mut fields)?;
+    Ok((aligned, BodySource::new(&statement.view, name, columns)))
 }
 
-fn align_bodies<I: IntoIterator<Item = Result<Arc<BodyDeclaration>>>>(
+struct Envelope<'row> {
+    first: u32,
+    definition: &'row Arc<Definition>,
+    fields: Vec<(BodyField, Cow<'row, Tree>)>,
+}
+
+fn envelopes<'row>(
+    rows: &'row [shukuzo_store::code::declared::Row],
+    projection: &Projection,
+) -> Vec<Envelope<'row>> {
+    let mut members = Vec::new();
+    for row in rows {
+        let Ok(Some(definition)) = row.definition() else { continue };
+        let Definition::Extension(wire) = definition.as_ref() else {
+            unreachable!("an extension row declares an envelope")
+        };
+        let mut fields = Vec::new();
+        if projection.uses("address") {
+            fields.push((BodyField::Address, Cow::Borrowed(&wire.root.components[0])));
+        }
+        if projection.uses("extensions") {
+            for (version, extensions) in &wire.root.versions {
+                let tree = Tree::Record(
+                    extensions.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
+                );
+                fields.push((BodyField::Extension(*version), Cow::Owned(tree)));
+            }
+        }
+        members.push(Envelope {
+            first: storage::Rows::first_block(row.state()),
+            definition,
+            fields,
+        });
+    }
+    members
+}
+
+fn align_bodies(
     scan: Option<(&Statement, &TableReference)>,
     blocks: &RangeInclusive<u32>,
-    declarations: I,
+    rows: &[shukuzo_store::code::declared::Row],
     projection: &Projection,
     calls: Option<&crate::calls::Read>,
     charge: &mut Charge,
 ) -> Result<Aligned> {
-    let mut shapes = BTreeMap::<BodyField, Shape>::new();
-    let mut declarations = declarations.into_iter().peekable();
-    if declarations.peek().is_none() {
-        return Err(DataFusionError::Plan(String::from(
-            "no extrinsic declaration for these blocks",
-        )));
-    }
-    for run in declarations {
-        let run = run?;
-        let address = if projection.uses("address") { Some(BodyField::Address) } else { None };
-        let extensions = run
-            .envelope()
-            .root
-            .versions
-            .iter()
-            .filter(|_| projection.uses("extensions"))
-            .map(|(version, _)| BodyField::Extension(*version));
-        for field in address.into_iter().chain(extensions) {
+    let members = envelopes(rows, projection);
+    let mut folds = BTreeMap::new();
+    let mut boundary = None;
+    let mut start = 0;
+    'window: for (index, envelope) in members.iter().enumerate().rev() {
+        for (field, tree) in &envelope.fields {
             let (paths, selected) = field.paths(projection);
-            let next = field.shape(&run, &paths, charge)?.expect("a declared body member");
-            let merged = match shapes.remove(&field) {
-                Some(shape) if selected => match shape.merge(next) {
-                    Ok(merged) => merged,
-                    Err(error) if error.is_incompatible() => {
-                        let (statement, name) = scan.expect("only scans align multiple runtimes");
-                        return Err(field.refusal(
-                            &statement.view,
-                            name,
-                            blocks,
-                            &run,
-                            &paths,
-                            charge,
-                        )?);
-                    }
-                    Err(error) => return Err(error::external("extrinsics alignment")(error)),
-                },
-                Some(_) | None => next,
+            let fold = match folds.entry(*field) {
+                btree_map::Entry::Vacant(slot) => slot.insert(Fold::new(field.name(), paths)),
+                btree_map::Entry::Occupied(slot) if selected => slot.into_mut(),
+                btree_map::Entry::Occupied(_) => continue,
             };
-            let _ = shapes.insert(field, merged);
+            let binding = Binding::from(tree.as_ref());
+            let change = fold
+                .push(index, envelope.definition, &binding, charge)
+                .map_err(error::external("extrinsics alignment"))?;
+            if let Some(difference) = change {
+                let (_, name) = scan.expect("only scans align several declarations");
+                let column = match field {
+                    BodyField::Address => format!("{name}.address"),
+                    BodyField::Extension(version) => format!("{name}.extensions.{version}"),
+                };
+                start = index + 1;
+                let first = members.get(start).expect("the newest envelope aligns").first;
+                let later =
+                    members.get(difference.after).expect("the index names an envelope").first;
+                boundary = Some(Box::new(Boundary::Change(Change {
+                    first,
+                    column,
+                    blocks: blocks.clone(),
+                    member: difference.member,
+                    earlier: envelope.first,
+                    later,
+                    left: difference.left,
+                    right: difference.right,
+                })));
+                break 'window;
+            }
         }
     }
     let statement = scan.map(|(statement, _)| statement);
+    let mut shapes = BTreeMap::new();
+    for (field, fold) in folds {
+        if fold.runs.first().is_some_and(|(index, _)| *index >= start) {
+            let shape =
+                fold.finish(start, charge).map_err(error::external("extrinsics alignment"))?;
+            let _ = shapes.insert(field, shape);
+        }
+    }
+    body_schema(shapes, statement, calls, boundary)
+}
+
+fn body_schema(
+    mut shapes: BTreeMap<BodyField, Shape>,
+    statement: Option<&Statement>,
+    calls: Option<&crate::calls::Read>,
+    boundary: Option<Box<Boundary>>,
+) -> Result<Aligned> {
     let uses_errors = shapes.values().any(Shape::uses_errors);
     let address = match shapes.remove(&BodyField::Address) {
         Some(shape) => body_field(shape, statement)?,
@@ -626,7 +702,7 @@ fn align_bodies<I: IntoIterator<Item = Result<Arc<BodyDeclaration>>>>(
     };
     if let Some(read) = calls {
         let fields = read.fields(address);
-        return Ok(Aligned { fields, domains: BTreeMap::new(), boundary: None, uses_errors });
+        return Ok(Aligned { fields, domains: BTreeMap::new(), boundary, uses_errors });
     }
     let other = if shapes.is_empty() {
         Field::new("extensions", DataType::Null, true)
@@ -642,20 +718,14 @@ fn align_bodies<I: IntoIterator<Item = Result<Arc<BodyDeclaration>>>>(
     Ok(Aligned {
         fields: shukuzo_store::schema::extrinsics(&value),
         domains: BTreeMap::new(),
-        boundary: None,
+        boundary,
         uses_errors,
     })
 }
 
 fn body_field(shape: Shape, statement: Option<&Statement>) -> Result<FieldRef> {
-    let mode = if statement
-        .is_some_and(|statement| statement.tables.store.chain().ss58_format().is_none())
-    {
-        FieldMode::WithoutSs58
-    } else {
-        FieldMode::Public
-    };
-    let (selection, owner) = shape.finish(mode).map_err(error::external("extrinsics"))?;
+    let (selection, owner) =
+        shape.finish(FieldMode::Public).map_err(error::external("extrinsics"))?;
     if let Some(statement) = statement {
         statement.retain_field(owner)
     }
@@ -694,87 +764,11 @@ impl BodyField {
         }
     }
 
-    fn shape(
-        self,
-        run: &BodyDeclaration,
-        paths: &[Vec<String>],
-        charge: &mut Charge,
-    ) -> Result<Option<Shape>> {
-        let wire = run.envelope();
-        let record;
-        let label;
-        let (name, tree) = match self {
-            Self::Address => ("address", &wire.root.components[0]),
-            Self::Extension(version) => {
-                let Some((_, members)) = wire.root.versions.iter().find(|(tag, _)| *tag == version)
-                else {
-                    return Ok(None);
-                };
-                record = Tree::Record(
-                    members.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
-                );
-                label = format!("{version}");
-                (label.as_str(), &record)
-            }
-        };
-        let binding = run
-            .resolved
-            .bind(tree, &wire.definitions)
-            .map_err(error::external("extrinsics declaration"))?;
-        Shape::bound(name, &binding, charge)
-            .and_then(|shape| shape.project(paths))
-            .map(Some)
-            .map_err(error::external("extrinsics declaration"))
-    }
-
-    fn refusal(
-        self,
-        view: &ReadView,
-        relation: &TableReference,
-        blocks: &RangeInclusive<u32>,
-        later: &BodyDeclaration,
-        paths: &[Vec<String>],
-        charge: &mut Charge,
-    ) -> Result<DataFusionError> {
-        let name = match self {
-            Self::Address => format!("{relation}.address"),
-            Self::Extension(version) => format!("{relation}.extensions.{version}"),
-        };
-        let mut first = *later.blocks.start();
-        // Bound: move to the previous runtime on every pass.
-        loop {
-            if first <= *blocks.start() {
-                break;
-            }
-            let earlier = BodyDeclaration::read(view, first - 1, relation, None, charge.split(0))?;
-            first = *earlier.blocks.start();
-            let Some(source) = self.shape(&earlier, paths, charge)? else { continue };
-            let destination = self
-                .shape(later, paths, charge)?
-                .expect("the later declaration contains the member");
-            let member = match source.merge(destination) {
-                Ok(_) => continue,
-                Err(error) if error.is_incompatible() => member_path(error, paths),
-                Err(error) => return Err(error::external("extrinsics alignment")(error)),
-            };
-            let before = self
-                .shape(&earlier, paths, charge)?
-                .expect("the earlier declaration contains the member");
-            let after = self
-                .shape(later, paths, charge)?
-                .expect("the later declaration contains the member");
-            let (left, right) = Shape::describe_pair(&before, &after, &member, charge)
-                .map_err(error::external("extrinsic alignment"))?;
-            return Ok(changed(
-                &name,
-                &member,
-                Some(blocks),
-                *later.blocks.start(),
-                (earlier.spec, left),
-                (later.spec, right),
-            ));
+    fn name(self) -> String {
+        match self {
+            Self::Address => String::from("address"),
+            Self::Extension(version) => format!("{version}"),
         }
-        Ok(DataFusionError::Plan(format!("the declarations of {name} do not align")))
     }
 }
 
@@ -808,33 +802,6 @@ pub(crate) fn changed(
     DataFusionError::Plan(format!(
         "cannot read {name}{member}{over}: at block {at} the declaration changes from {before} (spec {old}) to {after} (spec {new}). This change is absent from blocks up to {previous} and from blocks {at} on."
     ))
-}
-
-fn refuse<F: Fn(&storage::Declaration) -> String>(
-    name: &TableReference,
-    path: &str,
-    blocks: &RangeInclusive<u32>,
-    declarations: &[&Arc<storage::Declaration>],
-    describe: F,
-) -> Result<DataFusionError> {
-    // reason: each run is paired with its next declaration.
-    for (before, after) in declarations.iter().zip(declarations.iter().skip(1)) {
-        let before_desc = describe(before);
-        let after_desc = describe(after);
-        if before_desc == after_desc {
-            continue;
-        }
-        let name = format!("{name}.{path}");
-        return Ok(changed(
-            &name,
-            &[],
-            Some(blocks),
-            after.first,
-            (before.spec()?, before_desc),
-            (after.spec()?, after_desc),
-        ));
-    }
-    Ok(DataFusionError::Plan(format!("the declarations of {name}.{path} do not align")))
 }
 
 #[cfg(test)]
@@ -891,7 +858,7 @@ mod tests {
         let name = TableReference::partial("Ledger", "Value");
         let history = statement.storage_declarations(&name, 0).unwrap();
         let (_, own) = history.point(&name, 0, &mut Charge::default()).unwrap();
-        let binding = own.binding(&own.storage().value).unwrap();
+        let binding = Binding::from(&own.storage().value);
         let before = pool.reserved();
         let column =
             Shape::bound_reserved("value", &binding, &mut column_charge(Some(&statement)).unwrap())

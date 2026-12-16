@@ -268,10 +268,12 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             .unwrap()
             .unwrap();
             let shukuzo_core::merkle::Entry::Main(prefix) = &declaration.entry else { panic!() };
-            let storage = declaration.storage();
+            let (_, resolved) =
+                declaration.resolve(&built.store.read_view(), number, &mut charge).unwrap();
+            let storage = resolved.storage();
             let key_decl = shukuzo_core::schema::alignment::Declaration::bound(
                 "key_0",
-                &declaration.binding(&storage.keys[0]).unwrap(),
+                &resolved.bind(&storage.root.keys[0], &storage.definitions).unwrap(),
                 &mut charge,
             )
             .unwrap();
@@ -293,18 +295,16 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             )
             .unwrap();
             let key = [prefix.bytes(), suffix.as_slice()].concat();
-            let val_decl = shukuzo_core::schema::alignment::Declaration::bound_reserved(
+            let (selection, _owner) = shukuzo_core::schema::alignment::Shape::bound_reserved(
                 "value",
-                &declaration.binding(&storage.value).unwrap(),
+                &resolved.bind(&storage.root.value, &storage.definitions).unwrap(),
                 &mut charge,
             )
+            .and_then(|shape| shape.finish(shukuzo_core::schema::alignment::FieldMode::Public))
             .unwrap();
-            let val_domain =
-                shukuzo_core::schema::alignment::Domain::new_charged(&[val_decl], &mut charge)
-                    .unwrap();
             let val_program = shukuzo_core::decode::program::Program::declared(
-                &declaration.binding(&storage.value).unwrap(),
-                &val_domain.selection(),
+                &resolved.bind(&storage.root.value, &storage.definitions).unwrap(),
+                &selection,
                 &mut charge,
             )
             .unwrap();
@@ -620,15 +620,24 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
             "{refused}: no history is kept at block {block}; `shukuzo status` names the history this store keeps"
         )
     };
-    let cases = [
+    for (sql, expected) in [
         (
             "SELECT count(*) FROM extrinsics WHERE block BETWEEN 8870703 AND 8870704",
             missing("extrinsics", 8_870_704),
         ),
         (
+            "SELECT count(*) FROM events WHERE block BETWEEN 8870703 AND 8870704",
+            missing("events", 8_870_704),
+        ),
+        (
             "SELECT count(*) FROM changes.NotARealPallet.DoesNotExist WHERE block = 8870600",
             "no runtime of the chain declares changes.NotARealPallet.DoesNotExist".to_owned(),
         ),
+    ] {
+        let error = session.prepare(sql, Vec::new(), false).await.unwrap_err();
+        assert_eq!(crate::error::wording(&error).to_string(), expected, "{sql}");
+    }
+    for (sql, expected) in [
         ("SELECT count(*) FROM extrinsics WHERE block = 8870575", missing("extrinsics", 8_870_575)),
         (
             "SELECT count(*) FROM extrinsics e LEFT JOIN (SELECT 1 AS n) k ON e.block = 8870600 WHERE e.extrinsic = 0",
@@ -642,22 +651,8 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
             "SELECT count(*) FROM events WHERE block = 8870575",
             "events: no storage metadata is kept at block 8870575".to_owned(),
         ),
-        (
-            "SELECT count(*) FROM events WHERE block BETWEEN 8870703 AND 8870704",
-            missing("events", 8_870_704),
-        ),
-    ];
-    let mut failures = Vec::new();
-    for (sql, expected) in cases {
-        match session.prepare(sql, Vec::new(), false).await {
-            Ok(_) => failures.push(format!("{sql}: unexpectedly planned")),
-            Err(error) => {
-                let message = crate::error::wording(&error).to_string();
-                if message != expected {
-                    failures.push(format!("{sql}: {message}"));
-                }
-            }
-        }
+    ] {
+        let error = crate::history::tests::first_error(&session, sql).await;
+        assert_eq!(crate::error::wording(&error).to_string(), expected, "{sql}");
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

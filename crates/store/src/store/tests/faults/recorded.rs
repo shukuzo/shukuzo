@@ -943,16 +943,18 @@ fn prepared_index(
         )
         .unwrap();
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 26).unwrap());
-    let prepared = store
+    let (prepared, refusal) = store
         .prepare_lookup(
             Arc::new(captured),
             index.clone(),
             crate::import::Occurrence::Keys,
             blocks.clone(),
+            crate::import::Direction::Forward,
             &budget,
-            &|| true,
         )
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
+    assert_eq!(prepared.blocks(), *blocks);
     let keys = Kind::Storage(file::Storage::Changes(
         crate::import::Occurrence::Keys.entry(index).unwrap(),
     ));

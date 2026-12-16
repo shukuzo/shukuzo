@@ -41,6 +41,7 @@ impl Signature {
             | Definition::Outer(_)
             | Definition::Constant(_)
             | Definition::Index(_)
+            | Definition::Sources { event: _, signer: _ }
             | Definition::Extension(_) => unreachable!("only a view or API declares a method"),
         };
         Self { blocks, spec, resolved, view }
@@ -57,6 +58,7 @@ impl Signature {
             | Definition::Outer(_)
             | Definition::Constant(_)
             | Definition::Index(_)
+            | Definition::Sources { event: _, signer: _ }
             | Definition::Extension(_) => {
                 unreachable!("call declaration holds an api or view method")
             }

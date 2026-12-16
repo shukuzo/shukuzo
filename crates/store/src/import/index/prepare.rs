@@ -106,6 +106,16 @@ impl fmt::Debug for Index {
 }
 
 impl Index {
+    /// The captured history the sources were read from.
+    pub fn history(&self) -> Arc<History> {
+        Arc::clone(&self.history)
+    }
+
+    /// The blocks the index spans.
+    pub fn blocks(&self) -> RangeInclusive<u32> {
+        self.blocks.clone()
+    }
+
     /// The posting source names for the run containing `block`, held by `charge`.
     pub fn source_names(
         &self,
@@ -450,18 +460,17 @@ pub(crate) fn prepare(
     history: Arc<History>,
     entry: Entry,
     occurrence: Occurrence,
-    blocks: RangeInclusive<u32>,
+    mut blocks: RangeInclusive<u32>,
+    direction: Direction,
     budget: &Arc<Budget>,
-    active: &dyn Fn() -> bool,
-) -> Result<Index, StoreError> {
+) -> Result<(Index, Option<StoreError>), StoreError> {
     if !matches!(entry, Entry::Index(_)) || !Arc::ptr_eq(history.core(), store.core()) {
         return Err(StoreError::InvalidSource);
     }
     history.lookup_bounds(&entry, &blocks)?;
-    crate::import::require_active(Some(active))?;
     let mut charge = budget
         .charge(availability::entry_bytes(&entry)? + size_of::<Index>() + 2 * size_of::<usize>())?;
-    let latest = store.core().published.load_full();
+    let latest = history.sources();
     let open = latest
         .published
         .drained()
@@ -483,28 +492,73 @@ pub(crate) fn prepare(
         open,
         tail: Vec::new(),
     };
-    let public = latest.public_catalogue();
-    let catalogue = latest.published.catalogue.clone();
     let _ = history.lookup_typed(store, &entry, occurrence, &blocks, Some(budget))?;
-    let mut next = Some(*blocks.start());
-    // Bound: next advances past each covering file's end block until past blocks or unfiled.
+    let stop = cover(latest, &mut coverage, &blocks, direction, &mut charge)?;
+    let refusal = if let Some((block, mut error)) = stop {
+        if matches!(error, StoreError::MissingIndexRows { index: _, block: _ })
+            && let Err(cause) =
+                history.require_lookup_input(store, &entry, occurrence, block, budget)
+        {
+            error = cause;
+        }
+        blocks = match direction {
+            Direction::Forward if block > *blocks.start() => *blocks.start()..=block - 1,
+            Direction::Reverse if block < *blocks.end() => block + 1..=*blocks.end(),
+            Direction::Forward | Direction::Reverse => return Err(error),
+        };
+        Some(error)
+    } else {
+        None
+    };
+    let catalogue = latest.published.catalogue.clone();
+    Ok((Index { history, entry, blocks, catalogue, coverage, charge }, refusal))
+}
+
+fn cover(
+    latest: &crate::store::Committed,
+    coverage: &mut Coverage,
+    blocks: &RangeInclusive<u32>,
+    direction: Direction,
+    charge: &mut Charge,
+) -> Result<Option<(u32, StoreError)>, StoreError> {
+    let public = latest.public_catalogue();
+    let mut next = Some(match direction {
+        Direction::Forward => *blocks.start(),
+        Direction::Reverse => *blocks.end(),
+    });
+    // Bound: each pass consumes an entire file or the open tail.
     while let Some(from) = next.filter(|from| blocks.contains(from)) {
-        crate::import::require_active(Some(active))?;
-        if !coverage.filed(from) {
-            next = capture_open(&latest, &mut coverage, from, *blocks.end(), &mut charge)?;
+        if let Some(open) = coverage.open.filter(|open| from >= *open) {
+            match capture_open(latest, coverage, open, *blocks.end(), direction, charge) {
+                Ok(None) if direction == Direction::Forward => return Ok(None),
+                Ok(None) => {
+                    next = open.checked_sub(1);
+                    continue;
+                }
+                Ok(Some(block)) => next = Some(block),
+                Err(error @ StoreError::KeysPending { block })
+                    if direction == Direction::Forward =>
+                {
+                    return Ok(Some((block, error)));
+                }
+                Err(error) => return Err(error),
+            }
             break;
         }
-        let kind = coverage.at(from);
-        let Some((binding, held)) = covered(&catalogue, kind, from) else { break };
+        let Some((binding, held)) = covered(&latest.published.catalogue, coverage.at(from), from)
+        else {
+            break;
+        };
         let _ = public.row(binding)?;
-        next = held.record().range.blocks().end().checked_add(1);
+        let range = held.record().range.blocks();
+        next = match direction {
+            Direction::Forward => range.end().checked_add(1),
+            Direction::Reverse => range.start().checked_sub(1),
+        };
     }
-    if let Some(block) = next.filter(|from| blocks.contains(from)) {
-        history.require_lookup_input(store, &entry, occurrence, block, budget)?;
-        return Err(StoreError::MissingIndexRows { index: occurrence, block });
-    }
-    crate::import::require_active(Some(active))?;
-    Ok(Index { history, entry, blocks, catalogue, coverage, charge })
+    Ok(next
+        .filter(|from| blocks.contains(from))
+        .map(|block| (block, StoreError::MissingIndexRows { index: coverage.occurrence, block })))
 }
 
 fn capture_open(
@@ -512,37 +566,44 @@ fn capture_open(
     coverage: &mut Coverage,
     open: u32,
     end: u32,
+    direction: Direction,
     charge: &mut Charge,
 ) -> Result<Option<u32>, StoreError> {
     let file::Kind::Storage(Storage::Changes(physical)) = &coverage.changes else {
         return Err(StoreError::InvalidSource);
     };
     let mut expected = open;
-    for (_, range, source) in &latest.sources {
-        if *range.start() > end {
-            break;
+    let mut gap = None;
+    let overlays = latest.sources.iter().flat_map(|(_, _, source)| source.overlays());
+    for block in overlays.take_while(|block| block.number() <= end) {
+        let number = block.number();
+        let group = block.occurrences().0.get(physical);
+        if matches!(group, Some(Rows::Pending)) {
+            return Err(StoreError::KeysPending { block: number });
         }
-        for block in source.overlays().iter().take_while(|block| block.number() <= end) {
-            let number = block.number();
-            let group = block.occurrences().0.get(physical);
-            if matches!(group, Some(Rows::Pending)) {
-                return Err(StoreError::KeysPending { block: number });
-            }
-            if number < open {
-                continue;
-            }
-            if number != expected || group.is_none() {
+        if number < open {
+            continue;
+        }
+        if number != expected || group.is_none() {
+            if direction == Direction::Forward {
                 return Ok(Some(expected));
             }
+            coverage.tail.clear();
+            gap = Some(if group.is_none() { number } else { number - 1 });
+        }
+        if group.is_some() {
             charge.reserve(&mut coverage.tail, 1)?;
             coverage.tail.push(block.clone());
-            if number == end {
-                return Ok(None);
-            }
-            expected += 1;
         }
+        if number == end {
+            return Ok(gap);
+        }
+        expected = number + 1;
     }
-    Ok(Some(expected))
+    Ok(Some(match direction {
+        Direction::Forward => expected,
+        Direction::Reverse => end,
+    }))
 }
 
 pub(crate) fn covered<'catalogue>(

@@ -57,6 +57,7 @@ pub(crate) struct Decoding<'shape> {
 
 pub(crate) enum Recipe {
     Storage {
+        blocks: core::ops::RangeInclusive<u32>,
         declaration: Arc<crate::storage::Declaration>,
         removed: bool,
         projection: DeclaredStorage,
@@ -70,14 +71,19 @@ pub(crate) enum Recipe {
 impl Recipe {
     fn covers(&self, typed: &Typed, block: u32) -> bool {
         match (self, &typed.declared) {
-            (Self::Storage { declaration, removed, projection: _ }, Declared::Storage(source)) => {
-                Arc::ptr_eq(declaration, source) && typed.removed.is_some() == *removed
+            (
+                Self::Storage { blocks, declaration, removed, projection: _ },
+                Declared::Storage(source),
+            ) => {
+                blocks.contains(&block)
+                    && Arc::ptr_eq(declaration, source)
+                    && typed.removed.is_some() == *removed
             }
             (Self::Body { blocks, projection: _ }, Declared::Bodies { source: _, calls: _ }) => {
                 blocks.contains(&block)
             }
             (
-                Self::Storage { declaration: _, removed: _, projection: _ },
+                Self::Storage { blocks: _, declaration: _, removed: _, projection: _ },
                 Declared::Bodies { source: _, calls: _ },
             )
             | (Self::Body { blocks: _, projection: _ }, Declared::Storage(_)) => false,
@@ -89,8 +95,13 @@ impl Recipe {
         match &typed.declared {
             Declared::Storage(storage) => {
                 let removed = typed.removed.is_some();
+                let view = decoding.view.expect("a storage read pins a publication");
+                let at = if removed { storage.first } else { block };
+                let mut scratch = charge.split(0);
+                let (span, resolved) = storage.resolve(view, at, &mut scratch)?;
+                let blocks = if removed { 0..=u32::MAX } else { span };
                 let projection = compile_storage(
-                    storage,
+                    &resolved,
                     decoding.fields,
                     &StorageOptions {
                         aligned: typed.aligned.as_deref(),
@@ -101,7 +112,7 @@ impl Recipe {
                     },
                     charge,
                 )?;
-                Ok(Self::Storage { declaration: Arc::clone(storage), removed, projection })
+                Ok(Self::Storage { blocks, declaration: Arc::clone(storage), removed, projection })
             }
             Declared::Bodies { source, calls } => {
                 let body = source.open(block, &mut charge)?;
@@ -115,6 +126,7 @@ impl Recipe {
 
 impl Decoding<'_> {
     pub(crate) fn recipe(&mut self, typed: &Typed, block: u32) -> Result<Box<Recipe>> {
+        let block = self.point_block.unwrap_or(block);
         if let Some(active) = self.active.take()
             && active.covers(typed, block)
         {
@@ -167,14 +179,50 @@ struct StorageOptions<'shape> {
     value_literal: Option<&'shape dyn Array>,
 }
 
+fn compile_keys(
+    resolved: &shukuzo_store::code::declared::Resolved,
+    target: &SchemaRef,
+    options: &StorageOptions<'_>,
+    hashers: &[StorageHasher],
+    key_mask: &[bool],
+    charge: &mut Charge,
+) -> Result<Vec<Program>> {
+    let storage = resolved.storage();
+    let aligned = options.aligned;
+    let mut keys = Vec::with_capacity(hashers.len());
+    // reason: key_mask has one slot per hasher.
+    for (position, (&hasher, &selected)) in hashers.iter().zip(key_mask).enumerate() {
+        let key_tree = storage.root.keys.get(position).expect("each hasher has a key declaration");
+        let binding = resolved
+            .bind(key_tree, &storage.definitions)
+            .map_err(error::external("declarations"))?;
+        let program = if hasher.ends_with_key() && selected {
+            let col_name = format!("key_{position}");
+            let selection = match aligned.and_then(|aligned| aligned.domain(&col_name)) {
+                Some(domain) => domain.selection(),
+                None => Selection::new(Arc::new(target.field_with_name(&col_name)?.clone())),
+            }
+            .with_ss58(options.ss58);
+            Program::declared(&binding, &selection, charge)
+                .map_err(error::external("history projection"))?
+        } else {
+            Program::skip_declared(&binding, charge)
+                .map_err(error::external("history projection"))?
+        };
+        keys.push(program);
+    }
+    Ok(keys)
+}
+
 fn compile_storage(
-    declared: &crate::storage::Declaration,
+    resolved: &shukuzo_store::code::declared::Resolved,
     target: &SchemaRef,
     options: &StorageOptions<'_>,
     mut charge: Charge,
 ) -> Result<DeclaredStorage> {
     let StorageOptions { aligned, value_paths: _, removed, ss58, value_literal } = *options;
-    let hashers = declared.hashers();
+    let storage = resolved.storage();
+    let hashers: Vec<_> = storage.root.hashers().collect();
     let mut key_mask = vec![false; hashers.len()];
     let mut columns = Vec::with_capacity(target.fields().len());
     let mut value_field = None;
@@ -201,28 +249,10 @@ fn compile_storage(
             }
         }
     }
-    let mut keys = Vec::with_capacity(hashers.len());
-    // reason: key_mask has one slot per hasher.
-    for (position, (&hasher, &selected)) in hashers.iter().zip(&key_mask).enumerate() {
-        let key_tree =
-            declared.storage().keys.get(position).expect("each hasher has a key declaration");
-        let binding = declared.binding(key_tree)?;
-        let program = if hasher.ends_with_key() && selected {
-            let col_name = format!("key_{position}");
-            let selection = match aligned.and_then(|aligned| aligned.domain(&col_name)) {
-                Some(domain) => domain.selection(),
-                None => Selection::new(Arc::new(target.field_with_name(&col_name)?.clone())),
-            }
-            .with_ss58(ss58);
-            Program::declared(&binding, &selection, &mut charge)
-                .map_err(error::external("history projection"))?
-        } else {
-            Program::skip_declared(&binding, &mut charge)
-                .map_err(error::external("history projection"))?
-        };
-        keys.push(program);
-    }
-    let value_binding = declared.binding(&declared.storage().value)?;
+    let keys = compile_keys(resolved, target, options, &hashers, &key_mask, &mut charge)?;
+    let value_binding = resolved
+        .bind(&storage.root.value, &storage.definitions)
+        .map_err(error::external("declarations"))?;
     let value_field = value_field.filter(|_| !removed);
     let value = compile_value(&value_binding, value_field, options, &mut charge)?;
     let value_equals = match value_literal {
@@ -341,10 +371,23 @@ fn compile_body(
         declared.resolved.outer(shukuzo_core::schema::OuterEnum::Call).ok(),
         declared.resolved.outer(shukuzo_core::schema::OuterEnum::Event).ok(),
     ];
-    let body =
-        DeclaredBody::compile(declared.envelope(), outer, fields, decoding.ss58, &mut charge)
-            .map_err(error::external("history projection"))?;
+    let body = DeclaredBody::compile(
+        declared.resolved.envelope(),
+        outer,
+        fields,
+        decoding.ss58,
+        &mut charge,
+    )
+    .map_err(body_error)?;
     Ok(DeclaredBodyProjection { body: Some(body), calls, charge })
+}
+
+fn body_error(failure: shukuzo_core::schema::alignment::AlignmentError) -> DataFusionError {
+    if matches!(failure, shukuzo_core::schema::alignment::AlignmentError::MissingSs58Format) {
+        error::external("extrinsics")(failure)
+    } else {
+        error::external("history projection")(failure)
+    }
 }
 
 fn chunk_end<T, F: Fn(&T) -> usize>(rows: &[T], at: usize, step: usize, bytes_of: F) -> usize {
@@ -937,15 +980,16 @@ fn decode(
     {
         let mut recipe = decoding.recipe(typed, first.block)?;
         let count = match recipe.as_ref() {
-            Recipe::Body { blocks, projection: _ } => {
-                rest.iter().take_while(|row| blocks.contains(&row.block)).count()
-            }
-            Recipe::Storage { declaration: _, removed: _, projection: _ } => rest.len(),
+            Recipe::Body { blocks, projection: _ }
+            | Recipe::Storage { blocks, declaration: _, removed: _, projection: _ } => rest
+                .iter()
+                .take_while(|row| blocks.contains(&decoding.point_block.unwrap_or(row.block)))
+                .count(),
         };
         let (group, after) =
             rest.split_at_checked(count).expect("the run lies within the versions");
         match recipe.as_mut() {
-            Recipe::Storage { declaration: _, removed: _, projection } => {
+            Recipe::Storage { blocks: _, declaration: _, removed: _, projection } => {
                 projection.decode_versions(group, entry, decoding, output)?
             }
             Recipe::Body { blocks: _, projection } => {

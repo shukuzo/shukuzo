@@ -186,7 +186,6 @@ pub(crate) fn lookup_outcomes(
     lookups: &[(Occurrence, RangeInclusive<u32>)],
 ) -> Vec<String> {
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let active = || true;
     let refusal = |error: StoreError| format!("{:?} {error:?}", error.kind());
     let mut outcomes = Vec::new();
     for (occurrence, blocks) in lookups {
@@ -201,19 +200,19 @@ pub(crate) fn lookup_outcomes(
                 index.clone(),
                 *occurrence,
                 blocks.clone(),
+                crate::import::Direction::Forward,
                 &budget,
-                &active,
             )
         });
         let mut admission = Charge::default();
         let outcome = match prepared {
-            Ok(prepared) => {
+            Ok((prepared, None)) => {
                 match index::prepare::tests::collect(&prepared, &[], usize::MAX, &mut admission) {
                     Ok(rows) => format!("{} rows", rows.len()),
                     Err(error) => refusal(error),
                 }
             }
-            Err(error) => refusal(error),
+            Ok((_, Some(error))) | Err(error) => refusal(error),
         };
         outcomes.push(format!("{occurrence:?} {blocks:?}: {outcome}"));
     }
@@ -1075,16 +1074,17 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
             Some(&budget),
         )
         .unwrap();
-    let prepared = store
+    let (prepared, refusal) = store
         .prepare_lookup(
             Arc::new(history),
             index,
             Occurrence::Events,
             block..=block,
+            crate::import::Direction::Forward,
             &budget,
-            &|| true,
         )
         .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
     let mut charge = Charge::default();
     let rows = index::prepare::tests::collect(&prepared, &[], usize::MAX, &mut charge).unwrap();
     let expected = (Vec::<u8>::new(), entry("Events"), [0_u8, 0, 0].as_slice()).encode();

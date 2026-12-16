@@ -167,15 +167,12 @@ impl Report {
     }
 }
 
-/// A reader's selected range, with the runtime count when the reader holds it.
-pub(crate) fn blocks(range: &RangeInclusive<u32>, runtimes: Option<usize>) -> String {
-    spans(core::iter::once(range.clone()), runtimes)
+/// A reader's selected range.
+pub(crate) fn blocks(range: &RangeInclusive<u32>) -> String {
+    spans(core::iter::once(range.clone()))
 }
 
-pub(crate) fn spans<I: Iterator<Item = RangeInclusive<u32>> + Clone>(
-    ranges: I,
-    runtimes: Option<usize>,
-) -> String {
+pub(crate) fn spans<I: Iterator<Item = RangeInclusive<u32>> + Clone>(ranges: I) -> String {
     let count = ranges
         .clone()
         .map(|range| u64::from(*range.end()) + 1 - u64::from(*range.start()))
@@ -193,16 +190,10 @@ pub(crate) fn spans<I: Iterator<Item = RangeInclusive<u32>> + Clone>(
         }
     }
     if count == 1 {
-        detail.push_str(" (1 block");
+        detail.push_str(" (1 block)");
     } else {
-        write!(detail, " ({count} blocks").expect("writing to a string succeeds");
+        write!(detail, " ({count} blocks)").expect("writing to a string succeeds");
     }
-    match runtimes {
-        Some(1) => detail.push_str(", 1 runtime"),
-        Some(total) => write!(detail, ", {total} runtimes").expect("writing to a string succeeds"),
-        None => {}
-    }
-    detail.push(')');
     detail
 }
 

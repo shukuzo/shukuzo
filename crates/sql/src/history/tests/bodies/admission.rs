@@ -111,7 +111,7 @@ enum Fixture {
     Upgrades,
 }
 
-fn store(fixture: Fixture) -> (Scratch, Arc<Store>) {
+fn store(fixture: Fixture) -> (Scratch, Arc<Store>, Vec<u8>) {
     let events = frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec();
     // reason: a key type of two storage maps is an index, which finds the blocks an account
     // signed in through the extrinsics it signed.
@@ -185,19 +185,19 @@ fn store(fixture: Fixture) -> (Scratch, Arc<Store>) {
         bodies.push(body);
     }
     let bodies: [Vec<OpaqueExtrinsic>; 35] = bodies.try_into().unwrap();
-    let (directory, store, _, _) = tests::bootstrapped(
+    let (directory, store, _, document) = tests::bootstrapped(
         runtime(*KEPT.start()),
         states,
         bodies,
         &tests::Setup { format: Some(42), snapshots: &[], close: false },
     );
     while tests::close(&store).is_some() {}
-    (directory, store)
+    (directory, store, document)
 }
 
 #[tokio::test]
 async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
-    let (_directory, store) = store(Fixture::Signers);
+    let (_directory, store, _) = store(Fixture::Signers);
     let events = frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec();
     let entry =
         shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&events).into_owned());
@@ -241,10 +241,62 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
     }
 }
 
+#[tokio::test]
+async fn newest_calls_read_only_entered_runs() {
+    let (directory, store, document) = store(Fixture::Upgrades);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let reads = crate::probe::tests::Watch::bodies(&store);
+    let sql = format!(
+        "SELECT block FROM calls WHERE block BETWEEN {FIRST} AND {} ORDER BY block DESC LIMIT 5",
+        FIRST + BLOCKS - 1
+    );
+    let _ =
+        session.prepare(&sql.replace("SELECT block", "SELECT *"), Vec::new(), false).await.unwrap();
+    assert_eq!(reads.passes(), 0);
+    let rows = tests::rows(&mut session, &sql).await;
+    let blocks = rows.column(0).as_primitive::<UInt32Type>();
+    assert!(blocks.values().iter().copied().eq((FIRST..FIRST + BLOCKS).rev().take(5)));
+    assert_eq!(reads.passes(), 5);
+
+    drop((reads, session, store));
+    {
+        let database = redb::Database::open(directory.path().join("store.redb")).unwrap();
+        let write = database.begin_write().unwrap();
+        let runtimes = redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes");
+        write.open_table(runtimes).unwrap().retain(|_, _| false).unwrap();
+        write.commit().unwrap();
+    }
+    let store = tests::reopen(directory.path(), &document);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let lookup = sql.replace("FROM calls", &format!("FROM events(X'{}')", "03".repeat(32)));
+    let explain = tests::rows(&mut session, &format!("EXPLAIN {lookup}")).await;
+    assert!(explain.num_rows() > 0);
+    let error = tests::first_error(&session, &lookup).await;
+    assert!(shukuzo_core::error::report(&error).contains("database lacks a record"), "{error}");
+}
+
+#[tokio::test]
+async fn forward_calls_read_each_run_once() {
+    let (_directory, store, _) = store(Fixture::Upgrades);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let reads = crate::probe::tests::Watch::bodies(&store);
+    let sql = format!(
+        "SELECT block FROM calls WHERE block BETWEEN {FIRST} AND {} ORDER BY block",
+        FIRST + BLOCKS - 1
+    );
+    let _ =
+        session.prepare(&sql.replace("SELECT block", "SELECT *"), Vec::new(), false).await.unwrap();
+    assert_eq!(reads.passes(), 0);
+    let rows = tests::rows(&mut session, &sql).await;
+    let blocks = rows.column(0).as_primitive::<UInt32Type>();
+    assert!(blocks.values().iter().copied().eq(FIRST..FIRST + BLOCKS));
+    assert_eq!(reads.passes(), BLOCKS as usize);
+}
+
 /// Equal declarations in successive runtimes hold one decoder reservation.
 #[tokio::test]
 async fn held_value_programs_are_charged_to_the_selection() {
-    let (_directory, store) = store(Fixture::Upgrades);
+    let (_directory, store, _) = store(Fixture::Upgrades);
     let head = Head::new(Arc::clone(&store));
     event_payloads(&head).await;
     for (table, projection, count) in [
@@ -262,7 +314,6 @@ async fn held_value_programs_are_charged_to_the_selection() {
         let session = head.served(&declared, Arc::clone(&pool)).unwrap();
         let before = pool.reserved();
         let reads = crate::probe::tests::Watch::bodies(&store);
-        let expected = if table == "changes.Ledger.Record" { 0 } else { count as usize };
         let (logical, _) = session
             .prepare(
                 &format!(
@@ -308,7 +359,7 @@ async fn held_value_programs_are_charged_to_the_selection() {
         if table == "extrinsics" {
             assert!(selection_refs.is_some());
         }
-        assert_eq!(reads.passes(), expected, "planned {table}");
+        assert_eq!(reads.passes(), 0, "planned {table}");
         let planned = pool.reserved();
         let config = session.state().config().clone().with_batch_size(1);
         // Charge input buffers separately so only the projection changes the statement's figure.
@@ -337,7 +388,7 @@ async fn held_value_programs_are_charged_to_the_selection() {
         assert!(blocks.into_iter().eq(FIRST..FIRST + count), "{table}");
         drop(batches);
         assert_eq!(pool.reserved(), planned, "{table}");
-        let total = if count == 1 { expected } else { 2 * expected };
+        let total = if table == "changes.Ledger.Record" { 0 } else { count as usize };
         assert_eq!(reads.passes(), total, "executed {table}");
         let retained = Arc::clone(source);
         drop((selections, physical, logical));

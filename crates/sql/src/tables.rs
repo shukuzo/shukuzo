@@ -33,11 +33,10 @@ use datafusion::physical_plan::ExecutionPlan;
 use frame_metadata::RuntimeMetadata;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
-use shukuzo_core::schema::declaration::Address;
 use shukuzo_kernel::limits::Depth;
 use shukuzo_store::code::declared::Kind;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{History, LookupSource, Occurrence, Requested};
+use shukuzo_store::import::{History, Occurrence, Requested};
 use shukuzo_store::{ReadView, Store, availability, code};
 use sp_core::storage::well_known_keys;
 
@@ -786,12 +785,7 @@ impl Statement {
         )
     }
 
-    fn capture_history(
-        &self,
-        state: &SessionState,
-        inputs: &[Requested],
-        lookups: &[LookupSource],
-    ) -> Result<()> {
+    fn capture_history(&self, state: &SessionState, inputs: &[Requested]) -> Result<()> {
         if inputs.is_empty() || self.captured.get().is_some() {
             return Ok(());
         }
@@ -799,7 +793,7 @@ impl Statement {
         let budget = history::query(&self.pool)?;
         let capture = self
             .view
-            .history_with_lookups(&self.tables.head, inputs, lookups, Some(&budget))
+            .history(&self.tables.head, inputs, Some(&budget))
             .map_err(error::external("tables"))?;
         let _ = self.captured.get_or_init(|| Arc::new(capture));
         Ok(())
@@ -821,7 +815,7 @@ pub(crate) fn materialize(
     let mut collected = Collected::default();
     collect_scans(state, statement, &pushed, None, &[], &mut collected, session::STATEMENT)?;
     if !statement.declarations_only {
-        statement.capture_history(state, &collected.inputs, &collected.lookups)?;
+        statement.capture_history(state, &collected.inputs)?;
     }
     let mut cursor = collected.planned.into_iter();
     let materialized = replace_scans(statement, pushed, &mut cursor, session::STATEMENT)?;
@@ -832,7 +826,6 @@ pub(crate) fn materialize(
 struct Collected {
     planned: Vec<PlannedScan>,
     inputs: Vec<Requested>,
-    lookups: Vec<LookupSource>,
 }
 
 fn has_catalog_scan(mut plan: &LogicalPlan) -> Result<bool> {
@@ -1076,15 +1069,10 @@ struct PlannedChanges {
     projection: storage::Projection,
 }
 
-struct Signer {
-    address: (String, ScalarValue),
-    runs: Vec<code::declared::Run>,
-}
-
 struct PlannedExtrinsics {
     blocks: RangeInclusive<u32>,
     relation: history::Relation,
-    signer: Option<Signer>,
+    signer: Option<(String, ScalarValue)>,
 }
 
 struct PlannedPoint {
@@ -1109,10 +1097,18 @@ enum TimeProjection {
 }
 
 enum PlannedScan {
-    Empty { schema: SchemaRef },
+    Empty {
+        schema: SchemaRef,
+    },
     Fixed(Fixed),
-    Blocks { blocks: RangeInclusive<u32> },
-    Events { blocks: RangeInclusive<u32>, arm: Option<Box<calls::Arm>> },
+    Blocks {
+        blocks: RangeInclusive<u32>,
+    },
+    Events {
+        blocks: RangeInclusive<u32>,
+        arm: Option<Box<calls::Arm>>,
+        fields: events::RecordFields,
+    },
     Extrinsics(Box<PlannedExtrinsics>),
     Point(Box<PlannedPoint>),
     Changes(Box<PlannedChanges>),
@@ -1418,33 +1414,11 @@ fn plan_scan(
         ScanKind::Fixed(fixed) => Ok(PlannedScan::Fixed(*fixed)),
         ScanKind::Blocks { upper } => plan_blocks_scan(statement, *upper, &filters, collected),
         ScanKind::Events { upper } => {
-            let (cap, blocks) = history_bounds(filters.filters, 0, last, *upper);
-            let blocks =
-                select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
-            let arm =
-                Catalog::arm(name).map(|_| Box::new(calls::Arm { name: name.clone(), at: cap }));
-            if blocks.is_empty() {
-                let fields = events::fields(
-                    &statement.view,
-                    cap,
-                    arm.as_deref(),
-                    &mut statement.declaration_charge()?,
-                )?;
-                return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
-            }
-            collected.inputs.push(Requested { entries: BTreeSet::new(), blocks: blocks.clone() });
-            collected.lookups.push(LookupSource::Events(blocks.clone()));
-            Ok(PlannedScan::Events { blocks, arm })
+            plan_events_scan(statement, &catalog_scan.schema, name, *upper, &filters, &projection)
         }
-        ScanKind::Calls { upper } | ScanKind::Extrinsics { upper } => plan_extrinsics_scan(
-            statement,
-            catalog_scan,
-            name,
-            *upper,
-            &filters,
-            projection,
-            collected,
-        ),
+        ScanKind::Calls { upper } | ScanKind::Extrinsics { upper } => {
+            plan_extrinsics_scan(statement, catalog_scan, name, *upper, &filters, projection)
+        }
         ScanKind::Point { source, constraints: _ } => {
             plan_point_scan(statement, name, source.as_ref(), &filters)
         }
@@ -1452,16 +1426,50 @@ fn plan_scan(
             plan_changes_scan(statement, name, *upper, &filters, projection, collected)
         }
         ScanKind::Lookup { function: _, value: _, blocks: _ } => {
-            plan_lookup_scan(statement, &catalog_scan.kind, &filters, collected)
+            plan_lookup_scan(statement, &catalog_scan.kind, &filters)
         }
     }
+}
+
+fn plan_events_scan(
+    statement: &Statement,
+    schema: &SchemaRef,
+    name: &TableReference,
+    upper: Option<u32>,
+    filters: &ScanFilters<'_>,
+    projection: &storage::Projection,
+) -> Result<PlannedScan> {
+    let (cap, blocks) =
+        history_bounds(filters.filters, 0, statement.tables.head.header().number, upper);
+    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
+    if !blocks.is_empty() {
+        availability::requested(&blocks, &statement.tables.head)
+            .map_err(error::external("events"))?;
+    }
+    let arm = Catalog::arm(name).map(|_| Box::new(calls::Arm { name: name.clone(), at: cap }));
+    if arm.is_none() && events::fixed(projection) {
+        return Ok(if blocks.is_empty() {
+            PlannedScan::Empty { schema: Arc::clone(schema) }
+        } else {
+            PlannedScan::Events { blocks, arm: None, fields: events::RecordFields::Fixed }
+        });
+    }
+    if blocks.is_empty() {
+        let fields = events::fields(
+            &statement.view,
+            cap,
+            arm.as_deref(),
+            &mut statement.declaration_charge()?,
+        )?;
+        return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
+    }
+    Ok(PlannedScan::Events { blocks, arm, fields: events::RecordFields::Aligned })
 }
 
 fn plan_lookup_scan(
     statement: &Statement,
     kind: &ScanKind,
     filters: &ScanFilters<'_>,
-    collected: &mut Collected,
 ) -> Result<PlannedScan> {
     let ScanKind::Lookup { function, value, blocks } = kind else {
         unreachable!("plan_lookup_scan only handles Lookup scans");
@@ -1471,14 +1479,6 @@ fn plan_lookup_scan(
     let blocks =
         relation::block_bounds(filters.filters, "block", blocks.clone(), UpperBound::Clamp);
     let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
-    if !blocks.is_empty() {
-        collected
-            .inputs
-            .push(Requested { entries: BTreeSet::from([entry.clone()]), blocks: blocks.clone() });
-        if events {
-            collected.lookups.push(LookupSource::Events(blocks.clone()));
-        }
-    }
     Ok(PlannedScan::Lookup(Box::new(PlannedLookup { events, entry, value: value.clone(), blocks })))
 }
 
@@ -1532,7 +1532,6 @@ fn plan_extrinsics_scan(
     upper: Option<u32>,
     filters: &ScanFilters<'_>,
     mut projection: storage::Projection,
-    collected: &mut Collected,
 ) -> Result<PlannedScan> {
     let last = statement.tables.head.header().number;
     let (cap, blocks) = history_bounds(filters.filters, 1, last, upper);
@@ -1551,48 +1550,42 @@ fn plan_extrinsics_scan(
     {
         let _ = columns.insert(String::from("address"));
     }
-    let mut charge = statement.declaration_charge()?;
     let written = envelope(&projection);
     let is_call = matches!(catalog_scan.kind, ScanKind::Calls { upper: _ });
-    let (relation, signer) = if is_call || written.is_some() {
-        let runs = if is_call {
-            error::declared::Rule::Call.read(&statement.view, &blocks, name, &mut charge)?
-        } else if address.is_some() {
-            statement
-                .view
-                .runtime_runs(&blocks, &mut charge)
-                .map_err(error::external("extrinsics"))?
+    if written.is_none() && Catalog::arm(name).is_none() {
+        let relation = if is_call {
+            history::Relation::Calls {
+                schema: Arc::clone(&catalog_scan.schema),
+                name: name.clone(),
+            }
         } else {
-            Vec::new()
+            history::Relation::BodyPositions
         };
-        let calls = if is_call {
-            let arm = Catalog::arm(name).map(|_| calls::Arm { name: name.clone(), at: cap });
-            let read = calls::Read::try_new(statement, arm.as_ref(), &blocks)?;
-            Some(Arc::new(read))
-        } else {
-            None
-        };
-        let (aligned, source) = storage::bodies(
-            statement,
-            name,
-            &blocks,
-            &projection,
-            if is_call { None } else { written },
-            calls.as_deref(),
-        )?;
-        let body = history::Relation::AlignedBodies { aligned: Arc::new(aligned), source, calls };
-        (body, address.map(|address| Signer { address, runs }))
+        return Ok(PlannedScan::Extrinsics(Box::new(PlannedExtrinsics {
+            blocks,
+            relation,
+            signer: None,
+        })));
+    }
+    let calls = if is_call {
+        let arm = Catalog::arm(name).map(|_| calls::Arm { name: name.clone(), at: cap });
+        let read = calls::Read::try_new(statement, arm.as_ref(), &blocks)?;
+        Some(Arc::new(read))
     } else {
-        (history::Relation::BodyPositions, None)
+        None
     };
+    let (aligned, source) = storage::bodies(
+        statement,
+        name,
+        &blocks,
+        &projection,
+        if is_call { None } else { written },
+        calls.as_deref(),
+    )?;
+    let relation = history::Relation::AlignedBodies { aligned: Arc::new(aligned), source, calls };
+    let signer = address;
     if statement.declarations_only {
         return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
-    }
-    collected
-        .inputs
-        .push(Requested { entries: BTreeSet::from([Entry::Extrinsics]), blocks: blocks.clone() });
-    if signer.is_some() {
-        collected.lookups.push(LookupSource::Signers(blocks.clone()));
     }
     Ok(PlannedScan::Extrinsics(Box::new(PlannedExtrinsics { blocks, relation, signer })))
 }
@@ -1677,17 +1670,23 @@ fn plan_changes_scan(
 
 fn build_provider(
     statement: &Statement,
-    name: &TableReference,
+    scan: &TableScan,
     prepared: PlannedScan,
 ) -> Result<Arc<dyn TableProvider>> {
+    let name = &scan.table_name;
     let mut writes = None;
     let provider: Arc<dyn TableProvider> = match prepared {
         PlannedScan::Empty { schema } => Arc::new(EmptyTable::new(schema)),
         PlannedScan::Fixed(fixed) => build_fixed(statement, name, fixed)?,
         PlannedScan::Blocks { blocks } => build_blocks(statement, name, blocks)?,
-        PlannedScan::Events { blocks, arm } => {
-            Arc::new(events::ordinary(statement, name, blocks, arm.as_deref())?)
-        }
+        PlannedScan::Events { blocks, arm, fields } => Arc::new(events::ordinary(
+            statement,
+            name,
+            blocks,
+            arm.as_deref(),
+            fields,
+            scan.source.schema(),
+        )?),
         PlannedScan::Extrinsics(extrinsics) => Arc::new(build_extrinsics(
             statement,
             extrinsics.blocks,
@@ -1730,7 +1729,7 @@ fn build_scan_plan(
     scan: &TableScan,
     prepared: PlannedScan,
 ) -> Result<LogicalPlan> {
-    let provider = build_provider(statement, &scan.table_name, prepared)?;
+    let provider = build_provider(statement, scan, prepared)?;
     let inner_plan = if let Some(view) = provider.downcast_ref::<ViewTable>() {
         view.logical_plan().clone()
     } else {
@@ -1837,29 +1836,32 @@ fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewT
         &changes.chain,
         &changes.projection,
     )?;
-    history::changes(statement, changes.runs, changes.blocks, &changes.keys, &aligned)
+    history::changes(
+        statement,
+        changes.runs,
+        changes.blocks,
+        &changes.keys,
+        &aligned,
+        changes.chain.last().expect("the selected block declares the entry"),
+    )
 }
 
 fn build_extrinsics(
     statement: &Statement,
     blocks: RangeInclusive<u32>,
     relation: &history::Relation,
-    signer: Option<&Signer>,
+    signer: Option<&(String, ScalarValue)>,
 ) -> Result<ViewTable> {
     let entry = Entry::Extrinsics;
-    let captured = statement.captured();
-    captured.kept_from(*blocks.start()).map_err(error::external("extrinsics"))?;
-    let held = captured.kept(&entry, blocks.clone()).map_err(error::external("extrinsics"))?;
-    availability::require_kept(&held, &blocks).map_err(error::external("extrinsics"))?;
     let postings = match signer {
-        Some(signer) => signer_postings(statement, &blocks, &signer.address, &signer.runs)?,
+        Some(signer) => signer_postings(statement, &blocks, signer)?,
         None => Vec::new(),
     };
-    let first = *blocks.start();
-    let plan = history::read(statement, &entry, blocks.clone(), first, relation, None, postings)?.1;
+    let plan = history::read(statement, blocks.clone(), relation, postings)?;
     let plan = if matches!(
         relation,
-        history::Relation::AlignedBodies { calls: Some(_), aligned: _, source: _ }
+        history::Relation::Calls { schema: _, name: _ }
+            | history::Relation::AlignedBodies { calls: Some(_), aligned: _, source: _ }
     ) {
         plan
     } else {
@@ -1868,52 +1870,60 @@ fn build_extrinsics(
     status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
 }
 
-/// A signer's runs over `blocks`, one per runtime: the postings of its index where the runtime's
+/// The postings of a signer over `blocks` where the runtime's
 /// unique declared address path matches `signer.0`, `signer.1` is a valid SS58 address in the
 /// chain's format, and the index covers the run.
 fn signer_postings(
     statement: &Statement,
     blocks: &RangeInclusive<u32>,
     signer: &(String, ScalarValue),
-    runs: &[code::declared::Run],
-) -> Result<Vec<(RangeInclusive<u32>, Option<lookup::Prepared>)>> {
+) -> Result<Vec<(RangeInclusive<u32>, Option<lookup::Request>)>> {
     let Some(format) = ss58::format(statement.tables.store.chain().ss58_format()) else {
         return Ok(Vec::new());
     };
     let Some(Some(text)) = signer.1.try_as_str() else { return Ok(Vec::new()) };
     let Ok(bytes) = format.decode(text) else { return Ok(Vec::new()) };
     let literal = ScalarValue::FixedSizeBinary(32, Some(Vec::from(bytes.as_slice())));
-    let history = statement.captured();
-    let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
+    let path = shukuzo_core::schema::declaration::account_path();
+    let mut charge = statement.declaration_charge()?;
+    let sources =
+        storage::Rows::timeline(&statement.view, Kind::Sources, "", "", blocks, &mut charge)?;
+    let indices = storage::Rows::timeline(
+        &statement.view,
+        Kind::Index,
+        "",
+        &format!("{path}"),
+        blocks,
+        &mut charge,
+    )?;
+    let entry = Entry::Index(path);
     let mut signed = Vec::new();
-    let mut charge = history::charge(&history, 0).map_err(error::external("signers"))?;
-    charge.reserve(&mut signed, runs.len()).map_err(lookup::memory)?;
-    for run in runs {
-        let span =
-            (*blocks.start()).max(*run.blocks.start())..=(*blocks.end()).min(*run.blocks.end());
-        let matches_path = run.resolution.as_ref().is_ok_and(|outcomes| {
-            matches!(&outcomes.address, Ok(Address::One { path, id: _ }) if *path == signer.0)
-        });
-        let indexed = matches_path
-            && history
-                .lookup_runs(&entry, span.clone())
-                .next()
-                .is_some_and(|(range, indexed)| indexed && range == span);
-        let postings = if indexed {
-            Some(lookup::Prepared::try_new(
-                statement,
-                &entry,
-                Occurrence::Signers,
-                &literal,
-                span.clone(),
-            )?)
-        } else {
-            None
-        };
-        signed.push((span, postings));
+    let mut next = Some(*blocks.start());
+    for (_, span, row) in sources.typed(blocks) {
+        if row.sources().1 != Some(signer.0.as_str()) {
+            continue;
+        }
+        for (_, part, index) in indices.typed(&span) {
+            if !matches!(index.definition(), Ok(Some(_))) {
+                continue;
+            }
+            charge.reserve(&mut signed, 2).map_err(lookup::memory)?;
+            if let Some(first) = next
+                && first < *part.start()
+            {
+                signed.push((first..=*part.start() - 1, None));
+            }
+            next = part.end().checked_add(1);
+            let lookup = lookup::Request::new(statement, &entry, Occurrence::Signers, &literal);
+            signed.push((part, Some(lookup)));
+        }
     }
-    if signed.iter().all(|(_, postings)| postings.is_none()) {
-        return Ok(Vec::new());
+    if !signed.is_empty()
+        && let Some(first) = next
+        && first <= *blocks.end()
+    {
+        charge.reserve(&mut signed, 1).map_err(lookup::memory)?;
+        signed.push((first..=*blocks.end(), None));
     }
     Ok(signed)
 }

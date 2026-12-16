@@ -981,10 +981,11 @@ fn add_bodies(
     if let Some(after) = to.checked_add(1).filter(|after| blocks.contains(after)) {
         split(rows, after)?;
     }
-    for index in 0..rows.points.len() {
+    let start = rows.as_slice().partition_point(|row| row.at < from);
+    for index in start..rows.points.len() {
         let row = rows.points.get(index).expect("the index is below the row count");
-        if !(from..=to).contains(&row.at) {
-            continue;
+        if row.at > to {
+            break;
         }
         let body = Entry::Extrinsics;
         if body_additions(&body, requested, source).all(|entry| row.available.contains(entry)) {

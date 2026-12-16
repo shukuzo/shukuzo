@@ -667,14 +667,11 @@ async fn a_member_projection_ignores_a_changed_sibling() {
                 "{sql}"
             );
         }
-        let error = session
-            .prepare(
-                "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
-                Vec::new(),
-                false,
-            )
-            .await
-            .expect_err("reading the changed sibling fails planning");
+        let error = tests::first_error(
+            &session,
+            "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
+        )
+        .await;
         let message = shukuzo_core::error::report(&error);
         assert!(message.contains(sibling) && message.contains("4095"), "{message}");
     }
@@ -699,8 +696,7 @@ async fn a_scalar_does_not_declare_a_record_member() {
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT value.amount FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
-    let error =
-        session.prepare(sql, Vec::new(), false).await.expect_err("the scalar has no amount");
+    let error = tests::first_error(&session, sql).await;
     let report = shukuzo_core::error::report(&error);
     assert!(
         report.contains("changes.Visible.Value.value.amount")
@@ -741,10 +737,7 @@ async fn refusal_names_the_actual_earlier_declaration_through_a_bare_value() {
     }
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4096";
-    let error = session
-        .prepare(sql, Vec::new(), false)
-        .await
-        .expect_err("both named wrappers participate in the refusal");
+    let error = tests::first_error(&session, sql).await;
     let report = shukuzo_core::error::report(&error);
     assert_eq!(
         report,
@@ -1269,10 +1262,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
         let sql = format!(
             "SELECT value FROM changes.Visible.Value VERSION AS OF {last} WHERE block BETWEEN {first} AND {last}"
         );
-        let error = session
-            .prepare(&sql, Vec::new(), false)
-            .await
-            .expect_err("a range across the change is refused");
+        let error = tests::first_error(&session, &sql).await;
         let report = shukuzo_core::error::report(&error);
         assert!(
             report.contains(&format!("changes.Visible.Value.value over blocks {first} to {last}")),
@@ -1287,14 +1277,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[12]);
-    let error = session
-        .prepare(
-            "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4097 AND block = 4095",
-            Vec::new(),
-            false,
-        )
-        .await
-        .expect_err("filtering an incompatible FROM item to an older run refuses");
+    let error = tests::first_error(&session, "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4097 AND block = 4095").await;
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("4097") && report.contains("(spec 2)"), "{report}");
     let head = Head::new(Arc::clone(&store));
@@ -1415,7 +1398,7 @@ async fn a_delete_under_the_previous_prefix_belongs_to_the_same_exact_name() {
     let plan = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap();
     assert!(plan[0].column(0).as_string::<i32>().iter().eq([Some("reads"), Some("holds")]));
     let details = plan[0].column(1).as_string::<i32>();
-    assert_eq!(details.value(0), "Visible.Value block 4095 (1 block, 1 runtime)");
+    assert_eq!(details.value(0), "Visible.Value block 4095 (1 block)");
     assert_eq!(details.value(1), "nothing");
 }
 
@@ -1668,8 +1651,7 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
         }
         if case == "upgraded" {
             let sql = "SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
-            let error =
-                session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
+            let error = tests::first_error(&session, sql).await;
             assert!(shukuzo_core::error::report(&error).contains("at block 4095"), "{error}");
         }
         if case == "deleted" {
@@ -2160,13 +2142,9 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
             .await
             .map(|(plan, _)| plan);
         assert_eq!(storage.is_ok(), typed, "{storage:?}");
-        let result = session.prepare("SELECT count(*) FROM extrinsics", Vec::new(), false).await;
-        let report = match result {
-            Ok(_) => panic!("bootstrap leaves the preceding bodies unheld"),
-            Err(error) => crate::error::wording(&error).to_string(),
-        };
+        let error = tests::first_error(&session, "SELECT count(*) FROM extrinsics").await;
         assert_eq!(
-            report,
+            crate::error::wording(&error).to_string(),
             "extrinsics: no history is kept at block 1; `shukuzo status` names the history this store keeps"
         );
         if typed {
@@ -2322,14 +2300,11 @@ async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
-    let error = session
-        .prepare(
-            "SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
-            Vec::new(),
-            false,
-        )
-        .await
-        .expect_err("the key shape changes");
+    let error = tests::first_error(
+        &session,
+        "SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
+    )
+    .await;
     let message = shukuzo_core::error::report(&error);
     assert!(message.contains("key_0") && message.contains("4095"), "{message}");
     let rows = tests::rows(
@@ -2441,8 +2416,11 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
         ("SELECT count(*) FROM changes.Kept.Value WHERE block BETWEEN 1 AND 150", "changes"),
     ] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
-        let Err(error) = session.stream(sql, Vec::new()).await else {
-            panic!("{sql} planned below the first kept state");
+        let result = session.stream(sql, Vec::new()).await;
+        let error = if refused == "extrinsics" {
+            result.unwrap().try_next().await.unwrap_err()
+        } else {
+            result.err().unwrap()
         };
         assert_eq!(
             crate::error::wording(&error).to_string(),
@@ -2758,6 +2736,89 @@ async fn expression_subquery_depth_refuses_above_limit_and_allows_derived() {
                 assert_eq!(wording.to_string(), sentence, "{sql}");
                 assert_eq!(tonic::Status::from(wording).code(), tonic::Code::ResourceExhausted);
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unread_runtime_refuses_even_without_storage_writes() {
+    let old = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
+    let states = [old.clone(), runtimes::failing(), old.clone(), old]
+        .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
+    let (directory, store, _, document) = tests::bootstrapped(
+        states[0][well_known_keys::CODE].clone(),
+        Vec::from(states),
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        &tests::Setup { format: None, snapshots: &[], close: false },
+    );
+    let point = "SELECT count(*) FROM Visible.Value VERSION AS OF 4095";
+    let changes = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4096";
+    let session = tests::session(&store, 64 << 20).await;
+    for refused in [
+        session.prepare(point, Vec::new(), false).await.err().unwrap(),
+        tests::first_error(&session, changes).await,
+        tests::first_error(&session, "SELECT value FROM changes.Visible.Value WHERE block = 4095")
+            .await,
+    ] {
+        let text = crate::error::wording(&refused).to_string();
+        assert!(text.contains("4095") && text.contains("runtime call failed"), "{text}");
+    }
+    drop((session, store));
+    tests::missing_state(directory.path(), 4094);
+    let store = tests::reopen(directory.path(), &document);
+    let session = tests::session(&store, 64 << 20).await;
+    for refused in [
+        session.prepare(point, Vec::new(), false).await.err().unwrap(),
+        session
+            .prepare("SELECT * FROM Unknown.Item VERSION AS OF 4095", Vec::new(), false)
+            .await
+            .err()
+            .unwrap(),
+        tests::first_error(&session, changes).await,
+    ] {
+        let text = crate::error::wording(&refused).to_string();
+        assert!(text.contains("at block 4095: runtime metadata is unavailable"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn retained_prefix_uses_the_last_block_of_its_owner() {
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
+    let mut moved = pallet("Visible", scale_info::meta_type::<u32>());
+    moved.storage.as_mut().unwrap().prefix = "Moved";
+    let after = code(vec![moved]);
+    let gap = runtimes::failing();
+    for (restored, prior) in [(true, before.clone()), (false, gap.clone())] {
+        let mut states =
+            [before.clone(), gap.clone(), prior, after.clone(), after.clone()].map(|code| {
+                BTreeMap::from([
+                    (well_known_keys::CODE.to_vec(), code),
+                    (key.clone(), 7_u32.encode()),
+                ])
+            });
+        let _ = states[4].remove(&key);
+        let (directory, store, _, document) = tests::bootstrapped::<5>(
+            before.clone(),
+            Vec::from(states),
+            Default::default(),
+            &tests::Setup { format: None, snapshots: &[], close: false },
+        );
+        drop(store);
+        tests::missing_state(directory.path(), 4094);
+        let store = tests::reopen(directory.path(), &document);
+        let mut session = tests::session(&store, 64 << 20).await;
+        let sql = "SELECT block, value FROM changes.Visible.Value WHERE block = 4097";
+        if restored {
+            let rows = tests::rows(&mut session, sql).await;
+            assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4097]);
+            assert!(rows.column(1).is_null(0));
+        } else {
+            let error = session.prepare(sql, Vec::new(), false).await.unwrap_err();
+            assert_eq!(
+                crate::error::wording(&error).to_string(),
+                "cannot read changes.Visible.Value: runtime metadata at block 4095 is unavailable, so the last owner of a retained storage prefix cannot be established"
+            );
         }
     }
 }

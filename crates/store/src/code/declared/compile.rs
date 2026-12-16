@@ -195,6 +195,16 @@ pub(crate) fn resolve(
     if let Some(names) = names {
         let _ =
             names.insert(Name::new(Kind::Extension, "", ""), Declaration { prefix: None, data });
+        let outcomes = resolved.as_ref().as_ref().expect("a readable runtime declares names");
+        let event = outcomes.event_source();
+        let signer = match &outcomes.address {
+            Ok(Address::One { path, id: _ }) => Some(path),
+            Ok(Address::None | Address::Several(_)) | Err(_) => None,
+        };
+
+        let sources = Ok((event, signer).encode());
+        let _ = names
+            .insert(Name::new(Kind::Sources, "", ""), Declaration { prefix: None, data: sources });
         // reason: both arrays hold two entries, outer call then outer event.
         for (kind, id) in [Kind::OuterCall, Kind::OuterEvent].into_iter().zip(types.outer()) {
             if let Some(id) = id {

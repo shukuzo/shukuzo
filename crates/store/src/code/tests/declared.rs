@@ -165,6 +165,11 @@ fn variant(kind: u8, member: &str, block: u32, code: &[u8]) -> Row {
     ((kind, String::from("Generated"), String::from(member), block), payload(bytes))
 }
 
+fn empty_sources(state: u32) -> Row {
+    let pair = (None::<declared::StorageName>, None::<String>);
+    ((11, String::new(), String::new(), state), payload(pair.encode()))
+}
+
 pub(crate) fn envelope(block: u32, code: &[u8]) -> Row {
     let meta = metadata(code);
     let types = types(&meta);
@@ -242,6 +247,7 @@ fn recorded_codes_write_their_declarations() {
             row("Removed", 8, None, &["Old"]),
             envelope(0, first),
             outer(8, 0, first),
+            empty_sources(0),
         ]
     );
     let view = store.read_view();
@@ -371,6 +377,7 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
             outer(8, 8, second),
             outer(9, 0, first),
             outer(9, 8, second),
+            empty_sources(0),
         ]
     );
 
@@ -516,6 +523,7 @@ fn replaced_codes_declare_from_the_state_they_are_selected_at() {
             row("Substituted", 30, None, &["Old"]),
             envelope(0, codes[0].as_slice()),
             outer(8, 0, codes[0].as_slice()),
+            empty_sources(0),
         ]
     );
 }
@@ -630,6 +638,7 @@ fn an_earlier_code_changes_the_next_declarations() {
             row("Removed", imported + 8, None, &["Old"]),
             envelope(imported, first),
             outer(8, imported, first),
+            empty_sources(imported),
         ]
     );
     record_code(&store, imported + 4, below);
@@ -649,6 +658,7 @@ fn an_earlier_code_changes_the_next_declarations() {
             row("Removed", imported + 8, None, &["Old"]),
             envelope(imported, first),
             outer(8, imported, first),
+            empty_sources(imported),
         ]
     );
 }
@@ -702,6 +712,95 @@ fn with_records<A: TypeInfo + 'static>(
 fn admitted(registry: v14::RuntimeMetadataV14) -> declared::Resolution {
     let metadata = frame_metadata::RuntimeMetadataPrefixed::from(registry);
     crate::runtime::Metadata::try_new(&metadata.encode()).unwrap().resolution().clone()
+}
+
+#[test]
+fn event_and_signer_sources_change_only_with_their_declarations() {
+    let mut unread = registry::<Multi>();
+    unread.types.types[0].id = 99;
+    let mut absent = registry::<Multi>();
+    absent.pallets[0].storage = None;
+    let ambiguous = with_records::<Multi>(vec![plain(
+        "Another",
+        scale_info::meta_type::<Vec<(Events<u32>, bool)>>(),
+    )]);
+    let code = |spec, metadata: v14::RuntimeMetadataV14| {
+        shukuzo_test_support::runtime::metadata_code(spec, 1, metadata.into())
+    };
+    let input = Input {
+        first: 0,
+        codes: [
+            code(1, registry::<Multi>()),
+            code(2, registry::<Multi>()),
+            code(3, unread),
+            code(4, absent),
+            code(5, ambiguous),
+        ],
+        substitutes: serde_json::json!({}),
+    };
+    let (_directory, store, codes) = tests::coded(
+        input,
+        |state| match state {
+            1 => 1,
+            2 => 2,
+            4 => 3,
+            6 => 4,
+            _ => 0,
+        },
+        &[],
+        |_| None,
+        8,
+        None,
+        1024,
+    );
+    let source = declared::StorageName {
+        pallet: String::from("Generated"),
+        name: String::from("Records"),
+        prefix: prefix("Physical", "Records"),
+    };
+    let expected = [
+        (0, Some(&source), Some("address.Id")),
+        (2, None, None),
+        (3, Some(&source), Some("address.Id")),
+        (4, None, Some("address.Id")),
+        (5, Some(&source), Some("address.Id")),
+        (6, None, Some("address.Id")),
+        (7, Some(&source), Some("address.Id")),
+    ];
+    let stored: Vec<_> =
+        rows(&store).into_iter().filter(|((kind, _, _, _), _)| *kind == 11).collect();
+    assert_eq!(
+        stored,
+        expected.map(|(state, event, signer)| {
+            let bytes = if event.is_none() && signer.is_none() {
+                (None::<Declaration>, Vec::<[u8; 32]>::new()).encode()
+            } else {
+                payload((event, signer).encode())
+            };
+            ((11, String::new(), String::new(), state), bytes)
+        })
+    );
+    let write = store.core().db.begin_write().unwrap();
+    {
+        let mut prepared = write.open_table(crate::runtime::PREPARED).unwrap();
+        for code in codes {
+            assert!(prepared.remove(BlakeTwo256::hash(&code).0).unwrap().is_some());
+        }
+    }
+    store.commit_flushed(write, store.core().facts()).unwrap();
+    let changes = store
+        .read_view()
+        .timeline(declared::Kind::Sources, "", "", &(1..=8), &mut Charge::default())
+        .unwrap();
+    assert!(
+        changes
+            .iter()
+            .map(|row| {
+                let (event, signer) = row.sources();
+                (row.state(), event, signer)
+            })
+            .eq(expected)
+    );
 }
 
 #[test]
@@ -1476,7 +1575,7 @@ fn listing_separates_execution_from_post_state_at_an_upgrade() {
     let (_directory, store, _) =
         tests::coded(input, |number| usize::from(number >= 4), &[], |_| None, 8, None, 1024);
     let before = rows(&store);
-    assert_eq!(before.len(), 7);
+    assert_eq!(before.len(), 8);
     let view = store.read_view();
     let initial = revision(&store);
     for (block, starts) in [(3, [0, 0]), (4, [0, 4]), (5, [4, 4])] {

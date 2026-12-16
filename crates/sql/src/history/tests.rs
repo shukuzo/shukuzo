@@ -224,6 +224,18 @@ fn statement<Entries: IntoIterator<Item = Entry>>(
     )
 }
 
+/// Preparation and opening the stream succeed, then its first poll refuses the read.
+async fn first_error(session: &Session, sql: &str) -> DataFusionError {
+    let (plan, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    DataFrame::new(session.state().clone(), plan)
+        .execute_stream()
+        .await
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap_err()
+}
+
 /// Plans `sql` without parameters and collects its rows in the plan's schema.
 async fn rows(session: &mut Session, sql: &str) -> RecordBatch {
     let plan = session
@@ -291,6 +303,25 @@ fn reopen_with_cache(
         &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap()
+}
+
+/// Replace an unread selection with a missing one. Both interrupt the sources timeline.
+fn missing_state(directory: &Path, state: u32) {
+    let database = redb::Database::open(directory.join("store.redb")).unwrap();
+    let write = database.begin_write().unwrap();
+    let rows = redb::TableDefinition::<((u8, &str), (&str, u32)), &[u8]>::new("declarations");
+    assert!(
+        write
+            .open_table(rows)
+            .unwrap()
+            .insert(
+                ((0, ""), ("", state)),
+                shukuzo_store::code::declared::Runtime::Missing.encode().as_slice()
+            )
+            .unwrap()
+            .is_some()
+    );
+    write.commit().unwrap();
 }
 
 /// Removes every imported file record of `kinds` from a closed store directory and returns how
@@ -774,13 +805,12 @@ async fn history_stream_owns_core_and_memory() {
     let store_owner = Arc::downgrade(&store);
     let session = session(&store, 64 << 20).await;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let (_, table) = table(
-        &statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]),
+    let table = snapshot(
+        &session,
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
-        4093..=4095,
+        4095,
         fields(session.tables(), Entry::Main(Entry::of(&[7; 32]).into_owned()), 4093..=4095),
-    )
-    .unwrap();
+    );
     let context = context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();
     let mut stream =
@@ -908,13 +938,8 @@ async fn history_reads_hold_bounded_native_batches() {
     let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let session = session(&store, NATIVE_POOL_BYTES).await;
-    let (_, table) = table(
-        &statement(&session, [entry.clone()]),
-        entry.clone(),
-        4093..=4095,
-        fields(session.tables(), entry, 4093..=4095),
-    )
-    .unwrap();
+    let table =
+        snapshot(&session, entry.clone(), 4095, fields(session.tables(), entry, 4093..=4095));
     let context = context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();
     assert_eq!(count(&context, "SELECT count(value) FROM rows").await, 3 * i64::from(keys));
@@ -1509,16 +1534,13 @@ async fn typed_points_preserve_values() {
     assert_eq!(values.value_length(0), 2);
     assert_eq!(values.value_length(1), 0);
     assert_eq!(values.null_count(), 0);
-    let (_, plan) = typed_read(
-        &statement(&session, [Entry::Main(Entry::of(&recursive).into_owned())]),
-        &Entry::Main(Entry::of(&recursive).into_owned()),
-        4093..=4095,
-        0,
+    let recursive_history = snapshot(
+        &session,
+        Entry::Main(Entry::of(&recursive).into_owned()),
+        4095,
         fields(session.tables(), Entry::Main(Entry::of(&recursive).into_owned()), 4093..=4095),
-    )
-    .unwrap();
-    let _ =
-        context.register_table("recursive_history", Arc::new(ViewTable::new(plan, None))).unwrap();
+    );
+    let _ = context.register_table("recursive_history", Arc::new(recursive_history)).unwrap();
     let rows = collected(&context, "SELECT value FROM recursive_history ORDER BY block").await;
     assert_eq!(
         opaque(rows.column(0)),
@@ -1552,13 +1574,12 @@ async fn typed_points_preserve_values() {
         assert_eq!(count(&context, "SELECT count(*) FROM vectors WHERE value IS NULL").await, 0);
         assert_eq!(count(&context, "SELECT count(*) FROM vectors WHERE block IS NULL").await, 0);
     }
-    let (_, history) = tests::table(
-        &statement(&session, [Entry::Main(Entry::of(&vectors).into_owned())]),
+    let history = snapshot(
+        &session,
         Entry::Main(Entry::of(&vectors).into_owned()),
-        4093..=4095,
+        4095,
         fields(session.tables(), Entry::Main(Entry::of(&vectors).into_owned()), 4093..=4095),
-    )
-    .unwrap();
+    );
     let _ = context.register_table("vector_history", Arc::new(history)).unwrap();
     assert_eq!(count(&context, "SELECT count(*) FROM vector_history").await, 6);
     assert_eq!(
@@ -1816,17 +1837,16 @@ async fn typed_extremes_survive_native_sql() {
             .await,
             1
         );
-        let (_, table) = tests::table(
-            &statement(&session, [Entry::Main(Entry::of(&choices).into_owned())]),
+        let table = snapshot(
+            &session,
             Entry::Main(Entry::of(&choices).into_owned()),
-            4093..=4095,
+            4095,
             tests::fields(
                 session.tables(),
                 Entry::Main(Entry::of(&choices).into_owned()),
                 4093..=4095,
             ),
-        )
-        .unwrap();
+        );
         let _ = context.register_table("choice_history", Arc::new(table)).unwrap();
         // reason: the first history point reads its state; 4094 and 4095 write it again and
         // leave no row.
@@ -2094,8 +2114,8 @@ async fn typed_output_releases_finished_decoder_workspace() {
                     empty: history::decode::Emptiness::Kept,
                     ss58: None,
                     errors: None,
-                    point_block: None,
-                    view: None,
+                    point_block: Some(4093),
+                    view: Some(&store.read_view()),
                 },
             )?;
             let mut exported = 0;
@@ -2186,18 +2206,60 @@ pub(crate) fn raw_read(
     core::ops::RangeInclusive<u32>,
     datafusion::logical_expr::LogicalPlan,
 )> {
-    history::read_with_typed(
+    fixture_read(
         statement,
-        history::ScanRange {
-            entry,
-            blocks,
-            from,
-            schema: shukuzo_store::schema::raw("key", "value"),
-            input_history: history::InputHistory::All,
-        },
+        entry,
+        blocks,
+        from,
+        shukuzo_store::schema::raw("key", "value"),
+        None,
         Vec::new(),
-        |_| Ok(None),
     )
+}
+
+fn snapshot(
+    session: &Session,
+    entry: Entry,
+    last: u32,
+    schema: arrow::datatypes::SchemaRef,
+) -> ViewTable {
+    let statement = statement(session, [entry.clone()]);
+    let blocks = 4093..=last;
+    let typed = test_typed(&statement, &entry, &blocks, &schema).unwrap();
+    let source =
+        history::Source { kind: file::Storage::Snapshot(entry.clone()), blocks: 4093..=4093 };
+    let (blocks, plan) = fixture_read(
+        &statement,
+        &entry,
+        blocks,
+        4094,
+        crate::table::views(&schema),
+        typed,
+        vec![(vec![source], 4093)],
+    )
+    .unwrap();
+    crate::status::table(&statement, plan, Some(BTreeSet::from([entry])), blocks).unwrap()
+}
+
+fn fixture_read(
+    statement: &crate::tables::Statement,
+    entry: &Entry,
+    blocks: core::ops::RangeInclusive<u32>,
+    from: u32,
+    schema: arrow::datatypes::SchemaRef,
+    typed: Option<Arc<history::Typed>>,
+    mut initial: Vec<(Vec<history::Source>, u32)>,
+) -> datafusion::common::Result<(
+    core::ops::RangeInclusive<u32>,
+    datafusion::logical_expr::LogicalPlan,
+)> {
+    let captured = statement.captured();
+    let history::Inputs { files, open, allocation } =
+        history::capture_sources(&captured, entry, blocks.clone(), from)?;
+    initial.extend(files);
+    let inputs =
+        history::inputs(&captured, entry, &blocks, typed.as_ref(), initial, open, &allocation);
+    Ok((blocks, history::scan(statement, &schema, inputs)?))
 }
 
 fn recipe(
@@ -2233,24 +2295,8 @@ pub(crate) fn typed_read(
     core::ops::RangeInclusive<u32>,
     datafusion::logical_expr::LogicalPlan,
 )> {
-    let schema = crate::table::views(&fields);
-    history::read_with_typed(
-        statement,
-        history::ScanRange {
-            entry,
-            blocks,
-            from,
-            schema,
-            input_history: history::InputHistory::All,
-        },
-        Vec::new(),
-        |blocks| {
-            if matches!(entry, Entry::Index(_)) {
-                return Ok(None);
-            }
-            test_typed(statement, entry, blocks, &fields)
-        },
-    )
+    let typed = test_typed(statement, entry, &blocks, &fields)?;
+    fixture_read(statement, entry, blocks, from, crate::table::views(&fields), typed, Vec::new())
 }
 
 fn test_typed(
@@ -2320,7 +2366,11 @@ fn test_typed(
                 return Ok(None);
             }
             Ok(Some(history::bodies(
-                crate::storage::BodySource::Runs(statement.view.clone()),
+                crate::storage::BodySource::new(
+                    &statement.view,
+                    &datafusion::common::TableReference::bare("extrinsics"),
+                    Some("address and extensions"),
+                ),
                 None,
                 None,
             )))

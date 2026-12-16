@@ -1486,9 +1486,12 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
             None,
         )
         .unwrap();
-    let kept = captured.kept(&entry, WIDENING_MISSING - 1..=WIDENING_MISSING).unwrap();
-    let [range] = kept.as_slice() else { panic!("a single repaired range") };
-    assert_eq!(*range, WIDENING_MISSING - 1..=WIDENING_MISSING);
+    let blocks = WIDENING_MISSING - 1..=WIDENING_MISSING;
+    let entries = BTreeSet::from([entry.clone()]);
+    let rows = captured.rows(&entries, blocks.clone(), None).unwrap();
+    assert_eq!(rows.as_slice().first().unwrap().at, *blocks.start());
+    shukuzo_store::availability::require(&rows, &entries).unwrap();
+    assert_eq!(captured.kept(&entry, blocks).unwrap(), []);
 
     for header in &headers[..=WIDENING_TARGET as usize] {
         assert_eq!(store.header(header.hash()).unwrap().as_ref(), Some(header));

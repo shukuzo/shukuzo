@@ -1625,31 +1625,14 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     let BackfillFixture { source: _source, target: _target, sender, receiver, proven, body } =
         backfill_fixture();
     let at = sp_runtime::generic::BlockId::Number(4095);
-    let mut head = Head::new(Arc::clone(&receiver));
+    let head = Head::new(Arc::clone(&receiver));
     let sql = "SELECT b.block, b.extrinsic, p.value FROM extrinsics b CROSS JOIN Measure.Reading VERSION AS OF 4095 p WHERE b.block = 4094";
     let fixed = head.session(Some(&at), 64 << 20).unwrap().unwrap();
-    let before = fixed.stream(sql, Vec::new()).await.err().unwrap();
-    assert!(shukuzo_core::error::report(&before).contains("block 4094"), "{before}");
+    let before = fixed.stream(sql, Vec::new()).await.unwrap().try_next().await.unwrap_err();
+    let expected = "extrinsics: no history is kept at block 4094; `shukuzo status` names the history this store keeps";
+    assert_eq!(crate::error::wording(&before).to_string(), expected);
     let initial = receiver.head();
     let revision = receiver.revision();
-    let target = Arc::clone(&receiver);
-    let hook = Arc::new(crate::tables::tests::BeforeHistory(parking_lot::Mutex::new(Some(
-        Box::new(move || {
-            assert_eq!(target.revision(), revision);
-            let _ = shukuzo_store::close::testing::copy_test(
-                &sender,
-                &target,
-                &Kind::Storage(Storage::Changes(Entry::Extrinsics)),
-                4093,
-                proven.budget().unwrap(),
-            )
-            .unwrap();
-            assert_eq!(target.head(), initial);
-            assert!(target.revision() > revision);
-        }),
-    ))));
-    let config = head.template_mut().config().take().unwrap();
-    *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
     let server = Server::new(Arc::new(head), 64 << 20, 1 << 30, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let request = || {
@@ -1662,12 +1645,24 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     let schema =
         Schema::try_from(server.get_schema(request()).await.unwrap().into_inner()).unwrap();
     assert_eq!(schema.field(2).data_type(), &DataType::UInt64);
-    assert!(hook.0.lock().is_some());
     assert_eq!(server.queries.held(), 0);
-    let during = server.get_flight_info(request()).await;
-    assert!(hook.0.lock().is_none());
-    let error = during.expect_err("the statement started before the body was held");
-    assert!(error.message().contains("block 4094"), "{error}");
+    let during = server.get_flight_info(request()).await.unwrap().into_inner();
+    let ticket = during.endpoint[0].ticket.clone().unwrap();
+    let reader = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+    assert_eq!(receiver.revision(), revision);
+    let _ = shukuzo_store::close::testing::copy_test(
+        &sender,
+        &receiver,
+        &Kind::Storage(Storage::Changes(Entry::Extrinsics)),
+        4093,
+        proven.budget().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receiver.head(), initial);
+    assert!(receiver.revision() > revision);
+    let error = reader.try_collect::<Vec<_>>().await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::NotFound);
+    assert_eq!(error.message(), expected);
     assert_eq!(server.queries.held(), 0);
 
     read_backfilled_ticket(&server, &connection, request(), &schema).await;

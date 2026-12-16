@@ -189,7 +189,7 @@ impl Clock {
             let table = current.read.open_table(crate::runtime::DURATIONS)?;
             let mut low = from;
             let mut code = None;
-            for selection in declared::selections(&selected, crate::code::state(head).0)? {
+            for selection in declared::selections(&selected, 0..=crate::code::state(head).0)? {
                 let (state, held) = selection?;
                 if low <= state {
                     runs.push(Run { blocks: low..=state, code });

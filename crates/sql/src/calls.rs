@@ -8,14 +8,14 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, TableReference};
-use shukuzo_core::decode::program::declared::Selection;
+use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
 use shukuzo_core::schema::declaration::{Tree, Wire};
 use shukuzo_store::ReadView;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
+use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Unread};
 
 use crate::errors::{Errors, ResolutionPoint};
 use crate::tables::Statement;
@@ -149,7 +149,7 @@ impl Arm {
         let mut scratch = charge.split(0);
         match self.read(view, kind, self.at, &mut scratch)? {
             Held::Typed { declared: Some((resolved, _)), retained: _ } => {
-                let (selection, _) = payload_type(&resolved, &mut scratch)?
+                let (selection, _) = payload_type(resolved.definition(), &mut scratch)?
                     .finish(mode(kind))
                     .map_err(error::external("payload"))?;
                 Ok(Arc::clone(selection.field()))
@@ -211,18 +211,16 @@ impl Arm {
     }
 }
 
-fn payload_arm(resolved: &Resolved) -> &Wire<shukuzo_store::code::declared::Arm> {
-    let (Definition::Call(arm) | Definition::Event(arm)) = resolved.definition().as_ref() else {
+fn payload_arm(definition: &Definition) -> &Wire<shukuzo_store::code::declared::Arm> {
+    let (Definition::Call(arm) | Definition::Event(arm)) = definition else {
         unreachable!("only calls and events have a payload")
     };
     arm
 }
 
-fn payload_type(resolved: &Resolved, charge: &mut Charge) -> Result<Shape> {
-    let arm = payload_arm(resolved);
-    let tree = Tree::Record(arm.root.fields.clone());
-    let binding = resolved.bind(&tree, &arm.definitions).map_err(error::external("payload"))?;
-    Shape::bound("value", &binding, charge).map_err(error::external("payload"))
+fn payload_type(definition: &Definition, charge: &mut Charge) -> Result<Shape> {
+    let tree = Tree::Record(payload_arm(definition).root.fields.clone());
+    Shape::bound("value", &Binding::from(&tree), charge).map_err(error::external("payload"))
 }
 
 fn mode(kind: Kind) -> FieldMode {
@@ -236,9 +234,26 @@ pub(crate) struct Runs {
     kind: Kind,
     aligned: Selection,
     owner: Arc<FieldOwner>,
-    spans: Vec<(RangeInclusive<u32>, [u8; 2])>,
-    boundary: Option<(u32, Arc<DataFusionError>)>,
+    spans: Vec<Span>,
+    boundary: Option<Box<Boundary>>,
     charge: Charge,
+}
+
+const _: () =
+    assert!(size_of::<Span>() <= 32, "an arm span holds its blocks and tags or one shared refusal");
+
+struct Span {
+    blocks: RangeInclusive<u32>,
+    indices: Result<[u8; 2], Arc<Unread>>,
+}
+
+struct Boundary {
+    earlier: u32,
+    last: u32,
+    blocks: RangeInclusive<u32>,
+    member: Vec<String>,
+    before: String,
+    after: String,
 }
 
 impl Runs {
@@ -250,19 +265,25 @@ impl Runs {
         charge: &mut Charge,
     ) -> Result<Self> {
         let mut scratch = charge.split(0);
-        let Held::Typed { declared: Some((target, _)), retained: _ } =
-            arm.read(view, kind, arm.at, &mut scratch)?
-        else {
+        let range = *blocks.start()..=arm.at;
+        let changes = storage::Rows::timeline(
+            view,
+            kind,
+            arm.name.schema().expect("an arm has a pallet"),
+            arm.name.table(),
+            &range,
+            &mut scratch,
+        )?;
+        let Some((_, later, latest)) = changes.typed(&range).next_back() else {
+            unreachable!("the selected arm supplied the field")
+        };
+        let Ok(Some(target)) = latest.definition() else {
             unreachable!("the selected arm supplied the field")
         };
         let format = crate::ss58::format(view.store().chain().ss58_format());
-        let mode = mode(kind);
-        let selected_mode =
-            if kind == Kind::Event && format.is_none() { FieldMode::WithoutSs58 } else { mode };
-        let (aligned, owner) = payload_type(&target, &mut scratch)?
-            .finish(selected_mode)
+        let (aligned, owner) = payload_type(target, &mut scratch)?
+            .finish(mode(kind))
             .map_err(error::external("payload"))?;
-        let selected = storage::runtime(view, arm.at, &mut scratch)?;
         let mut runs = Self {
             view: view.clone(),
             arm: arm.clone(),
@@ -273,21 +294,110 @@ impl Runs {
             boundary: None,
             charge: charge.split(0),
         };
-        runs.include(selected.blocks.clone(), &target)?;
-        runs.earlier(blocks, &selected, &target)?;
+        for (_, span, row) in changes.typed(blocks).rev() {
+            match row.definition() {
+                Ok(Some(definition)) => {
+                    runs.include(
+                        span,
+                        storage::Rows::first_block(row.state()),
+                        *later.start().min(blocks.end()),
+                        definition,
+                        target,
+                    )?;
+                    if runs.boundary.is_some() {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => runs.push(span, Err(Arc::clone(reason)))?,
+            }
+        }
         runs.spans.reverse();
         Ok(runs)
     }
 
-    pub(crate) fn boundary(&self) -> Option<u32> {
-        self.boundary.as_ref().map(|(last, _)| *last)
+    /// Each declaration and each gap in the arm's history is entered separately.
+    pub(crate) fn parts<Emit: FnMut(RangeInclusive<u32>)>(
+        &self,
+        range: &RangeInclusive<u32>,
+        mut emit: Emit,
+    ) {
+        let mut next = Some(*range.start());
+        let first = self.spans.partition_point(|span| span.blocks.end() < range.start());
+        for span in
+            self.spans.iter().skip(first).take_while(|span| span.blocks.start() <= range.end())
+        {
+            let part = crate::preparation::overlap(span.blocks.clone(), range)
+                .expect("the arm meets this input");
+            if let Some(from) = next
+                && from < *part.start()
+            {
+                emit(from..=*part.start() - 1);
+            }
+            next = part.end().checked_add(1);
+            emit(part);
+        }
+        if let Some(from) = next
+            && from <= *range.end()
+        {
+            emit(from..=*range.end());
+        }
     }
 
-    pub(crate) fn check(&self, block: u32) -> Result<()> {
-        if let Some((last, failure)) = &self.boundary
-            && block <= *last
+    pub(crate) fn skip(
+        &self,
+        range: &RangeInclusive<u32>,
+        direction: shukuzo_store::import::Direction,
+        charge: &mut Charge,
+    ) -> Result<Option<RangeInclusive<u32>>> {
+        let block = match direction {
+            shukuzo_store::import::Direction::Forward => *range.start(),
+            shukuzo_store::import::Direction::Reverse => *range.end(),
+        };
+        self.check(block, charge)?;
+        if self.indices(block).is_some() {
+            return Ok(None);
+        }
+        let run = error::declared::Rule::Call.enter(
+            &self.view,
+            block,
+            &self.arm.name,
+            &mut charge.split(0),
+        )?;
+        Ok(crate::preparation::overlap(run.blocks, range))
+    }
+
+    pub(crate) fn check(&self, block: u32, charge: &mut Charge) -> Result<()> {
+        if let Some(Span { blocks: _, indices: Err(reason) }) = self.span(block) {
+            return Err(self.arm.failure(
+                &self.view,
+                block,
+                &Held::Unread(Arc::clone(reason)),
+                charge,
+            )?);
+        }
+        if let Some(change) = &self.boundary
+            && block <= change.last
         {
-            return Err(DataFusionError::from(failure));
+            let mut scratch = charge.split(0);
+            if let Some(gap) = storage::Rows::gap(&self.view, &change.blocks, &mut scratch)? {
+                let rule = if self.kind == Kind::Call {
+                    error::declared::Rule::Call
+                } else {
+                    error::declared::Rule::Events
+                };
+                let _ = rule.enter(&self.view, *gap.start(), &self.arm.name, &mut scratch)?;
+            }
+            let earlier = storage::runtime(&self.view, change.earlier, &mut scratch)?;
+            let selected = storage::runtime(&self.view, self.arm.at, &mut scratch)?;
+            return Err(error::declared::payload(
+                &self.arm.name,
+                &change.member,
+                *selected.blocks.start()..=self.arm.at,
+                change.last,
+                (earlier.spec, change.before.clone()),
+                (selected.spec, change.after.clone()),
+            ));
         }
         Ok(())
     }
@@ -296,14 +406,8 @@ impl Runs {
         &self.aligned
     }
 
-    pub(crate) fn spans(&self) -> &[(RangeInclusive<u32>, [u8; 2])] {
-        &self.spans
-    }
-
     pub(crate) fn indices(&self, block: u32) -> Option<[u8; 2]> {
-        let spans = self.spans();
-        let index = spans.partition_point(|(span, _)| *span.end() < block);
-        spans.get(index).filter(|(span, _)| span.contains(&block)).map(|(_, tags)| *tags)
+        self.span(block)?.indices.as_ref().ok().copied()
     }
 
     pub(crate) fn payload(
@@ -320,72 +424,65 @@ impl Runs {
                     .map(Some)
             }
             Held::Typed { declared: None, retained: _ } => Ok(None),
-            Held::Unread(_) | Held::Untyped(_) => unreachable!("planning checked the arm"),
+            Held::Unread(_) | Held::Untyped(_) => unreachable!("the scan entered a readable arm"),
         }
     }
 
-    fn earlier(
+    fn span(&self, block: u32) -> Option<&Span> {
+        let index = self.spans.partition_point(|span| *span.blocks.end() < block);
+        self.spans.get(index).filter(|span| span.blocks.contains(&block))
+    }
+
+    fn include(
         &mut self,
-        blocks: &RangeInclusive<u32>,
-        selected: &shukuzo_store::code::declared::Run,
-        target: &Resolved,
+        blocks: RangeInclusive<u32>,
+        earlier: u32,
+        later: u32,
+        definition: &Arc<Definition>,
+        target: &Arc<Definition>,
     ) -> Result<()> {
-        let mut next = *selected.blocks.start();
-        // Bound: each runtime starts before the one just checked.
-        loop {
-            if next <= *blocks.start() {
-                break;
-            }
+        if !Arc::ptr_eq(definition, target) {
             let mut working = self.charge.split(0);
-            let earlier =
-                storage::runtime(&self.view, (next - 1).min(*blocks.end()), &mut working)?;
-            next = *earlier.blocks.start();
-            let first = next.max(*blocks.start());
-            let held = self.arm.read(&self.view, self.kind, first, &mut working)?;
-            let resolved = match held {
-                Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
-                Held::Typed { declared: None, retained: _ } => continue,
-                Held::Unread(_) | Held::Untyped(_) => {
-                    return Err(self.arm.failure(&self.view, first, &held, &mut working)?);
-                }
-            };
-            let source = payload_type(&resolved, &mut working)?;
+            let source = payload_type(definition, &mut working)?;
             let destination = payload_type(target, &mut working)?;
-            let member =
+            let difference =
                 match source.merge(destination).and_then(|shape| shape.finish(mode(self.kind))) {
-                    Ok((merged, _)) if merged.field() == self.aligned.field() => {
-                        self.include(earlier.blocks, &resolved)?;
-                        continue;
+                    Ok((merged, _)) if merged.field() == self.aligned.field() => None,
+                    Ok(_) => Some(Vec::new()),
+                    Err(failure) if failure.is_incompatible() => {
+                        Some(storage::member_path(failure, &[]))
                     }
-                    Ok(_) => Vec::new(),
-                    Err(failure) if failure.is_incompatible() => storage::member_path(failure, &[]),
                     Err(failure) => return Err(error::external("payload")(failure)),
                 };
-            let before = payload_type(&resolved, &mut working)?;
-            let after = payload_type(target, &mut working)?;
-            let (left, right) = Shape::describe_pair(&before, &after, &member, &mut working)
-                .map_err(error::external("payload"))?;
-            let last = *earlier.blocks.end();
-            let failure = error::declared::payload(
-                &self.arm.name,
-                &member,
-                *selected.blocks.start()..=self.arm.at,
-                last,
-                (earlier.spec, left),
-                (selected.spec, right),
-            );
-            self.boundary = Some((last, Arc::new(failure)));
-            break;
+            if let Some(member) = difference {
+                let from = payload_type(definition, &mut working)?;
+                let to = payload_type(target, &mut working)?;
+                let (before, after) = Shape::describe_pair(&from, &to, &member, &mut working)
+                    .map_err(error::external("payload"))?;
+                self.boundary = Some(Box::new(Boundary {
+                    earlier,
+                    last: *blocks.end(),
+                    blocks: *blocks.start()..=later,
+                    member,
+                    before,
+                    after,
+                }));
+                return Ok(());
+            }
         }
-        Ok(())
+        self.push(blocks, Ok(payload_arm(definition).root.indices))
     }
 
-    fn include(&mut self, blocks: RangeInclusive<u32>, resolved: &Resolved) -> Result<()> {
+    fn push(
+        &mut self,
+        blocks: RangeInclusive<u32>,
+        indices: Result<[u8; 2], Arc<Unread>>,
+    ) -> Result<()> {
         if self.spans.len() == self.spans.capacity() {
             let extra = self.spans.capacity().max(1);
             self.charge.reserve(&mut self.spans, extra).map_err(error::external("payload"))?;
         }
-        self.spans.push((blocks, payload_arm(resolved).root.indices));
+        self.spans.push(Span { blocks, indices });
         Ok(())
     }
 }
@@ -437,6 +534,7 @@ fn schema(address: FieldRef, payload: Option<FieldRef>) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
+#[derive(Default)]
 pub(crate) struct Read {
     typed: Option<Runs>,
 }

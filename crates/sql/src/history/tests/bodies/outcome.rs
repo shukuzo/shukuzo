@@ -477,10 +477,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
         "SELECT address FROM extrinsics WHERE block = 4094",
         "SELECT * FROM extrinsics WHERE block = 4094",
     ] {
-        let error = session
-            .prepare(sql, Vec::new(), false)
-            .await
-            .expect_err("unreadable envelope refuses typed reads");
+        let error = tests::first_error(&session, sql).await;
         let text = crate::error::wording(&error).to_string();
         assert!(
             text.contains("4294967295") && !text.contains("holds no sp_core::crypto::AccountId32"),
@@ -510,20 +507,18 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
         false,
     );
     let session2 = tests::session(&store2, 64 << 20).await;
-    refusal(
+    let error =
+        tests::first_error(&session2, "SELECT value FROM calls.Ledger.Empty WHERE block = 4094")
+            .await;
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "calls.Ledger.Empty over blocks 4093 to 4094: the runtime of these blocks (spec 7) declares an envelope this node does not read (portable schema is invalid: portable type 4294967295 is absent)."
+    );
+    let error = tests::first_error(
         &session2,
-        "SELECT value FROM calls.Ledger.Empty WHERE block = 4094",
-        &["calls.Ledger.Empty over blocks 4093 to 4094: the runtime of these blocks (spec 7) declares an envelope this node does not read (portable schema is invalid: portable type 4294967295 is absent)."],
+        "SELECT address FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
     )
     .await;
-    let error = session2
-        .prepare(
-            "SELECT address FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
-            Vec::new(),
-            false,
-        )
-        .await
-        .expect_err("history refuses unreadable envelope before signer");
     let text = crate::error::wording(&error).to_string();
     assert!(text.contains("4294967295") && text.contains("WHERE block >= 4095"), "{text}");
 }
@@ -1083,7 +1078,8 @@ async fn an_earlier_event_cannot_add_a_removed_field_to_the_selected_type() {
             tests::imported(states, [Vec::new(), vec![body()], Vec::new()], None, &[], false);
         let session = tests::session(&store, 64 << 20).await;
         refusal(&session, sql, &["blocks 4095 to 4095", "VERSION AS OF 4094"]).await;
-        let error = session.prepare(selected, Vec::new(), false).await.unwrap_err();
+        let _ = session.prepare(&format!("EXPLAIN {selected}"), Vec::new(), false).await.unwrap();
+        let error = tests::first_error(&session, selected).await;
         assert_eq!(
             crate::error::wording(error.find_root()).to_string(),
             "ss58 requires properties.ss58Format in the chain specification"
@@ -1093,19 +1089,14 @@ async fn an_earlier_event_cannot_add_a_removed_field_to_the_selected_type() {
     let (_directory, mut session) = check(
         old,
         records(vec![fee(0, 5, 2)]),
-        "EXPLAIN SELECT address FROM extrinsics WHERE block = 4094",
+        "SELECT address FROM extrinsics WHERE block = 4094",
     )
     .await;
     let filtered = format!("{earlier} AND value.tip = 2");
     assert_eq!(tests::rows(&mut session, &filtered).await.num_rows(), 1);
     let rows = tests::rows(&mut session, &earlier).await;
     assert!(rows.column(0).as_struct().column_by_name("tip").is_some());
-    let _ = check(
-        paid,
-        records(vec![(Phase::ApplyExtrinsic(0), payment)]),
-        &format!("EXPLAIN {earlier}"),
-    )
-    .await;
+    let _ = check(paid, records(vec![(Phase::ApplyExtrinsic(0), payment)]), &earlier).await;
 }
 
 #[tokio::test]
@@ -1214,10 +1205,9 @@ async fn only_event_reads_refuse_unwrapped_and_truncated_records() {
     }
 
     let (_directory, session) = open(declaration::<()>(None, true), None, 0).await;
-    let error = session
-        .prepare("EXPLAIN SELECT event FROM events WHERE block = 4094", Vec::new(), false)
-        .await
-        .unwrap_err();
+    let sql = "SELECT event FROM events WHERE block = 4094";
+    let _ = session.prepare(&format!("EXPLAIN {sql}"), Vec::new(), false).await.unwrap();
+    let error = session.stream(sql, Vec::new()).await.unwrap().try_next().await.unwrap_err();
     assert_eq!(
         crate::error::wording(&error).to_string(),
         "events at block 4094: runtime supplies no supported metadata version"
@@ -1541,7 +1531,7 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     let headers = proven.blocks().iter().map(|block| block.header().clone()).collect::<Vec<_>>();
     let (_target, receiver) =
         tests::peer(&document, &headers, &states, &bodies, 1, |_| Pruning::default());
-    let mut head = Head::new(Arc::clone(&receiver));
+    let head = Head::new(Arc::clone(&receiver));
     let addr = AccountId32::new([3; 32]).to_ss58check_with_version(42_u16.into());
     let sql = format!(
         "SELECT b.bodies, e.extrinsic, s.name,
@@ -1556,7 +1546,8 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     );
     let sql = sql.as_str();
     let before = head.session(None, 64 << 20).unwrap().unwrap();
-    let missing_before = before.stream(sql, Vec::new()).await.err().unwrap();
+    let missing_before =
+        before.stream(sql, Vec::new()).await.unwrap().try_next().await.unwrap_err();
     assert!(
         shukuzo_core::error::report(&missing_before).contains("block 4093"),
         "{missing_before}"
@@ -1564,27 +1555,20 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
 
     let initial = receiver.head();
     let revision = receiver.revision();
-    let receiver = Arc::clone(&receiver);
-    let hook = Arc::new(crate::tables::tests::BeforeHistory(parking_lot::Mutex::new(Some(
-        Box::new(move || {
-            let _ = shukuzo_store::close::testing::copy_test(
-                &sender,
-                &receiver,
-                &Kind::Storage(Storage::Changes(Entry::Extrinsics)),
-                4093,
-                proven.budget().unwrap(),
-            )
-            .unwrap();
-            assert_eq!(receiver.head(), initial);
-            assert!(receiver.revision() > revision);
-        }),
-    ))));
-    let config = head.template_mut().config().take().unwrap();
-    *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
-
     let during = head.session(None, 64 << 20).unwrap().unwrap();
-    let missing_during = during.stream(sql, Vec::new()).await.err().unwrap();
-    assert!(hook.0.lock().is_none());
+    let mut stream = during.stream(sql, Vec::new()).await.unwrap();
+    assert_eq!(receiver.revision(), revision);
+    let _ = shukuzo_store::close::testing::copy_test(
+        &sender,
+        &receiver,
+        &Kind::Storage(Storage::Changes(Entry::Extrinsics)),
+        4093,
+        proven.budget().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receiver.head(), initial);
+    assert!(receiver.revision() > revision);
+    let missing_during = stream.try_next().await.unwrap_err();
     assert!(
         shukuzo_core::error::report(&missing_during).contains("block 4093"),
         "{missing_during}"

@@ -3,41 +3,36 @@ use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result, TableReference};
 use frame_decode::storage::StorageHasher;
-use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
-use shukuzo_core::schema::declaration::Tree;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Storage, Unread};
-use shukuzo_store::{ReadView, Store, code};
+use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Runtime, Storage, Unread};
+use shukuzo_store::{ReadView, code};
 
 use crate::error;
 
-/// The length of a runtime code hash, in bytes.
-const CODE_HASH_BYTES: usize = 32;
-
-/// One declaration of a name: every runtime from its first block to the name's next declaration
-/// decodes and types the rows as its storage declaration does.
+/// One change of a storage name, before binding the executing runtime's outers.
 pub(crate) struct Declaration {
     pub name: TableReference,
-    /// The first block whose rows it types.
     pub first: u32,
-    pub code: [u8; CODE_HASH_BYTES],
-    pub store: Arc<Store>,
     pub entry: Entry,
-    pub resolved: Arc<Resolved>,
+    pub row: code::declared::Row,
+    #[expect(dead_code, reason = "holds the charge for the name's change points")]
+    pub charge: Arc<Charge>,
 }
 
 impl Declaration {
-    pub(crate) fn spec(&self) -> Result<u32> {
-        Ok(self
-            .store
-            .runtime_version(&self.code)
-            .map_err(error::external("declarations"))?
-            .spec_version)
+    pub(crate) fn definition(&self) -> &Arc<Definition> {
+        let Ok(Some(definition)) = self.row.definition() else {
+            unreachable!("a storage declaration holds a definition")
+        };
+        definition
     }
 
     pub(crate) fn storage(&self) -> &Storage {
-        &self.resolved.storage().root
+        let Definition::Storage { entry, prefix: _ } = self.definition().as_ref() else {
+            unreachable!("a storage name holds an entry")
+        };
+        &entry.root
     }
 
     pub(crate) fn hasher_count(&self) -> usize {
@@ -48,10 +43,29 @@ impl Declaration {
         self.storage().hashers().collect()
     }
 
-    pub(crate) fn binding<'tree>(&'tree self, tree: &'tree Tree) -> Result<Binding<'tree>> {
-        self.resolved
-            .bind(tree, &self.resolved.storage().definitions)
-            .map_err(error::external("declarations"))
+    pub(crate) fn resolve(
+        &self,
+        view: &ReadView,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<(RangeInclusive<u32>, Resolved)> {
+        let (blocks, held) =
+            self.row.bind(view, block, charge).map_err(error::external("declarations"))?;
+        match held {
+            Held::Typed { declared: Some((resolved, _)), retained: _ } => Ok((blocks, resolved)),
+            Held::Untyped(None) => Err(unknown(&self.name, block)),
+            Held::Untyped(Some(_)) | Held::Unread(_) => Err(error::declared::failed(
+                view,
+                block,
+                &self.name,
+                "a storage entry",
+                held.reason(),
+                charge,
+            )?),
+            Held::Typed { declared: None, retained: _ } => {
+                unreachable!("a storage declaration holds an entry")
+            }
+        }
     }
 }
 
@@ -118,13 +132,57 @@ impl Rows<Held> {
     }
 }
 
+impl Rows<code::declared::Row> {
+    /// The newest stretch of blocks without a readable runtime, including a missing prefix.
+    pub(crate) fn gap(
+        view: &ReadView,
+        blocks: &RangeInclusive<u32>,
+        charge: &mut Charge,
+    ) -> Result<Option<RangeInclusive<u32>>> {
+        let mut scratch = charge.split(0);
+        let sources = Self::timeline(view, Kind::Sources, "", "", blocks, &mut scratch)?;
+        let mut end = *blocks.end();
+        for (_, span, row) in sources.typed(blocks).rev() {
+            if !matches!(row.definition(), Ok(Some(_))) {
+                return Ok(Some(span));
+            }
+            if span.start() == blocks.start() {
+                return Ok(None);
+            }
+            end = *span.start() - 1;
+        }
+        Ok(Some(*blocks.start()..=end))
+    }
+
+    pub(crate) fn timeline(
+        view: &ReadView,
+        kind: Kind,
+        pallet: &str,
+        member: &str,
+        blocks: &RangeInclusive<u32>,
+        charge: &mut Charge,
+    ) -> Result<Self> {
+        let changes = view
+            .timeline(kind, pallet, member, blocks, charge)
+            .map_err(error::external("declarations"))?;
+        let mut rows = Vec::new();
+        charge.reserve(&mut rows, changes.len()).map_err(error::external("declarations"))?;
+        for change in changes {
+            rows.push((Rows::first_block(change.state()), change));
+        }
+        Ok(Self(rows))
+    }
+}
+
 impl<T> Rows<T> {
     /// The blocks of `blocks` each row types, with the row's position, in block order.
     pub(crate) fn typed(
         &self,
         blocks: &RangeInclusive<u32>,
     ) -> impl DoubleEndedIterator<Item = (usize, RangeInclusive<u32>, &T)> {
-        self.0.iter().enumerate().filter_map(move |(index, (_, row))| {
+        let first = self.0.partition_point(|(start, _)| start <= blocks.start()).saturating_sub(1);
+        let end = self.0.partition_point(|(start, _)| start <= blocks.end());
+        self.0.iter().enumerate().take(end).skip(first).filter_map(move |(index, (_, row))| {
             crate::preparation::overlap(self.interval(index), blocks).map(|span| (index, span, row))
         })
     }
@@ -134,6 +192,36 @@ impl<T> Rows<T> {
         let (first, _) = self.0.get(index).expect("the index names a declaration row");
         let end = self.0.get(index + 1).map(|(next, _)| *next - 1).unwrap_or(u32::MAX);
         *first..=end
+    }
+}
+
+impl Row {
+    fn from_change(
+        name: &TableReference,
+        first: u32,
+        row: code::declared::Row,
+        charge: &Arc<Charge>,
+    ) -> Self {
+        let retained =
+            row.retained().iter().map(|prefix| Entry::Main(Key::Prefix(*prefix))).collect();
+        let declared = match row.definition() {
+            Ok(Some(definition)) => {
+                let Definition::Storage { prefix, entry: _ } = definition.as_ref() else {
+                    unreachable!("a storage name holds a storage declaration")
+                };
+                let entry = Entry::Main(Key::Prefix(*prefix));
+                Some(Arc::new(Declaration {
+                    name: name.clone(),
+                    first,
+                    entry,
+                    row,
+                    charge: Arc::clone(charge),
+                }))
+            }
+            Ok(None) => None,
+            Err(reason) => return Self::Unread(Some((**reason).clone())),
+        };
+        Self::Typed { declared, retained }
     }
 }
 
@@ -152,47 +240,25 @@ impl Declared {
         head: u32,
         mut charge: Charge,
     ) -> Result<Self> {
-        let store = view.store();
-        let held = match name.schema() {
-            Some(pallet) => {
-                Rows::read(view, Kind::Storage, pallet, name.table(), head, &mut charge)?
+        let mut rows = Vec::new();
+        if let Some(pallet) = name.schema() {
+            let changes = view
+                .timeline(Kind::Storage, pallet, name.table(), &(0..=head), &mut charge)
+                .map_err(error::external("declarations"))?;
+            charge
+                .reserve(&mut rows, changes.len() + 1)
+                .map_err(error::external("declarations"))?;
+            let charge = Arc::new(charge);
+            if changes.first().is_none_or(|row| row.state() != 0) {
+                rows.push((0, Row::Typed { declared: None, retained: Vec::new() }));
             }
-            None => Rows(vec![(0, Held::Untyped(None))]),
-        };
-        let mut rows = Vec::with_capacity(held.0.len());
-        for (first, row) in held.0 {
-            let (declared, retained) = match row {
-                Held::Typed { declared, retained } => (declared, retained),
-                Held::Untyped(None) => {
-                    rows.push((first, Row::Untyped));
-                    continue;
-                }
-                Held::Unread(_) | Held::Untyped(Some(_)) => {
-                    rows.push((first, Row::Unread(row.reason().cloned())));
-                    continue;
-                }
-            };
-            let declared = match declared {
-                Some((definition, code)) => {
-                    let Definition::Storage { prefix, entry: _ } = definition.definition().as_ref()
-                    else {
-                        unreachable!("a storage name holds a storage declaration")
-                    };
-                    let entry = Entry::Main(Key::Prefix(*prefix));
-                    Some(Arc::new(Declaration {
-                        name: name.clone(),
-                        first,
-                        code,
-                        store: Arc::clone(store),
-                        entry,
-                        resolved: Arc::new(definition),
-                    }))
-                }
-                None => None,
-            };
-            let retained =
-                retained.into_iter().map(|prior| Entry::Main(Key::Prefix(prior.prefix))).collect();
-            rows.push((first, Row::Typed { declared, retained }));
+            for row in changes {
+                let first = Rows::first_block(row.state());
+                let value = Row::from_change(name, first, row, &charge);
+                rows.push((first, value));
+            }
+        } else {
+            rows.push((0, Row::Untyped));
         }
         Ok(Self { view: view.clone(), session_head: head, rows: Rows(rows) })
     }
@@ -208,10 +274,13 @@ impl Declared {
             let Some(pallet) = name.schema() else {
                 return Err(error::declared::absent(name, block, None, core::iter::empty()));
             };
-            let head = self.session_head;
-            let held = Rows::read(&self.view, Kind::Storage, pallet, name.table(), head, charge)?;
-            let through = 0..=head;
-            let spans = held.typed(&through).filter_map(span);
+            let through = 0..=self.session_head;
+            let held =
+                Rows::timeline(&self.view, Kind::Storage, pallet, name.table(), &through, charge)?;
+            let spans = held
+                .typed(&through)
+                .filter(|(_, _, row)| matches!(row.definition(), Ok(Some(_))))
+                .map(|(_, span, _)| span);
             return Err(error::declared::absent(name, block, None, spans));
         };
         Ok((self.declarations().cloned().collect(), own))
@@ -231,6 +300,7 @@ impl Declared {
         block: u32,
         charge: &mut Charge,
     ) -> Result<Option<Arc<Declaration>>> {
+        readable(&self.view, name, block, charge)?;
         match self.rows.typed(&(block..=block)).next() {
             Some((_, _, Row::Typed { declared, retained: _ })) => Ok(declared.clone()),
             Some((_, _, Row::Unread(reason))) => {
@@ -298,33 +368,58 @@ impl Declared {
         prefix: &Entry,
         charge: &mut Charge,
     ) -> Result<Arc<Declaration>> {
-        for (first, row) in self.rows.0.iter().take(index).rev() {
-            match row {
+        let context = "cannot establish the last owner of a retained storage prefix";
+        for (position, (first, row)) in self.rows.0.iter().enumerate().take(index).rev() {
+            let declared = match row {
                 Row::Unread(reason) => {
                     return Err(self
                         .unread(name, *first, reason.as_ref(), charge)?
-                        .context("cannot establish the last owner of a retained storage prefix"));
+                        .context(context));
                 }
-                Row::Untyped => {
-                    return Err(DataFusionError::Plan(format!(
-                        "cannot read {name}: runtime metadata at block {first} is unavailable, so the last owner of a retained storage prefix cannot be established"
-                    )));
-                }
+                Row::Untyped => return Err(missing_owner(name, *first)),
                 Row::Typed { declared: Some(declared), retained: _ }
                     if declared.entry == *prefix =>
                 {
-                    return Ok(Arc::clone(declared));
+                    declared
                 }
-                Row::Typed { declared: _, retained: _ } => {}
+                Row::Typed { declared: _, retained: _ } => continue,
+            };
+            let through = *self.rows.interval(index).start() - 1;
+            let last = *self.rows.interval(position).end();
+            let missing = Rows::gap(&self.view, &(last..=through), charge)?;
+            if let Some(gap) = missing {
+                let (blocks, runtime) =
+                    self.view.selection(*gap.end()).map_err(error::external("declarations"))?;
+                if matches!(runtime, Runtime::Missing) {
+                    return Err(missing_owner(name, *blocks.start()));
+                }
+                return Err(self.unread(name, *gap.end(), None, charge)?.context(context));
             }
+            return Ok(Arc::clone(declared));
         }
         Err(DataFusionError::Internal(format!("no declaration of {name} had a prefix it retains")))
     }
 }
 
-fn span(typed: (usize, RangeInclusive<u32>, &Held)) -> Option<RangeInclusive<u32>> {
-    let (_, range, row) = typed;
-    if matches!(row, Held::Typed { declared: Some(_), retained: _ }) { Some(range) } else { None }
+fn missing_owner(name: &TableReference, first: u32) -> DataFusionError {
+    DataFusionError::Plan(format!(
+        "cannot read {name}: runtime metadata at block {first} is unavailable, so the last owner of a retained storage prefix cannot be established"
+    ))
+}
+
+pub(crate) fn readable(
+    view: &ReadView,
+    name: &TableReference,
+    block: u32,
+    charge: &mut Charge,
+) -> Result<()> {
+    match view.selection(block).map_err(error::external("declarations"))?.1 {
+        Runtime::Read(_) => Ok(()),
+        Runtime::Missing => Err(unknown(name, block)),
+        Runtime::Unread(_) => {
+            Err(error::declared::failed(view, block, name, "a storage entry", None, charge)?)
+        }
+    }
 }
 
 pub(crate) fn unknown(name: &TableReference, block: u32) -> DataFusionError {

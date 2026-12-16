@@ -590,9 +590,13 @@ impl Published {
         }
     }
 
+    pub(crate) fn served_from(&self, block: u32) -> u32 {
+        block.max(self.first_kept)
+    }
+
     /// Refuses `block`, the block a client's read serves, below [`Self::first_kept`].
     pub(crate) fn kept_from(&self, block: u32) -> Result<(), StoreError> {
-        if block < self.first_kept {
+        if block != self.served_from(block) {
             return Err(StoreError::MissingHistory { block });
         }
         Ok(())
@@ -4186,17 +4190,19 @@ impl Store {
         Changes::open(held)
     }
 
-    /// Pins complete coverage of one kind of typed occurrence.
+    /// Pins the covered blocks of one occurrence from the first in scan order.
+    /// A gap at that first block refuses the read. A later gap ends the returned index
+    /// and supplies the refusal to raise if the read reaches it.
     pub fn prepare_lookup(
         self: &Arc<Self>,
         history: Arc<import::History>,
         entry: Entry,
         occurrence: import::Occurrence,
         blocks: RangeInclusive<u32>,
+        direction: import::Direction,
         budget: &Arc<shukuzo_core::memory::Budget>,
-        active: &dyn Fn() -> bool,
-    ) -> Result<import::Index, StoreError> {
-        import::index::prepare::prepare(self, history, entry, occurrence, blocks, budget, active)
+    ) -> Result<(import::Index, Option<StoreError>), StoreError> {
+        import::index::prepare::prepare(self, history, entry, occurrence, blocks, direction, budget)
     }
 
     /// Removes unpinned files outside pruning, committing each reference before unlinking, and

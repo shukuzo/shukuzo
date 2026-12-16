@@ -88,7 +88,7 @@ impl Reader {
     }
 
     pub(crate) fn describe(&self) -> String {
-        let mut description = format!("{} {}", self.name(), execution::blocks(&self.blocks, None));
+        let mut description = format!("{} {}", self.name(), execution::blocks(&self.blocks));
         if matches!(self.source, Source::Keys { input: _, direction: _ }) {
             description.push_str(", index key given");
         }
@@ -209,7 +209,12 @@ impl ExecutionPlan for Reader {
                 return Ok(coop::make_cooperative(input.execute(context, self.fetch)));
             }
             Source::Keys { input, direction } => {
-                return Ok(coop::make_cooperative(input.execute(context, *direction, self.fetch)));
+                return Ok(coop::make_cooperative(input.execute(
+                    context,
+                    self.blocks.clone(),
+                    *direction,
+                    self.fetch,
+                )));
             }
         };
         let Some(fetch) = self.fetch else { return Ok(stream) };

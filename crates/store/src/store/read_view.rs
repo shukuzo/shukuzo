@@ -168,7 +168,7 @@ impl ReadView {
     /// The declaration revision and the starts of the execution and post-state runs.
     pub fn declaration_key(&self, block: u32) -> Result<(u64, [Option<u32>; 2]), StoreError> {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
-        let mut selections = crate::code::declared::selections(&table, block)?;
+        let mut selections = crate::code::declared::selections(&table, 0..=block)?;
         let post = selections.next_back().transpose()?.map(|(state, _)| state);
         let execution = if post.is_some_and(|state| state > crate::code::state(block).0) {
             selections.next_back().transpose()?.map(|(state, _)| state)
@@ -223,6 +223,25 @@ impl ReadView {
         crate::code::declared::reader::post_state_runtime(&self.published.read, block, head, charge)
     }
 
+    /// The execution interval and the code selected at this block.
+    pub fn selection(
+        &self,
+        block: u32,
+    ) -> Result<(RangeInclusive<u32>, crate::code::declared::Runtime), StoreError> {
+        let (head, _) = self.head().ok_or(StoreError::MissingHead)?;
+        let mut selected = None;
+        crate::code::declared::reader::visit(
+            &self.published.read,
+            &(block..=block),
+            head,
+            |blocks, runtime| {
+                selected = Some((blocks, runtime));
+                Ok(false)
+            },
+        )?;
+        selected.ok_or(StoreError::MissingMetadata { block })
+    }
+
     /// Resolves the storage entry typing `block` and only its required outer declarations.
     /// Keep `charge` with the result. A failed read leaves it unchanged.
     pub fn storage_at(
@@ -248,6 +267,36 @@ impl ReadView {
     ) -> Result<Vec<(u32, crate::code::declared::Held)>, StoreError> {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
         crate::code::declared::reader::read(&table, kind, pallet, member, &(0..=through), charge)
+    }
+
+    /// Changes to the name itself over the blocks, including the preceding definition in force.
+    /// Keep the charge with the rows. Symbolic references are bound when reading a runtime.
+    pub fn timeline(
+        &self,
+        kind: crate::code::declared::Kind,
+        pallet: &str,
+        member: &str,
+        blocks: &RangeInclusive<u32>,
+        charge: &mut Charge,
+    ) -> Result<Vec<crate::code::declared::Row>, StoreError> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
+        let mut definitions = charge.split(0);
+        let mut rows = charge.split(0);
+        let changes = crate::code::declared::reader::steps(
+            &table,
+            kind,
+            pallet,
+            member,
+            Some(&crate::code::parents(blocks)),
+            &mut definitions,
+            &mut rows,
+        )?;
+        charge.absorb(definitions);
+        charge.absorb(rows);
+        Ok(changes)
     }
 
     /// The extension runs typing `blocks`, starting with the one in force at the first block.
@@ -312,18 +361,7 @@ impl ReadView {
         inputs: &[import::Requested],
         query: Option<&Arc<Budget>>,
     ) -> Result<import::History, StoreError> {
-        self.history_with_lookups(head, inputs, &[], query)
-    }
-
-    /// Captures history and resolves lookup sources in this publication.
-    pub fn history_with_lookups(
-        &self,
-        head: &Finalized,
-        inputs: &[import::Requested],
-        lookups: &[import::LookupSource],
-        query: Option<&Arc<Budget>>,
-    ) -> Result<import::History, StoreError> {
-        import::history::capture(self, head, inputs, lookups, query)
+        import::history::capture(self, head, inputs, query)
     }
 
     /// The connected intervals of writes in this publication.

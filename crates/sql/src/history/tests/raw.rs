@@ -137,19 +137,13 @@ async fn open_index_batches_refuse_and_release_query_memory() {
         }],
     );
     let planning_pool = Arc::new(GreedyMemoryPool::new(64 << 20));
-    planning.pool = planning_pool.clone();
     let value = ScalarValue::Binary(Some(vec![0; 32]));
-    let table = || crate::index::table(&planning, index.clone(), &value, 4094..=4094);
-    let first = table().unwrap();
-    assert!(planning_pool.reserved() > 0);
-    drop(first);
-    planning.inputs.lock().clear();
-    assert_eq!(planning_pool.reserved(), 0);
-    let planning_refused = Arc::new(GreedyMemoryPool::new(1024));
-    planning.pool = planning_refused.clone();
-    let error = crate::index::table(&planning, index.clone(), &value, 4094..=4094).unwrap_err();
-    assert!(shukuzo_core::error::report(&error).contains("memory"), "{error}");
-    assert_eq!(planning_refused.reserved(), 0);
+    for pool in [planning_pool.clone(), Arc::new(GreedyMemoryPool::new(1024))] {
+        planning.pool = pool.clone();
+        let _table = crate::index::table(&planning, index.clone(), &value, 4094..=4094).unwrap();
+        assert_eq!(pool.reserved(), 0);
+        planning.inputs.lock().clear();
+    }
     planning.pool = planning_pool.clone();
     let plan =
         crate::index::table(&planning, index, &value, 4094..=4094).unwrap().logical_plan().clone();
