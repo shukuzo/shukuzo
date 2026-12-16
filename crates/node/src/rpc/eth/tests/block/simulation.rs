@@ -87,6 +87,15 @@ fn call(overrides: Value) -> Value {
 }
 
 #[tokio::test]
+async fn the_merged_ethereum_module_leaves_admission_to_both_simulations() {
+    let mut node = tests::native(false);
+    let methods = node.module.extensions_mut().get::<crate::rpc::answer::SelfAdmitted>().unwrap();
+    for name in ["eth_call", "eth_estimateGas"] {
+        assert!(methods.0.contains(name), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn call_admits_a_slot_override_at_the_http_request_limit() {
     let mut configuration = crate::rpc::server::tests::configuration();
     configuration.max_request_size = tests::OVERRIDE_REQUEST_MIB;

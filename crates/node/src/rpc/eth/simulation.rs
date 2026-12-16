@@ -20,6 +20,7 @@ use crate::rpc::eth::pending;
 use crate::rpc::eth::read::block;
 use crate::rpc::eth::runtime::{self, Execution};
 use crate::rpc::eth::wire::{BlockNumberOrHash, TransactionRequest};
+use crate::rpc::memo::{PendingKey, PendingPrefix};
 use crate::rpc::{RpcError, RuntimeCalls};
 use crate::service::TransactionPool;
 
@@ -106,19 +107,15 @@ impl Simulation {
                 })
                 .await
         })?;
-        Ok(module.remove_context())
+        let names: Vec<_> = module.method_names().collect();
+        Ok(crate::rpc::answer::self_admitted(module.remove_context(), &names))
     }
 
     pub(crate) async fn permits(&self, ext: &Extensions) -> Result<Permits, RpcError> {
         Ok(match (ext.get::<Permits>(), ext.get::<Connection>()) {
             (Some(permits), _) => Arc::clone(permits),
             (None, Some(connection)) => connection.acquire().await,
-            (None, None) => {
-                let Ok(permit) = Arc::clone(&self.serving).try_acquire_owned() else {
-                    return Err(RpcError::Call(crate::rpc::memo::Failure::Busy));
-                };
-                Arc::new((None, permit))
-            }
+            (None, None) => Arc::new((None, self.try_weight()?)),
         })
     }
 
@@ -131,7 +128,11 @@ impl Simulation {
         selector: Option<&BlockNumberOrHash>,
         action: F,
     ) -> Result<T, RpcError> {
-        let permits = self.permits(ext).await?;
+        let connection = ext.get::<Connection>();
+        let slot = match connection {
+            Some(connection) => Some(connection.slot().await),
+            None => None,
+        };
         let is_pending = matches!(selector, Some(BlockNumberOrHash::Pending));
         let hash = if is_pending {
             self.calls.client.info().best_hash
@@ -144,35 +145,62 @@ impl Simulation {
         };
         let captured =
             crate::rpc::eth::read::capture(&self.calls, &hash, "fetch simulation state failed")?;
-        let ready = if is_pending {
+        let (ready, key) = if is_pending {
             let Some(ready) = self.pool.ready_for_block(&hash).await else {
                 return Err(runtime::error(format!(
                     "pending transaction view unavailable at {hash:#x}"
                 )));
             };
-            Some((Arc::clone(&self.pool), ready, (self.timestamp)()))
+            let key = if self.calls.client.info().best_hash == hash {
+                self.pool
+                    .pending_revision(&ready)
+                    .map(|revision| PendingKey { parent: hash, revision })
+            } else {
+                None
+            };
+            (Some((ready, (self.timestamp)())), key)
         } else {
-            None
+            (None, None)
+        };
+        // Bound: re-elect only after a full-output pause.
+        let (prefix, weight) = loop {
+            let prefix = match &key {
+                Some(key) => self.calls.memo.pending_prefix(key).await,
+                None => None,
+            };
+            let Some(connection) = connection else { break (prefix, self.try_weight()?) };
+            if let Some(weight) = connection.take_pool().await {
+                break (prefix, weight);
+            }
+            drop(prefix);
+            connection.ready().await;
         };
         let calls = self.calls.clone();
         tokio::task::spawn_blocking(move || {
-            let _permits_guard = permits;
+            let _permits_guard = (slot, weight);
             let mut state = Execution::try_new(&calls, captured)?;
-            if let Some((pool, ready, timestamp)) = ready {
-                prepare_pending(&mut state, &calls, &pool, &ready, timestamp)?;
+            if let Some((ready, timestamp)) = ready {
+                prepare_pending(&mut state, &calls, prefix, &ready, timestamp)?;
             }
             action(&mut state)
         })
         .await
         .map_err(|cause| RpcError::Call(crate::rpc::memo::Failure::Join(Arc::new(cause))))?
     }
+
+    fn try_weight(&self) -> Result<tokio::sync::OwnedSemaphorePermit, RpcError> {
+        let Ok(weight) = Arc::clone(&self.serving).try_acquire_owned() else {
+            return Err(RpcError::Call(crate::rpc::memo::Failure::Busy));
+        };
+        Ok(weight)
+    }
 }
 
 fn prepare_pending(
     state: &mut Execution<'_>,
     calls: &RuntimeCalls,
-    pool: &TransactionPool,
-    ready: &Arc<Ready>,
+    prefix: Option<PendingPrefix>,
+    ready: &Ready,
     timestamp: u64,
 ) -> Result<(), RpcError> {
     let parent_header = calls
@@ -184,28 +212,23 @@ fn prepare_pending(
         })?
         .ok_or(crate::rpc::eth::EthError::MissingHeader)?;
     let timing = pending::timing(state, &parent_header, timestamp)?;
-    let parent = state.captured().block;
-    let revision =
-        if calls.client.info().best_hash == parent { pool.pending_revision(ready) } else { None };
-    *state.changes() = match (timing.reusable_slot(), revision) {
-        (Some(slot), Some(revision)) => {
-            let key = crate::rpc::memo::PendingKey { parent, revision, slot };
-            calls.memo.pending_prefix(key, || build_pending(state, calls, &timing, ready))
-        }
-        (None, _) | (_, None) => build_pending(state, calls, &timing, ready),
-    }?;
-    Ok(())
-}
-
-fn build_pending(
-    state: &mut Execution<'_>,
-    calls: &RuntimeCalls,
-    timing: &pending::Timing,
-    ready: &Arc<Ready>,
-) -> Result<OverlayedChanges<sp_runtime::traits::BlakeTwo256>, RpcError> {
+    let publish = match (timing.reusable_slot(), prefix) {
+        (Some(slot), Some(prefix)) => match &*prefix {
+            Some((kept, changes)) if *kept == slot => {
+                *state.changes() = changes.clone();
+                return Ok(());
+            }
+            Some((kept, _)) if *kept > slot => None,
+            Some(_) | None => Some((slot, prefix)),
+        },
+        (None, _) | (_, None) => None,
+    };
     calls.memo.count_pending();
-    pending::apply(state, timing, ready)?;
-    Ok(core::mem::take(state.changes()))
+    pending::apply(state, &timing, ready)?;
+    if let Some((slot, mut target)) = publish {
+        *target = Some((slot, state.changes().clone()));
+    }
+    Ok(())
 }
 
 fn version(state: &Execution<'_>) -> Result<u32, RpcError> {

@@ -346,7 +346,7 @@ impl Connection {
             connection,
             answers: Arc::clone(&self.shared.answers),
             answer_slots: Arc::clone(&self.shared.answer_slots),
-            memoized: Arc::clone(&self.shared.memoized),
+            self_admitted: Arc::clone(&self.shared.self_admitted),
             id,
             max_response: self.endpoint.max_response,
             batch: self.endpoint.batch,

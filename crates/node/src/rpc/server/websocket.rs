@@ -1360,7 +1360,7 @@ mod tests {
         module: RpcModule<()>,
         mut entries: crate::rpc::server::Entries,
         answers: Arc<shukuzo_core::memory::Budget>,
-        memoized: &[&'static str],
+        self_admitted: &[&'static str],
     ) -> (
         TcpStream,
         connection::tests::Owner,
@@ -1392,8 +1392,8 @@ mod tests {
         shared.pool = Arc::new(tokio::sync::Semaphore::new(1));
         shared.answers = answers;
         shared.entries = Arc::new(entries);
-        shared.memoized =
-            Arc::new(crate::rpc::answer::Memoized(memoized.iter().copied().collect()));
+        shared.self_admitted =
+            Arc::new(crate::rpc::answer::SelfAdmitted(self_admitted.iter().copied().collect()));
         connection.methods = Arc::new(jsonrpsee::core::server::Methods::from(module));
         connection
             .read
@@ -1617,7 +1617,7 @@ mod tests {
         let allowance = crate::rpc::answer::Request::allowance(
             FULL_MAXIMUM,
             0,
-            crate::rpc::answer::Rendering::Sdk,
+            crate::rpc::answer::Rendering::Native,
         );
         let answers = Arc::new(
             shukuzo_core::memory::Budget::try_new(allowance + 32 * crate::rpc::answer::SMALL_BYTES)

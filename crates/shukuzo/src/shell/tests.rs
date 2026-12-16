@@ -25,7 +25,7 @@ fn published_guides_have_parsed_commands_and_sql() {
     let guides = [
         ("README.md", include_str!("../../../../README.md"), (8, 0)),
         ("docs/CRATES.md", include_str!("../../../../docs/CRATES.md"), (10, 0)),
-        ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (12, 25)),
+        ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (12, 27)),
         ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (33, 2)),
     ];
     for (path, source, expected) in guides {

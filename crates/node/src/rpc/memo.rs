@@ -14,12 +14,11 @@ use substrate_prometheus_endpoint::{Gauge, PrometheusError, Registry, U64};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
-use crate::rpc::RpcError;
 use crate::rpc::answer::Response;
 use crate::rpc::concurrency::{self, Permits, Subscription};
 
 mod pending;
-pub(crate) use pending::PendingKey;
+pub(crate) use pending::{PendingKey, PendingPrefix};
 
 pub(crate) const CALL_MEMO_BYTES: usize = 64 << 20;
 const QUEUED: u8 = 0;
@@ -372,20 +371,10 @@ impl Memo {
         }
     }
 
-    pub(crate) fn pending_prefix<F: FnOnce() -> Result<pending::Changes, RpcError>>(
-        &self,
-        key: PendingKey,
-        build: F,
-    ) -> Result<pending::Changes, RpcError> {
-        let Some(changes) = self.pending.publication(key) else { return build() };
-        // Overlay clones stay private to each simulation. The lock also elects one constructor.
-        let mut changes = changes.lock();
-        if let Some(kept) = &*changes {
-            return Ok(kept.clone());
-        }
-        let built = build()?;
-        *changes = Some(built.clone());
-        Ok(built)
+    pub(crate) async fn pending_prefix(&self, key: &PendingKey) -> Option<PendingPrefix> {
+        let changes = self.pending.publication(key)?;
+        // Election precedes pool weight. No holder of pool weight waits for election.
+        Some(changes.lock_owned().await)
     }
 
     pub(crate) fn count_pending(&self) {

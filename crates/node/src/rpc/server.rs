@@ -101,7 +101,7 @@ pub(crate) struct Shared {
     input: Arc<Budget>,
     answers: Arc<Budget>,
     answer_slots: Arc<Semaphore>,
-    memoized: Arc<crate::rpc::answer::Memoized>,
+    self_admitted: Arc<crate::rpc::answer::SelfAdmitted>,
     ids: Arc<dyn IdProvider>,
     node: tokio::runtime::Handle,
     /// The next `ConnectionId`.
@@ -427,9 +427,9 @@ pub(crate) fn start(
             )));
         }
     }
-    let memoized = match module.extensions_mut().remove::<crate::rpc::answer::Memoized>() {
-        Some(memoized) => memoized,
-        None => crate::rpc::answer::Memoized::default(),
+    let self_admitted = match module.extensions_mut().remove::<crate::rpc::answer::SelfAdmitted>() {
+        Some(self_admitted) => self_admitted,
+        None => crate::rpc::answer::SelfAdmitted::default(),
     };
     let methods = Arc::new(Methods::from(module));
     let metrics = match registry {
@@ -450,7 +450,7 @@ pub(crate) fn start(
         input,
         answers: answers()?,
         answer_slots: Arc::new(Semaphore::new(answer_slots(&endpoints))),
-        memoized: Arc::new(memoized),
+        self_admitted: Arc::new(self_admitted),
         ids,
         node: runtime.clone(),
         connections,
@@ -470,8 +470,8 @@ pub(crate) fn start(
 }
 
 /// The largest answer, in whole MiB, whose completion for requests of up to `request` MiB takes no
-/// more than half the shared answer allowance, so the other half holds the small credits of the
-/// requests served beside it: the answer limit `answer_slots` checks, the same on every machine.
+/// more than a third of the shared answer allowance, so two such completions still leave a third
+/// for held bytes and small credits: the answer limit `answer_slots` checks, the same on every machine.
 pub(crate) fn answer_megabytes(request: u32) -> u32 {
     let largest = ANSWER_BYTES / widen(MEGABYTE);
     (request..=u32::try_from(largest).expect("the allowance in MiB fits u32"))
@@ -481,13 +481,13 @@ pub(crate) fn answer_megabytes(request: u32) -> u32 {
 }
 
 /// Whether the completion of answers of up to `megabytes` MiB to requests of up to `request` MiB
-/// takes no more than half the shared answer allowance.
+/// takes no more than a third of the shared answer allowance.
 fn fits(megabytes: u32, request: u32) -> bool {
     crate::rpc::answer::Request::allowance(
         widen(megabytes) * widen(MEGABYTE),
         widen(request) * widen(MEGABYTE),
         crate::rpc::answer::Rendering::Sdk,
-    ) <= ANSWER_BYTES / 2
+    ) <= ANSWER_BYTES / 3
 }
 
 /// The requests the shared answer allowance covers at once, each with its small answer credit,

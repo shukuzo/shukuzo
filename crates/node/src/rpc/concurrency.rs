@@ -17,11 +17,11 @@ pub(crate) async fn owned_permit(semaphore: &Arc<Semaphore>) -> OwnedSemaphorePe
 }
 pub(crate) type Permits = Arc<(Option<OwnedSemaphorePermit>, OwnedSemaphorePermit)>;
 
-/// Whether a callback takes serving permits or lets the memo take them for its producer.
+/// Whether dispatch or the method acquires serving permits.
 #[derive(Clone, Copy)]
 pub(crate) enum Admission {
     Pool,
-    Memo,
+    Method,
 }
 
 /// How a call answered where it arrived is admitted.
@@ -62,6 +62,10 @@ impl Connection {
         }
     }
 
+    pub(crate) async fn slot(&self) -> OwnedSemaphorePermit {
+        owned_permit(&self.calls).await
+    }
+
     /// A slot of the connection, then pool weight, each waited for in turn; steps out of the
     /// queue while the connection's output is full.
     pub(crate) async fn acquire(&self) -> Permits {
@@ -79,7 +83,7 @@ impl Connection {
         if self.live_pause().is_some_and(|paused| *paused.borrow()) {
             return None;
         }
-        let call = owned_permit(&self.calls).await;
+        let call = self.slot().await;
         let work = self.take_pool().await?;
         Some(Arc::new((Some(call), work)))
     }
@@ -97,9 +101,9 @@ impl Connection {
         }
     }
 
-    /// The permits a call of `callback` holds while it runs. Unsubscriptions and the memo's
-    /// methods are admitted without permits: an unsubscription cancels existing work, so
-    /// queueing it behind that work would prevent release, and the memo producer acquires its own.
+    /// The permits a call of `callback` holds while it runs. Methods that admit their own
+    /// work and unsubscriptions take none here. Queueing an unsubscription behind the work it
+    /// cancels would prevent release.
     /// Every waiting callback holds a connection slot. A `Sync` callback answered immediately
     /// holds pool weight only (`admit_now`), as a batch's point read does (`weight`); a single
     /// point read answered in place uses neither (`Calls::point`).
@@ -108,7 +112,7 @@ impl Connection {
         callback: &MethodCallback,
         admission: Admission,
     ) -> Option<Permits> {
-        if matches!(admission, Admission::Memo)
+        if matches!(admission, Admission::Method)
             || matches!(callback, MethodCallback::Unsubscription(_))
         {
             self.ready().await;
@@ -124,7 +128,7 @@ impl Connection {
         callback: &MethodCallback,
         admission: Admission,
     ) -> Immediate<'_> {
-        if matches!(admission, Admission::Memo)
+        if matches!(admission, Admission::Method)
             || matches!(callback, MethodCallback::Unsubscription(_))
         {
             return Immediate::Exempt;
@@ -135,6 +139,25 @@ impl Connection {
         match self.pool.try_acquire() {
             Ok(work) => Immediate::Weight(work),
             Err(_) => Immediate::Deferred,
+        }
+    }
+
+    /// Acquires pool weight unless output is (or becomes) full, dropping out of the FIFO queue
+    /// immediately on full output; a gone sender is treated as never full.
+    pub(crate) async fn take_pool(&self) -> Option<OwnedSemaphorePermit> {
+        if self.live_pause().is_some_and(|paused| *paused.borrow()) {
+            return None;
+        }
+        if let Ok(work) = Arc::clone(&self.pool).try_acquire_owned() {
+            return Some(work);
+        }
+        let work = owned_permit(&self.pool);
+        let Some(paused) = self.live_pause() else { return Some(work.await) };
+        let mut paused = paused.clone();
+        tokio::select! {
+            biased;
+            Ok(_) = paused.wait_for(|full| *full) => None,
+            permit = work => Some(permit),
         }
     }
 
@@ -151,25 +174,6 @@ impl Connection {
     /// The live output-full watch; a dropped sender means the connection is gone and never full.
     fn live_pause(&self) -> Option<&watch::Receiver<bool>> {
         self.paused.as_ref().filter(|paused| paused.has_changed().is_ok())
-    }
-
-    /// Acquires pool weight unless output is (or becomes) full, dropping out of the FIFO queue
-    /// immediately on full output; a gone sender is treated as never full.
-    async fn take_pool(&self) -> Option<OwnedSemaphorePermit> {
-        if self.live_pause().is_some_and(|paused| *paused.borrow()) {
-            return None;
-        }
-        if let Ok(work) = Arc::clone(&self.pool).try_acquire_owned() {
-            return Some(work);
-        }
-        let work = owned_permit(&self.pool);
-        let Some(paused) = self.live_pause() else { return Some(work.await) };
-        let mut paused = paused.clone();
-        tokio::select! {
-            biased;
-            Ok(_) = paused.wait_for(|full| *full) => None,
-            permit = work => Some(permit),
-        }
     }
 }
 
@@ -465,10 +469,12 @@ mod tests {
         let mut module = module();
         let mut replacement = RpcModule::new(());
         let _ = replacement.register_async_method("work", async |_, _, _| "memo").unwrap();
-        crate::rpc::replace(&mut module, crate::rpc::answer::memo(replacement, &["work"])).unwrap();
-        let memoized = module.extensions_mut().remove::<crate::rpc::answer::Memoized>().unwrap().0;
+        crate::rpc::replace(&mut module, crate::rpc::answer::self_admitted(replacement, &["work"]))
+            .unwrap();
+        let self_admitted =
+            module.extensions_mut().remove::<crate::rpc::answer::SelfAdmitted>().unwrap().0;
         let admission =
-            |name| if memoized.contains(name) { Admission::Memo } else { Admission::Pool };
+            |name| if self_admitted.contains(name) { Admission::Method } else { Admission::Pool };
         let methods = Methods::from(module);
         let (work, again, read) = (
             methods.method("work").unwrap(),

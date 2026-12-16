@@ -62,7 +62,7 @@ fn shared() -> Arc<Shared> {
         input: crate::rpc::server::input().unwrap(),
         answers: crate::rpc::server::answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
-        memoized: Arc::default(),
+        self_admitted: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(crate::rpc::server::ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
         connections: AtomicUsize::new(0),

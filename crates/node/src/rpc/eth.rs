@@ -379,8 +379,7 @@ impl Native {
     }
 }
 
-/// The Ethereum methods, those reading through the runtime-call memo marked as the memo's
-/// (`answer::memo`), so a merge must carry the module's extensions (`crate::rpc::replace`).
+/// A merge must carry the module's self-admitted methods (`crate::rpc::replace`).
 pub(crate) fn module(
     context: &Arc<simulation::Simulation>,
     network: Arc<dyn NetworkService>,
@@ -389,11 +388,12 @@ pub(crate) fn module(
     clock: fn() -> std::time::Instant,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
     let client = Arc::clone(&context.calls.client);
+    let mut module = context.module()?;
     let read = read::module(Arc::clone(context))?;
-    let memoized: Vec<_> = read.method_names().collect();
-    let mut module = rpc::answer::memo(read, &memoized);
+    let self_admitted: Vec<_> = read.method_names().collect();
+    module.merge(read)?;
+    let mut module = rpc::answer::self_admitted(module, &self_admitted);
     module.merge(read::stored(Arc::clone(context), clock)?)?;
-    module.merge(context.module()?)?;
     module.merge(stateless_module()?)?;
     let peers: Arc<dyn NetworkPeers + Send + Sync> = Arc::<dyn NetworkService>::clone(&network);
     module.merge(peers_module(peers)?)?;

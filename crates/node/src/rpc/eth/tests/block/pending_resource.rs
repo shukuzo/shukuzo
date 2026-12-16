@@ -53,6 +53,90 @@ async fn a_canceled_pending_block_waiter_does_not_own_the_replaced_publication()
 }
 
 #[tokio::test]
+async fn a_pending_call_waiting_for_the_pool_view_holds_only_its_connection_slot() {
+    let node = tests::native(false);
+    let simulation = node.simulation();
+    let _ = tests::read::import(&node, runtime_code());
+    let mut rpc = pending_module(&simulation, || WALL);
+    let connection = Connection::new(Arc::clone(&node.pool), 1);
+    let _ = rpc.extensions_mut().insert(connection.clone());
+    let mut waiting = Box::pin(pending_balance(&rpc));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    assert_eq!(connection.calls().available_permits(), 0);
+    assert_eq!(node.pool.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn a_paused_connection_yields_the_pending_prefix_to_another_connection() {
+    let node = tests::native(false);
+    let simulation = node.simulation();
+    let best = import_parent(&node, &simulation, 6_000).await;
+    let transaction = shukuzo_test_support::generated::development::extrinsic(37);
+    let _ = simulation.pool.submit_one(best, TransactionSource::Local, transaction).await.unwrap();
+    let (pause, watch) = tokio::sync::watch::channel(false);
+    let mut first = pending_module(&simulation, || WALL);
+    let connection = Connection::new(Arc::clone(&node.pool), 1).with_pause(Some(watch));
+    let _ = first.extensions_mut().insert(connection);
+    let mut second = pending_module(&simulation, || WALL);
+    let _ = second.extensions_mut().insert(Connection::new(Arc::clone(&node.pool), 1));
+
+    let held = node.pool.try_acquire().unwrap();
+    let mut waiting = Box::pin(pending_balance(&first));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    pause.send(true).unwrap();
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    let mut other = Box::pin(pending_balance(&second));
+    assert!(futures::poll!(other.as_mut()).is_pending());
+    drop(held);
+    assert_eq!(node.pool.available_permits(), 0);
+    assert_eq!(other.await, "0x12");
+    pause.send(false).unwrap();
+    assert_eq!(waiting.await, "0x12");
+    assert_eq!(node.memo.executions(), 1);
+}
+
+#[tokio::test]
+async fn a_pending_prefix_waiter_leaves_the_other_serving_permit_free() {
+    let node = tests::native(false);
+    let simulation = node.simulation();
+    let best = import_parent(&node, &simulation, 6_000).await;
+    let transaction = shukuzo_test_support::generated::development::extrinsic(37);
+    let _ = simulation.pool.submit_one(best, TransactionSource::Local, transaction).await.unwrap();
+    let mut rpc = pending_module(&simulation, || WALL);
+    let connection = Connection::new(Arc::clone(&node.pool), 2);
+    let _ = rpc.extensions_mut().insert(connection.clone());
+
+    // Hold the constructor at pool admission until both calls have taken their slots.
+    node.pool.add_permits(1);
+    let held = node.pool.try_acquire_many(2).unwrap();
+    let mut first = Box::pin(pending_balance(&rpc));
+    let mut second = Box::pin(pending_balance(&rpc));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    assert_eq!(connection.calls().available_permits(), 0);
+    drop(held);
+    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(first.await, "0x12");
+    assert_eq!(second.await, "0x12");
+    assert_eq!(node.memo.executions(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_pending_prefix_is_built_again_by_the_next_call() {
+    let node = tests::native(false);
+    let simulation = node.simulation();
+    let _ = import_parent(&node, &simulation, 6_000).await;
+    // The fixture traps when asked for inherents beyond its last slot.
+    let rpc = pending_module(&simulation, || SECOND);
+    for attempts in 1..=2 {
+        let params = json!([sp_core::H160::zero(), "pending"]);
+        let response = tests::response(&rpc, "eth_getBalance", params).await;
+        assert_eq!(response["error"]["code"], -32603);
+        assert_eq!(node.memo.executions(), attempts);
+    }
+}
+
+#[tokio::test]
 async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_changes() {
     let node = tests::native(false);
     let simulation = node.simulation();

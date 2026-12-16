@@ -502,7 +502,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     )
     .map_err(sc_service::Error::Application)?;
     let listen_addresses = server.listen_addrs().iter().map(listen_address).collect();
-    let _ = in_memory.extensions_mut().remove::<answer::Memoized>();
+    let _ = in_memory.extensions_mut().remove::<answer::SelfAdmitted>();
     let _ = in_memory.extensions_mut().insert(internal_filters);
     let _ = in_memory.extensions_mut().insert(DenyUnsafe::No);
     let handlers = RpcHandlers::new(Arc::new(in_memory), listen_addresses);
@@ -566,12 +566,15 @@ fn replaced(
         query_storage_module(QueryStorage { client: Arc::clone(client), store: Arc::clone(store) })
             .map_err(application)?,
         kept_block_module(bodies.clone()).map_err(application)?,
-        answer::memo(state_metadata_module(calls.clone()).map_err(application)?, &["state_call"]),
-        answer::memo(
+        answer::self_admitted(
+            state_metadata_module(calls.clone()).map_err(application)?,
+            &["state_call"],
+        ),
+        answer::self_admitted(
             payment::register(calls.clone()).map_err(application)?,
             &["payment_queryInfo", "payment_queryFeeDetails"],
         ),
-        answer::memo(
+        answer::self_admitted(
             subtensor::register(calls.clone()).map_err(application)?,
             &subtensor::names().collect::<Vec<_>>(),
         ),
@@ -584,7 +587,10 @@ fn replaced(
     }
     let archive_replacements = [
         archive_body_module(bodies).map_err(application)?,
-        answer::memo(archive_call_module(calls).map_err(application)?, &["archive_v1_call"]),
+        answer::self_admitted(
+            archive_call_module(calls).map_err(application)?,
+            &["archive_v1_call"],
+        ),
         storage_diff_module(StorageDiff { client: Arc::clone(client), executor })
             .map_err(application)?,
     ];
@@ -603,9 +609,9 @@ pub(crate) fn replace(
     mut replacement: RpcModule<()>,
 ) -> Result<(), RegisterMethodError> {
     let names: Vec<_> = replacement.method_names().collect();
-    let mut memoized = match replacement.extensions_mut().remove::<answer::Memoized>() {
-        Some(memoized) => memoized,
-        None => answer::Memoized::default(),
+    let mut self_admitted = match replacement.extensions_mut().remove::<answer::SelfAdmitted>() {
+        Some(self_admitted) => self_admitted,
+        None => answer::SelfAdmitted::default(),
     };
     for name in names {
         let Some(replaced) = module.method(name).map(handler) else { continue };
@@ -615,20 +621,24 @@ pub(crate) fn replace(
             .collect();
         for alias in aliases {
             let _ = module.remove_method(alias);
-            if let Some(kept) = module.extensions_mut().get_mut::<answer::Memoized>() {
+            if let Some(kept) = module.extensions_mut().get_mut::<answer::SelfAdmitted>() {
                 let _ = kept.0.remove(alias);
             }
             if replacement.method(alias).is_some() {
                 continue;
             }
             replacement.register_alias(alias, name)?;
-            if memoized.0.contains(name) {
-                let _ = memoized.0.insert(alias);
+            if self_admitted.0.contains(name) {
+                let _ = self_admitted.0.insert(alias);
             }
         }
     }
     module.merge(replacement)?;
-    module.extensions_mut().get_or_insert_default::<answer::Memoized>().0.extend(memoized.0);
+    module
+        .extensions_mut()
+        .get_or_insert_default::<answer::SelfAdmitted>()
+        .0
+        .extend(self_admitted.0);
     Ok(())
 }
 
