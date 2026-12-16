@@ -41,7 +41,7 @@ fn serve<F: FnOnce(&Runtime, Channel)>(store: Arc<Store>, run: F) {
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
     // As the node serves Flight SQL, without the runtime calls a node's executor declares.
-    let server = Server::new(Arc::new(Head::new(store)), QUERY_BYTES, None);
+    let server = Server::new(Arc::new(Head::new(store)), QUERY_BYTES, 1 << 30, None);
     let serving = runtime.spawn(flight::serve(
         vec![listener],
         server,

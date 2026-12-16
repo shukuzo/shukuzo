@@ -232,7 +232,7 @@ async fn start(store: Arc<Store>, bytes: usize, age: Duration) -> (String, Servi
     let task = Serving::new(async move {
         flight::serve(
             vec![listener],
-            Server::new(Arc::new(Head::new(store)), bytes, None),
+            Server::new(Arc::new(Head::new(store)), bytes, 1 << 30, None),
             Duration::from_secs(10),
             age,
             16 << 20,
@@ -1280,7 +1280,11 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
                 > shukuzo_sql::flight::MAX_MESSAGE_BYTES
         );
 
-        for (messages, refused) in [(wire, "wire bytes"), (decoded, "decoded buffer bytes")] {
+        let limit = shukuzo_sql::flight::MAX_MESSAGE_BYTES;
+        for (messages, refused) in [
+            (wire, format!("Flight request exceeds {limit} bytes.")),
+            (decoded, format!("prepared parameters exceed {limit} decoded buffer bytes")),
+        ] {
             assert!(
                 messages
                     .iter()
@@ -1294,7 +1298,7 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), Code::ResourceExhausted);
-            assert!(error.message().contains(refused), "{error}");
+            assert_eq!(error.message(), refused);
             let info = task
                 .wait(
                     "the previous parameter binding executes",
@@ -1327,7 +1331,7 @@ async fn flight_cancellation_leaves_tickets_usable() {
     tokio::time::timeout(wait::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, _) = store(directory.path());
-        let server = Server::new(Arc::new(Head::new(store)), 4 << 20, None);
+        let server = Server::new(Arc::new(Head::new(store)), 4 << 20, 1 << 30, None);
         let owner = Arc::new(Connection::new(16 << 20));
         let other = Arc::new(Connection::new(16 << 20));
         let command =
@@ -1388,7 +1392,7 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
     tokio::time::timeout(wait::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, _) = store(directory.path());
-        let server = Server::new(Arc::new(Head::new(store)), 4 << 20, None);
+        let server = Server::new(Arc::new(Head::new(store)), 4 << 20, 1 << 30, None);
         let connection = Arc::new(Connection::new(16 << 20));
         for transaction_id in
             [None, Some(bytes::Bytes::new()), Some(bytes::Bytes::from_static(&[1, 2, 3])), None]

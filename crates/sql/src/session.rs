@@ -43,8 +43,8 @@ use datafusion::sql::sqlparser::ast::{
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
-use futures::StreamExt as _;
 use futures::future::Either;
+use futures::{StreamExt as _, TryFutureExt as _};
 use shukuzo_core::block::Block;
 use shukuzo_kernel::limits::Depth;
 use shukuzo_store::code::declared::{Held, Kind};
@@ -688,24 +688,19 @@ impl Session {
         sql: &str,
         parameters: Vec<ScalarAndMetadata>,
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a refusal reports the statement's elapsed time"
-        )]
-        let started = std::time::Instant::now();
-        let control = Arc::clone(self.control());
+        let (control, started) = self.start();
         control::contained_future(self.stream_inner(sql, parameters, started))
             .await
             .map_err(|error| pool::refusal(error, &control, started))
     }
 
-    pub(crate) async fn schema(
+    pub(crate) fn schema(
         self,
         sql: &str,
         parameters: Vec<ScalarAndMetadata>,
-    ) -> Result<exported::SchemaResult, DataFusionError> {
-        let result = self.schemas(sql, Some(parameters)).await?;
-        Ok(result.expect("only an unbound statement can defer its schema").0)
+    ) -> impl Future<Output = Result<exported::SchemaResult, DataFusionError>> {
+        self.schemas(sql, Some(parameters))
+            .map_ok(|result| result.expect("only an unbound statement can defer its schema").0)
     }
 
     pub(crate) async fn schemas(
@@ -713,7 +708,19 @@ impl Session {
         sql: &str,
         parameters: Option<Vec<ScalarAndMetadata>>,
     ) -> Result<Option<(exported::SchemaResult, ParameterFields)>, DataFusionError> {
-        control::contained_future(self.schema_inner(sql, parameters)).await
+        let (control, started) = self.start();
+        control::contained_future(self.schema_inner(sql, parameters))
+            .await
+            .map_err(|error| pool::refusal(error, &control, started))
+    }
+
+    fn start(&self) -> (Arc<StatementControl>, std::time::Instant) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a refusal reports the statement's elapsed time"
+        )]
+        let started = std::time::Instant::now();
+        (Arc::clone(self.control()), started)
     }
 
     async fn stream_inner(

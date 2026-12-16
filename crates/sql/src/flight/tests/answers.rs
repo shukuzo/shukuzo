@@ -59,7 +59,7 @@ async fn discovery(server: &Server, command: Any) -> RecordBatch {
 #[tokio::test]
 async fn type_info_orders_the_sql_families_and_filters_by_code() {
     let (_scratch, store) = history::tests::genesis_store(1);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
     let all = discovery(&server, CommandGetXdbcTypeInfo { data_type: None }.as_any()).await;
     assert_eq!(all.num_columns(), 19);
     assert_eq!(
@@ -90,7 +90,7 @@ async fn type_info_orders_the_sql_families_and_filters_by_code() {
 #[tokio::test]
 async fn reference_commands_share_the_empty_foreign_key_schema() {
     let (_scratch, store) = history::tests::genesis_store(1);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
     for command in [
         CommandGetImportedKeys { catalog: None, db_schema: None, table: String::from("Map") }
             .as_any(),
@@ -142,7 +142,7 @@ async fn reference_commands_share_the_empty_foreign_key_schema() {
 #[tokio::test]
 async fn primary_keys_use_constraint_order_and_exact_names() {
     let (_scratch, store) = history::tests::genesis_store(1);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
     let mut command =
         CommandGetPrimaryKeys { catalog: None, db_schema: None, table: String::from("blocks") };
     let empty = discovery(&server, command.as_any()).await;
@@ -202,8 +202,8 @@ async fn primary_keys_use_constraint_order_and_exact_names() {
 #[tokio::test]
 async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let built = history::tests::slice::build(32);
-    let server = Server::new(Arc::new(Head::new(built.store)), 64 << 20, None);
-    let session = server.session(&server.declared(None).unwrap(), None).unwrap();
+    let server = Server::new(Arc::new(Head::new(built.store)), 64 << 20, 1 << 30, None);
+    let (session, _charge) = server.session(&server.declared(None).unwrap(), None).unwrap();
     let state = session.state();
     let mut names = state.catalog_list().catalog_names();
     names.sort_unstable();
@@ -340,7 +340,7 @@ async fn answer(mut messages: FlightDataDecoder) -> (Vec<RecordBatch>, (u64, u64
 #[tokio::test]
 async fn only_a_completed_statement_reports_its_own_cost() {
     let (_directory, store, _, _) = history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
     let sql = "SELECT * FROM generate_series(1, 16384)";
     let many = statement(&server, sql).await;
     let empty = statement(&server, "SELECT 1 WHERE false").await;
@@ -409,7 +409,7 @@ async fn flight_counts_the_headers_and_their_requested_bytes() {
     assert!(reads.requested_bytes > 0, "{reads:?}");
     // Reopen for the same cold reads over the same two headers.
     drop((rows, source, head, store));
-    let server = Server::new(Arc::new(Head::new(open())), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(open())), 64 << 20, 1 << 30, None);
     let sql = "SELECT hash FROM blocks WHERE block BETWEEN 1 AND 2";
     let (batches, (blocks, bytes, peak)) = answer(statement(&server, sql).await).await;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
@@ -429,16 +429,19 @@ async fn flight_has_no_cost_after_a_buffered_sort_refusal() {
     let head = Arc::new(Head::new(store));
     let column = 16_384 * size_of::<i64>();
     let limit = column + column / 2;
-    let server = Server::new(Arc::clone(&head), limit, None);
+    let server = Server::new(Arc::clone(&head), limit, 1 << 30, None);
     let sql = "SELECT n FROM generate_series(1, 16384) AS t(n) ORDER BY n DESC";
     let mut failed = statement(&server, sql).await;
     let error = failed.try_next().await.unwrap_err().to_string();
+    let ipc = arrow_flight::SchemaAsIpc::new(failed.schema().unwrap(), &server.ipc_options);
+    let held =
+        column + arrow_flight::FlightData::from(ipc).encoded_len() + tonic::codec::HEADER_SIZE;
     let expected = format!(
-        "held {column} of the {limit} bytes a statement holds, {column} of them in ORDER BY, when ORDER BY asked for {column} more"
+        "held {held} of the {limit} bytes a statement holds, {column} of them in ORDER BY, when ORDER BY asked for {column} more"
     );
     assert!(error.contains(&expected), "{error}");
     assert!(failed.try_next().await.unwrap().is_none());
-    let server = Server::new(head, 64 << 20, None);
+    let server = Server::new(head, 64 << 20, 1 << 30, None);
     let (batches, (blocks, bytes, peak)) = answer(statement(&server, sql).await).await;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 16384);
     assert_eq!((blocks, bytes), (0, 0));
@@ -448,7 +451,7 @@ async fn flight_has_no_cost_after_a_buffered_sort_refusal() {
 #[tokio::test]
 async fn analyze_reports_the_same_measurements_as_the_trailer() {
     let built = history::tests::slice::build(32);
-    let server = Server::new(Arc::new(Head::new(built.store)), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(built.store)), 64 << 20, 1 << 30, None);
     analyze(&server, "SELECT 1", 0).await;
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let sql = format!("SELECT hash FROM blocks WHERE block BETWEEN {first} AND {}", first + 1);
@@ -476,7 +479,7 @@ async fn analyze_reports_the_same_measurements_as_the_trailer() {
 #[tokio::test]
 async fn explain_generated_block_join() {
     let (_scratch, store) = history::tests::genesis_store(1);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
     explain(
         &server,
         "SELECT count(*) FROM blocks a JOIN blocks b ON a.block = b.block",
@@ -488,7 +491,7 @@ async fn explain_generated_block_join() {
 #[tokio::test]
 async fn explain_grouping_across_partitions() {
     let (_scratch, store) = history::tests::genesis_store(1);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
     explain(
         &server,
         "SELECT hash, count(*) FROM (SELECT hash FROM blocks WHERE block = 1 UNION ALL SELECT hash FROM blocks WHERE block = 2) t GROUP BY hash",
@@ -504,7 +507,7 @@ async fn explain_grouping_across_partitions() {
 #[tokio::test]
 async fn explain_ordered_groups() {
     let (_scratch, store) = history::tests::genesis_store(1);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
     explain(&server, "SELECT block, count(*) FROM blocks GROUP BY block", &[("holds", "nothing")])
         .await;
     explain(
@@ -523,7 +526,7 @@ async fn explain_ordered_groups() {
 #[tokio::test]
 async fn explain_limited_distinct() {
     let (_scratch, store) = history::tests::genesis_store(1);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
     explain(
         &server,
         "SELECT DISTINCT hash FROM blocks WHERE block BETWEEN 1 AND 2 LIMIT 1",

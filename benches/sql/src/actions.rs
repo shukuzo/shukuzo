@@ -84,7 +84,7 @@ impl Calls {
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let calls = Calls {
-        server: Server::new(Arc::new(Head::new(store)), memory::QUERY_BYTES, None),
+        server: Server::new(Arc::new(Head::new(store)), memory::QUERY_BYTES, 1 << 30, None),
         connection: Arc::new(Connection::new(memory::QUERY_BYTES)),
         runtime: query::runtime(),
     };

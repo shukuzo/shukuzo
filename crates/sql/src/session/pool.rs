@@ -1,13 +1,115 @@
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
+use either::Either;
 use parking_lot::Mutex;
 
 use crate::session::control::StatementControl;
+
+/// Resident bytes outside the pool per open Flight statement.
+pub(crate) const SESSION_BYTES: usize = 56 << 10;
+
+/// Query memory shared by every Flight statement on the server.
+#[derive(Debug)]
+pub(crate) struct Account {
+    limit: usize,
+    #[expect(clippy::disallowed_types, reason = "all statements draw from one byte count")]
+    held: AtomicUsize,
+}
+
+impl Account {
+    pub(crate) const fn new(limit: usize) -> Self {
+        #[expect(clippy::disallowed_types, reason = "the count the held field declares")]
+        let held = AtomicUsize::new(0);
+        Self { limit, held }
+    }
+
+    pub(crate) fn statement(self: &Arc<Self>) -> Result<Charge> {
+        if let Some(text) = self.take(SESSION_BYTES, 0, "This statement holds") {
+            return Err(DataFusionError::ResourcesExhausted(text));
+        }
+        #[expect(clippy::disallowed_types, reason = "the count the output field declares")]
+        let output = AtomicUsize::new(0);
+        Ok(Charge(Arc::new(Statement { account: Arc::clone(self), output })))
+    }
+
+    /// Takes the bytes or returns the refusal at the count that failed.
+    fn take(&self, additional: usize, held: usize, subject: &str) -> Option<String> {
+        let limit = self.limit;
+        // reason: this count publishes no other memory.
+        let used = self
+            .held
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(additional).filter(|&total| total <= limit)
+            })
+            .err()?;
+        // DataFusion can record a completed allocation even when the account is full.
+        let free = limit.saturating_sub(used);
+        Some(format!(
+            "Query memory on this node is {limit} bytes, of which {free} are free. {subject} {held} bytes and asked for {additional} more."
+        ))
+    }
+
+    fn release(&self, bytes: usize) {
+        // reason: only the number of bytes is shared.
+        let _ = self.held.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct Statement {
+    account: Arc<Account>,
+    #[expect(clippy::disallowed_types, reason = "the encoder writes the bytes the pool reads")]
+    output: AtomicUsize,
+}
+
+impl Statement {
+    fn output(&self) -> usize {
+        // reason: the count alone contributes to the statement limit.
+        self.output.load(Ordering::Relaxed)
+    }
+}
+
+/// The response owns this charge even after the session returns to idle.
+#[clippy::has_significant_drop]
+pub(crate) struct Charge(Arc<Statement>);
+
+impl Charge {
+    pub(crate) fn bind(&self, control: &StatementControl) {
+        let pool = control.pool().downcast_ref::<Pool>().expect("Flight uses the statement pool");
+        pool.held.lock().statement = Some(Arc::clone(&self.0));
+    }
+
+    pub(crate) fn encode(&self, bytes: usize, bound: usize) -> Result<()> {
+        let output = self.0.output();
+        let additional = bytes.min(bound - output);
+        if additional == 0 {
+            return Ok(());
+        }
+        if let Some(text) = self.0.account.take(
+            additional,
+            SESSION_BYTES + output,
+            "This statement's session and encoded answer hold",
+        ) {
+            return Err(DataFusionError::ResourcesExhausted(text));
+        }
+        // reason: the one encoder publishes only the byte count to the pool.
+        self.0.output.store(output + additional, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.account.release(SESSION_BYTES + self.0.output());
+    }
+}
 
 /// What one statement may hold. A refusal names the reader with the largest share and the
 /// reader that asked.
@@ -19,10 +121,7 @@ pub(crate) struct Pool {
 
 impl Pool {
     pub(crate) fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            held: Mutex::new(Held { total: 0, peak: 0, denied: None, readers: Vec::new() }),
-        }
+        Self { limit, held: Mutex::new(Held::default()) }
     }
 
     pub(crate) fn peak(&self) -> usize {
@@ -31,6 +130,7 @@ impl Pool {
 
     pub(crate) fn reset(&self) {
         let mut held = self.held.lock();
+        held.statement = None;
         held.peak = 0;
         held.denied = None;
     }
@@ -72,18 +172,35 @@ impl MemoryPool for Pool {
     }
 
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-        self.held.lock().grow(reservation.consumer(), additional);
+        let mut held = self.held.lock();
+        if let Some(statement) = &held.statement {
+            // reason: only the count is shared when DataFusion records an allocation.
+            let _ = statement.account.held.fetch_add(additional, Ordering::Relaxed);
+        }
+        held.grow(reservation.consumer(), additional);
     }
 
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         let mut held = self.held.lock();
         held.share(reservation.consumer()).bytes -= shrink;
         held.total -= shrink;
+        if let Some(statement) = &held.statement {
+            statement.account.release(shrink);
+        }
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
         let mut held = self.held.lock();
-        if held.total <= self.limit && additional <= self.limit - held.total {
+        let output = held.statement.as_deref().map(Statement::output).unwrap_or(0);
+        let used = held.total + output;
+        if used <= self.limit && additional <= self.limit - used {
+            if let Some(statement) = &held.statement
+                && let Some(text) =
+                    statement.account.take(additional, SESSION_BYTES + used, "This statement holds")
+            {
+                held.denied = Some(Either::Right(text.clone()));
+                return Err(DataFusionError::ResourcesExhausted(text));
+            }
             held.grow(reservation.consumer(), additional);
             return Ok(());
         }
@@ -91,20 +208,23 @@ impl MemoryPool for Pool {
         for reader in &held.readers {
             *readers.entry(step(&reader.name)).or_insert(0) += reader.bytes;
         }
+        if output > 0 {
+            let _ = readers.insert("encoded answer", output);
+        }
         let (largest, share) = readers
             .into_iter()
             .max_by_key(|&(_, bytes)| bytes)
             .expect("the reader that asked is registered");
         // A sorter can discard the error and try to spill before reporting exhaustion.
         let denial = Denial {
-            held: held.total,
+            held: used,
             limit: self.limit,
             largest: String::from(largest),
             share,
             reader: String::from(step(reservation.consumer().name())),
             additional,
         };
-        let denial = held.denied.insert(denial);
+        let denial = held.denied.insert(Either::Left(denial));
         Err(DataFusionError::ResourcesExhausted(format!(
             "{denial}. Read fewer blocks or fewer columns."
         )))
@@ -120,11 +240,12 @@ impl MemoryPool for Pool {
 }
 
 /// A concurrent release must not slip between a growth and recording its peak.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Held {
+    statement: Option<Arc<Statement>>,
     total: usize,
     peak: usize,
-    denied: Option<Denial>,
+    denied: Option<Either<Denial, String>>,
     readers: Vec<Share>,
 }
 
@@ -209,7 +330,11 @@ pub(crate) fn refusal(
     }
     let Some(pool) = control.pool().downcast_ref::<Pool>() else { return error };
     let held = pool.held.lock();
-    let Some(denial) = &held.denied else { return error };
+    let denial = match &held.denied {
+        Some(Either::Left(denial)) => denial,
+        Some(Either::Right(text)) => return DataFusionError::ResourcesExhausted(text.clone()),
+        None => return error,
+    };
     #[expect(clippy::disallowed_methods, reason = "a refusal reports the statement's elapsed time")]
     let elapsed = started.elapsed().as_millis();
     let blocks = control.blocks_read();
@@ -267,5 +392,17 @@ impl fmt::Display for Cost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { blocks, bytes, peak } = self;
         write!(f, "{blocks} blocks read, {bytes} bytes fetched, {peak} bytes held")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Account {
+        pub(crate) fn held(&self) -> usize {
+            // reason: the test observes only the byte count.
+            self.held.load(Ordering::Relaxed)
+        }
     }
 }

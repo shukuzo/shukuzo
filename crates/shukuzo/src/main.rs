@@ -57,8 +57,10 @@ const ENTROPY_BYTES: usize = 32;
 /// The `DataFusion` pool of one query, local or served, and the largest Flight message a client
 /// decodes.
 const QUERY_BYTES: usize = 64 << 20;
-/// The pools of the statements the Flight server holds at once, each of `QUERY_BYTES`.
-const FLIGHT_BYTES: usize = shukuzo_sql::flight::SLOTS * QUERY_BYTES;
+/// Memory shared by Flight statements, including their sessions and encoded output.
+const QUERY_MEMORY: usize = 1 << 30;
+/// Memory shared by Flight connections and prepared statements.
+const INPUT_BYTES: usize = 1 << 30;
 const CONNECTION_AGE: Duration = Duration::from_secs(3600);
 
 /// Reasons a command fails.
@@ -636,7 +638,7 @@ fn flight_server(
         config.prometheus_registry().map(shukuzo_sql::flight::Metrics::register).transpose()?;
     let head = Head::new(Arc::clone(store))
         .with_executor(Arc::new(partial.parts.client.executor().clone()));
-    Ok(Server::new(Arc::new(head), QUERY_BYTES, metrics))
+    Ok(Server::new(Arc::new(head), QUERY_BYTES, QUERY_MEMORY, metrics))
 }
 
 /// What the start's blocking work hands back once the store is open and the client assembled.
@@ -790,7 +792,7 @@ fn spawn_flight(
                 server,
                 shukuzo_node::sockets::FIRST_REQUEST,
                 CONNECTION_AGE,
-                FLIGHT_BYTES,
+                INPUT_BYTES,
             )
             .await
             .map_err(CommandError::ServeFlight)?;

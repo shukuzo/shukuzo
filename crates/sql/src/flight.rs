@@ -57,7 +57,7 @@ use tonic::metadata::{KeyRef, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::Refusal;
-use crate::session::pool::{Cost, Pool};
+use crate::session::pool::{Account, Charge, Cost, Pool};
 use crate::session::{self, Declaration, Flight, Head, Session};
 use crate::{status, table};
 
@@ -66,13 +66,11 @@ mod tests;
 
 /// Prepared statements one Flight connection holds at once.
 pub const MAX_HANDLES: usize = 64;
-/// Statement pools shared by planning and fetching.
-pub const SLOTS: usize = 16;
 /// The stack of each SQL serving thread, on which statements are planned.
 pub const PLANNING_STACK_BYTES: usize = 8 << 20;
-/// Tonic 0.14.7 allocates this much for the initial codec buffer of each call.
-const CODEC_BYTES: usize = 8 << 10;
-/// The Flight message limit and the combined wire and decoded prepared parameter budget.
+/// The refusal when a stream or prepared statement does not fit the shared input budget.
+pub const INPUT_FULL: &str = "Flight input memory is full";
+/// The Flight request limit and the combined wire and decoded prepared parameter budget.
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 /// Declared per-statement bookkeeping allowance; the SQL string and Arrow batch are charged separately.
 const PREPARED_OVERHEAD: usize = 4096;
@@ -157,7 +155,7 @@ pub struct Server {
     metrics: Option<Metrics>,
     ipc_options: IpcWriteOptions,
     bytes: usize,
-    slots: Arc<Semaphore>,
+    queries: Arc<Account>,
     #[expect(
         clippy::disallowed_types,
         reason = "every connection's handlers draw handle numbers from the one count"
@@ -191,30 +189,31 @@ impl Connection {
         }
     }
 
-    /// Records the connection's first complete gRPC message or completed response.
+    /// Records the start of a Flight request.
     pub fn request(&self) {
         // reason: the flag publishes only itself; the reader acts on the flag alone.
         self.requested.store(true, Ordering::Release);
     }
 
-    /// Whether the connection delivered a complete gRPC message or completed a response.
+    /// Whether a Flight request has started on this connection.
     pub fn requested(&self) -> bool {
         // reason: pairs with the store in `request`; no other memory depends on the flag.
         self.requested.load(Ordering::Acquire)
     }
 
-    fn input(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Status> {
-        let count = u32::try_from(bytes).expect("Flight input is bounded by its message size");
-        let Ok(credit) = Arc::clone(&self.inputs).try_acquire_many_owned(count) else {
-            return Err(Status::resource_exhausted("Flight input memory is full"));
-        };
-        Ok(credit)
+    /// The server's input budget, shared with this connection's prepared statements.
+    pub fn inputs(&self) -> &Semaphore {
+        &self.inputs
     }
 
     fn reserve(&self, bytes: usize) -> Result<Reservation, Status> {
         let prepared = MemoryConsumer::new("Flight prepared statement").register(&self.prepared);
         prepared.try_grow(bytes).map_err(|error| sql_error(&error))?;
-        Ok(Reservation { prepared, input: self.input(bytes)? })
+        let count = u32::try_from(bytes).expect("prepared memory is bounded by its pool");
+        let Ok(input) = Arc::clone(&self.inputs).try_acquire_many_owned(count) else {
+            return Err(Status::resource_exhausted(INPUT_FULL));
+        };
+        Ok(Reservation { prepared, input })
     }
 
     fn statement(&self, id: &[u8]) -> Result<(String, Bytes, Reservation), Status> {
@@ -259,34 +258,26 @@ impl Connection {
 }
 
 impl Server {
-    /// Planning and fetching share `SLOTS` pools of `bytes` each. Planning releases its pool
-    /// when the call returns and fetching when the stream ends. With `metrics`, the server
-    /// times each statement and call.
-    pub fn new(head: Arc<Head>, bytes: usize, metrics: Option<Metrics>) -> Self {
+    /// Each statement has a pool of `bytes`. Together the statements share `query_memory`
+    /// bytes for their pools, sessions and encoded output.
+    pub fn new(
+        head: Arc<Head>,
+        bytes: usize,
+        query_memory: usize,
+        metrics: Option<Metrics>,
+    ) -> Self {
         Self {
             head,
             metrics,
             ipc_options: IpcWriteOptions::default(),
             bytes,
-            slots: Arc::new(Semaphore::new(SLOTS)),
+            queries: Arc::new(Account::new(query_memory)),
             #[expect(
                 clippy::disallowed_types,
                 reason = "the count that the `sequence` field declares"
             )]
             sequence: AtomicU64::new(0),
         }
-    }
-
-    async fn place<T: prost::Message>(
-        &self,
-        request: &Request<T>,
-    ) -> Result<OwnedSemaphorePermit, Status> {
-        if let Ok(place) = Arc::clone(&self.slots).try_acquire_owned() {
-            return Ok(place);
-        }
-        let _input_guard =
-            connection(request)?.input(request.get_ref().encoded_len().max(CODEC_BYTES))?;
-        Ok(Arc::clone(&self.slots).acquire_owned().await.expect("the server keeps its places open"))
     }
 
     /// One observation of `operation`'s histogram, from now to the timer's drop, where the server
@@ -309,7 +300,6 @@ impl Server {
         request: &Request<Action>,
     ) -> Result<Vec<u8>, Status> {
         let at = at(request.metadata())?;
-        let _place_guard = self.place(request).await?;
         let Command::ActionCreatePreparedStatementRequest(statement) =
             command(&request.get_ref().body)?
         else {
@@ -317,11 +307,9 @@ impl Server {
         };
         read_only(statement.transaction_id.as_ref())?;
         let declared = self.declared(at.as_ref())?;
-        let schemas = self
-            .session(&declared, at.as_ref())?
-            .schemas(&statement.query, None)
-            .await
-            .map_err(|error| sql_error(&error))?;
+        let (session, _charge) = self.session(&declared, at.as_ref())?;
+        let schemas =
+            session.schemas(&statement.query, None).await.map_err(|error| sql_error(&error))?;
         let (dataset_schema, parameter_schema) = match schemas {
             Some((result, fields)) => (
                 self.schema_bytes(result.fields())?,
@@ -353,28 +341,31 @@ impl Server {
         &self,
         declared: &Arc<Declaration>,
         at: Option<&BlockId<Block>>,
-    ) -> Result<Session, Status> {
-        self.head
+    ) -> Result<(Session, Charge), Status> {
+        let charge = self.queries.statement().map_err(|error| sql_error(&error))?;
+        let session = self
+            .head
             .served(declared, Arc::new(Pool::new(self.bytes)))
-            .map(|session| session.with_flight_options(at))
-            .map_err(|error| sql_error(&error))
+            .map_err(|error| sql_error(&error))?;
+        charge.bind(session.control());
+        Ok((session.with_flight_options(at), charge))
     }
 
     async fn execute(
         &self,
         query: Query,
         declared: &Arc<Declaration>,
-    ) -> Result<(SendableRecordBatchStream, Option<Arc<Flight>>), Status> {
+    ) -> Result<(SendableRecordBatchStream, Option<(Arc<Flight>, Charge)>), Status> {
         match query {
             Either::Left((sql, parameters, _memory)) => {
                 let at = BlockId::Hash(declared.tables.head.hash());
-                let session = self.session(declared, Some(&at))?;
-                let slot = session.flight();
+                let (session, charge) = self.session(declared, Some(&at))?;
+                let flight = session.flight().expect("a served session has Flight options");
                 let batches = session
                     .stream(&sql, values(parameters)?)
                     .await
                     .map_err(|error| sql_error(&error))?;
-                Ok((batches, slot))
+                Ok((batches, Some((flight, charge))))
             }
             Either::Right(command) => Ok((Self::discovery(command, declared).await?, None)),
         }
@@ -705,7 +696,7 @@ fn matching(names: Vec<String>, pattern: Option<&str>) -> Result<Vec<String>, St
 type Query = Either<(String, Bytes, Option<Reservation>), Command>;
 
 fn query(request: &Request<FlightDescriptor>) -> Result<Query, Status> {
-    let command = descriptor(request.get_ref())?;
+    let command = command(&request.get_ref().cmd)?;
     if let Command::CommandPreparedStatementQuery(statement) = command {
         let (sql, row, memory) =
             connection(request)?.statement(&statement.prepared_statement_handle)?;
@@ -723,6 +714,11 @@ fn statement(command: Command, row: Bytes) -> Result<Query, Status> {
         return Err(Status::invalid_argument("expected a result ticket"));
     }
     Ok(Either::Right(command))
+}
+
+/// The same limit applies to a received request and the ticket issued for a later request.
+pub fn request_too_large() -> Status {
+    Status::resource_exhausted(format!("Flight request exceeds {MAX_MESSAGE_BYTES} bytes."))
 }
 
 /// A length-prefixed block hash followed by a delimited command and its optional bound row.
@@ -751,10 +747,8 @@ fn ticket(declared: &Declaration, query: &Query, command: &Bytes) -> Result<Tick
     bytes.extend_from_slice(row);
     let result = TicketStatementQuery { statement_handle: Bytes::from(bytes) };
     let ticket = Ticket::new(result.as_any().encode_to_vec());
-    if ticket.encoded_len() > MAX_MESSAGE_BYTES {
-        return Err(Status::resource_exhausted(format!(
-            "Flight ticket exceeds {MAX_MESSAGE_BYTES} bytes"
-        )));
+    if tonic::codec::HEADER_SIZE + ticket.encoded_len() > MAX_MESSAGE_BYTES {
+        return Err(request_too_large());
     }
     Ok(ticket)
 }
@@ -800,11 +794,11 @@ impl FlightService for Server {
     ) -> Result<Response<FlightInfo>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.get_flight_info);
         let at = at(request.metadata())?;
-        let _place_guard = self.place(&request).await?;
+        descriptor(request.get_ref())?;
         let query = query(&request)?;
         let declared = self.declared(at.as_ref())?;
         let ticket = ticket(&declared, &query, &request.get_ref().cmd)?;
-        let (batches, _) = Box::pin(self.execute(query, &declared)).await?;
+        let (batches, _statement) = Box::pin(self.execute(query, &declared)).await?;
         let mut schema = batches.schema().as_ref().clone();
         // reason: the session and discovery attach result status before a stream enters Flight; the
         // FlightInfo states it once, as its application metadata.
@@ -828,17 +822,17 @@ impl FlightService for Server {
     ) -> Result<Response<SchemaResult>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.get_schema);
         let at = at(request.metadata())?;
-        let _place_guard = self.place(&request).await?;
+        descriptor(request.get_ref())?;
         let query = query(&request)?;
         let declared = self.declared(at.as_ref())?;
         let (schema, _owners) = match query {
             Either::Left((sql, parameters, _memory)) => {
-                let result = self
-                    .session(&declared, at.as_ref())?
+                let (session, charge) = self.session(&declared, at.as_ref())?;
+                let result = session
                     .schema(&sql, values(parameters)?)
                     .await
                     .map_err(|error| sql_error(&error))?;
-                (Arc::clone(result.fields()), Some(result))
+                (Arc::clone(result.fields()), Some((result, charge)))
             }
             Either::Right(command) => {
                 // reason: a described statement has no result yet, so its schema states no status.
@@ -856,18 +850,14 @@ impl FlightService for Server {
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
         let call = self.timer(|metrics| &metrics.do_get);
-        let place = self.place(&request).await?;
         let (at, query) = fetch(request.get_ref())?;
         let statement =
             if query.is_left() { self.timer(|metrics| &metrics.statement) } else { None };
         let declared = self.declared(at.as_ref())?;
-        let (batches, slot) = Box::pin(self.execute(query, &declared)).await?;
+        let (batches, answer) = Box::pin(self.execute(query, &declared)).await?;
         representable(batches.schema().fields(), "", session::STATEMENT)?;
         let messages = encode(batches, self.ipc_options.clone());
-        Ok(Response::new(Box::pin(table::holding(
-            completed(messages, slot),
-            (call, statement, place),
-        ))))
+        Ok(Response::new(Box::pin(table::holding(completed(messages, answer), (call, statement)))))
     }
 
     async fn do_put(
@@ -883,8 +873,8 @@ impl FlightService for Server {
         let Some(descriptor) = first.flight_descriptor.as_ref() else {
             return Err(Status::invalid_argument("parameter stream has no descriptor"));
         };
-        let Command::CommandPreparedStatementQuery(statement) = self::descriptor(descriptor)?
-        else {
+        self::descriptor(descriptor)?;
+        let Command::CommandPreparedStatementQuery(statement) = command(&descriptor.cmd)? else {
             return Err(Status::unimplemented("only prepared parameter binding accepts DoPut"));
         };
         let id = handle(&statement.prepared_statement_handle)?;
@@ -1012,13 +1002,13 @@ fn connection<T>(request: &Request<T>) -> Result<Arc<Connection>, Status> {
     Ok(Arc::clone(connection))
 }
 
-/// The Flight SQL command a command descriptor carries.
-fn descriptor(descriptor: &FlightDescriptor) -> Result<Command, Status> {
+/// A command descriptor carries no path.
+fn descriptor(descriptor: &FlightDescriptor) -> Result<(), Status> {
     // plainstyle-allow(raw-identifier): `type` is the field name of the generated `FlightDescriptor`.
-    if descriptor.r#type != i32::from(DescriptorType::Cmd) {
+    if descriptor.r#type != i32::from(DescriptorType::Cmd) || !descriptor.path.is_empty() {
         return Err(Status::invalid_argument("Flight SQL requires a command descriptor"));
     }
-    command(&descriptor.cmd)
+    Ok(())
 }
 
 /// Refuses a transaction; read-only Flight SQL has none.
@@ -1049,24 +1039,14 @@ struct Parameters<'data> {
 
 impl<'data> Parameters<'data> {
     fn try_new(first: &'data FlightData) -> Result<Self, Status> {
-        let wire = Self::wire(first, 0)?;
+        let wire = first.encoded_len();
         let schema = parameter_data(first, &mut 0, None)?
             .expect("the first parameter message carries a schema");
         Ok(Self { schema, wire })
     }
 
-    fn wire(data: &FlightData, received: usize) -> Result<usize, Status> {
-        let wire = received + data.encoded_len();
-        if wire > MAX_MESSAGE_BYTES {
-            return Err(Status::resource_exhausted(format!(
-                "prepared parameters exceed {MAX_MESSAGE_BYTES} wire bytes"
-            )));
-        }
-        Ok(wire)
-    }
-
     fn batch(self, row: &FlightData) -> Result<RecordBatch, Status> {
-        let wire = Self::wire(row, self.wire)?;
+        let wire = self.wire + row.encoded_len();
         let schema = arrow::ipc::convert::fb_to_schema(self.schema);
         let mut decoded = 0;
         let _ = parameter_data(row, &mut decoded, Some(&schema))?;
@@ -1084,6 +1064,7 @@ fn binding(mut schema: FlightData, mut row: FlightData, batch: &RecordBatch) -> 
     row.flight_descriptor = None;
     row.app_metadata = Bytes::new();
     let mut bytes = schema.encode_length_delimited_to_vec();
+    bytes.reserve_exact(row.encoded_len() + prost::length_delimiter_len(row.encoded_len()));
     row.encode_length_delimited(&mut bytes).expect("a Vec grows to fit its input");
     let held = bytes.capacity() + batch.get_array_memory_size() + batch.schema().fields().size();
     (Bytes::from(bytes), held)
@@ -1475,22 +1456,39 @@ fn encode(
 }
 
 const COST: &str = "shukuzo-cost";
+/// Hyper 1.11.1 proto/h2/server.rs:39,75,142 sets h2's send buffer per stream.
+const SEND_BUFFER_BYTES: usize = 400 << 10;
+/// Tonic 0.14.7 codec/mod.rs:51 yields a chunk at this size.
+const YIELD_THRESHOLD: usize = 32 << 10;
 
 /// Only successful SQL exhaustion has a measurement. Discovery ends with its rows.
 fn completed<S: Stream<Item = Result<FlightData, Status>> + Unpin>(
-    mut messages: S,
-    mut slot: Option<Arc<Flight>>,
+    messages: S,
+    answer: Option<(Arc<Flight>, Charge)>,
 ) -> impl Stream<Item = Result<FlightData, Status>> {
-    stream::poll_fn(move |cx| match messages.poll_next_unpin(cx) {
-        Poll::Ready(None) => Poll::Ready(
-            slot.take().and_then(|flight| flight.cost.get().map(|cost| Err(trailers(cost)))),
-        ),
-        Poll::Ready(Some(Err(error))) => {
-            slot = None;
-            Poll::Ready(Some(Err(error)))
-        }
-        Poll::Ready(Some(Ok(data))) => Poll::Ready(Some(Ok(data))),
-        Poll::Pending => Poll::Pending,
+    let mut messages = Some(messages);
+    let mut largest = 0;
+    stream::poll_fn(move |cx| {
+        let Some(input) = &mut messages else { return Poll::Ready(None) };
+        let end = match core::task::ready!(input.poll_next_unpin(cx)) {
+            None => answer.as_ref().and_then(|(flight, _)| flight.cost.get().map(trailers)),
+            Some(Err(error)) => Some(error),
+            Some(Ok(data)) => {
+                let Some((_, charge)) = &answer else { return Poll::Ready(Some(Ok(data))) };
+                let bytes = data.encoded_len() + tonic::codec::HEADER_SIZE;
+                largest = largest.max(bytes);
+                // Tonic 0.14.7 coalesces up to 32 KiB plus the crossing message. Hyper
+                // 1.11.1 can hold one chunk, h2 0.4.20 one across its 400 KiB threshold
+                // and one partly written chunk still backed by its whole allocation.
+                let bound = SEND_BUFFER_BYTES + 3 * (YIELD_THRESHOLD + largest);
+                let Err(error) = charge.encode(bytes, bound) else {
+                    return Poll::Ready(Some(Ok(data)));
+                };
+                Some(sql_error(&error))
+            }
+        };
+        messages = None;
+        Poll::Ready(end.map(Err))
     })
 }
 

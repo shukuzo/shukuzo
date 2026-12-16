@@ -4085,6 +4085,7 @@ async fn every_operation_is_measured() {
     let server = shukuzo_sql::flight::Server::new(
         Arc::new(shukuzo_sql::session::Head::new(Arc::clone(&store))),
         64 << 20,
+        1 << 30,
         Some(shukuzo_sql::flight::Metrics::register(&registry).unwrap()),
     );
     let mut serving = tokio::spawn(shukuzo_flight::flight::serve(

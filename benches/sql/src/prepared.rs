@@ -102,7 +102,7 @@ fn close_action(response: &[arrow_flight::Result]) -> Action {
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
-    let server = Server::new(Arc::new(Head::new(store)), memory::QUERY_BYTES, None);
+    let server = Server::new(Arc::new(Head::new(store)), memory::QUERY_BYTES, 1 << 30, None);
     let runtime = query::runtime();
     let sequence = AtomicU64::new(0);
     let served = |request| {
