@@ -55,6 +55,7 @@ use crate::call::{Executor, Functions};
 use crate::error::SqlError;
 use crate::session::control::StatementControl;
 use crate::session::dialect::SqlDialect;
+use crate::session::planner::ParameterFields;
 use crate::session::pool::{Cost, Pool};
 use crate::session::requirements::EnsureRequirements;
 use crate::tables::{self, Tables};
@@ -612,6 +613,11 @@ pub(crate) struct Flight {
     pub cost: OnceLock<Cost>,
 }
 
+enum Parameters<'fields> {
+    Bound(Vec<ScalarAndMetadata>),
+    Unbound(&'fields mut ParameterFields),
+}
+
 /// The relations a statement is prepared over.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Relations {
@@ -721,6 +727,15 @@ impl Session {
         sql: &str,
         parameters: Vec<ScalarAndMetadata>,
     ) -> Result<exported::SchemaResult, DataFusionError> {
+        let result = self.schemas(sql, Some(parameters)).await?;
+        Ok(result.expect("only an unbound statement can defer its schema").0)
+    }
+
+    pub(crate) async fn schemas(
+        self,
+        sql: &str,
+        parameters: Option<Vec<ScalarAndMetadata>>,
+    ) -> Result<Option<(exported::SchemaResult, ParameterFields)>, DataFusionError> {
         control::contained_future(self.schema_inner(sql, parameters)).await
     }
 
@@ -730,7 +745,10 @@ impl Session {
         parameters: Vec<ScalarAndMetadata>,
         started: std::time::Instant,
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
-        let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Named).await?;
+        let (plan, statement) = self
+            .prepare_inner(sql, Parameters::Bound(parameters), Relations::Named)
+            .await?
+            .expect("only an unbound statement can defer planning");
         let inputs = status::read(&statement, &plan)?;
         let field_owners = statement.field_owners();
         // reason: providers hold what they read; status was the statement's last reader.
@@ -794,11 +812,28 @@ impl Session {
     async fn schema_inner(
         mut self,
         sql: &str,
-        parameters: Vec<ScalarAndMetadata>,
-    ) -> Result<exported::SchemaResult, DataFusionError> {
-        let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Declared).await?;
-        let schema = execution::physical_plan(&self.state, &plan).await?.schema();
-        Ok(exported::SchemaResult::new(schema, statement.field_owners(), state::Return(Some(self))))
+        parameters: Option<Vec<ScalarAndMetadata>>,
+    ) -> Result<Option<(exported::SchemaResult, ParameterFields)>, DataFusionError> {
+        let mut fields = ParameterFields::default();
+        let mode = match parameters {
+            Some(values) => Parameters::Bound(values),
+            None => Parameters::Unbound(&mut fields),
+        };
+        let Some((plan, statement)) = self.prepare_inner(sql, mode, Relations::Declared).await?
+        else {
+            return Ok(None);
+        };
+        let schema = if fields.count == 0 {
+            execution::physical_plan(&self.state, &plan).await?.schema()
+        } else {
+            Arc::new(plan.schema().as_arrow().clone())
+        };
+        let result = exported::SchemaResult::new(
+            schema,
+            statement.field_owners(),
+            state::Return(Some(self)),
+        );
+        Ok(Some((result, fields)))
     }
 
     /// Binds the declaration to this statement's publication and follows finality when unpinned.
@@ -833,16 +868,23 @@ impl Session {
     async fn prepare_inner(
         &mut self,
         sql: &str,
-        parameters: Vec<ScalarAndMetadata>,
+        input: Parameters<'_>,
         relations: Relations,
-    ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
+    ) -> Result<Option<(LogicalPlan, Arc<tables::Statement>)>, DataFusionError> {
         let view = self.declared.tables.store.read_view();
         self.refresh_head(&view)?;
         self.state.mark_start_execution();
         let mut statement = statement(&self.state, sql, self.declared.tables.head.header().number)?;
-        let count = parameters.len();
-        let parameters = ParamValues::List(parameters);
-        check_function_placeholders(&statement, &parameters)?;
+        let (values, fields) = match input {
+            Parameters::Bound(values) => (values, None),
+            Parameters::Unbound(fields) => (Vec::new(), Some(fields)),
+        };
+        let count = values.len();
+        let parameters = ParamValues::List(values);
+        let bindings = if fields.is_some() { None } else { Some(&parameters) };
+        if !can_plan(&statement, bindings)? {
+            return Ok(None);
+        }
         let mode = if relations == Relations::Declared || describes(&statement) {
             Relations::Declared
         } else {
@@ -885,9 +927,15 @@ impl Session {
         *self.state.config_mut() = original_config;
         let discover = if self.information_schema { Some(&self.state) } else { None };
         let (plan, read) = planned?;
-        let plan = read.bind(plan, &prepared.parameters, discover)?;
+        if let Some(fields) = fields {
+            fields.infer(&plan)?;
+            if fields.count != 0 {
+                return Ok(Some((read.bind(plan, None, discover)?, prepared)));
+            }
+        }
+        let plan = read.bind(plan, Some(&prepared.parameters), discover)?;
         let plan = tables::materialize(&self.state, &prepared, plan)?;
-        Ok((plan, prepared))
+        Ok(Some((plan, prepared)))
     }
 }
 
@@ -1058,81 +1106,73 @@ fn is_version_as_of(tokens: &[&Token]) -> bool {
     )
 }
 
-fn check_function_placeholders(
+/// A source that needs a parameter's value can only be planned after binding.
+fn can_plan(
     statement: &Statement,
-    parameters: &ParamValues,
-) -> Result<(), DataFusionError> {
+    parameters: Option<&ParamValues>,
+) -> Result<bool, DataFusionError> {
     let mut current = statement;
     // Bound: unwraps one Explain wrapper per pass until reaching the inner statement.
     while let Statement::Explain(explain) = current {
         current = &explain.statement;
     }
     if let Statement::Statement(ast) = current
-        && let ControlFlow::Break(error) =
+        && let ControlFlow::Break(result) =
             ast.visit(&mut FunctionPlaceholders { parameters, inside: 0 })
     {
-        return Err(error);
+        return result;
     }
-    Ok(())
+    Ok(true)
 }
 
 struct FunctionPlaceholders<'params> {
-    parameters: &'params ParamValues,
+    parameters: Option<&'params ParamValues>,
     inside: usize,
 }
 
-impl Visitor for FunctionPlaceholders<'_> {
-    type Break = DataFusionError;
-
-    fn pre_visit_table_factor(&mut self, table: &ast::TableFactor) -> ControlFlow<Self::Break> {
-        if matches!(
-            table,
+impl FunctionPlaceholders<'_> {
+    fn needs_value(&self, table: &ast::TableFactor) -> bool {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "only table arguments and versions need bound values"
+        )]
+        match table {
             ast::TableFactor::Table {
                 name: _,
                 alias: _,
-                args: Some(_),
+                args,
                 with_hints: _,
-                version: _,
+                version,
                 with_ordinality: _,
                 partitions: _,
                 json_path: _,
                 sample: _,
                 index_hints: _,
-            } | ast::TableFactor::Function {
+            } => args.is_some() || (self.parameters.is_none() && version.is_some()),
+            ast::TableFactor::Function {
                 lateral: _,
                 name: _,
                 args: _,
                 with_ordinality: _,
                 alias: _,
-            }
-        ) {
+            } => true,
+            _ => false,
+        }
+    }
+}
+
+impl Visitor for FunctionPlaceholders<'_> {
+    type Break = Result<bool, DataFusionError>;
+
+    fn pre_visit_table_factor(&mut self, table: &ast::TableFactor) -> ControlFlow<Self::Break> {
+        if self.needs_value(table) {
             self.inside += 1;
         }
         ControlFlow::Continue(())
     }
 
     fn post_visit_table_factor(&mut self, table: &ast::TableFactor) -> ControlFlow<Self::Break> {
-        if matches!(
-            table,
-            ast::TableFactor::Table {
-                name: _,
-                alias: _,
-                args: Some(_),
-                with_hints: _,
-                version: _,
-                with_ordinality: _,
-                partitions: _,
-                json_path: _,
-                sample: _,
-                index_hints: _,
-            } | ast::TableFactor::Function {
-                lateral: _,
-                name: _,
-                args: _,
-                with_ordinality: _,
-                alias: _,
-            }
-        ) {
+        if self.needs_value(table) {
             self.inside = self.inside.saturating_sub(1);
         }
         ControlFlow::Continue(())
@@ -1141,9 +1181,11 @@ impl Visitor for FunctionPlaceholders<'_> {
     fn pre_visit_value(&mut self, value: &ast::ValueWithSpan) -> ControlFlow<Self::Break> {
         if self.inside > 0
             && let ast::Value::Placeholder(id) = &value.value
-            && let Err(error) = self.parameters.get_placeholders_with_values(id)
         {
-            return ControlFlow::Break(error);
+            let Some(parameters) = self.parameters else { return ControlFlow::Break(Ok(false)) };
+            if let Err(error) = parameters.get_placeholders_with_values(id) {
+                return ControlFlow::Break(Err(error));
+            }
         }
         ControlFlow::Continue(())
     }

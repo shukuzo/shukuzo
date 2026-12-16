@@ -1088,13 +1088,11 @@ async fn wire_errors_preserve_class() {
     for (query, expected) in
         [("SELECT 1; SELECT 2", Code::Unimplemented), ("this is not SQL", Code::InvalidArgument)]
     {
-        let mut statement = prepare(&mut client, query.into(), &task).await.unwrap();
-        let error = task.wait("the Flight query executes", statement.execute()).await.unwrap_err();
+        let error = prepare(&mut client, query.into(), &task).await.unwrap_err();
         let FlightError::Tonic(status) = error else {
             panic!("SQL import must keep its wire status: {error}")
         };
         assert_eq!(status.code(), expected);
-        task.wait("the prepared statement closes", statement.close()).await.unwrap();
     }
     let error = task
         .wait("the Flight result stream opens", client.inner_mut().do_get(Ticket::new(vec![255])))
@@ -1220,6 +1218,10 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
             .unpack::<ActionCreatePreparedStatementResult>()
             .unwrap()
             .unwrap();
+        let unknown = Schema::new(vec![Field::new("$1", DataType::Null, true)]);
+        for schema in [prepared.parameter_schema, prepared.dataset_schema] {
+            assert_eq!(Schema::try_from(arrow_flight::IpcMessage(schema)).unwrap(), unknown);
+        }
         let descriptor = FlightDescriptor::new_cmd(
             CommandPreparedStatementQuery {
                 prepared_statement_handle: prepared.prepared_statement_handle,

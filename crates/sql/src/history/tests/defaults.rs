@@ -491,6 +491,21 @@ fn default_map(
 }
 
 #[tokio::test]
+async fn null_selects_the_none_key() {
+    for (key, expected) in
+        [(scale_info::meta_type::<Option<u32>>(), Some(42)), (scale_info::meta_type::<u32>(), None)]
+    {
+        let (_directory, store) = default_map(key);
+        let mut session = tests::session(&store, 64 << 20).await;
+        let rows = tests::rows(&mut session, "SELECT Visible.DefaultMap(NULL)").await;
+        assert_eq!(
+            ScalarValue::try_from_array(rows.column(0), 0).unwrap(),
+            ScalarValue::UInt32(expected)
+        );
+    }
+}
+
+#[tokio::test]
 async fn entry_arguments_must_fit_the_declared_key() {
     let (_directory, store) = default_map(scale_info::meta_type::<u16>());
     let mut session = tests::session(&store, 64 << 20).await;

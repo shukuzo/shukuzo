@@ -1,5 +1,7 @@
+use std::collections::{BTreeMap, btree_map};
 use std::sync::Arc;
 
+use arrow::datatypes::FieldRef;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, TableReference};
@@ -88,10 +90,7 @@ impl Drop for BoundStatement<'_> {
 }
 
 impl TypePlanner for VersionPlanner {
-    fn plan_type_field(
-        &self,
-        sql_type: &ast::DataType,
-    ) -> Result<Option<arrow::datatypes::FieldRef>> {
+    fn plan_type_field(&self, sql_type: &ast::DataType) -> Result<Option<FieldRef>> {
         // The parser cannot produce a custom type with an empty object name.
         if let ast::DataType::Custom(name, args) = sql_type
             && name.0.is_empty()
@@ -156,6 +155,49 @@ fn prepare(statement: parser::Statement, count: usize) -> (parser::Statement, Re
     (parser::Statement::Statement(Box::new(prepare)), Read { prepared: true, describe })
 }
 
+#[derive(Default)]
+pub(crate) struct ParameterFields {
+    pub count: usize,
+    /// Only typed occurrences enter the map. Conflicting types leave a permanent `None`.
+    pub inferred: BTreeMap<usize, Option<FieldRef>>,
+}
+
+impl ParameterFields {
+    pub(crate) fn infer(&mut self, plan: &LogicalPlan) -> Result<()> {
+        let _ = plan.apply_with_subqueries(|node| {
+            node.apply_expressions(|expression| expression.apply(|expr| self.record(expr)))
+        })?;
+        Ok(())
+    }
+
+    fn record(&mut self, expr: &Expr) -> Result<TreeNodeRecursion> {
+        let Expr::Placeholder(parameter) = expr else { return Ok(TreeNodeRecursion::Continue) };
+        let id = &parameter.id;
+        let Some(ordinal) = id.strip_prefix('$').and_then(|digits| digits.parse::<usize>().ok())
+        else {
+            return Err(DataFusionError::Plan(format!("Unknown placeholder: {id}")));
+        };
+        self.count = self.count.max(ordinal);
+        let Some(field) = &parameter.field else { return Ok(TreeNodeRecursion::Continue) };
+        if field.data_type().is_null() {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        let previous = match self.inferred.entry(ordinal) {
+            btree_map::Entry::Vacant(slot) => {
+                let _ = slot.insert(Some(Arc::clone(field)));
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            btree_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
+        if let Some(known) = previous
+            && (known.data_type() != field.data_type() || known.metadata() != field.metadata())
+        {
+            *previous = None;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    }
+}
+
 /// The query takes its bound values before its schema or plan is shown.
 pub(crate) struct Read {
     prepared: bool,
@@ -166,7 +208,7 @@ impl Read {
     pub(crate) fn bind(
         self,
         plan: LogicalPlan,
-        parameters: &ParamValues,
+        parameters: Option<&ParamValues>,
         discover: Option<&SessionState>,
     ) -> Result<LogicalPlan> {
         if let LogicalPlan::Explain(mut explain) = plan {
@@ -189,7 +231,7 @@ impl Read {
     fn query(
         &self,
         mut plan: LogicalPlan,
-        parameters: &ParamValues,
+        parameters: Option<&ParamValues>,
         discover: Option<&SessionState>,
     ) -> Result<LogicalPlan> {
         if self.prepared {
@@ -200,13 +242,15 @@ impl Read {
             };
             plan = Arc::unwrap_or_clone(prepare.input);
         }
-        let plan = discovery::prune(plan, discover)?;
+        plan = discovery::prune(plan, discover)?;
         SQLOptions::new()
             .with_allow_ddl(false)
             .with_allow_dml(false)
             .with_allow_statements(false)
             .verify_plan(&plan)?;
-        let plan = plan.replace_params_with_values(parameters)?;
+        if let Some(parameters) = parameters {
+            plan = plan.replace_params_with_values(parameters)?;
+        }
         if self.describe {
             return Ok(LogicalPlan::DescribeTable(DescribeTable {
                 schema: Arc::new(plan.schema().as_arrow().clone()),

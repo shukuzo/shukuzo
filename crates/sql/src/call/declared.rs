@@ -207,9 +207,15 @@ impl Methods {
         charge: &mut Charge,
     ) -> Result<Option<(usize, Vec<u8>)>> {
         let index = self.index(block)?;
-        if values.iter().any(|input| match input {
-            ColumnarValue::Scalar(value) => value.is_null(),
-            ColumnarValue::Array(array) => array.is_null(row),
+        // reason: the signature splits off the coordinates after exactly one value per input.
+        if values.iter().zip(&self.inputs).any(|(input, field)| {
+            !field.is_nullable()
+                && match input {
+                    ColumnarValue::Scalar(value) => value.is_null(),
+                    ColumnarValue::Array(array) => {
+                        array.data_type().is_null() || array.is_null(row)
+                    }
+                }
         }) {
             return Ok(None);
         }
@@ -279,7 +285,7 @@ fn align_method(
             );
         }
         let input = align(request, name, declarations, &types, &[], &mut workspace)?;
-        inputs.push(Arc::clone(input.field()));
+        inputs.push(input.into_argument().0);
     }
     let mut types = Vec::with_capacity(declarations.len());
     for declaration in declarations {
@@ -469,14 +475,12 @@ fn array(value: &ScalarValue, field: &Field, shape: InputShape) -> Result<ArrayR
             Field::new(field.name(), arrow::datatypes::DataType::FixedSizeBinary(32), false);
         return relation::array(value, &fixed);
     }
-    if let Some(Some(text)) = value.try_as_str()
+    if let Some(text) = value.try_as_str()
         && let arrow::datatypes::DataType::FixedSizeBinary(width) = field.data_type()
     {
-        let bytes = crate::ss58::fixed_hex(
-            text,
-            usize::try_from(*width).expect("fixed binary width is non-negative"),
-        )?;
-        return ScalarValue::FixedSizeBinary(*width, Some(bytes)).to_array();
+        let length = usize::try_from(*width).expect("fixed binary width is non-negative");
+        let bytes = text.map(|hex| crate::ss58::fixed_hex(hex, length)).transpose()?;
+        return ScalarValue::FixedSizeBinary(*width, bytes).to_array();
     }
     relation::call_array(value, field)
 }

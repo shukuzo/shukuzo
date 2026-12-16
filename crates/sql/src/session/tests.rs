@@ -10,7 +10,7 @@ use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use futures::TryStreamExt as _;
 
-use crate::session::{Head, Relations, Session};
+use crate::session::{Head, Parameters, Relations, Session};
 use crate::tables;
 
 pub(crate) const SCALARS: [&str; 160] = [
@@ -204,7 +204,7 @@ impl Session {
     ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
         let relations = if declarations { Relations::Declared } else { Relations::Named };
         let mut session = self.clone_for_planning();
-        session.prepare_inner(sql, parameters, relations).await
+        Ok(session.prepare_inner(sql, Parameters::Bound(parameters), relations).await?.unwrap())
     }
 
     pub(crate) fn state_mut(&mut self) -> &mut SessionState {
@@ -311,8 +311,9 @@ fn token_bound_statements_fit_the_work_budget() {
             for sql in statements {
                 let mut planning_session = session.clone_for_planning();
                 let (plan, _statement) = planning_session
-                    .prepare_inner(&sql, Vec::new(), Relations::Named)
+                    .prepare_inner(&sql, Parameters::Bound(Vec::new()), Relations::Named)
                     .await
+                    .unwrap()
                     .unwrap();
                 let physical =
                     crate::session::execution::physical_plan(&planning_session.state, &plan)

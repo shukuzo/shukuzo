@@ -18,8 +18,9 @@ use arrow_flight::decode::{DecodedPayload, FlightDataDecoder, FlightRecordBatchS
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::flight_service_server::{FlightService as _, FlightServiceServer};
 use arrow_flight::sql::{
-    ActionClosePreparedStatementRequest, CommandGetTables, CommandPreparedStatementQuery,
-    CommandStatementQuery, DoPutPreparedStatementResult, ProstMessageExt as _,
+    ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest, Command,
+    CommandGetTables, CommandPreparedStatementQuery, CommandStatementQuery,
+    DoPutPreparedStatementResult, ProstMessageExt as _,
 };
 use arrow_flight::{FlightData, FlightDescriptor, Ticket};
 use datafusion::common::DataFusionError;
@@ -105,6 +106,114 @@ fn describe(connection: &Arc<Connection>, query: &str) -> Request<FlightDescript
         ),
         connection,
     )
+}
+
+fn create_statement(connection: &Arc<Connection>, sql: &str) -> Request<arrow_flight::Action> {
+    let request = ActionCreatePreparedStatementRequest { query: sql.into(), transaction_id: None };
+    connected(
+        arrow_flight::Action::new("CreatePreparedStatement", request.as_any().encode_to_vec()),
+        connection,
+    )
+}
+
+#[tokio::test]
+async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
+    let (_scratch, store) = crate::history::tests::genesis_store_at(0, 0);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    let block = Field::new("$1", DataType::UInt32, true);
+    let typed = Schema::new(vec![block.clone()]);
+    let pair = Schema::new(vec![block.clone(), Field::new("$2", DataType::Null, true)]);
+    for (clause, expected) in [
+        ("WHERE block = 0", Some(Schema::empty())),
+        ("WHERE block = $1", Some(typed.clone())),
+        ("WHERE block = $1 AND $1 IS NOT NULL", Some(typed.clone())),
+        ("WHERE $1 IS NOT NULL AND block = $1", Some(typed.clone())),
+        ("WHERE block = $1 AND $1 IS DISTINCT FROM NULL", Some(typed.clone())),
+        ("WHERE ($1 IS DISTINCT FROM NULL) AND block = $1", Some(typed.clone())),
+        ("WHERE block = $1 AND $1 = $2", Some(pair.clone())),
+        ("WHERE $1 = $2 AND block = $1", Some(pair)),
+        ("WHERE block = $01 AND $1 IS NOT NULL", Some(typed)),
+        (
+            "WHERE block >= $1 AND block < $1 + 10",
+            Some(Schema::new(vec![Field::new("$1", DataType::Null, true)])),
+        ),
+        (
+            "WHERE block = $2",
+            Some(Schema::new(vec![Field::new("$1", DataType::Null, true), block.with_name("$2")])),
+        ),
+        ("VERSION AS OF $1", None),
+    ] {
+        let sql = format!("SELECT block, hash FROM blocks {clause}");
+        let mut replies =
+            server.do_action(create_statement(&connection, &sql)).await.unwrap().into_inner();
+        let body = replies.try_next().await.unwrap().unwrap().body;
+        let Command::ActionCreatePreparedStatementResult(prepared) =
+            flight::command(&body).unwrap()
+        else {
+            panic!("expected a prepared statement");
+        };
+        let id = prepared.prepared_statement_handle;
+        let count = if let Some(schema) = &expected {
+            let ipc = arrow_flight::IpcMessage(prepared.parameter_schema);
+            assert_eq!(&Schema::try_from(ipc).unwrap(), schema, "{sql}");
+            schema.fields().len()
+        } else {
+            assert!(prepared.parameter_schema.is_empty());
+            assert!(prepared.dataset_schema.is_empty());
+            1
+        };
+        if count > 0 {
+            let column: ArrayRef = Arc::new(UInt32Array::from(vec![0]));
+            let batch = RecordBatch::try_from_iter(
+                (1..=count).map(|index| (format!("${index}"), Arc::clone(&column))),
+            )
+            .unwrap();
+            connection.bind(flight::handle(&id).unwrap(), &batch).unwrap();
+        }
+        let command = CommandPreparedStatementQuery { prepared_statement_handle: id };
+        let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
+        let request = connected(descriptor, &connection);
+        let info = server.get_flight_info(request).await.unwrap().into_inner();
+        if expected.is_some() {
+            assert_eq!(prepared.dataset_schema, info.schema);
+            assert_eq!(info.clone().try_decode_schema().unwrap().fields().len(), 2);
+        }
+        let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
+        let data = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+        let mut batches =
+            FlightRecordBatchStream::new_from_flight_data(statement_data(data).map(Ok));
+        let batch = batches.try_next().await.unwrap().unwrap();
+        assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[0]);
+        assert!(batches.try_next().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn flight_refused_preparation_leaves_no_handle() {
+    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    let sql = "SELECT missing FROM blocks";
+    let expected = server.get_schema(describe(&connection, sql)).await.unwrap_err();
+    let error = server.do_action(create_statement(&connection, sql)).await.err().unwrap();
+    assert_eq!(error.code(), expected.code());
+    assert_eq!(error.message(), expected.message());
+    let request = create_statement(&connection, "SELECT block FROM blocks WHERE block = ?");
+    let error = server.do_action(request).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "Unknown placeholder: ?");
+    let mut request = create_statement(&connection, "SELECT 1");
+    let _ = request.metadata_mut().insert("shukuzo-at", "invalid".parse().unwrap());
+    let error = server.do_action(request).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    let limit = flight::MAX_MESSAGE_BYTES / size_of::<Field>();
+    for ordinal in [limit + 1, usize::MAX] {
+        let request = create_statement(&connection, &format!("SELECT ${ordinal}"));
+        let error = server.do_action(request).await.err().unwrap();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    }
+    assert!(connection.handles.lock().statements.is_empty());
 }
 
 #[tokio::test]
@@ -777,6 +886,10 @@ async fn flight_new_statement_past_working_readers_is_refused() {
             64 << 20
         )
     );
+    let request = create_statement(&connection, "SELECT 1");
+    let error = server.do_action(request).await.err().unwrap();
+    assert_eq!(error.code(), refusal.code());
+    assert_eq!(error.message(), refusal.message());
     tokio::task::yield_now().await;
     for reader in &mut readers {
         assert!(reader.next().now_or_never().is_none(), "a reader at work keeps its slot");

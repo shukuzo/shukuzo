@@ -133,8 +133,7 @@ impl KeyPart {
         } else {
             Self::input(value, domain.field().data_type(), usage, charge)?
         };
-        let argument =
-            if usage == KeyUse::Argument { Some(domain.field_with_owner()) } else { None };
+        let argument = if usage == KeyUse::Argument { Some(domain.into_argument()) } else { None };
         Ok(Self { values, reversible: Some(Reversible { hasher, native, argument }) })
     }
 
@@ -146,7 +145,13 @@ impl KeyPart {
         charge: &mut Charge,
     ) -> Result<bool> {
         let row = if self.values.len() == 1 { 0 } else { row };
-        if self.values.data_type().is_null() || self.values.is_null(row) {
+        if (self.values.data_type().is_null() || self.values.is_null(row))
+            && self
+                .reversible
+                .as_ref()
+                .and_then(|part| part.argument.as_ref())
+                .is_none_or(|(field, _)| !field.is_nullable())
+        {
             return Ok(false);
         }
         if let Some(Reversible { hasher, native, argument }) = &self.reversible {

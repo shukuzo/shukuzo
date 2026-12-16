@@ -299,18 +299,42 @@ impl Server {
         self.metrics.as_ref().map(|metrics| operation(metrics).start_timer())
     }
 
-    /// The `CreatePreparedStatement` action: a handle to the statement of the request `body`.
-    fn create_statement(&self, connection: &Connection, body: &[u8]) -> Result<Vec<u8>, Status> {
+    fn schema_bytes(&self, schema: &arrow::datatypes::Schema) -> Result<Bytes, Status> {
+        representable(schema.fields(), "", session::STATEMENT)?;
+        let ipc = SchemaAsIpc::new(schema, &self.ipc_options);
+        let result =
+            SchemaResult::try_from(ipc).map_err(|error| Status::internal(format!("{error}")))?;
+        Ok(result.schema)
+    }
+
+    async fn create_statement(
+        &self,
+        connection: &Connection,
+        body: &[u8],
+        at: Option<&BlockId<Block>>,
+    ) -> Result<Vec<u8>, Status> {
         let Command::ActionCreatePreparedStatementRequest(statement) = command(body)? else {
             return Err(Status::invalid_argument("expected CreatePreparedStatement request"));
         };
         read_only(statement.transaction_id.as_ref())?;
+        let _slot_guard = self.slots.claim(self.bytes)?;
+        let schemas = self
+            .session(at)?
+            .schemas(&statement.query, None)
+            .await
+            .map_err(|error| sql_error(&error))?;
+        let (dataset_schema, parameter_schema) = match schemas {
+            Some((result, fields)) => (
+                self.schema_bytes(result.fields())?,
+                self.schema_bytes(&parameter_fields(fields)?)?,
+            ),
+            None => (Bytes::new(), Bytes::new()),
+        };
         let id = connection.prepare(&self.sequence, statement.query)?;
         Ok(ActionCreatePreparedStatementResult {
             prepared_statement_handle: Bytes::from(id),
-            // reason: the server omits both schemas, as FlightSql.proto permits.
-            dataset_schema: Bytes::default(),
-            parameter_schema: Bytes::default(),
+            dataset_schema,
+            parameter_schema,
         }
         .as_any()
         .encode_to_vec())
@@ -727,7 +751,6 @@ impl FlightService for Server {
         let query = query(&request)?;
         let claim = self.slots.claim(self.bytes)?;
         let (batches, slot) = Box::pin(self.execute(query, at.as_ref())).await?;
-        representable(batches.schema().fields(), "", session::STATEMENT)?;
         let mut schema = batches.schema().as_ref().clone();
         // reason: the session and discovery attach result status before a stream enters Flight; the
         // FlightInfo states it once, as its application metadata.
@@ -735,10 +758,8 @@ impl FlightService for Server {
             .metadata
             .remove(status::STATUS)
             .expect("every query result carries its status in the schema metadata");
-        let info = FlightInfo::new()
-            .try_with_schema(&schema)
-            .map_err(|error| Status::internal(format!("{error}")))?
-            .with_app_metadata(status);
+        let mut info = FlightInfo::new().with_app_metadata(status);
+        info.schema = self.schema_bytes(&schema)?;
         let messages = encode(batches, self.ipc_options.clone());
         claim.park(Box::pin(completed(messages, slot)));
         let id = connection.insert(&self.sequence, |handles| &mut handles.queries, claim)?;
@@ -780,10 +801,7 @@ impl FlightService for Server {
                 (Arc::new(schema), None)
             }
         };
-        representable(schema.fields(), "", session::STATEMENT)?;
-        let result = SchemaResult::try_from(SchemaAsIpc::new(&schema, &self.ipc_options))
-            .map_err(|error| Status::internal(format!("{error}")))?;
-        Ok(Response::new(result))
+        Ok(Response::new(SchemaResult { schema: self.schema_bytes(&schema)? }))
     }
 
     async fn do_get(
@@ -853,10 +871,12 @@ impl FlightService for Server {
     ) -> Result<Response<Self::DoActionStream>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.do_action);
         let connection = connection(&request)?;
-        let action = request.into_inner();
+        let (metadata, _, action) = request.into_parts();
         // plainstyle-allow(raw-identifier): `type` is the field name of the generated `Action`.
         let body = match action.r#type.as_str() {
-            "CreatePreparedStatement" => Some(self.create_statement(&connection, &action.body)?),
+            "CreatePreparedStatement" => Some(
+                self.create_statement(&connection, &action.body, at(&metadata)?.as_ref()).await?,
+            ),
             "ClosePreparedStatement" => {
                 let Command::ActionClosePreparedStatementRequest(statement) =
                     command(&action.body)?
@@ -1033,6 +1053,22 @@ async fn next_parameter(
     let checked = parameter_data(&data, &mut state.decoded, &mut state.schema)
         .and_then(|()| parameter_budget(state.received, state.decoded));
     Some((checked.map(|()| data).map_err(FlightError::from), state))
+}
+
+/// The uploaded row has a column for every ordinal, including gaps in the statement.
+fn parameter_fields(
+    mut parameters: session::planner::ParameterFields,
+) -> Result<arrow::datatypes::Schema, Status> {
+    parameter_budget(0, parameters.count.saturating_mul(size_of::<Field>()))?;
+    let mut fields = Vec::with_capacity(parameters.count);
+    for ordinal in 1..=parameters.count {
+        let id = format!("${ordinal}");
+        fields.push(match parameters.inferred.remove(&ordinal) {
+            Some(Some(field)) => Arc::unwrap_or_clone(field).with_name(id),
+            Some(None) | None => Field::new(id, DataType::Null, true),
+        });
+    }
+    Ok(arrow::datatypes::Schema::new(fields))
 }
 
 /// Admission counts bytes held both in the request and as decoded scalar buffers.

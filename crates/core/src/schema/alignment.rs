@@ -469,6 +469,13 @@ impl Domain {
         self.root.literal(array, row, Input::Literal, format, charge)
     }
 
+    /// Only a root option accepts NULL as a function argument.
+    pub fn into_argument(mut self) -> (FieldRef, Arc<FieldOwner>) {
+        let optional = self.root.place == Place::Root && matches!(self.root.kind, Kind::Option(_));
+        Arc::make_mut(&mut self.field).set_nullable(optional);
+        (self.field, self.field_owner)
+    }
+
     fn build<'input, I: Iterator<Item = &'input Declaration> + Clone>(
         declarations: I,
         paths: &[Vec<String>],
@@ -1841,7 +1848,11 @@ enum OptionArm<'array> {
 
 fn option_value(array: &dyn Array, row: usize, place: Place) -> Option<OptionArm<'_>> {
     if place == Place::Root {
-        return Some(if array.is_valid(row) { OptionArm::Some(array) } else { OptionArm::None });
+        return Some(if array.data_type().is_null() || array.is_null(row) {
+            OptionArm::None
+        } else {
+            OptionArm::Some(array)
+        });
     }
     let struct_array = array.as_struct_opt()?;
     let (tag, payload) = arm(struct_array, row)?;
