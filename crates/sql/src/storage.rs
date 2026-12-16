@@ -19,8 +19,8 @@ mod alignment;
 mod declared;
 mod entry;
 pub(crate) use alignment::{
-    Aligned, BodyDeclaration, BodySource, Disagreement, Projection, bodies, body_fields, changed,
-    disagreement, member_path, runtime,
+    Aligned, BodyDeclaration, BodySource, Disagreement, Fold, Projection, bodies, body_fields,
+    changed, member_path, runtime,
 };
 pub(crate) use declared::{Declaration, Declared, Rows, Run, unknown};
 pub(crate) use entry::Reader;
@@ -103,7 +103,7 @@ pub(crate) struct KeyPart {
 
 struct Reversible {
     hasher: StorageHasher,
-    native: schema::alignment::Declaration,
+    native: schema::alignment::Shape,
     argument: Option<(FieldRef, Arc<schema::alignment::FieldOwner>)>,
 }
 
@@ -124,16 +124,16 @@ impl KeyPart {
         }
         let name = format!("key_{root}");
         let tree = declared.storage().keys.get(root).expect("each reversible hasher has a key");
-        let native = schema::alignment::Declaration::bound(&name, &declared.binding(tree)?, charge)
+        let mut native = schema::alignment::Shape::bound(&name, &declared.binding(tree)?, charge)
             .map_err(error::external("storage key declaration"))?;
-        let domain = schema::alignment::Domain::new_charged(core::slice::from_ref(&native), charge)
-            .map_err(error::external("storage key declaration"))?;
+        let (field, owner) =
+            native.argument().map_err(error::external("storage key declaration"))?;
         let values = if value.data_type().is_nested() {
             value.to_array(1)?
         } else {
-            Self::input(value, domain.field().data_type(), usage, charge)?
+            Self::input(value, field.data_type(), usage, charge)?
         };
-        let argument = if usage == KeyUse::Argument { Some(domain.into_argument()) } else { None };
+        let argument = if usage == KeyUse::Argument { Some((field, owner)) } else { None };
         Ok(Self { values, reversible: Some(Reversible { hasher, native, argument }) })
     }
 
@@ -294,12 +294,11 @@ pub(crate) fn chain_shape(
 pub(crate) fn table(
     statement: &Statement,
     block: u32,
-    chain: &[Arc<Declaration>],
+    aligned: Arc<Aligned>,
     own: &Arc<Declaration>,
     lookup: Lookup,
 ) -> Result<ViewTable> {
     let entry = own.entry.clone();
-    let aligned = point_shape(Some(statement), &own.name, chain, block)?;
     let plan = if matches!(lookup, Lookup::Missing) {
         let _ = statement
             .view

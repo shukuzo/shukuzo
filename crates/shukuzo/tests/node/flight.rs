@@ -487,8 +487,14 @@ async fn flight_sql() {
         "VIEW"
     );
 
-    let mut prepared =
-        prepare(&mut client, "SELECT $1 AS wide, $2 AS bytes".into(), &task).await.unwrap();
+    let mut prepared = prepare(
+        &mut client,
+        "SELECT $1 AS wide, $2 AS bytes WHERE $1 > CAST(0 AS DECIMAL(38, 0)) AND $2 <> X'00'"
+            .into(),
+        &task,
+    )
+    .await
+    .unwrap();
     let wide_column: ArrayRef = Arc::new(
         Decimal128Array::from(vec![i128::MAX / 10]).with_precision_and_scale(38, 0).unwrap(),
     );
@@ -619,7 +625,7 @@ async fn flight_sql() {
 
     let mut statements = Vec::new();
     for _ in 0..shukuzo_sql::flight::MAX_HANDLES {
-        statements.push(prepare(&mut fresh, "SELECT $1".into(), &task).await.unwrap());
+        statements.push(prepare(&mut fresh, "SELECT $1 = 0".into(), &task).await.unwrap());
     }
     let error = prepare(&mut fresh, "SELECT 1".into(), &task).await.unwrap_err();
     assert!(
@@ -704,8 +710,10 @@ async fn flight_parameters_are_flat_scalars() {
     let (store, _) = restored(directory.path());
     let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
     let mut client = client(&uri, &task).await;
-    let action =
-        ActionCreatePreparedStatementRequest { query: "SELECT $1".into(), transaction_id: None };
+    let action = ActionCreatePreparedStatementRequest {
+        query: "SELECT $1 WHERE ($1 || '') IS NOT NULL".into(),
+        transaction_id: None,
+    };
     let mut result = task
         .wait(
             "the Flight action response starts",
@@ -1072,7 +1080,7 @@ async fn wire_errors_preserve_class() {
         assert_eq!(status.code(), code, "{sql}: {status}");
     }
     let mut client = client(&uri, &task).await;
-    let mut prepared = prepare(&mut client, "SELECT $1".into(), &task).await.unwrap();
+    let mut prepared = prepare(&mut client, "SELECT $1 = 'value'".into(), &task).await.unwrap();
     for values in [Vec::<&str>::new(), vec!["first", "second"]] {
         let column: ArrayRef = Arc::new(StringArray::from(values));
         prepared.set_parameters(RecordBatch::try_from_iter([("value", column)]).unwrap()).unwrap();
@@ -1191,8 +1199,12 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
         let (store, _) = store(directory.path());
         let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
         let mut client = client(&uri, &task).await;
+        let error = prepare(&mut client, "SELECT $1".into(), &task).await.unwrap_err();
+        let FlightError::Tonic(status) = error else { panic!("{error}") };
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("$1"));
         let action = ActionCreatePreparedStatementRequest {
-            query: "SELECT $1".into(),
+            query: "SELECT $1 WHERE $1 <> X'00'".into(),
             transaction_id: None,
         };
         let mut response = task
@@ -1218,10 +1230,6 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
             .unpack::<ActionCreatePreparedStatementResult>()
             .unwrap()
             .unwrap();
-        let unknown = Schema::new(vec![Field::new("$1", DataType::Null, true)]);
-        for schema in [prepared.parameter_schema, prepared.dataset_schema] {
-            assert_eq!(Schema::try_from(arrow_flight::IpcMessage(schema)).unwrap(), unknown);
-        }
         let descriptor = FlightDescriptor::new_cmd(
             CommandPreparedStatementQuery {
                 prepared_statement_handle: prepared.prepared_statement_handle,

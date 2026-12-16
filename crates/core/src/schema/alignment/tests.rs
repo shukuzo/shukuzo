@@ -338,12 +338,15 @@ fn a_literal_text_names_a_variant_that_carries_no_value() {
     let declaration = enum_declaration("A", 3, 1);
     let mut charge = Charge::default();
     let names = StringArray::from(vec![Some("A2"), Some("B0"), None]);
-    assert_eq!(declaration.native_literal(&names, 0, None, &mut charge).unwrap(), Some(vec![2]));
-    assert_eq!(declaration.native_literal(&names, 1, None, &mut charge).unwrap(), None);
-    assert_eq!(declaration.native_literal(&names, 2, None, &mut charge).unwrap(), None);
+    assert_eq!(
+        declaration.native().native_literal(&names, 0, None, &mut charge).unwrap(),
+        Some(vec![2])
+    );
+    assert_eq!(declaration.native().native_literal(&names, 1, None, &mut charge).unwrap(), None);
+    assert_eq!(declaration.native().native_literal(&names, 2, None, &mut charge).unwrap(), None);
     let valued = declare::<Result<u8, bool>>(1, false);
     let ok = StringArray::from(vec!["Ok"]);
-    assert_eq!(valued.native_literal(&ok, 0, None, &mut charge).unwrap(), None);
+    assert_eq!(valued.native().native_literal(&ok, 0, None, &mut charge).unwrap(), None);
 }
 
 #[test]
@@ -352,10 +355,13 @@ fn a_literal_gives_an_option_its_value_or_null() {
     let mut charge = Charge::default();
     let values = UInt8Array::from(vec![Some(7), None]);
     assert_eq!(
-        declaration.native_literal(&values, 0, None, &mut charge).unwrap(),
+        declaration.native().native_literal(&values, 0, None, &mut charge).unwrap(),
         Some(vec![1, 7])
     );
-    assert_eq!(declaration.native_literal(&values, 1, None, &mut charge).unwrap(), Some(vec![0]));
+    assert_eq!(
+        declaration.native().native_literal(&values, 1, None, &mut charge).unwrap(),
+        Some(vec![0])
+    );
 }
 
 #[test]
@@ -458,6 +464,7 @@ fn range_enum_admits_more_names_than_a_wire_tag_and_preserves_key_equality() {
             );
             assert_eq!(
                 declarations[run]
+                    .native()
                     .native_literal(value.value().as_ref(), 0, None, &mut charge)
                     .unwrap(),
                 Some(wire.to_vec())
@@ -516,7 +523,7 @@ fn range_wide_values_share_their_bytes_without_registry_numbers() {
     assert_eq!(rest, Vec::<u8>::new());
     let native = decoder.finish(&mut charge).unwrap();
 
-    assert!(declarations[0].root.field.metadata().is_empty());
+    assert!(declarations[0].shape.root.field.metadata().is_empty());
     assert!(aligned.field().metadata().is_empty());
     let DataType::FixedSizeList(item, 4) = aligned.field().data_type() else {
         panic!("expected FixedSizeList(UInt64, 4), got {:?}", aligned.field().data_type());
@@ -598,8 +605,9 @@ fn describe_pair_does_not_print_null_for_an_overflowed_bound_node() {
     let mut charge = Charge::default();
     let plain = Declaration::bound("value", &(&wire).into(), &mut charge).unwrap();
     let mut overflowed = Declaration::bound("value", &(&wire).into(), &mut charge).unwrap();
-    overflowed.root = deep;
-    let error = Declaration::describe_pair(&overflowed, &plain, &[], &mut charge).unwrap_err();
+    overflowed.shape.root = deep;
+    let error =
+        Shape::describe_pair(overflowed.native(), plain.native(), &[], &mut charge).unwrap_err();
     assert!(matches!(error, AlignmentError::Nesting), "{error:?}");
     let tiny = Arc::new(Budget::try_new(1).unwrap());
     let mut tight = tiny.charge(0).unwrap();
@@ -611,7 +619,8 @@ fn describe_pair_does_not_print_null_for_an_overflowed_bound_node() {
         definitions: Vec::new(),
     };
     let listed = Declaration::bound("value", &(&list_wire).into(), &mut charge).unwrap();
-    let mem_error = Declaration::describe_pair(&listed, &plain, &[], &mut tight).unwrap_err();
+    let mem_error =
+        Shape::describe_pair(listed.native(), plain.native(), &[], &mut tight).unwrap_err();
     assert!(matches!(mem_error, AlignmentError::Memory(_)), "{mem_error:?}");
 }
 

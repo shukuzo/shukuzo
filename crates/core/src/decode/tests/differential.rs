@@ -374,6 +374,7 @@ fn program_decodes_every_type_as_the_visitor() {
                 if !program.uses_errors() {
                     let mut encode_charge = Charge::default();
                     let reencoded = declaration
+                        .native()
                         .native_literal(
                             column.as_ref(),
                             row_index,
@@ -518,7 +519,7 @@ fn a_null_compact_unit_has_no_wire_encoding() {
     let null = arrow::array::new_null_array(declared.field.data_type(), 1);
     let mut charge = Charge::default();
     assert_eq!(
-        declared.declaration.native_literal(null.as_ref(), 0, None, &mut charge).unwrap(),
+        declared.declaration.native().native_literal(null.as_ref(), 0, None, &mut charge).unwrap(),
         None
     );
 }
@@ -549,6 +550,7 @@ fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T])
         assert_eq!(
             declared
                 .declaration
+                .native()
                 .native_literal(column.value().as_ref(), row, None, &mut charge)
                 .unwrap(),
             Some(bytes.clone())

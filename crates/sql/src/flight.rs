@@ -1055,18 +1055,20 @@ async fn next_parameter(
     Some((checked.map(|()| data).map_err(FlightError::from), state))
 }
 
-/// The uploaded row has a column for every ordinal, including gaps in the statement.
+/// Each column in the uploaded row needs a type, so an ordinal cannot be skipped.
 fn parameter_fields(
     mut parameters: session::planner::ParameterFields,
 ) -> Result<arrow::datatypes::Schema, Status> {
     parameter_budget(0, parameters.count.saturating_mul(size_of::<Field>()))?;
-    let mut fields = Vec::with_capacity(parameters.count);
+    let mut fields = Vec::with_capacity(parameters.inferred.len());
     for ordinal in 1..=parameters.count {
         let id = format!("${ordinal}");
-        fields.push(match parameters.inferred.remove(&ordinal) {
-            Some(Some(field)) => Arc::unwrap_or_clone(field).with_name(id),
-            Some(None) | None => Field::new(id, DataType::Null, true),
-        });
+        let Some(field) = parameters.inferred.remove(&ordinal) else {
+            return Err(Status::invalid_argument(format!(
+                "cannot determine the type of {id}; use it where the statement gives it a type"
+            )));
+        };
+        fields.push(Arc::unwrap_or_clone(field).with_name(id));
     }
     Ok(arrow::datatypes::Schema::new(fields))
 }

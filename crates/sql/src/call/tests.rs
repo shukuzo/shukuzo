@@ -272,13 +272,17 @@ async fn a_statement_resolves_only_the_names_it_uses() {
     let (_directory, store) = crate::history::tests::genesis_store(2);
     let head = crate::session::Head::new(store);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
-    let function = Arc::clone(&session.state().scalar_functions()["Ledger.Map"]);
-    let binding = function.inner().downcast_ref::<call::Callable>().unwrap();
+    assert!(!session.state().scalar_functions().contains_key("Ledger.Map"));
     let reader = session.execute("SELECT 1", Vec::new()).await.unwrap();
     let rows = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(rows[0].num_rows(), 1);
-    assert!(binding.0.declaration.get().is_none());
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    assert!(!session.state().scalar_functions().contains_key("Ledger.Map"));
+    let _ = session
+        .prepare("EXPLAIN EXPLAIN ANALYZE SELECT Ledger.Map(1)", Vec::new(), false)
+        .await
+        .unwrap();
 }

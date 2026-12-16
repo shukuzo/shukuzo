@@ -70,6 +70,7 @@ impl Declared {
 
     pub(crate) fn encode(&self, array: &dyn Array, row: usize) -> Vec<u8> {
         self.declaration
+            .native()
             .native_literal(array, row, Format::bind(42), &mut Charge::default())
             .unwrap()
             .unwrap()

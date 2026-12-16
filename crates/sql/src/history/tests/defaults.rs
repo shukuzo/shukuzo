@@ -272,15 +272,21 @@ async fn keyed_reads_keep_whole_values_and_digests() {
     let entries = changes.schema("Visible").unwrap();
     let history = entries.table("Map").await.unwrap().unwrap();
     assert!(history.constraints().is_none_or(|constraints| constraints.is_empty()));
-    let routine = tests::rows(
-        &mut session,
-        "SELECT r.data_type, p.parameter_mode, p.parameter_name, p.data_type
+    let routines = tests::session(&store, 64 << 20)
+        .await
+        .stream(
+            "SELECT r.data_type, p.parameter_mode, p.parameter_name, p.data_type
          FROM information_schema.routines r
          JOIN information_schema.parameters p ON p.specific_name = r.routine_name
          WHERE r.routine_name = 'Visible.Map'
          ORDER BY p.parameter_mode, p.ordinal_position",
-    )
-    .await;
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let schema = routines.schema();
+    let batches = futures::TryStreamExt::try_collect::<Vec<_>>(routines).await.unwrap();
+    let routine = arrow::compute::concat_batches(&schema, &batches).unwrap();
     let fields = tests::rows(&mut session, "SELECT value FROM Visible.Map LIMIT 0").await;
     let result =
         datafusion::common::types::NativeType::from(fields.column(0).data_type()).to_string();

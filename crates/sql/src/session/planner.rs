@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::FieldRef;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, TableReference};
 use datafusion::datasource;
 use datafusion::execution::SessionState;
@@ -158,18 +158,19 @@ fn prepare(statement: parser::Statement, count: usize) -> (parser::Statement, Re
 #[derive(Default)]
 pub(crate) struct ParameterFields {
     pub count: usize,
-    /// Only typed occurrences enter the map. Conflicting types leave a permanent `None`.
-    pub inferred: BTreeMap<usize, Option<FieldRef>>,
+    pub inferred: BTreeMap<usize, FieldRef>,
+}
+
+impl TreeNodeVisitor<'_> for ParameterFields {
+    type Node = LogicalPlan;
+
+    fn f_up(&mut self, plan: &LogicalPlan) -> Result<TreeNodeRecursion> {
+        let _ = plan.apply_subqueries(|subquery| subquery.visit(self))?;
+        plan.apply_expressions(|expression| expression.apply(|expr| self.record(expr)))
+    }
 }
 
 impl ParameterFields {
-    pub(crate) fn infer(&mut self, plan: &LogicalPlan) -> Result<()> {
-        let _ = plan.apply_with_subqueries(|node| {
-            node.apply_expressions(|expression| expression.apply(|expr| self.record(expr)))
-        })?;
-        Ok(())
-    }
-
     fn record(&mut self, expr: &Expr) -> Result<TreeNodeRecursion> {
         let Expr::Placeholder(parameter) = expr else { return Ok(TreeNodeRecursion::Continue) };
         let id = &parameter.id;
@@ -178,21 +179,11 @@ impl ParameterFields {
             return Err(DataFusionError::Plan(format!("Unknown placeholder: {id}")));
         };
         self.count = self.count.max(ordinal);
-        let Some(field) = &parameter.field else { return Ok(TreeNodeRecursion::Continue) };
-        if field.data_type().is_null() {
-            return Ok(TreeNodeRecursion::Continue);
-        }
-        let previous = match self.inferred.entry(ordinal) {
-            btree_map::Entry::Vacant(slot) => {
-                let _ = slot.insert(Some(Arc::clone(field)));
-                return Ok(TreeNodeRecursion::Continue);
-            }
-            btree_map::Entry::Occupied(slot) => slot.into_mut(),
-        };
-        if let Some(known) = previous
-            && (known.data_type() != field.data_type() || known.metadata() != field.metadata())
+        if let Some(field) = &parameter.field
+            && !field.data_type().is_null()
+            && let btree_map::Entry::Vacant(slot) = self.inferred.entry(ordinal)
         {
-            *previous = None;
+            let _ = slot.insert(Arc::clone(field));
         }
         Ok(TreeNodeRecursion::Continue)
     }

@@ -34,7 +34,7 @@ use shukuzo_store::{ReadView, import};
 
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
-use crate::{preparation, session, table};
+use crate::{session, table};
 
 pub(crate) mod time;
 
@@ -133,15 +133,13 @@ pub(crate) fn fields() -> SchemaRef {
 }
 
 pub(crate) fn table(
-    preparation: &Arc<preparation::Preparation>,
+    view: ReadView,
+    source: Arc<import::Blocks>,
     blocks: RangeInclusive<u32>,
 ) -> Result<ViewTable> {
-    shukuzo_store::availability::requested(&blocks, preparation.head())
-        .map_err(crate::error::external("blocks"))?;
-    let source = preparation.blocks().map_err(crate::error::external("blocks"))?;
     source.require_headers(&blocks).map_err(crate::error::external("blocks"))?;
     let source = BlocksTable {
-        view: preparation.view().clone(),
+        view,
         source,
         range: blocks,
         columns: Vec::from(BlocksColumn::ALL),

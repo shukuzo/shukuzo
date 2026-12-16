@@ -118,31 +118,32 @@ fn create_statement(connection: &Arc<Connection>, sql: &str) -> Request<arrow_fl
 
 #[tokio::test]
 async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
-    let (_scratch, store) = crate::history::tests::genesis_store_at(0, 0);
+    let (_scratch, store) = crate::history::tests::genesis_store_at(0, 10);
     let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let block = Field::new("$1", DataType::UInt32, true);
     let typed = Schema::new(vec![block.clone()]);
-    let pair = Schema::new(vec![block.clone(), Field::new("$2", DataType::Null, true)]);
-    for (clause, expected) in [
-        ("WHERE block = 0", Some(Schema::empty())),
-        ("WHERE block = $1", Some(typed.clone())),
-        ("WHERE block = $1 AND $1 IS NOT NULL", Some(typed.clone())),
-        ("WHERE $1 IS NOT NULL AND block = $1", Some(typed.clone())),
-        ("WHERE block = $1 AND $1 IS DISTINCT FROM NULL", Some(typed.clone())),
-        ("WHERE ($1 IS DISTINCT FROM NULL) AND block = $1", Some(typed.clone())),
-        ("WHERE block = $1 AND $1 = $2", Some(pair.clone())),
-        ("WHERE $1 = $2 AND block = $1", Some(pair)),
-        ("WHERE block = $01 AND $1 IS NOT NULL", Some(typed)),
-        (
-            "WHERE block >= $1 AND block < $1 + 10",
-            Some(Schema::new(vec![Field::new("$1", DataType::Null, true)])),
-        ),
-        (
-            "WHERE block = $2",
-            Some(Schema::new(vec![Field::new("$1", DataType::Null, true), block.with_name("$2")])),
-        ),
-        ("VERSION AS OF $1", None),
+    let pair = Schema::new(vec![block.clone(), block.with_name("$2")]);
+    let signed = Schema::new(vec![Field::new("$1", DataType::Int64, true)]);
+    let zero: &[u32] = &[0];
+    for (clause, expected, values, end) in [
+        ("WHERE block = 0", Some(&Schema::empty()), &[][..], 1),
+        ("WHERE block = $1", Some(&typed), zero, 1),
+        ("WHERE block >= $1 AND block < $2", Some(&pair), &[0, 10], 10),
+        ("WHERE block >= $1 AND block < $1 + CAST(10 AS INT UNSIGNED)", Some(&typed), zero, 10),
+        ("WHERE block < $1 + 10", Some(&signed), zero, 10),
+        ("WHERE block >= $1 AND block < $1 + 10", Some(&typed), zero, 10),
+        ("WHERE block < $1 + 10 AND block >= $1", Some(&signed), zero, 10),
+        ("WHERE block = $1 GROUP BY block, hash HAVING block < $1 + 10", Some(&typed), zero, 1),
+        ("WHERE block = $1 ORDER BY (SELECT $1 + 10)", Some(&typed), zero, 1),
+        ("WHERE block = $1 AND $1 IS NOT NULL", Some(&typed), zero, 1),
+        ("WHERE $1 IS NOT NULL AND block = $1", Some(&typed), zero, 1),
+        ("WHERE block = $1 AND $1 IS DISTINCT FROM NULL", Some(&typed), zero, 1),
+        ("WHERE ($1 IS DISTINCT FROM NULL) AND block = $1", Some(&typed), zero, 1),
+        ("WHERE block = $1 AND $1 = $2 AND block = $2", Some(&pair), &[0, 0], 1),
+        ("WHERE $1 = $2 AND block = $1 AND block = $2", Some(&pair), &[0, 0], 1),
+        ("WHERE block = $01 AND $1 IS NOT NULL", Some(&typed), zero, 1),
+        ("VERSION AS OF $1", None, zero, 1),
     ] {
         let sql = format!("SELECT block, hash FROM blocks {clause}");
         let mut replies =
@@ -154,21 +155,20 @@ async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
             panic!("expected a prepared statement");
         };
         let id = prepared.prepared_statement_handle;
-        let count = if let Some(schema) = &expected {
+        if let Some(schema) = expected {
             let ipc = arrow_flight::IpcMessage(prepared.parameter_schema);
             assert_eq!(&Schema::try_from(ipc).unwrap(), schema, "{sql}");
-            schema.fields().len()
         } else {
             assert!(prepared.parameter_schema.is_empty());
             assert!(prepared.dataset_schema.is_empty());
-            1
-        };
-        if count > 0 {
-            let column: ArrayRef = Arc::new(UInt32Array::from(vec![0]));
-            let batch = RecordBatch::try_from_iter(
-                (1..=count).map(|index| (format!("${index}"), Arc::clone(&column))),
-            )
-            .unwrap();
+        }
+        if !values.is_empty() {
+            let batch =
+                RecordBatch::try_from_iter(values.iter().enumerate().map(|(index, &value)| {
+                    let column: ArrayRef = Arc::new(UInt32Array::from(vec![value]));
+                    (format!("${}", index + 1), column)
+                }))
+                .unwrap();
             connection.bind(flight::handle(&id).unwrap(), &batch).unwrap();
         }
         let command = CommandPreparedStatementQuery { prepared_statement_handle: id };
@@ -184,7 +184,8 @@ async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
         let mut batches =
             FlightRecordBatchStream::new_from_flight_data(statement_data(data).map(Ok));
         let batch = batches.try_next().await.unwrap().unwrap();
-        assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[0]);
+        let blocks = batch.column(0).as_primitive::<UInt32Type>();
+        assert!(blocks.values().iter().copied().eq(0..end), "{sql}: {blocks:?}");
         assert!(batches.try_next().await.unwrap().is_none());
     }
 }
@@ -207,6 +208,20 @@ async fn flight_refused_preparation_leaves_no_handle() {
     let _ = request.metadata_mut().insert("shukuzo-at", "invalid".parse().unwrap());
     let error = server.do_action(request).await.err().unwrap();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    for (sql, id) in [
+        ("SELECT $1", "$1"),
+        ("SELECT block FROM blocks WHERE block = $2", "$1"),
+        ("SELECT block FROM blocks WHERE block = $1 AND $1 = $2", "$2"),
+    ] {
+        let error = server.do_action(create_statement(&connection, sql)).await.err().unwrap();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            format!(
+                "cannot determine the type of {id}; use it where the statement gives it a type"
+            )
+        );
+    }
     let limit = flight::MAX_MESSAGE_BYTES / size_of::<Field>();
     for ordinal in [limit + 1, usize::MAX] {
         let request = create_statement(&connection, &format!("SELECT ${ordinal}"));

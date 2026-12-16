@@ -288,18 +288,10 @@ fn encode_value_literal(
         return Ok(None);
     };
     let mut scratch = charge.split(0);
-    let declaration = shukuzo_core::schema::alignment::Declaration::bound_reserved(
-        "value",
-        binding,
-        &mut scratch,
-    )
-    .map_err(error::external("history projection"))?;
-    let run_domain = shukuzo_core::schema::alignment::Domain::new_charged(
-        core::slice::from_ref(&declaration),
-        &mut scratch,
-    )
-    .map_err(error::external("history projection"))?;
-    if !aligned_domain.same_encoding(&run_domain) {
+    let declaration =
+        shukuzo_core::schema::alignment::Shape::bound_reserved("value", binding, &mut scratch)
+            .map_err(error::external("history projection"))?;
+    if !aligned_domain.shape().same_encoding(&declaration) {
         return Ok(None);
     }
     match declaration.native_literal(literal, 0, ss58, charge) {

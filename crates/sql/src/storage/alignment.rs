@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, TableReference};
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain, FieldMode, Shape};
+use shukuzo_core::schema::alignment::{AlignmentError, Column, FieldMode, Shape};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::ReadView;
 use shukuzo_store::code::declared::{Definition, Held, Resolved};
@@ -32,7 +33,7 @@ impl Projection {
 #[derive(Debug)]
 pub(crate) struct Aligned {
     fields: SchemaRef,
-    domains: BTreeMap<String, Domain>,
+    domains: BTreeMap<String, Column<()>>,
     boundary: Option<Box<Boundary>>,
     uses_errors: bool,
 }
@@ -42,8 +43,18 @@ impl Aligned {
         Arc::clone(&self.fields)
     }
 
-    pub(crate) fn domain(&self, name: &str) -> Option<&Domain> {
+    pub(crate) fn domain(&self, name: &str) -> Option<&Column<()>> {
         self.domains.get(name)
+    }
+
+    /// The catalogue built this point before it knew the statement pool.
+    pub(crate) fn reserve(&self, statement: &Statement) -> Result<()> {
+        let mut charge = column_charge(Some(statement))?;
+        for column in self.domains.values() {
+            charge.grow(column.retained_bytes()).map_err(error::external("storage alignment"))?;
+        }
+        statement.retain_field(Arc::new(charge));
+        Ok(())
     }
 
     pub(crate) fn require<
@@ -55,13 +66,12 @@ impl Aligned {
         name: &TableReference,
         blocks: &RangeInclusive<u32>,
         declarations: I,
-        charge: &mut Charge,
     ) -> Result<()> {
         if let Some(boundary) = &self.boundary
             && block < boundary.first
         {
             let slice: Vec<_> = declarations.skip(boundary.index).collect();
-            return Err(format_failure(name, blocks, &slice, &boundary.failure, charge)?);
+            return Err(format_failure(name, blocks, &slice, &boundary.failure)?);
         }
         Ok(())
     }
@@ -72,10 +82,10 @@ impl Aligned {
 
     fn new(
         fields: SchemaRef,
-        domains: BTreeMap<String, Domain>,
+        domains: BTreeMap<String, Column<()>>,
         boundary: Option<Box<Boundary>>,
     ) -> Self {
-        let uses_errors = domains.values().any(Domain::uses_errors);
+        let uses_errors = domains.values().any(Column::uses_errors);
         Self { fields, domains, boundary, uses_errors }
     }
 }
@@ -92,57 +102,68 @@ pub(crate) fn columns(
     chain: &[Arc<storage::Declaration>],
     projection: &Projection,
 ) -> Result<Aligned> {
-    let eligible: Vec<&Arc<storage::Declaration>> =
-        chain.iter().filter(|declared| declared.first <= from_block).collect();
-    if eligible.is_empty() {
+    let end = chain.partition_point(|declared| declared.first <= from_block);
+    let eligible = chain.get(..end).expect("the partition lies within the chain");
+    let Some(latest) = eligible.last() else {
         return Err(DataFusionError::Plan(format!("no storage declaration for {name}")));
-    }
-    let mut charge = column_charge(statement)?;
-    let last_index = eligible.len() - 1;
-    let tail = eligible.get(last_index..).expect("eligible declarations are not empty");
-    let initial = try_align_window(tail, projection, &mut charge)?;
-    let mut best = match initial {
-        Ok(window) => window,
-        Err(failure) => {
-            return Err(format_failure(name, message_blocks, tail, &failure, &mut charge)?);
-        }
     };
+    let mut charge = column_charge(statement)?;
+    let hashers = latest.hashers();
+    let mut keys = Vec::with_capacity(hashers.len());
+    for position in 0..hashers.len() {
+        let column = format!("key_{position}");
+        let paths = if projection.uses(&column) { projection.paths(&column) } else { Vec::new() };
+        keys.push(Fold::new(column, paths));
+    }
+    let paths = if projection.uses("value") { projection.paths("value") } else { Vec::new() };
+    let mut value = Fold::value(paths);
     let mut boundary = None;
-    for index in (0..last_index).rev() {
-        let slice = eligible.get(index..).expect("index is within eligible declarations");
-        let candidate = try_align_window(slice, projection, &mut charge)?;
-        match candidate {
-            Ok(window) => best = window,
-            Err(failure) => {
-                let first = slice.get(1).expect("the previous window aligned").first;
-                boundary = Some(Box::new(Boundary { first, index, failure }));
-                break;
-            }
+    for (index, declared) in eligible.iter().enumerate().rev() {
+        let failure =
+            extend(index, declared, &hashers, &mut keys, &mut value, projection, &mut charge)?;
+        if let Some(failure) = failure {
+            let first = eligible.get(index + 1).expect("the newest declaration aligns").first;
+            boundary = Some(Box::new(Boundary { first, index, failure }));
+            break;
         }
     }
-    let aligned = Aligned::new(best.fields, best.domains, boundary);
+    let start = boundary.as_ref().map(|change| change.index + 1).unwrap_or(0);
+    let mut output = Vec::with_capacity(hashers.len() + 2);
+    let mut domains = BTreeMap::new();
+    // reason: each hasher has one key column.
+    for (key, hasher) in keys.into_iter().zip(hashers) {
+        if hasher.ends_with_key() {
+            let domain = key
+                .finish(start, &mut charge)
+                .and_then(Shape::column)
+                .map_err(error::external("storage alignment"))?;
+            output.push(Arc::clone(domain.field()));
+            let _ = domains.insert(domain.field().name().clone(), domain);
+        } else {
+            let length = i32::try_from(hasher.len_excluding_key())
+                .expect("a hasher's digest length fits in i32");
+            output.push(Arc::new(Field::new(key.name, DataType::FixedSizeBinary(length), false)));
+        }
+    }
+    output.push(Arc::new(Field::new("block", DataType::UInt32, false)));
+    let domain = value
+        .finish(start, &mut charge)
+        .and_then(Shape::column)
+        .map_err(error::external("storage alignment"))?;
+    output.push(Arc::new(domain.field().as_ref().clone().with_nullable(true)));
+    let _ = domains.insert(String::from("value"), domain);
+    let aligned = Aligned::new(Arc::new(Schema::new(output)), domains, boundary);
     if let Some(requested) = check_blocks
         && !requested.is_empty()
     {
-        aligned.require(
-            *requested.start(),
-            name,
-            message_blocks,
-            eligible.into_iter(),
-            &mut charge,
-        )?;
+        aligned.require(*requested.start(), name, message_blocks, eligible.iter())?;
     }
     if let Some(statement) = statement {
-        for domain in aligned.domains.values() {
-            statement.retain_field(domain.field_with_owner().1);
+        for column in aligned.domains.values() {
+            statement.retain_field(column.field_with_owner().1);
         }
     }
     Ok(aligned)
-}
-
-struct Window {
-    fields: SchemaRef,
-    domains: BTreeMap<String, Domain>,
 }
 
 /// A scalar call supplies its block only after the result has been typed.
@@ -157,144 +178,205 @@ struct Boundary {
 enum WindowFailure {
     KeyArity(String),
     Hasher { column: String, position: usize },
-    Types { column: String, types: Vec<Declaration>, used: Vec<Vec<String>> },
+    Types { column: String, difference: Box<Disagreement> },
 }
 
-fn try_align_window(
-    window: &[&Arc<storage::Declaration>],
+fn extend<'tree>(
+    index: usize,
+    declared: &'tree storage::Declaration,
+    hashers: &[frame_decode::storage::StorageHasher],
+    keys: &mut [Fold<'tree>],
+    value: &mut Fold<'tree>,
     projection: &Projection,
     charge: &mut Charge,
-) -> Result<core::result::Result<Window, WindowFailure>> {
-    let latest = window.last().expect("a window has at least one declaration");
-    let latest_hashers = latest.hashers();
-    let latest_keys = latest_hashers.len();
-    let max_keys = window.iter().map(|declared| declared.hasher_count()).max().unwrap_or(0);
-    if window.iter().any(|declared| declared.hasher_count() != latest_keys)
-        && let Some(column) =
-            (0..max_keys).map(|index| format!("key_{index}")).find(|column| projection.uses(column))
+) -> Result<Option<WindowFailure>> {
+    let count = declared.hasher_count();
+    if count != hashers.len()
+        && let Some(column) = (0..count.max(hashers.len()))
+            .map(|position| format!("key_{position}"))
+            .find(|column| projection.uses(column))
     {
-        return Ok(Err(WindowFailure::KeyArity(column)));
+        return Ok(Some(WindowFailure::KeyArity(column)));
     }
-
-    let mut output: Vec<FieldRef> = Vec::with_capacity(latest_keys + 2);
-    let mut domains = BTreeMap::new();
-
-    for (position, &hasher) in latest_hashers.iter().enumerate() {
-        let key = align_key_column(window, latest, position, hasher, projection, charge)?;
-        let KeyColumn { field, domain } = match key {
-            Ok(aligned) => aligned,
-            Err(failure) => return Ok(Err(failure)),
-        };
-        if let Some((col_name, domain)) = domain {
-            let _ = domains.insert(col_name, domain);
+    let mut declared_hashers = declared.storage().hashers();
+    // reason: each hasher has one key column.
+    for (position, (key, &hasher)) in keys.iter_mut().zip(hashers).enumerate() {
+        let candidate = declared_hashers.next();
+        let used = projection.uses(&key.name);
+        if key.definition.is_some() && !used {
+            continue;
         }
-        output.push(field);
-    }
-
-    output.push(Arc::new(Field::new("block", DataType::UInt32, false)));
-
-    let value = align_value_column(window, latest, projection, charge)?;
-    let (value_field, value_domain) = match value {
-        Ok(aligned) => aligned,
-        Err(failure) => return Ok(Err(failure)),
-    };
-    output.push(value_field);
-    let _ = domains.insert(String::from("value"), value_domain);
-
-    Ok(Ok(Window { fields: Arc::new(Schema::new(output)), domains }))
-}
-
-struct KeyColumn {
-    field: FieldRef,
-    domain: Option<(String, Domain)>,
-}
-
-fn align_key_column(
-    window: &[&Arc<storage::Declaration>],
-    latest: &Arc<storage::Declaration>,
-    position: usize,
-    hasher: frame_decode::storage::StorageHasher,
-    projection: &Projection,
-    charge: &mut Charge,
-) -> Result<core::result::Result<KeyColumn, WindowFailure>> {
-    let col_name = format!("key_{position}");
-    let used = projection.uses(&col_name);
-    if used && window.iter().any(|declared| declared.hashers().get(position) != Some(&hasher)) {
-        return Ok(Err(WindowFailure::Hasher { column: col_name, position }));
-    }
-    let participants: &[&Arc<storage::Declaration>] =
-        if used { window } else { core::slice::from_ref(&latest) };
-    let any_opaque = participants.iter().any(|declared| {
-        declared.hashers().get(position).is_some_and(|candidate| !candidate.ends_with_key())
-    });
-    if any_opaque {
-        let length = i32::try_from(hasher.len_excluding_key())
-            .expect("a hasher's digest length fits in i32");
-        let field = Field::new(&col_name, DataType::FixedSizeBinary(length), false);
-        return Ok(Ok(KeyColumn { field: Arc::new(field), domain: None }));
-    }
-    let paths = if used { projection.paths(&col_name) } else { Vec::new() };
-    let mut types = Vec::with_capacity(participants.len());
-    for declared in participants {
-        let Some(key_tree) = declared.storage().keys.get(position) else {
-            return Ok(Err(WindowFailure::KeyArity(col_name)));
-        };
-        let binding = declared.binding(key_tree)?;
-        types.push(
-            Declaration::bound(&col_name, &binding, charge)
-                .map_err(error::external("storage declaration"))?,
-        );
-    }
-    let domain = match Domain::new_projected_charged(&types, &paths, charge) {
-        Ok(domain) => domain,
-        Err(error) if error.is_incompatible() => {
-            return Ok(Err(WindowFailure::Types { column: col_name, types, used: paths }));
+        if used && candidate != Some(hasher) {
+            return Ok(Some(WindowFailure::Hasher { column: key.name.clone(), position }));
         }
-        Err(error) => return Err(error::external("storage alignment")(error)),
-    };
-    let field = Arc::new(domain.field().as_ref().clone());
-    Ok(Ok(KeyColumn { field, domain: Some((col_name, domain)) }))
+        if hasher.ends_with_key() {
+            let tree = declared.storage().keys.get(position).expect("each hasher has a key");
+            if let Some(failure) = key.include(index, declared, tree, charge)? {
+                return Ok(Some(failure));
+            }
+        }
+    }
+    if value.definition.is_some() && !projection.uses("value") {
+        return Ok(None);
+    }
+    value.include(index, declared, &declared.storage().value, charge)
 }
 
-fn align_value_column(
-    window: &[&Arc<storage::Declaration>],
-    latest: &Arc<storage::Declaration>,
-    projection: &Projection,
-    charge: &mut Charge,
-) -> Result<core::result::Result<(FieldRef, Domain), WindowFailure>> {
-    let value_used = projection.uses("value");
-    let value_paths = if value_used { projection.paths("value") } else { Vec::new() };
-    let participants: &[&Arc<storage::Declaration>] =
-        if value_used { window } else { core::slice::from_ref(&latest) };
-    let mut value_types = Vec::with_capacity(participants.len());
-    for declared in participants {
-        let binding = declared.binding(&declared.storage().value)?;
-        value_types.push(
-            Declaration::bound_reserved("value", &binding, charge)
-                .map_err(error::external("storage declaration"))?,
-        );
-    }
-    let value_domain = match Domain::new_projected_charged(&value_types, &value_paths, charge) {
-        Ok(domain) => domain,
-        Err(error) if error.is_incompatible() => {
-            return Ok(Err(WindowFailure::Types {
-                column: String::from("value"),
-                types: value_types,
-                used: value_paths,
-            }));
-        }
-        Err(error) => return Err(error::external("storage alignment")(error)),
-    };
-    let value_field = Arc::new(value_domain.field().as_ref().clone().with_nullable(true));
-    Ok(Ok((value_field, value_domain)))
+/// A column is checked newest first, but its field order and enum tags are chronological.
+pub(crate) struct Fold<'tree> {
+    name: String,
+    paths: Vec<Vec<String>>,
+    reserved: bool,
+    definition: Option<&'tree Arc<Definition>>,
+    runs: Vec<(usize, Binding<'tree>)>,
+    shape: Option<Shape>,
 }
+
+impl<'tree> Fold<'tree> {
+    pub(crate) fn new(name: String, paths: Vec<Vec<String>>) -> Self {
+        Self { name, paths, reserved: false, definition: None, runs: Vec::new(), shape: None }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        index: usize,
+        definition: &'tree Arc<Definition>,
+        binding: &Binding<'tree>,
+        charge: &mut Charge,
+    ) -> Result<Option<Disagreement>, AlignmentError> {
+        if let (Some(previous), Some((_, last))) = (self.definition, self.runs.last())
+            && Arc::ptr_eq(previous, definition)
+            && last.outer.map(|outer| outer.map(Arc::as_ptr))
+                == binding.outer.map(|outer| outer.map(Arc::as_ptr))
+        {
+            return Ok(None);
+        }
+        self.definition = Some(definition);
+        charge.reserve(&mut self.runs, 1)?;
+        self.runs.push((index, *binding));
+        let next = self.projected(binding, charge)?;
+        self.shape = Some(match self.shape.take() {
+            Some(shape) => match shape.merge(next) {
+                Ok(merged) => merged,
+                Err(error) if error.is_incompatible() => {
+                    return self.disagreement(charge).map(Some);
+                }
+                Err(error) => return Err(error),
+            },
+            None => next,
+        });
+        Ok(None)
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        start: usize,
+        charge: &mut Charge,
+    ) -> Result<Shape, AlignmentError> {
+        if self.runs.len() == 1 {
+            return Ok(self.shape.expect("one declaration aligns with itself"));
+        }
+        drop(self.shape.take());
+        let mut runs = self.runs.iter().rev().filter(|(index, _)| *index >= start);
+        let (_, first) = runs.next().expect("the newest declaration participates");
+        let mut shape = self.projected(first, charge)?;
+        for (_, next) in runs {
+            shape = shape.merge(self.projected(next, charge)?)?;
+        }
+        Ok(shape)
+    }
+
+    fn value(paths: Vec<Vec<String>>) -> Self {
+        let mut value = Self::new(String::from("value"), paths);
+        value.reserved = true;
+        value
+    }
+
+    fn include(
+        &mut self,
+        index: usize,
+        declared: &'tree storage::Declaration,
+        tree: &'tree Tree,
+        charge: &mut Charge,
+    ) -> Result<Option<WindowFailure>> {
+        let binding = declared.binding(tree)?;
+        let change = self
+            .push(index, declared.resolved.definition(), &binding, charge)
+            .map_err(error::external("storage declaration"))?;
+        Ok(change.map(|difference| WindowFailure::Types {
+            column: self.name.clone(),
+            difference: Box::new(difference),
+        }))
+    }
+
+    fn read(&self, binding: &Binding<'_>, charge: &mut Charge) -> Result<Shape, AlignmentError> {
+        if self.reserved {
+            Shape::bound_reserved(&self.name, binding, charge)
+        } else {
+            Shape::bound(&self.name, binding, charge)
+        }
+    }
+
+    fn projected(
+        &self,
+        binding: &Binding<'_>,
+        charge: &mut Charge,
+    ) -> Result<Shape, AlignmentError> {
+        self.read(binding, charge)?.project(&self.paths)
+    }
+
+    /// Only the oldest declaration can disagree with a member of the compatible suffix.
+    fn disagreement(&self, charge: &mut Charge) -> Result<Disagreement, AlignmentError> {
+        let mut runs = self.runs.iter().rev();
+        let &(before, first) = runs.next().expect("a failed merge has two declarations");
+        let mut shape = self.projected(&first, charge)?;
+        let mut after = before + 1;
+        for &(last, next) in runs {
+            let projected = self.projected(&next, charge)?;
+            match shape.merge(projected) {
+                Ok(merged) => shape = merged,
+                Err(error) if error.is_incompatible() => {
+                    let member = member_path(error, &self.paths);
+                    let (left, right) = Shape::describe_pair(
+                        &self.read(&first, charge)?,
+                        &self.read(&next, charge)?,
+                        &member,
+                        charge,
+                    )?;
+                    return Ok(Disagreement { before, after, member, left, right });
+                }
+                Err(error) => return Err(error),
+            }
+            after = last + 1;
+        }
+        unreachable!("compatibility is independent of declaration order")
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Disagreement {
+    pub before: usize,
+    pub after: usize,
+    pub member: Vec<String>,
+    pub left: String,
+    pub right: String,
+}
+
+const _: () = assert!(
+    size_of::<Disagreement>()
+        == 2 * size_of::<usize>() + size_of::<Vec<String>>() + 2 * size_of::<String>(),
+    "a disagreement holds two positions, a member path and two descriptions",
+);
 
 fn format_failure(
     name: &TableReference,
     blocks: &RangeInclusive<u32>,
     window: &[&Arc<storage::Declaration>],
     failure: &WindowFailure,
-    charge: &mut Charge,
 ) -> Result<DataFusionError> {
     match failure {
         WindowFailure::KeyArity(column) => {
@@ -305,30 +387,17 @@ fn format_failure(
                 format!("{:?}", declared.hashers().get(*position))
             })
         }
-        WindowFailure::Types { column, types, used } => {
-            let Some(Disagreement { before, after, member: path }) =
-                disagreement(types, used, charge)?
-            else {
-                return Ok(DataFusionError::Plan(format!(
-                    "the declarations of {name}.{column} do not align"
-                )));
-            };
-            let earlier = window.get(before).expect("the index names a declaration");
-            let later = window.get(after).expect("the index names a declaration");
-            let (before_name, after_name) = Declaration::describe_pair(
-                types.get(before).expect("the index names a declaration"),
-                types.get(after).expect("the index names a declaration"),
-                &path,
-                charge,
-            )
-            .map_err(error::external("storage alignment"))?;
+        WindowFailure::Types { column, difference } => {
+            let Disagreement { before, after, member, left, right } = difference.as_ref();
+            let earlier = window.first().expect("the first declaration failed to align");
+            let later = window.get(after - before).expect("the index names a declaration");
             Ok(changed(
                 &format!("{name}.{column}"),
-                &path,
+                member,
                 Some(blocks),
                 later.first,
-                (earlier.spec()?, before_name),
-                (later.spec()?, after_name),
+                (earlier.spec()?, left.clone()),
+                (later.spec()?, right.clone()),
             ))
         }
     }
@@ -709,48 +778,6 @@ impl BodyField {
     }
 }
 
-pub(crate) struct Disagreement {
-    pub before: usize,
-    pub after: usize,
-    pub member: Vec<String>,
-}
-
-/// The first new declaration that fails with the other declarations used by the statement.
-pub(crate) fn disagreement(
-    types: &[Declaration],
-    paths: &[Vec<String>],
-    charge: &mut Charge,
-) -> Result<Option<Disagreement>> {
-    for after in 1..types.len() {
-        let Some(prefix) = types.get(..=after) else { break };
-        let Some((later, previous)) = prefix.split_last() else { break };
-        let member = match Domain::new_projected_charged(prefix, paths, charge) {
-            Ok(_) => continue,
-            Err(error) if error.is_incompatible() => error,
-            Err(error) => return Err(error::external("declarations")(error)),
-        };
-        for (before, earlier) in previous.iter().enumerate().rev() {
-            match Domain::compare_projected(earlier, later, paths, charge) {
-                Ok(()) => {}
-                Err(error) if error.is_incompatible() => {
-                    return Ok(Some(Disagreement {
-                        before,
-                        after,
-                        member: member_path(error, paths),
-                    }));
-                }
-                Err(error) => return Err(error::external("declarations")(error)),
-            }
-        }
-        return Ok(Some(Disagreement {
-            before: after - 1,
-            after,
-            member: member_path(member, paths),
-        }));
-    }
-    Ok(None)
-}
-
 pub(crate) fn member_path(error: AlignmentError, paths: &[Vec<String>]) -> Vec<String> {
     if let AlignmentError::IncompatibleMember(path) = error {
         path.split('.').map(String::from).collect()
@@ -808,4 +835,86 @@ fn refuse<F: Fn(&storage::Declaration) -> String>(
         ));
     }
     Ok(DataFusionError::Plan(format!("the declarations of {name}.{path} do not align")))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::UInt32Array;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use parity_scale_codec::{Compact, Encode as _};
+    use scale_info::TypeDefPrimitive;
+    use shukuzo_core::schema::declaration::Wire;
+    use shukuzo_test_support::runtime;
+
+    use super::*;
+    use crate::history::tests::runtimes;
+
+    #[test]
+    fn repeated_definitions_preserve_field_order() {
+        let declarations = ["amount", "flag", "index"].map(|name| {
+            let field = Tree::Option(Box::new(Tree::Bytes(None)));
+            let root = Tree::Record(vec![(Some(String::from(name)), field)]);
+            Arc::new(Definition::Outer(Arc::new(Wire { root, definitions: Vec::new() })))
+        });
+        let mut charge = Charge::default();
+        let mut fold = Fold::value(Vec::new());
+        for (index, slot) in [0, 0, 1, 2, 2].into_iter().enumerate().rev() {
+            let definition = &declarations[slot];
+            let Definition::Outer(wire) = definition.as_ref() else { unreachable!() };
+            let change = fold.push(index, definition, &wire.as_ref().into(), &mut charge).unwrap();
+            assert!(change.is_none());
+        }
+        assert_eq!(fold.runs.len(), declarations.len());
+        let column = fold.finish(0, &mut charge).unwrap().column().unwrap();
+        let DataType::Struct(fields) = column.field().data_type() else { panic!("record") };
+        assert!(fields.iter().map(|field| field.name().as_str()).eq(["index", "amount", "flag"]));
+        assert!(fields.iter().all(|field| matches!(field.data_type(), DataType::Struct(_))));
+    }
+
+    #[test]
+    fn point_alignment_holds_no_programs() {
+        let metadata = runtime::storage_metadata(
+            ("Ledger", 7),
+            "Ledger",
+            "Value",
+            frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+        );
+        let code = runtime::metadata_code(1, 1, metadata);
+        let state = BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code)]);
+        let (_directory, store, _, _, _) =
+            runtimes::setup(&[state], serde_json::json!({}), serde_json::json!({}), 0);
+        let head = store.authority_set().head().unwrap().clone();
+        let tables = Arc::new(crate::tables::Tables::new(&store.read_view(), head));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let input = shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 };
+        let statement = Statement::capture(&tables, &pool, &[input]);
+        let name = TableReference::partial("Ledger", "Value");
+        let history = statement.storage_declarations(&name, 0).unwrap();
+        let (_, own) = history.point(&name, 0, &mut Charge::default()).unwrap();
+        let binding = own.binding(&own.storage().value).unwrap();
+        let before = pool.reserved();
+        let column =
+            Shape::bound_reserved("value", &binding, &mut column_charge(Some(&statement)).unwrap())
+                .unwrap()
+                .column()
+                .unwrap();
+        let held = pool.reserved() - before;
+        drop(column);
+        let chain = vec![own; 32];
+        let aligned = storage::point_shape(Some(&statement), &name, &chain, 0).unwrap();
+        assert_eq!(pool.reserved() - before, held);
+        drop(aligned);
+    }
+
+    #[test]
+    fn shape_encodes_native_literals() {
+        let tree = Tree::Compact(Box::new(Tree::Primitive(TypeDefPrimitive::U32)));
+        let mut charge = Charge::default();
+        let shape = Shape::bound("key", &(&tree).into(), &mut charge).unwrap();
+        let values = UInt32Array::from(vec![64]);
+        assert_eq!(
+            shape.native_literal(&values, 0, None, &mut charge).unwrap(),
+            Some(Compact(64_u32).encode())
+        );
+    }
 }

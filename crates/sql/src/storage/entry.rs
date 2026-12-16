@@ -142,13 +142,7 @@ impl Reader<'_> {
                 )));
             }
             let Some(declared) = self.history.at(self.name, block, work)? else { continue };
-            self.columns.require(
-                block,
-                self.name,
-                &(0..=head),
-                self.history.declarations(),
-                work,
-            )?;
+            self.columns.require(block, self.name, &(0..=head), self.history.declarations())?;
             requests.push(Request { index, block, declared });
         }
         requests.sort_unstable_by_key(|row| row.declared.first);

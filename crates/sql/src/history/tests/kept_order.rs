@@ -8,7 +8,6 @@ use datafusion::prelude::SessionContext;
 use serde_json::json;
 use shukuzo_core::merkle::Entry;
 
-use crate::block;
 use crate::history::tests::{self, runtimes};
 
 #[tokio::test]
@@ -325,7 +324,7 @@ async fn offsets_over_blocks_match_sorted_slices() {
         );
     }
     let session = tests::session(&store, 64 << 20).await;
-    let table = block::table(&tests::prepared(&store, &session.tables().head), 0..=5).unwrap();
+    let table = tests::blocks::table(&session, 0..=5).unwrap();
     let context = tests::context(&session);
     let _ = context.register_table("t", Arc::new(table)).unwrap();
     ordered_offsets(&context, "t", ["block", "hash"]).await;

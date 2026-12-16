@@ -4118,7 +4118,7 @@ async fn every_operation_is_measured() {
     let mut prepared = node::alive(
         "the metered prepared statement is created",
         &mut nodes,
-        client.prepare("SELECT $1".into(), None),
+        client.prepare("SELECT $1 = 'value'".into(), None),
     )
     .await
     .unwrap();

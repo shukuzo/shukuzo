@@ -187,7 +187,7 @@ const NOT_DISTINCT: &str = "IS NOT DISTINCT FROM";
 
 pub(crate) fn expressions(
     statement: &mut ast::Statement,
-    state: &datafusion::execution::SessionState,
+    bindings: &mut crate::call::Bindings<'_>,
 ) -> Result<Option<(String, String)>> {
     let visited = ast::visit_expressions_mut(statement, |expr| {
         plannable(expr);
@@ -211,18 +211,33 @@ pub(crate) fn expressions(
         } else {
             expr
         };
-        if let ast::Expr::Function(function) = call
-            && let [owner, member] = function.name.0.as_slice()
+        let ast::Expr::Function(function) = call else {
+            return core::ops::ControlFlow::Continue(());
+        };
+        if let [part] = function.name.0.as_slice() {
+            if let Some(ident) = part.as_ident()
+                && ident.value.contains('.')
+                && let Err(error) = bindings.get(&ident.value)
+            {
+                return core::ops::ControlFlow::Break(Err(error));
+            }
+            return core::ops::ControlFlow::Continue(());
+        }
+        let udf = match bindings.get(&format!("{}", function.name)) {
+            Ok(udf) => udf,
+            Err(error) => return core::ops::ControlFlow::Break(Err(error)),
+        };
+        if let [owner, member] = function.name.0.as_slice()
             && let (Some(owner), Some(member)) = (owner.as_ident(), member.as_ident())
         {
-            let Some(udf) = state.scalar_functions().get(&format!("{}", function.name)) else {
+            let Some(udf) = udf else {
                 return core::ops::ControlFlow::Break(Ok(Some((
                     owner.value.clone(),
                     member.value.clone(),
                 ))));
             };
             if let ast::FunctionArguments::List(list) = &mut function.args
-                && let Err(error) = coordinate(udf, &mut list.args)
+                && let Err(error) = coordinate(&udf, &mut list.args)
             {
                 return core::ops::ControlFlow::Break(Err(error));
             }

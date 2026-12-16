@@ -40,6 +40,17 @@ mod stream;
 
 const DAY: u64 = 86_400_000;
 
+pub(crate) fn table(
+    session: &Session,
+    blocks: RangeInclusive<u32>,
+) -> datafusion::common::Result<datafusion::catalog::view::ViewTable> {
+    let view = session.tables().store.read_view();
+    let source = view
+        .blocks(&session.tables().head, blocks.clone(), None)
+        .map_err(crate::error::external("blocks"))?;
+    block::table(view, Arc::new(source), blocks)
+}
+
 /// `result` failed with the store error of `kind` that `expected` accepts.
 fn refused<T>(
     result: datafusion::common::Result<T>,
@@ -71,7 +82,7 @@ async fn preserve_captured_values() {
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
     let initial = tests::session(&store, 64 << 20).await;
-    let genesis = block::table(&tests::prepared(&store, &initial.tables().head), 0..=0).unwrap();
+    let genesis = table(&initial, 0..=0).unwrap();
     assert_eq!(tests::close(&store), Some(0..=0));
     for point in 1..3 {
         runtimes::append(
@@ -83,7 +94,7 @@ async fn preserve_captured_values() {
         );
     }
     let session = tests::session(&store, 64 << 20).await;
-    let blocks = block::table(&tests::prepared(&store, &session.tables().head), 0..=2).unwrap();
+    let blocks = table(&session, 0..=2).unwrap();
     let schema = blocks.schema();
     let context = tests::context(&session);
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
@@ -172,16 +183,12 @@ async fn preserve_captured_values() {
         2
     );
     assert_eq!(tests::count(&context, "SELECT count(*) FROM genesis").await, 1);
-    refused(
-        block::table(&tests::prepared(&store, &session.tables().head), 0..=3),
-        ErrorKind::Unavailable,
-        |error| matches!(error, shukuzo_store::StoreError::MissingHistory { block: 3 }),
-    );
-    refused(
-        block::table(&tests::prepared(&store, &session.tables().head), RangeInclusive::new(2, 1)),
-        ErrorKind::Request,
-        |error| matches!(error, shukuzo_store::StoreError::InvalidRange),
-    );
+    refused(table(&session, 0..=3), ErrorKind::Unavailable, |error| {
+        matches!(error, shukuzo_store::StoreError::MissingHistory { block: 3 })
+    });
+    refused(table(&session, RangeInclusive::new(2, 1)), ErrorKind::Request, |error| {
+        matches!(error, shukuzo_store::StoreError::InvalidRange)
+    });
     drop(initial);
     drop(session);
     drop(store);
@@ -212,7 +219,7 @@ async fn block_columns_are_lazy() {
     ] {
         let _ = tests::rows(&mut session, sql).await;
     }
-    let blocks = block::table(&tests::prepared(&store, &session.tables().head), 0..=1).unwrap();
+    let blocks = table(&session, 0..=1).unwrap();
     let context = tests::context(&session);
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
     for sql in [
@@ -523,11 +530,9 @@ async fn preserve_closed_bodies() {
             runtimes::collect(&context, "SELECT block, hash FROM blocks ORDER BY block").await,
             rows
         );
-        refused(
-            block::table(&tests::prepared(&store, &session.tables().head), 1..=4091),
-            ErrorKind::Unavailable,
-            |error| matches!(error, shukuzo_store::StoreError::MissingHeader { block: 1 }),
-        );
+        refused(table(&session, 1..=4091), ErrorKind::Unavailable, |error| {
+            matches!(error, shukuzo_store::StoreError::MissingHeader { block: 1 })
+        });
     }
 }
 
@@ -1132,7 +1137,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
 }
 
 fn proof_at(statement: &crate::tables::Statement, block: u32) -> Option<Vec<u8>> {
-    let rows = statement.preparation().unwrap().blocks().unwrap();
+    let rows = statement.captured().blocks();
     let mut headers = rows.headers(
         block..=block,
         Direction::Forward,
@@ -1621,8 +1626,7 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
 }
 
 fn register(context: &SessionContext, session: &Session, name: &str, blocks: RangeInclusive<u32>) {
-    let prepared = tests::prepared(&session.tables().store, &session.tables().head);
-    let table = block::table(&prepared, blocks).unwrap();
+    let table = table(session, blocks).unwrap();
     let _ = context.register_table(name, Arc::new(table)).unwrap();
 }
 

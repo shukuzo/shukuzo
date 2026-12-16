@@ -512,13 +512,7 @@ async fn sql_relations_use_configured_batch_size() {
         *session.state_mut().config_mut() = config;
         let last = session.tables().head.header().number;
         let tables: Vec<(Arc<dyn TableProvider>, usize)> = vec![
-            (
-                Arc::new(
-                    block::table(&tests::prepared(&store, &session.tables().head), 0..=last)
-                        .unwrap(),
-                ),
-                1,
-            ),
+            (Arc::new(tests::blocks::table(&session, 0..=last).unwrap()), 1),
             (Arc::new(inventory(session.tables()).unwrap()), 1),
         ];
         let mut actual = Vec::new();

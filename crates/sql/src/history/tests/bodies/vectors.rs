@@ -113,6 +113,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().value(0), 4094);
         let ss58 = shukuzo_core::ss58::Format::bind(42);
         let encoded_events = event_decl
+            .native()
             .native_literal(batches[0].column(1).as_ref(), 0, ss58, &mut charge)
             .unwrap()
             .unwrap();
@@ -192,6 +193,7 @@ fn check_extrinsics(
         );
         if let Some(signature) = decoded.signature_payload() {
             let address = address_decl
+                .native()
                 .native_literal(addresses.as_ref(), row, ss58, charge)
                 .unwrap()
                 .unwrap();
@@ -204,6 +206,7 @@ fn check_extrinsics(
             assert_eq!(tags.value(row), version.to_string());
             let field = extensions.column_by_name(&version.to_string()).unwrap();
             let encoded = version_decls[&version]
+                .native()
                 .native_literal(field.as_ref(), row, ss58, charge)
                 .unwrap()
                 .unwrap();

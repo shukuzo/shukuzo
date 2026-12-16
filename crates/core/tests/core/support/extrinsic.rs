@@ -214,11 +214,13 @@ impl Body {
             let sig = value.column_by_name("signature").unwrap();
             payload.extend(
                 self.address_decl
+                    .native()
                     .native_literal(addr.as_ref(), row, ss58, &mut charge)?
                     .expect("signed address encodes"),
             );
             payload.extend(
                 self.signature_decl
+                    .native()
                     .native_literal(sig.as_ref(), row, ss58, &mut charge)?
                     .expect("signed signature encodes"),
             );
@@ -228,13 +230,15 @@ impl Body {
             let member = ext.column_by_name(&version.to_string()).unwrap();
             let decl = &self.extension_decls[&version];
             payload.extend(
-                decl.native_literal(member.as_ref(), row, ss58, &mut charge)?
+                decl.native()
+                    .native_literal(member.as_ref(), row, ss58, &mut charge)?
                     .expect("extension encodes"),
             );
         }
         let call = value.column_by_name("call").unwrap();
         payload.extend(
             self.call_decl
+                .native()
                 .native_literal(call.as_ref(), row, ss58, &mut charge)?
                 .expect("call encodes"),
         );

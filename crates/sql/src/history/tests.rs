@@ -198,7 +198,13 @@ fn prepared(
     head: &shukuzo_store::finality::Finalized,
 ) -> Arc<crate::preparation::Preparation> {
     Arc::new(
-        crate::preparation::Preparation::new(store, head, 0..=head.header().number, None).unwrap(),
+        crate::preparation::Preparation::within(
+            store.read_view(),
+            head,
+            0..=head.header().number,
+            None,
+        )
+        .unwrap(),
     )
 }
 

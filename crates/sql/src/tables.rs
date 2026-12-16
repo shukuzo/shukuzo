@@ -68,7 +68,7 @@ pub(crate) struct HeadCode {
     pub pallets: Vec<(String, Vec<String>)>,
 }
 
-/// One statement's captures: the code history its typed providers share and the imported history
+/// One statement's captures: the code history of `runtimes` and the imported history
 /// its relations read. Its providers hold what they read, so dropping it after status is read
 /// releases what remains.
 pub(crate) struct Statement {
@@ -157,13 +157,20 @@ pub(crate) struct CatalogScan {
     schema: SchemaRef,
 }
 
+#[derive(Clone)]
+struct Point {
+    block: Option<u32>,
+    own: Arc<storage::Declaration>,
+    aligned: Arc<storage::Aligned>,
+}
+
 enum ScanKind {
     Fixed(Fixed),
     Blocks { upper: Option<u32> },
     Events { upper: Option<u32> },
     Calls { upper: Option<u32> },
     Extrinsics { upper: Option<u32> },
-    Point { block: Option<u32>, constraints: Option<Constraints>, cached: bool },
+    Point { source: Option<Point>, constraints: Option<Constraints> },
     Changes { upper: Option<u32> },
     Lookup { function: &'static str, value: ScalarValue, blocks: RangeInclusive<u32> },
 }
@@ -178,8 +185,10 @@ impl fmt::Debug for ScanKind {
             Self::Extrinsics { upper } => {
                 f.debug_struct("Extrinsics").field("upper", upper).finish()
             }
-            Self::Point { block, cached, constraints: _ } => {
-                f.debug_struct("Point").field("block", block).field("cached", cached).finish()
+            Self::Point { source, constraints: _ } => {
+                let block = source.as_ref().and_then(|source| source.block);
+                let cached = source.is_none();
+                f.debug_struct("Point").field("block", &block).field("cached", &cached).finish()
             }
             Self::Changes { upper } => f.debug_struct("Changes").field("upper", upper).finish(),
             Self::Lookup { function, value: _, blocks } => f
@@ -212,7 +221,7 @@ impl CatalogScan {
 
 impl TableProvider for CatalogScan {
     fn constraints(&self) -> Option<&Constraints> {
-        let ScanKind::Point { constraints, block: _, cached: _ } = &self.kind else { return None };
+        let ScanKind::Point { constraints, source: _ } = &self.kind else { return None };
         constraints.as_ref()
     }
 
@@ -554,16 +563,18 @@ impl PalletSchema {
             let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
             return Ok(Some(table));
         }
-        let fields = point_fields(None, &entry, &chain, head)?;
+        let aligned = storage::point_shape(None, &entry, &chain, head)?;
+        let fields = block::time::fields(&table::views(&aligned.fields()));
         let constraints = point_constraints(&own);
         let uncached: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
-            ScanKind::Point { block: None, constraints: constraints.clone(), cached: false },
+            ScanKind::Point {
+                source: Some(Point { block: None, own, aligned }),
+                constraints: constraints.clone(),
+            },
             Arc::clone(&fields),
         ));
-        let cached: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
-            ScanKind::Point { block: None, constraints, cached: true },
-            fields,
-        ));
+        let cached: Arc<dyn TableProvider> =
+            Arc::new(CatalogScan::new(ScanKind::Point { source: None, constraints }, fields));
         let _ = self.fields.lock().entry(String::from(name)).or_insert(cached);
         Ok(Some(uncached))
     }
@@ -679,10 +690,14 @@ impl Statement {
                 block::time::fields(&table::views(&fields)),
             )));
         }
-        let fields = point_fields(Some(self), name, &chain, block)?;
+        let aligned = storage::point_shape(Some(self), name, &chain, block)?;
+        let fields = block::time::fields(&table::views(&aligned.fields()));
         let constraints = point_constraints(&own);
         Ok(Arc::new(CatalogScan::new(
-            ScanKind::Point { block: Some(block), constraints, cached: false },
+            ScanKind::Point {
+                source: Some(Point { block: Some(block), own, aligned }),
+                constraints,
+            },
             fields,
         )))
     }
@@ -741,25 +756,21 @@ impl Statement {
         self.fields.lock().clone()
     }
 
-    /// The statement's code capture, made by its first typed provider.
+    /// The code capture shared by the statement's scans of `runtimes`.
     pub(crate) fn preparation(&self) -> Result<Arc<Preparation>> {
         if let Some(preparation) = self.preparation.get() {
             return Ok(Arc::clone(preparation));
         }
-        let (query, blocks) = match self.captured.get() {
-            Some(history) => {
-                let blocks = history.blocks();
-                (blocks.budget().cloned(), Some(blocks))
-            }
-            None => (Some(history::query(&self.pool)?), None),
+        let query = match self.captured.get() {
+            Some(history) => history.blocks().budget().cloned(),
+            None => Some(history::query(&self.pool)?),
         };
         let prepared = Arc::new(
             Preparation::within(
                 self.view.clone(),
                 &self.tables.head,
                 0..=self.tables.head.header().number,
-                query,
-                blocks,
+                query.as_ref(),
             )
             .map_err(error::external("tables"))?,
         );
@@ -790,9 +801,6 @@ impl Statement {
             .view
             .history_with_lookups(&self.tables.head, inputs, lookups, Some(&budget))
             .map_err(error::external("tables"))?;
-        if let Some(preparation) = self.preparation.get() {
-            preparation.use_history_blocks(capture.blocks());
-        }
         let _ = self.captured.get_or_init(|| Arc::new(capture));
         Ok(())
     }
@@ -1081,7 +1089,7 @@ struct PlannedExtrinsics {
 
 struct PlannedPoint {
     block: u32,
-    chain: Vec<Arc<storage::Declaration>>,
+    aligned: Arc<storage::Aligned>,
     own: Arc<storage::Declaration>,
     lookup: storage::Lookup,
     writes: Option<RangeInclusive<u32>>,
@@ -1387,6 +1395,11 @@ fn plan_scan(
         TimeProjection::Omitted
     };
     let filters = ScanFilters { filters: &combined, times: times.as_ref(), projected_time };
+    if let ScanKind::Point { source: Some(point), constraints: _ } = &catalog_scan.kind
+        && point.block.is_none()
+    {
+        point.aligned.reserve(statement)?;
+    }
     if statement.declarations_only
         && !(matches!(catalog_scan.kind, ScanKind::Extrinsics { upper: _ })
             && envelope(&projection).is_some())
@@ -1398,11 +1411,6 @@ fn plan_scan(
                 statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
             let fields = storage::chain_shape(Some(statement), name, at, &chain)?.fields();
             return Ok(PlannedScan::Empty { schema: block::time::fields(&table::views(&fields)) });
-        }
-        if let ScanKind::Point { block, cached: false, constraints: _ } = &catalog_scan.kind {
-            let at = block.unwrap_or(last);
-            let mut charge = statement.declaration_charge()?;
-            let _ = statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
         }
         return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
     }
@@ -1437,8 +1445,8 @@ fn plan_scan(
             projection,
             collected,
         ),
-        ScanKind::Point { block, cached: _, constraints: _ } => {
-            plan_point_scan(statement, name, *block, &filters)
+        ScanKind::Point { source, constraints: _ } => {
+            plan_point_scan(statement, name, source.as_ref(), &filters)
         }
         ScanKind::Changes { upper } => {
             plan_changes_scan(statement, name, *upper, &filters, projection, collected)
@@ -1592,13 +1600,21 @@ fn plan_extrinsics_scan(
 fn plan_point_scan(
     statement: &Statement,
     name: &TableReference,
-    block: Option<u32>,
+    source: Option<&Point>,
     filters: &ScanFilters<'_>,
 ) -> Result<PlannedScan> {
     let last = statement.tables.head.header().number;
+    let Point { block, own, aligned } = match source {
+        Some(point) => point.clone(),
+        None => {
+            let mut charge = statement.declaration_charge()?;
+            let (chain, own) =
+                statement.storage_declarations(name, last)?.point(name, last, &mut charge)?;
+            let aligned = storage::point_shape(Some(statement), name, &chain, last)?;
+            Point { block: None, own, aligned }
+        }
+    };
     let at = block.unwrap_or(last);
-    let mut charge = statement.declaration_charge()?;
-    let (chain, own) = statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
     let keys = relation::key_equalities(filters.filters);
     let lookup = storage::lookup(statement, &own, &keys, storage::KeyScope::Exact)?;
     let writes = if filters.projected_time == TimeProjection::Included || filters.times.is_some() {
@@ -1621,7 +1637,7 @@ fn plan_point_scan(
     } else {
         None
     };
-    Ok(PlannedScan::Point(Box::new(PlannedPoint { block: at, chain, own, lookup, writes })))
+    Ok(PlannedScan::Point(Box::new(PlannedPoint { block: at, aligned, own, lookup, writes })))
 }
 
 fn plan_changes_scan(
@@ -1683,7 +1699,7 @@ fn build_provider(
             Arc::new(storage::table(
                 statement,
                 point.block,
-                &point.chain,
+                point.aligned,
                 &point.own,
                 point.lookup,
             )?)
@@ -1768,8 +1784,7 @@ fn build_blocks(
     if blocks.is_empty() {
         return Ok(Arc::new(EmptyTable::new(block::fields())));
     }
-    let prepared = statement.preparation()?;
-    let table = block::table(&prepared, blocks.clone())
+    let table = block::table(statement.view.clone(), statement.captured().blocks(), blocks.clone())
         .map_err(|failure| blocks_not_kept(statement, name, failure))?;
     Ok(Arc::new(status::table(
         statement,
@@ -1910,16 +1925,6 @@ fn point_constraints(declaration: &storage::Declaration) -> Option<Constraints> 
         return None;
     }
     Some(Constraints::new_unverified(vec![Constraint::PrimaryKey((0..keys).collect())]))
-}
-
-fn point_fields(
-    statement: Option<&Statement>,
-    name: &TableReference,
-    chain: &[Arc<storage::Declaration>],
-    block: u32,
-) -> Result<SchemaRef> {
-    let aligned = storage::point_shape(statement, name, chain, block)?;
-    Ok(block::time::fields(&table::views(&aligned.fields())))
 }
 
 /// The entries a relation over the runtime code reads.

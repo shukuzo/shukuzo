@@ -103,7 +103,6 @@ async fn block_limit_completes_with_bounded_batches() {
         );
     }
     let session = tests::session(&store, 64 << 20).await;
-    let prepared = tests::prepared(&store, &session.tables().head);
     let config = session.state().config().clone().with_batch_size(BATCH as usize);
     let batch_bytes = UInt32Array::from(vec![0_u32; config.batch_size()]).get_array_memory_size();
     // reason: the numbers read no header, so construction holds one batch; emission holds the
@@ -119,7 +118,7 @@ async fn block_limit_completes_with_bounded_batches() {
             .build(),
     );
     let _ = context
-        .register_table("blocks", Arc::new(block::table(&prepared, 1..=LAST).unwrap()))
+        .register_table("blocks", Arc::new(tests::blocks::table(&session, 1..=LAST).unwrap()))
         .unwrap();
     let rows =
         context.sql("SELECT block FROM blocks LIMIT 1").await.unwrap().collect().await.unwrap();
@@ -199,15 +198,9 @@ async fn header_scans_grow_per_batch_and_file() {
     let session = tests::session(&store, 64 << 20).await;
     let shared: Arc<dyn MemoryPool> = Arc::new(Pool::new(64 << 20));
     let head = &session.tables().head;
-    let prepared = Arc::new(
-        crate::preparation::Preparation::new(
-            &store,
-            head,
-            0..=head.header().number,
-            Some(crate::history::query(&shared).unwrap()),
-        )
-        .unwrap(),
-    );
+    let view = store.read_view();
+    let budget = crate::history::query(&shared).unwrap();
+    let source = view.blocks(head, scanned.clone(), Some(&budget)).unwrap();
     let context = SessionContext::new_with_state(
         SessionStateBuilder::new_from_existing(tests::context(&session).state())
             .with_config(session.state().config().clone().with_batch_size(32))
@@ -216,7 +209,7 @@ async fn header_scans_grow_per_batch_and_file() {
             )
             .build(),
     );
-    let blocks = block::table(&prepared, scanned).unwrap();
+    let blocks = block::table(view, Arc::new(source), scanned).unwrap();
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
     let batches =
         context.sql("SELECT block, hash FROM blocks").await.unwrap().collect().await.unwrap();

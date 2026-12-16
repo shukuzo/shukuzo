@@ -11,6 +11,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
 use datafusion::catalog::{CatalogProviderList, MemoryCatalogProviderList};
 use datafusion::common::metadata::ScalarAndMetadata;
+use datafusion::common::tree_node::TreeNode as _;
 use datafusion::common::{DataFusionError, ParamValues, TableReference};
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -147,19 +148,6 @@ pub(crate) struct Declaration {
     pub revision: u64,
 }
 
-impl Declaration {
-    fn bind(
-        &self,
-        state: &mut SessionState,
-        view: ReadView,
-        control: &Arc<StatementControl>,
-        executor: Option<Arc<Executor>>,
-    ) -> Result<(), DataFusionError> {
-        state.register_catalog_list(Arc::clone(&self.catalogs));
-        self.functions.register(state, view, &self.tables.head, control, executor)
-    }
-}
-
 impl Head {
     /// The owner of what sessions over `store` derive per head and per metadata identity.
     #[expect(
@@ -204,10 +192,9 @@ impl Head {
         declared: &Arc<Declaration>,
         pool: Arc<dyn MemoryPool>,
     ) -> Result<Session, DataFusionError> {
-        let id = format!("{:x}", declared.tables.head.hash());
         let idle =
             Arc::strong_count(&pool) == 1 && Arc::weak_count(&pool) == 0 && pool.is::<Pool>();
-        let ready = if idle { self.idle_state.take(&id, &pool.memory_limit()) } else { None };
+        let ready = if idle { self.idle_state.take(&pool.memory_limit()) } else { None };
         let mut state = match ready {
             Some(ready) => {
                 ready
@@ -218,20 +205,12 @@ impl Head {
                     .reset();
                 ready
             }
-            None => self.build_state(id, pool)?,
+            None => self.build_state(pool)?,
         };
         let original = state.config().clone();
         let control = Arc::new(StatementControl::new(Arc::clone(&state.runtime_env().memory_pool)));
-        *state.config_mut() = original.clone().with_extension(Arc::clone(&control));
-        declared.bind(
-            &mut state,
-            declared.tables.store.read_view(),
-            &control,
-            self.executor.clone(),
-        )?;
-        for function in series::functions(&state.runtime_env().memory_pool) {
-            let _ = state.register_udf(function)?;
-        }
+        state.config_mut().set_extension(Arc::clone(&control));
+        state.register_catalog_list(Arc::clone(&declared.catalogs));
         Ok(Session {
             state,
             control,
@@ -280,11 +259,7 @@ impl Head {
         self
     }
 
-    fn build_state(
-        &self,
-        id: String,
-        pool: Arc<dyn MemoryPool>,
-    ) -> Result<SessionState, DataFusionError> {
+    fn build_state(&self, pool: Arc<dyn MemoryPool>) -> Result<SessionState, DataFusionError> {
         let services = self.runtime.get_or_init(|| {
             let builder = RuntimeEnvBuilder::new()
                 .with_memory_pool(Arc::new(GreedyMemoryPool::new(0)))
@@ -309,12 +284,14 @@ impl Head {
         let mut state = self
             .template
             .clone()
-            .with_session_id(id)
             .with_runtime_env(runtime)
             .with_type_planner(Arc::<planner::VersionPlanner>::clone(&versions))
             .build();
-        *state.config_mut() = state.config().clone().with_extension(Arc::clone(&versions));
+        state.config_mut().set_extension(Arc::clone(&versions));
         state.register_relation_planner(versions)?;
+        for function in series::functions(&state.runtime_env().memory_pool) {
+            let _ = state.register_udf(function)?;
+        }
         Ok(state)
     }
 
@@ -858,10 +835,46 @@ impl Session {
         let options = &self.state.config_options().catalog;
         let declared =
             declare(view, &self.runtimes, &options.default_catalog, &options.default_schema, head)?;
-        self.declared.functions.remove(&mut self.state)?;
-        declared.bind(&mut self.state, view.clone(), &self.control, self.executor.clone())?;
+        self.state.register_catalog_list(Arc::clone(&declared.catalogs));
         self.declared = declared;
-        self.reuse = None;
+        Ok(())
+    }
+
+    fn bind_calls(
+        &mut self,
+        statement: &mut Statement,
+        prepared: &tables::Statement,
+        references: &[TableReference],
+    ) -> Result<(), DataFusionError> {
+        let mut query = statement;
+        // Bound: unwraps one Explain wrapper per pass until reaching the inner statement.
+        while let Statement::Explain(explain) = query {
+            query = &mut explain.statement;
+        }
+        let Statement::Statement(ast) = query else { return Ok(()) };
+        // DataFusion synthesizes references to every information schema table for any SHOW.
+        let discovery = if self.information_schema
+            && !prepared.declarations_only
+            && matches!(
+                ast.as_ref(),
+                ast::Statement::Query(_) | ast::Statement::ShowFunctions { filter: _ }
+            ) {
+            references
+        } else {
+            &[]
+        };
+        let mut bindings = crate::call::Bindings::try_new(
+            &self.declared.functions,
+            &mut self.state,
+            prepared,
+            &self.control,
+            self.executor.as_ref(),
+            self.reuse.as_mut().map(state::Reuse::names),
+            discovery,
+        )?;
+        if let Some((owner, member)) = ss58::expressions(ast, &mut bindings)? {
+            return Err(missing_call(prepared, &owner, &member)?);
+        }
         Ok(())
     }
 
@@ -900,16 +913,7 @@ impl Session {
             &self.state,
             mode,
         ));
-        let query = if let Statement::Explain(explain) = &mut statement {
-            explain.statement.as_mut()
-        } else {
-            &mut statement
-        };
-        if let Statement::Statement(ast) = query
-            && let Some((owner, member)) = ss58::expressions(ast, &self.state)?
-        {
-            return Err(missing_call(&prepared, &owner, &member)?);
-        }
+        self.bind_calls(&mut statement, &prepared, &references)?;
         let original_config = self.state.config().clone();
         let mut planning_config = original_config.clone().with_extension(Arc::clone(&prepared));
         if planning_config.information_schema() != self.information_schema {
@@ -928,7 +932,7 @@ impl Session {
         let discover = if self.information_schema { Some(&self.state) } else { None };
         let (plan, read) = planned?;
         if let Some(fields) = fields {
-            fields.infer(&plan)?;
+            let _ = plan.visit(fields)?;
             if fields.count != 0 {
                 return Ok(Some((read.bind(plan, None, discover)?, prepared)));
             }

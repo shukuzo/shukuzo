@@ -62,45 +62,79 @@ struct Descriptor {
 #[derive(Default)]
 pub(crate) struct Functions(BTreeMap<Arc<str>, Arc<Descriptor>>);
 
-impl Functions {
-    pub(crate) fn register(
-        &self,
-        state: &mut SessionState,
-        view: ReadView,
-        head: &Finalized,
-        control: &Arc<StatementControl>,
-        executor: Option<Arc<Executor>>,
-    ) -> Result<()> {
-        let scope = Arc::new(Scope {
-            view,
-            head: head.clone(),
-            pin: parking_lot::Mutex::new(None),
-            executor,
-            control: Arc::clone(control),
+/// The names used by a statement share one view, pin and charge owner.
+pub(crate) struct Bindings<'plan> {
+    functions: &'plan Functions,
+    state: &'plan mut SessionState,
+    statement: &'plan crate::tables::Statement,
+    executor: Option<&'plan Arc<Executor>>,
+    control: &'plan Arc<StatementControl>,
+    names: Option<&'plan mut Vec<Arc<str>>>,
+    scope: Option<Arc<Scope>>,
+}
+
+impl<'plan> Bindings<'plan> {
+    pub(crate) fn try_new(
+        functions: &'plan Functions,
+        state: &'plan mut SessionState,
+        statement: &'plan crate::tables::Statement,
+        control: &'plan Arc<StatementControl>,
+        executor: Option<&'plan Arc<Executor>>,
+        names: Option<&'plan mut Vec<Arc<str>>>,
+        references: &[TableReference],
+    ) -> Result<Self> {
+        let mut bindings =
+            Self { functions, state, statement, executor, control, names, scope: None };
+        if references.iter().any(|name| {
+            name.schema() == Some("information_schema")
+                && (name.table().eq_ignore_ascii_case("routines")
+                    || name.table().eq_ignore_ascii_case("parameters"))
+        }) {
+            for descriptor in functions.0.values() {
+                let _ = bindings.register(descriptor)?;
+            }
+        }
+        Ok(bindings)
+    }
+
+    pub(crate) fn get(&mut self, name: &str) -> Result<Option<Arc<ScalarUDF>>> {
+        if let Some(udf) = self.state.scalar_functions().get(name) {
+            return Ok(Some(Arc::clone(udf)));
+        }
+        let Some(descriptor) = self.functions.0.get(name) else { return Ok(None) };
+        self.register(descriptor).map(Some)
+    }
+
+    fn register(&mut self, descriptor: &Arc<Descriptor>) -> Result<Arc<ScalarUDF>> {
+        let scope = self.scope.get_or_insert_with(|| {
+            Arc::new(Scope {
+                view: self.statement.view.clone(),
+                head: self.statement.tables.head.clone(),
+                pin: parking_lot::Mutex::new(None),
+                executor: self.executor.cloned(),
+                control: Arc::clone(self.control),
+            })
         });
-        for descriptor in self.0.values() {
-            #[expect(
-                clippy::disallowed_types,
-                reason = "each binding resolves its declaration once for that statement"
-            )]
-            let binding = Binding {
-                descriptor: Arc::clone(descriptor),
-                scope: Arc::clone(&scope),
-                declaration: OnceLock::new(),
-            };
-            let function = Callable(PtrEq::from(Arc::new(binding)));
-            let _ = state.register_udf(Arc::new(ScalarUDF::from(function)))?;
+        #[expect(
+            clippy::disallowed_types,
+            reason = "each binding resolves its declaration once for that statement"
+        )]
+        let binding = Binding {
+            descriptor: Arc::clone(descriptor),
+            scope: Arc::clone(scope),
+            declaration: OnceLock::new(),
+        };
+        let function = Callable(PtrEq::from(Arc::new(binding)));
+        let udf = Arc::new(ScalarUDF::from(function));
+        let _ = self.state.register_udf(Arc::clone(&udf))?;
+        if let Some(names) = &mut self.names {
+            names.push(Arc::clone(&descriptor.name));
         }
-        Ok(())
+        Ok(udf)
     }
+}
 
-    pub(crate) fn remove(&self, state: &mut SessionState) -> Result<()> {
-        for name in self.0.keys() {
-            drop(state.deregister_udf(name)?);
-        }
-        Ok(())
-    }
-
+impl Functions {
     pub(crate) fn declare(
         &mut self,
         function: Function,

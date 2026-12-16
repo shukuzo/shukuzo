@@ -9,7 +9,7 @@ use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::{Charge, MemoryError};
-use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
+use shukuzo_core::schema::alignment::{AlignmentError, Column, Shape};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Method, Resolved};
 use shukuzo_store::{ReadView, StoreError};
@@ -17,7 +17,7 @@ use shukuzo_store::{ReadView, StoreError};
 use crate::call::{Descriptor, Function, Scope, output};
 use crate::error::{self, SqlError};
 use crate::relation;
-use crate::storage::{self, Disagreement};
+use crate::storage::{self, Disagreement, Fold};
 
 /// Width in bytes of a view function identifier.
 const VIEW_ID_BYTES: usize = 32;
@@ -30,6 +30,22 @@ struct Signature {
 }
 
 impl Signature {
+    fn new(blocks: RangeInclusive<u32>, spec: u32, resolved: Resolved) -> Self {
+        let view = match resolved.definition().as_ref() {
+            Definition::Api(_) => None,
+            Definition::View(wire) => Some(wire.root.1),
+            Definition::Storage { prefix: _, entry: _ }
+            | Definition::Call(_)
+            | Definition::Event(_)
+            | Definition::Error(_)
+            | Definition::Outer(_)
+            | Definition::Constant(_)
+            | Definition::Index(_)
+            | Definition::Extension(_) => unreachable!("only a view or API declares a method"),
+        };
+        Self { blocks, spec, resolved, view }
+    }
+
     fn parts(&self) -> (&Method, &[Tree]) {
         match self.resolved.definition().as_ref() {
             Definition::Api(wire) => (&wire.root, &wire.definitions),
@@ -79,7 +95,7 @@ const _: () =
 pub(crate) struct Methods {
     signatures: Vec<Signature>,
     inputs: Vec<FieldRef>,
-    domain: Domain,
+    domain: Column<()>,
     refusal: Option<Arc<DataFusionError>>,
     allocation: Charge,
 }
@@ -113,42 +129,48 @@ impl Methods {
                 refusal = Some(Arc::new(error));
                 break;
             };
-            let spec = scope
-                .view
-                .store()
+            let store = scope.view.store();
+            let spec = store
                 .runtime_version(code)
                 .map_err(error::external("call declarations"))?
                 .spec_version;
-            let view = match resolved.definition().as_ref() {
-                Definition::Api(_) => None,
-                Definition::View(wire) => Some(wire.root.1),
-                Definition::Storage { prefix: _, entry: _ }
-                | Definition::Call(_)
-                | Definition::Event(_)
-                | Definition::Error(_)
-                | Definition::Outer(_)
-                | Definition::Constant(_)
-                | Definition::Index(_)
-                | Definition::Extension(_) => unreachable!("only a view or API declares a method"),
-            };
             allocation.reserve(&mut signatures, 1).map_err(memory_error)?;
-            signatures.push(Signature { blocks, spec, resolved: resolved.clone(), view });
+            signatures.push(Signature::new(blocks, spec, resolved.clone()));
         }
         signatures.reverse();
-        // Bound: each incompatible declaration shortens the suffix by one signature.
-        let (inputs, domain) = loop {
-            match align_method(request, &signatures, &mut workspace) {
-                Ok(domain) => break domain,
-                Err(DataFusionError::Plan(message)) if signatures.len() > 1 => {
-                    refusal = Some(Arc::new(DataFusionError::Plan(message)));
-                    let oldest =
-                        *signatures.first().expect("two or more signatures").blocks.start();
-                    signatures.retain(|signature| *signature.blocks.start() > oldest);
+        let last = signatures.last().expect("the method is declared at the session block");
+        let mut inputs = Vec::new();
+        for (name, _) in &last.method().inputs {
+            inputs.push(Fold::new(name.clone(), Vec::new()));
+        }
+        let mut output = Fold::new(String::from("value"), Vec::new());
+        let mut start = 0;
+        for index in (0..signatures.len()).rev() {
+            let suffix = signatures.get(index..).expect("the index names a signature");
+            match align_method(request, suffix, index, &mut workspace, &mut inputs, &mut output) {
+                Ok(()) => {}
+                Err(error @ DataFusionError::Plan(_)) if suffix.len() > 1 => {
+                    refusal = Some(Arc::new(error));
+                    start = index + 1;
+                    break;
                 }
                 Err(error) => return Err(error),
             }
-        };
-        Ok(Self { signatures, inputs, domain, refusal, allocation })
+        }
+        let mut fields = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let mut shape = input.finish(start, &mut workspace).map_err(declaration_error)?;
+            fields.push(shape.argument().map_err(declaration_error)?.0);
+        }
+        let domain = output
+            .finish(start, &mut workspace)
+            .and_then(Shape::column)
+            .map_err(declaration_error)?;
+        if start > 0 {
+            let first = *signatures.get(start).expect("the newest signature aligns").blocks.start();
+            signatures.retain(|run| *run.blocks.start() >= first);
+        }
+        Ok(Self { signatures, inputs: fields, domain, refusal, allocation })
     }
 
     pub(crate) fn charge(&self) -> Result<Charge> {
@@ -267,38 +289,26 @@ fn absent(
     }
 }
 
-fn align_method(
+fn align_method<'tree>(
     request: &Descriptor,
-    declarations: &[Signature],
+    declarations: &'tree [Signature],
+    index: usize,
     charge: &mut Charge,
-) -> Result<(Vec<FieldRef>, Domain)> {
-    let mut workspace = charge.split(0);
+    inputs: &mut [Fold<'tree>],
+    output: &mut Fold<'tree>,
+) -> Result<()> {
     let first = declarations.first().expect("the method is declared at the session block");
     names(request, first, declarations)?;
-    let mut inputs = Vec::new();
-    for (name, _) in &declarations.last().expect("a method has a declaration").method().inputs {
-        let mut types = Vec::with_capacity(declarations.len());
-        for declaration in declarations {
-            let binding = declaration.binding(declaration.parameter(name)?)?;
-            types.push(
-                Declaration::bound(name, &binding, &mut workspace).map_err(declaration_error)?,
-            );
-        }
-        let input = align(request, name, declarations, &types, &[], &mut workspace)?;
-        inputs.push(input.into_argument().0);
+    for input in inputs {
+        let binding = first.binding(first.parameter(input.name())?)?;
+        align(request, declarations, index, input, &binding, charge)?;
     }
-    let mut types = Vec::with_capacity(declarations.len());
-    for declaration in declarations {
-        types.push(
-            Declaration::bound("value", &declaration.output_binding()?, &mut workspace)
-                .map_err(declaration_error)?,
-        );
-    }
-    Ok((inputs, align(request, "value", declarations, &types, &[], charge)?))
+    align(request, declarations, index, output, &first.output_binding()?, charge)
 }
+
 fn names(request: &Descriptor, first: &Signature, declarations: &[Signature]) -> Result<()> {
     let first_inputs = &first.method().inputs;
-    for run in declarations {
+    for run in declarations.iter().take(2) {
         let run_inputs = &run.method().inputs;
         let repeated = run_inputs.iter().enumerate().any(|(position, (name, _))| {
             run_inputs.iter().take(position).any(|(prior, _)| prior == name)
@@ -324,60 +334,30 @@ fn names(request: &Descriptor, first: &Signature, declarations: &[Signature]) ->
     Ok(())
 }
 
-fn align(
+fn align<'tree>(
     request: &Descriptor,
-    member: &str,
-    signatures: &[Signature],
-    types: &[Declaration],
-    paths: &[Vec<String>],
+    signatures: &'tree [Signature],
+    index: usize,
+    column: &mut Fold<'tree>,
+    binding: &Binding<'tree>,
     charge: &mut Charge,
-) -> Result<Domain> {
-    match Domain::new_projected_charged(types, paths, charge) {
-        Ok(domain) => Ok(domain),
-        Err(error) if error.is_incompatible() => {
-            Err(disagreement(request, member, signatures, types, paths, charge)?)
-        }
-        Err(error) => Err(declaration_error(error)),
-    }
-}
-
-fn disagreement(
-    request: &Descriptor,
-    member: &str,
-    signatures: &[Signature],
-    types: &[Declaration],
-    paths: &[Vec<String>],
-    charge: &mut Charge,
-) -> Result<DataFusionError> {
-    let Some(Disagreement { before, after, member: path }) =
-        storage::disagreement(types, paths, charge)?
+) -> Result<()> {
+    let old = signatures.first().expect("the method has a declaration");
+    let Some(Disagreement { before, after, member, left, right }) = column
+        .push(index, old.resolved.definition(), binding, charge)
+        .map_err(declaration_error)?
     else {
-        return Ok(DataFusionError::Plan(format!(
-            "cannot align {request}.{member} over blocks {} to {}",
-            signatures.first().expect("a call has a declaration").blocks.start(),
-            signatures.last().expect("a call has a declaration").blocks.end()
-        )));
+        return Ok(());
     };
-    // reason: each signature contributes one declaration at the same position.
-    let old = signatures.get(before).expect("the index names a signature");
-    let new = signatures.get(after).expect("the index names a signature");
-    let (earlier, later) = Declaration::describe_pair(
-        types.get(before).expect("the index names a declaration"),
-        types.get(after).expect("the index names a declaration"),
-        &path,
-        charge,
-    )
-    .map_err(error::external("call alignment"))?;
-    Ok(storage::changed(
-        &format!("{request}.{member}"),
-        &path,
-        Some(
-            &(*signatures.first().expect("at least two declarations differ").blocks.start()
-                ..=*signatures.last().expect("at least two declarations differ").blocks.end()),
-        ),
+    let new = signatures.get(after - before).expect("the index names a signature");
+    let last = signatures.last().expect("a call has a declaration");
+    Err(storage::changed(
+        &format!("{request}.{}", column.name()),
+        &member,
+        Some(&(*old.blocks.start()..=*last.blocks.end())),
         *new.blocks.start(),
-        (old.spec, earlier),
-        (new.spec, later),
+        (old.spec, left),
+        (new.spec, right),
     ))
 }
 
@@ -403,9 +383,8 @@ fn encode(
         };
         let mut workspace = charge.split(0);
         let binding = run.binding(tree)?;
-        let declaration =
-            Declaration::bound(name, &binding, &mut workspace).map_err(declaration_error)?;
-        let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut workspace)
+        let domain = Shape::bound(name, &binding, &mut workspace)
+            .and_then(Shape::column)
             .map_err(declaration_error)?;
         let scalar;
         let value = match input_value {
@@ -415,7 +394,7 @@ fn encode(
                 &scalar
             }
         };
-        let bytes = encode_argument(&declaration, &domain, value, format, &mut workspace)?;
+        let bytes = encode_argument(&domain, value, format, &mut workspace)?;
         allocation.reserve(&mut input, bytes.len()).map_err(memory_error)?;
         input.extend_from_slice(&bytes);
     }
@@ -441,8 +420,7 @@ fn encode(
 }
 
 fn encode_argument(
-    declaration: &Declaration,
-    domain: &Domain,
+    domain: &Column<()>,
     value: &ScalarValue,
     format: Option<shukuzo_core::ss58::Format>,
     charge: &mut Charge,
@@ -454,7 +432,8 @@ fn encode_argument(
         field,
         if domain.is_account() { InputShape::Account } else { InputShape::Ordinary },
     )?;
-    let Some(bytes) = declaration
+    let Some(bytes) = domain
+        .shape()
         .native_literal(value.as_ref(), 0, format, charge)
         .map_err(|error| declaration_error(error).context(format!("argument {name}")))?
     else {

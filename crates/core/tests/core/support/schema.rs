@@ -73,7 +73,12 @@ impl Declared {
     }
 
     pub fn encode(&self, array: &dyn Array, row: usize) -> Result<Option<Vec<u8>>, AlignmentError> {
-        self.declaration.native_literal(array, row, Format::bind(42), &mut Charge::default())
+        self.declaration.native().native_literal(
+            array,
+            row,
+            Format::bind(42),
+            &mut Charge::default(),
+        )
     }
 }
 

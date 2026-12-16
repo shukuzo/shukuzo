@@ -7,7 +7,7 @@ use parity_scale_codec::Encode as _;
 use scale_info::build::Fields;
 use scale_info::{Path, Registry, Type, TypeInfo};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::schema::alignment::Shape;
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_core::ss58::Format;
 use shukuzo_test_support::runtime;
@@ -58,11 +58,9 @@ async fn null_arguments_follow_the_method_declaration() {
     assert_eq!(bytes, (None::<u32>, 50_u32, None::<u32>).encode());
 
     let hash = Tree::Option(Box::new(Tree::Bytes(Some(32))));
-    let declaration = Declaration::bound("hash", &(&hash).into(), &mut charge).unwrap();
-    let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
+    let domain = Shape::bound("hash", &(&hash).into(), &mut charge).unwrap().column().unwrap();
     let text = ScalarValue::Utf8(None);
-    let encoded =
-        declared::encode_argument(&declaration, &domain, &text, None, &mut charge).unwrap();
+    let encoded = declared::encode_argument(&domain, &text, None, &mut charge).unwrap();
     assert_eq!(encoded, None::<[u8; 32]>.encode());
 }
 
@@ -89,30 +87,26 @@ fn only_the_sdk_account_takes_ss58_text() {
     let sdk_tree = runtime.tree(sdk_id).unwrap();
     let foreign_tree = runtime.tree(foreign_id).unwrap();
     let mut charge = Charge::default();
-    let sdk_decl = Declaration::bound("sdk", &(&sdk_tree).into(), &mut charge).unwrap();
-    let foreign_decl = Declaration::bound("foreign", &(&foreign_tree).into(), &mut charge).unwrap();
-    let sdk_domain = Domain::new_charged(core::slice::from_ref(&sdk_decl), &mut charge).unwrap();
+    let sdk_domain =
+        Shape::bound("sdk", &(&sdk_tree).into(), &mut charge).unwrap().column().unwrap();
     let foreign_domain =
-        Domain::new_charged(core::slice::from_ref(&foreign_decl), &mut charge).unwrap();
+        Shape::bound("foreign", &(&foreign_tree).into(), &mut charge).unwrap().column().unwrap();
     let account = AccountId32::new([7; 32]);
     let format = Format::bind(42).unwrap();
     let address = account.to_ss58check_with_version(42_u16.into());
     let text = ScalarValue::Utf8(Some(address.clone()));
 
-    let encoded =
-        declared::encode_argument(&sdk_decl, &sdk_domain, &text, Some(format), &mut charge)
-            .unwrap();
+    let encoded = declared::encode_argument(&sdk_domain, &text, Some(format), &mut charge).unwrap();
     assert_eq!(encoded.as_slice(), AsRef::<[u8]>::as_ref(&account));
-    let missing =
-        declared::encode_argument(&sdk_decl, &sdk_domain, &text, None, &mut charge).unwrap_err();
+    let missing = declared::encode_argument(&sdk_domain, &text, None, &mut charge).unwrap_err();
     assert!(matches!(missing.find_root(), DataFusionError::Plan(_)));
     assert_eq!(
         format!("{}", crate::wording(&missing)),
         "argument sdk: ss58 requires properties.ss58Format in the chain specification"
     );
     let long = ScalarValue::Utf8(Some("1".repeat(51)));
-    let error = declared::encode_argument(&sdk_decl, &sdk_domain, &long, Some(format), &mut charge)
-        .unwrap_err();
+    let error =
+        declared::encode_argument(&sdk_domain, &long, Some(format), &mut charge).unwrap_err();
     assert!(matches!(error.find_root(), DataFusionError::Plan(_)), "{error}");
     assert_eq!(
         format!("{}", crate::wording(&error)),
@@ -126,7 +120,6 @@ fn only_the_sdk_account_takes_ss58_text() {
     ] {
         let value = ScalarValue::Utf8(Some(invalid.into()));
         let error = declared::encode_argument(
-            &sdk_decl,
             &sdk_domain,
             &value,
             Some(Format::bind(number).unwrap()),

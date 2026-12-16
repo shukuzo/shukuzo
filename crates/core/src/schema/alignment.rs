@@ -65,6 +65,31 @@ impl Shape {
         self.root.uses_errors(decode::ARROW)
     }
 
+    /// Encodes a literal as this declaration stores it, retaining local compact encodings
+    /// and enum indices. A value outside this declaration has no wire encoding.
+    pub fn native_literal(
+        &self,
+        array: &dyn Array,
+        row: usize,
+        format: Option<ss58::Format>,
+        charge: &mut Charge,
+    ) -> Result<Option<Vec<u8>>, AlignmentError> {
+        self.root.literal(array, row, Input::NativeLiteral, format, charge)
+    }
+
+    /// Whether both shapes admit the same values with the same encoded keys.
+    pub fn same_encoding(&self, other: &Self) -> bool {
+        self.root.same(&other.root, decode::ARROW)
+    }
+
+    /// Only a root option accepts NULL as a function argument.
+    pub fn argument(&mut self) -> Result<(FieldRef, Arc<FieldOwner>), AlignmentError> {
+        let (mut field, owner) = self.field(FieldMode::Public)?;
+        let optional = self.root.place == Place::Root && matches!(self.root.kind, Kind::Option(_));
+        Arc::make_mut(&mut field).set_nullable(optional);
+        Ok((field, owner))
+    }
+
     /// Restricts one declaration before merging. An empty path selects the whole root.
     pub fn project(mut self, paths: &[Vec<String>]) -> Result<Self, AlignmentError> {
         if !paths.is_empty() && paths.iter().all(|path| !path.is_empty()) {
@@ -84,6 +109,12 @@ impl Shape {
         self.root.merge(next.root, decode::ARROW, &mut self.allocation)?;
         self.allocation.resize(self.root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
         Ok(self)
+    }
+
+    /// Retains the recipe alongside its public field for later selection and encoding.
+    pub fn column(mut self) -> Result<Column<()>, AlignmentError> {
+        let (field, field_owner) = self.field(FieldMode::Public)?;
+        Ok(Column { shape: self, field, field_owner, sources: () })
     }
 
     /// Exports the selection and the reservation to keep with its field.
@@ -117,10 +148,8 @@ impl Shape {
 /// A portable root together with its own SCALE decoder.
 #[derive(Debug)]
 pub struct Declaration {
-    root: Node,
+    shape: Shape,
     program: Program,
-    #[expect(dead_code, reason = "the recipe stays charged until the declaration drops")]
-    allocation: Charge,
 }
 
 impl Declaration {
@@ -142,28 +171,9 @@ impl Declaration {
         Self::compile(Shape::bound_reserved(name, source, charge)?, source, charge)
     }
 
-    /// Describes two incompatible declarations at `path` for a refusal message, naming the
-    /// wrapper when only wrapper identity separates them and `absent` when a path passes a
-    /// non-record or missing member.
-    pub fn describe_pair(
-        before: &Self,
-        after: &Self,
-        path: &[String],
-        charge: &mut Charge,
-    ) -> Result<(String, String), AlignmentError> {
-        Node::describe_pair(&before.root, &after.root, path, charge)
-    }
-
-    /// Encodes a literal as this declaration stores it, retaining local compact encodings
-    /// and enum indices. A value outside this declaration has no wire encoding.
-    pub fn native_literal(
-        &self,
-        array: &dyn Array,
-        row: usize,
-        format: Option<ss58::Format>,
-        charge: &mut Charge,
-    ) -> Result<Option<Vec<u8>>, AlignmentError> {
-        self.root.literal(array, row, Input::NativeLiteral, format, charge)
+    /// The unprojected shape that describes the local wire encoding.
+    pub const fn native(&self) -> &Shape {
+        &self.shape
     }
 
     fn compile(
@@ -171,17 +181,17 @@ impl Declaration {
         source: &Binding<'_>,
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        let Shape { root, allocation } = shape;
+        let root = &shape.root;
         let mut owner = FieldOwner { allocation: charge.split(0) };
         let field = Arc::new(root.field(FieldMode::Wire, decode::ARROW, &mut owner)?);
         let program = Program::declared(source, &root.selection(field), charge)?;
-        Ok(Self { root, program, allocation })
+        Ok(Self { shape, program })
     }
 
     fn shape(&self, paths: &[Vec<String>], charge: &mut Charge) -> Result<Shape, AlignmentError> {
         let mut allocation = charge.split(0);
-        allocation.grow(self.root.recipe_bytes(decode::ARROW, RecipeSize::Clone)?)?;
-        Shape { root: self.root.clone(), allocation }.project(paths)
+        allocation.grow(self.shape.root.recipe_bytes(decode::ARROW, RecipeSize::Clone)?)?;
+        Shape { root: self.shape.root.clone(), allocation }.project(paths)
     }
 }
 
@@ -318,16 +328,21 @@ impl From<MemoryError> for AlignmentError {
     }
 }
 
-/// The logical type and deterministic key representation of ordered declarations.
+/// A logical shape and its public Arrow field.
 #[derive(Debug)]
-pub struct Domain {
-    root: Node,
+pub struct Column<S> {
+    shape: Shape,
     field: FieldRef,
-    sources: Vec<Source>,
     field_owner: Arc<FieldOwner>,
-    #[expect(dead_code, reason = "the aligned nodes stay charged until the domain drops")]
-    allocation: Charge,
+    sources: S,
 }
+
+/// The programs used to encode index occurrences.
+#[derive(Debug)]
+pub struct Sources(Vec<Source>);
+
+/// The logical type and deterministic key representation of ordered declarations.
+pub type Domain = Column<Sources>;
 
 /// Lifetime of an exported aligned Arrow field and the shared children it references.
 #[derive(Debug)]
@@ -345,6 +360,48 @@ const _: () = assert!(
     size_of::<Source>() <= 32,
     "a domain's declarations keep one shared program and a mode"
 );
+
+impl<S> Column<S> {
+    /// The recipe underlying this field.
+    pub const fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    /// The reservation for the recipe and its public field.
+    pub fn retained_bytes(&self) -> usize {
+        self.shape.allocation.bytes() + self.field_owner.allocation.bytes()
+    }
+
+    /// The selection for compiling a bound declaration directly into this domain's column.
+    pub fn selection(&self) -> Selection {
+        self.shape.root.selection(Arc::clone(&self.field))
+    }
+
+    /// Whether this aligned root is an SDK account.
+    pub const fn is_account(&self) -> bool {
+        matches!(self.shape.root.kind, Kind::Leaf(Leaf::Account))
+    }
+
+    /// Whether this aligned domain contains any SDK `ModuleError`.
+    pub fn uses_errors(&self) -> bool {
+        self.shape.uses_errors()
+    }
+
+    /// The aligned Arrow field, with enum arms named by the declarations.
+    pub const fn field(&self) -> &FieldRef {
+        &self.field
+    }
+
+    /// Clones the aligned field with the reservation to keep when exporting it from the domain.
+    pub fn field_with_owner(&self) -> (FieldRef, Arc<FieldOwner>) {
+        (Arc::clone(&self.field), Arc::clone(&self.field_owner))
+    }
+
+    /// Whether both domains admit the same values with the same encoded keys.
+    pub fn same_encoding(&self, other: &Self) -> bool {
+        self.shape.same_encoding(&other.shape)
+    }
+}
 
 impl Domain {
     /// Aligns the complete declarations in their supplied order.
@@ -394,36 +451,6 @@ impl Domain {
         Self::build([earlier, later].into_iter(), paths, FieldMode::Public, charge).map(drop)
     }
 
-    /// The selection for compiling a bound declaration directly into this domain's column.
-    pub fn selection(&self) -> Selection {
-        self.root.selection(Arc::clone(&self.field))
-    }
-
-    /// Whether this aligned root is an SDK account.
-    pub const fn is_account(&self) -> bool {
-        matches!(self.root.kind, Kind::Leaf(Leaf::Account))
-    }
-
-    /// Whether this aligned domain contains any SDK `ModuleError`.
-    pub fn uses_errors(&self) -> bool {
-        self.root.uses_errors(decode::ARROW)
-    }
-
-    /// The aligned Arrow field, with enum arms named by the declarations.
-    pub const fn field(&self) -> &FieldRef {
-        &self.field
-    }
-
-    /// Clones the aligned field with the reservation to keep when exporting it from the domain.
-    pub fn field_with_owner(&self) -> (FieldRef, Arc<FieldOwner>) {
-        (Arc::clone(&self.field), Arc::clone(&self.field_owner))
-    }
-
-    /// Whether both domains admit the same values with the same encoded keys.
-    pub fn same_encoding(&self, other: &Self) -> bool {
-        self.root.same(&other.root, decode::ARROW)
-    }
-
     /// Decodes exactly one value of a local declaration and writes its aligned key.
     pub fn occurrence<'value>(
         &self,
@@ -431,7 +458,7 @@ impl Domain {
         bytes: &'value [u8],
         charge: &mut Charge,
     ) -> Result<Cow<'value, [u8]>, AlignmentError> {
-        let source = self.sources.get(declaration).ok_or(AlignmentError::UnknownDeclaration)?;
+        let source = self.sources.0.get(declaration).ok_or(AlignmentError::UnknownDeclaration)?;
         let mut workspace = charge.split(0);
         if source.native {
             let mut input = bytes;
@@ -451,7 +478,7 @@ impl Domain {
         }
         let source = source.finish(&mut workspace)?;
         let Some(key) =
-            self.root.literal(source.value().as_ref(), 0, Input::Occurrence, None, charge)?
+            self.shape.root.literal(source.value().as_ref(), 0, Input::Occurrence, None, charge)?
         else {
             return Err(AlignmentError::OutsideDomain);
         };
@@ -466,14 +493,7 @@ impl Domain {
         format: Option<ss58::Format>,
         charge: &mut Charge,
     ) -> Result<Option<Vec<u8>>, AlignmentError> {
-        self.root.literal(array, row, Input::Literal, format, charge)
-    }
-
-    /// Only a root option accepts NULL as a function argument.
-    pub fn into_argument(mut self) -> (FieldRef, Arc<FieldOwner>) {
-        let optional = self.root.place == Place::Root && matches!(self.root.kind, Kind::Option(_));
-        Arc::make_mut(&mut self.field).set_nullable(optional);
-        (self.field, self.field_owner)
+        self.shape.root.literal(array, row, Input::Literal, format, charge)
     }
 
     fn build<'input, I: Iterator<Item = &'input Declaration> + Clone>(
@@ -489,15 +509,14 @@ impl Domain {
             shape = shape.merge(next.shape(paths, charge)?)?;
         }
         let (field, field_owner) = shape.field(mode)?;
-        let Shape { root, mut allocation } = shape;
         let mut sources = Vec::new();
-        allocation.reserve(&mut sources, declarations.clone().count())?;
+        shape.allocation.reserve(&mut sources, declarations.clone().count())?;
         sources.extend(declarations.map(|declaration| Source {
             program: declaration.program.clone(),
-            native: declaration.root.native(decode::ARROW)
-                && root.same(&declaration.root, decode::ARROW),
+            native: declaration.shape.root.native(decode::ARROW)
+                && shape.same_encoding(&declaration.shape),
         }));
-        Ok(Self { root, field, sources, field_owner, allocation })
+        Ok(Self { shape, field, field_owner, sources: Sources(sources) })
     }
 }
 
