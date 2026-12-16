@@ -19,7 +19,6 @@ struct Projection {
     counters: Option<Counters>,
     output: Charge,
     batch_size: NonZeroUsize,
-    remaining: Option<usize>,
     reverse: Direction,
     next_input: usize,
     rows: Option<native::Source>,
@@ -34,7 +33,7 @@ impl Projection {
         if rows == 0 {
             return None;
         }
-        let count = match &mut self.remaining {
+        let count = match self.scan.as_mut().and_then(|scan| scan.fetch.as_mut()) {
             Some(remaining) => {
                 let count = (*remaining).min(rows);
                 *remaining -= count;
@@ -85,7 +84,7 @@ impl Projection {
             entry,
             input.typed.as_deref(),
             decode::Decoding {
-                value_literal: self.scan.as_ref().and_then(|scan| scan.value_literal.as_deref()),
+                scan: self.scan.as_ref(),
                 active: &mut self.active,
                 paths: self.source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
                 fields: &self.source.schema,
@@ -122,6 +121,9 @@ impl Projection {
             };
             if !history::selected(input, &admitting)? {
                 continue;
+            }
+            if let Some(runs) = input.calls() {
+                runs.check(*input.blocks().expect("a call reads a block range").start())?;
             }
             let rows = native::rows(
                 index,
@@ -169,7 +171,7 @@ impl Projection {
                 entry,
                 input.typed.as_deref(),
                 decode::Decoding {
-                    value_literal: scan.and_then(|scan| scan.value_literal.as_deref()),
+                    scan,
                     active,
                     paths: source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
                     fields: &source.schema,
@@ -191,6 +193,7 @@ impl Projection {
     fn indexed(
         rows: &mut native::IndexedRows,
         source: &HistoryTable,
+        scan: Option<&Scan>,
         bound: NonZeroUsize,
         admit: &mut Charge,
         active: &mut Option<Box<decode::Recipe>>,
@@ -200,14 +203,18 @@ impl Projection {
             unreachable!("the postings index a source input")
         };
         let typed = input.typed.as_deref();
-        if typed.is_some() && source.schema.fields().is_empty() {
+        if typed.is_some_and(|typed| {
+            matches!(typed.declared, history::Declared::Bodies { source: _, calls: None })
+        }) && source.schema.fields().is_empty()
+            && scan.is_none_or(|scan| scan.hash.is_none())
+        {
             let count = rows.count(bound)?;
             return Ok(count.map(|count| decode::counted(count, Arc::clone(&source.schema), bound)));
         }
         let mut raw = admit.split(0);
         let Some(batch) = rows.bodies(bound, &mut raw)? else { return Ok(None) };
         let mut decoding = decode::Decoding {
-            value_literal: None,
+            scan,
             active,
             paths: source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
             fields: &source.schema,
@@ -237,7 +244,7 @@ impl Projection {
     fn advance(&mut self) -> Result<Option<RecordBatch>> {
         // Bound: each pass drains one decoder batch or advances to the next finite input.
         loop {
-            let bound = match self.remaining {
+            let bound = match self.scan.as_ref().and_then(|scan| scan.fetch) {
                 Some(remaining) => {
                     let Some(remaining) = NonZeroUsize::new(remaining) else { return Ok(None) };
                     self.batch_size.min(remaining)
@@ -283,6 +290,7 @@ impl Projection {
                     if let Some(batches) = Self::indexed(
                         rows,
                         &self.source,
+                        self.scan.as_ref(),
                         bound,
                         &mut self.output,
                         &mut self.active,
@@ -324,7 +332,6 @@ pub(crate) fn batches(
 ) -> Result<impl Iterator<Item = Result<RecordBatch>> + Send> {
     let configured = NonZeroUsize::new(context.session_config().batch_size());
     let Some(batch_size) = configured else { return Err(empty_batch_size()) };
-    let remaining = scan.as_ref().and_then(|scan| scan.fetch);
     let reverse = scan.as_ref().map(|scan| scan.reverse).unwrap_or(Direction::Forward);
     let uses_errors = source
         .inputs
@@ -347,7 +354,6 @@ pub(crate) fn batches(
         counters,
         output,
         batch_size,
-        remaining,
         reverse,
         next_input: 0,
         rows: None,

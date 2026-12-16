@@ -109,6 +109,19 @@ fn point_at(id: u32, block: u32) -> String {
 }
 
 #[tokio::test]
+async fn changes_seek_orders_the_selected_key() {
+    let (_directory, store) = stored(2);
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT block FROM changes.Measure.Map WHERE block >= 4093 AND key_0 = 1 ORDER BY block DESC LIMIT 2";
+    let (plan, stream) = tests::executed(&session, sql).await;
+    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(!display.contains("SortExec") && !display.contains("FilterExec"), "{display}");
+    let batches = datafusion::physical_plan::common::collect(stream).await.unwrap();
+    let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4096, 4095]);
+}
+
+#[tokio::test]
 async fn a_window_checks_the_write_range_before_looking_up_a_key() {
     let (_directory, store) = stored(2);
     let mut session = tests::session(&store, 64 << 20).await;

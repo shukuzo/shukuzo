@@ -2002,7 +2002,7 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
         &Entry::Child(Box::default()),
         None,
         history::decode::Decoding {
-            value_literal: None,
+            scan: None,
             active: &mut None,
             paths: None,
             fields: &fields,
@@ -2079,7 +2079,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
                 &Entry::Child(Box::default()),
                 Some(&typed),
                 history::decode::Decoding {
-                    value_literal: None,
+                    scan: None,
                     active: &mut None,
                     paths: None,
                     fields: &fields,
@@ -2202,7 +2202,7 @@ fn recipe(
     let source = &scan.source;
     let typed = source.inputs.first().unwrap().typed.as_ref().unwrap();
     let mut decoding = history::decode::Decoding {
-        value_literal: scan.value_literal.as_deref(),
+        scan: Some(scan),
         active,
         paths: source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
         fields: &source.schema,

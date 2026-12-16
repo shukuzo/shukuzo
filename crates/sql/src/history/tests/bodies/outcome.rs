@@ -385,11 +385,11 @@ async fn outer_names_follow_the_declared_tags() {
     for (table, pallet, name) in
         [("events", "System", "ExtrinsicSuccess"), ("calls", "Ledger", "Empty")]
     {
-        let sql = format!("SELECT pallet, name, value FROM {table} WHERE block = 4094");
+        let sql = format!("SELECT pallet, name, encoded FROM {table} WHERE block = 4094");
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(rows.column(0).as_string_view().value(0), pallet);
         assert_eq!(rows.column(1).as_string_view().value(0), name);
-        assert_eq!(rows.column(2).data_type(), &DataType::Utf8View);
+        assert_eq!(rows.column(2).data_type(), &DataType::BinaryView);
         assert!(!rows.schema().field(2).metadata().contains_key("scale_outer"));
     }
 }
@@ -985,7 +985,7 @@ async fn bodies_need_no_event_record() {
         "SELECT name FROM calls WHERE block = 4094",
         "SELECT fee.extrinsic FROM extrinsics AS fee WHERE fee.block = 4094",
         "SELECT e.extrinsic FROM (extrinsics AS e CROSS JOIN (SELECT 1 AS fee) f) WHERE e.block = 4094 ORDER BY e.extrinsic",
-        "SELECT e.fee FROM extrinsics AS e(height, instant, fee, addr, ext) WHERE e.height = 4094",
+        "SELECT e.fee FROM extrinsics AS e(height, instant, fee, addr, ext, hash, size, encoded) WHERE e.height = 4094",
     ] {
         assert_eq!(tests::rows(&mut session, sql).await.num_rows(), 1);
     }
@@ -1003,7 +1003,7 @@ async fn bodies_need_no_event_record() {
     assert_eq!(rows.column(2).as_string_view().value(0), "Empty");
     refusal(&session,
         "SELECT e.ordinal FROM extrinsics AS e(height, instant, ordinal, pre, addr, sig, c, ext, signer, passed, fault, amount, gratuity) WHERE e.height = 4094",
-        &["5 columns", "13 names"]
+        &["8 columns", "13 names"]
     ).await;
 }
 
@@ -1314,7 +1314,8 @@ async fn a_read_drops_the_markers_of_empty_bodies() {
     assert_eq!(indexes.iter().collect::<Vec<_>>(), [Some(0), Some(1)]);
 }
 
-const BODY_COLUMNS: [&str; 5] = ["block", "timestamp", "extrinsic", "address", "extensions"];
+const BODY_COLUMNS: [&str; 8] =
+    ["block", "timestamp", "extrinsic", "address", "extensions", "hash", "size", "encoded"];
 
 #[tokio::test]
 async fn discovery_uses_the_same_body_schema_as_the_session_block() {

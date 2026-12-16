@@ -3,10 +3,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, FixedSizeBinaryBuilder, RecordBatch, RecordBatchOptions, TimestampMillisecondArray,
-    UInt32Array,
+    ArrayRef, BinaryViewBuilder, FixedSizeBinaryBuilder, RecordBatch, RecordBatchOptions,
+    TimestampMillisecondArray, UInt32Array,
 };
-use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
@@ -19,11 +18,9 @@ use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::analysis::{AnalysisContext, ExprBoundaries};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{
-    EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
-};
+use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
+use datafusion::physical_plan::execution_plan::SchedulingType;
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
@@ -53,6 +50,7 @@ pub(crate) enum BlocksColumn {
     ParentHash,
     StateRoot,
     ExtrinsicsRoot,
+    Header,
 }
 
 const _: () = assert!(
@@ -61,19 +59,20 @@ const _: () = assert!(
 );
 
 /// The width of a hash column, in bytes.
-const HASH_WIDTH: i32 = 32;
+pub(crate) const HASH_WIDTH: i32 = 32;
 
 /// The counters of a scan: header bytes fetched, header payloads read and header logical decodes.
 const COUNTERS: usize = 3;
 
 impl BlocksColumn {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Block,
         Self::Timestamp,
         Self::Hash,
         Self::ParentHash,
         Self::StateRoot,
         Self::ExtrinsicsRoot,
+        Self::Header,
     ];
 
     pub(crate) fn field(self) -> Field {
@@ -83,6 +82,7 @@ impl BlocksColumn {
             Self::ParentHash => hash_field("parent_hash"),
             Self::StateRoot => hash_field("state_root"),
             Self::ExtrinsicsRoot => hash_field("extrinsics_root"),
+            Self::Header => Field::new("header", DataType::BinaryView, false),
             Self::Timestamp => Field::new(
                 "timestamp",
                 DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))),
@@ -95,9 +95,27 @@ impl BlocksColumn {
         !matches!(self, Self::Block | Self::Timestamp)
     }
 
+    const fn bytes(self, rows: usize) -> usize {
+        match self {
+            Self::Block => rows * self.width() + size_of::<UInt32Array>(),
+            Self::Timestamp => {
+                rows * size_of::<i64>()
+                    + rows.div_ceil(8)
+                    + ROUNDING
+                    + size_of::<TimestampMillisecondArray>()
+            }
+            Self::Header
+            | Self::Hash
+            | Self::ParentHash
+            | Self::StateRoot
+            | Self::ExtrinsicsRoot => rows * self.width() + ROUNDING,
+        }
+    }
+
     const fn width(self) -> usize {
         match self {
             Self::Block => size_of::<u32>(),
+            Self::Header => size_of::<u128>(),
             Self::Timestamp => size_of::<i64>() + 1,
             Self::Hash | Self::ParentHash | Self::StateRoot | Self::ExtrinsicsRoot => {
                 size_of::<sp_core::H256>()
@@ -217,20 +235,9 @@ impl TableProvider for BlocksTable {
         if range.is_empty() {
             return Ok(Arc::new(EmptyExec::new(schema)));
         }
-        let order = columns.iter().position(|column| *column == BlocksColumn::Block).map(|index| {
-            [PhysicalSortExpr::new(
-                Arc::new(Column::new("block", index)),
-                SortOptions { descending: self.reverse, nulls_first: false },
-            )]
-        });
         let properties = Arc::new(
-            PlanProperties::new(
-                EquivalenceProperties::new_with_orderings(Arc::clone(&schema), order),
-                Partitioning::UnknownPartitioning(1),
-                EmissionType::Incremental,
-                Boundedness::Bounded,
-            )
-            .with_scheduling_type(SchedulingType::Cooperative),
+            crate::order::properties(&schema, &["block"])
+                .with_scheduling_type(SchedulingType::Cooperative),
         );
         Ok(Arc::new(Scan {
             source: Self {
@@ -244,7 +251,6 @@ impl TableProvider for BlocksTable {
             },
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
-            fetch: limit,
         }))
     }
 }
@@ -254,7 +260,6 @@ pub(crate) struct Scan {
     source: BlocksTable,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
-    fetch: Option<usize>,
 }
 
 impl DisplayAs for Scan {
@@ -268,17 +273,8 @@ impl Scan {
         if !self.source.columns.iter().copied().any(BlocksColumn::needs_header) {
             return None;
         }
-        let range = self.source.selected(self.limit())?;
+        let range = self.source.selected(self.source.limit)?;
         Some(session::execution::blocks(&range, None))
-    }
-
-    /// The rows to emit at most: the lower of the pushed limit and the fetch.
-    fn limit(&self) -> Option<usize> {
-        match (self.source.limit, self.fetch) {
-            (Some(producer), Some(fetch)) => Some(producer.min(fetch)),
-            (Some(producer), None) => Some(producer),
-            (None, fetch) => fetch,
-        }
     }
 }
 
@@ -318,7 +314,7 @@ impl ExecutionPlan for Scan {
     ) -> Result<Arc<Statistics>> {
         // A minimum or maximum given here would make DataFusion answer the aggregate with a
         // literal that cannot be null, where the statement's declared schema says it can.
-        let rows = self.source.selected(self.limit()).as_ref().map(count).unwrap_or(0);
+        let rows = self.source.selected(self.source.limit).as_ref().map(count).unwrap_or(0);
         Ok(Arc::new(Statistics {
             num_rows: Precision::Exact(rows),
             total_byte_size: Precision::Absent,
@@ -326,41 +322,23 @@ impl ExecutionPlan for Scan {
         }))
     }
     fn fetch(&self) -> Option<usize> {
-        self.fetch
+        self.source.limit
     }
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        Some(Arc::new(Self {
-            source: self.source.clone(),
-            properties: Arc::clone(&self.properties),
-            metrics: self.metrics.clone(),
-            fetch: limit,
-        }))
+        let mut scan = self.clone();
+        scan.source.limit = crate::order::fetch(self.source.limit, limit);
+        Some(Arc::new(scan))
     }
     fn try_pushdown_sort(
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        Ok(crate::order::pushdown(
-            "block",
-            crate::order::Reading {
-                reverse: self.source.reverse,
-                limited: self.fetch.is_some() || self.source.limit.is_some(),
-            },
-            order,
-            |first| {
-                let mut source = self.source.clone();
-                source.reverse = first.options.descending;
-                let properties = Arc::new(self.properties.as_ref().clone().with_eq_properties(
-                    EquivalenceProperties::new_with_orderings(self.schema(), [[first.clone()]]),
-                ));
-                Arc::new(Self {
-                    source,
-                    properties,
-                    metrics: self.metrics.clone(),
-                    fetch: self.fetch,
-                })
-            },
-        ))
+        crate::order::pushdown(self, order, |direction, properties| {
+            let mut scan = self.clone();
+            scan.source.reverse = direction == import::Direction::Reverse;
+            scan.properties = properties;
+            Arc::new(scan)
+        })
     }
     fn execute(
         &self,
@@ -370,17 +348,8 @@ impl ExecutionPlan for Scan {
         if partition != 0 {
             return Err(DataFusionError::Internal(String::from("Blocks has one partition")));
         }
-        let source = BlocksTable {
-            view: self.source.view.clone(),
-            source: Arc::clone(&self.source.source),
-            range: self.source.range.clone(),
-            columns: self.source.columns.clone(),
-            schema: Arc::clone(&self.source.schema),
-            reverse: self.source.reverse,
-            limit: self.limit(),
-        };
         Ok(datafusion::physical_plan::coop::make_cooperative(
-            source.execute(context, Some(&self.metrics)),
+            self.source.execute(context, Some(&self.metrics)),
         ))
     }
 }
@@ -509,28 +478,18 @@ impl BlocksTable {
         let rows = count(&range);
         let _ = memory.free();
         let mut hashes = Vec::new();
+        let mut headers = None;
         for &column in &self.columns {
-            let bytes = match column {
-                BlocksColumn::Block => rows * column.width() + size_of::<UInt32Array>(),
-                BlocksColumn::Timestamp => {
-                    rows * size_of::<i64>()
-                        + rows.div_ceil(8)
-                        + ROUNDING
-                        + size_of::<TimestampMillisecondArray>()
-                }
-                BlocksColumn::Hash
-                | BlocksColumn::ParentHash
-                | BlocksColumn::StateRoot
-                | BlocksColumn::ExtrinsicsRoot => rows * column.width() + ROUNDING,
-            };
-            memory.try_grow(bytes)?;
-            if column.needs_header() {
+            memory.try_grow(column.bytes(rows))?;
+            if column == BlocksColumn::Header {
+                headers = Some(BinaryViewBuilder::with_capacity(rows));
+            } else if column.needs_header() {
                 hashes.push((column, FixedSizeBinaryBuilder::with_capacity(rows, HASH_WIDTH)));
             }
         }
-        if !hashes.is_empty() {
+        if !hashes.is_empty() || headers.is_some() {
             let mut reads = shukuzo_store::file::Reads::default();
-            let scanned = self.headers(&range, memory, &mut hashes, &mut reads);
+            let scanned = self.headers(&range, memory, &mut hashes, headers.as_mut(), &mut reads);
             if let Some(control) = control {
                 control.record_range(range.clone());
                 control.add_bytes_fetched(reads.requested_bytes);
@@ -552,6 +511,9 @@ impl BlocksTable {
         let mut columns = Vec::with_capacity(self.columns.len());
         for column in &self.columns {
             let array: ArrayRef = match column {
+                BlocksColumn::Header => {
+                    Arc::new(headers.as_mut().expect("a projected header has a builder").finish())
+                }
                 BlocksColumn::Block => {
                     Arc::new(UInt32Array::from_iter_values(self.numbers(range.clone())))
                 }
@@ -584,6 +546,7 @@ impl BlocksTable {
         range: &RangeInclusive<u32>,
         memory: &MemoryReservation,
         hashes: &mut [(BlocksColumn, FixedSizeBinaryBuilder)],
+        mut headers: Option<&mut BinaryViewBuilder>,
         reads: &mut shukuzo_store::file::Reads,
     ) -> Result<()> {
         let direction =
@@ -605,6 +568,10 @@ impl BlocksTable {
             if held.bytes() > largest {
                 memory.try_grow(held.bytes() - largest)?;
                 largest = held.bytes();
+            }
+            if let Some(builder) = &mut headers {
+                memory.try_grow(row.encoded.len())?;
+                builder.append_value(&row.encoded);
             }
             for (column, builder) in &mut *hashes {
                 self.append_hash(*column, builder, &row, range, previous.as_ref())?;
@@ -641,8 +608,8 @@ impl BlocksTable {
             BlocksColumn::ExtrinsicsRoot => {
                 builder.append_value(row.header.extrinsics_root.as_bytes())?
             }
-            BlocksColumn::Timestamp | BlocksColumn::Block => {
-                unreachable!("these columns need no header")
+            BlocksColumn::Timestamp | BlocksColumn::Block | BlocksColumn::Header => {
+                unreachable!("only hash columns have hash builders")
             }
         }
 

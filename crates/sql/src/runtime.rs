@@ -22,7 +22,7 @@ use datafusion::prelude;
 use shukuzo_store::{Store, code};
 
 use crate::relation::Fixed;
-use crate::session::execution::reader::{Reader, Source};
+use crate::session::execution::reader::Reader;
 use crate::{preparation, table};
 
 /// The length of a code hash, in bytes.
@@ -57,7 +57,7 @@ pub(crate) fn table(prepared: &preparation::Preparation) -> Result<ViewTable> {
         states: start..=prepared.head().header().number,
         schema,
     };
-    let source = Source::Fixed(Fixed::Runtimes);
+    let source = Fixed::Runtimes;
     let table = Reader::new(source, runs.states.clone(), Arc::new(runs), None);
     let plan = LogicalPlanBuilder::scan(
         source.name(),

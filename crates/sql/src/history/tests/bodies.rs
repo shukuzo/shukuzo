@@ -16,7 +16,7 @@ use shukuzo_core::extrinsic::table::{DeclaredBody, Signer};
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::{Compiler, Runtime, Tree};
-use shukuzo_store::code::declared::{self, Held};
+use shukuzo_store::code::declared;
 use shukuzo_test_support::{raw_signer, runtime};
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
@@ -136,53 +136,93 @@ async fn call_scan_preserves_positions_before_selecting_the_payload() {
         .into(),
     );
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
-    let (_directory, store, _, _, _) =
-        tests::runtimes::setup(&[state], serde_json::json!({}), serde_json::json!({}), 0);
-    let view = store.read_view();
-    let format = crate::ss58::format(store.chain().ss58_format());
-    let mut charge = shukuzo_core::memory::Charge::default();
-    let mut errors = crate::errors::Errors::new(
-        view.clone(),
-        format,
-        crate::errors::ResolutionPoint::Execution,
-        charge.split(0),
-    );
-    let declared =
-        view.declarations(declared::Kind::Call, "Ledger", "Store", 0, &mut charge).unwrap();
-    let [(_, Held::Typed { declared: Some((resolved, _)), retained: _ })] = declared.as_slice()
-    else {
-        panic!("Ledger.Store has one declaration");
-    };
-    let walk = calls::Walk::try_new(resolved, &mut charge).unwrap();
-    let payload = calls::Payload::try_new(resolved, format, &mut charge).unwrap();
     let batch = |items| wire::OuterV1::Ledger(wire::InnerV1::Batch(items));
     let leaf = |value| wire::OuterV1::Ledger(wire::InnerV1::Store(value));
     let count = 16_384_u32;
     let bytes =
         batch(vec![batch((0..count).map(|index| leaf(u64::from(index))).collect())]).encode();
-    let (positions, values) = walk
-        .rows(0, &bytes, &mut charge.split(0), |members| {
-            payload.select(0, &bytes, members, &mut errors, &mut charge)
-        })
-        .unwrap();
-    let positions: ArrayRef = Arc::new(positions);
-    let rows = RecordBatch::try_from_iter([("call", positions), ("value", values)]).unwrap();
-    let context = datafusion::prelude::SessionContext::new();
-    let _ = context.register_batch("stores", rows).unwrap();
-    let answer = tests::runtimes::collect(&context, "SELECT call, value._0 FROM stores").await;
-    assert_eq!(answer.num_rows(), usize::try_from(count).unwrap());
-    assert!(
-        answer.column(0).as_primitive::<UInt32Type>().values().iter().copied().eq(2..count + 2)
+    let mut extrinsic = Preamble::<(), (), ()>::Bare(4).encode();
+    extrinsic.extend(&bytes);
+    let body = OpaqueExtrinsic::from_bytes(&extrinsic.encode()).unwrap();
+    let (_directory, store, _, _) = tests::closed(
+        vec![state.clone(), state.clone(), state],
+        [Vec::new(), vec![body], Vec::new()],
+        None,
+        &[],
     );
+    let mut session = tests::session(&store, 64 << 20).await;
+    let answer = tests::rows(
+        &mut session,
+        "SELECT call, value._0 FROM calls.Ledger.Store WHERE block = 4094",
+    )
+    .await;
+    let positions = answer.column(0).as_primitive::<UInt32Type>();
+    let values = answer.column(1).as_primitive::<arrow::datatypes::UInt64Type>();
+    let mut pairs: Vec<_> = positions.iter().zip(values.iter()).collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs.len(), usize::try_from(count).unwrap());
     assert!(
-        answer
-            .column(1)
-            .as_primitive::<arrow::datatypes::UInt64Type>()
-            .values()
+        pairs.into_iter().eq((0..count).map(|index| (Some(index + 2), Some(u64::from(index)))))
+    );
+    let calls = tests::rows(
+        &mut session,
+        "SELECT call, encoded FROM calls WHERE block = 4094 AND call <= 2",
+    )
+    .await;
+    let encoded = calls.column(1).as_binary_view();
+    let positions = calls.column(0).as_primitive::<UInt32Type>();
+    assert_eq!(calls.num_rows(), 3);
+    for (position, expected) in [
+        bytes,
+        batch((0..count).map(|index| leaf(u64::from(index))).collect()).encode(),
+        leaf(0).encode(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let row = positions
             .iter()
-            .copied()
-            .eq(0..u64::from(count))
+            .position(|value| value == Some(u32::try_from(position).unwrap()))
+            .unwrap();
+        assert_eq!(encoded.value(row), expected);
+    }
+}
+
+#[tokio::test]
+async fn calls_limit_stops_inside_a_body() {
+    let code = runtime::metadata_code(
+        1,
+        1,
+        calling::<wire::InnerV1, wire::OuterV1>(
+            scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            Vec::new(),
+        )
+        .into(),
     );
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+    let mut first = Preamble::<(), (), ()>::Bare(4).encode();
+    let second = first.clone();
+    let leaves = [7, 13].map(|value| wire::OuterV1::Ledger(wire::InnerV1::Store(value)));
+    wire::OuterV1::Ledger(wire::InnerV1::Batch(Vec::from(leaves))).encode_to(&mut first);
+    let body = [first, second].map(|bytes| OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap());
+    let (_directory, store, _, _) = tests::closed(
+        vec![state.clone(), state.clone(), state],
+        [Vec::new(), Vec::from(body), Vec::new()],
+        None,
+        &[],
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+    for table in ["calls", "calls.Ledger.Store"] {
+        let sql = format!("SELECT call FROM {table} WHERE block = 4094");
+        let rows = tests::rows(&mut session, &format!("{sql} LIMIT 1")).await;
+        assert_eq!(rows.num_rows(), 1);
+        let rows = tests::rows(&mut session, &format!("{sql} LIMIT 2")).await;
+        assert_eq!(rows.num_rows(), 2);
+        let (plan, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();
+        let frame = datafusion::dataframe::DataFrame::new(session.state().clone(), plan);
+        let failure = shukuzo_core::error::report(&frame.collect().await.unwrap_err());
+        assert!(failure.contains("input ends inside a value"), "{failure}");
+    }
 }
 
 #[tokio::test]
@@ -192,9 +232,30 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
         1,
         metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into(),
     );
-    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
-    let (_directory, store, _, _, _) =
-        tests::runtimes::setup(&[state], serde_json::json!({}), serde_json::json!({}), 0);
+    let records = [7, 13].map(|value| EventRecord {
+        phase: Phase::Initialization,
+        event: Event::Ledger(LedgerEvent::Stored(value)),
+        topics: Vec::new(),
+    });
+    let state = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), code),
+        (
+            frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec(),
+            records.as_slice().encode(),
+        ),
+    ]);
+    let body = [7, 13].map(|value| {
+        let mut bytes = Preamble::<(), (), ()>::Bare(4).encode();
+        Call::Ledger(Ledger::Store(value)).encode_to(&mut bytes);
+        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+    });
+    let (_directory, store, _, _) = tests::closed(
+        vec![state.clone(), state.clone(), state],
+        [Vec::new(), Vec::from(body), Vec::new()],
+        None,
+        &[],
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
     let view = store.read_view();
     let format = crate::ss58::format(store.chain().ss58_format());
     let mut charge = shukuzo_core::memory::Charge::default();
@@ -204,37 +265,32 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
         crate::errors::ResolutionPoint::Execution,
         charge.split(0),
     );
-    for (kind, name, first, second) in [
-        (
-            declared::Kind::Call,
-            "Store",
-            Call::Ledger(Ledger::Store(7)).encode(),
-            Call::Ledger(Ledger::Store(13)).encode(),
-        ),
-        (
-            declared::Kind::Event,
-            "Stored",
-            Event::Ledger(LedgerEvent::Stored(7)).encode(),
-            Event::Ledger(LedgerEvent::Stored(13)).encode(),
-        ),
+    for (kind, name, sql) in [
+        (declared::Kind::Call, "Store", "SELECT extrinsic, encoded FROM calls WHERE block = 4094"),
+        (declared::Kind::Event, "Stored", "SELECT event, encoded FROM events WHERE block = 4094"),
     ] {
-        let declared = view.declarations(kind, "Ledger", name, 0, &mut charge).unwrap();
-        let [(_, Held::Typed { declared: Some((resolved, _)), retained: _ })] = declared.as_slice()
-        else {
-            panic!("Ledger.{name} has one declaration");
+        let rows = tests::rows(&mut session, sql).await;
+        assert_eq!(rows.num_rows(), 2);
+        let positions = rows.column(0).as_primitive::<UInt32Type>();
+        let bytes = rows.column(1).as_binary_view();
+        let [first, second] = [0, 1].map(|index| {
+            bytes.value(positions.iter().position(|value| value == Some(index)).unwrap())
+        });
+        let arm = calls::Arm {
+            name: datafusion::common::TableReference::partial("Ledger", name),
+            at: 4094,
         };
-        let payload = calls::Payload::try_new(resolved, format, &mut charge).unwrap();
+        let runs = calls::Runs::try_new(&view, kind, &arm, &(4094..=4094), &mut charge).unwrap();
+        let payload = runs.payload(4094, runs.aligned(), &mut charge).unwrap().unwrap();
         let values = payload
-            .values([(0, first.as_slice()), (0, second.as_slice())], None, &mut errors, &mut charge)
+            .values([(4094, first), (4094, second)], None, &mut errors, &mut charge)
             .unwrap();
-        let arm =
-            calls::Arm { name: datafusion::common::TableReference::partial("Ledger", name), at: 0 };
         let field = arm.field(&view, kind, &mut charge).unwrap();
         assert_eq!(field.data_type(), values.data_type());
         let column = values.as_struct().column_by_name("_0").unwrap();
         assert_eq!(column.as_primitive::<arrow::datatypes::UInt64Type>().values(), &[7, 13]);
         assert_eq!(crate::export::value_text(values.as_ref(), 0).unwrap(), "{_0: 7}");
-        for bad in [vec![11, 0], first[..3].to_vec(), [first.as_slice(), &[1]].concat()] {
+        for bad in [vec![11, 0], first[..3].to_vec(), [first, &[1]].concat()] {
             let error =
                 payload.values([(0, bad.as_slice())], None, &mut errors, &mut charge).unwrap_err();
             assert!(error.to_string().contains("block 0"), "{error}");
@@ -330,6 +386,39 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
         })
         .collect();
     assert_eq!(actual, expected);
+    let rows = tests::rows(
+        &mut session,
+        "SELECT hash, size, encoded, extrinsic FROM extrinsics WHERE block = 4094",
+    )
+    .await;
+    assert_eq!(rows.num_rows(), expected.len());
+    let positions = rows.column(3).as_primitive::<UInt32Type>();
+    for (position, bytes) in expected.iter().enumerate() {
+        let row = positions
+            .iter()
+            .position(|index| index == Some(u32::try_from(position).unwrap()))
+            .unwrap();
+        let hash = sp_core::hashing::blake2_256(bytes);
+        assert_eq!(rows.column(0).as_fixed_size_binary().value(row), hash);
+        assert_eq!(
+            rows.column(1).as_primitive::<UInt32Type>().value(row),
+            u32::try_from(bytes.len()).unwrap()
+        );
+        assert_eq!(rows.column(2).as_binary_view().value(row), bytes);
+        let sql = format!(
+            "SELECT encoded FROM extrinsics WHERE block = 4094 AND hash = X'{}'",
+            hex::encode(hash)
+        );
+        let hit = tests::rows(&mut session, &sql).await;
+        assert_eq!(hit.num_rows(), 1);
+        assert_eq!(hit.column(0).as_binary_view().value(0), bytes);
+    }
+    let total =
+        tests::rows(&mut session, "SELECT sum(size) FROM extrinsics WHERE block = 4094").await;
+    assert_eq!(
+        total.column(0).as_primitive::<arrow::datatypes::Decimal128Type>().value(0),
+        i128::try_from(expected.iter().map(Vec::len).sum::<usize>()).unwrap()
+    );
     assert_eq!(tests::count(&context, "SELECT count(*) FROM items WHERE block = 4093").await, 0);
     let query = context.sql("SELECT block, extrinsic FROM items WHERE block BETWEEN 4093 AND 4094 ORDER BY block LIMIT 1").await.unwrap();
     let plan = query.clone().create_physical_plan().await.unwrap();
@@ -400,10 +489,13 @@ async fn events_and_extrinsics_preserve_values() {
     let mut opened = tests::session(&store, 64 << 20).await;
     let events = tests::rows(
         &mut opened,
-        "SELECT block, event, phase.\"ApplyExtrinsic\", pallet, name, value FROM events WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event",
+        "SELECT block, event, phase.\"ApplyExtrinsic\", pallet, name, encoded FROM events WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event",
     )
     .await;
-    assert_eq!(events.schema().field(5).data_type(), &DataType::Utf8View);
+    assert_eq!(events.schema().field(5).data_type(), &DataType::BinaryView);
+    for (row, record) in records.iter().enumerate() {
+        assert_eq!(events.column(5).as_binary_view().value(row), record.event.encode());
+    }
     assert_eq!(events.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4094]);
     assert_eq!(events.column(1).as_primitive::<UInt32Type>().values(), &[0, 1, 2]);
     assert_eq!(
@@ -876,15 +968,18 @@ async fn events_and_extrinsics_preserve_values() {
     );
     let rows = tests::rows(
         &mut session,
-        "SELECT call, pallet, name, value FROM calls WHERE block = 4094 AND name = 'Store' ORDER BY extrinsic, call",
+        "SELECT call, pallet, name, encoded FROM calls WHERE block = 4094 AND name = 'Store' ORDER BY extrinsic, call",
     ).await;
     assert_eq!(rows.num_rows(), 3);
-    assert_eq!(rows.schema().field(3).data_type(), &DataType::Utf8View);
+    assert_eq!(rows.schema().field(3).data_type(), &DataType::BinaryView);
     for row in 0..3 {
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(row), 0);
         assert_eq!(rows.column(1).as_string_view().value(row), "Ledger");
         assert_eq!(rows.column(2).as_string_view().value(row), "Store");
-        assert!(rows.column(3).as_string_view().value(row).contains(&u64::MAX.to_string()));
+        assert_eq!(
+            rows.column(3).as_binary_view().value(row),
+            Call::Ledger(Ledger::Store(u64::MAX)).encode()
+        );
     }
     for (sql, expected) in [
         ("SELECT count(*) FROM items", 4),
@@ -1587,6 +1682,26 @@ async fn selected_signed_account_is_null_for_an_index_address() {
         )
     );
     assert!(accounts.is_null(1));
+}
+
+#[tokio::test]
+async fn filter_preserves_block_order() {
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]);
+    let extrinsic = OpaqueExtrinsic::from_bytes(&vec![4_u8, 0, 1].encode()).unwrap();
+    let (_directory, store, _, _) = tests::closed(
+        vec![state.clone(), state.clone(), state],
+        [Vec::new(), vec![extrinsic.clone(), extrinsic.clone()], vec![extrinsic]],
+        None,
+        &[],
+    );
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT block FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND extrinsic = 1 ORDER BY block DESC LIMIT 1";
+    let (plan, stream) = tests::executed(&session, sql).await;
+    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(!display.contains("SortExec"), "{display}");
+    let batches = datafusion::physical_plan::common::collect(stream).await.unwrap();
+    let rows = compute::concat_batches(&plan.schema(), &batches).unwrap();
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
 }
 
 async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {

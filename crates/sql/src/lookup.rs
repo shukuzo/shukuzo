@@ -9,7 +9,7 @@ use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::declared::{Held, Kind, Resolved};
-use shukuzo_store::import::{self, Candidates, Direction, History, Index, Occurrence};
+use shukuzo_store::import::{self, Direction, History, Index, Occurrence};
 use shukuzo_store::{StoreError, file};
 
 use crate::session::control::StatementControl;
@@ -88,15 +88,14 @@ impl Prepared {
     /// An owned cursor advancing one matched posting row per call across seeks and files.
     pub(crate) fn cursor(
         self: &Arc<Self>,
+        direction: Direction,
         control: Option<Arc<StatementControl>>,
     ) -> Result<PostingCursor> {
         Ok(PostingCursor {
-            prepared: Arc::clone(self),
-            seek: 0,
+            pieces: self.pieces(None, direction),
             current: None,
             scan: empty_charge(&self.charge)?,
             control,
-            counted_bytes: 0,
         })
     }
 
@@ -108,8 +107,22 @@ impl Prepared {
         direction: Direction,
         control: Option<Arc<StatementControl>>,
     ) -> Result<GroupedCursor<T>> {
-        let seek_next = if direction == Direction::Reverse { self.seeks.len() } else { 0 };
         Ok(GroupedCursor {
+            pieces: self.pieces(blocks, direction),
+            piece_rows: Vec::new(),
+            position: 0,
+            charge: empty_charge(&self.charge)?,
+            control,
+        })
+    }
+
+    fn pieces(
+        self: &Arc<Self>,
+        blocks: Option<RangeInclusive<u32>>,
+        direction: Direction,
+    ) -> Pieces {
+        let seek_next = if direction == Direction::Reverse { self.seeks.len() } else { 0 };
+        Pieces {
             prepared: Arc::clone(self),
             blocks,
             direction,
@@ -117,11 +130,7 @@ impl Prepared {
             active_seek: 0,
             piece_remaining: None,
             window_blocks: None,
-            piece_rows: Vec::new(),
-            position: 0,
-            charge: empty_charge(&self.charge)?,
-            control,
-        })
+        }
     }
 }
 
@@ -134,36 +143,32 @@ pub(crate) struct MatchedRow {
 
 /// Pulls matched posting rows one at a time across the prepared seeks without a background thread.
 pub(crate) struct PostingCursor {
-    prepared: Arc<Prepared>,
-    seek: usize,
+    pieces: Pieces,
     current: Option<PostingSeek>,
     scan: Charge,
     control: Option<Arc<StatementControl>>,
-    counted_bytes: u64,
 }
 
 struct PostingSeek {
-    cursor: Candidates<(), (), ()>,
+    cursor: std::vec::IntoIter<MatchedRow>,
     seek: usize,
     names: Option<(RangeInclusive<u32>, Resolved, Charge)>,
-    previous: Option<(u32, Resolved, Charge)>,
-}
-
-impl PostingSeek {
-    fn advance_to(&mut self, block: u32) {
-        if self.previous.as_ref().is_some_and(|(end, _, _)| block > *end) {
-            self.previous = None;
-        }
-    }
+    previous: Option<(Resolved, Charge)>,
 }
 
 impl PostingCursor {
     pub(crate) fn charge(&self) -> Result<Charge> {
-        empty_charge(&self.prepared.charge)
+        empty_charge(&self.pieces.prepared.charge)
     }
 
     pub(crate) fn prefix(&self, seek: usize) -> &[u8] {
-        &self.prepared.seeks.get(seek).expect("posting cursor yielded a prepared seek").prefix
+        &self
+            .pieces
+            .prepared
+            .seeks
+            .get(seek)
+            .expect("posting cursor yielded a prepared seek")
+            .prefix
     }
 
     pub(crate) fn source_name(
@@ -172,7 +177,7 @@ impl PostingCursor {
         prefix: &[u8],
     ) -> Result<Option<(&str, &str)>, StoreError> {
         let active = self.current.as_mut().expect("the posting row belongs to an open seek");
-        let seek = self.prepared.seeks.get(active.seek).expect("the seek was prepared");
+        let seek = self.pieces.prepared.seeks.get(active.seek).expect("the seek was prepared");
         let first = *seek.blocks.start();
         // Removals at the boundary can interleave with additions throughout its first piece.
         let previous = block < first;
@@ -180,20 +185,15 @@ impl PostingCursor {
             && !(previous && active.previous.is_some())
         {
             let mut charge = self.scan.split(0);
-            let (range, index) = self.prepared.index.source_names(block, &mut charge)?;
+            let (range, index) = self.pieces.prepared.index.source_names(block, &mut charge)?;
             if range.contains(&first) {
                 active.names = Some((range, index, charge));
             } else {
-                let end = self.prepared.index.piece_end(
-                    self.prepared.occurrence,
-                    first,
-                    *seek.blocks.end(),
-                )?;
-                active.previous = Some((end, index, charge));
+                active.previous = Some((index, charge));
             }
         }
         let index = match &active.previous {
-            Some((_, index, _)) if previous => index,
+            Some((index, _)) if previous => index,
             _ => &active.names.as_ref().expect("the posting run is open").1,
         };
         Ok(index
@@ -205,58 +205,54 @@ impl PostingCursor {
     }
 
     pub(crate) fn next_row(&mut self) -> Option<Result<MatchedRow>> {
-        // Bound: each pass advances one candidate row or opens one of the finite seek prefixes.
+        // Bound: each pass consumes a row or advances to the next finite piece.
         loop {
-            if let Some(active) = &mut self.current {
-                let next = active.cursor.advance(&self.prepared.index, &self.scan);
-                record_bytes_fetched(
-                    self.control.as_deref(),
-                    &mut self.counted_bytes,
-                    active.cursor.read_bytes(),
-                );
-                match next {
-                    Some(Ok((row, charge))) => {
-                        active.advance_to(row.block);
-                        return Some(Ok(MatchedRow { row, seek: active.seek, charge }));
-                    }
-                    Some(Err(error)) => {
-                        self.current = None;
-                        self.counted_bytes = 0;
-                        self.seek = self.prepared.seeks.len();
-                        return Some(Err(error::external("lookup")(error)));
-                    }
-                    None => {
-                        self.current = None;
-                        self.counted_bytes = 0;
-                    }
-                }
+            if let Some(row) = self.current.as_mut().and_then(|active| active.cursor.next()) {
+                return Some(Ok(row));
             }
-            if let Err(error) = self.open_next() {
-                self.seek = self.prepared.seeks.len();
+            let next = self.pieces.next_piece().transpose()?;
+            let (seek, blocks) = match next {
+                Ok(piece) => piece,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Err(error) = self.open_next(seek, blocks) {
                 return Some(Err(error));
             }
-            let _ = self.current.as_ref()?;
         }
     }
 
-    fn open_next(&mut self) -> Result<()> {
-        let seek = self.seek;
-        let Some(entry) = self.prepared.seeks.get(seek) else { return Ok(()) };
-        self.seek += 1;
-        let cursor = self
-            .prepared
+    fn open_next(&mut self, seek: usize, blocks: RangeInclusive<u32>) -> Result<()> {
+        let names = self
+            .current
+            .take()
+            .filter(|active| active.seek == seek)
+            .and_then(|active| active.names);
+        self.scan.shrink(self.scan.bytes());
+        let prepared = &self.pieces.prepared;
+        let prefix = self.prefix(seek);
+        let mut cursor = prepared
             .index
-            .cursor_in(
-                self.prepared.occurrence,
-                entry.blocks.clone(),
-                &entry.prefix,
-                usize::MAX,
-                &self.scan,
-            )
+            .cursor_in(prepared.occurrence, blocks, prefix, usize::MAX, &self.scan)
             .map_err(error::external("lookup"))?;
-        self.counted_bytes = 0;
-        record_bytes_fetched(self.control.as_deref(), &mut self.counted_bytes, cursor.read_bytes());
-        self.current = Some(PostingSeek { cursor, seek, names: None, previous: None });
+        let mut rows = Vec::new();
+        let mut counted = 0;
+        // Bound: one seek in a single closed file or open piece, charged until consumed.
+        while let Some(found) = cursor.advance(&prepared.index, &self.scan) {
+            record_bytes_fetched(self.control.as_deref(), &mut counted, cursor.read_bytes());
+            let (row, charge) = found.map_err(error::external("lookup"))?;
+            if rows.len() == rows.capacity() {
+                let additional = rows.capacity().max(1);
+                self.scan.reserve(&mut rows, additional).map_err(memory)?;
+            }
+            rows.push(MatchedRow { row, seek, charge });
+        }
+        record_bytes_fetched(self.control.as_deref(), &mut counted, cursor.read_bytes());
+        if self.pieces.direction == Direction::Reverse {
+            rows.sort_unstable_by_key(|matched| core::cmp::Reverse(matched.row.block));
+        } else {
+            rows.sort_unstable_by_key(|matched| matched.row.block);
+        }
+        self.current = Some(PostingSeek { cursor: rows.into_iter(), seek, names, previous: None });
         Ok(())
     }
 }
@@ -267,8 +263,7 @@ pub(crate) struct Group<'cursor, T> {
     pub rows: &'cursor [(u32, T)],
 }
 
-/// Pulls deduplicated postings one bounded piece at a time in forward or reverse block order.
-pub(crate) struct GroupedCursor<T> {
+struct Pieces {
     prepared: Arc<Prepared>,
     blocks: Option<RangeInclusive<u32>>,
     direction: Direction,
@@ -276,51 +271,9 @@ pub(crate) struct GroupedCursor<T> {
     active_seek: usize,
     piece_remaining: Option<RangeInclusive<u32>>,
     window_blocks: Option<u32>,
-    piece_rows: Vec<(u32, T)>,
-    position: usize,
-    charge: Charge,
-    control: Option<Arc<StatementControl>>,
 }
 
-impl<T: Ord> GroupedCursor<T> {
-    pub(crate) fn next_group<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
-        &mut self,
-        mut locate: F,
-    ) -> Result<Option<Group<'_, T>>> {
-        // Bound: each pass loads one finite closed file or open piece until a row appears or none remain.
-        while self.position >= self.piece_rows.len() {
-            if !self.fill_piece(&mut locate)? {
-                return Ok(None);
-            }
-        }
-        let start = self.position;
-        let block = self.piece_rows.get(start).expect("filled piece holds its next row").0;
-        // Bound: advances `position` across the finite rows of the current piece matching `block`.
-        while self.piece_rows.get(self.position).is_some_and(|row| row.0 == block) {
-            self.position += 1;
-        }
-        Ok(Some(Group {
-            block,
-            rows: self.piece_rows.get(start..self.position).expect("group slice stays in bounds"),
-        }))
-    }
-
-    pub(crate) fn next_slice<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
-        &mut self,
-        bound: NonZeroUsize,
-        mut locate: F,
-    ) -> Result<Option<&[(u32, T)]>> {
-        // Bound: each pass loads one finite closed file or open piece until a row appears or none remain.
-        while self.position >= self.piece_rows.len() {
-            if !self.fill_piece(&mut locate)? {
-                return Ok(None);
-            }
-        }
-        let start = self.position;
-        self.position = self.piece_rows.len().min(start + bound.get());
-        Ok(Some(self.piece_rows.get(start..self.position).expect("slice stays in bounds")))
-    }
-
+impl Pieces {
     fn next_piece(&mut self) -> Result<Option<(usize, RangeInclusive<u32>)>> {
         // Bound: each pass pops one piece from the active span or advances `seek_next` through `seeks`.
         loop {
@@ -393,6 +346,73 @@ impl<T: Ord> GroupedCursor<T> {
         Ok((self.active_seek, start..=piece_end))
     }
 
+    fn defer_tail(&mut self, piece_blocks: &RangeInclusive<u32>, window: &RangeInclusive<u32>) {
+        if self.direction == Direction::Forward {
+            if window.end() < piece_blocks.end() {
+                let end = match &self.piece_remaining {
+                    Some(rest) => *rest.end(),
+                    None => *piece_blocks.end(),
+                };
+                self.piece_remaining = Some((*window.end() + 1)..=end);
+            }
+        } else if window.start() > piece_blocks.start() {
+            let start = match &self.piece_remaining {
+                Some(rest) => *rest.start(),
+                None => *piece_blocks.start(),
+            };
+            self.piece_remaining = Some(start..=(*window.start() - 1));
+        }
+    }
+}
+
+/// Pulls deduplicated postings one bounded piece at a time in forward or reverse block order.
+pub(crate) struct GroupedCursor<T> {
+    pieces: Pieces,
+    piece_rows: Vec<(u32, T)>,
+    position: usize,
+    charge: Charge,
+    control: Option<Arc<StatementControl>>,
+}
+
+impl<T: Ord> GroupedCursor<T> {
+    pub(crate) fn next_group<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
+        &mut self,
+        mut locate: F,
+    ) -> Result<Option<Group<'_, T>>> {
+        // Bound: each pass loads one finite closed file or open piece until a row appears or none remain.
+        while self.position >= self.piece_rows.len() {
+            if !self.fill_piece(&mut locate)? {
+                return Ok(None);
+            }
+        }
+        let start = self.position;
+        let block = self.piece_rows.get(start).expect("filled piece holds its next row").0;
+        // Bound: advances `position` across the finite rows of the current piece matching `block`.
+        while self.piece_rows.get(self.position).is_some_and(|row| row.0 == block) {
+            self.position += 1;
+        }
+        Ok(Some(Group {
+            block,
+            rows: self.piece_rows.get(start..self.position).expect("group slice stays in bounds"),
+        }))
+    }
+
+    pub(crate) fn next_slice<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
+        &mut self,
+        bound: NonZeroUsize,
+        mut locate: F,
+    ) -> Result<Option<&[(u32, T)]>> {
+        // Bound: each pass loads one finite closed file or open piece until a row appears or none remain.
+        while self.position >= self.piece_rows.len() {
+            if !self.fill_piece(&mut locate)? {
+                return Ok(None);
+            }
+        }
+        let start = self.position;
+        self.position = self.piece_rows.len().min(start + bound.get());
+        Ok(Some(self.piece_rows.get(start..self.position).expect("slice stays in bounds")))
+    }
+
     fn fill_piece<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
         &mut self,
         locate: &mut F,
@@ -400,8 +420,8 @@ impl<T: Ord> GroupedCursor<T> {
         self.piece_rows = Vec::new();
         self.position = 0;
         self.charge.shrink(self.charge.bytes());
-        let Some((seek_index, piece_blocks)) = self.next_piece()? else { return Ok(false) };
-        let prepared = Arc::clone(&self.prepared);
+        let Some((seek_index, piece_blocks)) = self.pieces.next_piece()? else { return Ok(false) };
+        let prepared = Arc::clone(&self.pieces.prepared);
         let scan = empty_charge(&prepared.charge)?;
         let seek = prepared.seeks.get(seek_index).expect("seek index stays in bounds");
         let max_rows = (PIECE_BYTES / size_of::<(u32, T)>()).max(2);
@@ -439,7 +459,7 @@ impl<T: Ord> GroupedCursor<T> {
         let mut split = false;
         // Bound: each split strictly narrows `window`, stopping at `piece_rows.len() < max_rows` or one block.
         while self.piece_rows.len() >= max_rows && window.start() < window.end() {
-            if !shrink_window(&mut self.piece_rows, window, self.direction, max_rows) {
+            if !shrink_window(&mut self.piece_rows, window, self.pieces.direction, max_rows) {
                 break;
             }
             split = true;
@@ -455,36 +475,21 @@ impl<T: Ord> GroupedCursor<T> {
         max_rows: usize,
     ) {
         if split == PieceSplit::Narrowed {
-            self.defer_tail(piece_blocks, window);
-            self.window_blocks = Some((*window.end() - *window.start()).saturating_add(1));
-        } else if let Some(current) = self.window_blocks
+            self.pieces.defer_tail(piece_blocks, window);
+            self.pieces.window_blocks = Some((*window.end() - *window.start()).saturating_add(1));
+        } else if let Some(current) = self.pieces.window_blocks
             && self.piece_rows.len() <= max_rows / SPARSE_DIVISOR
         {
-            self.window_blocks = current.checked_mul(2);
+            self.pieces.window_blocks = current.checked_mul(2);
         }
-        self.piece_rows.sort_unstable();
+        if self.pieces.direction == Direction::Reverse {
+            self.piece_rows.sort_unstable_by(|(left, one), (right, other)| {
+                right.cmp(left).then_with(|| one.cmp(other))
+            });
+        } else {
+            self.piece_rows.sort_unstable();
+        }
         self.piece_rows.dedup();
-        if self.direction == Direction::Reverse {
-            self.piece_rows.reverse();
-        }
-    }
-
-    fn defer_tail(&mut self, piece_blocks: &RangeInclusive<u32>, window: &RangeInclusive<u32>) {
-        if self.direction == Direction::Forward {
-            if window.end() < piece_blocks.end() {
-                let end = match &self.piece_remaining {
-                    Some(rest) => *rest.end(),
-                    None => *piece_blocks.end(),
-                };
-                self.piece_remaining = Some((*window.end() + 1)..=end);
-            }
-        } else if window.start() > piece_blocks.start() {
-            let start = match &self.piece_remaining {
-                Some(rest) => *rest.start(),
-                None => *piece_blocks.start(),
-            };
-            self.piece_remaining = Some(start..=(*window.start() - 1));
-        }
     }
 
     fn push_item(&mut self, item: (u32, T), max_rows: usize) -> Result<()> {

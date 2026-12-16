@@ -419,7 +419,7 @@ async fn layout<R: TypeInfo + Encode + 'static>(
     };
     let mut expected = vec!["block", "timestamp", "event"];
     expected.extend_from_slice(fields);
-    expected.push("value");
+    expected.push("encoded");
     assert_eq!(names(&rows), expected);
     assert_eq!(
         rows.column_by_name("event").unwrap().as_primitive::<UInt32Type>().values(),
@@ -435,13 +435,15 @@ async fn layout<R: TypeInfo + Encode + 'static>(
     );
     let typed =
         tests::rows(&mut session, "SELECT * FROM events.Balances.Paid WHERE block = 4094").await;
-    expected.retain(|member| !matches!(*member, "pallet" | "name"));
+    expected.retain(|member| !matches!(*member, "pallet" | "name" | "encoded"));
+    expected.push("value");
     assert_eq!(names(&typed), expected);
     assert_eq!(typed.column_by_name("event").unwrap().as_primitive::<UInt32Type>().values(), &[1]);
     let value = typed.column_by_name("value").unwrap();
+    assert_eq!(rows.column_by_name("encoded").unwrap().as_binary_view().value(1), paid().encode());
     assert_eq!(
-        rows.column_by_name("value").unwrap().as_string_view().value(1),
-        crate::export::value_text(value.as_ref(), 0).unwrap()
+        value.as_struct().column(0).as_string_view().value(0),
+        AccountId32::new([3; 32]).to_ss58check_with_version(42_u16.into())
     );
 
     let entry = Entry::Index(path(AccountId32::type_info()));
@@ -1130,6 +1132,13 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
         ["block", "timestamp", "pallet", "name", "key", "present"]
     );
     assert_eq!(keys.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 1]);
+    let sql = format!("SELECT block FROM keys('{account}') ORDER BY block DESC LIMIT 3");
+    let (plan, stream) = tests::executed(&session, &sql).await;
+    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(!display.contains("SortExec"), "{display}");
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[1, 1, 0]);
     assert_eq!(keys.column(2).as_string_view().iter().collect::<Vec<_>>(), [Some("Balances"); 3]);
     assert_eq!(
         keys.column(3).as_string_view().iter().collect::<Vec<_>>(),
@@ -1892,6 +1901,22 @@ async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
         let first = tests::rows(&mut session, &sql).await;
         assert_eq!(event_block_indices(&first), [(4095, 1)], "{sql}");
     }
+}
+
+#[tokio::test]
+async fn indexed_events_keep_position_order() {
+    let (_directory, store, _repeated, alice) = equal_events_fixture();
+    let session = tests::session(&store, 64 << 20).await;
+    let account = hex::encode(<[u8; 32]>::from(alice));
+    let sql = format!(
+        "SELECT block, event FROM events(X'{account}') WHERE block BETWEEN 4093 AND 4099 ORDER BY block DESC, event LIMIT 4"
+    );
+    let (plan, stream) = tests::executed(&session, &sql).await;
+    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(!display.contains("SortExec"), "{display}");
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+    assert_eq!(event_block_indices(&rows), [(4099, 0), (4097, 0), (4096, 0), (4096, 1)]);
 }
 
 #[tokio::test]

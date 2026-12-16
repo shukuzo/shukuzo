@@ -13,15 +13,14 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::LogicalPlanBuilder;
 use datafusion::physical_plan::SendableRecordBatchStream;
-use datafusion::physical_plan::streaming::PartitionStream;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
-use shukuzo_store::import::Occurrence;
+use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::lookup::{self, Prepared};
 use crate::session::control::StatementControl;
-use crate::session::execution::reader::{Reader, Source};
+use crate::session::execution::reader::Reader;
 use crate::status;
 use crate::tables::Statement;
 
@@ -51,7 +50,7 @@ pub(crate) fn table(
             Prepared::try_new(statement, entry.clone(), Occurrence::Keys, value, blocks.clone())?;
         Relation { schema, prepared: Arc::new(prepared) }
     };
-    let table = Reader::new(Source::Keys, blocks.clone(), Arc::new(operator), None);
+    let table = Reader::keys(operator, blocks.clone());
     let plan = LogicalPlanBuilder::scan(
         NAME,
         datafusion::datasource::provider_as_source(Arc::new(table)),
@@ -61,7 +60,8 @@ pub(crate) fn table(
     status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
 }
 
-struct Relation {
+#[derive(Clone)]
+pub(crate) struct Relation {
     schema: SchemaRef,
     prepared: Arc<Prepared>,
 }
@@ -72,20 +72,32 @@ impl fmt::Debug for Relation {
     }
 }
 
-impl PartitionStream for Relation {
-    fn schema(&self) -> &SchemaRef {
+impl Relation {
+    pub(crate) fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
-    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+    pub(crate) fn execute(
+        &self,
+        context: Arc<TaskContext>,
+        direction: Direction,
+        fetch: Option<usize>,
+    ) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
         let prepared = Arc::clone(&self.prepared);
-        let batch_rows = ctx.session_config().batch_size().max(1);
-        let control = ctx.session_config().get_extension::<StatementControl>();
-        crate::table::stream("indexed storage keys", Arc::clone(&schema), ctx, move |_output| {
-            let cursor = prepared.cursor(control)?;
+        let batch_rows = context.session_config().batch_size().max(1);
+        let control = context.session_config().get_extension::<StatementControl>();
+        crate::table::stream("indexed storage keys", Arc::clone(&schema), context, move |_output| {
+            let cursor = prepared.cursor(direction, control)?;
             let admit = cursor.charge()?;
-            Ok(KeyBatches { cursor, schema, rows: Rows::default(), admit, batch_rows, done: false })
+            Ok(KeyBatches {
+                cursor,
+                schema,
+                rows: Rows::default(),
+                admit,
+                batch_rows,
+                remaining: fetch.unwrap_or(usize::MAX),
+            })
         })
     }
 }
@@ -96,7 +108,7 @@ struct KeyBatches {
     rows: Rows,
     admit: Charge,
     batch_rows: usize,
-    done: bool,
+    remaining: usize,
 }
 
 impl KeyBatches {
@@ -126,14 +138,16 @@ impl KeyBatches {
     }
 
     fn advance(&mut self) -> Result<Option<RecordBatch>> {
-        if self.done {
+        if self.remaining == 0 {
             return Ok(None);
         }
         let mut batch_bytes: usize = 0;
         // Bound: each pass consumes one posting row up to batch_rows or BATCH_BYTES.
-        while self.rows.block.len() < self.batch_rows && batch_bytes < crate::table::BATCH_BYTES {
+        while self.rows.block.len() < self.batch_rows.min(self.remaining)
+            && batch_bytes < crate::table::BATCH_BYTES
+        {
             let Some(next) = self.cursor.next_row() else {
-                self.done = true;
+                self.remaining = self.rows.block.len();
                 break;
             };
             let matched = next?;
@@ -145,6 +159,7 @@ impl KeyBatches {
             return Ok(None);
         }
         let batch = self.rows.finish(&self.schema)?;
+        self.remaining -= batch.num_rows();
         self.admit.resize(self.rows.joined.capacity()).map_err(lookup::memory)?;
         Ok(Some(batch))
     }
@@ -157,7 +172,7 @@ impl Iterator for KeyBatches {
         match self.advance() {
             Ok(batch) => batch.map(Ok),
             Err(error) => {
-                self.done = true;
+                self.remaining = 0;
                 Some(Err(error))
             }
         }

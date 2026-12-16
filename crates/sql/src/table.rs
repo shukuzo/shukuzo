@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow::array::{
     ArrayRef, RecordBatch, RecordBatchOptions, StringArray, UInt8Array, UInt16Array,
 };
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::MemTable;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::Result;
@@ -219,7 +219,7 @@ impl<F, I> Batches<F, I> {
 
 /// `schema` in the view types a typed read of its files produces.
 pub(crate) fn views(schema: &SchemaRef) -> SchemaRef {
-    Arc::new(arrow::datatypes::Schema::new_with_metadata(
+    Arc::new(Schema::new_with_metadata(
         schema.fields().iter().map(|field| shukuzo_core::schema::view(field)).collect::<Vec<_>>(),
         schema.metadata().clone(),
     ))
@@ -267,6 +267,14 @@ pub(crate) fn chains(tables: &Tables) -> Result<MemTable> {
     MemTable::try_new(batch.schema(), vec![vec![batch]])
 }
 
+pub(crate) fn body_fields(schema: &SchemaRef) -> SchemaRef {
+    let mut fields = Vec::from(views(schema).fields().as_ref());
+    fields.push(Arc::new(crate::block::BlocksColumn::Hash.field()));
+    fields.push(Arc::new(Field::new("size", DataType::UInt32, false)));
+    fields.push(Arc::new(Field::new("encoded", DataType::BinaryView, false)));
+    Arc::new(Schema::new(fields))
+}
+
 pub(crate) fn extrinsics(plan: LogicalPlan) -> Result<ViewTable> {
     let mut columns = vec![prelude::col("block")];
     if plan.schema().has_column_with_unqualified_name("timestamp") {
@@ -279,6 +287,11 @@ pub(crate) fn extrinsics(plan: LogicalPlan) -> Result<ViewTable> {
             datafusion::functions::core::expr_fn::get_field(prelude::col("value"), member.name())
                 .alias(member.name())
         }));
+    }
+    for name in ["hash", "size", "encoded"] {
+        if plan.schema().has_column_with_unqualified_name(name) {
+            columns.push(prelude::col(name));
+        }
     }
     let plan = LogicalPlanBuilder::from(plan)
         .filter(prelude::col("index").is_not_null())?

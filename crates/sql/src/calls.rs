@@ -1,36 +1,31 @@
 //! Call and event payloads are records of the fields of one declared arm.
 use core::ops::{ControlFlow, RangeInclusive};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryViewArray, ListArray, StringViewBuilder, StructArray,
-    UInt32Array,
+    Array as _, ArrayRef, AsArray as _, BinaryViewArray, BinaryViewBuilder, ByteView,
+    StringViewBuilder, UInt32Array,
 };
-use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, TableReference};
-use datafusion::functions::core::expr_fn;
-use datafusion::logical_expr::{self, LogicalPlan, LogicalPlanBuilder};
 use shukuzo_core::decode::program::declared::Selection;
 use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
-use shukuzo_core::schema::declaration::Tree;
-use shukuzo_core::ss58::Format;
+use shukuzo_core::schema::declaration::{Tree, Wire};
 use shukuzo_store::ReadView;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
 
 use crate::errors::{Errors, ResolutionPoint};
 use crate::tables::Statement;
-use crate::{error, export, storage};
+use crate::{error, storage};
 
 /// The outer call type reports itself at the root and wherever the runtime nests it.
-pub(crate) struct Walk(Program);
+struct Walk(Program);
 
 impl Walk {
-    pub(crate) fn try_new(resolved: &Resolved, charge: &mut Charge) -> Result<Self> {
+    fn try_new(resolved: &Resolved, charge: &mut Charge) -> Result<Self> {
         let source = resolved.bind(&Tree::OuterCall, &[]).map_err(error::external("calls"))?;
         let field = Arc::new(Field::new("call", DataType::Null, true));
         Program::reporting(
@@ -44,7 +39,7 @@ impl Walk {
     }
 
     /// Each position is the report's index before any filtering by pallet or name.
-    pub(crate) fn rows<T, F: FnMut(&[ScannedMember]) -> Result<T>>(
+    fn rows<T, F: FnMut(&[ScannedMember]) -> Result<T>>(
         &self,
         block: u32,
         bytes: &[u8],
@@ -78,39 +73,6 @@ pub(crate) struct Payload {
 }
 
 impl Payload {
-    pub(crate) fn try_new(
-        resolved: &Resolved,
-        format: Option<Format>,
-        charge: &mut Charge,
-    ) -> Result<Self> {
-        let kind = if matches!(resolved.definition().as_ref(), Definition::Call(_)) {
-            Kind::Call
-        } else {
-            Kind::Event
-        };
-        let (selection, owner) = payload_type(resolved, charge)?
-            .finish(mode(kind))
-            .map_err(error::external("payload"))?;
-        Self::compile(resolved, &selection.with_ss58(format), owner, charge)
-    }
-
-    pub(crate) fn select(
-        &self,
-        block: u32,
-        bytes: &[u8],
-        members: &[ScannedMember],
-        errors: &mut Errors,
-        charge: &mut Charge,
-    ) -> Result<(UInt32Array, ArrayRef)> {
-        let mut positions = Vec::new();
-        charge.reserve(&mut positions, members.len()).map_err(error::external("calls"))?;
-        let selected = members.iter().enumerate().filter_map(|(index, member)| {
-            self.selected(bytes, member, index, &mut positions).map(|value| (block, value))
-        });
-        let values = self.values(selected, Some(&(bytes, members)), errors, charge)?;
-        Ok((UInt32Array::from(positions), values))
-    }
-
     /// Each slice contains one whole occurrence including the pallet and arm discriminants.
     pub(crate) fn values<'input, I: IntoIterator<Item = (u32, &'input [u8])>>(
         &self,
@@ -167,21 +129,6 @@ impl Payload {
         let program =
             Program::declared(&binding, selection, charge).map_err(error::external("payload"))?;
         Ok(Self { indices: arm.root.indices, program: (program, owner) })
-    }
-
-    fn selected<'input>(
-        &self,
-        bytes: &'input [u8],
-        member: &ScannedMember,
-        index: usize,
-        positions: &mut Vec<u32>,
-    ) -> Option<&'input [u8]> {
-        let value = bytes.get(member.range().clone()).expect("a report is part of its call");
-        if !value.starts_with(&self.indices) {
-            return None;
-        }
-        positions.push(u32::try_from(index).expect("a call has at least two bytes"));
-        Some(value)
     }
 }
 
@@ -263,10 +210,15 @@ impl Arm {
     }
 }
 
-fn payload_type(resolved: &Resolved, charge: &mut Charge) -> Result<Shape> {
+fn payload_arm(resolved: &Resolved) -> &Wire<shukuzo_store::code::declared::Arm> {
     let (Definition::Call(arm) | Definition::Event(arm)) = resolved.definition().as_ref() else {
         unreachable!("only calls and events have a payload")
     };
+    arm
+}
+
+fn payload_type(resolved: &Resolved, charge: &mut Charge) -> Result<Shape> {
+    let arm = payload_arm(resolved);
     let tree = Tree::Record(arm.root.fields.clone());
     let binding = resolved.bind(&tree, &arm.definitions).map_err(error::external("payload"))?;
     Shape::bound("value", &binding, charge).map_err(error::external("payload"))
@@ -283,6 +235,8 @@ pub(crate) struct Runs {
     kind: Kind,
     aligned: Selection,
     owner: Arc<FieldOwner>,
+    spans: Vec<(RangeInclusive<u32>, [u8; 2])>,
+    boundary: Option<(u32, Arc<DataFusionError>)>,
     charge: Charge,
 }
 
@@ -308,78 +262,47 @@ impl Runs {
             .finish(selected_mode)
             .map_err(error::external("payload"))?;
         let selected = storage::runtime(view, arm.at, &mut scratch)?;
-        let mut next = *blocks.start();
-        let mut incompatible = None;
-        // Bound: each earlier runtime ends before the selected runtime starts.
-        loop {
-            if next > *blocks.end() || next >= *selected.blocks.start() {
-                break;
-            }
-            let mut working = charge.split(0);
-            let earlier = storage::runtime(view, next, &mut working)?;
-            let first = next;
-            next = *earlier.blocks.end() + 1;
-            let held = arm.read(view, kind, first, &mut working)?;
-            let resolved = match held {
-                Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
-                Held::Typed { declared: None, retained: _ } => continue,
-                Held::Unread(_) | Held::Untyped(_) => {
-                    return Err(arm.failure(view, first, &held, &mut working)?);
-                }
-            };
-            let source = payload_type(&resolved, &mut working)?;
-            let destination = payload_type(&target, &mut working)?;
-            let member = match source.merge(destination).and_then(|shape| shape.finish(mode)) {
-                Ok((merged, _)) if merged.field() == aligned.field() => continue,
-                Ok(_) => Vec::new(),
-                Err(failure) if failure.is_incompatible() => storage::member_path(failure, &[]),
-                Err(failure) => return Err(error::external("payload")(failure)),
-            };
-            let before = payload_type(&resolved, &mut working)?;
-            let after = payload_type(&target, &mut working)?;
-            let (left, right) = Shape::describe_pair(&before, &after, &member, &mut working)
-                .map_err(error::external("payload"))?;
-            incompatible = Some(error::declared::payload(
-                &arm.name,
-                &member,
-                *selected.blocks.start()..=arm.at,
-                *earlier.blocks.end(),
-                (earlier.spec, left),
-                (selected.spec, right),
-            ));
-        }
-        if let Some(failure) = incompatible {
-            return Err(failure);
-        }
-        Ok(Self {
+        let mut runs = Self {
             view: view.clone(),
             arm: arm.clone(),
             kind,
             aligned: aligned.with_ss58(format),
             owner,
+            spans: Vec::new(),
+            boundary: None,
             charge: charge.split(0),
-        })
+        };
+        runs.include(selected.blocks.clone(), &target)?;
+        runs.earlier(blocks, &selected, &target)?;
+        runs.spans.reverse();
+        Ok(runs)
+    }
+
+    pub(crate) fn boundary(&self) -> Option<u32> {
+        self.boundary.as_ref().map(|(last, _)| *last)
+    }
+
+    pub(crate) fn check(&self, block: u32) -> Result<()> {
+        if let Some((last, failure)) = &self.boundary
+            && block <= *last
+        {
+            return Err(DataFusionError::from(failure));
+        }
+        Ok(())
     }
 
     pub(crate) const fn aligned(&self) -> &Selection {
         &self.aligned
     }
 
-    pub(crate) fn indices(&self, block: u32) -> Result<Option<[u8; 2]>> {
-        let mut scratch = self
-            .charge
-            .budget()
-            .expect("the statement provides a budget")
-            .charge(0)
-            .map_err(error::external("events"))?;
-        let held = self.arm.read(&self.view, self.kind, block, &mut scratch)?;
-        let Held::Typed { declared: Some((resolved, _)), retained: _ } = held else {
-            return Ok(None);
-        };
-        let Definition::Event(arm) = resolved.definition().as_ref() else {
-            unreachable!("an event arm")
-        };
-        Ok(Some(arm.root.indices))
+    pub(crate) fn spans(&self) -> &[(RangeInclusive<u32>, [u8; 2])] {
+        &self.spans
+    }
+
+    pub(crate) fn indices(&self, block: u32) -> Option<[u8; 2]> {
+        let spans = self.spans();
+        let index = spans.partition_point(|(span, _)| *span.end() < block);
+        spans.get(index).filter(|(span, _)| span.contains(&block)).map(|(_, tags)| *tags)
     }
 
     pub(crate) fn payload(
@@ -399,88 +322,70 @@ impl Runs {
             Held::Unread(_) | Held::Untyped(_) => unreachable!("planning checked the arm"),
         }
     }
-}
 
-/// Programs for the payloads printed under the current runtime.
-pub(crate) struct Text {
-    view: ReadView,
-    kind: Kind,
-    format: Option<Format>,
-    blocks: Option<RangeInclusive<u32>>,
-    programs: BTreeMap<String, BTreeMap<String, Payload>>,
-}
-
-impl Text {
-    pub(crate) fn new(view: &ReadView, kind: Kind) -> Self {
-        Self {
-            view: view.clone(),
-            kind,
-            format: crate::ss58::format(view.store().chain().ss58_format()),
-            blocks: None,
-            programs: BTreeMap::new(),
-        }
-    }
-
-    pub(crate) fn errors(&self, charge: &mut Charge) -> Errors {
-        Errors::new(self.view.clone(), self.format, ResolutionPoint::Execution, charge.split(0))
-    }
-
-    pub(crate) fn events(
+    fn earlier(
         &mut self,
-        rows: &[(u32, crate::events::Record<'_>)],
-        labels: &StructArray,
-        errors: &mut Errors,
-        window: &mut Charge,
-    ) -> Result<ArrayRef> {
-        let pallets = labels
-            .column_by_name("pallet")
-            .expect("text events include the pallet")
-            .as_string_view();
-        let names =
-            labels.column_by_name("name").expect("text events include the name").as_string_view();
-        let mut output = StringViewBuilder::with_capacity(rows.len());
-        for (row, &(block, record)) in rows.iter().enumerate() {
-            let payload = self.program(block, pallets.value(row), names.value(row), window)?;
-            let value =
-                payload.values([(block, record.event)], None, errors, &mut window.split(0))?;
-            let printed = export::value_text(value.as_ref(), 0)?;
-            window.grow(size_of::<u128>() + printed.len()).map_err(error::external("events"))?;
-            output.append_value(printed);
-        }
-        Ok(Arc::new(output.finish()))
-    }
-
-    fn program(
-        &mut self,
-        block: u32,
-        pallet: &str,
-        name: &str,
-        charge: &mut Charge,
-    ) -> Result<&Payload> {
-        if !self.blocks.as_ref().is_some_and(|blocks| blocks.contains(&block)) {
-            self.programs.clear();
-            self.blocks = Some(storage::runtime(&self.view, block, &mut charge.split(0))?.blocks);
-        }
-        if !self.programs.contains_key(pallet) {
-            let _ = self.programs.insert(String::from(pallet), BTreeMap::new());
-        }
-        let members = self.programs.get_mut(pallet).expect("the pallet has a program directory");
-        if !members.contains_key(name) {
-            let mut scratch = charge.split(0);
-            let mut rows = self
-                .view
-                .declaration_runs(self.kind, pallet, name, &(block..=block), &mut scratch)
-                .map_err(error::external("declarations"))?;
-            let Some((_, Held::Typed { declared: Some((resolved, _)), retained: _ })) = rows.pop()
-            else {
-                return Err(DataFusionError::Execution(format!(
-                    "no declaration of {pallet}.{name} at block {block}"
-                )));
+        blocks: &RangeInclusive<u32>,
+        selected: &shukuzo_store::code::declared::Run,
+        target: &Resolved,
+    ) -> Result<()> {
+        let mut next = *selected.blocks.start();
+        // Bound: each runtime starts before the one just checked.
+        loop {
+            if next <= *blocks.start() {
+                break;
+            }
+            let mut working = self.charge.split(0);
+            let earlier =
+                storage::runtime(&self.view, (next - 1).min(*blocks.end()), &mut working)?;
+            next = *earlier.blocks.start();
+            let first = next.max(*blocks.start());
+            let held = self.arm.read(&self.view, self.kind, first, &mut working)?;
+            let resolved = match held {
+                Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
+                Held::Typed { declared: None, retained: _ } => continue,
+                Held::Unread(_) | Held::Untyped(_) => {
+                    return Err(self.arm.failure(&self.view, first, &held, &mut working)?);
+                }
             };
-            let payload = Payload::try_new(&resolved, self.format, &mut scratch)?;
-            let _ = members.insert(String::from(name), payload);
+            let source = payload_type(&resolved, &mut working)?;
+            let destination = payload_type(target, &mut working)?;
+            let member =
+                match source.merge(destination).and_then(|shape| shape.finish(mode(self.kind))) {
+                    Ok((merged, _)) if merged.field() == self.aligned.field() => {
+                        self.include(earlier.blocks, &resolved)?;
+                        continue;
+                    }
+                    Ok(_) => Vec::new(),
+                    Err(failure) if failure.is_incompatible() => storage::member_path(failure, &[]),
+                    Err(failure) => return Err(error::external("payload")(failure)),
+                };
+            let before = payload_type(&resolved, &mut working)?;
+            let after = payload_type(target, &mut working)?;
+            let (left, right) = Shape::describe_pair(&before, &after, &member, &mut working)
+                .map_err(error::external("payload"))?;
+            let last = *earlier.blocks.end();
+            let failure = error::declared::payload(
+                &self.arm.name,
+                &member,
+                *selected.blocks.start()..=self.arm.at,
+                last,
+                (earlier.spec, left),
+                (selected.spec, right),
+            );
+            self.boundary = Some((last, Arc::new(failure)));
+            break;
         }
-        Ok(members.get(name).expect("a program was bound at this block"))
+        Ok(())
+    }
+
+    fn include(&mut self, blocks: RangeInclusive<u32>, resolved: &Resolved) -> Result<()> {
+        if self.spans.len() == self.spans.capacity() {
+            let extra = self.spans.capacity().max(1);
+            self.charge.reserve(&mut self.spans, extra).map_err(error::external("payload"))?;
+        }
+        self.spans.push((blocks, payload_arm(resolved).root.indices));
+        Ok(())
     }
 }
 
@@ -510,26 +415,29 @@ pub(crate) fn fields(
         unreachable!("the envelope is a struct")
     };
     let (_, address) = members.find("address").expect("the envelope has an address");
+    let payload = arm.map(|arm| arm.field(view, Kind::Call, charge)).transpose()?;
+    Ok(crate::block::time::fields(&crate::table::views(&schema(Arc::clone(address), payload))))
+}
+
+fn schema(address: FieldRef, payload: Option<FieldRef>) -> SchemaRef {
     let mut fields = Vec::from(
         ["block", "extrinsic", "call"]
             .map(|label| Arc::new(Field::new(label, DataType::UInt32, label != "block"))),
     );
-    fields.push(Arc::clone(address));
-    if let Some(arm) = arm {
-        fields.push(arm.field(view, Kind::Call, charge)?);
+    fields.push(address);
+    if let Some(value) = payload {
+        fields.push(value);
     } else {
         fields.extend(
-            ["pallet", "name", "value"]
-                .map(|label| Arc::new(Field::new(label, DataType::Utf8View, true))),
+            ["pallet", "name"].map(|label| Arc::new(Field::new(label, DataType::Utf8View, true))),
         );
+        fields.push(Arc::new(Field::new("encoded", DataType::BinaryView, true)));
     }
-    Ok(crate::block::time::fields(&crate::table::views(&Arc::new(Schema::new(fields)))))
+    Arc::new(Schema::new(fields))
 }
 
 pub(crate) struct Read {
-    view: ReadView,
     typed: Option<Runs>,
-    fields: Fields,
 }
 
 impl Read {
@@ -537,102 +445,76 @@ impl Read {
         statement: &Statement,
         arm: Option<&Arm>,
         blocks: &RangeInclusive<u32>,
-        projection: &storage::Projection,
     ) -> Result<Self> {
         let mut charge = statement.declaration_charge()?;
         let typed = arm
             .map(|name| Runs::try_new(&statement.view, Kind::Call, name, blocks, &mut charge))
             .transpose()?;
-        let mut fields = vec![Arc::new(Field::new("call", DataType::UInt32, false))];
-        if typed.is_none() {
-            fields.extend(
-                ["pallet", "name"]
-                    .map(|label| Arc::new(Field::new(label, DataType::Utf8View, false))),
-            );
-        }
-        if projection.uses("value") {
-            fields.push(match &typed {
-                Some(runs) => Arc::clone(runs.aligned.field()),
-                None => Arc::new(Field::new("value", DataType::Utf8View, false)),
-            });
-        }
-        Ok(Self { view: statement.view.clone(), typed, fields: Fields::from(fields) })
+        Ok(Self { typed })
     }
 
-    pub(crate) fn field(&self) -> Field {
-        Field::new("call", DataType::List(self.element()), true)
+    pub(crate) fn runs(&self) -> Option<&Runs> {
+        self.typed.as_ref()
     }
 
-    pub(crate) fn plan(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        let mut columns = vec![
-            logical_expr::col("block"),
-            logical_expr::col("timestamp"),
-            logical_expr::col("extrinsic"),
-            logical_expr::col("address"),
-        ];
-        for field in &self.fields {
-            columns.push(
-                expr_fn::get_field(logical_expr::col("members"), field.name()).alias(field.name()),
-            );
-        }
-        LogicalPlanBuilder::from(plan)
-            .filter(logical_expr::col("index").is_not_null())?
-            .project([
-                logical_expr::col("block"),
-                logical_expr::col("timestamp"),
-                logical_expr::col("index").alias("extrinsic"),
-                expr_fn::get_field(logical_expr::col("value"), "address").alias("address"),
-                expr_fn::get_field(logical_expr::col("value"), "call").alias("members"),
-            ])?
-            .unnest_column("members")?
-            .project(columns)?
-            .build()
-    }
-
-    fn element(&self) -> FieldRef {
-        Arc::new(Field::new("item", DataType::Struct(self.fields.clone()), false))
+    pub(crate) fn fields(&self, address: FieldRef) -> SchemaRef {
+        schema(address, self.typed.as_ref().map(|runs| Arc::clone(runs.aligned.field())))
     }
 }
 
 pub(crate) struct Source {
-    read: Arc<Read>,
-    walk: Walk,
-    fields: Fields,
     body: Arc<storage::BodyDeclaration>,
-    payload: Option<Payload>,
-    text: Text,
-    errors: Errors,
+    walk: Walk,
+    indices: Option<[u8; 2]>,
+    payload: Option<(Payload, Errors)>,
 }
 
 impl Source {
     pub(crate) fn open(
-        read: &Arc<Read>,
+        read: &Read,
         body: Arc<storage::BodyDeclaration>,
-        fields: Fields,
         block: u32,
+        paths: Option<&[Vec<usize>]>,
+        fields: &Fields,
         charge: &mut Charge,
     ) -> Result<Self> {
+        let mut indices = None;
+        let mut payload = None;
+        if let Some(runs) = &read.typed {
+            if fields.find("value").is_some() {
+                let projected;
+                let selected = if let Some(paths) = paths {
+                    let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+                    projected = runs.aligned.project(&paths).map_err(error::external("calls"))?;
+                    &projected
+                } else {
+                    &runs.aligned
+                };
+                let value = runs
+                    .payload(block, selected, charge)?
+                    .expect("each input selects a declared call");
+                indices = Some(value.indices);
+                let errors = Errors::new(
+                    runs.view.clone(),
+                    crate::ss58::format(runs.view.store().chain().ss58_format()),
+                    ResolutionPoint::Execution,
+                    charge.split(0),
+                );
+                payload = Some((value, errors));
+            } else {
+                indices = Some(runs.indices(block).expect("each input selects a declared call"));
+            }
+        }
         let walk = Walk::try_new(&body.resolved, charge)?;
-        let payload = match &read.typed {
-            Some(runs) => runs.payload(block, &runs.aligned, charge)?,
-            None => None,
-        };
-        let mut text = Text::new(&read.view, Kind::Call);
-        text.blocks = Some(body.blocks.clone());
-        let errors = text.errors(charge);
-        Ok(Self { read: Arc::clone(read), walk, fields, body, payload, text, errors })
+        Ok(Self { body, walk, indices, payload })
     }
 
-    pub(crate) fn wire(&self) -> Fields {
-        let mut wire = Vec::with_capacity(self.fields.len());
-        for field in &self.fields {
-            if field.name() == "call" {
-                let encoded = Field::new("encoded", DataType::BinaryView, true);
-                let call = Field::new("call", DataType::Struct(Fields::from(vec![encoded])), true);
-                wire.push(Arc::new(call));
-            } else {
-                wire.push(Arc::clone(field));
-            }
+    pub(crate) fn wire(fields: &Fields) -> Fields {
+        let encoded = Field::new("encoded", DataType::BinaryView, true);
+        let call = Field::new("call", DataType::Struct(Fields::from(vec![encoded])), true);
+        let mut wire = vec![Arc::new(call)];
+        if let Some((_, address)) = fields.find("address") {
+            wire.push(Arc::clone(address));
         }
         Fields::from(wire)
     }
@@ -641,176 +523,243 @@ impl Source {
         &mut self,
         blocks: &[u32],
         array: &ArrayRef,
+        fields: &Fields,
+        limit: usize,
         charge: &mut Charge,
-    ) -> Result<ArrayRef> {
-        let body = array.as_struct();
-        let (index, _) = body.fields().find("call").expect("the envelope projects calls");
-        let encoded = body
-            .column(index)
+    ) -> Result<Expanded> {
+        let call = array.as_struct().column_by_name("call").expect("the envelope projects calls");
+        let calls = call
             .as_struct()
             .column_by_name("encoded")
             .expect("a wire call has encoded bytes")
             .as_binary_view();
-        let calls = self.members(blocks, encoded, charge)?;
-        let mut columns = Vec::from(body.columns());
-        *columns.get_mut(index).expect("every struct field has a column") = calls;
-        Ok(Arc::new(StructArray::try_new(self.fields.clone(), columns, body.nulls().cloned())?))
-    }
-
-    fn members(
-        &mut self,
-        blocks: &[u32],
-        calls: &BinaryViewArray,
-        charge: &mut Charge,
-    ) -> Result<ArrayRef> {
-        let mut offsets = Vec::with_capacity(blocks.len());
-        let mut result = Expanded::new(&self.read.fields);
+        let mut result = Expanded::new(fields, calls);
+        for indices in [&mut result.parents, &mut result.positions].into_iter().flatten() {
+            charge.reserve(indices, calls.len()).map_err(error::external("calls"))?;
+        }
+        let wire = if result.pallets.is_some() || result.names.is_some() {
+            Some(
+                self.body
+                    .resolved
+                    .outer(OuterEnum::Call)
+                    .map_err(error::external("calls"))?
+                    .as_ref(),
+            )
+        } else {
+            None
+        };
         // reason: the decoder emits one call slot for each body row.
-        for (&block, value) in blocks.iter().zip(calls.iter()) {
-            let Some(encoded) = value else {
-                offsets.push(0);
-                continue;
-            };
-            let start = result.positions.len();
-            if self.read.typed.is_some() && self.payload.is_none() {
-                offsets.push(0);
-                continue;
+        for (row, (&block, bytes)) in blocks.iter().zip(calls.iter()).enumerate() {
+            if result.count == limit {
+                break;
             }
-            self.walk.rows(block, encoded, &mut charge.split(0), |members| {
-                match &self.payload {
-                    Some(payload) => {
-                        result.typed(payload, block, encoded, members, &mut self.errors, charge)
-                    }
-                    None => result.text(
-                        &self.body.resolved,
+            let Some(bytes) = bytes else { continue };
+            let start = result.count;
+            self.walk.rows(block, bytes, &mut charge.split(0), |members| {
+                let taken = (limit - start).min(members.len());
+                if let Some(positions) = &mut result.positions {
+                    charge.reserve(positions, taken).map_err(error::external("calls"))?;
+                }
+                if let Some(indices) = self.indices {
+                    result.typed(
+                        indices,
+                        &mut self.payload,
                         block,
-                        &(encoded, members),
-                        &mut self.text,
-                        &mut self.errors,
+                        &(bytes, members),
+                        taken,
                         charge,
-                    ),
+                    )
+                } else {
+                    let view = ByteView::from(*calls.views().get(row).expect("one view per call"));
+                    result.general(
+                        wire,
+                        view,
+                        bytes,
+                        members.get(..taken).expect("the limit fits the reports"),
+                        charge,
+                    )
                 }
             })?;
-            offsets.push(result.positions.len() - start);
+            if let Some(parents) = &mut result.parents {
+                charge.reserve(parents, result.count - start).map_err(error::external("calls"))?;
+                parents.resize(result.count, u32::try_from(row).expect("a batch fits in u32"));
+            }
         }
-        let columns = result.finish(self.read.typed.as_ref(), charge)?;
-        let members = StructArray::try_new(self.read.fields.clone(), columns, None)?;
-        Ok(Arc::new(ListArray::try_new(
-            self.read.element(),
-            OffsetBuffer::from_lengths(offsets),
-            Arc::new(members),
-            None,
-        )?))
+        Ok(result)
     }
 }
 
-struct Expanded {
-    values: bool,
-    positions: Vec<u32>,
-    pallets: StringViewBuilder,
-    names: StringViewBuilder,
-    output: StringViewBuilder,
+pub(crate) struct Expanded {
+    count: usize,
+    parents: Option<Vec<u32>>,
+    positions: Option<Vec<u32>>,
+    pallets: Option<StringViewBuilder>,
+    names: Option<StringViewBuilder>,
+    encoded: Option<BinaryViewBuilder>,
     parts: Vec<ArrayRef>,
 }
 
 impl Expanded {
-    fn new(fields: &Fields) -> Self {
+    pub(crate) fn rows(&mut self) -> (usize, Option<UInt32Array>) {
+        (self.count, self.parents.take().map(UInt32Array::from))
+    }
+
+    pub(crate) fn column(&mut self, field: &FieldRef, charge: &mut Charge) -> Result<ArrayRef> {
+        Ok(match field.name().as_str() {
+            "call" => Arc::new(UInt32Array::from(
+                self.positions.take().expect("the scan projects call positions"),
+            )),
+            "pallet" => {
+                Arc::new(self.pallets.as_mut().expect("the scan projects pallets").finish())
+            }
+            "name" => Arc::new(self.names.as_mut().expect("the scan projects names").finish()),
+            "encoded" => Arc::new(self.encoded.as_mut().expect("the scan projects bytes").finish()),
+            "value" => concatenate(field, &self.parts, charge)?,
+            _ => unreachable!("a call member column"),
+        })
+    }
+
+    fn new(fields: &Fields, calls: &BinaryViewArray) -> Self {
+        let parents = fields.iter().any(|field| {
+            matches!(field.name().as_str(), "block" | "timestamp" | "extrinsic" | "address")
+        });
+        let encoded = if fields.find("encoded").is_some() {
+            let mut builder = BinaryViewBuilder::with_capacity(calls.len());
+            for buffer in calls.data_buffers() {
+                let _ = builder.append_block(buffer.clone());
+            }
+            Some(builder)
+        } else {
+            None
+        };
         Self {
-            values: fields.find("value").is_some(),
-            positions: Vec::new(),
-            pallets: StringViewBuilder::new(),
-            names: StringViewBuilder::new(),
-            output: StringViewBuilder::new(),
+            count: 0,
+            parents: if parents { Some(Vec::new()) } else { None },
+            positions: fields.find("call").map(|_| Vec::new()),
+            pallets: fields.find("pallet").map(|_| StringViewBuilder::new()),
+            names: fields.find("name").map(|_| StringViewBuilder::new()),
+            encoded,
             parts: Vec::new(),
         }
     }
 
     fn typed(
         &mut self,
-        payload: &Payload,
+        indices: [u8; 2],
+        payload: &mut Option<(Payload, Errors)>,
         block: u32,
-        encoded: &[u8],
-        members: &[ScannedMember],
-        errors: &mut Errors,
+        calls: &(&[u8], &[ScannedMember]),
+        taken: usize,
         charge: &mut Charge,
     ) -> Result<()> {
-        charge.reserve(&mut self.positions, members.len()).map_err(error::external("calls"))?;
-        if self.values {
-            let (indices, part) = payload.select(block, encoded, members, errors, charge)?;
-            self.positions.extend_from_slice(indices.values());
-            charge.reserve(&mut self.parts, 1).map_err(error::external("calls"))?;
-            self.parts.push(part);
-        } else {
-            for (position, member) in members.iter().enumerate() {
-                let _ = payload.selected(encoded, member, position, &mut self.positions);
-            }
+        let (bytes, members) = calls;
+        let selected = members
+            .iter()
+            .enumerate()
+            .filter_map(|(position, member)| self.matching(indices, block, bytes, position, member))
+            .take(taken);
+        let Some((payload, errors)) = payload else {
+            let _ = selected.count();
+            return Ok(());
+        };
+        let mut selected = selected.peekable();
+        if selected.peek().is_none() {
+            return Ok(());
+        }
+        let part = payload.values(selected, Some(calls), errors, charge)?;
+        if self.parts.len() == self.parts.capacity() {
+            let additional = self.parts.len().max(1);
+            charge.reserve(&mut self.parts, additional).map_err(error::external("calls"))?;
+        }
+        self.parts.push(part);
+        Ok(())
+    }
+
+    fn matching<'input>(
+        &mut self,
+        indices: [u8; 2],
+        block: u32,
+        bytes: &'input [u8],
+        position: usize,
+        member: &ScannedMember,
+    ) -> Option<(u32, &'input [u8])> {
+        let value = bytes.get(member.range().clone()).expect("a report lies inside its call");
+        if !value.starts_with(&indices) {
+            return None;
+        }
+        self.count += 1;
+        if let Some(positions) = &mut self.positions {
+            positions.push(u32::try_from(position).expect("a call has at least two bytes"));
+        }
+        Some((block, value))
+    }
+
+    fn general(
+        &mut self,
+        wire: Option<&Wire<Tree>>,
+        view: ByteView,
+        bytes: &[u8],
+        members: &[ScannedMember],
+        charge: &mut Charge,
+    ) -> Result<()> {
+        let taken = members.len();
+        self.count += taken;
+        if let Some(positions) = &mut self.positions {
+            positions.extend(0..u32::try_from(taken).expect("each call has two discriminants"));
+        }
+        if self.encoded.is_none() && wire.is_none() {
+            return Ok(());
+        }
+        if self.encoded.is_some() {
+            charge.grow(taken * size_of::<u128>()).map_err(error::external("calls"))?;
+        }
+        for member in members {
+            let range = member.range();
+            let value = bytes.get(range.clone()).expect("a report lies inside its call");
+            self.append(wire, view, range.start, value, charge)?;
         }
         Ok(())
     }
 
-    fn text(
+    fn append(
         &mut self,
-        source: &Resolved,
-        block: u32,
-        row: &(&[u8], &[ScannedMember]),
-        text: &mut Text,
-        errors: &mut Errors,
+        wire: Option<&Wire<Tree>>,
+        view: ByteView,
+        offset: usize,
+        bytes: &[u8],
         charge: &mut Charge,
     ) -> Result<()> {
-        let (encoded, members) = *row;
-        let wire = source.outer(OuterEnum::Call).map_err(error::external("calls"))?;
-        charge
-            .grow(members.len() * (2 * size_of::<u128>() + size_of::<u32>()))
-            .map_err(error::external("calls"))?;
-        for (position, member) in members.iter().enumerate() {
-            let bytes =
-                encoded.get(member.range().clone()).expect("the call report is in this extrinsic");
-            let [pallet_index, arm_index, ..] = bytes else {
-                unreachable!("a call has two discriminants")
-            };
-            let pallet = wire
-                .pallets()
-                .and_then(|arms| arms.choices().find(|arm| arm.index() == *pallet_index))
-                .expect("a scanned call has a pallet");
+        if let Some(encoded) = &mut self.encoded {
+            let length = u32::try_from(bytes.len()).expect("a call fits its parent view");
+            if length <= arrow::array::MAX_INLINE_VIEW_LEN {
+                encoded.append_value(bytes);
+            } else {
+                let start = u32::try_from(offset).expect("a call starts inside its parent view");
+                encoded.try_append_view(view.buffer_index, view.offset + start, length)?;
+            }
+        }
+        let Some(wire) = wire else { return Ok(()) };
+        let [pallet_index, arm_index, ..] = bytes else {
+            unreachable!("a call has two discriminants")
+        };
+        let pallet = wire
+            .pallets()
+            .and_then(|arms| arms.choices().find(|arm| arm.index() == *pallet_index))
+            .expect("a scanned call has a pallet");
+        if let Some(pallets) = &mut self.pallets {
+            charge
+                .grow(size_of::<u128>() + pallet.name().len())
+                .map_err(error::external("calls"))?;
+            pallets.append_value(pallet.name());
+        }
+        if let Some(names) = &mut self.names {
             let name = wire
                 .wrapped(&pallet)
                 .and_then(|arms| arms.choices().find(|arm| arm.index() == *arm_index))
                 .expect("a scanned call has a name");
-            self.positions.push(u32::try_from(position).expect("one position per encoded call"));
-            self.pallets.append_value(pallet.name());
-            self.names.append_value(name.name());
-            if self.values {
-                let payload = text.program(block, pallet.name(), name.name(), charge)?;
-                let column = payload.values(
-                    [(block, bytes)],
-                    Some(&(encoded, members)),
-                    errors,
-                    &mut charge.split(0),
-                )?;
-                let printed = export::value_text(column.as_ref(), 0)?;
-                charge.grow(size_of::<u128>() + printed.len()).map_err(error::external("calls"))?;
-                self.output.append_value(printed);
-            }
+            charge.grow(size_of::<u128>() + name.name().len()).map_err(error::external("calls"))?;
+            names.append_value(name.name());
         }
-
         Ok(())
-    }
-
-    fn finish(mut self, typed: Option<&Runs>, charge: &mut Charge) -> Result<Vec<ArrayRef>> {
-        let mut columns: Vec<ArrayRef> = vec![Arc::new(UInt32Array::from(self.positions))];
-        match typed {
-            Some(runs) if self.values => {
-                columns.push(concatenate(runs.aligned.field(), &self.parts, charge)?)
-            }
-            Some(_) => {}
-            None => {
-                columns.push(Arc::new(self.pallets.finish()));
-                columns.push(Arc::new(self.names.finish()));
-                if self.values {
-                    columns.push(Arc::new(self.output.finish()));
-                }
-            }
-        }
-        Ok(columns)
     }
 }

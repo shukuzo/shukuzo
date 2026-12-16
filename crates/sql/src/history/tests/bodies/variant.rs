@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
+use futures::TryStreamExt as _;
 use parity_scale_codec::Encode as _;
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
@@ -115,9 +116,44 @@ fn upgraded_ledger() -> (impl Sized, Arc<shukuzo_store::Store>) {
 }
 
 #[tokio::test]
-async fn refuses_a_change_of_positional_arity() {
+async fn calls_preserve_block_order() {
     let (_directory, store) = upgraded_ledger();
     let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT block, call FROM calls WHERE block BETWEEN 4094 AND 4095 ORDER BY block DESC LIMIT 2";
+    let (plan, stream) = tests::executed(&session, sql).await;
+    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(!display.contains("SortExec"), "{display}");
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+    assert_eq!(
+        rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(),
+        &[4095, 4094]
+    );
+}
+
+#[tokio::test]
+async fn newest_calls_stop_at_the_declaration_change() {
+    let (_directory, store) = upgraded_ledger();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT block, value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095 ORDER BY block DESC";
+    let newest = tests::rows(&mut session, &format!("{sql} LIMIT 1")).await;
+    assert_eq!(newest.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[4095]);
+    let mut stream = session.stream(sql, Vec::new()).await.unwrap();
+    assert_eq!(stream.try_next().await.unwrap().unwrap().columns(), newest.columns());
+    let error = stream.try_next().await.unwrap_err();
+    let session = tests::session(&store, 64 << 20).await;
+    let mut forward = session.stream(&sql.replace("DESC", "ASC"), Vec::new()).await.unwrap();
+    let earlier = forward.try_next().await.unwrap_err();
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        crate::error::wording(&earlier).to_string()
+    );
+    assert!(crate::error::wording(&error).to_string().contains("VERSION AS OF 4094"), "{error}");
+}
+
+#[tokio::test]
+async fn refuses_a_change_of_positional_arity() {
+    let (_directory, store) = upgraded_ledger();
     for (sql, relation) in [
         (
             "SELECT value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095",
@@ -134,7 +170,9 @@ async fn refuses_a_change_of_positional_arity() {
             "events.Ledger.Stored",
         ),
     ] {
-        let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
+        let session = tests::session(&store, 64 << 20).await;
+        let mut stream = session.stream(sql, Vec::new()).await.unwrap();
+        let error = stream.try_next().await.unwrap_err();
         let report = shukuzo_core::error::report(&error);
         let advice = format!("Write {relation} VERSION AS OF 4094 to read it.");
         for expected in [advice.as_str(), "4095", "spec 1", "spec 2"] {

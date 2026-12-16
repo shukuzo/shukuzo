@@ -456,7 +456,7 @@ async fn ordered_body_projections(session: &Session, body: &str) {
         assert!(plan.contains(&(String::from("History"), 1)));
         let sorts =
             plan.iter().any(|(node, _)| matches!(node.as_str(), "SortExec" | "PartialSortExec"));
-        assert_eq!(sorts, by_block || by_index, "{sql}: {plan:?}");
+        assert_eq!(sorts, by_index, "{sql}: {plan:?}");
         assert_ordered(&rows, &[("height", by_block), ("ordinal", by_index)]);
     }
 }
@@ -567,7 +567,7 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::
     assert_eq!(answer(&session, control).await.0, expected);
     let mut failures = Vec::new();
     for sql in [
-        "SELECT count(*) AS n FROM extrinsics AS e(height, instant, block, a, x) WHERE e.height = 8870600 AND e.block = 0",
+        "SELECT count(*) AS n FROM extrinsics AS e(height, instant, block, a, x, hash, size, encoded) WHERE e.height = 8870600 AND e.block = 0",
         "SELECT count(*) AS n FROM extrinsics a CROSS JOIN extrinsics b WHERE a.block = 8870600 AND b.block = 8870600 AND a.extrinsic = 0 AND b.extrinsic = 0",
         "SELECT count(*) AS n FROM extrinsics a CROSS JOIN (extrinsics b CROSS JOIN (SELECT 1 AS pad) k) WHERE a.block = 8870600 AND b.block = 8870600 AND a.extrinsic = 0 AND b.extrinsic = 0",
         "WITH x AS (SELECT block AS height, extrinsic FROM extrinsics) SELECT count(*) AS n FROM x WHERE height = 8870600 AND extrinsic = 0",

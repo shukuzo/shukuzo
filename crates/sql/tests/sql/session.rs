@@ -139,7 +139,7 @@ async fn session_planning_is_read_only() {
         ("CREATE TABLE example AS SELECT 1", "DDL not supported: CreateMemoryTable"),
         (
             "INSERT INTO blocks VALUES (1)",
-            "Inconsistent data length across values list: got 1 values in row 0 but expected 6",
+            "Inconsistent data length across values list: got 1 values in row 0 but expected 7",
         ),
         ("CREATE VIEW v AS SELECT 1", "DDL not supported: CreateView"),
         (

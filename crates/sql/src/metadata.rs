@@ -28,7 +28,7 @@ use shukuzo_store::code::declared::{Definition, Held, Kind, Method, Resolved};
 
 use crate::errors::Errors;
 use crate::relation::Fixed;
-use crate::session::execution::reader::{Reader, Source};
+use crate::session::execution::reader::Reader;
 use crate::{error, export, ss58, storage, table};
 
 const KINDS: [(Kind, &str); 7] = [
@@ -87,12 +87,7 @@ impl TableProvider for Metadata {
         };
         let scan =
             Scan { name: self.name.clone(), view: self.view.clone(), head: self.head, schema };
-        Ok(Arc::new(Reader::new(
-            Source::Fixed(Fixed::Metadata),
-            0..=self.head,
-            Arc::new(scan),
-            limit,
-        )))
+        Ok(Arc::new(Reader::new(Fixed::Metadata, 0..=self.head, Arc::new(scan), limit)))
     }
 }
 

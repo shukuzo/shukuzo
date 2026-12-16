@@ -2,7 +2,8 @@ use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray as _, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array,
+    Array, ArrayRef, AsArray as _, BinaryViewArray, BooleanArray, FixedSizeBinaryBuilder,
+    RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datafusion::common::{DataFusionError, Result};
@@ -17,7 +18,7 @@ use shukuzo_store::file::Version;
 use shukuzo_store::{ReadView, StoreError, schema};
 
 use crate::history::{Declared, Typed, native};
-use crate::{error, table};
+use crate::{calls, error, table};
 
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
 
@@ -32,7 +33,7 @@ pub(crate) enum Emptiness {
 
 /// What the decoders of one input's rows share: the relation they fill and the memory they charge.
 pub(crate) struct Decoding<'shape> {
-    pub value_literal: Option<&'shape dyn Array>,
+    pub scan: Option<&'shape crate::history::Scan>,
     pub active: &'shape mut Option<Box<Recipe>>,
     pub paths: Option<&'shape [Vec<usize>]>,
     /// The relation's fields.
@@ -96,7 +97,7 @@ impl Recipe {
                         value_paths: decoding.paths,
                         removed,
                         ss58: decoding.ss58,
-                        value_literal: decoding.value_literal,
+                        value_literal: decoding.scan.and_then(|scan| scan.value_literal.as_deref()),
                     },
                     charge,
                 )?;
@@ -105,14 +106,7 @@ impl Recipe {
             Declared::Bodies { source, calls } => {
                 let body = source.open(block, &mut charge)?;
                 let blocks = body.blocks.clone();
-                let projection = compile_body(
-                    &body,
-                    calls.as_ref(),
-                    block,
-                    decoding.fields,
-                    decoding.ss58,
-                    charge,
-                )?;
+                let projection = compile_body(&body, calls.as_deref(), block, decoding, charge)?;
                 Ok(Self::Body { blocks, projection })
             }
         }
@@ -157,23 +151,10 @@ pub(crate) struct DeclaredStorage {
     charge: Charge,
 }
 
-#[derive(Clone, Copy)]
-enum BodyColumn {
-    Index,
-    Block,
-    Timestamp,
-    Hashed,
-    Value,
-}
-
-const _: () = assert!(size_of::<BodyColumn>() == 1, "one byte per projected body column");
-
+#[derive(Default)]
 pub(crate) struct DeclaredBodyProjection {
-    fields: SchemaRef,
-    columns: Vec<BodyColumn>,
-    calls: Option<Box<crate::calls::Source>>,
     body: Option<DeclaredBody>,
-    limit: usize,
+    calls: Option<Box<calls::Source>>,
     #[expect(dead_code, reason = "holds the body programs against the query budget")]
     charge: Charge,
 }
@@ -334,72 +315,44 @@ fn encode_value_literal(
 
 fn compile_body(
     declared: &Arc<crate::storage::BodyDeclaration>,
-    read: Option<&Arc<crate::calls::Read>>,
+    read: Option<&calls::Read>,
     block: u32,
-    target: &SchemaRef,
-    ss58: Option<shukuzo_core::ss58::Format>,
+    decoding: &Decoding<'_>,
     mut charge: Charge,
 ) -> Result<DeclaredBodyProjection> {
-    let mut columns = Vec::with_capacity(target.fields().len());
-    let mut value_field = None;
-    for field in target.fields() {
-        match field.name().as_str() {
-            "index" => columns.push(BodyColumn::Index),
-            "block" => columns.push(BodyColumn::Block),
-            "timestamp" => columns.push(BodyColumn::Timestamp),
-            "hashed" => columns.push(BodyColumn::Hashed),
-            "value" => {
-                columns.push(BodyColumn::Value);
-                value_field = Some(Arc::clone(field));
-            }
-            other => {
-                return Err(DataFusionError::Internal(format!(
-                    "unexpected extrinsic column {other}"
-                )));
-            }
+    let target = decoding.fields.fields();
+    let (fields, calls) = if let Some(read) = read {
+        let source = calls::Source::open(
+            read,
+            Arc::clone(declared),
+            block,
+            decoding.paths,
+            target,
+            &mut charge,
+        )?;
+        (calls::Source::wire(target), Some(Box::new(source)))
+    } else {
+        let Some((_, value)) = target.find("value") else {
+            return Ok(DeclaredBodyProjection::default());
+        };
+        if value.data_type() == &DataType::Null {
+            return Ok(DeclaredBodyProjection::default());
         }
-    }
-    let mut calls = None;
-    let body = match value_field {
-        Some(field) => {
-            let datatype = field.data_type();
-            if let DataType::Struct(members) = datatype {
-                let fields = if let Some(read) = read
-                    && members.find("call").is_some()
-                {
-                    let source = crate::calls::Source::open(
-                        read,
-                        Arc::clone(declared),
-                        members.clone(),
-                        block,
-                        &mut charge,
-                    )?;
-                    let wire = source.wire();
-                    calls = Some(Box::new(source));
-                    wire
-                } else {
-                    members.clone()
-                };
-                let outer = [
-                    declared.resolved.outer(shukuzo_core::schema::OuterEnum::Call).ok(),
-                    declared.resolved.outer(shukuzo_core::schema::OuterEnum::Event).ok(),
-                ];
-                Some(
-                    DeclaredBody::compile(declared.envelope(), outer, fields, ss58, &mut charge)
-                        .map_err(error::external("history projection"))?,
-                )
-            } else if matches!(datatype, DataType::Null) {
-                None
-            } else {
-                return Err(DataFusionError::Internal(String::from(
-                    "extrinsic value column is not a struct",
-                )));
-            }
-        }
-        None => None,
+        let DataType::Struct(fields) = value.data_type() else {
+            return Err(DataFusionError::Internal(String::from(
+                "extrinsic value column is not a struct",
+            )));
+        };
+        (fields.clone(), None)
     };
-    let limit = schema::batch_rows(target);
-    Ok(DeclaredBodyProjection { fields: Arc::clone(target), columns, calls, body, limit, charge })
+    let outer = [
+        declared.resolved.outer(shukuzo_core::schema::OuterEnum::Call).ok(),
+        declared.resolved.outer(shukuzo_core::schema::OuterEnum::Event).ok(),
+    ];
+    let body =
+        DeclaredBody::compile(declared.envelope(), outer, fields, decoding.ss58, &mut charge)
+            .map_err(error::external("history projection"))?;
+    Ok(DeclaredBodyProjection { body: Some(body), calls, charge })
 }
 
 fn chunk_end<T, F: Fn(&T) -> usize>(rows: &[T], at: usize, step: usize, bytes_of: F) -> usize {
@@ -664,146 +617,264 @@ impl DeclaredStorage {
 struct BodyRow<'input> {
     index: Option<u32>,
     block: u32,
-    hashed: Option<bool>,
+    hashed: bool,
     bytes: Option<&'input [u8]>,
 }
 
 impl DeclaredBodyProjection {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "decodes body versions with emptiness mode, error resolver, clock view and memory charge"
-    )]
+    // One extrinsic can satisfy the entire call limit.
+    fn input_limit(&self, decoding: &Decoding<'_>) -> usize {
+        if self.calls.is_some() && decoding.scan.is_some_and(|scan| scan.fetch.is_some()) {
+            1
+        } else {
+            schema::batch_rows(decoding.fields).min(decoding.batch_size.get())
+        }
+    }
+
     fn decode_versions(
         &mut self,
         versions: &[Version<'_>],
-        empty: Emptiness,
-        batch_size: NonZeroUsize,
-        errors: Option<&mut crate::errors::Errors>,
-        view: Option<&ReadView>,
-        admit: &mut Charge,
+        decoding: &mut Decoding<'_>,
+        remaining: &mut usize,
         output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        let mut parts: Vec<BodyRow<'_>> = Vec::new();
+        let mut parts = Vec::new();
+        let mut held = decoding.decoded.split(0);
+        let hash = decoding.scan.and_then(|scan| scan.hash.as_ref());
+        let step = self.input_limit(decoding);
+        let skip_empty = self.calls.is_some() || decoding.empty == Emptiness::Excluded;
         for version in versions {
             let extrinsics = version.extrinsics().map_err(error::external("history"))?;
-            // Bound: each pass consumes one extrinsic entry from the block's finite body vector.
+            // Bound: each step consumes one entry of the block's body.
             for next in extrinsics {
                 let next = next.map_err(error::external("history"))?;
-                if next.ordinal.is_some() || empty == Emptiness::Kept {
-                    parts.push(BodyRow {
-                        index: next.ordinal,
-                        block: version.block,
-                        hashed: Some(next.hashed),
-                        bytes: next.ordinal.map(|_| next.encoded),
-                    });
+                if next.ordinal.is_none() && skip_empty {
+                    continue;
+                }
+                if hash.is_some_and(|hash| sp_core::hashing::blake2_256(next.encoded) != hash.0) {
+                    continue;
+                }
+                if parts.len() == parts.capacity() {
+                    let additional = parts.len().max(1);
+                    held.reserve(&mut parts, additional).map_err(error::external("history"))?;
+                }
+                parts.push(BodyRow {
+                    index: next.ordinal,
+                    block: version.block,
+                    hashed: next.hashed,
+                    bytes: next.ordinal.map(|_| next.encoded),
+                });
+                if parts.len() < step.min(*remaining) {
+                    continue;
+                }
+                self.emit_parts(&parts, step, decoding, remaining, output)?;
+                parts.clear();
+                if *remaining == 0 {
+                    return Ok(());
                 }
             }
         }
-        self.emit_parts(&parts, batch_size, errors, view, admit, output)
+        self.emit_parts(&parts, step, decoding, remaining, output)
     }
 
     fn decode_batch(
         &mut self,
         batch: &RecordBatch,
-        batch_size: NonZeroUsize,
-        errors: Option<&mut crate::errors::Errors>,
-        view: Option<&ReadView>,
-        admit: &mut Charge,
+        decoding: &mut Decoding<'_>,
+        remaining: &mut usize,
         output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
+        let step = self.input_limit(decoding);
         let indices = batch.column(0).as_primitive::<UInt32Type>();
         let blocks = batch.column(1).as_primitive::<UInt32Type>();
         let hashed = batch.column(2).as_boolean();
         let raw_values = batch.column(3).as_binary::<i32>();
-        let mut parts = Vec::with_capacity(batch.num_rows());
+        let mut parts = Vec::new();
+        let mut held = decoding.decoded.split(0);
+        held.reserve(&mut parts, batch.num_rows()).map_err(error::external("history"))?;
+        let hash = decoding.scan.and_then(|scan| scan.hash.as_ref());
         for row in 0..batch.num_rows() {
+            let bytes = raw_values.value(row);
+            if hash.is_some_and(|hash| sp_core::hashing::blake2_256(bytes) != hash.0) {
+                continue;
+            }
             parts.push(BodyRow {
-                index: if indices.is_null(row) { None } else { Some(indices.value(row)) },
+                index: Some(indices.value(row)),
                 block: blocks.value(row),
-                hashed: if hashed.is_null(row) { None } else { Some(hashed.value(row)) },
-                bytes: if raw_values.is_null(row) { None } else { Some(raw_values.value(row)) },
+                hashed: hashed.value(row),
+                bytes: Some(bytes),
             });
         }
-        self.emit_parts(&parts, batch_size, errors, view, admit, output)
+        self.emit_parts(&parts, step, decoding, remaining, output)
     }
 
     fn emit_parts(
         &mut self,
         parts: &[BodyRow<'_>],
-        batch_size: NonZeroUsize,
-        mut errors: Option<&mut crate::errors::Errors>,
-        view: Option<&ReadView>,
-        admit: &mut Charge,
+        step: usize,
+        decoding: &mut Decoding<'_>,
+        remaining: &mut usize,
         output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        let step = self.limit.min(batch_size.get());
         let mut at = 0;
-        // Bound: each pass advances `at` by at least one row until `at == parts.len()`.
-        while at < parts.len() {
-            let end = chunk_end(parts, at, step, |row| match row.bytes {
-                Some(bytes) => bytes.len(),
-                None => 0,
+        // Bound: each pass consumes at least one body row or exhausts the fetch.
+        while at < parts.len() && *remaining > 0 {
+            let end = chunk_end(parts, at, step.min(*remaining), |row| {
+                row.bytes.map(<[u8]>::len).unwrap_or(0)
             });
             let slice = parts.get(at..end).expect("chunk bounds lie within body rows");
-            let mut window = admit.split(0);
-            let encoded: Vec<Option<&[u8]>> = slice.iter().map(|row| row.bytes).collect();
-            let blocks: Vec<u32> = slice.iter().map(|row| row.block).collect();
-            let body_errors =
-                errors.as_deref_mut().map(|errors| (blocks.as_slice(), errors.as_resolver()));
-            let decoded_value = match &self.body {
-                Some(body) => {
-                    let value = body
-                        .decode_with(&encoded, body_errors, &mut window)
-                        .map_err(StoreError::from)
-                        .map_err(error::external("history"))?;
-                    Some(match &mut self.calls {
-                        Some(calls) => calls.expand(&blocks, &value, &mut window)?,
-                        None => value,
-                    })
-                }
-                None => None,
-            };
-            let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
-            for (position, &slot) in self.columns.iter().enumerate() {
-                let col: ArrayRef = match slot {
-                    BodyColumn::Index => {
-                        Arc::new(UInt32Array::from_iter(slice.iter().map(|row| row.index)))
-                    }
-                    BodyColumn::Block => {
-                        Arc::new(UInt32Array::from_iter_values(slice.iter().map(|row| row.block)))
-                    }
-                    BodyColumn::Timestamp => timestamp_column(view, &blocks, &mut window)?,
-                    BodyColumn::Hashed => {
-                        Arc::new(BooleanArray::from_iter(slice.iter().map(|row| row.hashed)))
-                    }
-                    BodyColumn::Value => match &decoded_value {
-                        Some(array) => Arc::clone(array),
-                        None => Arc::new(arrow::array::NullArray::new(slice.len())),
-                    },
-                };
-                let target_field = self.fields.field(position);
-                let col = if col.data_type() == target_field.data_type() {
-                    col
-                } else {
-                    let bytes =
-                        schema::view_bytes(col.as_ref()).map_err(error::external("history"))?;
-                    window
-                        .grow(bytes)
-                        .map_err(StoreError::from)
-                        .map_err(error::external("history"))?;
-                    arrow::compute::cast(&col, target_field.data_type())?
-                };
-                columns.push(col);
-            }
-            let batch = RecordBatch::try_new_with_options(
-                Arc::clone(&self.fields),
-                columns,
-                &RecordBatchOptions::new().with_row_count(Some(slice.len())),
-            )?;
-            output.push(schema::output::owned(batch, window).map_err(error::external("history"))?);
+            let mut window = decoding.decoded.split(0);
+            let batch = self.batch(slice, decoding, *remaining, &mut window)?;
+            *remaining -= batch.num_rows();
+            let batch = schema::output::owned(batch, window).map_err(error::external("history"))?;
+            push_sliced(&batch, decoding.batch_size, output);
             at = end;
         }
         Ok(())
+    }
+
+    fn envelope(
+        &mut self,
+        slice: &[BodyRow<'_>],
+        blocks: &[u32],
+        decoding: &mut Decoding<'_>,
+        remaining: usize,
+        window: &mut Charge,
+    ) -> Result<(Option<ArrayRef>, Option<calls::Expanded>)> {
+        let Some(body) = &self.body else { return Ok((None, None)) };
+        let encoded: Vec<_> = slice.iter().map(|row| row.bytes).collect();
+        let errors = decoding.errors.as_deref_mut().map(|errors| (blocks, errors.as_resolver()));
+        let decoded = body
+            .decode_with(&encoded, errors, window)
+            .map_err(StoreError::from)
+            .map_err(error::external("history"))?;
+        let expanded = match &mut self.calls {
+            Some(calls) => {
+                Some(calls.expand(blocks, &decoded, decoding.fields.fields(), remaining, window)?)
+            }
+            None => None,
+        };
+        Ok((Some(decoded), expanded))
+    }
+
+    fn physical(
+        name: &str,
+        datatype: &DataType,
+        slice: &[BodyRow<'_>],
+        hash: Option<&sp_core::H256>,
+        window: &mut Charge,
+    ) -> Result<ArrayRef> {
+        let count = slice.len();
+        Ok(match name {
+            "hash" => {
+                let mut builder =
+                    FixedSizeBinaryBuilder::with_capacity(count, crate::block::HASH_WIDTH);
+                for row in slice {
+                    let bytes = row.bytes.expect("a selected extrinsic has bytes");
+                    let digest = match hash {
+                        Some(hash) => hash.0,
+                        None => sp_core::hashing::blake2_256(bytes),
+                    };
+                    builder.append_value(digest)?;
+                }
+                Arc::new(builder.finish())
+            }
+            "size" => Arc::new(UInt32Array::from_iter_values(slice.iter().map(|row| {
+                u32::try_from(row.bytes.expect("a selected extrinsic has bytes").len())
+                    .expect("an encoded extrinsic fits its block")
+            }))),
+            "value" if datatype == &DataType::Null => Arc::new(arrow::array::NullArray::new(count)),
+            "value" | "encoded" => {
+                let bytes =
+                    slice.iter().map(|row| row.bytes.map(<[u8]>::len).unwrap_or(0)).sum::<usize>();
+                window
+                    .grow(bytes + count * size_of::<u128>())
+                    .map_err(error::external("history"))?;
+                Arc::new(BinaryViewArray::from_iter(slice.iter().map(|row| row.bytes)))
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "unexpected extrinsic column {other}"
+                )));
+            }
+        })
+    }
+
+    fn batch(
+        &mut self,
+        slice: &[BodyRow<'_>],
+        decoding: &mut Decoding<'_>,
+        remaining: usize,
+        window: &mut Charge,
+    ) -> Result<RecordBatch> {
+        let hash = decoding.scan.and_then(|scan| scan.hash.as_ref());
+        let timed = decoding.fields.fields().find("timestamp").is_some();
+        let blocks: Vec<_> = if timed || self.calls.is_some() || decoding.errors.is_some() {
+            slice.iter().map(|row| row.block).collect()
+        } else {
+            Vec::new()
+        };
+        let (value, mut expanded) = self.envelope(slice, &blocks, decoding, remaining, window)?;
+        let (count, parents) =
+            expanded.as_mut().map(calls::Expanded::rows).unwrap_or((slice.len(), None));
+        let rows = match &parents {
+            Some(parents) => either::Either::Left(parents.values().iter().map(|&parent| {
+                slice
+                    .get(usize::try_from(parent).expect("a parent index fits usize"))
+                    .expect("a call belongs to an extrinsic")
+            })),
+            None => either::Either::Right(slice.iter()),
+        };
+        let mut columns = Vec::with_capacity(decoding.fields.fields().len());
+        for field in decoding.fields.fields() {
+            let column: ArrayRef = match field.name().as_str() {
+                "index" | "extrinsic" => {
+                    Arc::new(UInt32Array::from_iter(rows.clone().map(|row| row.index)))
+                }
+                "block" => {
+                    Arc::new(UInt32Array::from_iter_values(rows.clone().map(|row| row.block)))
+                }
+                "timestamp" => {
+                    let time = timestamp_column(decoding.view, &blocks, window)?;
+                    match &parents {
+                        Some(parents) => arrow::compute::take(&time, parents, None)?,
+                        None => time,
+                    }
+                }
+                "hashed" => Arc::new(BooleanArray::from_iter(rows.clone().map(|row| row.hashed))),
+                "address" => {
+                    let address = value
+                        .as_ref()
+                        .expect("a call decodes its envelope")
+                        .as_struct()
+                        .column_by_name("address")
+                        .expect("the envelope projects address");
+                    let parents = parents.as_ref().expect("a call has a parent");
+                    arrow::compute::take(address, parents, None)?
+                }
+                "call" | "pallet" | "name" | "encoded" | "value"
+                    if let Some(calls) = &mut expanded =>
+                {
+                    calls.column(field, window)?
+                }
+                "value" if let Some(value) = &value => Arc::clone(value),
+                other => Self::physical(other, field.data_type(), slice, hash, window)?,
+            };
+            let column = if column.data_type() == field.data_type() {
+                column
+            } else {
+                let bytes =
+                    schema::view_bytes(column.as_ref()).map_err(error::external("history"))?;
+                window.grow(bytes).map_err(error::external("history"))?;
+                arrow::compute::cast(&column, field.data_type())?
+            };
+            columns.push(column);
+        }
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(decoding.fields),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(count)),
+        )?)
     }
 }
 
@@ -844,16 +915,34 @@ fn decode(
     decoding: &mut Decoding<'_>,
     output: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    let Some(typed) = typed else { return imported(rows, entry, decoding, output) };
-    if decoding.fields.fields().is_empty() {
-        if matches!(typed.declared, Declared::Storage(_)) {
-            return push_counted(rows.len(), decoding, output);
+    let mut remaining = decoding.scan.and_then(|scan| scan.fetch).unwrap_or(usize::MAX);
+    if matches!(entry, Entry::Extrinsics) {
+        if decoding.fields.fields().is_empty()
+            && decoding.scan.is_none_or(|scan| scan.hash.is_none())
+            && !typed.is_some_and(|typed| {
+                matches!(typed.declared, Declared::Bodies { source: _, calls: Some(_) })
+            })
+        {
+            return imported(rows, entry, decoding, output);
         }
-        return imported(rows, entry, decoding, output);
+        if typed.is_none() {
+            return DeclaredBodyProjection::default().decode_versions(
+                rows,
+                decoding,
+                &mut remaining,
+                output,
+            );
+        }
+    }
+    let Some(typed) = typed else { return imported(rows, entry, decoding, output) };
+    if decoding.fields.fields().is_empty() && matches!(typed.declared, Declared::Storage(_)) {
+        return push_counted(rows.len(), decoding, output);
     }
     let mut rest = rows;
     // Bound: each pass consumes the next nonempty run of versions.
-    while let Some(first) = rest.first() {
+    while let Some(first) = rest.first()
+        && remaining > 0
+    {
         let mut recipe = decoding.recipe(typed, first.block)?;
         let count = match recipe.as_ref() {
             Recipe::Body { blocks, projection: _ } => {
@@ -867,15 +956,9 @@ fn decode(
             Recipe::Storage { declaration: _, removed: _, projection } => {
                 projection.decode_versions(group, entry, decoding, output)?
             }
-            Recipe::Body { blocks: _, projection } => projection.decode_versions(
-                group,
-                decoding.empty,
-                decoding.batch_size,
-                decoding.errors.as_deref_mut(),
-                decoding.view,
-                &mut decoding.decoded.split(0),
-                output,
-            )?,
+            Recipe::Body { blocks: _, projection } => {
+                projection.decode_versions(group, decoding, &mut remaining, output)?
+            }
         }
         *decoding.active = Some(recipe);
         rest = after;
@@ -886,7 +969,7 @@ fn decode(
 /// Decodes the runs of bodies a signer's postings named.
 pub(crate) fn bodies(
     batch: RecordBatch,
-    mut raw: Charge,
+    raw: Charge,
     typed: Option<&Typed>,
     decoding: &mut Decoding<'_>,
 ) -> Result<Batches> {
@@ -897,8 +980,11 @@ pub(crate) fn bodies(
             .expect("a body batch holds its blocks")
             .as_primitive::<UInt32Type>();
         let mut offset = 0;
+        let mut remaining = decoding.scan.and_then(|scan| scan.fetch).unwrap_or(usize::MAX);
         // Bound: each pass consumes one nonempty run from the batch.
-        while let Some(&first) = numbers.values().get(offset) {
+        while let Some(&first) = numbers.values().get(offset)
+            && remaining > 0
+        {
             let mut recipe = decoding.recipe(typed, first)?;
             let Recipe::Body { blocks, projection } = recipe.as_mut() else {
                 unreachable!("a signer indexes bodies")
@@ -911,10 +997,8 @@ pub(crate) fn bodies(
                 .count();
             projection.decode_batch(
                 &batch.slice(offset, length),
-                decoding.batch_size,
-                decoding.errors.as_deref_mut(),
-                decoding.view,
-                &mut raw.split(0),
+                decoding,
+                &mut remaining,
                 &mut batches,
             )?;
             *decoding.active = Some(recipe);

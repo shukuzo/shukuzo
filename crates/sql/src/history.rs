@@ -4,7 +4,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray as _, BooleanArray};
-use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
@@ -22,11 +21,8 @@ use datafusion::physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
     NotExpr,
 };
-use datafusion::physical_expr::{
-    EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr,
-};
+use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
@@ -70,6 +66,12 @@ pub(crate) fn changes(
     let captured = statement.captured();
     let mut entries = BTreeSet::new();
     let mut reads = Vec::new();
+    let mut leading = Vec::with_capacity(keys.len());
+    for part in 0..keys.len() {
+        let Some((_, value)) = keys.iter().find(|(index, _)| *index == part) else { break };
+        leading.push(value.clone());
+    }
+    let leading = Arc::<[ScalarValue]>::from(leading);
     for crate::storage::Run { span, declared, removed } in runs {
         let entry = &declared.entry;
         let _ = entries.insert(entry.clone());
@@ -80,12 +82,7 @@ pub(crate) fn changes(
             crate::storage::Lookup::Scan => Vec::new(),
             crate::storage::Lookup::Missing => continue,
         };
-        let relation =
-            Relation::Changes { aligned: Arc::clone(aligned), prefix: prefix.clone(), removed };
-        let exact_key = declared.hasher_count() == 0
-            || (0..declared.hasher_count())
-                .all(|part| keys.iter().any(|(index, _)| *index == part));
-        let sub_spans = if exact_key {
+        let sub_spans = if leading.len() >= declared.hasher_count() {
             let mut range_charge = charge(&captured, 0).map_err(error::external("history"))?;
             let full_key = slot(entry, &prefix);
             statement
@@ -100,6 +97,12 @@ pub(crate) fn changes(
                 .map_err(error::external("history"))?
         } else {
             vec![span.clone()]
+        };
+        let relation = Relation::Changes {
+            aligned: Arc::clone(aligned),
+            prefix,
+            keys: Arc::clone(&leading),
+            removed,
         };
         let typed = typed(&relation, Some(Arc::clone(&declared)))?;
         for part in sub_spans {
@@ -153,17 +156,25 @@ pub(crate) enum Relation {
         calls: Option<Arc<crate::calls::Read>>,
     },
     /// Committed whole-item writes, optionally for one encoded suffix.
-    Changes { aligned: Arc<crate::storage::Aligned>, prefix: Vec<u8>, removed: Option<Arc<str>> },
+    Changes {
+        aligned: Arc<crate::storage::Aligned>,
+        prefix: Vec<u8>,
+        keys: Arc<[ScalarValue]>,
+        removed: Option<Arc<str>>,
+    },
 }
 
 impl Relation {
     fn fields(&self) -> SchemaRef {
         let base = match self {
-            Self::BodyPositions => table::views(&shukuzo_store::schema::extrinsics(
+            Self::BodyPositions => table::body_fields(&shukuzo_store::schema::extrinsics(
                 &arrow::datatypes::Field::new("value", DataType::Binary, true),
             )),
-            Self::Changes { aligned, prefix: _, removed: _ }
-            | Self::AlignedBodies { aligned, source: _, calls: _ } => {
+            Self::AlignedBodies { aligned, source: _, calls: None } => {
+                table::body_fields(&aligned.fields())
+            }
+            Self::Changes { aligned, prefix: _, keys: _, removed: _ }
+            | Self::AlignedBodies { aligned, source: _, calls: Some(_) } => {
                 table::views(&aligned.fields())
             }
         };
@@ -174,7 +185,7 @@ impl Relation {
     /// version otherwise.
     const fn input_history(&self) -> InputHistory {
         match self {
-            Self::Changes { aligned: _, prefix: _, removed: _ } => InputHistory::Writes,
+            Self::Changes { aligned: _, prefix: _, keys: _, removed: _ } => InputHistory::Writes,
             Self::BodyPositions | Self::AlignedBodies { aligned: _, source: _, calls: _ } => {
                 InputHistory::All
             }
@@ -278,6 +289,7 @@ fn point_typed(
     Arc::new(Typed {
         declared: Declared::Storage(declared),
         prefix: Vec::new(),
+        keys: Arc::default(),
         aligned,
         removed: None,
     })
@@ -396,7 +408,7 @@ fn typed(
 ) -> Result<Option<Arc<Typed>>> {
     match relation {
         Relation::BodyPositions => Ok(None),
-        Relation::Changes { aligned, prefix, removed } => {
+        Relation::Changes { aligned, prefix, keys, removed } => {
             let Some(declared) = point else {
                 return Err(DataFusionError::Internal(String::from(
                     "storage changes require a declaration",
@@ -405,6 +417,7 @@ fn typed(
             Ok(Some(Arc::new(Typed {
                 declared: Declared::Storage(declared),
                 prefix: prefix.clone(),
+                keys: Arc::clone(keys),
                 aligned: Some(Arc::clone(aligned)),
                 removed: removed.clone(),
             })))
@@ -423,6 +436,7 @@ fn bodies(
     Arc::new(Typed {
         declared: Declared::Bodies { source, calls },
         prefix: Vec::new(),
+        keys: Arc::default(),
         aligned,
         removed: None,
     })
@@ -675,6 +689,7 @@ struct Typed {
     declared: Declared,
     /// The key suffix prefix that equalities on leading key parts fix.
     prefix: Vec<u8>,
+    keys: Arc<[ScalarValue]>,
     aligned: Option<Arc<crate::storage::Aligned>>,
     /// The name last declaring the prefix, which can contribute only clean-up deletes.
     removed: Option<Arc<str>>,
@@ -736,7 +751,7 @@ impl HistoryTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let decoded = self.inputs.iter().all(|input| input.typed.is_some());
+        let decoded = self.inputs.iter().all(|input| input.typed.is_some()) || self.extrinsics();
         let projection_memory = projection::memory(projection, pool)?;
         let include_timestamp = self.needs_timestamp(projection);
         let mut inputs = self.prepared(projection, filters)?;
@@ -764,10 +779,25 @@ impl HistoryTable {
             view,
         });
         let properties = source.properties();
+        let mut hash = None;
+        if self.extrinsics() {
+            for filter in filters {
+                let Some((expected, _)) =
+                    relation::hash_equality(filter, "hash", session::STATEMENT)
+                else {
+                    continue;
+                };
+                if hash.is_some_and(|previous| previous != expected) {
+                    return Ok(Arc::new(EmptyExec::new(Arc::clone(&source.schema))));
+                }
+                hash = Some(expected);
+            }
+        }
         let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
             source,
             projection_memory,
             value_literal: value_literal(filters)?,
+            hash,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: limit,
@@ -811,7 +841,11 @@ impl HistoryTable {
             if self.narrow_input(&mut input, filters, time_check)? {
                 continue;
             }
-            inputs.push(input);
+            if let Some(runs) = input.calls() {
+                input.split_calls(runs, &mut inputs);
+            } else {
+                inputs.push(input);
+            }
         }
         Ok(inputs)
     }
@@ -935,12 +969,52 @@ impl HistoryTable {
                 relation::span(filter, "timestamp", block::time::literal, session::STATEMENT),
                 Some((_, Exact::Yes))
             );
-        let by_index = self.drops_absent() && present_index(filter);
-        if by_block || by_time || by_index {
+        let by_body = self.drops_absent()
+            && (present_index(filter)
+                || matches!(
+                    relation::hash_equality(filter, "hash", session::STATEMENT),
+                    Some((_, Exact::Yes))
+                ));
+        let constrained = by_body || self.sought_key(filter);
+        if by_block || by_time || constrained {
             TableProviderFilterPushDown::Exact
         } else {
             TableProviderFilterPushDown::Inexact
         }
+    }
+
+    fn sought_key(&self, filter: &Expr) -> bool {
+        let Expr::BinaryExpr(expr) = filter else { return false };
+        if expr.op != Operator::Eq {
+            return false;
+        }
+        let ((Expr::Column(column), Expr::Literal(value, _))
+        | (Expr::Literal(value, _), Expr::Column(column))) =
+            (expr.left.as_ref(), expr.right.as_ref())
+        else {
+            return false;
+        };
+        let Some(index) =
+            column.name.strip_prefix("key_").and_then(|part| part.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        for input in &self.inputs {
+            let Some(typed) = &input.typed else { return false };
+            let Declared::Storage(declared) = &typed.declared else { return false };
+            let Some(key) = typed.keys.get(index) else { return false };
+            if index >= declared.hasher_count() {
+                return false;
+            }
+            if key != value {
+                let integers = relation::is_integer(&key.data_type())
+                    && relation::is_integer(&value.data_type());
+                if !integers || !key.cast_to(&value.data_type()).is_ok_and(|cast| cast == *value) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn extrinsics(&self) -> bool {
@@ -977,36 +1051,23 @@ impl HistoryTable {
 
     /// Body windows keep each block's native ordinal, and disjoint inputs never restart
     /// the ordinal in the same block at an input boundary.
-    fn body_index(&self) -> Option<usize> {
-        let index = self.schema.fields().iter().position(|field| field.name() == "index")?;
-        let disjoint = self.extrinsics()
+    fn properties(&self) -> Arc<PlanProperties> {
+        let order: &[&str] = if self.ordered().is_none() {
+            &[]
+        } else if self.extrinsics()
             && self.inputs.array_windows().all(|[left, right]| {
                 matches!((left.blocks(), right.blocks()), (Some(left), Some(right)) if left.end() < right.start())
-            });
-        if disjoint { Some(index) } else { None }
-    }
-
-    fn properties(&self) -> Arc<PlanProperties> {
-        let ordered = self.ordered();
-        let block = self.schema.fields().iter().position(|field| field.name() == "block");
-        let block = block.filter(|_| ordered.is_some());
-        let ascending = SortOptions { descending: false, nulls_first: false };
-        let ordinal = block
-            .and_then(|_| self.body_index())
-            .map(|index| PhysicalSortExpr::new(Arc::new(Column::new("index", index)), ascending));
-        let order = block.map(|block| {
-            core::iter::once(PhysicalSortExpr::new(
-                Arc::new(Column::new("block", block)),
-                ascending,
-            ))
-            .chain(ordinal)
-        });
-        Arc::new(PlanProperties::new(
-            EquivalenceProperties::new_with_orderings(Arc::clone(&self.schema), order),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ))
+            })
+        {
+            if self.schema.fields().find("extrinsic").is_some() {
+                &["block", "extrinsic", "call"]
+            } else {
+                &["block", "index"]
+            }
+        } else {
+            &["block"]
+        };
+        Arc::new(crate::order::properties(&self.schema, order))
     }
 
     fn stream(
@@ -1071,6 +1132,7 @@ pub(crate) struct Scan {
     source: Arc<HistoryTable>,
     projection_memory: Arc<MemoryReservation>,
     value_literal: Option<ArrayRef>,
+    hash: Option<sp_core::H256>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     fetch: Option<usize>,
@@ -1325,7 +1387,7 @@ impl ExecutionPlan for Scan {
     }
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let mut scan = self.clone();
-        scan.fetch = limit;
+        scan.fetch = crate::order::fetch(self.fetch, limit);
         if limit.is_some() {
             scan.pruning = Vec::new();
         }
@@ -1338,32 +1400,12 @@ impl ExecutionPlan for Scan {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        // reason: inputs read in block order only where their blocks do not overlap.
-        if self.source.ordered().is_none() {
-            return Ok(SortOrderPushdownResult::Unsupported);
-        }
-        let reverse = self.reverse == shukuzo_store::import::Direction::Reverse;
-        let reading = crate::order::Reading { reverse, limited: self.fetch.is_some() };
-        Ok(crate::order::pushdown("block", reading, order, |first| {
-            let properties = Arc::new(self.properties.as_ref().clone().with_eq_properties(
-                EquivalenceProperties::new_with_orderings(self.schema(), [[first.clone()]]),
-            ));
-            Arc::new(Self {
-                source: Arc::clone(&self.source),
-                projection_memory: Arc::clone(&self.projection_memory),
-                value_literal: self.value_literal.clone(),
-                properties,
-                metrics: self.metrics.clone(),
-                fetch: self.fetch,
-                exclude_empty: self.exclude_empty,
-                reverse: if first.options.descending {
-                    shukuzo_store::import::Direction::Reverse
-                } else {
-                    shukuzo_store::import::Direction::Forward
-                },
-                pruning: self.pruning.clone(),
-            })
-        }))
+        crate::order::pushdown(self, order, |reverse, properties| {
+            let mut scan = self.clone();
+            scan.properties = properties;
+            scan.reverse = reverse;
+            Arc::new(scan)
+        })
     }
 
     fn handle_child_pushdown_result(
@@ -1395,6 +1437,7 @@ impl ExecutionPlan for Scan {
             source: Arc::clone(&self.source),
             projection_memory: Arc::clone(&self.projection_memory),
             value_literal: self.value_literal.clone(),
+            hash: self.hash,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: self.fetch,
@@ -1688,6 +1731,34 @@ fn is_value_column(expr: &Expr) -> bool {
 }
 
 impl Input {
+    fn calls(&self) -> Option<&crate::calls::Runs> {
+        let Declared::Bodies { source: _, calls: Some(read) } = &self.typed.as_ref()?.declared
+        else {
+            return None;
+        };
+        read.runs()
+    }
+
+    /// Keep the incompatible part as its own input. A limit can end before it is opened.
+    fn split_calls(&self, runs: &crate::calls::Runs, inputs: &mut Vec<Self>) {
+        let range = self.blocks().expect("a call reads bodies over a block range");
+        let spans = runs.spans();
+        let first = spans.partition_point(|(span, _)| span.end() < range.start());
+        let selected = spans.iter().skip(first).take_while(|(span, _)| span.start() <= range.end());
+        let boundary = runs.boundary().map(|last| 0..=last);
+        for span in boundary.into_iter().chain(selected.map(|(span, _)| span.clone())) {
+            let Some(part) = crate::preparation::overlap(span, range) else { continue };
+            let mut input = self.clone();
+            let (Read::File { blocks, view: _, kind: _, allocation: _ }
+            | Read::Indexed { blocks, postings: _, bodies: _ }) = &mut input.read
+            else {
+                unreachable!("a call reads a file or an indexed body")
+            };
+            *blocks = part;
+            inputs.push(input);
+        }
+    }
+
     fn point_read(&self) -> Option<(u32, bool)> {
         if let Read::Point {
             block,

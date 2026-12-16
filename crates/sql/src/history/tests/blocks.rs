@@ -111,6 +111,9 @@ async fn preserve_captured_values() {
             hash(headers[..3].iter().map(|header| Some(header.parent_hash)).collect()),
             hash(headers[..3].iter().map(|header| Some(header.state_root)).collect()),
             hash(headers[..3].iter().map(|header| Some(header.extrinsics_root)).collect()),
+            Arc::new(arrow::array::BinaryViewArray::from_iter_values(
+                headers[..3].iter().map(Encode::encode),
+            )),
         ],
     )
     .unwrap();
@@ -996,9 +999,11 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     {
         let (_directory, store, _, _, _) = runtimes::setup(&states(1), json!({}), json!({}), 2);
         let mut session = tests::session(&store, 64 << 20).await;
-        let alias =
-            tests::rows(&mut session, "SELECT b.n FROM blocks AS b(n,t,h,p,s,e) ORDER BY b.n")
-                .await;
+        let alias = tests::rows(
+            &mut session,
+            "SELECT b.n FROM blocks AS b(n,t,h,p,s,e,header) ORDER BY b.n",
+        )
+        .await;
         assert_eq!(alias.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 2]);
         let rows = tests::rows(&mut session, "SELECT block, hash FROM blocks ORDER BY block").await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 2]);

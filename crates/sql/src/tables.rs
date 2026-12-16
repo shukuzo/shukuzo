@@ -389,7 +389,7 @@ fn reserve(names: &mut BTreeSet<TableReference>, name: &TableReference) -> Resul
 
 fn extrinsics_schema(view: &ReadView, block: u32, charge: &mut Charge) -> Result<SchemaRef> {
     let fields = storage::body_fields(view, block, charge)?;
-    let body = table::extrinsics(table::empty(table::views(&fields))?)?;
+    let body = table::extrinsics(table::empty(table::body_fields(&fields))?)?;
     Ok(block::time::fields(&body.schema()))
 }
 
@@ -1559,12 +1559,7 @@ fn plan_extrinsics_scan(
         };
         let calls = if is_call {
             let arm = Catalog::arm(name).map(|_| calls::Arm { name: name.clone(), at: cap });
-            let read = calls::Read::try_new(statement, arm.as_ref(), &blocks, &projection)?;
-            let mut columns = BTreeSet::from([String::from("call")]);
-            if projection.uses("address") {
-                let _ = columns.insert(String::from("address"));
-            }
-            projection.columns = Some(columns);
+            let read = calls::Read::try_new(statement, arm.as_ref(), &blocks)?;
             Some(Arc::new(read))
         } else {
             None
@@ -1847,14 +1842,14 @@ fn build_extrinsics(
     };
     let first = *blocks.start();
     let plan = history::read(statement, &entry, blocks.clone(), first, relation, None, postings)?.1;
-    let plan =
-        if let history::Relation::AlignedBodies { calls: Some(read), aligned: _, source: _ } =
-            relation
-        {
-            read.plan(plan)?
-        } else {
-            table::extrinsics(plan)?.logical_plan().clone()
-        };
+    let plan = if matches!(
+        relation,
+        history::Relation::AlignedBodies { calls: Some(_), aligned: _, source: _ }
+    ) {
+        plan
+    } else {
+        table::extrinsics(plan)?.logical_plan().clone()
+    };
     status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
 }
 

@@ -3,50 +3,38 @@ use core::fmt;
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
-use arrow::compute::SortOptions;
 use arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, TableType};
-use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::ProjectionExprs;
-use datafusion::physical_expr::{
-    EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
-};
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
+use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
+use datafusion::physical_plan::execution_plan::SchedulingType;
 use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, coop,
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SortOrderPushdownResult, coop,
 };
+use shukuzo_store::import::Direction;
 
 use crate::relation::Fixed;
 use crate::session::execution;
+use crate::{index, order};
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Source {
-    Keys,
-    Fixed(Fixed),
-}
-
-impl Source {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Keys => crate::index::NAME,
-            Self::Fixed(relation) => relation.name(),
-        }
-    }
+#[derive(Debug, Clone)]
+enum Source {
+    Fixed { relation: Fixed, input: Arc<dyn PartitionStream> },
+    Keys { input: index::Relation, direction: Direction },
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Reader {
     source: Source,
     blocks: RangeInclusive<u32>,
-    input: Arc<dyn PartitionStream>,
     properties: Arc<PlanProperties>,
     fetch: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
@@ -54,40 +42,41 @@ pub(crate) struct Reader {
 
 impl Reader {
     pub(crate) fn new(
-        source: Source,
+        fixed: Fixed,
         blocks: RangeInclusive<u32>,
         input: Arc<dyn PartitionStream>,
         fetch: Option<usize>,
     ) -> Self {
-        let ordering = if matches!(source, Source::Fixed(Fixed::Runtimes)) {
-            Some([PhysicalSortExpr::new(
-                Arc::new(Column::new("first_block", 0)),
-                SortOptions { descending: false, nulls_first: false },
-            )])
-        } else {
-            None
+        let columns: &[&str] = match fixed {
+            Fixed::Runtimes => &["first_block"],
+            Fixed::Metadata => &[],
         };
-        let properties = PlanProperties::new(
-            EquivalenceProperties::new_with_orderings(Arc::clone(input.schema()), ordering),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        )
-        .with_scheduling_type(SchedulingType::Cooperative);
+        let properties = order::properties(input.schema(), columns)
+            .with_scheduling_type(SchedulingType::Cooperative);
         Self {
-            source,
+            source: Source::Fixed { relation: fixed, input },
             blocks,
-            input,
             properties: Arc::new(properties),
             fetch,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 
+    pub(crate) fn keys(input: index::Relation, blocks: RangeInclusive<u32>) -> Self {
+        let properties = order::properties(input.schema(), &["block"])
+            .with_scheduling_type(SchedulingType::Cooperative);
+        Self {
+            source: Source::Keys { input, direction: Direction::Forward },
+            blocks,
+            properties: Arc::new(properties),
+            fetch: None,
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
     pub(crate) fn describe(&self) -> String {
-        let mut description =
-            format!("{} {}", self.source.name(), execution::blocks(&self.blocks, None));
-        if matches!(self.source, Source::Keys) {
+        let mut description = format!("{} {}", self.name(), execution::blocks(&self.blocks, None));
+        if matches!(self.source, Source::Keys { input: _, direction: _ }) {
             description.push_str(", index key given");
         }
         description
@@ -112,7 +101,7 @@ impl TableProvider for Reader {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let mut reader = self.clone();
-        reader.fetch = limit;
+        reader.fetch = order::fetch(self.fetch, limit);
         reader.metrics = ExecutionPlanMetricsSet::new();
         let plan: Arc<dyn ExecutionPlan> = Arc::new(reader);
         let Some(columns) = projection else { return Ok(plan) };
@@ -129,7 +118,10 @@ impl DisplayAs for Reader {
 
 impl ExecutionPlan for Reader {
     fn name(&self) -> &'static str {
-        self.source.name()
+        match &self.source {
+            Source::Fixed { relation, input: _ } => relation.name(),
+            Source::Keys { input: _, direction: _ } => index::NAME,
+        }
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -170,8 +162,23 @@ impl ExecutionPlan for Reader {
 
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let mut reader = self.clone();
-        reader.fetch = fetch;
+        reader.fetch = order::fetch(self.fetch, fetch);
         Some(Arc::new(reader))
+    }
+
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let Source::Keys { input, direction: _ } = &self.source else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        order::pushdown(self, order, |direction, properties| {
+            let mut reader = self.clone();
+            reader.source = Source::Keys { input: input.clone(), direction };
+            reader.properties = properties;
+            Arc::new(reader)
+        })
     }
 
     fn execute(
@@ -182,7 +189,12 @@ impl ExecutionPlan for Reader {
         if partition != 0 {
             return Err(DataFusionError::Internal(format!("{} has one partition", self.name())));
         }
-        let stream = coop::make_cooperative(self.input.execute(context));
+        let stream = match &self.source {
+            Source::Fixed { relation: _, input } => coop::make_cooperative(input.execute(context)),
+            Source::Keys { input, direction } => {
+                return Ok(coop::make_cooperative(input.execute(context, *direction, self.fetch)));
+            }
+        };
         let Some(fetch) = self.fetch else { return Ok(stream) };
         let metrics = BaselineMetrics::new(&self.metrics, partition);
         Ok(Box::pin(LimitStream::new(stream, 0, Some(fetch), metrics)))

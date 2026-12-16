@@ -250,8 +250,8 @@ async fn held_value_programs_are_charged_to_the_selection() {
     for (table, projection, count) in [
         ("changes.Ledger.Record", "value.phase", BLOCKS),
         ("extrinsics", r#"address."Id""#, BLOCKS),
-        ("calls", "value", BLOCKS),
-        ("calls", "value", 1),
+        ("calls", "encoded", BLOCKS),
+        ("calls", "encoded", 1),
     ] {
         let tracked = Arc::new(TrackConsumersPool::new(
             GreedyMemoryPool::new(64 << 20),
@@ -357,13 +357,13 @@ async fn held_value_programs_are_charged_to_the_selection() {
 /// The last event program ends with the stream even while the plan is held.
 async fn event_payloads(head: &Head) {
     let declared = head.declared(None).unwrap().unwrap();
-    for table in ["events", "events.Ledger.Stored"] {
+    for (table, column) in [("events", "encoded"), ("events.Ledger.Stored", "value")] {
         for count in [1, BLOCKS] {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
             let session = head.served(&declared, Arc::clone(&pool)).unwrap();
             let before = pool.reserved();
             let sql = format!(
-                "SELECT value FROM {table} WHERE block BETWEEN {FIRST} AND {}",
+                "SELECT {column} FROM {table} WHERE block BETWEEN {FIRST} AND {}",
                 FIRST + count - 1
             );
             let (logical, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();

@@ -555,9 +555,11 @@ fn align_bodies<I: IntoIterator<Item = Result<Arc<BodyDeclaration>>>>(
         Some(shape) => body_field(shape, statement)?,
         None => Arc::new(Field::new("address", DataType::Null, true)),
     };
-    let other = if let Some(read) = calls {
-        read.field()
-    } else if shapes.is_empty() {
+    if let Some(read) = calls {
+        let fields = read.fields(address);
+        return Ok(Aligned { fields, domains: BTreeMap::new(), boundary: None, uses_errors });
+    }
+    let other = if shapes.is_empty() {
         Field::new("extensions", DataType::Null, true)
     } else {
         let mut fields = vec![Arc::new(Field::new("tag", DataType::Utf8View, true))];
