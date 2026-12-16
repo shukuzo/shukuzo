@@ -9,7 +9,7 @@ use shukuzo_test_support::{history, spec};
 pub(crate) fn chain(
     hard_forks: &[sc_consensus_grandpa::AuthoritySetHardFork<shukuzo_core::block::Block>],
 ) -> Request {
-    Request::new(
+    Request::try_new(
         &spec::small(hard_forks),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -64,7 +64,7 @@ pub(crate) fn closing_store() -> (
 ) {
     let initial = chain(&[spec::small_genesis()]);
     let next = history::child(initial.genesis(), initial.genesis().state_root);
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &spec::small(&[spec::small_genesis(), spec::fork(1, (next.hash(), 1))]),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),

@@ -193,7 +193,7 @@ fn transaction_pool(
     node: &Native,
     tasks: &sc_service::TaskManager,
 ) -> Arc<crate::pool::TransactionPool> {
-    let (pool, _worker_guard) = crate::pool::TransactionPool::new(
+    let (pool, _worker_guard) = crate::pool::TransactionPool::try_new(
         Arc::clone(&node.client),
         Arc::clone(&node.store),
         Arc::new(tasks.spawn_handle()),

@@ -350,7 +350,7 @@ fn index_sources(
 /// A charge on a fresh budget of what a verifier holds: what a proof reads and keeps while it is
 /// built is charged to it, so a proof no verifier holds is refused at that size.
 fn allowance() -> Result<shukuzo_core::memory::Charge, StoreError> {
-    Ok(std::sync::Arc::new(shukuzo_core::memory::Budget::new(crate::proof::VERIFY_BYTES)?)
+    Ok(std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(crate::proof::VERIFY_BYTES)?)
         .charge(0)?)
 }
 
@@ -394,7 +394,7 @@ fn path(
     let forks = store.chain().extension().hard_forks();
     // reason: the verifier's fold adopts a configured hard fork's block by its hash across a gap,
     // so the path runs from the latest one at or below the first block the proof names, and
-    // below the first from it; `Request::new` refused an empty hard-fork list.
+    // below the first from it; `Request::try_new` refused an empty hard-fork list.
     let from = forks
         .get(forks.partition_point(|fork| fork.block.1 <= *blocks.start()).max(1) - 1)
         .expect("Chain::new refused an empty hard-fork list")

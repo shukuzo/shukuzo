@@ -334,7 +334,7 @@ async fn preserve_closed_bodies() {
             &[],
         );
 
-        let session = Session::new(
+        let session = Session::try_new(
             &Head::new(Arc::clone(&store)),
             proven.blocks().last().unwrap().clone(),
             64 << 20,
@@ -760,13 +760,13 @@ async fn number_filter_reads_only_its_source() {
         );
         assert_eq!(point_read::counters(&cold, "header_logical_decodes"), vec![1.0]);
         assert!(
-            matches!(point_read::counters(&cold, "header_bytes_scanned").as_slice(), [bytes] if *bytes > 0.0)
+            matches!(point_read::counters(&cold, "header_bytes_fetched").as_slice(), [bytes] if *bytes > 0.0)
         );
         let warm = runtimes::collect(&context, sql).await;
         // reason: a warm read opens the region from its checked descriptor and takes the
         // located page from the store's cache, so it decodes and reads no page.
         assert_eq!(point_read::counters(&warm, "header_payloads_read"), vec![0.0]);
-        assert_eq!(point_read::counters(&warm, "header_bytes_scanned"), vec![0.0]);
+        assert_eq!(point_read::counters(&warm, "header_bytes_fetched"), vec![0.0]);
         assert_eq!(point_read::counters(&warm, "header_logical_decodes"), vec![1.0]);
         let open = runtimes::collect(
             &context,
@@ -800,7 +800,7 @@ async fn number_filter_reads_only_its_source() {
         // the damaged page included.
         let numbers = format!("SELECT block FROM blocks WHERE block BETWEEN {first} AND 1025");
         let explained = runtimes::collect(&context, &format!("EXPLAIN ANALYZE {numbers}")).await;
-        for counter in ["header_logical_decodes", "header_payloads_read", "header_bytes_scanned"] {
+        for counter in ["header_logical_decodes", "header_payloads_read", "header_bytes_fetched"] {
             assert_eq!(
                 point_read::counters(&explained, counter),
                 vec![0.0],
@@ -945,7 +945,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
             );
             let explained = runtimes::collect(&context, &format!("EXPLAIN ANALYZE {sql}")).await;
             for counter in
-                ["header_bytes_scanned", "header_payloads_read", "header_logical_decodes"]
+                ["header_bytes_fetched", "header_payloads_read", "header_logical_decodes"]
             {
                 assert_eq!(point_read::counters(&explained, counter), vec![0.0], "{sql} {counter}");
             }
@@ -1231,7 +1231,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     for fork in forks {
         fork["authorities"] = json!([[key.public(), 1]]);
     }
-    let chain = Request::new(
+    let chain = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),

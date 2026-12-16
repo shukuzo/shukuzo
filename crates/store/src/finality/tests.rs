@@ -228,7 +228,7 @@ fn selected_header_rows_keep_checks() {
         )
         .unwrap();
         let read = |selected: core::ops::RangeInclusive<u32>| {
-            let budget = Arc::new(shukuzo_core::memory::Budget::new(BYTES).unwrap());
+            let budget = Arc::new(shukuzo_core::memory::Budget::try_new(BYTES).unwrap());
             let mut charge = budget.charge(crate::file::READ_BYTES).unwrap();
             selected
                 .map(|number| {
@@ -451,13 +451,14 @@ fn chain_files_lie_inside_one_file_range() {
     let per_file = store.chain().blocks_per_file();
     let boundary = 4095 / per_file * per_file;
     let kind = crate::file::Kind::Chain(crate::file::Chain::Merkle);
-    let rows = [crate::file::Row::new(b"a", boundary - 2, &[1, 1, 0, 0, 0, 42], 32 << 20).unwrap()];
+    let rows =
+        [crate::file::Row::try_new(b"a", boundary - 2, &[1, 1, 0, 0, 0, 42], 32 << 20).unwrap()];
     let read = |range: crate::file::Range| {
         let mut file = tempfile::tempfile().unwrap();
         let claim =
             crate::tests::write_file(&mut file, (&store, &kind, &range), &rows, 32 << 20).unwrap();
         std::io::Seek::rewind(&mut file).unwrap();
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
         let mut charge = budget.charge(0).unwrap();
         crate::file::testing::native(
             file,
@@ -1292,7 +1293,7 @@ fn publishing_finality_releases_the_proof_budget() {
     let (forks, states) = history(4095);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &forks);
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(512 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(512 << 20).unwrap());
     let available = budget.remaining();
     let receive_budget = Arc::downgrade(&budget);
     let mut authorities = authority_set(&forks).unwrap();
@@ -1383,14 +1384,14 @@ fn header_bytes_have_one_owned_allocation() {
     let header = states[0].header();
     assert_eq!(header.digest.logs, []);
     let encoded = header.encode();
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(encoded.len() - 1).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(encoded.len() - 1).unwrap());
     let mut charge = budget.charge(0).unwrap();
     assert_eq!(
         crate::finality::decoded_header(&encoded, 0, None, &mut charge).unwrap_err().kind(),
         ErrorKind::Exhausted,
     );
     assert_eq!(budget.remaining(), budget.limit());
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(encoded.len()).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(encoded.len()).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let row = crate::finality::decoded_header(&encoded, 0, None, &mut charge).unwrap();
     assert_eq!(&row.header, header);
@@ -1414,7 +1415,7 @@ fn stored_forks_and_signals_preserve_classical_bytes_and_tag_rotated_keys() {
     let write = db.begin_write().unwrap();
     crate::finality::record_signals(&write, &header).unwrap();
     assert!(write.open_table(crate::finality::SIGNALS).unwrap().is_empty().unwrap());
-    let _ = AuthoritySet::new(&[]).unwrap_err();
+    let _ = AuthoritySet::try_new(&[]).unwrap_err();
     assert!(write.open_table(crate::store::CHAIN).unwrap().get(0).unwrap().is_none());
     write.commit().unwrap();
     for tagged in [false, true] {
@@ -1738,7 +1739,7 @@ fn closed_point_headers_read_their_payloads() {
 fn closed_header_workspace_is_released_between_reads() {
     let (_directory, store, states) = closed_headers();
     let expected = states.last().unwrap();
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(2 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(2 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let published = store.core().published.load_full();
     let committed = published.published.committed.map(|head| head.number());
@@ -1747,7 +1748,7 @@ fn closed_header_workspace_is_released_between_reads() {
         published: &published.published,
     };
     let appended = u64::from(published.published.appended);
-    let refused = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
+    let refused = Arc::new(shukuzo_core::memory::Budget::try_new(1).unwrap());
     assert_eq!(
         crate::finality::header_from_at(
             &store.chain().genesis_hash(),
@@ -2003,7 +2004,7 @@ fn warp_before_checkpoint_preserves_live_checkpoint_check() {
         "finalizedBlockHeader": format!("0x{}", hex::encode(headers[4].encode())),
         "grandpaAuthoritySet": format!("0x{}", hex::encode((1_u64, vec![(keys[2].public(), 1_u64)]).encode())),
     });
-    let (chain, storage) = crate::chain::Request::new(
+    let (chain, storage) = crate::chain::Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -2373,7 +2374,7 @@ fn windowed() -> (
         }
         headers.push(header);
     }
-    let (chain, storage) = crate::chain::Request::new(
+    let (chain, storage) = crate::chain::Request::try_new(
         &generated::document(&[(headers[0].hash(), 0)]),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),

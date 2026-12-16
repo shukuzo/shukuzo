@@ -332,16 +332,11 @@ fn per_second(numerator: u64, elapsed: Duration) -> Option<u64> {
 }
 
 /// `numerator` blocks per second of `elapsed`, where any time has passed.
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    reason = "a block rate is shown to two decimals and counts below 2^53 are exact in f64"
-)]
 fn blocks_per_second(numerator: u64, elapsed: Duration) -> Option<f64> {
     if elapsed.is_zero() {
         return None;
     }
-    Some((numerator as f64) / elapsed.as_secs_f64())
+    Some(crate::cast::round_u64_to_f64(numerator) / elapsed.as_secs_f64())
 }
 
 /// Milliseconds from `earlier` to `later`, zero when `earlier` is not before it.

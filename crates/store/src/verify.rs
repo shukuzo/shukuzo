@@ -63,7 +63,7 @@ impl Proven {
     /// The first of `count` blocks, `finalized`, whose `values` fold to its state root. `step`,
     /// which admitted `values`, then holds what they retain; `charge` admits every block's slots
     /// before they are allocated.
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         values: MerkleValues,
         finalized: Finalized,
         mut step: shukuzo_core::memory::Charge,
@@ -210,7 +210,7 @@ pub fn merkle_values(
     let mut blocks = linked(rows, finalized)?.into_iter();
     let Some((base, first)) = blocks.next() else { return Err(StoreError::ProofRangeMismatch) };
     let step = crate::import::charge(charge.budget(), 0)?;
-    let mut proven = Proven::new(base, first, step, count, charge)?;
+    let mut proven = Proven::try_new(base, first, step, count, charge)?;
     for (values, block) in blocks {
         proven.push(values, block, crate::import::charge(proven.budget(), 0)?)?;
     }
@@ -438,7 +438,7 @@ pub(crate) fn canonical(
         bytes = sum;
     }
     finality::admission(admit, bytes)?;
-    Ok(MerkleValues::new(rows)?)
+    Ok(MerkleValues::try_new(rows)?)
 }
 
 #[cfg(test)]

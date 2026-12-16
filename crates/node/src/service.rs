@@ -230,9 +230,9 @@ impl SpawnEssentialNamed for Startup {
 /// (`node/src/command.rs:369`), an executor default of the one native pin.
 pub const HEAP_PAGES: u32 = 60_000;
 
-/// The bytes each store cache and each assembled receive resource may own; one receive budget
-/// spans its proof and entry files.
-pub const CACHE_BYTES: u64 = 256 << 20;
+/// The store splits one 256 MiB budget among its page, trie node, native file and value caches.
+pub const CACHE_BYTES: u64 =
+    crate::cast::widen_usize_to_u64(crate::backfill::MAX_HELD_JUSTIFICATION_BYTES);
 
 pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 
@@ -269,7 +269,7 @@ pub fn chain(
     stored: Option<&Persisted>,
 ) -> Result<(Request, Storage), shukuzo_store::StoreError> {
     let _chain_guard = phase(config, "chain")?;
-    Request::new(document, &executor(&config.executor, cache_path)?, blocks_per_file, stored)
+    Request::try_new(document, &executor(&config.executor, cache_path)?, blocks_per_file, stored)
 }
 
 /// One observation of the cold-start phase `phase`, from now to the timer's drop, in `config`'s
@@ -748,7 +748,7 @@ pub fn new_partial(
         None,
         None,
     )?;
-    let (prepared, head_executing) = Import::new(
+    let (prepared, head_executing) = Import::try_new(
         client_config(config, store.chain()),
         &store,
         Arc::clone(&client),
@@ -756,7 +756,7 @@ pub fn new_partial(
     )?;
     let engines = engines::live(&client, &store, select_chain, prepared, &transaction_pool);
     let consensus =
-        Consensus::new(Arc::clone(&store), engines, grandpa).map_err(engines::client_error)?;
+        Consensus::try_new(Arc::clone(&store), engines, grandpa).map_err(engines::client_error)?;
     let import_queue = BasicQueue::new(
         consensus.clone(),
         Box::new(consensus.clone()),
@@ -796,7 +796,7 @@ fn build_pool(
     // reason: `Startup` keeps every future it spawns for the task manager, and the pool spawns
     // one validation per transaction and block.
     let validations: Arc<dyn SpawnNamed> = Arc::new(startup.spawn.clone());
-    let (handle, worker) = TransactionPool::new(
+    let (handle, worker) = TransactionPool::try_new(
         Arc::clone(client),
         Arc::clone(store),
         validations,

@@ -163,7 +163,7 @@ fn fixture() -> Fixture {
     let directory = shukuzo_test_utils::directory::scratch();
     fs::write(directory.path().join("spec.json"), &document).unwrap();
     let path = directory.path().join("source");
-    let (request, storage) = Request::new(&document, &runtime::executor(), None, None).unwrap();
+    let (request, storage) = Request::try_new(&document, &runtime::executor(), None, None).unwrap();
     let randomness = &shukuzo_store::testing::OTHER_RANDOMNESS;
     let store = Store::open(&path, request, None, resources(), None, randomness).unwrap();
     genesis(&store, storage).unwrap();
@@ -431,7 +431,7 @@ fn a_resumed_replay_ignores_only_index_files() {
             _ => None,
         })
         .unwrap();
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let (blocks, file) = replay.ranges().pop().unwrap();
     assert_eq!(*blocks.end(), LAST);
 
@@ -465,7 +465,7 @@ fn a_resumed_replay_ignores_only_index_files() {
     ];
     {
         let (request, _) =
-            Request::new(&fixture.document, &runtime::executor(), None, None).unwrap();
+            Request::try_new(&fixture.document, &runtime::executor(), None, None).unwrap();
         let source = Store::open(
             &fixture.source(),
             request,
@@ -518,12 +518,12 @@ fn a_received_row_that_changes_nothing_is_refused_before_its_block_commits() {
     let chain = replay.source.chain();
     let kind = Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(&key(0)).into_owned())));
     let mut input = fs::File::open(fixture.source().join(file.name())).unwrap();
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let read =
         file::read_selected_test(&mut input, chain, &budget, (&kind, *blocks.start())).unwrap();
     let mut rows = read.rows;
     let previous = rows.iter().find(|row| row.block == DAMAGED - 1).unwrap();
-    let unchanged = Row::new(previous.key(), DAMAGED, previous.payload(), ALLOWANCE).unwrap();
+    let unchanged = Row::try_new(previous.key(), DAMAGED, previous.payload(), ALLOWANCE).unwrap();
     rows.push(unchanged);
     rows.sort_by(|one, other| (one.key(), one.block).cmp(&(other.key(), other.block)));
     let path = fixture.directory.path().join("damaged");

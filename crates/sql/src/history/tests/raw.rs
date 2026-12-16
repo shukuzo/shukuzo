@@ -561,7 +561,8 @@ async fn native_reads_partition_and_order() {
     assert_eq!(executions.lock().len(), 2 * entries.len());
 
     let initial =
-        Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[1].clone(), 64 << 20).unwrap();
+        Session::try_new(&Head::new(Arc::clone(&store)), proven.blocks()[1].clone(), 64 << 20)
+            .unwrap();
     let (_, plan) = tests::raw_read(
         &crate::tables::Statement::capture(
             initial.tables(),
@@ -674,7 +675,7 @@ async fn native_reads_partition_and_order() {
                             view: Arc::clone(&captured),
                             kind,
                             blocks,
-                            _allocation: None,
+                            allocation: None,
                         },
                     }],
                     schema: Arc::clone(&schema),
@@ -768,7 +769,7 @@ async fn history_preserves_authenticated_absence() {
     let (_directory, store, _, _) =
         tests::closed(vec![before, after.clone(), after], Default::default(), None, &[]);
     let head = store.authority_set().head().unwrap().clone();
-    let session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(store), head, 64 << 20).unwrap();
     let context = tests::context(&session);
     let (_, point) =
         tests::typed_point(&session, Entry::Main(Entry::of(&key("Trees")).into_owned()), 4095)

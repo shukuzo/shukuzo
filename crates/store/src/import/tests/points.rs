@@ -249,7 +249,7 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
             4,
             &crate::store::Hold::Work(receiver.core().lease(4)),
             crate::import::history::point::Provenance::Reported,
-            &mut Arc::new(shukuzo_core::memory::Budget::new(1).unwrap()).charge(0).unwrap(),
+            &mut Arc::new(shukuzo_core::memory::Budget::try_new(1).unwrap()).charge(0).unwrap(),
         );
         assert!(matches!(refused, Err(error) if error.kind() == crate::ErrorKind::Exhausted));
         assert_eq!(reads, []);

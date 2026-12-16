@@ -215,7 +215,7 @@ impl Recovery {
         // reason: the fixture's blocks alternate state versions and remove absent keys, as the
         // client path that shares them may; only the crate's canonicalizing build keeps them.
         store.commit(
-            crate::Materialized::new(
+            crate::Materialized::try_new(
                 &store.state()?,
                 crate::Unfinalized::new(
                     self.headers[index + 1].clone(),

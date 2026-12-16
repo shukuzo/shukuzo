@@ -225,7 +225,7 @@ fn a_value_below_the_warp_target_is_not_a_source_at_the_target() {
         "a history capture's sources at W: {sources:?}"
     );
     drop(captured);
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let _ = crate::proof::produce::interval(&store, WARP as u32..=WARP as u32, &entries, None)
         .expect("an interval proof at W")
         .verify(store.chain(), &budget)
@@ -433,7 +433,7 @@ fn every_reader_at_the_warp_target_answers_its_state_or_refuses() {
             crate::file::storage(row.payload()).unwrap().map(|value| value.bytes.to_vec())
         };
         let finalized = store.finalized(None).unwrap().unwrap();
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
 
         let read = |at: u32| {
             let state =

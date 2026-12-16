@@ -70,7 +70,7 @@ fn encoded(ty: scale_info::MetaType, values: Vec<Vec<u8>>) -> RecordBatch {
 
 fn write(batch: &RecordBatch, format: Format) -> File {
     let mut file = tempfile::tempfile().unwrap();
-    let mut writer = Writer::new(file.try_clone().unwrap(), batch.schema(), format).unwrap();
+    let mut writer = Writer::try_new(file.try_clone().unwrap(), batch.schema(), format).unwrap();
     writer.write(batch).unwrap();
     writer.close().unwrap();
     let _ = file.seek(SeekFrom::Start(0)).unwrap();
@@ -128,7 +128,7 @@ fn export_refuses_unsupported_fields_before_writing() {
             true,
         );
         let mut file = tempfile::tempfile().unwrap();
-        let error = Writer::new(
+        let error = Writer::try_new(
             file.try_clone().unwrap(),
             Arc::new(Schema::new(vec![field])),
             Format::Parquet,
@@ -143,7 +143,7 @@ fn export_refuses_unsupported_fields_before_writing() {
         Field::new("x", DataType::Int32, true),
     ]));
     assert!(
-        Writer::new(tempfile::tempfile().unwrap(), duplicate, Format::Json)
+        Writer::try_new(tempfile::tempfile().unwrap(), duplicate, Format::Json)
             .err()
             .map(|error| shukuzo_core::error::report(&error))
             .unwrap()
@@ -154,7 +154,7 @@ fn export_refuses_unsupported_fields_before_writing() {
         field = Field::new("nested", DataType::Struct(vec![field].into()), true);
     }
     assert!(
-        Writer::new(
+        Writer::try_new(
             tempfile::tempfile().unwrap(),
             Arc::new(Schema::new(vec![field])),
             Format::Parquet
@@ -413,7 +413,7 @@ fn text_export_preserves_selected_dictionary_values() {
     let nan: ArrayRef = Arc::new(Float64Array::from(vec![f64::NAN]));
     let bad = RecordBatch::try_from_iter([("value", nan)]).unwrap();
     let mut writer =
-        Writer::new(tempfile::tempfile().unwrap(), bad.schema(), Format::Json).unwrap();
+        Writer::try_new(tempfile::tempfile().unwrap(), bad.schema(), Format::Json).unwrap();
     assert!(writer.write(&bad).unwrap_err().to_string().contains("nonfinite"));
     assert_eq!(
         String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
@@ -646,7 +646,7 @@ fn export_parquet_preserves_accepted_types() {
     .unwrap();
     for format in [Format::Parquet, Format::Csv] {
         let mut file = tempfile::tempfile().unwrap();
-        let error = Writer::new(file.try_clone().unwrap(), zero.schema(), format)
+        let error = Writer::try_new(file.try_clone().unwrap(), zero.schema(), format)
             .err()
             .unwrap()
             .to_string();
@@ -703,7 +703,7 @@ fn export_parquet_is_compressed() {
     )
     .unwrap();
     let mut file = tempfile::tempfile().unwrap();
-    let mut writer = Writer::new(file.try_clone().unwrap(), schema, Format::Parquet).unwrap();
+    let mut writer = Writer::try_new(file.try_clone().unwrap(), schema, Format::Parquet).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let _ = file.seek(SeekFrom::Start(0)).unwrap();

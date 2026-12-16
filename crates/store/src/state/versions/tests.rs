@@ -209,7 +209,7 @@ fn key_changes_open_disjoint_segments_only_when_reached() {
     );
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let published = store.core().published.load_full();
-    let mut cursor = crate::state::versions::VersionCursor::new(
+    let mut cursor = crate::state::versions::VersionCursor::try_new(
         &published,
         &store.chain().genesis_hash(),
         first,
@@ -253,7 +253,7 @@ fn key_changes_merge_overlapping_regions_in_block_order() {
         let _ = crate::import::tests::points::record(&store, &kind, Range::Changes(blocks), &rows);
     }
     let published = store.core().published.load_full();
-    let mut cursor = crate::state::versions::VersionCursor::new(
+    let mut cursor = crate::state::versions::VersionCursor::try_new(
         &published,
         &store.chain().genesis_hash(),
         chain.blocks_per_file,
@@ -303,7 +303,8 @@ fn late_versions_take_only_their_span() {
     .unwrap();
     assert!(found.unwrap().value().is_some());
     let genesis = store.chain().genesis_hash();
-    let _cursor =
-        crate::state::versions::VersionCursor::new(&published, &genesis, first, &entry, &key, late)
-            .unwrap();
+    let _cursor = crate::state::versions::VersionCursor::try_new(
+        &published, &genesis, first, &entry, &key, late,
+    )
+    .unwrap();
 }

@@ -105,8 +105,10 @@ pub(crate) fn run() {
     let changes: Vec<Changes> = part("changes.scale.zst");
     let mut trie = tries.remove(&None).unwrap();
     let all = trie.keys().map(|key| Entry::of(key).into_owned());
-    let parent =
-        MerkleValues::new(Vec::new()).unwrap().apply(delta(&trie, all, version), |_, _| 0).unwrap();
+    let parent = MerkleValues::try_new(Vec::new())
+        .unwrap()
+        .apply(delta(&trie, all, version), |_, _| 0)
+        .unwrap();
     assert_eq!(parent.root(), first.state_root);
     let mut nodes = MemoryDB::<BlakeTwo256>::default();
     let raw: Vec<_> = trie
@@ -315,8 +317,10 @@ fn series() {
         |index: usize, generation: u64| ((index as u64) ^ generation).to_le_bytes().to_vec();
     let trie: Trie = (0..ENTRIES).map(|index| (key(index), value(index, 0))).collect();
     let all = trie.keys().map(|key| Entry::of(key).into_owned());
-    let parent =
-        MerkleValues::new(Vec::new()).unwrap().apply(delta(&trie, all, version), |_, _| 0).unwrap();
+    let parent = MerkleValues::try_new(Vec::new())
+        .unwrap()
+        .apply(delta(&trie, all, version), |_, _| 0)
+        .unwrap();
     let mut nodes = MemoryDB::<BlakeTwo256>::new(NodeCodec::<BlakeTwo256>::empty_node());
     let mut parent_root = H256::default();
     {
@@ -364,7 +368,7 @@ fn series() {
     }
 
     let one: Trie = [(key(0), value(0, 0))].into();
-    let lone = MerkleValues::new(Vec::new())
+    let lone = MerkleValues::try_new(Vec::new())
         .unwrap()
         .apply(delta(&one, one.keys().map(|key| Entry::of(key).into_owned()), version), |_, _| 0)
         .unwrap();

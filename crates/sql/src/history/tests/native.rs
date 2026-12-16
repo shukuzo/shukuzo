@@ -58,7 +58,7 @@ async fn reader_preserves_pool_and_logical_lease() {
                 view: Arc::new(captured),
                 kind: files.remove(0).0,
                 blocks: 4093..=4093,
-                _allocation: None,
+                allocation: None,
             },
         }],
         schema: Arc::clone(&schema),

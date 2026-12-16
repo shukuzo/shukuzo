@@ -162,12 +162,7 @@ const MILLISECONDS_BELOW: u64 = 100;
 
 /// `bytes` in a binary unit: one decimal below a hundred, none above, and none for bytes.
 pub(crate) fn size(bytes: u64) -> String {
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_precision_loss,
-        reason = "integer to float: the nearest f64 of a byte count is shown to at most three digits"
-    )]
-    let mut value = bytes as f64;
+    let mut value = crate::cast::round_u64_to_f64(bytes);
     let mut unit = UNITS[0];
     for next in &UNITS[1..] {
         if value < UNIT_STEP {

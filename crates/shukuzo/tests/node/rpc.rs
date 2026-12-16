@@ -3094,7 +3094,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                             .finalize_block(blocks[3].hash(), None, true)
                             .unwrap();
                     }
-                    let session = shukuzo_sql::session::Session::new(
+                    let session = shukuzo_sql::session::Session::try_new(
                         &shukuzo_sql::session::Head::new(Arc::clone(&node.store)),
                         node.store.finalized(None).unwrap().unwrap(),
                         64 << 20,

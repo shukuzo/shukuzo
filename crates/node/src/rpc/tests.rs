@@ -145,7 +145,7 @@ pub(crate) fn runtime_client_at_fork() -> (
         store.chain().genesis().state_root,
     );
     let forks = [spec::small_genesis(), spec::fork(1, (next.hash(), 1))];
-    let (_, storage) = shukuzo_store::chain::Request::new(
+    let (_, storage) = shukuzo_store::chain::Request::try_new(
         &spec::small(&forks),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -500,7 +500,7 @@ pub(crate) fn simulation(
     input: Arc<shukuzo_core::memory::Budget>,
 ) -> Arc<crate::rpc::eth::simulation::Simulation> {
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let (transactions, worker) = crate::service::TransactionPool::new(
+    let (transactions, worker) = crate::service::TransactionPool::try_new(
         Arc::clone(&calls.client),
         Arc::clone(&calls.store),
         Arc::new(tasks.spawn_handle()),
@@ -1365,7 +1365,7 @@ async fn runtime_version_answers_without_compiling() {
     let (stored, compiled) =
         (shukuzo_test_utils::directory::scratch(), shukuzo_test_utils::directory::scratch());
     let (store_executor, client_executor) = (executor(stored.path()), executor(compiled.path()));
-    let (chain, storage) = shukuzo_store::chain::Request::new(
+    let (chain, storage) = shukuzo_store::chain::Request::try_new(
         &spec::small(&[spec::small_genesis()]),
         &store_executor,
         core::num::NonZeroU32::new(32),

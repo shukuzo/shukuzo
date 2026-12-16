@@ -221,7 +221,7 @@ impl Materialized {
     /// write of the value and form the parent holds and a removal of a key it lacks change no
     /// state, so they are dropped, and the rows a block keeps are those a state diff gives,
     /// whichever client wrote them. Its handle owns the update's tries.
-    pub(crate) fn new(state: &BlockTrie, mut block: Unfinalized) -> Result<Self, StoreError> {
+    pub(crate) fn try_new(state: &BlockTrie, mut block: Unfinalized) -> Result<Self, StoreError> {
         let update = Self::canonical(state, &mut block)?;
         let hash = block.header.hash();
         Self::build(state, block.header, &hash, block.version, update)
@@ -1292,7 +1292,7 @@ mod tests {
                     extrinsics_root: H256::zero(),
                     digest: Default::default(),
                 };
-                let held = Materialized::new(
+                let held = Materialized::try_new(
                     &store.state().unwrap(),
                     Unfinalized::new(
                         second.clone(),
@@ -1475,7 +1475,7 @@ mod tests {
                         };
                         let parent = state::tests::above(store.state().unwrap(), &[&held]).unwrap();
                         let context = format!("{base:?} {block:?} {requested:?} seed {seed}");
-                        let result = Materialized::new(
+                        let result = Materialized::try_new(
                             &parent,
                             Unfinalized::new(header, main.clone(), groups, requested),
                         );
@@ -2002,7 +2002,7 @@ mod tests {
                 version,
             );
             let state = store.state().unwrap();
-            let held = Materialized::new(&state, block).unwrap();
+            let held = Materialized::try_new(&state, block).unwrap();
             let executed = state::tests::above(state, &[&held]).unwrap();
             assert_eq!(executed.merkle().unwrap().root(), *sdk.root());
             let read = |hash: &H256, prefix: Prefix<'_>| executed.flat().node(None, hash, &prefix);
@@ -2072,7 +2072,7 @@ mod tests {
             };
             let block =
                 Unfinalized::new(header.clone(), changes.clone(), Vec::new(), StateVersion::V1);
-            let held = Materialized::new(&state, block).unwrap();
+            let held = Materialized::try_new(&state, block).unwrap();
             state = state::tests::above(state, &[&held]).unwrap();
             sdk.insert(vec![(None, changes)], StateVersion::V1);
             parent = header;
@@ -2221,7 +2221,7 @@ mod tests {
                 Vec::new(),
                 StateVersion::V1,
             );
-            let Err(error) = Materialized::new(&state, block) else {
+            let Err(error) = Materialized::try_new(&state, block) else {
                 panic!("an uncomputed child root minted a State")
             };
             assert_eq!(error.kind(), crate::ErrorKind::Source);
@@ -2243,7 +2243,7 @@ mod tests {
             Vec::new(),
             StateVersion::V1,
         );
-        let held = Materialized::new(&state, block).unwrap();
+        let held = Materialized::try_new(&state, block).unwrap();
         assert_eq!(
             state::tests::above(state, &[&held]).unwrap().merkle().unwrap().root(),
             *sdk.root()
@@ -2349,7 +2349,7 @@ mod tests {
             block.version,
         );
         drop(transaction);
-        let held = Materialized::new(&state, block).unwrap();
+        let held = Materialized::try_new(&state, block).unwrap();
         assert_eq!(
             held.changes.main().to_vec(),
             vec![(b"inline".to_vec(), Some(vec![3; 40])), (b"new".to_vec(), Some(vec![2; 8])),]

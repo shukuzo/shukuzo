@@ -54,8 +54,10 @@ pub(crate) fn bare<T: Encode>(call: Call<T>) -> OpaqueExtrinsic {
 }
 
 fn identity(code: &[u8]) -> String {
-    let metadata =
-        Code::new(code, &shukuzo_test_support::runtime::executor()).unwrap().metadata().unwrap();
+    let metadata = Code::try_new(code, &shukuzo_test_support::runtime::executor())
+        .unwrap()
+        .metadata()
+        .unwrap();
     hex::encode(metadata.identity())
 }
 

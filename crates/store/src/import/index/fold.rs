@@ -218,7 +218,7 @@ struct Parts<'wanted> {
 }
 
 impl<'wanted> Fold<'wanted> {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         wanted: &'wanted [Wanted<'wanted>],
         declarations_for_bodies: &'wanted [BodyRun],
         history: u32,
@@ -252,7 +252,7 @@ impl<'wanted> Fold<'wanted> {
             event_sources.push(current_events);
             let mut incompatible = None;
             let domains = if source.occurrence() == Occurrence::Keys {
-                match Domains::new(&selected.runs, &mut retained) {
+                match Domains::try_new(&selected.runs, &mut retained) {
                     Err(StoreError::InvalidIndexDomain(error)) if retained.budget().is_none() => {
                         incompatible = Some(error);
                         selected.runs.clear();
@@ -871,7 +871,7 @@ impl<'wanted> Fold<'wanted> {
                 }
             }
         }
-        let compiled = extract::Events::new(storage, &domains, &mut charge);
+        let compiled = extract::Events::try_new(storage, &domains, &mut charge);
         drop((domains, listed));
         match compiled {
             Ok(events) => {

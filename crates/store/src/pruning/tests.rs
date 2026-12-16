@@ -223,7 +223,7 @@ type Sources = BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>;
 fn sources(metadata: &RuntimeMetadata) -> Result<Sources, StoreError> {
     let pallets = schema::pallets(metadata).expect("portable metadata");
     let types = shukuzo_core::schema::registry(metadata).expect("portable metadata");
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 24).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 24).unwrap());
     crate::pruning::indices(types, &pallets, None, &mut budget.charge(0)?)
 }
 
@@ -339,7 +339,7 @@ fn index_candidates_release_discarded_sources() {
     for metadata in metadata() {
         let pallets = schema::pallets(&metadata).unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         let before = budget.remaining();
         let mut charge = budget.charge(0).unwrap();
         let candidates =

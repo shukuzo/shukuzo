@@ -81,7 +81,11 @@ pub(crate) struct Reader {
     core: Arc<crate::store::Core>,
     runtimes: Arc<runtime::Cache>,
     charge: Charge,
-    _lease: Lease,
+    #[expect(
+        dead_code,
+        reason = "keeps the logical lease held while this reader and its clones live"
+    )]
+    lease: Lease,
 }
 
 impl fmt::Debug for Source {

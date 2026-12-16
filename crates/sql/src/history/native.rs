@@ -165,7 +165,7 @@ impl FileRows {
             *previous = total;
         }
         if let Some(control) = &self.delivery.control {
-            control.add_bytes(deltas[0]);
+            control.add_bytes_fetched(deltas[0]);
         }
         if let Some(counters) = &self.delivery.counters {
             add_reads(&counters.reads, &deltas)?;
@@ -286,7 +286,7 @@ impl IndexedRows {
         }
         if let Some(control) = &self.control {
             control.record_blocks(postings.iter().map(|posting| posting.0));
-            control.add_bytes(body_reads.requested_bytes);
+            control.add_bytes_fetched(body_reads.requested_bytes);
         }
         let bytes = values.iter().map(Vec::len).sum();
         charge.grow(bytes + 4 * values.len() * size_of::<u32>()).map_err(lookup::memory)?;
@@ -389,7 +389,7 @@ impl<I: Iterator<Item = (Result<Vec<Row>, StoreError>, Reads)>> PointRows<I> {
     fn count_reads(&self, reads: Reads) -> Result<()> {
         for cursor::FileReads { file, bytes, payloads, metadata, cached } in reads {
             if let Some(control) = &self.control {
-                control.add_bytes(bytes);
+                control.add_bytes_fetched(bytes);
             }
             if let Some(metrics) = &self.metrics {
                 MetricBuilder::new(metrics).counter(format!("file=[[{}]]", file.name()), 0).add(1);
@@ -459,7 +459,7 @@ pub(crate) fn rows(
 ) -> Result<Source> {
     let typed = input.typed.as_deref();
     match &input.read {
-        Read::File { view, kind, blocks, _allocation: _ } => {
+        Read::File { view, kind, blocks, allocation: _ } => {
             file_rows(&FileInput { index, view, kind, typed }, blocks, admitting, reading)
         }
         Read::Indexed { postings, bodies, blocks } => {
@@ -475,7 +475,7 @@ pub(crate) fn rows(
             prefix,
             exact,
             provenance,
-            _inputs: _,
+            inputs: _,
         } => point_rows(
             index,
             view,
@@ -806,7 +806,7 @@ impl KeyWrites {
         }
         let delta = total.saturating_sub(self.counted_bytes);
         self.counted_bytes = total;
-        control.add_bytes(delta);
+        control.add_bytes_fetched(delta);
     }
 }
 
@@ -841,7 +841,7 @@ mod tests {
 
     #[test]
     fn only_the_imported_snapshot_carries_its_own_write_block() {
-        let snapshot = |at| Row::new(b"key", at, b"value", 64).unwrap().seed();
+        let snapshot = |at| Row::try_new(b"key", at, b"value", 64).unwrap().seed();
         require_writes(&[snapshot(4092)], 4092).unwrap();
         let error = require_writes(&[snapshot(4093)], 4092).unwrap_err();
         assert!(format!("{error}").contains("writes are held from block 4092"), "{error}");
@@ -849,7 +849,7 @@ mod tests {
 
     #[test]
     fn writes_before_the_imported_state_are_refused() {
-        let early = Row::new(b"key", 4091, b"value", 64).unwrap();
+        let early = Row::try_new(b"key", 4091, b"value", 64).unwrap();
         let error = require_writes(&[early], 4092).unwrap_err();
         assert!(format!("{error}").contains("writes are held from block 4092"), "{error}");
     }

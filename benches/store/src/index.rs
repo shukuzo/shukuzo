@@ -23,7 +23,7 @@ fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> us
     let entry = Entry::Index(Path {
         segments: ["sp_core", "crypto", "AccountId32"].map(str::to_owned).to_vec(),
     });
-    let budget = Arc::new(Budget::new(256 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(256 << 20).unwrap());
     let head = store.finalized(None).unwrap().unwrap();
     let inputs = [shukuzo_store::import::Requested {
         entries: BTreeSet::from([entry.clone()]),

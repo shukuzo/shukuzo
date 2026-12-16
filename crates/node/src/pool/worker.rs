@@ -632,7 +632,7 @@ impl Worker {
         let Some(held) = queued.and_then(|bytes| bytes.checked_mul(2)) else {
             return Err(PoolError::LimitOverflow);
         };
-        let bytes = Arc::new(Budget::new(held).map_err(shukuzo_store::StoreError::from)?);
+        let bytes = Arc::new(Budget::try_new(held).map_err(shukuzo_store::StoreError::from)?);
         let streams = Arc::clone(&shared.watches);
         Ok(Self {
             chain,

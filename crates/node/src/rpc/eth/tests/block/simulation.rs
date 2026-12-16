@@ -212,7 +212,7 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.pool),
-        Arc::new(Budget::new(1 << 20).unwrap()),
+        Arc::new(Budget::try_new(1 << 20).unwrap()),
     );
     let rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
     let expected_quote = U256::from(100);
@@ -302,7 +302,7 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.pool),
-        Arc::new(Budget::new(1 << 20).unwrap()),
+        Arc::new(Budget::try_new(1 << 20).unwrap()),
     );
     let mut rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
     rpc.merge(crate::rpc::eth::submit::module(node.calls(), Arc::clone(&simulation.pool)).unwrap())
@@ -414,7 +414,7 @@ async fn a_pending_block_requires_serving_capacity_before_running() {
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.pool),
-        Arc::new(Budget::new(1 << 20).unwrap()),
+        Arc::new(Budget::try_new(1 << 20).unwrap()),
     );
     let rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
     let mut exports = read::exports(11, 6).to_vec();

@@ -287,7 +287,7 @@ impl<'writer> Packed<'writer> {
             return Err(StoreError::InvalidOrder);
         }
         let input = output.try_clone().map_err(crate::error::access(pending))?;
-        let compression = Compression::new(&[])?;
+        let compression = Compression::try_new(&[])?;
         let mut file = crate::file::Identity::new(BufWriter::with_capacity(OUTPUT, output));
         file.write_all(binding).map_err(StoreError::Write)?;
         Ok(Self {
@@ -327,7 +327,7 @@ impl<'writer> Packed<'writer> {
         regions(&mut Sampling { sample: &mut sample })?;
         let dictionary = sample.train()?;
         if !dictionary.is_empty() {
-            let compression = Compression::new(&dictionary)?;
+            let compression = Compression::try_new(&dictionary)?;
             let domain = self.footer.domain;
             let key = RegionKey::dictionary(domain);
             self.follows(&key, domain)?;

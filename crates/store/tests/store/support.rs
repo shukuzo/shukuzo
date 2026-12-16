@@ -11,7 +11,7 @@ static METADATA: LazyLock<(Vec<u8>, shukuzo_store::runtime::Metadata)> = LazyLoc
         "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189"
     );
     let metadata =
-        shukuzo_store::runtime::Code::new(&blob, &shukuzo_test_support::runtime::executor())
+        shukuzo_store::runtime::Code::try_new(&blob, &shukuzo_test_support::runtime::executor())
             .unwrap()
             .metadata()
             .unwrap();

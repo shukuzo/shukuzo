@@ -1,3 +1,5 @@
+//! Writing a query result as a Parquet, JSON or CSV file.
+
 use core::fmt;
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -82,7 +84,7 @@ enum Kind<W: Write + Send> {
 
 impl<W: Write + Send> Writer<W> {
     /// A writer of rows of `schema` into `file`; Parquet and CSV refuse a schema with no column.
-    pub fn new(mut file: W, schema: SchemaRef, format: Format) -> Result<Self, ArrowError> {
+    pub fn try_new(mut file: W, schema: SchemaRef, format: Format) -> Result<Self, ArrowError> {
         if schema.fields().is_empty() && format != Format::Json {
             return Err(ArrowError::SchemaError(String::from(
                 "Parquet and CSV exports require at least one selected column",

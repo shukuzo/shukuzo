@@ -129,7 +129,7 @@ fn head_read_merges_pending_writes() {
         block.changes[0].1.as_mut().unwrap().reserve(1024);
         // reason: the block writes a value its parent holds, which only the crate's
         // canonicalizing build keeps, under each block's own state version.
-        let block = crate::Materialized::new(&store.state().unwrap(), block).unwrap();
+        let block = crate::Materialized::try_new(&store.state().unwrap(), block).unwrap();
         {
             let _import = store.import_lock().write();
             store

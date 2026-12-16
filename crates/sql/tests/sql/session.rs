@@ -17,7 +17,7 @@ use crate::support;
 /// The generated chain's genesis storage, which also serves as the bootstrap's parent post-state.
 fn top() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
     let input = support::chain(&[spec::small_genesis()]);
-    shukuzo_store::chain::Request::new(
+    shukuzo_store::chain::Request::try_new(
         &spec::small(&[spec::small_genesis()]),
         input.executor(),
         core::num::NonZeroU32::new(32),
@@ -69,7 +69,7 @@ async fn session_pins_one_head() {
     let mut authorities = store.authority_set();
     let first = authorities.advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &first);
-    let session = Session::new(&Head::new(Arc::clone(&store)), first, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&store)), first, 64 << 20).unwrap();
     let second = authorities.advance(&[second], None).unwrap().unwrap();
     {
         let _closing = store.import_lock().upgradable_read();
@@ -98,8 +98,9 @@ async fn session_planning_is_read_only() {
     let (store, [first, _]) = store(directory.path());
     let finalized = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &finalized);
-    let session =
-        async || Session::new(&Head::new(Arc::clone(&store)), finalized.clone(), 64 << 20).unwrap();
+    let session = async || {
+        Session::try_new(&Head::new(Arc::clone(&store)), finalized.clone(), 64 << 20).unwrap()
+    };
     let copy = "DML not supported: COPY";
     let external = "DDL not supported: CreateExternalTable";
     let column = "column 'nope' not found";
@@ -186,7 +187,7 @@ async fn a_failure_reads_in_the_words_of_its_statement() {
     .unzip();
     let mut answers = Vec::new();
     for sql in statements {
-        let session = Session::new(&head, finalized.clone(), 64 << 20).unwrap();
+        let session = Session::try_new(&head, finalized.clone(), 64 << 20).unwrap();
         let read = match session.execute(sql, Vec::new()).await {
             Ok(reader) => {
                 tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
@@ -218,7 +219,7 @@ async fn session_returns_status_with_native_fields() {
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
     let hash = format!("{:x}", head.header().hash());
-    let session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(store), head, 64 << 20).unwrap();
     let reader = {
         let sql = String::from("SELECT $1 AS amount");
         let parameter = ScalarAndMetadata::new(
@@ -259,7 +260,8 @@ async fn decimal_division_streams() {
     let tao = "218.4546098130000000";
     let read = async |statement: &str, parameters| {
         let sql = statement.replace("FREE", "(CAST(block AS BIGINT UNSIGNED) * 2184546098 + 13)");
-        let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
+        let session =
+            Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let reader = session
             .execute(&sql, parameters)
             .await
@@ -380,7 +382,7 @@ fn reader_completes_outside_an_entered_runtime() {
             ("SELECT block FROM blocks WHERE block=100", 1),
             ("SELECT block FROM blocks WHERE block=100 UNION ALL SELECT block FROM blocks WHERE block=100", 2),
         ] {
-            let reader = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20)
+            let reader = Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20)
                 .unwrap()
                 .execute(sql, Vec::new())
                 .await
@@ -436,7 +438,7 @@ fn reader_completes_inside_an_entered_runtime() {
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
     let rows = runtime.block_on(async move {
-        let reader = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20)
+        let reader = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20)
             .unwrap()
             .execute(
                 "SELECT value FROM range(0, 4000000) UNION ALL SELECT value FROM range(0, 4000000)",

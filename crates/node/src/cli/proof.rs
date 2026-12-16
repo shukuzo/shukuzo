@@ -345,7 +345,7 @@ fn checked<T, R: BufRead>(
     chain: &Spec<T>,
     budget: usize,
 ) -> Result<Either<verify::Read, verify::Proven>, ProofError> {
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(budget).map_err(StoreError::from)?);
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(budget).map_err(StoreError::from)?);
     let mut held = budget.charge(0).map_err(StoreError::from)?;
     Ok(Proof::read(input, &mut held)?.verify(chain, &budget)?)
 }

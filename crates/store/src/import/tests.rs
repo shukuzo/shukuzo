@@ -11,7 +11,7 @@ mod native_batches;
 pub(crate) mod points;
 
 fn budget() -> Arc<Budget> {
-    Arc::new(Budget::new(1 << 30).unwrap())
+    Arc::new(Budget::try_new(1 << 30).unwrap())
 }
 
 /// The common writer's authenticated output, held pending publication.
@@ -61,7 +61,7 @@ fn written_range_synchronizes_before_closing() {
 #[test]
 fn scale_decoding_preserves_refusal_and_codec_causes() {
     let bytes = vec![7_u8; 32].encode();
-    let small = Arc::new(Budget::new(1).unwrap());
+    let small = Arc::new(Budget::try_new(1).unwrap());
     let mut charge = small.charge(0).unwrap();
     let refused = shukuzo_core::scale::decode_all_with::<Vec<u8>, _, _, _>(
         &bytes,
@@ -71,7 +71,7 @@ fn scale_decoding_preserves_refusal_and_codec_causes() {
     .unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Exhausted);
     assert!(matches!(refused, StoreError::InsufficientMemory));
-    let budget = Arc::new(Budget::new(1024).unwrap());
+    let budget = Arc::new(Budget::try_new(1024).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let decoded: Vec<u8> = shukuzo_core::scale::decode_all_with(
         &bytes,

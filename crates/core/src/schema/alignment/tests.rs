@@ -242,7 +242,7 @@ fn declaration_admits_bound_compilation_and_releases_on_drop() {
     drop(declaration);
     assert_eq!(pool.remaining(), MAX_BYTES - 7);
 
-    let tight = Arc::new(Budget::new(peak - 1).unwrap());
+    let tight = Arc::new(Budget::try_new(peak - 1).unwrap());
     let mut tight_caller = tight.charge(7).unwrap();
     let Err(AlignmentError::Decode(crate::decode::DecodeError::InsufficientMemory { requested })) =
         Declaration::bound("member", &(&source).into(), &mut tight_caller)
@@ -279,7 +279,7 @@ fn domain_admits_clone_merge_and_fields_and_releases_workspace() {
     assert!(released.load(Ordering::Relaxed));
     assert!(retained > 0);
 
-    let small = Arc::new(Budget::new(peak - 1).unwrap());
+    let small = Arc::new(Budget::try_new(peak - 1).unwrap());
     let mut refusal = small.charge(0).unwrap();
     assert!(matches!(
         Domain::new_charged(&declarations, &mut refusal),
@@ -364,7 +364,7 @@ fn range_positional_projection_aligns_one_position_and_checks_arity() {
     let mut charge = Charge::default();
     let paths = [vec![String::from("_0")]];
     let aligned = Domain::new_projected_charged(&declarations, &paths, &mut charge).unwrap();
-    let budget = Arc::new(Budget::new(MAX_BYTES).unwrap());
+    let budget = Arc::new(Budget::try_new(MAX_BYTES).unwrap());
     let mut caller = budget.charge(0).unwrap();
     let [first, next] = [wire::<(u16, u8)>(false), wire::<(u32, bool)>(false)].map(|wire| {
         Shape::bound("value", &(&wire).into(), &mut caller).unwrap().project(&paths).unwrap()
@@ -601,7 +601,7 @@ fn describe_pair_does_not_print_null_for_an_overflowed_bound_node() {
     overflowed.root = deep;
     let error = Declaration::describe_pair(&overflowed, &plain, &[], &mut charge).unwrap_err();
     assert!(matches!(error, AlignmentError::Nesting), "{error:?}");
-    let tiny = Arc::new(Budget::new(1).unwrap());
+    let tiny = Arc::new(Budget::try_new(1).unwrap());
     let mut tight = tiny.charge(0).unwrap();
     let list_wire = Wire {
         root: Tree::List {

@@ -22,7 +22,7 @@
 //! let executor = shukuzo_test_support::runtime::executor();
 //! let files = NonZeroU32::new(32);
 //! let (genesis, storage) =
-//!     Request::new(&spec::small(&[spec::small_genesis()]), &executor, files, None)?;
+//!     Request::try_new(&spec::small(&[spec::small_genesis()]), &executor, files, None)?;
 //! let header = Header {
 //!     number: 100,
 //!     parent_hash: Default::default(),
@@ -31,7 +31,7 @@
 //!     digest: Default::default(),
 //! };
 //! let forks = [spec::fork(0, (header.hash(), header.number))];
-//! let (chain, _) = Request::new(&spec::small(&forks), &executor, files, None)?;
+//! let (chain, _) = Request::try_new(&spec::small(&forks), &executor, files, None)?;
 //!
 //! let directory = shukuzo_test_utils::directory::scratch();
 //! let store = Store::open(
@@ -61,7 +61,7 @@
 //!
 //! let keys = BTreeSet::from([key.clone()]);
 //! let bytes = shukuzo_store::proof::produce::point(&store, 100, None, &keys, None)?.encode();
-//! let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(8 << 20)?);
+//! let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(8 << 20)?);
 //! let mut held = budget.charge(0)?;
 //! let Either::Left(read) = Proof::read(&bytes[..], &mut held)?.verify(&chain, &budget)? else {
 //!     unreachable!("a point proof verifies to a read");
@@ -84,6 +84,7 @@ pub mod ethereum;
 pub mod availability;
 mod block;
 mod cache;
+mod cast;
 pub mod chain;
 mod changes;
 pub mod close;

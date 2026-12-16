@@ -32,8 +32,8 @@ fn folded_capacity_stays_charged_across_sources() {
     selected.sources.retain(|entry, _| sources.contains(entry));
     let schemas = [(0..=6, Some(selected))];
     let wanted = [Wanted::new(&index, &schemas[..], 1..=6, Occurrence::Keys)];
-    let budget = Arc::new(Budget::new(16 << 20).unwrap());
-    let mut fold = Fold::new(&wanted, &[], 0, budget.charge(0).unwrap(), 1).unwrap();
+    let budget = Arc::new(Budget::try_new(16 << 20).unwrap());
+    let mut fold = Fold::try_new(&wanted, &[], 0, budget.charge(0).unwrap(), 1).unwrap();
     let before = budget.remaining();
     for source in &sources {
         assert!(fold.begin(source).unwrap().unwrap().member());
@@ -49,7 +49,7 @@ fn folded_capacity_stays_charged_across_sources() {
 
 /// A fold of `wanted` that emits each row as it is pushed.
 fn row_by_row<'wanted>(wanted: &'wanted [Wanted<'wanted>]) -> Fold<'wanted> {
-    Fold::new(wanted, &[], 0, crate::import::index::tests::admission(), 1).unwrap()
+    Fold::try_new(wanted, &[], 0, crate::import::index::tests::admission(), 1).unwrap()
 }
 
 /// An emitter collecting rows and refusals.
@@ -154,10 +154,10 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
         panic!("the event source is declared");
     };
     let domain = run.domain().unwrap();
-    let alone = Arc::new(Budget::new(32 << 20).unwrap());
+    let alone = Arc::new(Budget::try_new(32 << 20).unwrap());
     let mut charge = alone.charge(0).unwrap();
     let scanner =
-        extract::Events::new(storage, &[(0, run.index.domain(), domain)], &mut charge).unwrap();
+        extract::Events::try_new(storage, &[(0, run.index.domain(), domain)], &mut charge).unwrap();
     let program = alone.limit() - alone.remaining();
     drop((scanner, charge));
 
@@ -202,7 +202,7 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     assert_eq!(budget.remaining(), before);
 
     for limit in [1, peak - 1] {
-        let refused = Arc::new(Budget::new(limit).unwrap());
+        let refused = Arc::new(Budget::try_new(limit).unwrap());
         let mut fold = row_by_row(&wanted);
         fold.compilation = crate::import::charge(Some(&refused), 0).unwrap();
         let (mut rows, mut refusals) = (Vec::new(), Vec::new());
@@ -231,7 +231,7 @@ fn event_scanner_checks_its_budget_before_allocating() {
     let region = Evented::new();
     let wanted = region.wanted();
     let mut fold = row_by_row(&wanted);
-    let budget = Arc::new(Budget::new(1).unwrap());
+    let budget = Arc::new(Budget::try_new(1).unwrap());
     fold.compilation = crate::import::charge(Some(&budget), 0).unwrap();
 
     let (result, peak) = crate::tests::allocated(|| {
@@ -570,7 +570,7 @@ fn synthetic_run(
         })),
         [None, None],
     );
-    let domain = Ok(crate::import::index::domain::TypeDomain::new(
+    let domain = Ok(crate::import::index::domain::TypeDomain::try_new(
         &index,
         &mut shukuzo_core::memory::Charge::default(),
     )

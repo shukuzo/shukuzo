@@ -24,7 +24,7 @@ fn with_cache(cache_mib: u64) {
     let places = places::with_cache(cache_mib << 20);
     let store = &places.slice.store;
     let written = places.written();
-    let budget = std::sync::Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = std::sync::Arc::new(Budget::try_new(64 << 20).unwrap());
     let numbers = [
         ("at the head", 8_870_699),
         ("in the open range", 8_870_671),

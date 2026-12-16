@@ -32,7 +32,7 @@ async fn refused_pins_are_unavailable() {
     let document = serde_json::to_vec(&spec::document("generated", top.clone(), &forks)).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let pruning = Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) };
-    let chain = shukuzo_store::chain::Request::new(
+    let chain = shukuzo_store::chain::Request::try_new(
         &document,
         &runtime::executor(),
         NonZeroU32::new(32),
@@ -106,7 +106,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let document =
         serde_json::to_vec(&spec::document("call-backfill", top.clone(), &forks)).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let chain = shukuzo_store::chain::Request::new(
+    let chain = shukuzo_store::chain::Request::try_new(
         &document,
         &runtime::executor(),
         NonZeroU32::new(32),

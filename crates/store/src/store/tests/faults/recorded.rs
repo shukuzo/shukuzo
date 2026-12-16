@@ -943,7 +943,7 @@ fn prepared_index(
             None,
         )
         .unwrap();
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 26).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 26).unwrap());
     let prepared = store
         .prepare_lookup(
             Arc::new(captured),
@@ -1655,7 +1655,7 @@ fn pruned(state: &redb::ReadTransaction, db: &redb::ReadTransaction) -> (Vec<Str
     (rows, files)
 }
 
-type MarkerRows = BTreeMap<(Kind, u32), [u8; crate::block::HASH_LEN]>;
+type MarkerRows = BTreeMap<(Kind, u32), [u8; crate::block::HASH_BYTES]>;
 
 fn file_identities(store: &Store) -> MarkerRows {
     store

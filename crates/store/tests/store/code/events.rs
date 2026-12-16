@@ -115,7 +115,7 @@ fn event_entry_moves_with_runtime_metadata() {
         scale_info::meta_type::<Vec<code::EventRecord<u32>>>(),
     );
     let executor = executor();
-    let metadata = Code::new(&old, &executor).unwrap().metadata().unwrap();
+    let metadata = Code::try_new(&old, &executor).unwrap().metadata().unwrap();
     let mut declared =
         <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
             &mut metadata.original().encode().as_slice(),
@@ -132,7 +132,7 @@ fn event_entry_moves_with_runtime_metadata() {
     portable.pallets[0].name = "Emitted".into();
     portable.pallets[0].event = Some(frame_metadata::v14::PalletEventMetadata { ty: inner.into() });
     let old = code::metadata_code(1, 1, declared);
-    let original = Code::new(&old, &executor).unwrap().metadata().unwrap();
+    let original = Code::try_new(&old, &executor).unwrap().metadata().unwrap();
     let mut updated =
         <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
             &mut original.original().encode().as_slice(),
@@ -141,7 +141,7 @@ fn event_entry_moves_with_runtime_metadata() {
     let RuntimeMetadata::V14(portable) = &mut updated.1 else { unreachable!() };
     portable.pallets[0].storage.as_mut().unwrap().prefix = "Moved".into();
     let new = code::metadata_code(2, 1, updated);
-    let current = Code::new(&new, &executor).unwrap().metadata().unwrap();
+    let current = Code::try_new(&new, &executor).unwrap().metadata().unwrap();
     let old_key = frame_decode::storage::encode_storage_key_prefix("Physical", "Stable");
     let new_key = frame_decode::storage::encode_storage_key_prefix("Moved", "Stable");
     assert_eq!(

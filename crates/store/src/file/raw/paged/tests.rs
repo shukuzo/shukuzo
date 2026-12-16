@@ -165,7 +165,7 @@ fn region(
 ) -> (std::fs::File, Descriptor) {
     let mut file = tempfile::tempfile().unwrap();
     let scratch = shukuzo_test_utils::directory::scratch();
-    let mut compression = Compression::new(dictionary).unwrap();
+    let mut compression = Compression::try_new(dictionary).unwrap();
     let (descriptor, _) = paged::write(
         &mut file,
         scratch.path(),
@@ -2451,7 +2451,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
     let scratch = shukuzo_test_utils::directory::scratch();
     let attempt = |dictionary: &[u8], layout: &Writing, rows: &[Row]| {
         let mut output = Vec::new();
-        let mut compression = Compression::new(dictionary).unwrap();
+        let mut compression = Compression::try_new(dictionary).unwrap();
         let result = paged::write(
             &mut output,
             scratch.path(),
@@ -2509,7 +2509,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
     }
     let oversized = vec![0; paged::DICTIONARY + 1];
     let oversized_error =
-        Compression::new(&oversized).err().expect("an oversized dictionary must refuse");
+        Compression::try_new(&oversized).err().expect("an oversized dictionary must refuse");
     assert_eq!(oversized_error.kind(), ErrorKind::Source);
     assert_eq!(
         core::mem::discriminant(&oversized_error),

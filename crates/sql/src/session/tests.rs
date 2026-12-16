@@ -268,7 +268,7 @@ fn token_bound_statements_fit_the_work_budget() {
     };
     let (_directory, store) = crate::history::tests::genesis_store(4);
     let head = store.authority_set().head().unwrap().clone();
-    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
     let mut statements = vec![
         at_bound("SELECT 0", "+0", "", " v"),
         at_bound("SELECT block FROM blocks WHERE block=1", " OR block=0", "", ""),
@@ -329,7 +329,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     let (_directory, store) = crate::history::tests::genesis_store(16);
     let head = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
-    let session = Session::new(&owner, head.clone(), 64 << 20).unwrap();
+    let session = Session::try_new(&owner, head.clone(), 64 << 20).unwrap();
     let stream = session.stream("SELECT block FROM blocks", Vec::new()).await.unwrap();
     let schema = stream.schema();
     let batches: Vec<_> = stream.try_collect().await.unwrap();
@@ -353,7 +353,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     .into_iter()
     .chain(core::iter::once(analytic.as_str()))
     {
-        let stream = Session::new(&owner, head.clone(), 64 << 20)
+        let stream = Session::try_new(&owner, head.clone(), 64 << 20)
             .unwrap()
             .stream(sql, Vec::new())
             .await
@@ -375,7 +375,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     }
     let sql = "SELECT (SELECT block FROM blocks WHERE false) AS absent";
     let expected = reference.sql(sql).await.unwrap().collect().await.unwrap_err();
-    let actual = Session::new(&owner, head, 64 << 20)
+    let actual = Session::try_new(&owner, head, 64 << 20)
         .unwrap()
         .stream(sql, Vec::new())
         .await
@@ -444,7 +444,7 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
 async fn a_value_past_its_type_is_the_statements_refusal() {
     let (_directory, store, _, _) = crate::history::tests::store(1, None);
     let head = store.authority_set().head().unwrap().clone();
-    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
     let error = async {
         let rows = session.stream("SELECT CAST(1000 AS DECIMAL(3,0))", Vec::new()).await?;
         rows.try_collect::<Vec<_>>().await
@@ -529,7 +529,7 @@ fn token_bound_statements_run_on_the_serving_stacks() {
     let at = store.authority_set().head().unwrap().clone();
     let head = Head::new(Arc::clone(&store));
     runtime.block_on(async {
-        let state = Session::new(&head, at.clone(), 64 << 20).unwrap().state;
+        let state = Session::try_new(&head, at.clone(), 64 << 20).unwrap().state;
         // The quotient keeps 16 fraction digits, then Arrow's 4 more per division up to 38.
         let mut statements = vec![
             (at_bound("SELECT 0", "+0", ""), String::from("0")),
@@ -578,7 +578,7 @@ fn token_bound_statements_run_on_the_serving_stacks() {
         statements.push((sql, String::from("0")));
         for (sql, expected) in statements {
             assert!(tokens(&sql) <= bound);
-            let session = Session::new(&head, at.clone(), 64 << 20).unwrap();
+            let session = Session::try_new(&head, at.clone(), 64 << 20).unwrap();
             let answer = tokio::spawn(async move {
                 let rows = session.stream(&sql, Vec::new()).await?;
                 rows.try_collect::<Vec<_>>().await

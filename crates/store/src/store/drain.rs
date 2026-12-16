@@ -104,7 +104,10 @@ fn record_drained(
     };
     let _ = write.open_table(crate::store::DRAINED)?.insert((), (last, following))?;
     write.open_table(crate::changes::CHANGES)?.retain_in(
-        ..=crate::block::Key { number: last, hash: [u8::MAX; crate::store::blockchain::HASH_LEN] },
+        ..=crate::block::Key {
+            number: last,
+            hash: [u8::MAX; crate::store::blockchain::HASH_BYTES],
+        },
         |_, _| false,
     )?;
     Ok(())

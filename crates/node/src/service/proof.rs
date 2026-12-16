@@ -137,7 +137,7 @@ impl WarpProvider {
         set_id: SetId,
         verified: VerificationResult<Block>,
     ) -> Result<VerificationResult<Block>, BoxError> {
-        let fragments = finality::WarpSyncProof::new(&proof.0)?;
+        let fragments = finality::WarpSyncProof::try_new(&proof.0)?;
         // reason: the warp asks from the declared checkpoint's parent, so its proof opens
         // at the checkpoint or above; a declared hard fork below it would otherwise start
         // a proof, and the store's fold, under the checkpoint.

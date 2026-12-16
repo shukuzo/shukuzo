@@ -19,7 +19,7 @@ fn runtime_code_has_one_identity_and_blob_limit() {
     let compressed = sp_maybe_compressed_blob::compress(&wasm, 1_048_576).unwrap();
     let executor = executor();
     for blob in [&wasm, &compressed] {
-        let code = Code::new(blob, &executor).unwrap();
+        let code = Code::try_new(blob, &executor).unwrap();
         assert_eq!(code.hash(), sp_crypto_hashing::blake2_256(blob));
         assert_eq!(code.blob(), blob);
         assert_eq!(code.version().spec_version, 17);
@@ -73,14 +73,14 @@ fn embedded_version_equals_core_version() {
             .0
             .unwrap();
         let called = RuntimeVersion::decode_all(&mut &bytes[..]).unwrap();
-        // reason: `Code::new` reads the embedded section where one exists, so its equality with
+        // reason: `Code::try_new` reads the embedded section where one exists, so its equality with
         // `Core_version` covers both kinds of blob.
         if version.is_some() {
             embedded += 1;
         } else {
             without_section += 1;
         }
-        let code = Code::new(&blob, &executor).unwrap();
+        let code = Code::try_new(&blob, &executor).unwrap();
         assert_eq!(code.version().encode(), called.encode(), "{}", path.display());
     }
     assert!(embedded > 0);
@@ -94,7 +94,7 @@ fn blob_without_version_section_falls_back() {
     assert!(
         sc_executor::read_embedded_version(&RuntimeBlob::new(&wasm).unwrap()).unwrap().is_none()
     );
-    let code = Code::new(&wasm, &executor).unwrap();
+    let code = Code::try_new(&wasm, &executor).unwrap();
     assert_eq!(code.version().spec_version, 17);
     let version = code.version().clone();
     let trapped = shukuzo_test_support::runtime::trapping();
@@ -102,7 +102,7 @@ fn blob_without_version_section_falls_back() {
         matches!(new(&trapped, &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::CallRuntime(_)))
     );
     let embedded = sp_version::embed::embed_runtime_version(&trapped, version.clone()).unwrap();
-    let code = Code::new(&embedded, &executor).unwrap();
+    let code = Code::try_new(&embedded, &executor).unwrap();
     assert_eq!(code.version().encode(), version.encode());
 }
 
@@ -123,14 +123,14 @@ fn runtime_heap_refuses_oversized_allocation() {
         "i32.const 1048576 call $malloc drop",
     );
 
-    let code = Code::new(&wasm, &executor).unwrap();
+    let code = Code::try_new(&wasm, &executor).unwrap();
     let error = code.metadata().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Source);
     assert!(matches!(&error, StoreError::CallRuntime(_)), "{error:?}");
     assert!(shukuzo_core::error::report(&error).contains("Allocator ran out of space"), "{error}");
     let valid =
         metadata::module(1, &[], &shukuzo_test_support::runtime::empty_metadata().encode(), "", "");
-    let code = Code::new(&valid, &executor).unwrap();
+    let code = Code::try_new(&valid, &executor).unwrap();
     let _ = code.metadata().unwrap();
 }
 
@@ -143,7 +143,7 @@ fn aura_slot_duration_preserves_missing_and_malformed_results() {
             exports.push(("AuraApi_slot_duration", answer));
         }
         let blob = shukuzo_test_support::runtime::module(&exports);
-        let code = Code::new(&blob, &executor()).unwrap();
+        let code = Code::try_new(&blob, &executor()).unwrap();
         for _ in 0..2 {
             let error = code.aura_slot_duration().unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Source);
@@ -167,5 +167,5 @@ fn aura_slot_duration_preserves_missing_and_malformed_results() {
 }
 
 fn new(blob: &[u8], executor: &Executor) -> Result<Code, StoreError> {
-    Code::new(blob, executor)
+    Code::try_new(blob, executor)
 }

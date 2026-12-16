@@ -62,7 +62,7 @@ pub(crate) fn run() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _entered = runtime.enter();
     let executor = shukuzo_test_support::runtime::executor();
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &executor,
         NonZeroU32::new(256),
@@ -118,7 +118,7 @@ pub(crate) fn run() {
             .unwrap();
             {
                 let _import = store.import_lock().write();
-                store.warp_encoded(WarpSyncProof::new(&proof).unwrap(), 0).unwrap();
+                store.warp_encoded(WarpSyncProof::try_new(&proof).unwrap(), 0).unwrap();
                 let mut operation = store.begin_operation().unwrap();
                 let _ = operation.reset_storage(storage.clone(), StateVersion::V1).unwrap();
                 operation

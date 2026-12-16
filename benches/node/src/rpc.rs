@@ -37,7 +37,7 @@ pub(crate) fn run() {
     let _entered = runtime.enter();
     let built = slice::build(BLOCKS_PER_FILE);
     let document = shukuzo_test_support::slice::document();
-    let (_, genesis) = Request::new(
+    let (_, genesis) = Request::try_new(
         &document,
         &shukuzo_test_support::runtime::executor(),
         Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),

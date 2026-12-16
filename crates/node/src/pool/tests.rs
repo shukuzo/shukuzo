@@ -12,8 +12,9 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use crate::pool::{Limits, Transaction};
 
 pub(crate) fn transaction(data: OpaqueExtrinsic) -> Arc<Transaction> {
-    let budget =
-        Arc::new(Budget::new(2 * data.encoded_size() + crate::pool::TRANSACTION_BYTES).unwrap());
+    let budget = Arc::new(
+        Budget::try_new(2 * data.encoded_size() + crate::pool::TRANSACTION_BYTES).unwrap(),
+    );
     Transaction::try_new(data, &budget, &budget).unwrap()
 }
 
@@ -23,8 +24,8 @@ fn canonical_hash_matches_sdk_and_hashing_uses_its_admitted_exact_buffer() {
         let data = OpaqueExtrinsic::from_bytes(&vec![37_u8; length].encode()).unwrap();
         let size = data.encoded_size();
         let expected = BlakeTwo256::hash_of(&data);
-        let bytes = Arc::new(Budget::new(2 * size).unwrap());
-        let metadata = Arc::new(Budget::new(crate::pool::TRANSACTION_BYTES).unwrap());
+        let bytes = Arc::new(Budget::try_new(2 * size).unwrap());
+        let metadata = Arc::new(Budget::try_new(crate::pool::TRANSACTION_BYTES).unwrap());
         let before = shukuzo_test_utils::allocations::thread().unwrap();
         let transaction = Transaction::try_new(data, &bytes, &metadata).unwrap();
         let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
@@ -43,8 +44,8 @@ fn canonical_hash_matches_sdk_and_hashing_uses_its_admitted_exact_buffer() {
 fn hash_workspace_refusal_allocates_no_buffer_sized_by_the_extrinsic() {
     for length in [1024, 1 << 20, 10 << 20] {
         let data = OpaqueExtrinsic::from_bytes(&vec![37_u8; length].encode()).unwrap();
-        let bytes = Arc::new(Budget::new(data.encoded_size()).unwrap());
-        let metadata = Arc::new(Budget::new(crate::pool::TRANSACTION_BYTES).unwrap());
+        let bytes = Arc::new(Budget::try_new(data.encoded_size()).unwrap());
+        let metadata = Arc::new(Budget::try_new(crate::pool::TRANSACTION_BYTES).unwrap());
         let before = shukuzo_test_utils::allocations::thread().unwrap();
         let result = Transaction::try_new(data, &bytes, &metadata);
         let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);

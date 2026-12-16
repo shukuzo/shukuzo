@@ -100,7 +100,7 @@ pub struct Import {
 }
 impl Import {
     #[expect(clippy::result_large_err, reason = "the service uses the SDK error type")]
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         config: ClientConfig<Block>,
         store: &Arc<Store>,
         client: Arc<Client>,

@@ -35,7 +35,7 @@ impl fmt::Debug for LookupEncoding {
 }
 
 impl LookupEncoding {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         current: &Arc<TypeDomain>,
         predecessor: Option<&Arc<TypeDomain>>,
         charge: &mut Charge,
@@ -47,7 +47,7 @@ impl LookupEncoding {
             let mut owner = charge.split(0);
             owner.grow(size_of::<Boundary>())?;
             let boundary =
-                Boundary::new(older, current, &mut owner).map_err(extract::alignment_error)?;
+                Boundary::try_new(older, current, &mut owner).map_err(extract::alignment_error)?;
             return Ok(Self {
                 encoding: Encoding::Boundary(Box::new(boundary)),
                 allocation: owner,

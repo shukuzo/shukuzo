@@ -87,7 +87,7 @@ pub struct Budget {
 
 impl Budget {
     /// An independent budget of `limit` bytes.
-    pub fn new(limit: usize) -> Result<Self, MemoryError> {
+    pub fn try_new(limit: usize) -> Result<Self, MemoryError> {
         if limit == 0 {
             return Err(MemoryError::InvalidLimit);
         }
@@ -108,7 +108,7 @@ impl Budget {
         limit: usize,
         resize: F,
     ) -> Result<Self, MemoryError> {
-        let mut budget = Self::new(limit)?;
+        let mut budget = Self::try_new(limit)?;
         budget.backing = Some(Backing::Admit(Box::new(resize)));
         Ok(budget)
     }
@@ -127,7 +127,7 @@ impl Budget {
         admit: A,
         record: R,
     ) -> Result<Self, MemoryError> {
-        let mut budget = Self::new(limit)?;
+        let mut budget = Self::try_new(limit)?;
         budget.backing =
             Some(Backing::Account { admit: Box::new(admit), record: Box::new(record) });
         Ok(budget)

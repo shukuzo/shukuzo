@@ -80,7 +80,7 @@ fn empty(
     forks: &[(H256, u32)],
     states: Option<NonZeroU32>,
 ) -> (Arc<Store>, sp_storage::Storage) {
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &generated::document(forks),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),

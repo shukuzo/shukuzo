@@ -22,11 +22,13 @@ pub(crate) fn runtime_143() -> &'static (Vec<u8>, Vec<u8>) {
 static SUBTENSOR: LazyLock<(Vec<u8>, sp_storage::StateVersion, sp_core::H256)> =
     LazyLock::new(|| {
         let code = shukuzo_test_utils::vectors::protected("shapes/finney/runtime.code");
-        let version =
-            shukuzo_store::runtime::Code::new(&code, &shukuzo_test_support::runtime::executor())
-                .unwrap()
-                .version()
-                .state_version();
+        let version = shukuzo_store::runtime::Code::try_new(
+            &code,
+            &shukuzo_test_support::runtime::executor(),
+        )
+        .unwrap()
+        .version()
+        .state_version();
         let root = sp_runtime::traits::BlakeTwo256::trie_root(
             vec![(sp_storage::well_known_keys::CODE.to_vec(), code.clone())],
             version,

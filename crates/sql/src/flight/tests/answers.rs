@@ -556,7 +556,7 @@ async fn analyze(server: &Server, sql: &str, expected: u64) {
     assert_eq!(report.column(0).as_string::<i32>().value(last), "cost");
     assert_eq!(
         report.column(1).as_string::<i32>().value(last),
-        format!("{blocks} blocks read, {bytes} bytes read, {peak} bytes held")
+        format!("{blocks} blocks read, {bytes} bytes fetched, {peak} bytes held")
     );
     let (_, actual) = answer(statement(server, sql).await).await;
     assert_eq!(totals, actual);

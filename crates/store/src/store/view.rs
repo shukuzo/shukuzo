@@ -56,7 +56,7 @@ pub(crate) struct View {
 impl View {
     /// The current snapshot of `db` with the applied block it records: an open's, a state
     /// import's, or the one a range's close takes before its record publishes it.
-    pub(crate) fn new(db: &Arc<crate::store::Db>) -> Result<Self, StoreError> {
+    pub(crate) fn try_new(db: &Arc<crate::store::Db>) -> Result<Self, StoreError> {
         let read = db.begin_read()?;
         #[expect(
             clippy::disallowed_methods,

@@ -1434,7 +1434,7 @@ mod tests {
         .unwrap();
         let path = shukuzo_test_utils::directory::scratch();
         let open = || {
-            let (chain, storage) = crate::chain::Request::new(
+            let (chain, storage) = crate::chain::Request::try_new(
                 &document,
                 &shukuzo_test_support::runtime::executor(),
                 core::num::NonZeroU32::new(32),

@@ -277,7 +277,7 @@ fn rewrite(
     )?;
     written
         .map(|(claim, counts)| {
-            Replacement::new(kind, file::Range::Changes(blocks), &claim, &counts, removed)
+            Replacement::try_new(kind, file::Range::Changes(blocks), &claim, &counts, removed)
         })
         .transpose()
 }
@@ -413,7 +413,7 @@ pub(crate) fn write_rows<
     )?;
     // reason: this writer returns Some after every successful native write.
     let (claim, facts) = written.expect("authenticated source produces a native file");
-    Replacement::new(kind, range, &claim, &facts, removed)
+    Replacement::try_new(kind, range, &claim, &facts, removed)
 }
 
 /// A finalized block's hash, its header and its GRANDPA justification proof.

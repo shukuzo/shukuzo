@@ -129,7 +129,7 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
         .map(|(set, header)| spec::fork(set as u64, (header.hash(), header.number)))
         .collect::<Vec<_>>();
     let executor = shukuzo_test_support::runtime::executor();
-    let (chain, _) = shukuzo_store::chain::Request::new(
+    let (chain, _) = shukuzo_store::chain::Request::try_new(
         &serde_json::to_vec(&spec::document("generated", initial.clone(), &forks)).unwrap(),
         &executor,
         Some(NonZeroU32::new(WIDTH).unwrap()),

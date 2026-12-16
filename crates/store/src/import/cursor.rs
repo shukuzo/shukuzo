@@ -208,7 +208,7 @@ impl Call<'_> {
 }
 
 impl Rows {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         core: Arc<crate::store::Core>,
         chain: &sp_core::H256,
         kind: Kind,
@@ -1237,7 +1237,7 @@ mod tests {
         }
         crate::close::tests::segment_rows(&store, input).unwrap();
         for direction in [Direction::Forward, Direction::Reverse] {
-            let mut rows = Rows::new(
+            let mut rows = Rows::try_new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),
                 Kind::Storage(Storage::Changes(Entry::Main(Entry::of(b"wanted").into_owned()))),
@@ -1286,7 +1286,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            let mut rows = Rows::new(
+            let mut rows = Rows::try_new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),
                 wanted.clone(),
@@ -1372,7 +1372,7 @@ mod tests {
         let permit = |_: usize| Ok(());
         for direction in [Direction::Forward, Direction::Reverse] {
             let reverse = direction == Direction::Reverse;
-            let mut rows = Rows::new(
+            let mut rows = Rows::try_new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),
                 Kind::Storage(Storage::Changes(Entry::Main(Entry::of(b"a").into_owned()))),
@@ -1419,7 +1419,7 @@ mod tests {
         let published = store.core().published.load_full();
         assert!(published.published.catalogue.get(&(kind.clone(), 1)).is_none());
         drop(published);
-        let mut rows = Rows::new(
+        let mut rows = Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             kind,
@@ -1457,7 +1457,7 @@ mod tests {
             )
             .unwrap();
         store.core().install(store.core().opened(published).unwrap());
-        let mut rows = Rows::new(
+        let mut rows = Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             kind,
@@ -1530,7 +1530,7 @@ mod tests {
         });
         published.generations = Arc::new(rows.collect());
         store.core().install(store.core().opened(published).unwrap());
-        let mut rows = Rows::new(
+        let mut rows = Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             Kind::Storage(Storage::Changes(Entry::Main(Entry::of(b"a").into_owned()))),
@@ -1588,7 +1588,7 @@ mod tests {
         let publication = store.core().published.load_full();
         let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned())));
         for direction in [Direction::Forward, Direction::Reverse] {
-            let mut rows = Rows::new(
+            let mut rows = Rows::try_new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),
                 kind.clone(),
@@ -1600,7 +1600,7 @@ mod tests {
             rows.select_reverse(direction).unwrap();
             let target = core::num::NonZeroUsize::new(16).unwrap();
             let limit = 64 << 20;
-            let budget = Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap());
+            let budget = Arc::new(shukuzo_core::memory::Budget::try_new(limit).unwrap());
             let mut workspace = budget.charge(0).unwrap();
             let first = rows.copied(&mut workspace, &|_| Ok(()), None, target).unwrap().unwrap();
             assert!(first.len() > 1 && first.len() < 64);
@@ -1616,7 +1616,7 @@ mod tests {
             assert_eq!(budget.remaining(), limit);
 
             let clipped = 3..=62;
-            let mut counter = Rows::new(
+            let mut counter = Rows::try_new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),
                 kind.clone(),
@@ -1644,7 +1644,7 @@ mod tests {
         let (_, kept) = catalogue.iter().find(|((held, _), _)| *held == kind).unwrap();
         let pin = kept.held(&store.chain().genesis_hash(), &kind);
         let reader = pin.sized().unwrap().row_required().unwrap();
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(MAX_BUDGET_BYTES).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(MAX_BUDGET_BYTES).unwrap());
         let mut workspace = budget.charge(0).unwrap();
         let largest = parking_lot::Mutex::new(0_usize);
         let output = |bytes: usize| {
@@ -1695,7 +1695,7 @@ mod tests {
         rows: &mut Rows,
         limit: usize,
     ) -> (Result<u32, crate::StoreError>, Vec<usize>, usize) {
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(limit).unwrap());
         let mut workspace = budget.charge(0).unwrap();
         let output = parking_lot::Mutex::new(budget.charge(0).unwrap());
         let totals = parking_lot::Mutex::new(Vec::new());
@@ -1749,7 +1749,7 @@ mod tests {
 
     /// A cursor over the changes of blocks 1 to `last`, through the current publication.
     fn captured(store: &Arc<crate::Store>, kind: &Kind, last: u32) -> Rows {
-        let mut rows = Rows::new(
+        let mut rows = Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             kind.clone(),
@@ -1767,7 +1767,7 @@ mod tests {
         let deliveries = |count: usize, wanted: usize| {
             let (_directory, store, kind) = closed_changes(&[37_u8; 32], &vec![vec![7_u8]; count]);
             let mut rows = captured(&store, &kind, u32::try_from(count).unwrap());
-            let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+            let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
             let mut workspace = budget.charge(0).unwrap();
             let wanted = core::num::NonZeroUsize::new(wanted).unwrap();
             let mut lengths = Vec::new();
@@ -1797,7 +1797,7 @@ mod tests {
             let framed = crate::file::raw::storage_bytes(&key, Some(&stored)).unwrap();
             let value = vec![0_u8; bytes - (framed - bytes)];
             let (_directory, store, kind) = closed_changes(&key, &vec![value; 4]);
-            let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+            let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
             let wanted = core::num::NonZeroUsize::new(4).unwrap();
             let page = captured(&store, &kind, 4)
                 .copied(&mut budget.charge(0).unwrap(), &|_| Ok(()), None, wanted)
@@ -1826,7 +1826,7 @@ mod tests {
         for direction in [Direction::Forward, Direction::Reverse] {
             let expected: Vec<u32> =
                 crate::import::cursor::ordered(blocks.clone(), direction).collect();
-            let mut rows = Rows::new(
+            let mut rows = Rows::try_new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),
                 Kind::Storage(Storage::Changes(Entry::Extrinsics)),
@@ -1921,7 +1921,7 @@ mod tests {
             })
             .collect();
         crate::close::tests::segment_rows(&store, native).unwrap();
-        let mut rows = Rows::new(
+        let mut rows = Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))),
@@ -2009,7 +2009,7 @@ mod tests {
                 );
             }
             crate::close::tests::segment_rows(&store, native).unwrap();
-            let mut rows = Rows::new(
+            let mut rows = Rows::try_new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),
                 Kind::Chain(crate::file::Chain::Merkle),
@@ -2064,7 +2064,7 @@ mod tests {
         }
         crate::close::tests::segment_rows(&store, changes).unwrap();
         assert!(crate::close::tests::segment(&store, &kind, 1));
-        let mut rows = Rows::new(
+        let mut rows = Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             kind.clone(),
@@ -2155,7 +2155,7 @@ mod tests {
                         file: claim.file,
                         range,
                         crc: claim.footer_crc,
-                        writes: crate::file::LogicalWrites::new(vec![(
+                        writes: crate::file::LogicalWrites::try_new(vec![(
                             Entry::Main(Entry::of(&prefix).into_owned()),
                             part.len() as u64,
                         )])
@@ -2175,7 +2175,7 @@ mod tests {
             } else {
                 crate::close::tests::segment_rows(&store, native).unwrap();
             }
-            let mut rows = Rows::new(
+            let mut rows = Rows::try_new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),
                 Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned()))),

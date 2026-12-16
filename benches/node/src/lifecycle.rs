@@ -58,7 +58,7 @@ pub(crate) fn run() {
     let document = generated::document(&[(genesis.hash(), 0)]);
     let executor = shukuzo_test_support::runtime::executor();
     let (chain, storage) =
-        Request::new(&document, &executor, core::num::NonZeroU32::new(64), None).unwrap();
+        Request::try_new(&document, &executor, core::num::NonZeroU32::new(64), None).unwrap();
     let headers = history::chain(
         0,
         Default::default(),

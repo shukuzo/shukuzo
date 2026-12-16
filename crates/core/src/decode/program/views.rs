@@ -18,7 +18,7 @@ pub(crate) struct Tags {
 }
 
 impl Tags {
-    pub(crate) fn new<'name, Names: ExactSizeIterator<Item = &'name str>>(
+    pub(crate) fn try_new<'name, Names: ExactSizeIterator<Item = &'name str>>(
         names: Names,
         charge: &mut Charge,
     ) -> Result<Self, DecodeError> {

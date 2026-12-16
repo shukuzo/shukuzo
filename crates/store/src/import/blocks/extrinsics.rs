@@ -169,7 +169,7 @@ mod tests {
             BYTES,
         )
         .unwrap();
-        let budget = std::sync::Arc::new(Budget::new(BYTES).unwrap());
+        let budget = std::sync::Arc::new(Budget::try_new(BYTES).unwrap());
         let mut charge = budget.charge(8 * size_of::<Vec<Vec<u8>>>()).unwrap();
 
         let mut outputs = Vec::with_capacity(8);
@@ -309,7 +309,7 @@ mod tests {
         let row = |block: u32| {
             file::raw::body(block, sp_storage::StateVersion::V0, &[&body], BYTES).unwrap()
         };
-        let budget = std::sync::Arc::new(Budget::new(BYTES).unwrap());
+        let budget = std::sync::Arc::new(Budget::try_new(BYTES).unwrap());
         for (rows, blocks) in [(vec![row(1), row(2)], 1..=2), (vec![row(1), row(3)], 1..=3)] {
             let kind = file::Kind::Storage(file::Storage::Changes(
                 shukuzo_core::merkle::Entry::Extrinsics,

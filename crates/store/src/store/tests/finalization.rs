@@ -251,7 +251,7 @@ fn commits_in_one_transaction() {
     let second =
         || Unfinalized::new(header2.clone(), changes2.clone(), children2.clone(), StateVersion::V1);
     let empty_directory = shukuzo_test_utils::directory::scratch();
-    let block = crate::Materialized::new(&store.state().unwrap(), first()).unwrap();
+    let block = crate::Materialized::try_new(&store.state().unwrap(), first()).unwrap();
     assert!(matches!(
         open(empty_directory.path(), &hard_forks).commit(
             block,
@@ -264,7 +264,8 @@ fn commits_in_one_transaction() {
     let before = snapshot(&store);
     assert_eq!(store.state().unwrap().storage(&[1; 33]).unwrap(), Some(vec![9; 64]));
     {
-        let held = crate::unfinalized::Materialized::new(&store.state().unwrap(), first()).unwrap();
+        let held =
+            crate::unfinalized::Materialized::try_new(&store.state().unwrap(), first()).unwrap();
         let cache = nodes::tests::snapshot(&store.nodes);
         let live = store.core.published.load_full();
         let (overlay, replacement) =
@@ -348,7 +349,7 @@ fn commits_in_one_transaction() {
     }
     {
         let _import = store.import_lock().write();
-        let block = crate::Materialized::new(&store.state().unwrap(), first()).unwrap();
+        let block = crate::Materialized::try_new(&store.state().unwrap(), first()).unwrap();
         store.commit(block, body1.encode(), finalized1.justification())
     }
     .unwrap();
@@ -438,7 +439,7 @@ fn commits_in_one_transaction() {
     let committed = snapshot(&store);
     // reason: over the committed block its own rows change nothing, which only the crate's
     // canonicalizing build keeps, so the commit's parent check is what refuses the block.
-    let replayed = crate::Materialized::new(&store.state().unwrap(), first()).unwrap();
+    let replayed = crate::Materialized::try_new(&store.state().unwrap(), first()).unwrap();
     assert!(matches!({
             let _import = store.import_lock().write();
             store.commit(replayed, body1.encode(), finalized1.justification())
@@ -447,12 +448,12 @@ fn commits_in_one_transaction() {
     let mut wrong = changes2.clone();
     wrong.push((vec![4; 33], Some(vec![99; 40])));
     assert!(matches!(
-            crate::Materialized::new(&store.state().unwrap(), Unfinalized::new(header2.clone(), wrong, children2.clone(), StateVersion::V1)),
+            crate::Materialized::try_new(&store.state().unwrap(), Unfinalized::new(header2.clone(), wrong, children2.clone(), StateVersion::V1)),
         Err(StoreError::StateRootMismatch { block, found }) if block == header2.number && found != header2.state_root));
     assert_eq!(snapshot(&store), committed);
     assert!(matches!({
             let _import = store.import_lock().write();
-            let block = crate::Materialized::new(&store.state().unwrap(), second()).unwrap();
+            let block = crate::Materialized::try_new(&store.state().unwrap(), second()).unwrap();
             store.commit(block, body2[..1].encode(), finalized2.justification())
         }, Err(StoreError::ExtrinsicsRootMismatch { block, found }) if block == header2.number && found != header2.extrinsics_root));
     assert_eq!(snapshot(&store), committed);
@@ -464,7 +465,7 @@ fn commits_in_one_transaction() {
     assert_eq!(snapshot(&store), committed);
     {
         let _import = store.import_lock().write();
-        let block = crate::Materialized::new(&store.state().unwrap(), second()).unwrap();
+        let block = crate::Materialized::try_new(&store.state().unwrap(), second()).unwrap();
         store.commit(block, body2.as_slice().encode(), finalized2.justification())
     }
     .unwrap();

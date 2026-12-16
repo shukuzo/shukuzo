@@ -37,7 +37,7 @@ fn build<L: TrieLayout<Hash = BlakeTwo256>>(rows: &[RawRow]) -> (H256, MemoryDB<
 
 fn updates(count: usize) {
     let trie: BTreeMap<_, _> = (0..count).map(|index| (merkle::key(index), vec![1; 8])).collect();
-    let parent = MerkleValues::new(Vec::new())
+    let parent = MerkleValues::try_new(Vec::new())
         .unwrap()
         .apply(
             merkle::delta(

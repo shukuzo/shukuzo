@@ -124,9 +124,12 @@ impl Body {
         let body =
             DeclaredBody::compile(&wire, outer_refs, selected.clone(), ss58, &mut charge).unwrap();
         let address_binding = bind(&wire.root.components[0]);
-        let signer =
-            Signer::new(&wire.root, address_info.signer().map(|_| &address_binding), &mut charge)
-                .unwrap();
+        let signer = Signer::try_new(
+            &wire.root,
+            address_info.signer().map(|_| &address_binding),
+            &mut charge,
+        )
+        .unwrap();
         Ok(Some(Self {
             wire,
             outer,

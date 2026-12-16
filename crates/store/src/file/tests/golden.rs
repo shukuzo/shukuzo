@@ -57,7 +57,7 @@ fn catalogue_codecs_keep_their_bytes() {
         ("range segment", Range::Segment(42..=45).encode(), "022a0000002d000000"),
         (
             "logical writes",
-            LogicalWrites::new(vec![(prefix(), 3)]).unwrap().encode(),
+            LogicalWrites::try_new(vec![(prefix(), 3)]).unwrap().encode(),
             &*format!("0400{prefix_hex}0300000000000000"),
         ),
     ];
@@ -141,7 +141,7 @@ fn region_codecs_keep_their_bytes() {
 #[test]
 fn catalogue_values_keep_their_redb_bytes_and_names() {
     let file = File::import(&mut b"immutable bytes".as_slice()).unwrap();
-    let writes = LogicalWrites::new(vec![(prefix(), 3)]).unwrap();
+    let writes = LogicalWrites::try_new(vec![(prefix(), 3)]).unwrap();
     let record = Record { file, range: Range::Changes(42..=45), crc: 7, writes: writes.clone() };
     let kind = Kind::Storage(Storage::Changes(index()));
     let key = crate::block::Key { number: 5, hash: [9; 32] };
@@ -339,7 +339,7 @@ fn read_all(
     scratch.set_len(0).unwrap();
     std::os::unix::fs::FileExt::write_all_at(scratch, bytes, 0).unwrap();
     let identity = File::import(&mut &*bytes).unwrap();
-    let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(32 << 20).unwrap());
+    let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(32 << 20).unwrap());
     let mut charge = budget.charge(0)?;
     let (reader, (_, range, _)) = crate::file::testing::native_at(
         scratch.try_clone().unwrap(),

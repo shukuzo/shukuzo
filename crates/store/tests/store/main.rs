@@ -41,7 +41,7 @@ const VERSION: TableDefinition<'_, (), u32> = TableDefinition::new("version");
 const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("metadata");
 
 pub(crate) fn budget() -> Arc<shukuzo_core::memory::Budget> {
-    Arc::new(shukuzo_core::memory::Budget::new(512 << 20).unwrap())
+    Arc::new(shukuzo_core::memory::Budget::try_new(512 << 20).unwrap())
 }
 
 pub(crate) fn admission() -> shukuzo_core::memory::Charge {
@@ -70,7 +70,7 @@ fn blocks_per_file_is_recorded_and_refused_before_recovery() {
     for stored in [32, 64, 4096] {
         let path = root.path().join(stored.to_string());
         let configured = |blocks| {
-            Request::new(
+            Request::try_new(
                 &document,
                 &shukuzo_test_support::runtime::executor(),
                 Some(NonZeroU32::new(blocks).unwrap()),
@@ -116,7 +116,7 @@ fn a_declared_file_range_is_the_new_stores() {
         if let Some(blocks) = blocks {
             input["shukuzo"]["blocksPerFile"] = json!(blocks);
         }
-        Request::new(
+        Request::try_new(
             &serde_json::to_vec(&input).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             None,
@@ -388,7 +388,7 @@ fn input() -> Value {
 }
 
 fn chain_of(input: &Value) -> Result<(Request, sp_storage::Storage), StoreError> {
-    Request::new(
+    Request::try_new(
         &serde_json::to_vec(input).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -457,7 +457,7 @@ fn cosmetic_chain_spec_edit_opens() {
     assert_eq!(store.chain().name(), "renamed chain");
     drop(store);
     let pretty = serde_json::to_vec_pretty(&edited).unwrap();
-    let (chain, _) = Request::new(
+    let (chain, _) = Request::try_new(
         &pretty,
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -688,7 +688,7 @@ fn interpretation_changes_refused_before_recovery() {
     let stored_genesis = store.chain().genesis().hash();
     drop(store);
     future["genesis"]["raw"]["top"]["0x61"] = json!("0x6368616e676564");
-    let (changed, _) = Request::new(
+    let (changed, _) = Request::try_new(
         &serde_json::to_vec(&future).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),

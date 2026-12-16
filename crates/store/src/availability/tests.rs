@@ -123,7 +123,8 @@ fn install(
             Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry))
                 if !rows.is_empty() =>
             {
-                crate::file::LogicalWrites::new(vec![(entry.clone(), rows.len() as u64)]).unwrap()
+                crate::file::LogicalWrites::try_new(vec![(entry.clone(), rows.len() as u64)])
+                    .unwrap()
             }
             Kind::Storage(_) | Kind::Chain(_) => crate::file::LogicalWrites::default(),
         },
@@ -720,7 +721,7 @@ fn block_capture_ignores_unrelated_state_inventory() {
     let allowance = 128 << 10;
     assert!(merkle_file.bytes() < allowance as u64);
     let published = store.core().published.load_full();
-    let tiny = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
+    let tiny = Arc::new(shukuzo_core::memory::Budget::try_new(1).unwrap());
     assert_eq!(
         store.blocks(&finalized, 1..=1, Some(&tiny)).unwrap_err().kind(),
         ErrorKind::Exhausted
@@ -738,7 +739,7 @@ fn block_capture_ignores_unrelated_state_inventory() {
     );
     assert_eq!(tiny.remaining(), tiny.limit());
     assert!(Arc::ptr_eq(&published, &store.core().published.load_full()));
-    let query = Arc::new(shukuzo_core::memory::Budget::new(allowance).unwrap());
+    let query = Arc::new(shukuzo_core::memory::Budget::try_new(allowance).unwrap());
     let rows = read_budget(&store, &published, 1..=1, 1, &requested, Some(&query)).unwrap();
     assert!(has(&rows, 1, &Entry::Extrinsics));
     assert!(has(&rows, 1, &index));
@@ -810,7 +811,7 @@ fn state_reads_and_proofs_begin_at_the_imported_state() {
     assert!(refused(3), "proofs below the start");
     let head = store.finalized(None).unwrap().unwrap();
     assert!(1 < store.window().start);
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let keys =
         BTreeSet::from([sp_storage::well_known_keys::CODE.to_vec(), b"never written".to_vec()]);
     assert!(
@@ -891,7 +892,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
         let head = complete + next() % 4;
         let first_kept = next() % (head + 3);
         let directory = shukuzo_test_utils::directory::scratch();
-        let (chain, lower) = crate::chain::Request::new(
+        let (chain, lower) = crate::chain::Request::try_new(
             &shukuzo_test_support::generated::document(&[(
                 shukuzo_test_support::generated::genesis().hash(),
                 0,
@@ -1035,7 +1036,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
 pub(crate) fn assert_intervals(store: &Store) {
     let published = store.core().published.load_full();
     let Some(head) = published.published.committed.map(|head| head.number()) else { return };
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     let entries = BTreeSet::from([code]);
     let closed = crate::availability::closed(store.chain(), &published).unwrap();

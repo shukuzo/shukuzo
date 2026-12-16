@@ -36,7 +36,7 @@ fn runtime(state_version: u8) -> Vec<u8> {
 
 /// The chain `document` declares, under the test executor.
 fn new(document: &[u8]) -> Result<(Request, sp_storage::Storage), StoreError> {
-    Request::new(
+    Request::try_new(
         document,
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),

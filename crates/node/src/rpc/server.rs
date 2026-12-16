@@ -41,11 +41,11 @@ const INPUT_BYTES: usize = 512 << 20;
 const ANSWER_BYTES: usize = 1 << 30;
 
 pub(crate) fn input() -> Result<Arc<Budget>, StoreError> {
-    Budget::new(INPUT_BYTES).map(Arc::new).map_err(StoreError::from)
+    Budget::try_new(INPUT_BYTES).map(Arc::new).map_err(StoreError::from)
 }
 
 fn answers() -> Result<Arc<Budget>, StoreError> {
-    Budget::new(ANSWER_BYTES).map(Arc::new).map_err(StoreError::from)
+    Budget::try_new(ANSWER_BYTES).map(Arc::new).map_err(StoreError::from)
 }
 
 /// What the connections of one listener answer from, fixed at start.

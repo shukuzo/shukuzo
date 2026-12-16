@@ -364,7 +364,7 @@ fn derived(
         wanted.push(Wanted::new(one.index, declarations, one.blocks.clone(), one.occurrence));
     }
     let written = {
-        let writing = close::Writing::new(store)?;
+        let writing = close::Writing::try_new(store)?;
         let lease = Arc::new({
             let _files_guard = store.core().files.read();
             store.core().lease(unit.blocks().start().saturating_sub(1))
@@ -388,7 +388,7 @@ fn derived(
             full: &|index: &Entry,
                     declarations: &[(RangeInclusive<u32>, Option<IndexRun>)],
                     end| {
-                let builder = RunBuilder::new(store, end, None, Arc::clone(&lease))?;
+                let builder = RunBuilder::try_new(store, end, None, Arc::clone(&lease))?;
                 try_from_state(store, builder, index, declarations, None)
             },
         };

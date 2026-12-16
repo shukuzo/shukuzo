@@ -60,7 +60,7 @@ enum Occupancy {
 
 #[tokio::test]
 async fn half_closed_complete_request_waits_for_input_credit() {
-    let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(INPUT_BYTES).unwrap());
     let held = root.charge(INPUT_BYTES).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -201,7 +201,7 @@ fn retaining_module(
 
 async fn subscription_id_credit(escaping: Escaping) {
     let escaped = escaping == Escaping::Escaped;
-    let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(INPUT_BYTES).unwrap());
     let pending = Arc::new(parking_lot::Mutex::new(None));
     #[expect(clippy::disallowed_types, reason = "the callback stores the count the test reads")]
     let retained = Arc::new(AtomicUsize::new(0));
@@ -272,7 +272,7 @@ async fn large_subscription_ids_wait_for_four_buffer_credit_before_serving() {
     let maximum = MAX_BODY_BYTES + crate::rpc::server::framing::HEAD_BYTES;
     let allowance = crate::rpc::server::input::websocket_completion(maximum);
     assert_eq!(allowance, 65_454_080);
-    let root = Arc::new(Budget::new(LARGE_ROOT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(LARGE_ROOT_BYTES).unwrap());
     // HTTP's allowance is available for the upgrade; WebSocket's larger claim must wait.
     let occupied =
         root.charge(LARGE_ROOT_BYTES - crate::rpc::server::input::completion(maximum)).unwrap();
@@ -539,7 +539,7 @@ async fn http_answer_body(client: &mut TcpStream) -> Vec<u8> {
 
 #[tokio::test]
 async fn queued_upgrade_preserves_large_websocket_messages_after_the_pending_answer() {
-    let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(INPUT_BYTES).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
@@ -616,7 +616,7 @@ async fn acknowledge_and_probe(client: &mut TcpStream) {
 
 #[tokio::test]
 async fn idle_websocket_keepalive_uses_its_charged_control_storage_when_input_is_full() {
-    let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(INPUT_BYTES).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
@@ -665,7 +665,7 @@ async fn idle_websocket_keepalive_uses_its_charged_control_storage_when_input_is
 /// callbacks keep the SDK's owned parameter strings alive until released. No client buffer
 /// is created or freed inside the allocation measurement.
 async fn every_socket(occupancy: Occupancy) {
-    let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(INPUT_BYTES).unwrap());
     let occupied = match occupancy {
         Occupancy::Full => Some(root.charge(INPUT_BYTES).unwrap()),
         Occupancy::Free => None,
@@ -1017,7 +1017,7 @@ async fn partial_input_returns_every_charge_on_deadline_disconnect_and_stop() {
 }
 
 async fn partial_input_finishes(transport: Transport, finish: Finish) {
-    let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(INPUT_BYTES).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
@@ -1092,7 +1092,7 @@ async fn partial_input_finishes(transport: Transport, finish: Finish) {
 
 #[tokio::test]
 async fn stopping_input_admission_cancels_its_wait_without_consuming_credit() {
-    let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(INPUT_BYTES).unwrap());
     let held = root.charge(INPUT_BYTES).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -1162,7 +1162,7 @@ async fn cancelled_sdk_parameters_keep_their_input_credit_until_the_worker_ends(
             }
         })
         .unwrap();
-    let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(INPUT_BYTES).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
@@ -1198,7 +1198,7 @@ async fn cancelled_sdk_parameters_keep_their_input_credit_until_the_worker_ends(
 
 #[tokio::test]
 async fn pipelined_disconnect_cancels_the_call_while_queued_input_waits_for_credit() {
-    let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
+    let root = Arc::new(Budget::try_new(INPUT_BYTES).unwrap());
     #[expect(clippy::disallowed_types, reason = "the call counts its entries for the polling test")]
     let entered = Arc::new(AtomicUsize::new(0));
     #[expect(clippy::disallowed_types, reason = "the guard counts cancellations for the test")]

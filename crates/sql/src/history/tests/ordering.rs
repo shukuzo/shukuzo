@@ -37,7 +37,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
             view: Arc::clone(&captured),
             kind: Storage::Changes(entry.clone()),
             blocks,
-            _allocation: None,
+            allocation: None,
         },
     };
     let schema = shukuzo_store::schema::raw("key", "value");

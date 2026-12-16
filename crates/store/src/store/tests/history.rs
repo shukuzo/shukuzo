@@ -36,7 +36,7 @@ fn genesis(path: &Path, pruning: Pruning) -> Arc<Store> {
     let forks = [spec::small_genesis()];
     let store = tests::open_pruned(path, &forks, 32, pruning);
     let (_, storage) =
-        Request::new(&spec::small(&forks), &runtime::executor(), NonZeroU32::new(32), None)
+        Request::try_new(&spec::small(&forks), &runtime::executor(), NonZeroU32::new(32), None)
             .unwrap();
     bootstrap(&store, storage);
     store
@@ -227,7 +227,7 @@ pub(crate) fn generated_store(
     directory: &Path,
     pruning: Option<Pruning>,
 ) -> (Arc<Store>, sp_storage::Storage) {
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &runtime::executor(),
         NonZeroU32::new(32),

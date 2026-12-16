@@ -421,7 +421,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         sp_storage::StateVersion::V1,
     );
     let pool =
-        shukuzo_store::execution::Pool::new(&store, received_header.clone(), 1 << 20).unwrap();
+        shukuzo_store::execution::Pool::try_new(&store, received_header.clone(), 1 << 20).unwrap();
     pool.insert(
         &shukuzo_store::execution::Response::whole(source.backend_storage(), source.root())
             .unwrap(),

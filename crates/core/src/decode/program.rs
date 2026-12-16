@@ -3536,7 +3536,7 @@ mod tests {
             }
         }
         let selection = Selection::new(Arc::new(Field::new("deep", DataType::UInt8, true)));
-        let selected = SelectedArm::new(
+        let selected = SelectedArm::try_new(
             &[Some(outer), None],
             OuterEnum::Call,
             "Some",

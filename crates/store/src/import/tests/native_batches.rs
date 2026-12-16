@@ -49,7 +49,7 @@ fn typed_rows_strip_exactly_the_native_entry_prefix() {
     assert_eq!(typed.column(3).as_binary::<i32>().value(0), &[7]);
     let mut outside_key = key.clone();
     outside_key[0] = 2;
-    let outside = Row::new(&outside_key, 4, stored(&key).payload(), 1024).unwrap();
+    let outside = Row::try_new(&outside_key, 4, stored(&key).payload(), 1024).unwrap();
     assert_eq!(
         batch(&entry, &versions(&[outside]), Keys::Suffix, Empty::Include).unwrap_err().kind(),
         crate::ErrorKind::Source
@@ -57,12 +57,12 @@ fn typed_rows_strip_exactly_the_native_entry_prefix() {
 }
 
 fn stored(key: &[u8]) -> Row {
-    Row::new(key, 4, &[1, 1, 0, 0, 0, 7], 1024).unwrap()
+    Row::try_new(key, 4, &[1, 1, 0, 0, 0, 7], 1024).unwrap()
 }
 
 #[test]
 fn empty_body_preserves_its_false_hash_flag() {
-    let body = [Row::new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()];
+    let body = [Row::try_new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()];
     let versions = crate::tests::bodies(&body);
     let read = |empty| batch(&Entry::Extrinsics, &versions, Keys::Suffix, empty).unwrap();
     assert_eq!(read(Empty::Exclude).num_rows(), 0);

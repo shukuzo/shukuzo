@@ -2384,7 +2384,7 @@ fn unchanged_code_across_pruned_witnesses_is_proven_in_the_window() {
         "the code snapshot stays below the window"
     );
     drop(published);
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let entries = BTreeSet::from([code]);
     for number in 81..=95 {
         let proof =
@@ -2697,7 +2697,7 @@ fn keys_rows(
         blocks: blocks.clone(),
     };
     let history = Arc::new(store.history(&finalized, &[requested], None).unwrap());
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let occurrence = crate::import::Occurrence::Keys;
     let prepared = store
         .prepare_lookup(history, index.clone(), occurrence, blocks, &[&[]], &budget, &|| true)
@@ -2889,7 +2889,7 @@ fn one_state_window_keeps_no_index_file_below_it() {
         reopened.close_all().unwrap();
         assert!(reopened.core().facts().catalogue.contains_key(&key));
     }
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let history = reopened
         .history(
             &head,
@@ -3329,7 +3329,7 @@ fn closing_merge(sources: u32) -> (usize, u64) {
     let kind =
         Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(&key(b"long")).into_owned())));
     let mut file = tempfile::tempfile().unwrap();
-    let writing = close::Writing::new(&store).unwrap();
+    let writing = close::Writing::try_new(&store).unwrap();
     let published = store.core().published.load_full();
     let (written, allocated) = crate::tests::allocated(|| {
         close::Writer::prepare(

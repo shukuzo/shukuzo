@@ -33,7 +33,7 @@ pub(crate) fn merkle_from_trie(
         };
         rows.push(Row { entry, value: StorageBytes { hashed, bytes: value } });
     }
-    shukuzo_core::merkle::MerkleValues::new(rows).unwrap()
+    shukuzo_core::merkle::MerkleValues::try_new(rows).unwrap()
 }
 
 pub(crate) fn entry_key(key: &[u8]) -> Vec<u8> {

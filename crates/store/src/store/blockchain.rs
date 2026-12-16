@@ -20,7 +20,7 @@ pub(crate) const AUX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("
 
 /// Length of a block hash in bytes.
 /// The width of a block hash and of a code identity, in bytes.
-pub(crate) const HASH_LEN: usize = size_of::<H256>();
+pub(crate) const HASH_BYTES: usize = size_of::<H256>();
 
 /// Applies `writes` in order within `write`; `None` deletes.
 pub(crate) fn aux<'writes, I: IntoIterator<Item = &'writes (Vec<u8>, Option<Vec<u8>>)>>(

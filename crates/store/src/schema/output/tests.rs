@@ -140,7 +140,7 @@ fn a_budget_of_exactly_the_admitted_size_charges_every_layout() {
     for index in 0..batches().len() {
         let batch = batches().swap_remove(index);
         let admitted = batch.get_array_memory_size();
-        let budget = Arc::new(Budget::new(admitted).unwrap());
+        let budget = Arc::new(Budget::try_new(admitted).unwrap());
         let charged = output::owned(batch, budget.charge(0).unwrap()).unwrap();
         assert!(budget.remaining() < budget.limit());
         drop(charged);
@@ -157,7 +157,7 @@ fn a_buffer_kept_after_its_batch_stays_charged_until_it_drops() {
     let integers: ArrayRef = Arc::new(UInt32Array::from_iter_values(0..8));
     let batch = batch(vec![Arc::new(strings), Arc::clone(&integers)]);
     drop(integers);
-    let budget = Arc::new(Budget::new(64 << 10).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 10).unwrap());
     let batch = output::owned(batch, budget.charge(0).unwrap()).unwrap();
     let held = budget.limit() - budget.remaining();
     assert!(held < batch.get_array_memory_size());
@@ -179,7 +179,7 @@ fn a_buffer_kept_after_its_batch_stays_charged_until_it_drops() {
 #[test]
 fn a_refused_admission_charges_nothing() {
     let batch = batch(columns());
-    let budget = Arc::new(Budget::new(batch.get_array_memory_size() - 1).unwrap());
+    let budget = Arc::new(Budget::try_new(batch.get_array_memory_size() - 1).unwrap());
     let error = output::owned(batch, budget.charge(0).unwrap()).unwrap_err();
     assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
     assert_eq!(budget.remaining(), budget.limit());

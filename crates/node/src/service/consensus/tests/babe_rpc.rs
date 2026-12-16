@@ -202,7 +202,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
             store.chain().extension().hard_forks()[0].authorities.clone(),
         )
         .unwrap();
-    let pool = shukuzo_store::execution::Pool::new(&store, target.clone(), 1 << 20).unwrap();
+    let pool = shukuzo_store::execution::Pool::try_new(&store, target.clone(), 1 << 20).unwrap();
     pool.insert(
         &shukuzo_store::execution::Response::whole(source.backend_storage(), source.root())
             .unwrap(),

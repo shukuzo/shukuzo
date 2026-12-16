@@ -65,7 +65,7 @@ fn warp_proof_byte_ranges_match_sdk_without_allocating() {
     let header = fragment.header.encode();
     let proof = fragment.justification.encode();
     let before = allocations::thread().unwrap();
-    let mut ranges = shukuzo_store::finality::WarpSyncProof::new(&encoded).unwrap();
+    let mut ranges = shukuzo_store::finality::WarpSyncProof::try_new(&encoded).unwrap();
     assert_eq!(ranges.first_number().unwrap(), fragment.header.number);
     for _ in 0..65 {
         let (actual_header, actual_proof) = ranges.next().unwrap().unwrap();
@@ -79,7 +79,7 @@ fn warp_proof_byte_ranges_match_sdk_without_allocating() {
     let mut trailing = encoded;
     trailing.push(0);
     assert!(
-        shukuzo_store::finality::WarpSyncProof::new(&trailing)
+        shukuzo_store::finality::WarpSyncProof::try_new(&trailing)
             .unwrap()
             .any(|fragment| fragment.is_err())
     );
@@ -176,12 +176,12 @@ fn warp_proofs_follow_a_staged_rotation() {
         } else {
             let _ = serving.grandpa.verify(&encoded, start as u64, authorities).unwrap();
         }
-        let ranges = shukuzo_store::finality::WarpSyncProof::new(&encoded.0).unwrap();
+        let ranges = shukuzo_store::finality::WarpSyncProof::try_new(&encoded.0).unwrap();
         assert_eq!(ranges.tagged(), end != 1);
         assert_eq!(ranges.collect::<Result<Vec<_>, _>>().unwrap().len(), end - start);
         encoded.0.push(0);
         assert!(
-            shukuzo_store::finality::WarpSyncProof::new(&encoded.0)
+            shukuzo_store::finality::WarpSyncProof::try_new(&encoded.0)
                 .unwrap()
                 .any(|item| item.is_err())
         );
@@ -277,7 +277,7 @@ fn warp_proof_success_has_zero_product_proof_decodes() {
     let sdk = allocations::thread().unwrap().since(before);
     let before = allocations::thread().unwrap();
     persisting
-        .warp_encoded(shukuzo_store::finality::WarpSyncProof::new(&proof.0).unwrap(), 0)
+        .warp_encoded(shukuzo_store::finality::WarpSyncProof::try_new(&proof.0).unwrap(), 0)
         .unwrap();
     let retained = allocations::thread().unwrap().since(before);
     let before = allocations::thread().unwrap();
@@ -299,7 +299,7 @@ fn warp_proof_success_has_zero_product_proof_decodes() {
         header.encode_to(&mut encoded);
         encoded.extend_from_slice(&proof);
         encoded.push(1);
-        let fragments = shukuzo_store::finality::WarpSyncProof::new(&encoded).unwrap();
+        let fragments = shukuzo_store::finality::WarpSyncProof::try_new(&encoded).unwrap();
         let before = allocations::thread().unwrap();
         retaining.warp_encoded(fragments, 0).unwrap();
         let calls = allocations::thread().unwrap().since(before);
@@ -676,7 +676,7 @@ fn opened(
     directory: &std::path::Path,
     document: &[u8],
 ) -> (Arc<shukuzo_store::Store>, sp_storage::Storage) {
-    let (chain, storage) = shukuzo_store::chain::Request::new(
+    let (chain, storage) = shukuzo_store::chain::Request::try_new(
         document,
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),

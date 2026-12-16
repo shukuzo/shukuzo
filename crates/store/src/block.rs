@@ -10,7 +10,7 @@ use sp_storage::StateVersion;
 use crate::StoreError;
 
 /// The bytes of a block hash.
-pub(crate) const HASH_LEN: usize = 32;
+pub(crate) const HASH_BYTES: usize = 32;
 
 /// A block row's key: the block's number, then its hash, so rows order by number. Stored in the
 /// layout of the tuple of its fields in order.
@@ -19,12 +19,12 @@ pub(crate) struct Key {
     /// The block's number.
     pub number: u32,
     /// The block's hash.
-    pub hash: [u8; HASH_LEN],
+    pub hash: [u8; HASH_BYTES],
 }
 
 impl redb::Key for Key {
     fn compare(data1: &[u8], data2: &[u8]) -> core::cmp::Ordering {
-        <(u32, [u8; HASH_LEN]) as redb::Key>::compare(data1, data2)
+        <(u32, [u8; HASH_BYTES]) as redb::Key>::compare(data1, data2)
     }
 }
 
@@ -44,7 +44,7 @@ pub(crate) struct Row<'bytes> {
 
 /// Implements redb's value layout using its encoding of the tuple of fields.
 ///
-/// `tuple_values!(Key as Key: (u32, [u8; HASH_LEN]) => 'data, Key(number, hash))` expands to:
+/// `tuple_values!(Key as Key: (u32, [u8; HASH_BYTES]) => 'data, Key(number, hash))` expands to:
 ///
 /// ```text
 /// impl redb::Value for Key {
@@ -52,22 +52,22 @@ pub(crate) struct Row<'bytes> {
 ///     type AsBytes<'value> = Vec<u8> where Self: 'value;
 ///
 ///     fn fixed_width() -> Option<usize> {
-///         <(u32, [u8; HASH_LEN]) as redb::Value>::fixed_width()
+///         <(u32, [u8; HASH_BYTES]) as redb::Value>::fixed_width()
 ///     }
 ///
 ///     fn from_bytes<'data>(data: &'data [u8]) -> Self::SelfType<'data>
 ///     where Self: 'data {
-///         let (number, hash) = <(u32, [u8; HASH_LEN]) as redb::Value>::from_bytes(data);
+///         let (number, hash) = <(u32, [u8; HASH_BYTES]) as redb::Value>::from_bytes(data);
 ///         Key { number, hash }
 ///     }
 ///
 ///     fn as_bytes<'value, 'data: 'value>(value: &'value Self::SelfType<'data>) -> Vec<u8>
 ///     where Self: 'data {
-///         <(u32, [u8; HASH_LEN]) as redb::Value>::as_bytes(&(value.number, value.hash))
+///         <(u32, [u8; HASH_BYTES]) as redb::Value>::as_bytes(&(value.number, value.hash))
 ///     }
 ///
 ///     fn type_name() -> redb::TypeName {
-///         <(u32, [u8; HASH_LEN]) as redb::Value>::type_name()
+///         <(u32, [u8; HASH_BYTES]) as redb::Value>::type_name()
 ///     }
 /// }
 /// ```
@@ -102,7 +102,7 @@ macro_rules! tuple_values {
 }
 
 tuple_values!(
-    Key as Key: (u32, [u8; HASH_LEN]) => 'data, Key(number, hash);
+    Key as Key: (u32, [u8; HASH_BYTES]) => 'data, Key(number, hash);
     Row<'static> as Row<'data>: (&'static [u8], Option<bool>, Option<&'static [u8]>, u32) =>
         'data, Row(header, body, proofs, revision);
 );
@@ -391,7 +391,7 @@ pub(crate) fn at(
         return Ok(None);
     }
     Ok(table
-        .range(Key { number, hash: [0; HASH_LEN] }..=Key { number, hash: [u8::MAX; HASH_LEN] })?
+        .range(Key { number, hash: [0; HASH_BYTES] }..=Key { number, hash: [u8::MAX; HASH_BYTES] })?
         .next()
         .transpose()?
         .map(|(key, row)| (H256::from(key.value().hash), row)))
@@ -413,12 +413,12 @@ pub(crate) fn rows_in(
     blocks: RangeInclusive<u32>,
     through: u32,
 ) -> Result<redb::Range<'static, Key, Row<'static>>, StoreError> {
-    let start = Key { number: *blocks.start(), hash: [0; HASH_LEN] };
+    let start = Key { number: *blocks.start(), hash: [0; HASH_BYTES] };
     let end = (*blocks.end()).min(through);
     let end = if *blocks.start() > end {
         Bound::Excluded(start)
     } else {
-        Bound::Included(Key { number: end, hash: [u8::MAX; HASH_LEN] })
+        Bound::Included(Key { number: end, hash: [u8::MAX; HASH_BYTES] })
     };
     Ok(table.range((Bound::Included(start), end))?)
 }

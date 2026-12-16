@@ -39,7 +39,7 @@ impl Input {
         let charge = crate::import::charge(budget, fixed)?;
         let hold = crate::store::Hold::Captured(published.published.first_kept);
         let mut cursor =
-            cursor::Rows::new(Arc::clone(core), chain, Kind::Storage(kind), blocks, hold)?;
+            cursor::Rows::try_new(Arc::clone(core), chain, Kind::Storage(kind), blocks, hold)?;
         cursor.capture_through(published);
         Ok(Self {
             cursor,
@@ -127,7 +127,13 @@ pub(crate) fn rows(
     derive(
         &read,
         captured,
-        Fold::new(wanted, declarations, history, crate::import::charge(budget, 0)?, batch_rows)?,
+        Fold::try_new(
+            wanted,
+            declarations,
+            history,
+            crate::import::charge(budget, 0)?,
+            batch_rows,
+        )?,
         start..=end,
         active,
         emit,
@@ -418,7 +424,7 @@ fn parent_base<'published>(
     }
     let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     let Some(record) = published.published.catalogue.get(&(kind.clone(), point)) else {
-        let keys = crate::state::kept::HistoryRows::new(
+        let keys = crate::state::kept::HistoryRows::try_new(
             publication,
             &genesis,
             Some(point),
@@ -637,7 +643,7 @@ mod tests {
             value: if present { Some(StorageBytes::inline(Vec::new())) } else { None },
         })
         .collect();
-        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(16 << 20).unwrap());
         let before = budget.remaining();
         let mut actual = Vec::new();
         crate::import::index::stream::rows(
@@ -805,7 +811,7 @@ mod tests {
         let index = Entry::Index(tests::path(AccountId32::type_info()));
         let schemas = [(0..=end, tests::schema(&tests::metadata(false), &index).unwrap())];
         let run = |end: u32, cancel: bool| {
-            let budget = Arc::new(Budget::new(16 << 20).unwrap());
+            let budget = Arc::new(Budget::try_new(16 << 20).unwrap());
             let before = budget.remaining();
             let mut count = 0;
             let mut calls = 0;
@@ -840,7 +846,7 @@ mod tests {
         let stopped = run(end, true);
         assert_eq!(stopped.0, 17);
         assert_eq!(stopped.1, 1);
-        let budget = Arc::new(Budget::new(1).unwrap());
+        let budget = Arc::new(Budget::try_new(1).unwrap());
         let error = crate::import::index::stream::rows(
             store.core(),
             None,
@@ -1109,7 +1115,7 @@ mod tests {
         crate::close::tests::segment_rows(&store, rows).unwrap();
         resume(&store, 6);
         let (index, schemas) = accounts(&[&source], 6);
-        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(16 << 20).unwrap());
         let actual = streamed(&store, (&index, &schemas), 1..=6, &budget, &mut || {});
         assert_eq!(actual, transitions(&writes, |suffix| vec![suffix.to_vec()]));
     }
@@ -1133,7 +1139,7 @@ mod tests {
         crate::close::tests::segment_rows(&store, opened(&writes)).unwrap();
         resume(&store, 6);
         let (index, schemas) = accounts(&[&source], 6);
-        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(16 << 20).unwrap());
         let derived = |store: &crate::Store, under: Option<&[&[u8]]>| {
             let mut rows = Vec::new();
             let result = crate::import::index::stream::rows(
@@ -1221,7 +1227,7 @@ mod tests {
         let generation = generation(&store, &writes, 1..=6);
         resume(&store, 6);
         let (index, schemas) = accounts(&[&first, &second], 6);
-        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(16 << 20).unwrap());
         let mut drained = None;
         let mut held = usize::MAX;
         let actual = streamed(&store, (&index, &schemas), 1..=6, &budget, &mut || match drained {
@@ -1268,7 +1274,7 @@ mod tests {
         let generation = generation(&store, &within(7..=8), 7..=8);
         resume(&store, 8);
         let (index, schemas) = accounts(&[&source], 8);
-        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(16 << 20).unwrap());
         let mut drained = false;
         let actual = streamed(&store, (&index, &schemas), 1..=8, &budget, &mut || {
             if !drained {
@@ -1370,7 +1376,7 @@ mod tests {
             tests::schema(&tests::evented::<()>(false, false, true), &index).unwrap().unwrap();
         selected.sources.retain(|entry, _| entry == &source);
         let schemas = [(0..=8, Some(selected))];
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
         let actual = streamed(&store, (&index, &schemas), 1..=8, &budget, &mut || {});
         assert_eq!(actual, transitions(&writes, |_| vec![left.encode(), right.encode()]));
     }
@@ -1386,7 +1392,7 @@ mod tests {
         let _ = valued(&store, &[(key.clone(), 1, Some(vec![9; 4 << 20]))], 1..=1);
         resume(&store, 1);
         let (index, schemas) = accounts(&[&source], 1);
-        let refused = Arc::new(Budget::new(3 << 20).unwrap());
+        let refused = Arc::new(Budget::try_new(3 << 20).unwrap());
         let before = refused.remaining();
         let error = crate::import::index::stream::rows(
             store.core(),
@@ -1405,7 +1411,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted, "{error}");
         assert_eq!(refused.remaining(), before);
-        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(16 << 20).unwrap());
         let actual = streamed(&store, (&index, &schemas), 1..=1, &budget, &mut || {});
         assert_eq!(actual, transitions(&[(key, 1, true)], |suffix| vec![suffix.to_vec()]));
     }
@@ -1437,7 +1443,7 @@ mod tests {
         let schemas = [(0..=0, Some(selected)), (1..=1, Some(beside))];
         // reason: the merge hands its winning row out by move rather than copying its key, so the
         // fold's work and the held row peak just above six key lengths.
-        let refused = Arc::new(Budget::new(long.len() * 6).unwrap());
+        let refused = Arc::new(Budget::try_new(long.len() * 6).unwrap());
         let before = refused.remaining();
         let error = crate::import::index::stream::rows(
             store.core(),
@@ -1456,7 +1462,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted, "{error}");
         assert_eq!(refused.remaining(), before);
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
         let actual = streamed(&store, (&index, &schemas), 1..=1, &budget, &mut || {});
         assert_eq!(actual, []);
     }

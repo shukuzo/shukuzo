@@ -1420,7 +1420,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn error_answer_admission_preserves_protocol_refusals_with_initial_credit() {
         let root =
-            Arc::new(Budget::new(crate::rpc::answer::SMALL_BYTES + 9 * SMALL_MAXIMUM).unwrap());
+            Arc::new(Budget::try_new(crate::rpc::answer::SMALL_BYTES + 9 * SMALL_MAXIMUM).unwrap());
         let held = root.charge(9 * SMALL_MAXIMUM).unwrap();
         let mut module = jsonrpsee::RpcModule::new(());
         let _ = module
@@ -1472,7 +1472,7 @@ pub(crate) mod tests {
         for inline in [false, true] {
             for (size, spare, fits) in [(7, 0, true), (4096, 16 << 10, true), (8192, 0, false)] {
                 let root = Arc::new(
-                    Budget::new(crate::rpc::answer::SMALL_BYTES + 9 * LARGE_MAXIMUM).unwrap(),
+                    Budget::try_new(crate::rpc::answer::SMALL_BYTES + 9 * LARGE_MAXIMUM).unwrap(),
                 );
                 let held = root.charge(9 * LARGE_MAXIMUM - spare).unwrap();
                 let executed = Arc::new(AtomicUsize::new(0));
@@ -1602,7 +1602,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sdk_batch_return_admission_drops_unsent_answers_before_refusal() {
-        let root = Arc::new(Budget::new(9 * LARGE_MAXIMUM).unwrap());
+        let root = Arc::new(Budget::try_new(9 * LARGE_MAXIMUM).unwrap());
         let held = root.charge(root.limit() - AVAILABLE).unwrap();
         let payload: Arc<str> = "x".repeat(4096).into();
         let mut module = jsonrpsee::RpcModule::new(payload);
@@ -1658,7 +1658,7 @@ pub(crate) mod tests {
         .unwrap();
         let single_body = br#"{"jsonrpc":"2.0","id":3,"method":"subscribe"}"#;
         let grant = Request::allowance(SMALL_MAXIMUM, batch_body.len(), Rendering::Sdk);
-        let root = Arc::new(Budget::new(2 * crate::rpc::answer::SMALL_BYTES + grant).unwrap());
+        let root = Arc::new(Budget::try_new(2 * crate::rpc::answer::SMALL_BYTES + grant).unwrap());
         let pool = Arc::new(tokio::sync::Semaphore::new(1));
         let (open, gate) = futures::channel::oneshot::channel::<()>();
         let gate = gate.map(|_| ()).shared();
@@ -1829,7 +1829,7 @@ pub(crate) mod tests {
     }
 
     async fn shared_answers(cancel: bool) {
-        let root = Arc::new(Budget::new(3 * LARGE_MAXIMUM).unwrap());
+        let root = Arc::new(Budget::try_new(3 * LARGE_MAXIMUM).unwrap());
         let mut first = calls(
             jsonrpsee::RpcModule::new(()),
             crate::rpc::answer::tests::native_entries(),
@@ -1950,7 +1950,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_answer_admission_completes_unfinished_answers() {
         let root = Arc::new(
-            Budget::new(REQUESTS * crate::rpc::answer::SMALL_BYTES + 2 * MEDIUM_MAXIMUM).unwrap(),
+            Budget::try_new(REQUESTS * crate::rpc::answer::SMALL_BYTES + 2 * MEDIUM_MAXIMUM)
+                .unwrap(),
         );
         let slots = Arc::new(tokio::sync::Semaphore::new(REQUESTS));
         let started = Arc::new(AtomicUsize::new(0));
@@ -2041,7 +2042,7 @@ pub(crate) mod tests {
                 "method":"native", "params":[{"Ok":"kept"}]})
             .to_string();
             let workspace = body.len() + crate::rpc::server::input::OWNED_BYTES;
-            let root = Arc::new(Budget::new(workspace).unwrap());
+            let root = Arc::new(Budget::try_new(workspace).unwrap());
             let mut input = Arc::new(root.charge(workspace).unwrap());
             let answer = shukuzo_test_utils::wait::completed(
                 "the native request fits HTTP's prepaid input workspace",
@@ -2533,7 +2534,7 @@ pub(crate) mod tests {
         let entries = crate::rpc::point::entries(chain, client, store);
         let mut calls = calls(jsonrpsee::RpcModule::new(()), entries, SMALL_MAXIMUM);
         calls.answers =
-            Arc::new(Budget::new(crate::rpc::answer::SMALL_BYTES + SMALL_MAXIMUM).unwrap());
+            Arc::new(Budget::try_new(crate::rpc::answer::SMALL_BYTES + SMALL_MAXIMUM).unwrap());
         let mut request =
             String::from(r#"{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[["#);
         for index in 0..100_usize {

@@ -513,7 +513,7 @@ pub(crate) fn indexed(
             error::declared::Rule::Account.read(&statement.view, &blocks, written, &mut charge)?;
     }
     let reader = Reader::open(statement, blocks.clone(), written)?;
-    let prepared = Prepared::new(statement, entry, Occurrence::Events, value, blocks.clone())?;
+    let prepared = Prepared::try_new(statement, entry, Occurrence::Events, value, blocks.clone())?;
     let input = Input::try_new(statement, reader, None)?;
     let schema = schema_of(&input.selection, input.direct, None)?;
     let mut entries: BTreeSet<_> = input.reader.runs().iter().map(Run::source).collect();

@@ -1106,7 +1106,7 @@ impl Store {
         hold: crate::store::Hold,
         state_root: &H256,
     ) -> Result<BlockTrie, StoreError> {
-        BlockTrie::new(
+        BlockTrie::try_new(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: Arc::clone(published),
@@ -1306,7 +1306,7 @@ impl Store {
                     None => {
                         drop(transaction);
                         let unfinalized = Unfinalized::new(header.clone(), main, child, version);
-                        Materialized::new(parent, unfinalized)
+                        Materialized::try_new(parent, unfinalized)
                     }
                 };
                 let layout = match &body {
@@ -2565,7 +2565,7 @@ pub(crate) mod tests {
         assert_eq!(expected[b"k".as_slice()], Some(vec![1; 40]));
         assert_eq!(expected[b"never written".as_slice()], None);
         let proof = crate::proof::produce::point(&store, block.number, None, &keys, None).unwrap();
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
         let either::Either::Left(read) = proof.verify(store.chain(), &budget).unwrap() else {
             panic!("a point proof verifies to storage values")
         };
@@ -3189,7 +3189,7 @@ pub(crate) mod tests {
             if let Some(checkpoint) = &self.checkpoint {
                 document["grandpaWarpSyncCheckpoint"] = checkpoint.clone();
             }
-            crate::chain::Request::new(
+            crate::chain::Request::try_new(
                 &serde_json::to_vec(&document).unwrap(),
                 &shukuzo_test_support::runtime::executor(),
                 NonZeroU32::new(self.blocks_per_file),
@@ -3676,7 +3676,7 @@ pub(crate) mod tests {
         document["codeSubstitutes"] = serde_json::json!({
             from.to_string(): format!("0x{}", hex::encode(substitute))
         });
-        let (chain, _) = crate::chain::Request::new(
+        let (chain, _) = crate::chain::Request::try_new(
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
@@ -3753,7 +3753,7 @@ pub(crate) mod tests {
             let head = store.authority_set().head().unwrap().clone();
             let number = head.header().number;
             let bytes = 16 << 10;
-            let budget = Arc::new(shukuzo_core::memory::Budget::new(bytes).unwrap());
+            let budget = Arc::new(shukuzo_core::memory::Budget::try_new(bytes).unwrap());
             let captured = store
                 .code_history(
                     &head,
@@ -4728,7 +4728,7 @@ pub(crate) mod tests {
         let row =
             |number: u32| (number, Some(StorageBytes::hashed(number.to_le_bytes().repeat(10))));
 
-        let mut input = crate::import::cursor::Rows::new(
+        let mut input = crate::import::cursor::Rows::try_new(
             store.core.clone(),
             &store.chain().genesis_hash(),
             crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Main(
@@ -6557,7 +6557,7 @@ pub(crate) mod tests {
             let parent =
                 Backend::state_at(&*store, header.parent_hash, TrieCacheContext::Untrusted)
                     .unwrap();
-            let held = Materialized::new(
+            let held = Materialized::try_new(
                 &parent,
                 Unfinalized::new(header.clone(), changes.clone(), Vec::new(), StateVersion::V1),
             )

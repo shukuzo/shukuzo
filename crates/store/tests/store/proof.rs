@@ -50,7 +50,7 @@ fn finalized(root: H256) -> (shukuzo_store::chain::Request, Finalized) {
 
 #[test]
 fn proof_point_preserves_sdk_proof_vectors() {
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let manifest: serde_json::Value = serde_json::from_slice(proof::MANIFEST).unwrap();
     for (name, bytes) in proof::FILES {
         assert_eq!(
@@ -184,8 +184,8 @@ fn proof_point_preserves_sdk_proof_vectors() {
 
 #[test]
 fn proof_interval_refuses_inconsistent_claims() {
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
-    let merkle = MerkleValues::new(vec![]).unwrap();
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
+    let merkle = MerkleValues::try_new(vec![]).unwrap();
     let (chain, header) = finalized(merkle.root());
     let file = File::import(&mut Cursor::new([1, 2, 3])).unwrap();
     let proof = Proof {
@@ -249,7 +249,7 @@ fn proof_interval_refuses_inconsistent_claims() {
         };
         files[0] = File::decode(&mut (file.hash(), length).encode().as_slice()).unwrap();
         // A byte claim authenticates no file and allocates none of its claimed payload.
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         let _ = Proof::read(&altered.encode()[..], &mut Charge::default())
             .unwrap()
             .verify(&chain, &budget)

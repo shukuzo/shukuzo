@@ -25,11 +25,11 @@ pub(crate) fn applied(
     end: u32,
     hash: &H256,
 ) -> Result<Arc<crate::store::Committed>, StoreError> {
-    let mut view = View::new(&store.core().state)?;
+    let mut view = View::try_new(&store.core().state)?;
     if view.applied < end {
         drop(view);
         apply(store, published, end, hash)?;
-        view = View::new(&store.core().state)?;
+        view = View::try_new(&store.core().state)?;
     }
     store.core().viewing(&published.published, Arc::new(view))
 }
@@ -286,7 +286,7 @@ mod tests {
                 .expect("the close reaches each step");
             assert_eq!(site, step);
             let installed = history.store.core().published.load().published.view.applied;
-            let applied = View::new(&history.store.core().state).unwrap().applied;
+            let applied = View::try_new(&history.store.core().state).unwrap().applied;
             let expected = match site {
                 Site::Close => (N - 1, N - 1),
                 Site::Applied | Site::Written => (N - 1, 2 * N - 1),
@@ -366,7 +366,7 @@ mod tests {
         let applied = |store: &crate::Store| {
             (
                 store.core().published.load().published.view.applied,
-                View::new(&store.core().state).unwrap().applied,
+                View::try_new(&store.core().state).unwrap().applied,
             )
         };
         assert_eq!(applied(&store), (open - 1, open - 1));
@@ -453,11 +453,11 @@ mod tests {
         });
         assert!(store.close().is_err(), "the close's file write fails");
         std::fs::remove_file(&pending).unwrap();
-        assert_eq!(View::new(&store.core().state).unwrap().applied, 2 * N - 1);
+        assert_eq!(View::try_new(&store.core().state).unwrap().applied, 2 * N - 1);
         let path = store.core().directory.clone();
-        let History { store: held, states: _, chain, sdk: _, authorities: _, _directory } = history;
+        let History { store: held, states: _, chain, sdk: _, authorities: _, directory } = history;
         drop((store, held));
-        (path, chain, _directory)
+        (path, chain, directory)
     }
 
     /// An open after a close that applied its range and stopped before recording it states the

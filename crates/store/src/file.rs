@@ -344,7 +344,7 @@ impl<Writes: redb::Value + 'static> redb::Value for RecordOf<Writes> {
 pub struct LogicalWrites(Vec<(Entry, u64)>);
 
 impl LogicalWrites {
-    pub(crate) fn new(rows: Vec<(Entry, u64)>) -> Result<Self, StoreError> {
+    pub(crate) fn try_new(rows: Vec<(Entry, u64)>) -> Result<Self, StoreError> {
         if rows.iter().any(|(_, count)| *count == 0)
             || rows.array_windows().any(|[left, right]| left.0 >= right.0)
         {

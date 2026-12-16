@@ -46,7 +46,7 @@ pub(crate) fn runtime() -> Runtime {
 }
 
 pub(crate) fn session(owner: &Head, head: Finalized) -> Result<Session, DataFusionError> {
-    Session::new(owner, head, memory::QUERY_BYTES)
+    Session::try_new(owner, head, memory::QUERY_BYTES)
 }
 
 pub(crate) fn execute(

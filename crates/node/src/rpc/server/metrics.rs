@@ -248,12 +248,7 @@ impl Metrics {
 
     pub(crate) fn closed(&self, opened: Instant) {
         self.sessions_closed.inc();
-        #[expect(
-            clippy::as_conversions,
-            clippy::cast_precision_loss,
-            reason = "the SDK observes whole seconds as a float, and a session lasts far below 2^53 seconds"
-        )]
-        let seconds = elapsed(opened).as_secs() as f64;
+        let seconds = crate::cast::round_u64_to_f64(elapsed(opened).as_secs());
         self.session_time
             .get_or_init(|| self.sessions_time.with_label_values(&["ws"]))
             .observe(seconds);
@@ -287,12 +282,7 @@ impl Call<'_> {
         let Call { metrics, transport, method, series, started } = self;
         let time = [transport.label(), method, limit.label()];
         let finished = [transport.label(), method, outcome.label(), limit.label()];
-        #[expect(
-            clippy::as_conversions,
-            clippy::cast_precision_loss,
-            reason = "the SDK observes microseconds as a float, and a call lasts far below 2^53 microseconds"
-        )]
-        let micros = elapsed(started).as_micros() as f64;
+        let micros = crate::cast::round_u128_to_f64(elapsed(started).as_micros());
         match series {
             Some(series) => {
                 choose(limit.side(), &series.time)

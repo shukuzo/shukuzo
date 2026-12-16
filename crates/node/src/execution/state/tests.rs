@@ -80,7 +80,7 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
     };
     let timeout = peers.protocol.1;
     let mut reception =
-        Reception::new(Pool::new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
+        Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
     let (interval, selected) = reception.assign(&connected.lock()).unwrap();
     assert_eq!(selected, peer);
     for (failure, elapsed, retry) in [
@@ -156,7 +156,7 @@ async fn receive<const N: usize>(
     let timeout = config(store.chain().genesis_hash()).0.request_timeout;
     let (_stop, mut stopped) = tokio::sync::watch::channel(false);
     let mut reception =
-        Reception::new(Pool::new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
+        Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
     let mut peers = Peers {
         network: receiver.network(),
         protocol: (protocol, timeout),
@@ -233,7 +233,7 @@ fn open() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Storage) {
     let mut fork = shukuzo_test_support::spec::fork(0, (header.hash(), 0));
     fork.authorities = vec![(key.public().into(), 1)];
     let document = shukuzo_test_support::spec::document("execution-state", top, &[fork]);
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -391,7 +391,7 @@ fn streamed_state_matches_sdk() {
         }
         let root = *source.root();
         let header = shukuzo_test_support::history::header(1, store.chain().genesis_hash(), root);
-        let pool = Pool::new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap();
+        let pool = Pool::try_new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap();
         let mut sync =
             StateSync::<Block, _>::new(Arc::new(Checking), header.clone(), None, None, false);
         let mut cursor = Cursor::new();
@@ -537,7 +537,7 @@ async fn overshoot_is_proven_on_busy_intervals() {
     let (_directory, store, _) = open();
     let header = store.chain().genesis().clone();
     let mut reception =
-        Reception::new(Pool::new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
+        Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
     let main = |key: u8| Cursor::from_vec(vec![vec![key]]);
     let busy = |cursor: Cursor, end: Option<Vec<u8>>| {
         let mut interval = Interval::new(cursor, end);
@@ -812,7 +812,7 @@ async fn streamed_state_splits_key_space_across_peers() {
         );
         let (_stop, mut stopped) = tokio::sync::watch::channel(false);
         let mut reception =
-            Reception::new(Pool::new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap());
+            Reception::new(Pool::try_new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap());
         let mut peers = Peers {
             network: receiver.network(),
             protocol: (protocol, config(genesis).0.request_timeout),
@@ -904,7 +904,7 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
         let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
         let mut served = BTreeSet::from([peer.network().local_peer_id()]);
         let mut reception =
-            Reception::new(Pool::new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
+            Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
         let received = {
             let counts = Arc::new(shukuzo_store::execution::Requests::open(Arc::clone(&store), crate::service::STATE_REQUEST_CACHE_BYTES).unwrap());
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
@@ -1060,7 +1060,7 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
             served: &mut served,
             parallel: 1,
         };
-        let pool = Pool::new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap();
+        let pool = Pool::try_new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap();
         let mut reception = Reception::new(pool);
         let (verified, rows) = state::verify(&root, &prefix, &Cursor::new()).unwrap().unwrap();
         assert!(matches!(&verified, Reached::At(_)));

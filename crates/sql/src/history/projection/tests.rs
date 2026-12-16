@@ -13,7 +13,7 @@ use futures::TryStreamExt as _;
 use shukuzo_store::import::Direction;
 
 use crate::history::projection::{self, selected};
-use crate::history::{HistoryTable, Scan, Selection};
+use crate::history::{HistoryTable, Scan};
 
 fn fields() -> SchemaRef {
     let structure =
@@ -99,7 +99,7 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
     let source = Arc::new(HistoryTable {
         inputs: Vec::new(),
         schema: fields(),
-        selection: Some(Selection { _memory: Arc::new(selected), paths: Arc::from([]) }),
+        selection: Some((Arc::new(selected), Arc::from([]))),
         pool: Arc::clone(&pool),
         ss58: None,
         view: None,

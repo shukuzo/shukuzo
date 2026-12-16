@@ -110,7 +110,7 @@ fn merkle_absent_deletion_shares_payloads_with_bounded_allocations() {
                 Row { entry: Entry::of(key).into_owned(), value: StorageBytes::inline(node) }
             })
             .collect();
-        let parent = MerkleValues::new(rows).unwrap();
+        let parent = MerkleValues::try_new(rows).unwrap();
         let root = parent.root();
         let deletion = vec![(Entry::of(&[0xFF; 31]).into_owned(), None)];
         assert!(parent.position(deletion[0].0.bytes()).is_none());
@@ -463,7 +463,7 @@ fn a_larger_selection_holds_more_bytes() {
 fn scale_refuses_a_vector_without_allocating_its_buffer() {
     let bytes = vec![7_u8; 8192].encode();
     let ((result, remaining), refused) = shukuzo_test_utils::allocations::counted(|| {
-        let mut budget = Budget::new(1).unwrap();
+        let mut budget = Budget::try_new(1).unwrap();
         let result = shukuzo_core::scale::decode_all_with::<Vec<u8>, _, _, _>(
             &bytes,
             |bytes| budget.spend(bytes),
@@ -476,7 +476,7 @@ fn scale_refuses_a_vector_without_allocating_its_buffer() {
     assert_eq!(refused.allocations, 0);
     assert_eq!(refused.bytes, 0);
 
-    let mut budget = Budget::new(8192).unwrap();
+    let mut budget = Budget::try_new(8192).unwrap();
     let (value, admitted) = shukuzo_test_utils::allocations::counted(|| {
         shukuzo_core::scale::decode_all_with::<Vec<u8>, _, _, _>(
             &bytes,

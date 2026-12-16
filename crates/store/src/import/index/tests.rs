@@ -47,7 +47,7 @@ pub(crate) fn builders(
                 store.core().lease(*blocks.start())
             });
             parking_lot::Mutex::new(
-                index::RunBuilder::new(store, *blocks.start(), None, lease).unwrap(),
+                index::RunBuilder::try_new(store, *blocks.start(), None, lease).unwrap(),
             )
         })
         .collect()
@@ -138,7 +138,7 @@ pub(crate) fn storage(
     }
     // Each term includes its source entry and suffix, so different source keys never share a
     // membership. Fold one key's writes and declaration boundaries before the next key.
-    let domains = index::membership::Domains::new(&schemas, allocate)?;
+    let domains = index::membership::Domains::try_new(&schemas, allocate)?;
     let mut output = Vec::new();
     for entry in &required {
         // reason: every required source's keys were checked above.
@@ -230,7 +230,7 @@ pub(crate) fn lookup_outcomes(
     index: &Entry,
     lookups: &[(Occurrence, RangeInclusive<u32>)],
 ) -> Vec<String> {
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let active = || true;
     let refusal = |error: StoreError| format!("{:?} {error:?}", error.kind());
     let mut outcomes = Vec::new();
@@ -442,7 +442,7 @@ pub(crate) fn schema(
     metadata: &crate::runtime::Metadata,
     entry: &Entry,
 ) -> Result<Option<index::IndexRun>, StoreError> {
-    let budget = Arc::new(Budget::new(1 << 24).unwrap());
+    let budget = Arc::new(Budget::try_new(1 << 24).unwrap());
     let mut point = crate::code::declared::reader::Point::fresh(metadata)?;
     Ok(index::schemas(&mut point, Some(&BTreeSet::from([entry.clone()])), &mut budget.charge(0)?)?
         .remove(entry))
@@ -526,7 +526,7 @@ fn fold_body(
     parts.extend((0..position).map(|_| bare.as_slice()));
     parts.push(encoded);
     let row = crate::file::raw::body(block, StateVersion::V0, &parts, usize::MAX)?;
-    let mut fold = index::fold::Fold::new(&wanted, &declarations, 0, admission(), 1)?;
+    let mut fold = index::fold::Fold::try_new(&wanted, &declarations, 0, admission(), 1)?;
     assert!(fold.begin(&Entry::Extrinsics)?.is_none());
     Ok(fold.body(&row, emit)? && fold.finish(emit)?)
 }
@@ -773,7 +773,7 @@ fn finalized_raw_address_has_no_signer_posting() {
 }
 
 pub(crate) fn admission() -> Charge {
-    Arc::new(Budget::new(32 << 20).unwrap()).charge(0).unwrap()
+    Arc::new(Budget::try_new(32 << 20).unwrap()).charge(0).unwrap()
 }
 
 #[test]
@@ -846,7 +846,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     .unwrap();
     assert_eq!(expected.len(), 448);
     let state = crate::store::tests::state(&store).unwrap();
-    let budget = Arc::new(Budget::new(32 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(32 << 20).unwrap());
     let snapshot = from_state(&store, &state, &index, &schemas, &budget, None).unwrap();
     let actual = index::Rows::Runs { runs: &snapshot }
         .native(crate::file::READ_BYTES)
@@ -897,7 +897,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         ErrorKind::Unavailable
     );
     assert_eq!(budget.remaining(), budget.limit());
-    let small = Arc::new(Budget::new(1024).unwrap());
+    let small = Arc::new(Budget::try_new(1024).unwrap());
     assert_eq!(
         from_state(&store, &state, &index, &schemas, &small, None).err().unwrap().kind(),
         ErrorKind::Exhausted
@@ -935,7 +935,7 @@ fn from_state(
         let _files_guard = store.core().files.read();
         store.core().lease(10)
     };
-    let builder = index::RunBuilder::new(store, 10, Some(budget), Arc::new(lease))?;
+    let builder = index::RunBuilder::try_new(store, 10, Some(budget), Arc::new(lease))?;
     index::snapshot_from_state(builder, state, index, schemas, Some(budget), active)
 }
 
@@ -1102,9 +1102,9 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
             if birth { 3 } else { 2 }..=end,
             occurrence,
         )];
-        let budget = Arc::new(Budget::new(2 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(2 << 20).unwrap());
         let builders = builders(&store, &wanted);
-        let mut preparation = index::closing::Preparation::new(
+        let mut preparation = index::closing::Preparation::try_new(
             &store,
             &wanted,
             &[],
@@ -1270,7 +1270,7 @@ fn earlier_declaration_change_rederives_snapshot() {
     let index = Entry::Index(path(AccountId32::type_info()));
     let base = schema(&metadata(false), &index).unwrap();
     let changed = schema(&metadata(true), &index).unwrap();
-    let writing = crate::close::Writing::new(&store).unwrap();
+    let writing = crate::close::Writing::try_new(&store).unwrap();
     let lease = Arc::new({
         let _files = store.core().files.read();
         store.core().lease(4095)
@@ -1418,7 +1418,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
         &forks,
     ))
     .unwrap();
-    let chain = crate::chain::Request::new(
+    let chain = crate::chain::Request::try_new(
         &document,
         &shukuzo_test_support::runtime::executor(),
         Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
@@ -1545,9 +1545,9 @@ fn closing_and_kept_file_index_rows_are_equal() {
             index::Wanted::new(&index, schemas.as_slice(), blocks.clone(), *occurrence)
         })
         .collect();
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let builders = builders(&store, &wanted);
-    let mut closing = index::closing::Preparation::new(
+    let mut closing = index::closing::Preparation::try_new(
         &store,
         &wanted,
         &declarations,
@@ -1772,7 +1772,7 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
     let head = store.finalized(None).unwrap().unwrap();
     let block = head.header().number;
     let index = Entry::Index(path(TrailingUnit::type_info()));
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let history = store
         .history(
             &head,

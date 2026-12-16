@@ -156,10 +156,11 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
     let block = history.states[0].0.number;
     let published = Arc::clone(&history.store.core().published.load());
     let publication = Arc::downgrade(&published);
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(32 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(32 << 20).unwrap());
     let before = budget.remaining();
     let entry = Entry::Main(Entry::of(&key).into_owned());
-    let mut selected = Selection::new(&published, block, &entry, key.len(), Some(&budget)).unwrap();
+    let mut selected =
+        Selection::try_new(&published, block, &entry, key.len(), Some(&budget)).unwrap();
     let identity = Arc::downgrade(selected.snapshot.as_ref().unwrap().1.row().1.identity());
     let files = identities(&selected);
     assert_eq!(files.len(), 1);

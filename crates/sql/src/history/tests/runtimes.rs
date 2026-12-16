@@ -100,7 +100,7 @@ fn setup_keeping_blocks_per_file(
     document["codeSubstitutes"] = substitutes;
     document["shukuzo"].as_object_mut().unwrap().extend(extension.as_object().unwrap().clone());
     let document = serde_json::to_vec(&document).unwrap();
-    let chain = Request::new(
+    let chain = Request::try_new(
         &document,
         &shukuzo_test_support::runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
@@ -371,7 +371,7 @@ async fn coalesce_equal_substitutes() {
             0,
         );
         let head = authority.head().unwrap().clone();
-        let initial = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+        let initial = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let initial = inventory(initial.tables()).unwrap();
         append_remaining(&store, &mut authority, &headers, &states);
         let session = tests::session(&store, 64 << 20).await;
@@ -422,7 +422,7 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
         setup(&states, json!({}), json!({}), 0);
     append_remaining(&store, &mut authority, &headers, &states);
     let head = authority.head().unwrap().clone();
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(MAX_QUERY_BYTES).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(MAX_QUERY_BYTES).unwrap());
     for pass in 0..2 {
         let before = shukuzo_test_utils::allocations::thread().unwrap();
         let captured = Arc::new(

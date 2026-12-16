@@ -7,7 +7,7 @@ use sp_storage::{ChildInfo, StateVersion, Storage, StorageChild};
 
 use crate::Row;
 
-/// Rows from the genesis storage already derived by `Request::new`.
+/// Rows from the genesis storage already derived by `Request::try_new`.
 pub fn rows(storage: Storage, version: StateVersion) -> Rows {
     Rows {
         version,

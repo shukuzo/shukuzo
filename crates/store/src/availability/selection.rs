@@ -279,7 +279,7 @@ pub(crate) fn project(
         working.grow(availability::tree_bytes::<(&Entry, Windows)>(1)?)?;
         let _ = projected.insert(entry, windows);
     }
-    let mut rows = Rows::new(budget)?;
+    let mut rows = Rows::try_new(budget)?;
     for at in points {
         let mut available_charge = crate::import::charge(budget, 0)?;
         let mut absent_charge = crate::import::charge(budget, 0)?;

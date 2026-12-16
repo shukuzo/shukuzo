@@ -677,9 +677,9 @@ impl MerkleValues {
 
     /// ```compile_fail,E0308
     /// use shukuzo_core::merkle::{Entry, MerkleValues, Row, StorageBytes};
-    /// MerkleValues::new(vec![Row { entry: Entry::Extrinsics, value: StorageBytes { hashed: false, bytes: Vec::new() } }]);
+    /// MerkleValues::try_new(vec![Row { entry: Entry::Extrinsics, value: StorageBytes { hashed: false, bytes: Vec::new() } }]);
     /// ```
-    pub fn new(rows: Vec<Row>) -> Result<Self, MerkleError> {
+    pub fn try_new(rows: Vec<Row>) -> Result<Self, MerkleError> {
         let elements: Result<Vec<Element>, MerkleError> =
             rows.into_iter().map(|Row { entry, value }| Element::try_new(entry, value)).collect();
         Self::try_from_elements(elements?)
@@ -712,7 +712,7 @@ impl MerkleValues {
 
     /// Verifies and decodes rows that `encode` wrote.
     pub fn decode(bytes: &[u8]) -> Result<Self, MerkleError> {
-        Self::new(crate::scale::decode_all(bytes)?)
+        Self::try_new(crate::scale::decode_all(bytes)?)
     }
 
     /// Derives a successor from strictly byte-key-ordered, unique changes. `source_depth`

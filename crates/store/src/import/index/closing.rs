@@ -118,7 +118,7 @@ pub(crate) struct Points {
 }
 
 impl<'wanted> Preparation<'wanted> {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         store: &'wanted Store,
         wanted: &'wanted [Wanted<'wanted>],
         declarations_for_bodies: &'wanted [close::changes::BodyRun],
@@ -147,7 +147,7 @@ impl<'wanted> Preparation<'wanted> {
                 + size_of::<crate::store::Lease>()
                 + 6 * size_of::<usize>(),
         )?;
-        let fold = Fold::new(wanted, declarations_for_bodies, history, retained, batch_rows)?;
+        let fold = Fold::try_new(wanted, declarations_for_bodies, history, retained, batch_rows)?;
         let _files_guard = store.core().files.read();
         let block_rows = published.read.open_table(crate::block::BLOCKS)?;
         // reason: a held base header proves the base available; nothing reads it.
@@ -207,7 +207,7 @@ impl<'wanted> Preparation<'wanted> {
                 if begun.member() && self.merkle.0.position(key.bytes()).is_some() =>
             {
                 charge.grow(key.bytes().len())?;
-                let rows = crate::state::kept::HistoryRows::new(
+                let rows = crate::state::kept::HistoryRows::try_new(
                     &self.publication,
                     &self.store.chain().genesis_hash(),
                     Some(self.state),
@@ -227,7 +227,7 @@ impl<'wanted> Preparation<'wanted> {
             // reason: the caller begins event sources only for main storage entries.
             let Entry::Main(key) = entry else { unreachable!("an event source is main storage") };
             let mut rows: crate::state::kept::HistoryRows<file::Row> =
-                crate::state::kept::HistoryRows::new(
+                crate::state::kept::HistoryRows::try_new(
                     &self.publication,
                     &self.store.chain().genesis_hash(),
                     Some(self.state),
@@ -432,7 +432,7 @@ mod tests {
                 Occurrence::Keys,
             )];
             let builders = crate::import::index::tests::builders(&store, &wanted);
-            let mut capture = Preparation::new(
+            let mut capture = Preparation::try_new(
                 &store,
                 &wanted,
                 &[],

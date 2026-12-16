@@ -58,7 +58,7 @@ pub fn cause(mut error: &DecodeError) -> &DecodeError {
 
 /// A fresh account for a decoder with an explicit byte limit.
 pub fn limited(limit: usize) -> Charge {
-    Arc::new(Budget::new(limit).unwrap()).charge(0).unwrap()
+    Arc::new(Budget::try_new(limit).unwrap()).charge(0).unwrap()
 }
 
 /// Absolute reservations observed in order, including rollback and release.

@@ -332,7 +332,7 @@ fn batches_of_edge_shapes_decode_as_their_values_alone() {
 fn a_refused_null_append_preserves_the_batch_for_retry() {
     let (registry, id) = differential::registered::<u32>();
     let program = differential::declared_of(registry, id).program(None);
-    let budget = Arc::new(Budget::new(1_000_000).unwrap());
+    let budget = Arc::new(Budget::try_new(1_000_000).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let mut decoder = program.decoder(1, &mut charge).unwrap();
     decoder.append_null(&mut charge).unwrap();
@@ -383,7 +383,7 @@ fn all_null_finalization_preserves_each_allocation_refusal() {
         assert!(finish[1] > finish[0]);
         assert_eq!(finish[2] - finish[1], rows * 3 * (size_of::<u32>() + 1));
         for pair in finish.windows(2) {
-            let mut charge = Arc::new(Budget::new(pair[1] - 1).unwrap()).charge(0).unwrap();
+            let mut charge = Arc::new(Budget::try_new(pair[1] - 1).unwrap()).charge(0).unwrap();
             let error = filled(&mut charge).finish(&mut charge).unwrap_err();
             assert!(
                 matches!(error, DecodeError::InsufficientMemory { requested } if requested == pair[1] - pair[0])

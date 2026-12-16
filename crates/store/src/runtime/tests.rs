@@ -28,7 +28,7 @@ fn aura_slot_duration_keeps_exact_bytes_and_counts_warm_allocations() {
         ("AuraApi_slot_duration", duration.clone()),
     ]);
     let executor = shukuzo_test_support::runtime::executor();
-    let code = runtime::Code::new(&blob, &executor).unwrap();
+    let code = runtime::Code::try_new(&blob, &executor).unwrap();
     assert_eq!(code.aura_slot_duration().unwrap().as_millis(), 6000);
     let encoded = code.record().unwrap().encode();
     assert_eq!(
@@ -428,7 +428,7 @@ fn metadata_state_call_serializes_only_on_rpc() {
         shukuzo_test_support::runtime::empty_metadata(),
     );
     let executor = shukuzo_test_support::runtime::executor();
-    let code = runtime::Code::new(&blob, &executor).unwrap();
+    let code = runtime::Code::try_new(&blob, &executor).unwrap();
     let _ = code.metadata().unwrap();
     let facts = code.record().unwrap();
     assert!(unserialized(&facts));
@@ -457,7 +457,7 @@ fn metadata_state_call_serializes_only_on_rpc() {
     assert_eq!((crate::tests::calls(), warm_bytes), (0, 0), "a warm answer is shared, not built");
     assert_eq!(facts.encode(), encoded);
 
-    let raw_first = runtime::Code::new(&blob, &executor).unwrap();
+    let raw_first = runtime::Code::try_new(&blob, &executor).unwrap();
     let first = raw_first.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
     let _ = raw_first.metadata().unwrap();
     let second = raw_first.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
@@ -498,7 +498,7 @@ fn metadata_state_call_retains_the_codes_list() {
     let versions: Vec<u32> = (100..132).chain([u32::MAX, 0, u32::MAX]).collect();
     let blob = metadata_calls(Some(&versions.encode()));
     let executor = shukuzo_test_support::runtime::executor();
-    let code = runtime::Code::new(&blob, &executor).unwrap();
+    let code = runtime::Code::try_new(&blob, &executor).unwrap();
     let responses: Vec<_> = versions
         .iter()
         .map(|version| {
@@ -780,7 +780,7 @@ fn code_this_binary_cannot_prepare_is_refused_typed_at_every_call() {
     )
     .unwrap();
     let executor = shukuzo_test_support::runtime::executor();
-    let refused = runtime::Code::new(&blob, &executor).err();
+    let refused = runtime::Code::try_new(&blob, &executor).err();
     let Some(StoreError::Unpreparable(code)) = refused else { panic!("{refused:?}") };
     assert_eq!(code.imports(), ["env:ext_probe_missing_version_1"]);
     assert_eq!(

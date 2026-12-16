@@ -28,7 +28,7 @@ fn now() -> Instant {
 }
 
 fn new(count: usize, bytes: usize) -> (Entries, Arc<Budget>) {
-    let budget = Arc::new(Budget::new(4 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(4 << 20).unwrap());
     (
         Entries::try_new(PoolLimit { count, total_bytes: bytes }, Arc::clone(&budget)).unwrap(),
         budget,

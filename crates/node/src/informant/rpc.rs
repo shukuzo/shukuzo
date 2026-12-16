@@ -385,7 +385,7 @@ mod tests {
         let initial = crate::tests::chain(&[spec::small_genesis()]);
         let headers =
             history::chain(1, initial.genesis().hash(), [initial.genesis().state_root; 4]);
-        let (chain, storage) = Request::new(
+        let (chain, storage) = Request::try_new(
             &spec::small(&[spec::fork(1, (headers[3].hash(), 4))]),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),

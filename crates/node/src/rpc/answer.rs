@@ -1127,7 +1127,7 @@ pub(crate) mod tests {
         let id = Id::Number(7);
         let connection = response(TEST_MAXIMUM, &id).connection;
         let allowance = Request::allowance(TEST_MAXIMUM, 0, Rendering::Sdk);
-        let root = Arc::new(Budget::new(SMALL_BYTES + allowance).unwrap());
+        let root = Arc::new(Budget::try_new(SMALL_BYTES + allowance).unwrap());
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
         for released in [true, false] {
             let request = Request::admitted(
@@ -1165,7 +1165,7 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_blocking_worker_observes_the_node_clock_for_its_grant() {
-        let root = Arc::new(Budget::new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
+        let root = Arc::new(Budget::try_new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let connection = response(TEST_MAXIMUM, &Id::Null).connection;
         let request = Request::admitted(
@@ -1207,7 +1207,7 @@ pub(crate) mod tests {
         let id = Id::Str("x".repeat(2 * SMALL_BYTES).into());
         let connection = response(LONG_ID_MAXIMUM, &id).connection;
         let allowance = Request::allowance(LONG_ID_MAXIMUM, 0, Rendering::Sdk);
-        let root = Arc::new(Budget::new(SMALL_BYTES + allowance).unwrap());
+        let root = Arc::new(Budget::try_new(SMALL_BYTES + allowance).unwrap());
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let request = Request::admitted(
             LONG_ID_MAXIMUM,
@@ -1247,7 +1247,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn shared_answer_admission_cancels_completion_credit() {
-        let root = Arc::new(Budget::new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
+        let root = Arc::new(Budget::try_new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
         let held = root.charge(2 * TEST_MAXIMUM).unwrap();
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let connection = response(TEST_MAXIMUM, &Id::Null).connection;
@@ -1269,7 +1269,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_answer_admission_small_answers_use_only_initial_credit() {
-        let root = Arc::new(Budget::new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
+        let root = Arc::new(Budget::try_new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
         let observed = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let account = Arc::clone(&root);
         let peak = Arc::clone(&observed);

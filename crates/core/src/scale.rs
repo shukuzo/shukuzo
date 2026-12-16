@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn prefix_reads_advance_and_share_one_allocation_budget() {
         let input = (vec![1_u8; 3], vec![2_u8; 3], 9_u8).encode();
-        let mut budget = Budget::new(5).unwrap();
+        let mut budget = Budget::try_new(5).unwrap();
         let mut bytes = input.as_slice();
         let first = decode_prefix_with::<Vec<u8>, _, _, _, _>(
             &mut bytes,

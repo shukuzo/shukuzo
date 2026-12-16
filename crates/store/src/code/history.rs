@@ -16,7 +16,7 @@ use crate::runtime::{Cache, Code};
 use crate::{Store, StoreError, availability};
 
 /// Bytes of a blob identity.
-pub(crate) const HASH_LEN: usize = size_of::<H256>();
+pub(crate) const HASH_BYTES: usize = size_of::<H256>();
 
 /// A key of the SDK's `RuntimeCode` whose authenticated writes code history records by block,
 /// derived from the key's kept sources: `:code` by its blob identity and `:heappages` as the
@@ -44,9 +44,9 @@ pub(crate) struct HeapPages;
 
 impl Family for CodeHash {
     type Identity = H256;
-    type Stored = [u8; HASH_LEN];
+    type Stored = [u8; HASH_BYTES];
     const KEY: &'static [u8] = well_known_keys::CODE;
-    const TABLE: TableDefinition<'static, u32, Option<[u8; HASH_LEN]>> = IDENTITIES;
+    const TABLE: TableDefinition<'static, u32, Option<[u8; HASH_BYTES]>> = IDENTITIES;
 
     fn identity(bytes: &[u8]) -> Option<H256> {
         Some(hash(bytes))
@@ -66,7 +66,7 @@ impl Family for HeapPages {
 
 /// The blob identity of each authenticated `:code` write by its block, `None` where the write
 /// deleted `:code`: the code history, derived from the kept `:code` sources.
-pub(crate) const IDENTITIES: TableDefinition<'_, u32, Option<[u8; HASH_LEN]>> =
+pub(crate) const IDENTITIES: TableDefinition<'_, u32, Option<[u8; HASH_BYTES]>> =
     TableDefinition::new("code");
 
 pub(crate) type Table<'transaction, F> =
@@ -141,7 +141,7 @@ pub(crate) fn at(
 /// The identities over `states`, from the one the first state has, each slot admitted to
 /// `admit` before it is allocated.
 pub(crate) fn identities<
-    T: ReadableTable<u32, Option<[u8; HASH_LEN]>>,
+    T: ReadableTable<u32, Option<[u8; HASH_BYTES]>>,
     F: FnMut(usize) -> Result<(), StoreError>,
 >(
     table: &T,
@@ -396,7 +396,7 @@ pub(crate) fn leased_sources(
         core: Arc::clone(store.core()),
         runtimes: Arc::clone(store.runtimes()),
         charge: crate::import::charge(budget, arc_bytes::<code::Reader>())?,
-        _lease: lease,
+        lease,
     });
     let mut sources = Vec::new();
     for Resolved { range, hash } in resolved {
@@ -460,7 +460,7 @@ fn blob(
 /// A runtime named by authenticated code history or the chain input, without hashing bytes.
 pub(crate) fn runtime(
     store: &Store,
-    hash: &[u8; HASH_LEN],
+    hash: &[u8; HASH_BYTES],
     facts: Option<Arc<crate::runtime::Prepared>>,
 ) -> Result<Arc<Code>, StoreError> {
     if let Some(code) = store.runtimes().cached(hash) {
@@ -708,7 +708,7 @@ pub(crate) mod tests {
     /// admitted one carries its charge.
     #[test]
     fn code_bytes_are_admitted_before_copying() {
-        let small = std::sync::Arc::new(shukuzo_core::memory::Budget::new(16).unwrap());
+        let small = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(16).unwrap());
         assert_eq!(
             Blob::try_new(&[7; 17], Some(&small)).err().map(|error| error.kind()),
             Some(crate::ErrorKind::Exhausted)

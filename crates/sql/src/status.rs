@@ -1,3 +1,5 @@
+//! The schema metadata key that carries a relation's status.
+
 use core::fmt::Write as _;
 use core::ops::RangeInclusive;
 use std::collections::BTreeSet;

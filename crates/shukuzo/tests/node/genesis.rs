@@ -174,7 +174,7 @@ fn development_genesis_matches_node_subtensor() {
         .build()
         .as_json(true)
         .unwrap();
-    let (chain, storage) = shukuzo_store::chain::Request::new(
+    let (chain, storage) = shukuzo_store::chain::Request::try_new(
         raw.as_bytes(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),

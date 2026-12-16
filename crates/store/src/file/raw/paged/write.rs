@@ -1285,7 +1285,7 @@ pub(crate) struct Compression {
 
 impl Compression {
     /// Allocates one compression context with `dictionary` loaded, empty for none.
-    pub(crate) fn new(dictionary: &[u8]) -> Result<Self, StoreError> {
+    pub(crate) fn try_new(dictionary: &[u8]) -> Result<Self, StoreError> {
         if dictionary.len() > crate::file::raw::paged::DICTIONARY {
             return Err(StoreError::InvalidExtent);
         }

@@ -909,7 +909,7 @@ impl Cache {
 impl Code {
     /// The runtime `blob`, with the version it embeds or reports, attached to no store.
     #[expect(clippy::disallowed_types, reason = "code made here is attached to no store")]
-    pub fn new(blob: &[u8], executor: &Executor) -> Result<Self, StoreError> {
+    pub fn try_new(blob: &[u8], executor: &Executor) -> Result<Self, StoreError> {
         Self::authenticated(blob, &crate::code::history::hash(blob).0, None, executor, Weak::new())
     }
 

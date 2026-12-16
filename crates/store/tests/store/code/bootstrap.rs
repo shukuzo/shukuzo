@@ -60,7 +60,7 @@ fn bootstrap_is_first_snapshot() {
             }}}
         });
         spec::extension(&mut document, &[spec::fork(0, (sp_core::H256::zero(), 1))]);
-        let chain = Request::new(
+        let chain = Request::try_new(
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
@@ -81,7 +81,7 @@ fn bootstrap_is_first_snapshot() {
             ],
         );
         let document = serde_json::to_vec(&document).unwrap();
-        let (chain, storage) = Request::new(
+        let (chain, storage) = Request::try_new(
             &document,
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),

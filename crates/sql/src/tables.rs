@@ -1931,7 +1931,7 @@ fn signer_postings(
                 .next()
                 .is_some_and(|(range, indexed)| indexed && range == span);
         let postings = if indexed {
-            Some(lookup::Prepared::new(
+            Some(lookup::Prepared::try_new(
                 statement,
                 entry.clone(),
                 Occurrence::Signers,

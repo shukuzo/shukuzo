@@ -19,8 +19,5 @@ pub const UNFINALIZED_BLOCKS: usize = 1024;
 /// The committed blocks the drain has not applied plus the held blocks at which a held import
 /// waits for the drain: the held limit and two segments, the most finality's admission leaves
 /// undrained.
-#[expect(
-    clippy::as_conversions,
-    reason = "const fn: From is not callable in a constant, and 32 fits every usize"
-)]
-pub(crate) const BACKLOG_BLOCKS: usize = UNFINALIZED_BLOCKS + 2 * SEGMENT_BLOCKS as usize;
+pub(crate) const BACKLOG_BLOCKS: usize =
+    UNFINALIZED_BLOCKS + 2 * crate::cast::widen_u32_to_usize(SEGMENT_BLOCKS);

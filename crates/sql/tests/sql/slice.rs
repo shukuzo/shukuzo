@@ -43,12 +43,12 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>) -> Built {
         .get(&None)
         .and_then(|trie| trie.get(sp_storage::well_known_keys::CODE))
         .expect("the slice state holds the runtime code");
-    let threshold = Code::new(code, &executor)
+    let threshold = Code::try_new(code, &executor)
         .expect("the recorded runtime code loads")
         .version()
         .state_version()
         .state_value_threshold();
-    let (chain, _) = Request::new(
+    let (chain, _) = Request::try_new(
         &slice::document(),
         &executor,
         Some(NonZeroU32::new(blocks_per_file).expect("blocks per file is not zero")),

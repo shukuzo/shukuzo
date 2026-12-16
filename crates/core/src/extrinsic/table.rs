@@ -28,7 +28,7 @@ pub struct Signer {
 
 impl Signer {
     /// Binds the unique SDK node of the address, if the declaration selects one.
-    pub fn new(
+    pub fn try_new(
         envelope: &Envelope<Tree>,
         selected: Option<&Binding<'_>>,
         charge: &mut Charge,

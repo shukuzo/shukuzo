@@ -70,7 +70,7 @@ impl<'file> Pages<'file> {
             .map(|found| found.region().base()),
         };
         let mut pages =
-            Self::from_region(file, &claim.file, &region, dictionary, budget, cache, checked)?;
+            Self::open_region(file, &claim.file, &region, dictionary, budget, cache, checked)?;
         pages.add_reads(&reads);
         Ok(Some(pages))
     }

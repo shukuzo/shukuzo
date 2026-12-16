@@ -171,7 +171,7 @@ pub(crate) struct Domains {
 }
 
 impl Domains {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         runs: &[crate::import::index::Declaration<'_>],
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
@@ -184,7 +184,8 @@ impl Domains {
             let local = run.sources.map(|run| run.domain().map(Arc::clone)).transpose()?;
             let boundary = match (current.last().and_then(Option::as_ref), local.as_ref()) {
                 (Some(older), Some(newer)) if !older.same_encoding(newer) => Some(
-                    Boundary::new(older, newer, &mut charge).map_err(extract::alignment_error)?,
+                    Boundary::try_new(older, newer, &mut charge)
+                        .map_err(extract::alignment_error)?,
                 ),
                 _ => None,
             };

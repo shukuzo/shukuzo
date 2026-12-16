@@ -68,7 +68,7 @@ fn options() -> Options {
 
 fn new(rows: &[(u32, TransactionValidity)], options: Options) -> (Graph, sdk::Pool, Arc<Budget>) {
     let (sdk, _) = sdk::new(rows, options.clone());
-    let budget = Arc::new(Budget::new(4 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(4 << 20).unwrap());
     let graph = Graph::try_new(options.ready, options.future, Arc::clone(&budget)).unwrap();
     (graph, sdk, budget)
 }
@@ -557,7 +557,7 @@ fn resubmission_keeps_the_sdk_order_with_repeated_dependency_edges() {
         let mut options = options();
         options.ready.count = count;
         options.future.count = 1;
-        let budget = Arc::new(Budget::new(8 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(8 << 20).unwrap());
         let mut graph = Graph::try_new(options.ready, options.future, Arc::clone(&budget)).unwrap();
         let mut owners = Vec::new();
         for id in 0..count {

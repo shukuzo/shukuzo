@@ -277,7 +277,7 @@ impl Catalogue {
     /// the replay partition.
     pub(crate) fn build<I: IntoIterator<Item = ((Kind, u32), Kept)>>(
         rows: I,
-        replays: &BTreeMap<(Kind, u32), [u8; crate::store::blockchain::HASH_LEN]>,
+        replays: &BTreeMap<(Kind, u32), [u8; crate::store::blockchain::HASH_BYTES]>,
     ) -> Self {
         let mut grouped = BTreeMap::<Kind, (Vec<Row>, Vec<Row>)>::new();
         let mut per_file: u32 = 1;
@@ -561,7 +561,7 @@ impl Catalogue {
     pub(crate) fn retire(
         &mut self,
         key: &(Kind, u32),
-        hash: &[u8; crate::store::blockchain::HASH_LEN],
+        hash: &[u8; crate::store::blockchain::HASH_BYTES],
     ) {
         let matches = self
             .kinds
@@ -707,7 +707,7 @@ mod tests {
         let file = File::import(&mut bytes.as_slice()).unwrap();
         let hash = file.hash();
         let record = Record { file, range, crc: 0, writes: file::LogicalWrites::default() };
-        let kept = Kept::new(&store.core, key, record).unwrap();
+        let kept = Kept::try_new(&store.core, key, record).unwrap();
         (kept, hash)
     }
 

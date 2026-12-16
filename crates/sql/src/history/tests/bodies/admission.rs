@@ -20,7 +20,7 @@ use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use crate::history::tests::bodies::{
     Call, Event, EventRecord, Ledger, LedgerEvent, Phase, metadata,
 };
-use crate::history::{Scan, Selection, tests};
+use crate::history::{Scan, tests};
 use crate::session::{Head, Session};
 
 /// The blocks the store keeps, closed in the 32-block files 4064 to 4095 and 4096 to 4127.
@@ -288,24 +288,23 @@ async fn held_value_programs_are_charged_to_the_selection() {
             panic!("one history scan, not {}", selections.len());
         };
         let source = &scan.source;
-        let selection_refs =
-            source.selection.as_ref().map(|Selection { _memory: memory, paths }| {
-                assert!(!paths.is_empty());
-                let metrics: Vec<_> = tracked
-                    .metrics()
-                    .into_iter()
-                    .filter(|metric| metric.name == memory.consumer().name())
-                    .collect();
-                let [metric] = metrics.as_slice() else {
-                    panic!("one selection consumer: {metrics:?}");
-                };
-                assert_eq!(metric.reserved, memory.size());
-                assert_eq!(
-                    metric.peak, metric.reserved,
-                    "the selection retains all charges made while narrowing its paths"
-                );
-                (Arc::downgrade(memory), Arc::downgrade(paths))
-            });
+        let selection_refs = source.selection.as_ref().map(|(memory, paths)| {
+            assert!(!paths.is_empty());
+            let metrics: Vec<_> = tracked
+                .metrics()
+                .into_iter()
+                .filter(|metric| metric.name == memory.consumer().name())
+                .collect();
+            let [metric] = metrics.as_slice() else {
+                panic!("one selection consumer: {metrics:?}");
+            };
+            assert_eq!(metric.reserved, memory.size());
+            assert_eq!(
+                metric.peak, metric.reserved,
+                "the selection retains all charges made while narrowing its paths"
+            );
+            (Arc::downgrade(memory), Arc::downgrade(paths))
+        });
         if table == "extrinsics" {
             assert!(selection_refs.is_some());
         }

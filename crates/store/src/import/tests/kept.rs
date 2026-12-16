@@ -234,7 +234,7 @@ pub(crate) fn history_with_child_values<const N: usize>(
         &forks,
     ))
     .unwrap();
-    let chain = Request::new(
+    let chain = Request::try_new(
         &document,
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -1155,7 +1155,7 @@ fn served(store: &Arc<Store>) -> Vec<String> {
         let merkle = state.merkle().unwrap();
         assert_eq!(merkle.root(), header.state_root);
         let genesis = store.chain().genesis_hash();
-        let rows = crate::state::kept::HistoryRows::<crate::file::Row>::new(
+        let rows = crate::state::kept::HistoryRows::<crate::file::Row>::try_new(
             &Arc::new(crate::state::kept::Publication::current(store.core())),
             &genesis,
             Some(number),

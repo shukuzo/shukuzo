@@ -603,7 +603,7 @@ fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
                 },
                 FORK + 1..=FORK + 64,
                 crate::store::resume(read).unwrap().committed.map(|head| head.number()),
-                &mut std::sync::Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap())
+                &mut std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(limit).unwrap())
                     .charge(0)
                     .unwrap(),
             )

@@ -1743,7 +1743,7 @@ impl<'file> Pages<'file> {
 
     /// The reader of `region`, a descriptor the checked directory of `identity`'s file holds,
     /// whose file's Keys dictionary starts at `dictionary` when the region binds one.
-    pub(crate) fn from_region(
+    pub(crate) fn open_region(
         file: crate::file::Input<'file>,
         identity: &crate::File,
         region: &crate::pin::CheckedRegion,

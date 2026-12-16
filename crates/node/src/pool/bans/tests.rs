@@ -16,7 +16,7 @@ fn now() -> Instant {
 }
 
 fn new(count: usize, duration: Duration) -> (Bans, Arc<Budget>) {
-    let budget = Arc::new(Budget::new(4 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(4 << 20).unwrap());
     (
         Bans::try_new(
             count,

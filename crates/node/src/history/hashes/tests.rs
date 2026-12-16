@@ -101,7 +101,7 @@ async fn with_peers<T: AsyncFnOnce(&mut Peers<'_>)>(
     headers: &[Header],
     test: T,
 ) -> Vec<(PeerId, ReputationChange)> {
-    let (chain, _) = Request::new(
+    let (chain, _) = Request::try_new(
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),

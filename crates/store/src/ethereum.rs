@@ -398,7 +398,7 @@ mod tests {
         let forks = [fork];
         let store = crate::store::tests::open(path, &forks);
         if store.head().is_none() {
-            let (_, storage) = crate::chain::Request::new(
+            let (_, storage) = crate::chain::Request::try_new(
                 &spec::small(&forks),
                 &runtime::executor(),
                 core::num::NonZeroU32::new(32),

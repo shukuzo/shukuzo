@@ -138,7 +138,7 @@ fn captured_headers_keep_their_original_identity() {
 
 #[test]
 fn captured_bodies_survive_replacement_of_open_rows() {
-    let budget = Arc::new(Budget::new(32 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(32 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let (_directory, store, head) = setup(1);
     let header = head.header().clone();
@@ -326,7 +326,7 @@ fn body_output_admission_refusals_preserve_their_cause() {
     let tree = crate::availability::tree_bytes::<(u32, Vec<Vec<u8>>)>(1).unwrap();
     let container = size_of::<Vec<u8>>();
     let payload = expected[0].len();
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     for native in [false, true] {
         if native {
             crate::close::gap::bodies(&store, number..=number).unwrap();
@@ -501,7 +501,7 @@ fn native_headers_materialize_only_the_requested_candidate() {
         assert!(held.budget().is_none() && held.bytes() >= row.encoded.capacity());
     }
     // A budget without room for the file reader's workspace refuses it before it is allocated.
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let bounded = store.blocks(&head, 1..=4, Some(&budget)).unwrap();
     let published = store.core().published.load_full();
     let held = crate::finality::file_source(

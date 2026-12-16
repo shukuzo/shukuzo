@@ -289,7 +289,8 @@ fn materialize_over(
         children.into_iter().map(|(child, rows)| (Vec::from(child.storage_key()), rows)).collect(),
         sp_storage::StateVersion::V1,
     );
-    let materialized = crate::unfinalized::Materialized::new(&parent_state, unfinalized).unwrap();
+    let materialized =
+        crate::unfinalized::Materialized::try_new(&parent_state, unfinalized).unwrap();
     (crate::state::tests::above(parent_state, &[&materialized]).unwrap(), sdk)
 }
 

@@ -119,7 +119,7 @@ const PRUNING: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("pruning");
 pub(crate) const CHAIN: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("chain");
 pub(crate) const FILES: TableDefinition<'_, (Kind, u32), Record> = TableDefinition::new("files");
 /// Retired catalogue identities, held for the private predecessor or awaiting catalogue deletion.
-pub(crate) const REPLAY_FILES: TableDefinition<'_, (Kind, u32), [u8; blockchain::HASH_LEN]> =
+pub(crate) const REPLAY_FILES: TableDefinition<'_, (Kind, u32), [u8; blockchain::HASH_BYTES]> =
     TableDefinition::new("replay_files");
 /// The store's two heads by [`COMMITTED`] and [`FINALIZED`], each a number and hash: the
 /// finalized head is at or below the committed one, and absent while GRANDPA's fold stands at its
@@ -623,7 +623,7 @@ impl Published {
         key: &(Kind, u32),
         record: &Record,
     ) -> Result<(), StoreError> {
-        let kept = pin::Kept::new(core, key, record.clone())?;
+        let kept = pin::Kept::try_new(core, key, record.clone())?;
         self.catalogue.insert(key.clone(), kept);
         Ok(())
     }
@@ -651,8 +651,8 @@ impl Published {
             generations: Arc::default(),
             authorities: Arc::new(chain.authority_set().with_hasher(hasher)),
             committed: None,
-            merkle: MerkleValues::new(Vec::new())?,
-            drained_merkle: MerkleValues::new(Vec::new())?,
+            merkle: MerkleValues::try_new(Vec::new())?,
+            drained_merkle: MerkleValues::try_new(Vec::new())?,
             held: HeldBlocks::new(
                 &crate::block::Key { number: 0, hash: chain.genesis_hash().0 },
                 None,
@@ -696,14 +696,14 @@ pub(crate) struct Committed {
     /// The tables block reads open from `read`, each opened by the first read that needs it.
     pub blocks: OnceLock<Arc<ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>>,
     pub bodies: OnceLock<Arc<ReadOnlyTable<crate::block::Key, &'static [u8]>>>,
-    pub key_lookup: OnceLock<ReadOnlyTable<[u8; blockchain::HASH_LEN], u32>>,
+    pub key_lookup: OnceLock<ReadOnlyTable<[u8; blockchain::HASH_BYTES], u32>>,
     /// The finalized blocks' numbers `key_lookup` gave this snapshot's reads, at most `NUMBERS`:
     /// the snapshot never changes, so each stays its number for the publication's life.
     pub numbers: Mutex<
-        std::collections::HashMap<[u8; blockchain::HASH_LEN], u32, crate::SeedableRandomState>,
+        std::collections::HashMap<[u8; blockchain::HASH_BYTES], u32, crate::SeedableRandomState>,
     >,
     pub metadata: OnceLock<ReadOnlyTable<u8, u32>>,
-    pub identities: OnceLock<ReadOnlyTable<u32, Option<[u8; blockchain::HASH_LEN]>>>,
+    pub identities: OnceLock<ReadOnlyTable<u32, Option<[u8; blockchain::HASH_BYTES]>>>,
     /// The opening boundary derived from this publication's metadata and files.
     pub history_start: OnceLock<Option<close::HistoryStart>>,
     pub clock: OnceLock<Arc<Clock>>,
@@ -757,7 +757,7 @@ impl Committed {
     ) -> Result<Self, StoreError> {
         let mut charge = import::charge(budget, 0)?;
         let mut facts = self.published.clone();
-        facts.merkle = MerkleValues::new(Vec::new())?;
+        facts.merkle = MerkleValues::try_new(Vec::new())?;
         facts.catalogue = self.published.catalogue.history(entries, blocks);
         charge.grow(facts.catalogue.slice_bytes()?)?;
         let first_range = *blocks.start() / blocks_per_file * blocks_per_file;
@@ -860,7 +860,7 @@ impl Committed {
 
     pub(crate) fn key_lookup(
         &self,
-    ) -> Result<&ReadOnlyTable<[u8; blockchain::HASH_LEN], u32>, StoreError> {
+    ) -> Result<&ReadOnlyTable<[u8; blockchain::HASH_BYTES], u32>, StoreError> {
         opened(&self.key_lookup, || Ok(self.read.open_table(KEY_LOOKUP)?))
     }
 
@@ -886,7 +886,7 @@ impl Committed {
 
     pub(crate) fn identities(
         &self,
-    ) -> Result<&ReadOnlyTable<u32, Option<[u8; blockchain::HASH_LEN]>>, StoreError> {
+    ) -> Result<&ReadOnlyTable<u32, Option<[u8; blockchain::HASH_BYTES]>>, StoreError> {
         opened(&self.identities, || Ok(self.read.open_table(code::history::IDENTITIES)?))
     }
 
@@ -1192,7 +1192,7 @@ fn undrained(published: &Published) -> IndexedRanges {
 }
 
 /// The code identity at the finalized head `number` that `identities` records.
-fn head_code<Identities: ReadableTable<u32, Option<[u8; code::history::HASH_LEN]>>>(
+fn head_code<Identities: ReadableTable<u32, Option<[u8; code::history::HASH_BYTES]>>>(
     identities: &Identities,
     number: u32,
 ) -> Result<HeadCode, StoreError> {
@@ -2129,7 +2129,7 @@ type RawCatalogue = TableDefinition<'static, (Stored<Kind>, u32), RawRecord>;
 
 const RAW_FILES: RawCatalogue = TableDefinition::new("files");
 /// [`REPLAY_FILES`] with its kinds in their stored representation.
-const RAW_REPLAY_FILES: TableDefinition<'_, (Stored<Kind>, u32), [u8; blockchain::HASH_LEN]> =
+const RAW_REPLAY_FILES: TableDefinition<'_, (Stored<Kind>, u32), [u8; blockchain::HASH_BYTES]> =
     TableDefinition::new("replay_files");
 
 /// Borrows writes from the redb tuple and decodes its SCALE range without trusting a typed guard.
@@ -2502,7 +2502,7 @@ pub(crate) fn catalogue_revision<Revisions: ReadableTable<(), u64>>(
 }
 
 /// The heads `rows`, a [`RESUME`] table, records.
-fn heads<Rows: ReadableTable<u8, (u32, [u8; blockchain::HASH_LEN])>>(
+fn heads<Rows: ReadableTable<u8, (u32, [u8; blockchain::HASH_BYTES])>>(
     rows: &Rows,
 ) -> Result<Heads, StoreError> {
     let committed = rows.get(COMMITTED)?.map(|row| row.value());
@@ -2520,7 +2520,7 @@ pub(crate) fn resume(read: &ReadTransaction) -> Result<Heads, StoreError> {
 
 /// Records `head` as [`RESUME`]'s [`COMMITTED`] row.
 fn record_committed(
-    rows: &mut Table<'_, u8, (u32, [u8; blockchain::HASH_LEN])>,
+    rows: &mut Table<'_, u8, (u32, [u8; blockchain::HASH_BYTES])>,
     head: &CommittedHead,
 ) -> Result<(), StoreError> {
     let _ = rows.insert(COMMITTED, (head.number, head.hash.0))?;
@@ -2529,7 +2529,7 @@ fn record_committed(
 
 /// Records `head` as [`RESUME`]'s [`FINALIZED`] row.
 pub(crate) fn record_finalized(
-    rows: &mut Table<'_, u8, (u32, [u8; blockchain::HASH_LEN])>,
+    rows: &mut Table<'_, u8, (u32, [u8; blockchain::HASH_BYTES])>,
     head: &FinalHead,
 ) -> Result<(), StoreError> {
     let _ = rows.insert(FINALIZED, (head.number, head.hash.0))?;
@@ -2943,7 +2943,7 @@ fn unread_row<Error>(unread: &mut Option<Error>, error: Error) -> StoreError {
 struct StateTables<'tables, 'write> {
     blocks: &'tables mut Table<'write, crate::block::Key, crate::block::Row<'static>>,
     bodies: &'tables mut Table<'write, crate::block::Key, &'static [u8]>,
-    resume: &'tables mut Table<'write, u8, (u32, [u8; blockchain::HASH_LEN])>,
+    resume: &'tables mut Table<'write, u8, (u32, [u8; blockchain::HASH_BYTES])>,
     metadata: &'tables mut Table<'write, u8, u32>,
 }
 
@@ -3583,7 +3583,7 @@ impl Store {
         next.merkle = proven.values().clone();
         let at = crate::block::Key { number, hash: hash.0 };
         next.held = HeldBlocks::new(&at, None);
-        next.view = Arc::new(view::View::new(&self.core.state)?);
+        next.view = Arc::new(view::View::try_new(&self.core.state)?);
         next.generations = Arc::default();
         let (tries, merkle) = crate::state::tries::drained(
             head,
@@ -3861,7 +3861,7 @@ impl Store {
             }
             None => shukuzo_core::merkle::EMPTY_TRIE_ROOT,
         };
-        BlockTrie::new(
+        BlockTrie::try_new(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: Arc::clone(published),
@@ -3906,7 +3906,7 @@ impl Store {
             } else {
                 None
             };
-        BlockTrie::new(
+        BlockTrie::try_new(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: Arc::clone(published),
@@ -4336,7 +4336,7 @@ impl Store {
         let lock = Arc::new(lock);
         let db = Arc::new(db);
         let state = Arc::new(state);
-        let view = Arc::new(view::View::new(&state)?);
+        let view = Arc::new(view::View::try_new(&state)?);
         let publications = Arc::new(AtomicU64::new(0));
         let opened = Committed::try_new(
             Published::empty(read, chain, view, hasher)?,
@@ -4454,10 +4454,10 @@ impl Store {
             for (role, group) in shared {
                 let FileRows { file, range, keys, mut writes } = group;
                 writes.sort_unstable();
-                let writes = file::LogicalWrites::new(writes)?;
+                let writes = file::LogicalWrites::try_new(writes)?;
                 let record = Arc::new(Record { file, range, crc: role.crc, writes });
                 for key in keys {
-                    let kept = pin::Kept::new(&self.core, &key, Arc::clone(&record))?;
+                    let kept = pin::Kept::try_new(&self.core, &key, Arc::clone(&record))?;
                     rows.push((key, kept));
                 }
             }
@@ -4676,7 +4676,7 @@ impl Store {
         let hash = finalized.hash();
         let mut head = next.clone();
         head.committed = Some(CommittedHead::new(number, &hash));
-        BlockTrie::new(
+        BlockTrie::try_new(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: self.core.executing(head)?,
@@ -5341,7 +5341,7 @@ impl Store {
                 .open_table(view::APPLIED)?
                 .insert((), (header.number, finalized.hash().0))?;
             let _ = write.open_table(DRAINED)?.insert((), (header.number, 0))?;
-            let proven = Proven::new(
+            let proven = Proven::try_new(
                 merkle,
                 finalized.clone(),
                 shukuzo_core::memory::Charge::default(),
@@ -5429,11 +5429,11 @@ impl Store {
             .range((
                 Bound::Excluded(crate::block::Key {
                     number: drained,
-                    hash: [u8::MAX; blockchain::HASH_LEN],
+                    hash: [u8::MAX; blockchain::HASH_BYTES],
                 }),
                 Bound::Included(crate::block::Key {
                     number: committed,
-                    hash: [u8::MAX; blockchain::HASH_LEN],
+                    hash: [u8::MAX; blockchain::HASH_BYTES],
                 }),
             ))?
             .map(|row| self.changed_row(blocks, published, committed, row));
@@ -5518,7 +5518,7 @@ impl Store {
         // describe, so it derives none of them again.
         let base = self.core.executing(base)?;
         // reason: deriving roots runs no call, so recovery selects no code.
-        BlockTrie::new(
+        BlockTrie::try_new(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: Arc::clone(&base),
@@ -5603,14 +5603,14 @@ impl Store {
     fn opening(&self, first: &(H256, u32)) -> Result<AuthoritySet, StoreError> {
         let forks = self.chain().extension().hard_forks();
         match forks.iter().position(|fork| fork.block == *first) {
-            Some(at) => {
-                Ok(AuthoritySet::new(forks.get(at..).expect("a found fork lies within the forks"))?
-                    .with_hasher(*self.hasher()))
-            }
+            Some(at) => Ok(AuthoritySet::try_new(
+                forks.get(at..).expect("a found fork lies within the forks"),
+            )?
+            .with_hasher(*self.hasher())),
             None if self.chain().first_hard_fork().1 == 0 => {
                 // SDK proofs without a later checkpoint begin with the first enactment, or the
                 // target, rather than repeating the genesis request's root.
-                let mut authorities = AuthoritySet::new(forks)?.with_hasher(*self.hasher());
+                let mut authorities = AuthoritySet::try_new(forks)?.with_hasher(*self.hasher());
                 let _ = authorities.advance(slice::from_ref(self.chain().genesis()), None)?;
                 Ok(authorities)
             }

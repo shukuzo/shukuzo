@@ -40,7 +40,7 @@ fn runtimes() -> ([Vec<u8>; 2], [[u8; 32]; 2], Vec<u8>) {
     ];
     let identities = codes
         .clone()
-        .map(|code| Code::new(&code, &executor).unwrap().metadata().unwrap().identity());
+        .map(|code| Code::try_new(&code, &executor).unwrap().metadata().unwrap().identity());
     (
         codes,
         identities,

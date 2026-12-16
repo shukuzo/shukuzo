@@ -40,7 +40,7 @@ const _: () = assert!(
 );
 
 impl Prepared {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         statement: &Statement,
         entry: Entry,
         occurrence: Occurrence,
@@ -209,7 +209,7 @@ impl PostingCursor {
         loop {
             if let Some(active) = &mut self.current {
                 let next = active.cursor.advance(&self.prepared.index, &self.scan);
-                record_read_bytes(
+                record_bytes_fetched(
                     self.control.as_deref(),
                     &mut self.counted_bytes,
                     active.cursor.read_bytes(),
@@ -255,7 +255,7 @@ impl PostingCursor {
             )
             .map_err(error::external("lookup"))?;
         self.counted_bytes = 0;
-        record_read_bytes(self.control.as_deref(), &mut self.counted_bytes, cursor.read_bytes());
+        record_bytes_fetched(self.control.as_deref(), &mut self.counted_bytes, cursor.read_bytes());
         self.current = Some(PostingSeek { cursor, seek, names: None, previous: None });
         Ok(())
     }
@@ -413,10 +413,10 @@ impl<T: Ord> GroupedCursor<T> {
             .cursor_in(prepared.occurrence, window.clone(), prefix, usize::MAX, &scan)
             .map_err(error::external("lookup"))?;
         let mut counted_bytes = 0;
-        record_read_bytes(self.control.as_deref(), &mut counted_bytes, cursor.read_bytes());
+        record_bytes_fetched(self.control.as_deref(), &mut counted_bytes, cursor.read_bytes());
         // Bound: each pass consumes one posting row from the finite piece cursor.
         while let Some(found) = cursor.advance(&prepared.index, &scan) {
-            record_read_bytes(self.control.as_deref(), &mut counted_bytes, cursor.read_bytes());
+            record_bytes_fetched(self.control.as_deref(), &mut counted_bytes, cursor.read_bytes());
             let (row, _reserved) = found.map_err(error::external("lookup"))?;
             if !window.contains(&row.block) {
                 continue;
@@ -430,7 +430,7 @@ impl<T: Ord> GroupedCursor<T> {
             }
             self.push_item(item, max_rows)?;
         }
-        record_read_bytes(self.control.as_deref(), &mut counted_bytes, cursor.read_bytes());
+        record_bytes_fetched(self.control.as_deref(), &mut counted_bytes, cursor.read_bytes());
         self.finish_piece(&piece_blocks, &window, split, max_rows);
         Ok(true)
     }
@@ -508,11 +508,11 @@ enum PieceSplit {
     Narrowed,
 }
 
-fn record_read_bytes(control: Option<&StatementControl>, counted: &mut u64, total: u64) {
+fn record_bytes_fetched(control: Option<&StatementControl>, counted: &mut u64, total: u64) {
     let delta = total.saturating_sub(*counted);
     *counted = total;
     if let Some(control) = control {
-        control.add_bytes(delta);
+        control.add_bytes_fetched(delta);
     }
 }
 

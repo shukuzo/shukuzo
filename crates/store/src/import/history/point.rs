@@ -4125,7 +4125,7 @@ pub(crate) mod tests {
     /// Commits the flat rows `write` holds to the state database and gives `published` its view.
     fn commit_rows(store: &crate::Store, write: redb::WriteTransaction, published: &mut Published) {
         crate::sync::commit(write, &store.core().state_writes).unwrap();
-        published.view = Arc::new(crate::store::view::View::new(&store.core().state).unwrap());
+        published.view = Arc::new(crate::store::view::View::try_new(&store.core().state).unwrap());
     }
 
     fn commit_files(store: &crate::Store, write: redb::WriteTransaction, published: Published) {
@@ -5387,7 +5387,7 @@ pub(crate) mod tests {
             }
             drop(committed);
             let budget = Arc::new(
-                shukuzo_core::memory::Budget::new(held + decoding + FAN_IN_BATCH).unwrap(),
+                shukuzo_core::memory::Budget::try_new(held + decoding + FAN_IN_BATCH).unwrap(),
             );
             let mut cursor = Rows::<file::Row>::new(
                 Arc::clone(store.core()),

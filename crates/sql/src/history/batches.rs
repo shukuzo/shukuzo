@@ -59,7 +59,7 @@ impl Projection {
                 kind: Storage::Changes(entry) | Storage::Snapshot(entry),
                 view: _,
                 blocks: _,
-                _allocation: _,
+                allocation: _,
             } => {
                 let excluded = self.scan.as_ref().is_some_and(|scan| scan.exclude_empty);
                 (entry, if excluded { Emptiness::Excluded } else { Emptiness::Kept }, None)
@@ -74,7 +74,7 @@ impl Projection {
                 prefix: _,
                 exact: _,
                 provenance: _,
-                _inputs: _,
+                inputs: _,
             } => (entry, Emptiness::Kept, Some(*block)),
             Read::Indexed { postings: _, bodies: _, blocks: _ } => {
                 unreachable!("indexed rows decode as raw bodies")
@@ -87,7 +87,7 @@ impl Projection {
             decode::Decoding {
                 value_literal: self.scan.as_ref().and_then(|scan| scan.value_literal.as_deref()),
                 active: &mut self.active,
-                paths: self.source.selection.as_ref().map(|selection| selection.paths.as_ref()),
+                paths: self.source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
                 fields: &self.source.schema,
                 decoded: self.output.split(0),
                 batch_size: bound,
@@ -154,7 +154,7 @@ impl Projection {
             kind: Storage::Changes(entry) | Storage::Snapshot(entry),
             view: _,
             blocks: _,
-            _allocation: _,
+            allocation: _,
         } = &input.read
         else {
             unreachable!("file rows read files")
@@ -171,7 +171,7 @@ impl Projection {
                 decode::Decoding {
                     value_literal: scan.and_then(|scan| scan.value_literal.as_deref()),
                     active,
-                    paths: source.selection.as_ref().map(|selection| selection.paths.as_ref()),
+                    paths: source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
                     fields: &source.schema,
                     decoded: admit.split(0),
                     batch_size: bound,
@@ -209,7 +209,7 @@ impl Projection {
         let mut decoding = decode::Decoding {
             value_literal: None,
             active,
-            paths: source.selection.as_ref().map(|selection| selection.paths.as_ref()),
+            paths: source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
             fields: &source.schema,
             decoded: admit.split(0),
             batch_size: bound,

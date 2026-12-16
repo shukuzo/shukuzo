@@ -1,3 +1,5 @@
+//! The Arrow Flight SQL service over a store.
+
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Poll;
@@ -1430,7 +1432,7 @@ fn terminal(cost: &Cost) -> FlightData {
         .with_app_metadata(metadata)
 }
 
-/// Reads the terminal SQL message's JSON array of blocks read, bytes read and peak bytes held.
+/// Reads the terminal SQL message's JSON array of blocks read, bytes fetched and peak bytes held.
 pub fn cost_line(metadata: &[u8]) -> Result<String, FlightError> {
     let (blocks, bytes, peak) = serde_json::from_slice(metadata)
         .map_err(|error| FlightError::protocol(format!("invalid statement cost: {error}")))?;

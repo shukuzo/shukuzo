@@ -104,7 +104,7 @@ pub(crate) struct Events {
 }
 
 impl Events {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         storage: &Resolved,
         domains: &[(usize, &declared::Domain, &Arc<TypeDomain>)],
         admit: &mut Charge,

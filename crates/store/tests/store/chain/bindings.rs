@@ -131,7 +131,7 @@ fn event_entry_selected_by_shape() {
         "1465b45cc42bd7347a5d792092abfff3fbea88d0624679534a0dc3abe8c37175",
     ] {
         let bytes = shukuzo_test_utils::vectors::protected(format!("runtime/{name}.blob"));
-        let metadata = Code::new(&bytes, &executor).unwrap().metadata().unwrap();
+        let metadata = Code::try_new(&bytes, &executor).unwrap().metadata().unwrap();
         assert_eq!(
             metadata.resolution().as_ref().unwrap().event().as_ref(),
             Some(&expected),

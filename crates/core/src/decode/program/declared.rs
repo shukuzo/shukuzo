@@ -771,8 +771,10 @@ impl Compiler<Target<'_>> {
         let Skip::Walk(walk) = pass else { unreachable!("variant walk") };
         let tag = match tag {
             Some(target) => {
-                let names =
-                    Tags::new(choices.map(|choice| choice.name()), &mut self.schema.allocation)?;
+                let names = Tags::try_new(
+                    choices.map(|choice| choice.name()),
+                    &mut self.schema.allocation,
+                )?;
                 Some(Tag { node: target, names })
             }
             None => None,

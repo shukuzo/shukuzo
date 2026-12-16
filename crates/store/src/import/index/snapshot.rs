@@ -373,7 +373,7 @@ pub(crate) struct RunBuilder {
 
 impl RunBuilder {
     /// A builder that spills to the store's pending directory past `BATCH_BYTES`.
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         store: &Store,
         point: u32,
         budget: Option<&Arc<Budget>>,
@@ -646,12 +646,12 @@ pub(crate) mod tests {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
         let lease = {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
         ordered.scratch.as_mut().unwrap().fan_in = 1;
         let term = |value: u8| (vec![value], Entry::Extrinsics, vec![0_u8]).encode();
         let row = |value, block, present: bool| {
@@ -685,12 +685,12 @@ pub(crate) mod tests {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
         let lease = {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
         ordered.scratch.as_mut().unwrap().fan_in = 2;
         assert_eq!(ordered.charge.bytes(), 0);
         for batch in 0..batches {
@@ -726,13 +726,14 @@ pub(crate) mod tests {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
         for fan_in in [1, 2] {
             let lease = {
                 let _files = store.core().files.read();
                 store.core().lease(0)
             };
-            let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+            let mut ordered =
+                RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
             ordered.scratch.as_mut().unwrap().fan_in = fan_in;
             for (batch, present) in [true, false, true, false].into_iter().enumerate() {
                 let expected = raw::storage(
@@ -761,7 +762,7 @@ pub(crate) mod tests {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
         let row = |present: bool| {
             raw::storage(
                 b"term",
@@ -805,7 +806,7 @@ pub(crate) mod tests {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
         ceiling.store(ordered.charge.bytes(), atomic::Ordering::Relaxed);
         assert!(ordered.push(key(&[1], 11)).is_err());
 
@@ -828,12 +829,12 @@ pub(crate) mod tests {
         assert!(result.is_err());
         assert_eq!(refused_bytes, boundary_bytes, "run name/path allocated before admission");
 
-        let normal = Arc::new(Budget::new(32 << 20).unwrap());
+        let normal = Arc::new(Budget::try_new(32 << 20).unwrap());
         let lease = {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::new(&store, 11, Some(&normal), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::try_new(&store, 11, Some(&normal), Arc::new(lease)).unwrap();
         ordered.batch(&[key(&[1], 11)]).unwrap();
         let buffer = Arc::new(
             Budget::with_reservation(32 << 20, |used| {

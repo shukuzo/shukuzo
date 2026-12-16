@@ -50,7 +50,7 @@ fn merkle_values_refuse_other_commitment_routes() {
         Key::Prefix(child_prefix),
     ] {
         assert!(matches!(
-            MerkleValues::new(vec![Row {
+            MerkleValues::try_new(vec![Row {
                 entry: key.clone(),
                 value: StorageBytes::inline(vec![1]),
             }]),

@@ -367,7 +367,7 @@ fn code_substitutes(
         if !numbers.insert(number) {
             return Err(StoreError::DuplicateCodeSubstitute { block: number });
         }
-        let substitute = Code::new(&bytes, executor)?;
+        let substitute = Code::try_new(&bytes, executor)?;
         let version = substitute.version().spec_version;
         if substitutes.insert(version, (number, Arc::new(substitute))).is_some() {
             return Err(StoreError::DuplicateSpecVersion { version });
@@ -496,7 +496,7 @@ impl Request {
     /// Parses a raw chain spec document and returns the request with its genesis storage. The
     /// inputs `stored` that a store of this genesis keeps supply the genesis authorities, which
     /// the genesis code answers otherwise.
-    pub fn new(
+    pub fn try_new(
         document: &[u8],
         executor: &Executor,
         blocks_per_file: Option<NonZeroU32>,
@@ -522,7 +522,7 @@ impl Request {
         let Some(code_bytes) = storage.top.get(sp_storage::well_known_keys::CODE) else {
             return Err(StoreError::MissingCodeEntry { block: 0 });
         };
-        let code = Code::new(code_bytes, executor)?;
+        let code = Code::try_new(code_bytes, executor)?;
         let substitutes = code_substitutes(spec.code_substitutes, executor)?;
         let (genesis, ethereum) = genesis_header(&mut storage, &code);
         let genesis_hash = genesis.hash();

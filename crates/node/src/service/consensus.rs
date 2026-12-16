@@ -54,7 +54,7 @@ pub struct Consensus {
 
 impl Consensus {
     /// Restores the engines' live state from the store's best block.
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         store: Arc<Store>,
         engines: Engines,
         grandpa: GrandpaBlockImport,

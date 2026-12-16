@@ -778,7 +778,7 @@ impl AuthoritySet {
     /// The authority state at the first of `hard_forks`, at genesis or at the trusted checkpoint,
     /// with each later hard fork to adopt. Each hard fork names the authority set that finalized
     /// its block; a change the block schedules is enacted from it as from any other header.
-    pub(crate) fn new(hard_forks: &[AuthoritySetHardFork]) -> Result<Self, StoreError> {
+    pub(crate) fn try_new(hard_forks: &[AuthoritySetHardFork]) -> Result<Self, StoreError> {
         Self::with_checkpoint(hard_forks, None)
     }
 
@@ -1457,7 +1457,7 @@ impl AuthoritySet {
 /// and those it holds, as their import order records them.
 struct Kept<'write> {
     head: u32,
-    numbers: redb::Table<'write, [u8; crate::store::blockchain::HASH_LEN], u32>,
+    numbers: redb::Table<'write, [u8; crate::store::blockchain::HASH_BYTES], u32>,
     order: redb::Table<'write, crate::block::Key, u64>,
 }
 
@@ -1558,7 +1558,7 @@ impl<'bytes> WarpSyncProof<'bytes> {
     const ESCAPE: &[u8] = &[0xFF, 0xFF];
 
     /// Starts walking a nonempty encoded proof, rejecting an invalid fragment-count prefix.
-    pub fn new(mut bytes: &'bytes [u8]) -> Result<Self, parity_scale_codec::Error> {
+    pub fn try_new(mut bytes: &'bytes [u8]) -> Result<Self, parity_scale_codec::Error> {
         let remaining = Compact::<u32>::decode(&mut bytes)?.0;
         if remaining == 0 {
             return Err(parity_scale_codec::Error::from("empty warp proof"));

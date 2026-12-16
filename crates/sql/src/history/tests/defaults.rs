@@ -533,7 +533,7 @@ async fn digest_columns_use_the_pool_before_conversion() {
         crate::storage::Declared::read(&store.read_view(), &name, 4095, Default::default())
             .unwrap();
     let (_, own) = history.point(&name, 4095, &mut Default::default()).unwrap();
-    let pool = Arc::new(shukuzo_core::memory::Budget::new(64 << 10).unwrap());
+    let pool = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 10).unwrap());
     let mut charge = pool.charge(0).unwrap();
     let result = crate::storage::KeyPart::bind(
         &own,
@@ -591,7 +591,7 @@ async fn binary_views_reserve_the_fixed_bytes_they_copy() {
         arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::repeat_n([1_u8; 32], 8192))
             .unwrap();
     let bind = |array: ArrayRef, limit| {
-        let pool = Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap());
+        let pool = Arc::new(shukuzo_core::memory::Budget::try_new(limit).unwrap());
         let mut charge = pool.charge(0).unwrap();
         let result = crate::storage::KeyPart::bind(
             &own,

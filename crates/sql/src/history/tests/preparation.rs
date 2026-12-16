@@ -163,7 +163,7 @@ async fn prepared_tables_end_with_statement() {
     let path = directory.path().join(predecessor.name());
     drop(store);
     let store = tests::reopen(directory.path(), &document);
-    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
     let (plan, statement) = session
         .prepare(
             "SELECT block, value FROM changes.Measure.Left WHERE block >= 4094 ORDER BY block",

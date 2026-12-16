@@ -118,9 +118,13 @@ fn build<F: Fn(u32) -> Vec<u8>>(
     let document =
         serde_json::to_vec(&spec::document("generated", initial.clone(), &forks)).unwrap();
     let executor = shukuzo_test_support::runtime::executor();
-    let (chain, _) =
-        Request::new(&document, &executor, Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()), None)
-            .unwrap();
+    let (chain, _) = Request::try_new(
+        &document,
+        &executor,
+        Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
+        None,
+    )
+    .unwrap();
     let (directory, store) = small::open(chain);
     let mut authorities = store.authority_set();
     let mut finalized = headers

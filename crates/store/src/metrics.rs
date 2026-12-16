@@ -640,7 +640,7 @@ mod tests {
     fn execution_time_counts_only_trusted_state_lifetimes() {
         let directory = tempfile::tempdir().unwrap();
         let registry = Registry::new();
-        let (chain, storage) = crate::chain::Request::new(
+        let (chain, storage) = crate::chain::Request::try_new(
             &shukuzo_test_support::spec::small(&[shukuzo_test_support::spec::small_genesis()]),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),

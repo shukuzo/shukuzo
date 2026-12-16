@@ -49,7 +49,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
             )
             .unwrap(),
     );
-    let budget = Arc::new(Budget::new(1 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(1 << 20).unwrap());
     let before = (finalization::snapshot(&store), finalization::snapshot(&foreign));
     let published = (store.core().published.load_full(), foreign.core().published.load_full());
     for (capture, entry) in
@@ -144,7 +144,7 @@ fn captured(first: u32, count: u32) -> Captured {
     let head = store.finalized(None).unwrap().unwrap();
     let blocks = first..=first + count - 1;
     let entry = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let history = Arc::new(
         store
             .history(
@@ -266,7 +266,7 @@ fn prepared_prefix_rows_refuse_limits_admission_and_cancellation_without_truncat
     assert_eq!(rows.next().unwrap().unwrap_err().kind(), crate::ErrorKind::Exhausted);
     drop(rows);
     let error = index
-        .rows(&[1, 2], 4, &mut Arc::new(Budget::new(1).unwrap()).charge(0).unwrap(), &|| true)
+        .rows(&[1, 2], 4, &mut Arc::new(Budget::try_new(1).unwrap()).charge(0).unwrap(), &|| true)
         .err()
         .unwrap();
     assert_eq!(error.kind(), crate::ErrorKind::Exhausted, "{error}");
@@ -402,7 +402,7 @@ fn native_prepared(
     let record = crate::file::tests::record(&store, file, &file_kind, 2);
     let kept = {
         let _files = store.core().files.read();
-        crate::pin::Kept::new(store.core(), &(file_kind.clone(), 2), record).unwrap()
+        crate::pin::Kept::try_new(store.core(), &(file_kind.clone(), 2), record).unwrap()
     };
     index.catalogue = crate::store::Catalogue::new_sync();
     index.catalogue.insert((file_kind, 2), kept);

@@ -302,10 +302,10 @@ fn both_indices_are_tested_before_reading_a_payload() {
     assert_eq!(no_labels.column(2).as_binary_view().iter().collect::<Vec<_>>(), [Some(&[][..])]);
     let selection = Selection::new(field("n", DataType::UInt16));
     let program =
-        SelectedArm::new(&outer, OuterEnum::Call, "First", "Value", &selection, &mut charge)
+        SelectedArm::try_new(&outer, OuterEnum::Call, "First", "Value", &selection, &mut charge)
             .unwrap();
     assert!(matches!(
-        SelectedArm::new(&outer, OuterEnum::Call, "Byte", "Value", &selection, &mut charge),
+        SelectedArm::try_new(&outer, OuterEnum::Call, "Byte", "Value", &selection, &mut charge),
         Err(AlignmentError::UnknownDeclaration)
     ));
     let other = Program::declared(
@@ -359,7 +359,7 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
     let outer = calls(Tree::Option(Box::new(Tree::Primitive(TypeDefPrimitive::U8))));
     let selection = Selection::new(field("n", DataType::UInt16));
     let first =
-        SelectedArm::new(&outer, OuterEnum::Call, "First", "Value", &selection, &mut charge)
+        SelectedArm::try_new(&outer, OuterEnum::Call, "First", "Value", &selection, &mut charge)
             .unwrap();
     for row in [&[2][..], &[2, 9]] {
         let rows = first.decoder(2, &mut charge).unwrap();
@@ -377,9 +377,10 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
         }
     }
 
-    let some = SelectedArm::new(&outer, OuterEnum::Call, "Second", "Some", &selection, &mut charge)
-        .unwrap();
-    let none = SelectedArm::new(
+    let some =
+        SelectedArm::try_new(&outer, OuterEnum::Call, "Second", "Some", &selection, &mut charge)
+            .unwrap();
+    let none = SelectedArm::try_new(
         &outer,
         OuterEnum::Call,
         "Second",

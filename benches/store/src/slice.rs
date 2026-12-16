@@ -56,7 +56,7 @@ pub(crate) struct Followed {
 pub(crate) fn deep() -> Slice {
     let slice = slice::slice();
     let executor = shukuzo_test_support::runtime::executor();
-    let code = shukuzo_store::runtime::Code::new(
+    let code = shukuzo_store::runtime::Code::try_new(
         &slice.state[&None][sp_storage::well_known_keys::CODE],
         &executor,
     )
@@ -71,7 +71,7 @@ pub(crate) fn bootstrapped(slice: &Slice) -> (Bootstrapped, Vec<Block>) {
 
 pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrapped, Vec<Block>) {
     let executor = shukuzo_test_support::runtime::executor();
-    let code = shukuzo_store::runtime::Code::new(
+    let code = shukuzo_store::runtime::Code::try_new(
         &slice.state[&None][sp_storage::well_known_keys::CODE],
         &executor,
     )
@@ -80,7 +80,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
     let state_version = version.state_version();
     let document =
         slice.document(&shukuzo_test_utils::vectors::protected("chain/finney/source.json"));
-    let chain = Request::new(&document, &executor, NonZeroU32::new(64), None);
+    let chain = Request::try_new(&document, &executor, NonZeroU32::new(64), None);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(
         directory.path(),

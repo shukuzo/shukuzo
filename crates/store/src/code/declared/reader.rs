@@ -720,7 +720,7 @@ impl<'read> Point<'read> {
         } else {
             None
         };
-        let signer = Signer::new(&envelope.root, selected.as_ref(), charge)
+        let signer = Signer::try_new(&envelope.root, selected.as_ref(), charge)
             .map_err(crate::import::index::extract::alignment_error)?;
         charge.grow(history::arc_bytes::<Signer>())?;
         Ok(Some(Arc::new(signer)))

@@ -172,7 +172,7 @@ async fn needs_its_sources() {
         ) > 0
     );
     let store = tests::reopen(directory.path(), &document);
-    let mut session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
+    let mut session = Session::try_new(&Head::new(store), head, 64 << 20).unwrap();
     let keys = tests::rows(&mut session, &format!("SELECT * FROM {QUERY}")).await;
     assert_eq!(keys.num_rows(), 2);
     let error = session.prepare(
@@ -446,7 +446,7 @@ async fn layout<R: TypeInfo + Encode + 'static>(
 
     let entry = Entry::Index(path(AccountId32::type_info()));
     let head = store.finalized(None).unwrap().unwrap();
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let request = shukuzo_store::import::Requested {
         entries: BTreeSet::from([entry.clone()]),
         blocks: 4094..=4094,
@@ -565,7 +565,7 @@ async fn indexed_events_read_the_certified_pinned_source() {
         drop(session);
         drop(store);
         let store = tests::reopen(directory.path(), &document);
-        let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+        let session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
         core::assert_matches!(
             store.changes(&snapshot, 4093).and_then(|input| {
@@ -648,7 +648,7 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
 
     let statement = events_statement(&session);
     let reader = crate::events::Reader::open(&statement, 4093..=4095, "events").unwrap();
-    let budget = Arc::new(Budget::new(256 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(256 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     for (block, records) in (4093..).zip(&values) {
         let mut walk = Vec::new();
@@ -722,7 +722,7 @@ async fn a_posted_event_needs_a_stored_value() {
         let session = tests::session(&store, 64 << 20).await;
         let statement = events_statement(&session);
         let reader = crate::events::Reader::open(&statement, 4093..=4095, "events").unwrap();
-        let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
+        let mut charge = Arc::new(Budget::try_new(64 << 20).unwrap()).charge(0).unwrap();
         let mut walk = Vec::new();
         records_with(&reader, 4094, None, &mut charge, |records, _| records.walk(read(&mut walk)))
             .unwrap();
@@ -768,7 +768,7 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
     let session = tests::session(&store, 64 << 20).await;
     let statement = events_statement(&session);
     let reader = crate::events::Reader::open(&statement, 4093..=4094, "events").unwrap();
-    let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
+    let mut charge = Arc::new(Budget::try_new(64 << 20).unwrap()).charge(0).unwrap();
     let mut walk = Vec::new();
     records_with(&reader, 4093, None, &mut charge, |records, _| records.walk(read(&mut walk)))
         .unwrap();
@@ -906,7 +906,7 @@ async fn due_snapshot_merges_previous_and_changes() {
     let head = store.authority_set().head().unwrap().clone();
     drop(store);
     let store = tests::reopen(directory.path(), &document);
-    let mut session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
+    let mut session = Session::try_new(&Head::new(store), head, 64 << 20).unwrap();
     let rows = tests::rows(
         &mut session,
         &format!(
@@ -1006,7 +1006,7 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
         let (_directory, store) = world();
 
         let head = store.finalized(None).unwrap().unwrap();
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
         let capture = |blocks| {
             store
                 .history(
@@ -1188,18 +1188,18 @@ fn posting_suffix_borrows_and_checks_its_complete_term() {
         let prefix = vec![3_u8; size].encode();
         let mut term = prefix.clone();
         (&entry, &key).encode_to(&mut term);
-        let row = file::Row::new(&term, 0, &[], usize::MAX).unwrap();
+        let row = file::Row::try_new(&term, 0, &[], usize::MAX).unwrap();
         let (source, suffix) = crate::lookup::source(&row, &prefix).unwrap();
         assert_eq!(source, entry);
         assert_eq!(suffix, key);
         assert!(row.key().as_ptr_range().start <= suffix.as_ptr());
         assert!(suffix.as_ptr() <= row.key().as_ptr_range().end);
         for cut in [0, term.len() / 2, term.len() - 1] {
-            let short = file::Row::new(&term[..cut], 0, &[], usize::MAX).unwrap();
+            let short = file::Row::try_new(&term[..cut], 0, &[], usize::MAX).unwrap();
             let _ = crate::lookup::source(&short, &prefix).unwrap_err();
         }
         term.push(0);
-        let extra = file::Row::new(&term, 0, &[], usize::MAX).unwrap();
+        let extra = file::Row::try_new(&term, 0, &[], usize::MAX).unwrap();
         let _ = crate::lookup::source(&extra, &prefix).unwrap_err();
     }
 }
@@ -1351,6 +1351,9 @@ async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
     assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0, 0]);
+    assert_eq!(store.files(Some(&[Entry::Extrinsics]), 4094, 4096).unwrap(), []);
+    assert_eq!(session.control().blocks_read(), 2);
+    assert_eq!(session.control().bytes_fetched(), file::Reads::default().requested_bytes);
     let pallets = rows.column(2).as_string_view();
     assert!(pallets.iter().all(|pallet| pallet == Some("Ledger")));
 }

@@ -302,7 +302,7 @@ fn reopened(directory: &std::path::Path) -> Arc<shukuzo_store::Store> {
                 .expect("the stop closed both databases, so the next open needs no repair"),
         );
     }
-    let (chain, _) = shukuzo_store::chain::Request::new(
+    let (chain, _) = shukuzo_store::chain::Request::try_new(
         &spec::small(&[spec::small_genesis(), spec::fork(1, (next.hash(), 1))]),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),

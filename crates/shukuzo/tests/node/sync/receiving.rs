@@ -675,7 +675,7 @@ fn restart_never_sends_a_third_identical_state_request() {
         let mut served = BTreeSet::new();
         for attempt in 0..3 {
             let (_stop, mut stopped) = tokio::sync::watch::channel(false);
-            let pool = Pool::new(&store, store.chain().genesis().clone(), 1 << 20).unwrap();
+            let pool = Pool::try_new(&store, store.chain().genesis().clone(), 1 << 20).unwrap();
             let mut reception = Reception::new(pool);
             let requests = Arc::new(
                 Requests::open(Arc::clone(&store), service::STATE_REQUEST_CACHE_BYTES).unwrap(),

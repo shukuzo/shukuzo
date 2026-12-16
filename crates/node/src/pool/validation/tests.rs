@@ -254,7 +254,7 @@ impl Node {
         spawn: Arc<dyn SpawnNamed>,
         limits: Limits,
     ) -> Result<(service::TransactionPool, Worker), crate::pool::PoolError> {
-        service::TransactionPool::new(
+        service::TransactionPool::try_new(
             Arc::clone(&self.partial.parts.client),
             Arc::clone(&self.partial.parts.backend),
             spawn,

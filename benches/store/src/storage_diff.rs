@@ -21,7 +21,7 @@ pub(crate) fn run() {
     let directory = shukuzo_test_utils::directory::scratch();
     let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) =
-        Request::new(&slice::document(), &executor, NonZeroU32::new(32), None).unwrap();
+        Request::try_new(&slice::document(), &executor, NonZeroU32::new(32), None).unwrap();
     let store = Store::open(
         directory.path(),
         chain,
@@ -40,11 +40,12 @@ pub(crate) fn run() {
     let (first, justification) = &slice.first;
     let finalized =
         authorities.advance(core::slice::from_ref(first), Some(justification)).unwrap().unwrap();
-    let threshold = Code::new(&slice.state[&None][sp_storage::well_known_keys::CODE], &executor)
-        .unwrap()
-        .version()
-        .state_version()
-        .state_value_threshold();
+    let threshold =
+        Code::try_new(&slice.state[&None][sp_storage::well_known_keys::CODE], &executor)
+            .unwrap()
+            .version()
+            .state_version()
+            .state_value_threshold();
     let rows = slice.state.iter().flat_map(|(child, trie)| {
         trie.iter().map(move |(key, value)| {
             let hashed = threshold.is_some_and(|threshold| value.len() >= threshold as usize);

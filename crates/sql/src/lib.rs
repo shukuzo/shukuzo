@@ -17,7 +17,7 @@
 //! let executor = shukuzo_test_support::runtime::executor();
 //! let files = NonZeroU32::new(32);
 //! let (genesis, storage) =
-//!     Request::new(&spec::small(&[spec::small_genesis()]), &executor, files, None)?;
+//!     Request::try_new(&spec::small(&[spec::small_genesis()]), &executor, files, None)?;
 //! let header = Header {
 //!     number: 100,
 //!     parent_hash: Default::default(),
@@ -26,7 +26,7 @@
 //!     digest: Default::default(),
 //! };
 //! let forks = [spec::fork(0, (header.hash(), header.number))];
-//! let (chain, _) = Request::new(&spec::small(&forks), &executor, files, None)?;
+//! let (chain, _) = Request::try_new(&spec::small(&forks), &executor, files, None)?;
 //! // The store and its SQL readers run inside a Tokio runtime.
 //! let runtime = tokio::runtime::Runtime::new()?;
 //! let _runtime = runtime.enter();
@@ -57,7 +57,7 @@
 //!
 //! // A session plans on Tokio; its reader blocks, so it is consumed on a blocking thread.
 //! let reader = runtime.block_on(async {
-//!     let session = Session::new(&Head::new(store), head, 64 << 20)?;
+//!     let session = Session::try_new(&Head::new(store), head, 64 << 20)?;
 //!     session.execute("SELECT max(block) FROM blocks WHERE block>=100", Vec::new()).await
 //! })?;
 //! let batches = runtime
@@ -85,9 +85,7 @@ mod events;
 pub use datafusion::common::DataFusionError;
 /// `DataFusion`'s SQL parser, for clients that split statements before planning them.
 pub use datafusion::sql::sqlparser;
-/// Writing a query result as a Parquet, JSON or CSV file.
 pub mod export;
-/// The Arrow Flight SQL service over a store.
 pub mod flight;
 mod history;
 mod index;
@@ -98,10 +96,8 @@ mod preparation;
 mod probe;
 mod relation;
 mod runtime;
-/// A query session at one finalized block.
 pub mod session;
 mod ss58;
-/// The schema metadata key that carries a relation's status.
 pub mod status;
 mod storage;
 mod table;

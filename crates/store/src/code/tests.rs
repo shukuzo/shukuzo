@@ -52,7 +52,7 @@ pub(crate) fn hashes(capture: &Capture) -> Vec<(RangeInclusive<u32>, Option<H256
 #[test]
 fn captures_without_files_keep_core() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &shukuzo_test_support::spec::small(&[shukuzo_test_support::spec::small_genesis()]),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -165,7 +165,7 @@ fn code_read_failure_is_not_absence() {
             &forks,
         ))
         .unwrap();
-        let chain = Request::new(
+        let chain = Request::try_new(
             &document,
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
@@ -211,7 +211,7 @@ fn code_read_failure_is_not_absence() {
         Arc::get_mut(crate::store::tests::core_mut(&mut store)).expect("one core handle").state =
             Arc::new(crate::store::Db::Writer(db));
         let mut published = store.core().facts();
-        published.view = Arc::new(crate::store::view::View::new(&store.core().state).unwrap());
+        published.view = Arc::new(crate::store::view::View::try_new(&store.core().state).unwrap());
         store.core().install(store.core().opened(published).unwrap());
         let store = Arc::new(store);
         let chain = store.chain();
@@ -518,7 +518,7 @@ fn coded<const N: usize>(
     let (forks, finalized) = crate::finality::tests::signed(&headers);
     let mut document = shukuzo_test_support::spec::document("generated", state(first), &forks);
     document["codeSubstitutes"] = substitutes;
-    let chain = Request::new(
+    let chain = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         Some(NonZeroU32::new(blocks_per_file).unwrap()),
@@ -577,7 +577,7 @@ fn coded<const N: usize>(
             let _import = store.import_lock().write();
 
             store.commit(
-                crate::Materialized::new(
+                crate::Materialized::try_new(
                     &store.state().unwrap(),
                     Unfinalized::new(header.clone(), changes, Vec::new(), StateVersion::V1),
                 )
@@ -932,7 +932,7 @@ fn returned_code_bytes_keep_their_charge() {
         kept::history([kept::runtime(false), upgrade.clone(), upgrade.clone(), upgrade.clone()]);
     store.runtimes().forget_code(crate::code::history::hash(&upgrade).0);
     let head = store.authority_set().head().unwrap().clone();
-    let caller = Arc::new(Budget::new(64 << 20).unwrap());
+    let caller = Arc::new(Budget::try_new(64 << 20).unwrap());
     let capture = store
         .code_history(&head, 4091..=head.header().number, CallContext::Offchain, Some(&caller))
         .unwrap();
@@ -966,14 +966,14 @@ fn capture_keeps_its_caller_budget() {
         kept::history([kept::runtime(false), upgrade.clone(), upgrade.clone(), upgrade]);
     let head = store.authority_set().head().unwrap().clone();
     let states = 4091..=head.header().number;
-    let caller = Arc::new(Budget::new(64 << 20).unwrap());
+    let caller = Arc::new(Budget::try_new(64 << 20).unwrap());
     let capture =
         store.code_history(&head, states.clone(), CallContext::Offchain, Some(&caller)).unwrap();
     assert!(Arc::ptr_eq(capture.charge().unwrap().budget().unwrap(), &caller));
     assert!(caller.remaining() < caller.limit());
     drop(capture);
     assert_eq!(caller.remaining(), caller.limit());
-    let small = Arc::new(Budget::new(1).unwrap());
+    let small = Arc::new(Budget::try_new(1).unwrap());
     assert!(matches!(
         store.code_history(&head, states, CallContext::Offchain, Some(&small)),
         Err(ref error) if error.kind() == ErrorKind::Exhausted

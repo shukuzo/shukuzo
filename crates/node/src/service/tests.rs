@@ -50,7 +50,7 @@ async fn prepared_import_skips_queued_without_import_existing() {
         None,
     )
     .unwrap();
-    let (import, _) = crate::prepared::Import::new(
+    let (import, _) = crate::prepared::Import::try_new(
         crate::service::client_config(&config, store.chain()),
         &store,
         Arc::clone(&partial.parts.client),
@@ -350,7 +350,7 @@ pub(crate) fn justify(
 pub(crate) fn open(
     directory: &std::path::Path,
 ) -> (Arc<shukuzo_store::Store>, sp_storage::Storage) {
-    let (chain, storage) = shukuzo_store::chain::Request::new(
+    let (chain, storage) = shukuzo_store::chain::Request::try_new(
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),

@@ -257,7 +257,7 @@ impl Store {
             .expect("the temporary file takes the input bytes");
         let file = file::File::import(&mut &*bytes).expect("the claimed bytes decode as a file");
         let budget = Arc::new(
-            shukuzo_core::memory::Budget::new(bytes.len() + 4 * file::READ_BYTES)
+            shukuzo_core::memory::Budget::try_new(bytes.len() + 4 * file::READ_BYTES)
                 .expect("the input fits the resource limit"),
         );
         let mut charge = budget.charge(0).expect("a zero charge fits the budget");

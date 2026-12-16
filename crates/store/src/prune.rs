@@ -613,11 +613,11 @@ fn pin_removals(
 /// The identity of a file still held after leaving the public window.
 struct ReplayFile {
     key: (Kind, u32),
-    hash: [u8; crate::store::blockchain::HASH_LEN],
+    hash: [u8; crate::store::blockchain::HASH_BYTES],
 }
 
 const _: () = assert!(
-    size_of::<ReplayFile>() == size_of::<(Kind, u32)>() + crate::store::blockchain::HASH_LEN,
+    size_of::<ReplayFile>() == size_of::<(Kind, u32)>() + crate::store::blockchain::HASH_BYTES,
     "a replay file carries just its catalogue key and content hash",
 );
 
@@ -854,7 +854,7 @@ fn bound_retirements(
 }
 
 fn record_retirements(
-    marked: &mut redb::Table<'_, (Kind, u32), [u8; crate::store::blockchain::HASH_LEN]>,
+    marked: &mut redb::Table<'_, (Kind, u32), [u8; crate::store::blockchain::HASH_BYTES]>,
     catalogue: &mut crate::store::Catalogue,
     hidden: &[ReplayFile],
 ) -> Result<(), StoreError> {

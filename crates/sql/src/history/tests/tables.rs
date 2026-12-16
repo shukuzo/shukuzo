@@ -163,8 +163,10 @@ async fn refuse_collisions_without_partial_registration() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/shapes/finney/runtime.code"),
     )
     .unwrap();
-    let metadata =
-        Code::new(&code, &shukuzo_test_support::runtime::executor()).unwrap().metadata().unwrap();
+    let metadata = Code::try_new(&code, &shukuzo_test_support::runtime::executor())
+        .unwrap()
+        .metadata()
+        .unwrap();
     let RuntimeMetadata::V16(metadata) = &metadata.original().1 else {
         panic!("unexpected metadata version")
     };
@@ -209,7 +211,7 @@ async fn refuse_collisions_without_partial_registration() {
             json!({}),
             0,
         );
-        let error = Session::new(
+        let error = Session::try_new(
             &Head::new(Arc::clone(&store)),
             authority.head().unwrap().clone(),
             64 << 20,
@@ -2140,7 +2142,7 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
     for (number, typed) in [(4092, false), (4093, true)] {
         let head = store.finalized(Some(&BlockId::Number(number))).unwrap().unwrap();
         assert_eq!(store.first_history_point().unwrap(), 4093);
-        let mut session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+        let mut session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let storage = session
             .prepare("SELECT block, value FROM Visible.Value", Vec::new(), false)
             .await
@@ -2235,7 +2237,7 @@ async fn head_tables_follow_state_import() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = shukuzo_store::testing::open(
         directory.path(),
-        shukuzo_store::chain::Request::new(
+        shukuzo_store::chain::Request::try_new(
             &document,
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),

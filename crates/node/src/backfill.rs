@@ -87,16 +87,9 @@ pub struct Counts {
 /// discarded without discarding their blocks; settlement requests any missing proof it requires.
 pub const MAX_HELD_JUSTIFICATIONS: usize = 2 * 17_329;
 
-/// The byte budget the held proof payloads share.
-///
-/// It is one receive resource's budget, and the one settlement task can own a snapshot no larger
-/// than that.
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    reason = "const fn: TryFrom is not callable in a constant, and the 256 MiB budget fits every pointer width"
-)]
-pub const MAX_HELD_JUSTIFICATION_BYTES: usize = crate::service::CACHE_BYTES as usize;
+/// Held and waiting justification payloads share a separate limit equal to the store cache budget.
+/// The settlement task can hold a snapshot of at most that many bytes.
+pub const MAX_HELD_JUSTIFICATION_BYTES: usize = 256 << 20;
 
 type JustificationsHeld = BTreeMap<u32, (H256, Vec<u8>, PeerId)>;
 
@@ -118,7 +111,7 @@ struct Occupancy {
 impl Response {
     /// Takes the GRANDPA justifications out of `blocks`, retaining those nearest the response's
     /// top that fit beside the proofs already held. Local occupancy never refuses block data.
-    fn new(
+    fn try_new(
         peer: &PeerId,
         mut blocks: Vec<sc_network_sync::BlockData>,
         budget: Occupancy,
@@ -152,7 +145,7 @@ impl Response {
             tracing::debug!(%peer, discarded = received - justifications.len(),
                 "backfill discarded unverified justifications beyond its local cache budget");
         }
-        Ok(Self { blocks: crate::request::Linked::new(peer, blocks)?, justifications, elapsed })
+        Ok(Self { blocks: crate::request::Linked::try_new(peer, blocks)?, justifications, elapsed })
     }
 }
 
@@ -913,7 +906,7 @@ impl Backfill {
         let holding_bytes = justification_bytes(&self.held) + waiting_bytes;
         received(&response, counts);
         match crate::fetch::served(response, &peer, window.blocks, handlers) {
-            Served::Blocks(blocks) => match Response::new(
+            Served::Blocks(blocks) => match Response::try_new(
                 &peer,
                 blocks,
                 Occupancy { holding, limit: self.justifications },

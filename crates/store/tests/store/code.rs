@@ -322,7 +322,7 @@ fn history_from_headers(
     let mut document = spec::document("generated", states[0].clone(), &hard_forks);
     document["codeSubstitutes"] = substitutes;
     let document = serde_json::to_vec(&document).unwrap();
-    let chain = Request::new(
+    let chain = Request::try_new(
         &document,
         &executor(),
         Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
@@ -527,7 +527,7 @@ fn open_over(
 ) -> Arc<Store> {
     Store::open(
         path,
-        Request::new(
+        Request::try_new(
             document,
             executor,
             Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
@@ -1294,7 +1294,7 @@ fn code_selection_pinned() {
         let bytes = vectors::protected(format!("runtime/{hash}.blob"));
         assert_eq!(hex::encode(sp_crypto_hashing::blake2_256(&bytes)), hash);
         let declarations = json!({ number: format!("0x{}", hex::encode(&bytes)) });
-        let substitute = Code::new(&bytes, &executor()).unwrap();
+        let substitute = Code::try_new(&bytes, &executor()).unwrap();
         let metadata_version = substitute.metadata().unwrap().original().1.version();
         let version = substitute.version().spec_version;
         let candidate = runtime(version, "different-spec-name");
@@ -1345,7 +1345,7 @@ fn code_selection_pinned() {
             let mut payload = vec![2];
             payload.extend((code.len() as u32).to_le_bytes());
             payload.extend(code);
-            let row = shukuzo_store::file::Row::new(
+            let row = shukuzo_store::file::Row::try_new(
                 well_known_keys::CODE,
                 headers[index].number,
                 &payload,
@@ -1979,7 +1979,8 @@ fn kept_code_matches_imported_head() {
                 assert_eq!(selected.at(), at);
                 assert_eq!(selected.context(), context);
                 assert_eq!(selected.code().version().spec_version, if source >= 3 { 2 } else { 1 });
-                let expected = Code::new(&all[source][well_known_keys::CODE], &executor()).unwrap();
+                let expected =
+                    Code::try_new(&all[source][well_known_keys::CODE], &executor()).unwrap();
                 assert_eq!(selected.code().hash(), expected.hash());
                 let (chosen, wanted) =
                     (selected.code().metadata().unwrap(), expected.metadata().unwrap());
@@ -2014,7 +2015,7 @@ fn kept_code_matches_imported_head() {
             let mut payload = (encoded.len() as u32).to_le_bytes().to_vec();
             payload.extend(encoded);
             payload.push(0);
-            shukuzo_store::file::Row::new(
+            shukuzo_store::file::Row::try_new(
                 &header.number.to_be_bytes(),
                 header.number,
                 &payload,
@@ -2260,7 +2261,7 @@ fn schema_range_partitions_by_entry() {
 fn typed_file_rejects_invalid_rows() {
     let code =
         metadata_runtime(1, scale_info::meta_type::<Compact<u32>>(), v14::StorageHasher::Identity);
-    let metadata = Code::new(&code, &executor()).unwrap().metadata().unwrap();
+    let metadata = Code::try_new(&code, &executor()).unwrap().metadata().unwrap();
     let metadata = hex::encode(sp_crypto_hashing::blake2_256(&metadata.original().encode()));
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
     for last in [Compact(7_u32).encode(), vec![5, 0], vec![28, 0]] {
@@ -2820,7 +2821,7 @@ fn closing_raw_files_cross_schema_ranges() {
     let identities = codes
         .iter()
         .map(|code| {
-            let metadata = Code::new(code, &executor()).unwrap().metadata().unwrap();
+            let metadata = Code::try_new(code, &executor()).unwrap().metadata().unwrap();
             hex::encode(sp_crypto_hashing::blake2_256(&metadata.original().encode()))
         })
         .collect::<Vec<_>>();
@@ -3094,7 +3095,7 @@ fn code_pruning_is_required() {
         let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(key).into_owned())));
         files.push((kind.clone(), file(&source, &kind, first + 1).unwrap()));
     }
-    let chain = Request::new(
+    let chain = Request::try_new(
         &document,
         &executor(),
         Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
@@ -3297,6 +3298,6 @@ fn kept_code_hashes_do_not_execute_runtime() {
             .unwrap();
     assert_eq!(runs.len(), 2);
     assert_eq!(made(), before, "preparing the runs reads the facts the store keeps");
-    let _ = Code::new(&old, &fresh).unwrap();
+    let _ = Code::try_new(&old, &fresh).unwrap();
     assert_eq!(made(), before + 1);
 }

@@ -45,7 +45,7 @@ static CHAINS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| {
     [32, 64]
         .map(|blocks| {
-            let chain = shukuzo_store::chain::Request::new(
+            let chain = shukuzo_store::chain::Request::try_new(
                 &slice::document(),
                 &shukuzo_test_support::runtime::executor(),
                 Some(core::num::NonZeroU32::new(blocks).unwrap()),
@@ -64,7 +64,7 @@ pub(crate) fn chain(
 }
 
 static VERSION: std::sync::LazyLock<StateVersion> = std::sync::LazyLock::new(|| {
-    shukuzo_store::runtime::Code::new(
+    shukuzo_store::runtime::Code::try_new(
         &slice::slice().state[&None][sp_storage::well_known_keys::CODE],
         &shukuzo_test_support::runtime::executor(),
     )
@@ -440,7 +440,7 @@ async fn query_at(store: &Arc<Store>, at: Option<u32>, sql: String) -> Vec<Recor
     shukuzo_test_utils::wait::completed(&format!("the query {sql:?} returns its rows"), async {
         let block = at.map(sp_runtime::generic::BlockId::Number);
         let head = store.finalized(block.as_ref()).unwrap().unwrap();
-        let reader = Session::new(&Head::new(Arc::clone(store)), head, 64 << 20)
+        let reader = Session::try_new(&Head::new(Arc::clone(store)), head, 64 << 20)
             .unwrap()
             .execute(&sql, Vec::new())
             .await
@@ -611,7 +611,7 @@ async fn sql(built: &Built) {
 
     let owner = Head::new(Arc::clone(store));
     let finalized = store.finalized(None).unwrap().unwrap();
-    let refused = Session::new(&owner, finalized, 64 << 20)
+    let refused = Session::try_new(&owner, finalized, 64 << 20)
         .unwrap()
         .execute(
             &format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}"),

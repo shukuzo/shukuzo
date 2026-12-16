@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(completion(maximum), 33_161_216);
         let allowance = websocket_completion(maximum);
         assert_eq!(allowance, 65_454_080);
-        let root = Arc::new(Budget::new(allowance + 139).unwrap());
+        let root = Arc::new(Budget::try_new(allowance + 139).unwrap());
         let mut input = Buffer {
             bytes: Vec::new(),
             credit: Some(Credit::Complete(Arc::new(root.charge(completion(maximum)).unwrap()))),
@@ -365,7 +365,7 @@ mod tests {
         let _ = stream.read_exact(&mut [0]).await.unwrap();
         // A successful read leaves readable readiness cached. Only a WouldBlock probe
         // clears it; that stale event must not admit the next request's completion credit.
-        let root = Arc::new(Budget::new(1024).unwrap());
+        let root = Arc::new(Budget::try_new(1024).unwrap());
         let mut input = Buffer::default();
         let paused = Cell::new(false);
         {
@@ -383,7 +383,7 @@ mod tests {
     fn completion_credit_covers_replacement_and_the_sdks_owned_parameters() {
         let maximum = (15 << 20) + framing::HEAD_BYTES;
         let allowance = completion(maximum);
-        let root = Arc::new(Budget::new(allowance).unwrap());
+        let root = Arc::new(Budget::try_new(allowance).unwrap());
         let mut input = Buffer {
             bytes: Vec::new(),
             credit: Some(Credit::Complete(Arc::new(root.charge(allowance).unwrap()))),

@@ -95,7 +95,8 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
             .finalized(Some(&sp_runtime::generic::BlockId::Number(number)))
             .unwrap()
             .unwrap();
-        let session = Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
+        let session =
+            Session::try_new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
         let error = session
             .prepare(latest, Vec::new(), false)
             .await
@@ -183,9 +184,9 @@ async fn answer(session: &Session, sql: &str) -> (Vec<String>, usize) {
 async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let source = Head::new(Arc::clone(&built.store));
-    let planning = Session::new(&source, head.clone(), 64 << 20).unwrap();
+    let planning = Session::try_new(&source, head.clone(), 64 << 20).unwrap();
     let sessions = ["true", "false"].map(|pushdown| {
-        let mut session = Session::new(&source, head.clone(), 64 << 20).unwrap();
+        let mut session = Session::try_new(&source, head.clone(), 64 << 20).unwrap();
         let options = session.state_mut().config_mut().options_mut();
         options.set("datafusion.optimizer.enable_dynamic_filter_pushdown", pushdown).unwrap();
         session
@@ -383,7 +384,7 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
-    let session = Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
     let body = format!("FROM extrinsics WHERE block BETWEEN {first} AND {last}");
     let wide =
         format!("SELECT block, extrinsic, address, extensions {body} ORDER BY block, extrinsic");
@@ -479,7 +480,8 @@ async fn dropping_body_stream_refunds_its_reservation(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
-    let mut session = Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
+    let mut session =
+        Session::try_new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let observed = Arc::new(crate::table::tests::Observations::default());
     session.state_mut().config_mut().set_extension(Arc::clone(&observed));
@@ -559,7 +561,7 @@ async fn assert_extrinsic_source_order(session: &Session) {
 
 async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
-    let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
     let control = "SELECT count(*) AS n FROM extrinsics WHERE block = 8870600 AND extrinsic = 0";
     let expected = ["{\"n\":1}"];
     assert_eq!(answer(&session, control).await.0, expected);
@@ -586,7 +588,7 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::
 
 async fn correlated_fields_reach_the_engine(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
-    let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
     let (expected, _) = answer(
         &session,
         "SELECT count(e.value) AS n FROM calls.Timestamp.set e WHERE e.block = 8870600",
@@ -608,7 +610,7 @@ async fn correlated_fields_reach_the_engine(built: &slice::Built) {
 
 async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
-    let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
     assert_eq!(
         answer(&session, "SELECT count(*) AS n FROM extrinsics WHERE block = 8870703").await.0,
         ["{\"n\":12}"]

@@ -52,7 +52,7 @@ async fn execute(
     head: &Finalized,
     sql: &str,
 ) -> Box<dyn RecordBatchReader + Send> {
-    Session::new(&Head::new(Arc::clone(store)), head.clone(), 64 << 20)
+    Session::try_new(&Head::new(Arc::clone(store)), head.clone(), 64 << 20)
         .unwrap()
         .execute(sql, Vec::new())
         .await
@@ -217,7 +217,7 @@ async fn result_status_pinned() {
         let batches = drain(reader).await;
         assert!(batches.iter().all(|batch| batch.num_rows() == 0));
     }
-    let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
     let reader = session
         .execute("SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)", Vec::new())
         .await
@@ -259,7 +259,8 @@ async fn result_status_pinned() {
         "SELECT value FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095 AND block BETWEEN 4094 AND 4095",
         "SELECT block FROM blocks WHERE block BETWEEN 4094 AND 4095",
     ] {
-        let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
+        let session =
+            Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
         let physical = session.state().create_physical_plan(&plan).await.unwrap();
         let shown =

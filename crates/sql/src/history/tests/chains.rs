@@ -25,7 +25,7 @@ async fn preserve_accepted_input() {
             document["properties"] =
                 json!({"ss58Format": 42, "tokenSymbol": "UNIT", "tokenDecimals": 9});
         }
-        let (chain, storage) = Request::new(
+        let (chain, storage) = Request::try_new(
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
@@ -51,7 +51,8 @@ async fn preserve_accepted_input() {
             value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
         });
         shukuzo_store::testing::bootstrap(&store, rows, &head);
-        let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
+        let session =
+            Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let context = tests::context(&session);
         let _ = context
             .register_table("chains", Arc::new(table::chains(session.tables()).unwrap()))
@@ -84,7 +85,7 @@ async fn preserve_accepted_input() {
         let mut document = original.clone();
         document[field] = json!(42);
         assert!(matches!(
-            Request::new(
+            Request::try_new(
                 &serde_json::to_vec(&document).unwrap(),
                 &shukuzo_test_support::runtime::executor(),
                 core::num::NonZeroU32::new(32), None,

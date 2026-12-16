@@ -542,7 +542,7 @@ impl BlockTrie {
     /// supplies code before its transaction commits; served States resolve it on first use.
     /// A client's state exists only where `published` keeps its block.
     /// Held `merkle` values serve the head.
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         captured: FinalizedView,
         chain: Arc<Chain>,
         cache: Arc<SharedCache>,

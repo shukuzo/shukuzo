@@ -595,7 +595,7 @@ mod tests {
             headers.push(history::child(headers.last().unwrap(), *source.root()));
         }
         let target = headers[4].clone();
-        let pool = crate::execution::Pool::new(&store, target.clone(), 1 << 20).unwrap();
+        let pool = crate::execution::Pool::try_new(&store, target.clone(), 1 << 20).unwrap();
         pool.insert(
             &crate::execution::Response::whole(source.backend_storage(), &target.state_root)
                 .unwrap(),

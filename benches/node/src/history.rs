@@ -34,7 +34,7 @@ pub(crate) fn run() {
     let mut fork = spec::fork(0, (genesis.hash(), 0));
     fork.authorities = vec![(grandpa.public().into(), 1)];
     let document = serde_json::to_vec(&spec::document("historical", top.clone(), &[fork])).unwrap();
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &document,
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(BLOCKS_PER_FILE),
@@ -155,7 +155,7 @@ pub(crate) fn run() {
         let fragments =
             [(target, justification::justification(target, core::slice::from_ref(&grandpa), 1, 0))];
         let proof = (fragments.as_slice(), true).encode();
-        store.warp_encoded(WarpSyncProof::new(&proof).unwrap(), 0).unwrap();
+        store.warp_encoded(WarpSyncProof::try_new(&proof).unwrap(), 0).unwrap();
         let mut operation = store.begin_operation().unwrap();
         let root = operation.reset_storage(backfill_storage.clone(), StateVersion::V1).unwrap();
         assert_eq!(root, target.state_root);

@@ -44,7 +44,7 @@ fn open(
     blocks: Option<NonZeroU32>,
 ) -> (Arc<Store>, sp_storage::Storage) {
     let checkpoint = &headers[CHECKPOINT as usize];
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &generated::document(&[(checkpoint.hash(), CHECKPOINT)]),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -378,7 +378,7 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
         &[fork],
     ))
     .unwrap();
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &document,
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -485,7 +485,7 @@ fn first_hard_fork_is_the_finality_trust_floor() {
             &[fork],
         ))
         .unwrap();
-        let (chain, storage) = Request::new(
+        let (chain, storage) = Request::try_new(
             &document,
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
@@ -607,7 +607,7 @@ fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_
         &[fork(0, 0, &genesis_key), fork(1, FORK, &next)],
     ))
     .unwrap();
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &document,
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -754,7 +754,7 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
         &[fork(0, &headers[0], &genesis_key), fork(5, &headers[WARP_FORK], &forked)],
     ))
     .unwrap();
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &document,
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -856,7 +856,7 @@ fn genesis_first_warp_waits_for_checkpoint_ancestry() {
     });
     let document = serde_json::to_vec(&document).unwrap();
     let open = || {
-        let (chain, storage) = Request::new(
+        let (chain, storage) = Request::try_new(
             &document,
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
@@ -1027,7 +1027,7 @@ fn checkpoint_warp(
             "lastFinalized": null,
         }));
     }
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -1144,7 +1144,7 @@ fn checkpoint_origin_is_part_of_chain_identity() {
         "lastFinalized": null,
     }));
     let chain = |document: &serde_json::Value| {
-        Request::new(
+        Request::try_new(
             &serde_json::to_vec(document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
@@ -1192,7 +1192,7 @@ fn withheld_enactment_justification_holds_validated() {
     assert_eq!(store.set_changes().unwrap(), [(0, 2), (1, CHECKPOINT)]);
     drop(store);
     let (document, _, _) = checkpoint_history(false);
-    let chain = Request::new(
+    let chain = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -1255,7 +1255,7 @@ fn reopening_accepts_a_consistent_checkpoint_origin() {
         "authorities": [[keys[1].public(), 1]],
         "lastFinalized": null,
     }));
-    let chain = Request::new(
+    let chain = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -1293,7 +1293,7 @@ fn reopening_refuses_a_changed_set_at_checkpoint_origin() {
             "authorities": [[authority, 1]],
             "lastFinalized": null,
         }));
-        let chain = Request::new(
+        let chain = Request::try_new(
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
@@ -1378,7 +1378,7 @@ fn reopening_refuses_a_contradictory_checkpoint_origin() {
         "finalizedBlockHeader": format!("0x{}", hex::encode(conflicting.encode())),
         "grandpaAuthoritySet": format!("0x{}", hex::encode((2_u64, vec![(keys[2].public(), 1_u64)]).encode())),
     });
-    let chain = Request::new(
+    let chain = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
@@ -1437,7 +1437,7 @@ fn reopening_accepts_future_checkpoint_and_checks_its_arrival() {
         "finalizedBlockHeader": format!("0x{}", hex::encode(conflicting.encode())),
         "grandpaAuthoritySet": format!("0x{}", hex::encode((2_u64, vec![(keys[2].public(), 1_u64)]).encode())),
     });
-    let chain = Request::new(
+    let chain = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),

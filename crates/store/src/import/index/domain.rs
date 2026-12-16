@@ -24,7 +24,7 @@ pub(crate) struct TypeDomain {
 }
 
 impl TypeDomain {
-    pub(crate) fn new(index: &Resolved, admit: &mut Charge) -> Result<Arc<Self>, StoreError> {
+    pub(crate) fn try_new(index: &Resolved, admit: &mut Charge) -> Result<Arc<Self>, StoreError> {
         let mut charge = admit.split(0);
         let candidates = &index.domain().candidates;
         let mut declarations = Vec::new();

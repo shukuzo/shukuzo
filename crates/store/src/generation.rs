@@ -251,7 +251,7 @@ pub(crate) struct Rows {
 const _: () = assert!(size_of::<Rows>() == 16, "the DiffCursor heap entry stays at 16 bytes");
 
 impl Rows {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         changes: Arc<Changes>,
         child: Option<&[u8]>,
         prefix: &[u8],

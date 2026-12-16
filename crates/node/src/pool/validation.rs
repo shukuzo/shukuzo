@@ -37,11 +37,7 @@ const CACHE_ENTRY_BYTES: usize = COMPLETION_BYTES + 4 * size_of::<(Key, Weak<Val
 // reason: provisional common ceiling for validation facts, fork admissions and ready publications.
 const METADATA_BYTES: usize = 64 << 20;
 // reason: a wasm32 return fits u32; SDK initialization can clone it into a decoding error.
-#[expect(
-    clippy::as_conversions,
-    reason = "usize::try_from is not const, and this node's usize holds a u32"
-)]
-const OUTPUT_BYTES: usize = 2 * u32::MAX as usize;
+const OUTPUT_BYTES: usize = 2 * crate::cast::widen_u32_to_usize(u32::MAX);
 // reason: older transaction APIs initialize a child header before encoding the transaction.
 const ARGUMENT_BYTES: usize = size_of::<Header>() + 1 + size_of::<H256>();
 const METHOD: &str = "TaggedTransactionQueue_validate_transaction";
@@ -328,7 +324,7 @@ impl Queue {
             return Err(PoolError::LimitOverflow);
         };
         let metadata =
-            Arc::new(Budget::new(METADATA_BYTES).map_err(shukuzo_store::StoreError::from)?);
+            Arc::new(Budget::try_new(METADATA_BYTES).map_err(shukuzo_store::StoreError::from)?);
         let values = HashMap::with_hasher(hasher);
         let cache = Cache { values, charge: metadata.charge(0)? };
         Ok(Self {
@@ -338,7 +334,9 @@ impl Queue {
             jobs: Arc::new(Semaphore::new(JOBS)),
             work: Arc::new(Semaphore::new(WORKERS)),
             metadata,
-            workspace: Arc::new(Budget::new(workspace).map_err(shukuzo_store::StoreError::from)?),
+            workspace: Arc::new(
+                Budget::try_new(workspace).map_err(shukuzo_store::StoreError::from)?,
+            ),
             counts: crate::Counted::default(),
         })
     }

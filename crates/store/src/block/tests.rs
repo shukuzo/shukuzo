@@ -64,14 +64,14 @@ fn block_rows_keep_the_tuple_encoding() {
 #[test]
 fn block_keys_keep_the_tuple_encoding() {
     let keys = [
-        block::Key { number: 7, hash: [1; block::HASH_LEN] },
-        block::Key { number: 256, hash: [0; block::HASH_LEN] },
+        block::Key { number: 7, hash: [1; block::HASH_BYTES] },
+        block::Key { number: 256, hash: [0; block::HASH_BYTES] },
     ];
     let mut encoded = Vec::new();
     for key in keys {
         let bytes = <block::Key as redb::Value>::as_bytes(&key);
         let written =
-            <(u32, [u8; block::HASH_LEN]) as redb::Value>::as_bytes(&(key.number, key.hash));
+            <(u32, [u8; block::HASH_BYTES]) as redb::Value>::as_bytes(&(key.number, key.hash));
         assert_eq!(bytes, written);
         assert_eq!(<block::Key as redb::Value>::from_bytes(&bytes), key);
         encoded.push(bytes);
@@ -79,13 +79,13 @@ fn block_keys_keep_the_tuple_encoding() {
     let [first, second] = encoded.as_slice() else { unreachable!("two keys were encoded") };
     assert_eq!(
         <block::Key as redb::Key>::compare(first, second),
-        <(u32, [u8; block::HASH_LEN]) as redb::Key>::compare(first, second)
+        <(u32, [u8; block::HASH_BYTES]) as redb::Key>::compare(first, second)
     );
     assert_eq!(
         <block::Key as redb::Value>::fixed_width(),
-        <(u32, [u8; block::HASH_LEN]) as redb::Value>::fixed_width()
+        <(u32, [u8; block::HASH_BYTES]) as redb::Value>::fixed_width()
     );
-    let name = <(u32, [u8; block::HASH_LEN]) as redb::Value>::type_name();
+    let name = <(u32, [u8; block::HASH_BYTES]) as redb::Value>::type_name();
     assert_eq!(<block::Key as redb::Value>::type_name(), name);
 }
 

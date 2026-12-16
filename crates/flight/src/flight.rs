@@ -314,7 +314,7 @@ mod tests {
     use crate::flight::Requests;
 
     fn store() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
-        let (chain, storage) = shukuzo_store::chain::Request::new(
+        let (chain, storage) = shukuzo_store::chain::Request::try_new(
             &spec::small(&[spec::small_genesis()]),
             &runtime::executor(),
             core::num::NonZeroU32::new(32),

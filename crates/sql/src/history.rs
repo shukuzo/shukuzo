@@ -143,7 +143,7 @@ pub(crate) fn as_of_pairs(
         for read in reads {
             bytes = bytes.saturating_add(read.bytes);
         }
-        control.add_bytes(bytes);
+        control.add_bytes_fetched(bytes);
         control.record_blocks(rows.iter().flatten().map(|row| row.block));
     }
     Ok(rows)
@@ -225,7 +225,7 @@ pub(crate) fn point(
         prefix: key,
         exact,
         provenance: shukuzo_store::availability::Provenance::Reported,
-        _inputs: Arc::new(inputs),
+        inputs: Arc::new(inputs),
     };
     let table = HistoryTable {
         inputs: vec![Input { typed, read }],
@@ -388,7 +388,7 @@ fn inputs(
                 view: Arc::clone(captured),
                 kind: file::Storage::Changes(entry.clone()),
                 blocks: first..=*blocks.end(),
-                _allocation: Some(Arc::clone(allocation)),
+                allocation: Some(Arc::clone(allocation)),
             },
         });
     }
@@ -455,7 +455,7 @@ fn append(
                 kind: source.kind,
                 blocks: from.max(*source.blocks.start())
                     ..=(*blocks.end()).min(*source.blocks.end()),
-                _allocation: Some(Arc::clone(allocation)),
+                allocation: Some(Arc::clone(allocation)),
             },
         });
     }
@@ -617,19 +617,15 @@ fn select_sources(
 
 const HISTORY_TABLE_BYTES: usize = size_of::<HistoryTable>() + 2 * size_of::<usize>();
 
-/// The reservation that holds the value paths a statement reads.
-#[derive(Clone)]
-struct Selection {
-    _memory: Arc<MemoryReservation>,
-    paths: Arc<[Vec<usize>]>,
-}
+type Paths = Arc<[Vec<usize>]>;
 
 #[derive(Clone)]
 struct HistoryTable {
     inputs: Vec<Input>,
     schema: SchemaRef,
     /// The `value` paths the statement reads, which `schema` declares; none decodes the whole value.
-    selection: Option<Selection>,
+    /// The first member reserves memory for those paths while the selection lives.
+    selection: Option<(Arc<MemoryReservation>, Paths)>,
     /// The statement's pool, which admits the narrowed schema of a selection.
     pool: Arc<dyn MemoryPool>,
     ss58: Option<shukuzo_core::ss58::Format>,
@@ -660,13 +656,15 @@ enum Read {
         exact: bool,
         /// Whether the statement selects `block` or `timestamp`, whose write a flat row derives.
         provenance: shukuzo_store::availability::Provenance,
-        _inputs: Arc<Charge>,
+        #[expect(dead_code, reason = "holds the charge for the point read")]
+        inputs: Arc<Charge>,
     },
     File {
         view: Arc<History>,
         kind: file::Storage,
         blocks: RangeInclusive<u32>,
-        _allocation: Option<Arc<Charge>>,
+        #[expect(dead_code, reason = "holds the charge for the captured files")]
+        allocation: Option<Arc<Charge>>,
     },
     /// The extrinsics a signer's postings name within `blocks`, read from `bodies`.
     Indexed {
@@ -841,7 +839,7 @@ impl HistoryTable {
         check_time: TimeCheck,
     ) -> Result<bool> {
         match &mut input.read {
-            Read::File { blocks, view: _, kind: _, _allocation: _ }
+            Read::File { blocks, view: _, kind: _, allocation: _ }
             | Read::Indexed { blocks, postings: _, bodies: _ } => {
                 if blocks.is_empty() {
                     return Ok(false);
@@ -867,7 +865,7 @@ impl HistoryTable {
                 prefix: _,
                 exact: _,
                 provenance: _,
-                _inputs: _,
+                inputs: _,
             } => {
                 let mut selected = narrowed(blocks.clone(), filters);
                 if selected.is_empty() {
@@ -910,7 +908,7 @@ impl HistoryTable {
             blocks: _,
             prefix: _,
             exact: _,
-            _inputs: _,
+            inputs: _,
         } = &mut input.read
         {
             let needs_block = match projection {
@@ -960,7 +958,7 @@ impl HistoryTable {
                         | file::Storage::Snapshot(Entry::Extrinsics),
                     view: _,
                     blocks: _,
-                    _allocation: _
+                    allocation: _
                 } | Read::Indexed { postings: _, bodies: _, blocks: _ }
             )
         })
@@ -1278,7 +1276,7 @@ impl DisplayAs for Scan {
                             prefix: _,
                             exact: _,
                             provenance: _,
-                            _inputs: _,
+                            inputs: _,
                         },
                 },
             ] => "History latest keys",
@@ -1423,7 +1421,7 @@ impl ExecutionPlan for Scan {
             )));
         }
         let counters = native::Counters {
-            reads: ["bytes_scanned", "payloads_read", "metadata_frames_read", "payloads_cached"]
+            reads: ["bytes_fetched", "payloads_read", "metadata_frames_read", "payloads_cached"]
                 .map(|name| MetricBuilder::new(&self.metrics).counter(name, partition)),
             rows: MetricBuilder::new(&self.metrics).counter("rows_read", partition),
             partition,
@@ -1704,7 +1702,7 @@ impl Input {
             blocks: _,
             prefix: _,
             provenance: _,
-            _inputs: _,
+            inputs: _,
         } = &self.read
         {
             Some((*block, *exact))
@@ -1720,7 +1718,7 @@ impl Input {
 
     fn blocks(&self) -> Option<&RangeInclusive<u32>> {
         match &self.read {
-            Read::File { blocks, view: _, kind: _, _allocation: _ }
+            Read::File { blocks, view: _, kind: _, allocation: _ }
             | Read::Indexed { blocks, postings: _, bodies: _ } => Some(blocks),
             Read::Point {
                 view: _,
@@ -1732,7 +1730,7 @@ impl Input {
                 prefix: _,
                 exact: _,
                 provenance: _,
-                _inputs: _,
+                inputs: _,
             } => None,
         }
     }

@@ -185,7 +185,7 @@ fn materialization(kind: &str, bytes: usize, rows: &[RawRow]) {
         .collect();
     let (root, expected) = build(rows);
     let expected = live(expected);
-    let warm = MerkleValues::new(boundaries.clone()).unwrap();
+    let warm = MerkleValues::try_new(boundaries.clone()).unwrap();
     assert!(warm.computed_root().is_none());
     let (actual, nodes) = materialize(&warm);
     assert_eq!(actual, root);
@@ -196,7 +196,7 @@ fn materialization(kind: &str, bytes: usize, rows: &[RawRow]) {
     let count = rows.len();
     let iterations = (WORK / count) as u32;
     let values: Vec<_> =
-        (0..=iterations).map(|_| MerkleValues::new(boundaries.clone()).unwrap()).collect();
+        (0..=iterations).map(|_| MerkleValues::try_new(boundaries.clone()).unwrap()).collect();
     let mut index = 0;
     let name = format!("{count} {kind} merkle entries of {bytes} value bytes");
     shukuzo_test_utils::bench::bench(

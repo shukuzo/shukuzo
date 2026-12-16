@@ -479,7 +479,7 @@ fn opening_uses_only_the_recorded_file_range_length() {
     let created = open_arc(
         directory.path(),
         Arc::new(
-            crate::chain::Request::new(
+            crate::chain::Request::try_new(
                 &document,
                 &shukuzo_test_support::runtime::executor(),
                 core::num::NonZeroU32::new(64),
@@ -492,7 +492,7 @@ fn opening_uses_only_the_recorded_file_range_length() {
     assert_eq!(created.chain().blocks_per_file(), 64);
     drop(created);
     let request = Arc::new(
-        crate::chain::Request::new(
+        crate::chain::Request::try_new(
             &document,
             &shukuzo_test_support::runtime::executor(),
             None,
@@ -1075,7 +1075,7 @@ fn capture_charge_stays_bounded_as_the_catalogue_grows() {
     let kind = changes_of(&entry);
     let per_file = store.chain().blocks_per_file();
     let limit = 64 << 20;
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(limit).unwrap());
     let mut charges = Vec::new();
     let mut previous = 0;
 
@@ -1501,7 +1501,7 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
     let seeded = disposable(directory.path());
     let mut document: serde_json::Value = serde_json::from_slice(&spec::small(&forks)).unwrap();
     document["shukuzo"]["hardForks"][0]["authorities"][0][1] = serde_json::json!(2);
-    let (changed, _) = crate::chain::Request::new(
+    let (changed, _) = crate::chain::Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -1778,7 +1778,7 @@ fn scheduled_change(next: &sp_consensus_grandpa::AuthorityPair) -> sp_runtime::D
 
 /// The chain and the genesis storage that the chain document `document` describes.
 fn chain_of(document: &serde_json::Value) -> (crate::chain::Request, sp_storage::Storage) {
-    crate::chain::Request::new(
+    crate::chain::Request::try_new(
         &serde_json::to_vec(document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -2003,7 +2003,7 @@ pub(crate) fn merkle_from_trie(
             value: StorageBytes { hashed, bytes: value },
         });
     }
-    MerkleValues::new(rows).unwrap()
+    MerkleValues::try_new(rows).unwrap()
 }
 
 /// Writes the `metadata` rows `initialize` writes, for a database built without a store.
@@ -2034,7 +2034,7 @@ pub(crate) fn stated<T>(store: &Store, change: impl FnOnce(&WriteTransaction) ->
     let changed = change(&write);
     crate::sync::commit(write, &store.core.state_writes).unwrap();
     let mut published = store.core.facts();
-    published.view = Arc::new(view::View::new(&store.core.state).unwrap());
+    published.view = Arc::new(view::View::try_new(&store.core.state).unwrap());
     store.core.install(store.core.opened(published).unwrap());
     changed
 }
@@ -2081,7 +2081,7 @@ pub(crate) fn state(store: &Store) -> Result<BlockTrie, StoreError> {
         facts.held = HeldBlocks::new(&head, None);
     }
     let published = Arc::new(store.core.opened(facts)?);
-    BlockTrie::new(
+    BlockTrie::try_new(
         crate::state::FinalizedView {
             core: Arc::clone(&store.core),
             published: Arc::clone(&published),
@@ -2102,7 +2102,7 @@ pub(crate) fn state(store: &Store) -> Result<BlockTrie, StoreError> {
 }
 
 pub(crate) fn budget() -> Arc<shukuzo_core::memory::Budget> {
-    Arc::new(shukuzo_core::memory::Budget::new(512 << 20_u32).unwrap())
+    Arc::new(shukuzo_core::memory::Budget::try_new(512 << 20_u32).unwrap())
 }
 
 /// A store over the test chain with `forks`, keeping all history.
@@ -2355,7 +2355,7 @@ fn flat_state_serves_backend() {
 
 /// The chain of the recorded slice.
 fn slice_chain() -> crate::chain::Request {
-    crate::chain::Request::new(
+    crate::chain::Request::try_new(
         &shukuzo_test_support::slice::document(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(4096),
@@ -2501,7 +2501,7 @@ fn finalization_keeps_head_readers() {
     {
         let _import_guard = store.import_lock().write();
         store.commit(
-            Materialized::new(
+            Materialized::try_new(
                 &store.state().unwrap(),
                 crate::Unfinalized::new(
                     second.clone(),
@@ -3270,7 +3270,7 @@ fn root_error_names_entry() {
 /// A state over the current publication of `store`, whose root is `root`.
 fn capture_state(store: &Store, root: H256) -> BlockTrie {
     let published = store.core.published.load_full();
-    BlockTrie::new(
+    BlockTrie::try_new(
         crate::state::FinalizedView {
             core: Arc::clone(&store.core),
             published: Arc::clone(&published),
@@ -3594,7 +3594,7 @@ fn recovery_close_removes_replaced_segments_before_open_returns() {
     });
     store.close_all().unwrap();
     assert!(image.exists());
-    assert_eq!(view::View::new(&store.core.state).unwrap().applied, 127);
+    assert_eq!(view::View::try_new(&store.core.state).unwrap().applied, 127);
     drop(store);
     for name in &sources {
         assert!(image.join(name).exists());
@@ -3880,9 +3880,11 @@ fn admission_refuses_a_store_without_replay_markers() {
     let write = db.begin_write().unwrap();
     assert!(
         write
-            .delete_table(TableDefinition::<(Stored<Kind>, u32), [u8; blockchain::HASH_LEN]>::new(
-                REPLAY_FILES.name()
-            ))
+            .delete_table(
+                TableDefinition::<(Stored<Kind>, u32), [u8; blockchain::HASH_BYTES]>::new(
+                    REPLAY_FILES.name()
+                )
+            )
             .unwrap()
     );
     write.commit().unwrap();
@@ -4600,11 +4602,11 @@ fn admission_refuses_a_malformed_replay_index_key() {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
         let _ = write
-            .open_table(TableDefinition::<(Stored<Kind>, u32), [u8; blockchain::HASH_LEN]>::new(
+            .open_table(TableDefinition::<(Stored<Kind>, u32), [u8; blockchain::HASH_BYTES]>::new(
                 REPLAY_FILES.name(),
             ))
             .unwrap()
-            .insert((kind.as_slice(), 4096), [0; blockchain::HASH_LEN])
+            .insert((kind.as_slice(), 4096), [0; blockchain::HASH_BYTES])
             .unwrap();
         write.commit().unwrap();
         drop(db);
@@ -4741,7 +4743,7 @@ fn admission_refuses_an_unknown_replay_file_kind_without_unwinding() {
     store.close_all().unwrap();
     drop(store);
     let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let raw = TableDefinition::<(Stored<Kind>, u32), [u8; blockchain::HASH_LEN]>::new(
+    let raw = TableDefinition::<(Stored<Kind>, u32), [u8; blockchain::HASH_BYTES]>::new(
         REPLAY_FILES.name(),
     );
     let write = db.begin_write().unwrap();
@@ -4961,7 +4963,7 @@ pub(crate) fn keyed_genesis()
 pub(crate) fn keyed_through(path: &Path, last: u32) -> Arc<Store> {
     let forks = [keyed_genesis()];
     let store = open(path, &forks);
-    let (_, storage) = crate::chain::Request::new(
+    let (_, storage) = crate::chain::Request::try_new(
         &spec::small(&forks),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),

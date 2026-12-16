@@ -43,7 +43,7 @@ pub(crate) fn run<W: RecordBatchWriter>(
 ) {
     let [create, construct, writing, appending, closing, finishing] = names;
     let exported =
-        |schema: &SchemaRef| Writer::new(std::io::sink(), schema.clone(), format).unwrap();
+        |schema: &SchemaRef| Writer::try_new(std::io::sink(), schema.clone(), format).unwrap();
     let schema = batch(1, 16).schema();
     shukuzo_test_utils::bench::bench(create, ITERATIONS, || exported(&schema));
     shukuzo_test_utils::bench::bench(construct, ITERATIONS, || native(&schema));
@@ -52,7 +52,7 @@ pub(crate) fn run<W: RecordBatchWriter>(
         let batch = batch(rows, bytes);
         {
             let mut actual = Vec::new();
-            finish(Writer::new(&mut actual, batch.schema(), format).unwrap(), &batch);
+            finish(Writer::try_new(&mut actual, batch.schema(), format).unwrap(), &batch);
             let mut expected = Vec::new();
             encoded(&batch, &mut expected);
             assert_eq!(actual, expected);

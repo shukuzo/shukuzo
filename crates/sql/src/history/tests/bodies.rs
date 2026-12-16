@@ -1160,7 +1160,7 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
         .map(|row| {
             let mut key = row.key().to_vec();
             key[..4].copy_from_slice(&4096_u32.to_be_bytes());
-            shukuzo_store::file::Row::new(&key, 4096, row.payload(), 8 << 20).unwrap()
+            shukuzo_store::file::Row::try_new(&key, 4096, row.payload(), 8 << 20).unwrap()
         })
         .collect::<Vec<_>>();
     assert_eq!(rows.len(), 1);
@@ -1308,9 +1308,12 @@ impl TestBody {
             definitions: &wire.definitions,
             outer: outer_refs,
         };
-        let signer =
-            Signer::new(&wire.root, address_info.signer().map(|_| &address_binding), &mut charge)
-                .unwrap();
+        let signer = Signer::try_new(
+            &wire.root,
+            address_info.signer().map(|_| &address_binding),
+            &mut charge,
+        )
+        .unwrap();
         Self { body, signer }
     }
 

@@ -4180,7 +4180,7 @@ async fn service_open_preserves_the_typed_store_cause() {
     let directory = shukuzo_test_utils::directory::scratch();
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, _) = node::configuration(&input, directory.path(), &["--sync=full"], 32);
-    let chain = shukuzo_store::chain::Request::new(
+    let chain = shukuzo_store::chain::Request::try_new(
         &input,
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),

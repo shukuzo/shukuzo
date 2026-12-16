@@ -114,7 +114,7 @@ fn receiving_chain(directory: &Path, document: &[u8]) -> (Arc<Store>, Committing
     let base = directory.to_str().unwrap();
     let arguments = ["--chain", path.to_str().unwrap(), "--base-path", base, "--no-prometheus"];
     let (_, config) = crate::tests::configured(document, &arguments);
-    let (chain, storage) = shukuzo_store::chain::Request::new(
+    let (chain, storage) = shukuzo_store::chain::Request::try_new(
         document,
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(PER_FILE),

@@ -155,7 +155,7 @@ async fn sessions_from_one_template_keep_their_registrations() {
     let (_directory, store, _, _document) = store(1, None);
     let owner = Head::new(Arc::clone(&store));
     let head = store.authority_set().head().unwrap().clone();
-    let start = || Session::new(&owner, head.clone(), 64 << 20);
+    let start = || Session::try_new(&owner, head.clone(), 64 << 20);
     let (mut first, second) = (start().unwrap(), start().unwrap());
     assert!(Arc::ptr_eq(
         first.state().scalar_functions().get("ss58").unwrap(),
@@ -184,7 +184,7 @@ async fn sessions_from_one_template_keep_their_registrations() {
 }
 
 async fn session(store: &Arc<Store>, bytes: usize) -> Session {
-    Session::new(
+    Session::try_new(
         &Head::new(Arc::clone(store)),
         store.authority_set().head().unwrap().clone(),
         bytes,
@@ -264,7 +264,7 @@ fn reopen_with_cache(
     blocks_per_file: u32,
     cache_bytes: u64,
 ) -> Arc<Store> {
-    let chain = Request::new(
+    let chain = Request::try_new(
         document,
         &runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
@@ -558,9 +558,10 @@ fn from_bootstrap<const N: usize>(
     let mut document = spec::document("generated", states[0].clone(), &hard_forks);
     document["properties"] = json!(format.map(|format| json!({"ss58Format": format})));
     let document = serde_json::to_vec(&document).unwrap();
-    let chain = Request::new(&document, &runtime::executor(), core::num::NonZeroU32::new(32), None)
-        .unwrap()
-        .0;
+    let chain =
+        Request::try_new(&document, &runtime::executor(), core::num::NonZeroU32::new(32), None)
+            .unwrap()
+            .0;
     let directory = shukuzo_test_utils::directory::scratch();
     let store = shukuzo_store::testing::open(
         directory.path(),
@@ -610,7 +611,7 @@ fn from_bootstrap<const N: usize>(
     let proven = shukuzo_store::verify::merkle_values(
         rows,
         authority.head().unwrap(),
-        Arc::new(shukuzo_core::memory::Budget::new(512 << 20).unwrap()).charge(0).unwrap(),
+        Arc::new(shukuzo_core::memory::Budget::try_new(512 << 20).unwrap()).charge(0).unwrap(),
     )
     .unwrap();
     for (entry, point) in snapshots {
@@ -645,7 +646,7 @@ pub(crate) fn peer<F: FnOnce(&shukuzo_store::chain::extension::Extension) -> Pru
         .unwrap()
         .retain(|fork| fork["block"][1].as_u64().unwrap() >= u64::from(headers[at].number));
     let directory = shukuzo_test_utils::directory::scratch();
-    let chain = Request::new(
+    let chain = Request::try_new(
         &serde_json::to_vec(&forked).unwrap(),
         &runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -817,7 +818,7 @@ async fn dropped_stream_stops_producer() {
                 view: history,
                 kind: file::Storage::Changes(Entry::Main(Entry::of(&[7; 32]).into_owned())),
                 blocks: 4093..=4095,
-                _allocation: None,
+                allocation: None,
             },
         }],
         schema,
@@ -1994,7 +1995,7 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
     let memory = Arc::new(MemoryConsumer::new("history slices").register(&pool));
     let fields = crate::table::views(&shukuzo_store::schema::raw("key", "value"));
     let payload = [&[1][..], &64_u32.to_le_bytes(), &[7; 64]].concat();
-    let rows = [2, 3].map(|block| file::Row::new(&[], block, &payload, usize::MAX).unwrap());
+    let rows = [2, 3].map(|block| file::Row::try_new(&[], block, &payload, usize::MAX).unwrap());
     let stored = versions(&Entry::Child(Box::default()), &rows);
     let mut reader = history::decode::versions(
         &stored,
@@ -2057,7 +2058,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     let values: Vec<_> = (0..4).map(|_| Wide::Eight([3; 512])).collect();
     let values = values.encode();
     let payload = [&[1][..], &(values.len() as u32).to_le_bytes(), &values].concat();
-    let rows = vec![file::Row::new(&[], 1, &payload, usize::MAX).unwrap()];
+    let rows = vec![file::Row::try_new(&[], 1, &payload, usize::MAX).unwrap()];
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(DECODER_POOL_BYTES));
     let input = MemoryConsumer::new("mapped input").register(&pool);
     input.try_grow(rows[0].capacity()).unwrap();
@@ -2203,7 +2204,7 @@ fn recipe(
     let mut decoding = history::decode::Decoding {
         value_literal: scan.value_literal.as_deref(),
         active,
-        paths: source.selection.as_ref().map(|selection| selection.paths.as_ref()),
+        paths: source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
         fields: &source.schema,
         decoded: crate::table::charge(Arc::new(scan.projection_memory.new_empty())).unwrap(),
         batch_size: core::num::NonZeroUsize::MIN,

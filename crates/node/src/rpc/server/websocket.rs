@@ -28,7 +28,7 @@ use shukuzo_core::memory::{Budget, Charge};
 /// soketto's bound on one frame's payload (`base.rs:333`), refused as a protocol error.
 const FRAME_BYTES: u64 = 256 * 1024 * 1024;
 /// RFC 6455's bound on a control frame's payload.
-const CONTROL_BYTES: u8 = 125;
+const CONTROL_BYTES: usize = 125;
 const HEADER_BYTES: usize = 14;
 /// Bytes of a frame's masking key.
 const MASK_BYTES: usize = 4;
@@ -38,11 +38,7 @@ const UNMASKED_HEADER_BYTES: usize = 10;
 const LENGTH_16: u8 = 126;
 /// The seven-bit length that announces a sixty-four-bit length.
 const LENGTH_64: u8 = 127;
-#[expect(
-    clippy::as_conversions,
-    reason = "a constant cannot call usize::from, and 125 fits every usize"
-)]
-const CONTROL_INPUT_BYTES: usize = HEADER_BYTES + CONTROL_BYTES as usize;
+const CONTROL_INPUT_BYTES: usize = HEADER_BYTES + CONTROL_BYTES;
 /// The close code of a server that ends a connection normally.
 const NORMAL: u16 = 1000;
 /// RFC 6455's close code of a message too big to process.
@@ -898,7 +894,7 @@ fn frame(writer: &mut crate::rpc::server::connection::Output, opcode: u8, payloa
     let (bytes, size) = header(opcode, length);
     // reason: control frames stay in one chunk; an owned answer stays with its allocation charge.
     if let Chunk::Bytes(payload) = &payload
-        && length <= usize::from(CONTROL_BYTES)
+        && length <= CONTROL_BYTES
     {
         let mut whole = Vec::with_capacity(size + length);
         whole.extend_from_slice(bytes.get(..size).expect("a header size is within its bytes"));
@@ -992,8 +988,8 @@ impl Header {
         let refused = self.reserved
             || matches!(self.opcode, 0x3..=0x7 | 0xB..=0xF)
             || self.length > FRAME_BYTES;
-        let bad_control =
-            self.opcode & 0x8 != 0 && (!self.fin || self.length > u64::from(CONTROL_BYTES));
+        let bad_control = self.opcode & 0x8 != 0
+            && (!self.fin || self.length > crate::cast::widen_usize_to_u64(CONTROL_BYTES));
         if refused || bad_control {
             return Err(End::Close(NORMAL));
         }

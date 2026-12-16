@@ -73,7 +73,7 @@ impl Simulation {
                 .state_overrides
                 .map(|raw| overrides::Accounts::decode(raw, &context.input))
                 .transpose()?;
-            let fees = Fees::new(&named.request)?;
+            let fees = Fees::try_new(&named.request)?;
             let is_pending = matches!(named.number_or_hash, Some(BlockNumberOrHash::Pending));
             context
                 .with_state(&ext, named.number_or_hash.as_ref(), move |state| {
@@ -261,7 +261,7 @@ fn estimate(state: &mut Execution<'_>, request: &TransactionRequest) -> Result<U
             .map_err(runtime::error)?,
     )?;
     let (mut high, maximum) = gas_allowances(state, request, &limit)?;
-    let fees = Fees::new(request)?;
+    let fees = Fees::try_new(request)?;
     let cap = fees.cap();
     if let Some(sender) = request.from
         && !cap.is_zero()

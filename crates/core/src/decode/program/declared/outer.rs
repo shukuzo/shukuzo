@@ -21,7 +21,7 @@ pub struct SelectedArm {
 
 impl SelectedArm {
     /// Selects one literal pair, resolving nested references from the same runtime.
-    pub fn new(
+    pub fn try_new(
         outer: &[Option<Arc<Wire<Tree>>>; 2],
         which: crate::schema::OuterEnum,
         pallet: &str,
@@ -132,7 +132,7 @@ struct Columns {
 }
 
 fn tags(arms: Variants<'_>, charge: &mut Charge) -> Result<Tags, DecodeError> {
-    Tags::new(arms.choices().map(|arm| arm.name()), charge)
+    Tags::try_new(arms.choices().map(|arm| arm.name()), charge)
 }
 
 impl Encoded {

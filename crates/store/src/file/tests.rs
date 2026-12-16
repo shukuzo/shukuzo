@@ -25,7 +25,7 @@ pub(crate) fn binding(chain: H256, kind: &Kind, range: &Range) -> Result<Vec<u8>
 fn records_keep_the_tuple_encoding() {
     let file = File::import(&mut b"immutable bytes".as_slice()).unwrap();
     let entry = Entry::Main(Entry::of(b"entry").into_owned());
-    let writes = LogicalWrites::new(vec![(entry, 3)]).unwrap();
+    let writes = LogicalWrites::try_new(vec![(entry, 3)]).unwrap();
     let record = Record { file, range: Range::Changes(42..=45), crc: 7, writes: writes.clone() };
     let tuple = (file, Range::Changes(42..=45), 7, writes);
     let bytes = <Record as redb::Value>::as_bytes(&record);
@@ -103,7 +103,7 @@ fn files_preserve_file_identity() {
 
 pub(crate) fn record(store: &crate::Store, file: File, kind: &Kind, from: u32) -> Record {
     let input = std::fs::File::open(store.core().directory.join(file.name())).unwrap();
-    let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(32 << 20).unwrap());
+    let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(32 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let (_, (_, range, crc)) = crate::file::testing::native_at(
         input,
@@ -143,7 +143,7 @@ fn native_merkle_reads_select_block_and_key_bounds() {
     )
     .unwrap()
     .file;
-    let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(32 << 20).unwrap());
+    let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(32 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let source = output.try_clone().unwrap();
     let (reader, _) =
@@ -232,7 +232,7 @@ fn native_merkle_snapshot_has_no_predecessor() {
         )
         .unwrap()
         .file;
-        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(32 << 20).unwrap());
+        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(32 << 20).unwrap());
         let mut charge = budget.charge(0).unwrap();
         let result = crate::file::testing::native(input, &file, &chain, &mut charge, 4096);
         if matches!(kind, Kind::Chain(Chain::Merkle)) {

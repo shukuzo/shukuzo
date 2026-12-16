@@ -767,8 +767,10 @@ fn index_sources_survive_pruning() {
     let alice = [3_u8; 32];
     let bob = [5_u8; 32];
     let old = runtime(1, false, false);
-    let metadata =
-        Code::new(&old, &shukuzo_test_support::runtime::executor()).unwrap().metadata().unwrap();
+    let metadata = Code::try_new(&old, &shukuzo_test_support::runtime::executor())
+        .unwrap()
+        .metadata()
+        .unwrap();
     let mut metadata =
         <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
             &mut metadata.original().encode().as_slice(),
@@ -1043,10 +1045,11 @@ fn index_sources_survive_pruning() {
 fn runtime_sources_close_pruning() {
     let alice = [3_u8; 32];
     let bob = [5_u8; 32];
-    let metadata = Code::new(&runtime(2, true, false), &shukuzo_test_support::runtime::executor())
-        .unwrap()
-        .metadata()
-        .unwrap();
+    let metadata =
+        Code::try_new(&runtime(2, true, false), &shukuzo_test_support::runtime::executor())
+            .unwrap()
+            .metadata()
+            .unwrap();
     let mut metadata =
         <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
             &mut metadata.original().encode().as_slice(),
@@ -1211,11 +1214,11 @@ fn index_sources_survive_pruning_with_open_code() {
 
 #[test]
 fn index_closing_uses_its_sources_across_candidate_gaps() {
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let alice = [3_u8; 32];
     let bob = [5_u8; 32];
     let present = runtime(1, false, false);
-    let metadata = Code::new(&present, &shukuzo_test_support::runtime::executor())
+    let metadata = Code::try_new(&present, &shukuzo_test_support::runtime::executor())
         .unwrap()
         .metadata()
         .unwrap();
@@ -1380,7 +1383,7 @@ fn finalized_raw_address_closes_without_a_signer_posting() {
     let (address_tree, address) = compiler.address(envelope.components[0]).unwrap();
     let address_wire = compiler.finish(address_tree).unwrap();
     let address_binding = shukuzo_core::decode::program::declared::Binding::from(&address_wire);
-    let table = shukuzo_core::extrinsic::table::Signer::new(
+    let table = shukuzo_core::extrinsic::table::Signer::try_new(
         &shukuzo_core::extrinsic::Envelope {
             general: envelope.general,
             components: [
@@ -1722,7 +1725,7 @@ fn interval_proof_names_index_sources() {
 }
 
 fn index_sources_in_interval_proof() {
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let alice = [3_u8; 32];
     let initial = BTreeMap::from([
         (well_known_keys::CODE.to_vec(), runtime(1, false, false)),
@@ -1871,7 +1874,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
                 Ok(true)
             },
         );
-        let small = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
+        let small = Arc::new(shukuzo_core::memory::Budget::try_new(1).unwrap());
         let error = match store.prepare_lookup(
             Arc::clone(&history),
             index(),
@@ -1889,7 +1892,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
             store.pin(&kind, *blocks.start()),
             Err(ref error) if error.kind() == ErrorKind::Unavailable
         );
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
         let error = match store.prepare_lookup(
             Arc::clone(&history),
             index(),
@@ -1913,7 +1916,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
         });
         assert_ne!(expected, []);
         let lookup = Arc::new(
-            shukuzo_core::memory::Budget::new(shukuzo_store::import::BATCH_BYTES / 2).unwrap(),
+            shukuzo_core::memory::Budget::try_new(shukuzo_store::import::BATCH_BYTES / 2).unwrap(),
         );
         let complete = store
             .prepare_lookup(

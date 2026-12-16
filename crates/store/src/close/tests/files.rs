@@ -291,7 +291,7 @@ fn snapshot_preserves_point_state_and_empty_entries() {
 }
 
 fn head(store: &Store, number: u32, values: &[(Vec<u8>, bool, Vec<u8>)]) {
-    let merkle = shukuzo_core::merkle::MerkleValues::new(
+    let merkle = shukuzo_core::merkle::MerkleValues::try_new(
         values
             .iter()
             .map(|(key, hashed, value)| shukuzo_core::merkle::Row {

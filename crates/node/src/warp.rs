@@ -1138,7 +1138,7 @@ pub(crate) async fn receive(
     let (number, hash) = (target.number, target.hash());
     let captured = Arc::clone(store);
     let pool = crate::blocking::run(move || {
-        Pool::new(&captured, target, crate::execution::state::RECEPTION_CACHE_BYTES)
+        Pool::try_new(&captured, target, crate::execution::state::RECEPTION_CACHE_BYTES)
     })
     .await?
     .map_err(Box::new)?;

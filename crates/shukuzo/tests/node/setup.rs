@@ -15,7 +15,7 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_trie::{LayoutV0, PrefixedMemoryDB};
 
 pub(crate) fn chain(document: &[u8], blocks_per_file: u32) -> Request {
-    Request::new(
+    Request::try_new(
         document,
         &runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
@@ -90,7 +90,7 @@ pub(crate) fn blocks(first: u32, last: u32) -> Generated {
     ];
     let mut document =
         spec::document("generated", top, &[spec::fork(0, (sp_core::H256::zero(), first))]);
-    let (initial, storage) = Request::new(
+    let (initial, storage) = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -155,7 +155,7 @@ pub(crate) fn native<F: Fn(&Path, &[u8]) -> Arc<Store>>(
     let generated = blocks(first, last);
     {
         let store = open(path, &generated.document);
-        let (_, storage) = Request::new(
+        let (_, storage) = Request::try_new(
             &generated.document,
             store.chain().executor(),
             Some(core::num::NonZeroU32::new(store.chain().blocks_per_file()).unwrap()),

@@ -163,7 +163,7 @@ fn seed(store: &Store) {
         Some(crate::code::history::hash(&seeded_code())),
     )
     .unwrap();
-    let merkle = shukuzo_core::merkle::MerkleValues::new(
+    let merkle = shukuzo_core::merkle::MerkleValues::try_new(
         [well_known_keys::CODE, b"a", b"b"]
             .map(|key| shukuzo_core::merkle::Row {
                 entry: Entry::of(key).into_owned(),
@@ -988,7 +988,7 @@ fn a_prune_resume_does_not_retire_the_same_range_at_the_next_head() {
     assert_eq!(retirements(&recovered), retirements(&store));
 }
 
-pub(crate) fn retirements(store: &Store) -> BTreeMap<(Kind, u32), [u8; crate::block::HASH_LEN]> {
+pub(crate) fn retirements(store: &Store) -> BTreeMap<(Kind, u32), [u8; crate::block::HASH_BYTES]> {
     let published = store.core().published.load();
     published
         .read
@@ -1286,7 +1286,7 @@ fn changes_of_a() -> Kind {
 
 /// A cursor over `blocks` of the changes of `a`, leased at its first block.
 fn cursor(store: &Store, blocks: RangeInclusive<u32>) -> crate::import::cursor::Rows {
-    crate::import::cursor::Rows::new(
+    crate::import::cursor::Rows::try_new(
         Arc::clone(store.core()),
         &store.chain().genesis_hash(),
         changes_of_a(),
@@ -1344,7 +1344,7 @@ where
 fn a_client_cursor_the_window_passed_between_calls_refuses() {
     let directory = tempfile::tempdir().unwrap();
     let store = forgetting(directory.path());
-    let mut rows = crate::import::cursor::Rows::new(
+    let mut rows = crate::import::cursor::Rows::try_new(
         Arc::clone(store.core()),
         &store.chain().genesis_hash(),
         changes_of_a(),
@@ -1361,7 +1361,7 @@ fn a_client_cursor_the_window_passed_between_calls_refuses() {
     let directory = tempfile::tempdir().unwrap();
     let store = forgetting(directory.path());
     assert_eq!(store.prune().unwrap(), Some(8096));
-    let mut rows = crate::import::cursor::Rows::new(
+    let mut rows = crate::import::cursor::Rows::try_new(
         Arc::clone(store.core()),
         &store.chain().genesis_hash(),
         changes_of_a(),
@@ -1376,7 +1376,7 @@ fn a_client_cursor_the_window_passed_between_calls_refuses() {
         4000,
     );
     let snapshot = |point: u32| {
-        crate::import::cursor::Rows::new(
+        crate::import::cursor::Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned()))),
@@ -1442,7 +1442,7 @@ fn a_client_point_read_below_the_window_refuses() {
 /// A client's State at `block` of the current publication, its lease taken first.
 fn state(store: &Store, block: u32) -> Result<crate::BlockTrie, StoreError> {
     let hold = client(store, block);
-    crate::BlockTrie::new(
+    crate::BlockTrie::try_new(
         crate::state::FinalizedView {
             core: Arc::clone(store.core()),
             published: store.core().published.load_full(),
@@ -1497,7 +1497,7 @@ fn rows_from(store: &Store, block: u32) -> Result<Vec<Read>, StoreError> {
 
 fn client_rows(store: &Store, blocks: RangeInclusive<u32>) -> Result<Vec<Read>, StoreError> {
     cursor_rows(
-        crate::import::cursor::Rows::new(
+        crate::import::cursor::Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             changes_of_a(),
@@ -1592,7 +1592,7 @@ fn a_client_cursor_inside_the_window_reads_through_a_pass() {
     // reason: with both of its rows in one file, the cursor resumes in that file after the pass.
     let _ = file(&store, &changes_of_a(), 8000..=8150);
     let rows = || {
-        crate::import::cursor::Rows::new(
+        crate::import::cursor::Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             changes_of_a(),

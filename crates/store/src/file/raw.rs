@@ -318,7 +318,7 @@ impl PartialEq for Row {
 impl Row {
     #[cfg(any(test, feature = "testing"))]
     /// Builds a row from its key and native payload, refused when it exceeds `allowance` bytes.
-    pub fn new(
+    pub fn try_new(
         key: &[u8],
         block: u32,
         payload: &[u8],

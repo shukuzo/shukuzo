@@ -197,7 +197,7 @@ fn apply_fixture(
         advance_applied(store, &state, *blocks.end())?;
     }
     crate::sync::commit(state, &store.core().state_writes)?;
-    Ok(Some(Arc::new(crate::store::view::View::new(&store.core().state)?)))
+    Ok(Some(Arc::new(crate::store::view::View::try_new(&store.core().state)?)))
 }
 
 /// Drops the key index of a range the test store applied, as its close does.

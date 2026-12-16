@@ -73,7 +73,7 @@ pub(crate) fn run() {
 
 fn measure(kind: &str, bytes: usize, rows: &[Row]) {
     let count = rows.len();
-    let inventory = MerkleValues::new(rows.to_vec()).unwrap();
+    let inventory = MerkleValues::try_new(rows.to_vec()).unwrap();
     let encoded = inventory.encode();
     assert_eq!(MerkleValues::decode(&encoded).unwrap(), inventory);
     let stored: Vec<_> = inventory
@@ -88,7 +88,7 @@ fn measure(kind: &str, bytes: usize, rows: &[Row]) {
     assert_eq!(encode(), encoded);
     let decode = || Vec::<Stored>::decode_all(&mut encoded.as_slice()).unwrap();
     let construct = || {
-        MerkleValues::new(
+        MerkleValues::try_new(
             decode()
                 .into_iter()
                 .map(|(entry, hashed, value)| Row {
@@ -125,7 +125,7 @@ fn measure(kind: &str, bytes: usize, rows: &[Row]) {
     for (order, rows) in
         [("ordered", rows.to_vec()), ("reversed", rows.iter().rev().cloned().collect())]
     {
-        assert_eq!(MerkleValues::new(rows.clone()).unwrap(), inventory);
+        assert_eq!(MerkleValues::try_new(rows.clone()).unwrap(), inventory);
         let (elements, derived) = native(rows.clone());
         assert_eq!(inventory.elements(), elements);
         assert_eq!((0..count).map(|index| inventory.depth(index)).collect::<Vec<_>>(), derived);
@@ -133,7 +133,7 @@ fn measure(kind: &str, bytes: usize, rows: &[Row]) {
         shukuzo_test_utils::bench::bench(
             &format!("construct {name} from {order} rows"),
             iterations,
-            || MerkleValues::new(batches.pop().unwrap()).unwrap(),
+            || MerkleValues::try_new(batches.pop().unwrap()).unwrap(),
         );
         let mut batches = vec![rows.clone(); iterations as usize + 1];
         shukuzo_test_utils::bench::bench(

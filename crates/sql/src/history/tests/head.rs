@@ -154,7 +154,7 @@ async fn and_entry_at_read_as_a_closed_block() {
             for sql in [&head, &closed] {
                 let explained = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
                 costs.push(
-                    ["bytes_scanned", "payloads_read", "metadata_frames_read", "payloads_cached"]
+                    ["bytes_fetched", "payloads_read", "metadata_frames_read", "payloads_cached"]
                         .map(|name| {
                             tests::point_read::counters(&explained, name).into_iter().sum::<f64>()
                         }),

@@ -264,7 +264,7 @@ pub(crate) fn schemas(
     for entry in wanted {
         let Entry::Index(path) = &entry else { continue };
         let Some(index) = point.index(path, charge)? else { continue };
-        let domain = match domain::TypeDomain::new(&index, charge) {
+        let domain = match domain::TypeDomain::try_new(&index, charge) {
             Ok(domain) => Ok(domain),
             Err(StoreError::InvalidIndexDomain(error)) => Err(error),
             Err(error) => return Err(error),

@@ -38,7 +38,7 @@ fn earlier_abis_keep_the_original_arities_for_call_and_create() {
                 Some(Vec::<(u64, H160, U256, bool, H256, H256)>::new()).encode_to(&mut expected);
             }
             let call =
-                Invocation { request: &request, version, fees: Fees::new(&request).unwrap() };
+                Invocation { request: &request, version, fees: Fees::try_new(&request).unwrap() };
             assert_eq!(call.arguments(&gas, Mode::Verify).unwrap(), expected);
         }
     }
@@ -55,9 +55,10 @@ fn pectra_preserves_signed_authorizations_and_older_abis_omit_them() {
     let gas = U256::from(30_000);
     let empty: TransactionRequest = serde_json::from_value(json!({})).unwrap();
     let make =
-        |version| Invocation { request: &request, version, fees: Fees::new(&request).unwrap() };
+        |version| Invocation { request: &request, version, fees: Fees::try_new(&request).unwrap() };
     for version in 1..6 {
-        let baseline = Invocation { request: &empty, version, fees: Fees::new(&empty).unwrap() };
+        let baseline =
+            Invocation { request: &empty, version, fees: Fees::try_new(&empty).unwrap() };
         assert_eq!(
             make(version).arguments(&gas, Mode::Execute).unwrap(),
             baseline.arguments(&gas, Mode::Execute).unwrap(),
@@ -125,7 +126,7 @@ fn fee_fields_match_the_runtime_arguments_and_sender_cap() {
         let access = fields.get("accessList").is_some();
         let request: TransactionRequest = serde_json::from_value(fields).unwrap();
         for version in 1..=6 {
-            let fees = Fees::new(&request).unwrap();
+            let fees = Fees::try_new(&request).unwrap();
             assert_eq!(fees.cap(), U256::from(sender_cap));
             let invocation = Invocation { request: &request, version, fees };
             let mut expected = (H160::zero(), Vec::<u8>::new(), U256::zero(), gas).encode();

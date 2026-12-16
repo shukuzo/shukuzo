@@ -216,7 +216,7 @@ impl Index {
         }
         let hold = crate::store::Hold::Captured(*blocks.start());
         let core = self.history.core();
-        let mut rows = crate::import::cursor::Rows::new(
+        let mut rows = crate::import::cursor::Rows::try_new(
             Arc::clone(core),
             &core.chain.genesis_hash(),
             key,

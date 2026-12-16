@@ -23,7 +23,7 @@ impl Wake for Notified {
 
 #[test]
 fn async_byte_admission_waits_for_released_capacity() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     let mut held = budget.charge(32).unwrap();
     let notified = Arc::new(Notified::default());
     let waker = Waker::from(Arc::clone(&notified));
@@ -50,7 +50,7 @@ fn async_byte_admission_waits_for_released_capacity() {
 
 #[test]
 fn async_byte_admission_drop_wakes_every_fitting_waiter() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     let held = budget.charge(32).unwrap();
     let notified = [Arc::new(Notified::default()), Arc::new(Notified::default())];
     let wakers = notified.each_ref().map(|wake| Waker::from(Arc::clone(wake)));
@@ -78,7 +78,7 @@ fn async_byte_admission_drop_wakes_every_fitting_waiter() {
 
 #[test]
 fn async_byte_admission_observes_release_on_another_thread() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     let held = budget.charge(32).unwrap();
     let notified = Arc::new(Notified::default());
     let waker = Waker::from(Arc::clone(&notified));
@@ -107,7 +107,7 @@ fn async_byte_admission_observes_release_on_another_thread() {
 
 #[test]
 fn async_byte_admission_cancellation_preserves_the_existing_owner() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     let mut owner = budget.charge(8).unwrap();
     let mut held = budget.charge(24).unwrap();
     let mut context = Context::from_waker(Waker::noop());
@@ -128,7 +128,7 @@ fn async_byte_admission_cancellation_preserves_the_existing_owner() {
 
 #[test]
 fn async_byte_admission_growth_adds_only_the_released_bytes() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     let mut owner = budget.charge(8).unwrap();
     let mut held = budget.charge(24).unwrap();
     let mut context = Context::from_waker(Waker::noop());
@@ -164,7 +164,7 @@ impl Wake for Inspect {
 
 #[test]
 fn async_byte_admission_notifies_after_all_account_locks_are_released() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     let mut held = budget.charge(32).unwrap();
     let inspect =
         Arc::new(Inspect { budget: Arc::clone(&budget), unlocked: AtomicBool::new(false) });
@@ -184,7 +184,7 @@ fn async_byte_admission_notifies_after_all_account_locks_are_released() {
 
 #[test]
 fn async_byte_admission_preserves_a_wakeup_before_the_next_poll() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     let held = budget.charge(32).unwrap();
     let mut context = Context::from_waker(Waker::noop());
     let mut waiting = Box::pin(budget.charge_wait(32));
@@ -202,7 +202,7 @@ fn async_byte_admission_preserves_a_wakeup_before_the_next_poll() {
 
 #[test]
 fn async_byte_admission_rejects_impossible_and_reserved_requests() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     let mut context = Context::from_waker(Waker::noop());
     let mut too_large = Box::pin(budget.charge_wait(33));
     assert!(matches!(
@@ -231,7 +231,7 @@ fn async_byte_admission_rejects_impossible_and_reserved_requests() {
 
 #[test]
 fn admission_refuses_before_ownership_changes() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     assert!(matches!(budget.charge(33), Err(MemoryError::Exhausted)));
     let mut charge = budget.charge(8).unwrap();
     assert_eq!(remaining(&budget), 24);
@@ -282,7 +282,7 @@ fn query_admission_rolls_back_reservation_and_releases_with_the_last_owner() {
 /// its budget as they were, and a later one that succeeds is admitted exactly once.
 #[test]
 fn refused_reservation_leaves_the_charge_unchanged() {
-    let budget = Arc::new(Budget::new(usize::MAX).unwrap());
+    let budget = Arc::new(Budget::try_new(usize::MAX).unwrap());
     let mut charge = budget.charge(3).unwrap();
     let mut items = vec![1_u8];
     let held = (charge.bytes(), remaining(&budget), items.capacity());
@@ -301,7 +301,7 @@ fn refused_reservation_leaves_the_charge_unchanged() {
 
 #[test]
 fn transferred_byte_credit_keeps_each_allocation_owner_charged() {
-    let budget = Arc::new(Budget::new(32).unwrap());
+    let budget = Arc::new(Budget::try_new(32).unwrap());
     let mut body = budget.charge(32).unwrap();
     let control = body.split(8);
     assert_eq!(body.bytes(), 24);
@@ -320,8 +320,8 @@ fn transferred_byte_credit_keeps_each_allocation_owner_charged() {
 
 #[test]
 fn stack_budget_admits_the_limit_and_distinguishes_overflow() {
-    assert!(matches!(Budget::new(0), Err(MemoryError::InvalidLimit)));
-    let mut budget = Budget::new(32).unwrap();
+    assert!(matches!(Budget::try_new(0), Err(MemoryError::InvalidLimit)));
+    let mut budget = Budget::try_new(32).unwrap();
     assert_eq!(budget.remaining(), 32);
     budget.spend(32).unwrap();
     budget.spend(0).unwrap();
@@ -420,7 +420,7 @@ fn recorded_over_limit_growth_tracks_backing_account_across_partial_shrink_and_r
 
 #[test]
 fn plain_budget_recorded_over_limit_sets_remaining_zero_and_refuses_next_admission() {
-    let budget = Arc::new(Budget::new(16).unwrap());
+    let budget = Arc::new(Budget::try_new(16).unwrap());
     let mut charge = budget.charge(12).unwrap();
     charge.record(24);
     assert_eq!(budget.remaining(), 0);

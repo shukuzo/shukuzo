@@ -62,7 +62,7 @@ fn signed_and_unsigned_keys_have_no_common_domain() {
     ));
     let (older, newer) = pair();
     assert!(matches!(
-        Boundary::new(&domain(older), &domain(newer), &mut tests::admission()),
+        Boundary::try_new(&domain(older), &domain(newer), &mut tests::admission()),
         Err(AlignmentError::Incompatible)
     ));
 }
@@ -71,7 +71,7 @@ fn signed_and_unsigned_keys_have_no_common_domain() {
 fn a_key_keeps_its_membership_when_the_declared_integer_widens() {
     let (narrow, old) = declaration::<u16>();
     let (wide, new) = declaration::<u32>();
-    let boundary = Boundary::new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
+    let boundary = Boundary::try_new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
     let key = [7, 0, 0, 0];
     let old_members = members(&key, &[narrow.clone(), narrow], &[0]);
     let new_members = members(&key, &[wide], &[0]);
@@ -87,7 +87,8 @@ fn a_key_keeps_its_membership_when_the_declared_integer_widens() {
 fn a_refused_second_prefix_refunds_the_first_prefix() {
     let (_, older) = declaration::<u16>();
     let (_, newer) = declaration::<u32>();
-    let boundary = Boundary::new(&domain(older), &domain(newer), &mut tests::admission()).unwrap();
+    let boundary =
+        Boundary::try_new(&domain(older), &domain(newer), &mut tests::admission()).unwrap();
     let literal = UInt32Array::from(vec![7]);
     let observe = |refuse_at: Option<usize>| {
         let state = Arc::new(parking_lot::Mutex::new((0_usize, 0_usize)));
@@ -141,7 +142,7 @@ enum New {
 fn an_untouched_key_uses_distinct_prefixes_for_retagged_members() {
     let (old_key, old) = declaration::<Old>();
     let (new_key, new) = declaration::<New>();
-    let boundary = Boundary::new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
+    let boundary = Boundary::try_new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
     let mut charge = tests::admission();
     let key = [0];
     let before = members(&key, core::slice::from_ref(&old_key), &[0]);
@@ -191,7 +192,7 @@ fn a_missing_named_field_and_zero_are_different_key_members() {
     let (new_key, new) = declaration::<After>();
     let (pad_byte, _) = declaration::<u8>();
     let (pad_word, _) = declaration::<u16>();
-    let boundary = Boundary::new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
+    let boundary = Boundary::try_new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
     let key = [0, 7, 0, 0, 0];
     let before = members(&key, &[pad_byte, old_key, pad_word], &[1]);
     let after = members(&key, &[new_key], &[0]);
@@ -221,7 +222,7 @@ fn a_missing_named_field_and_zero_are_different_key_members() {
 fn equivalent_declarations_share_one_unframed_seek() {
     let (old_key, old) = declaration::<u16>();
     let (_, new) = declaration_with_registry::<u16>(true);
-    let boundary = Boundary::new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
+    let boundary = Boundary::try_new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
     let key = [7, 0];
     let before = members(&key, &[old_key], &[0]);
     let mut charge = tests::admission();

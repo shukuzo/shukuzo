@@ -97,7 +97,7 @@ fn shell(args: &[&str], input: &str) -> Output {
 
 fn cost(line: &str) -> (u64, u64, usize) {
     let (blocks, rest) = line.split_once(" blocks read, ").unwrap();
-    let (bytes, rest) = rest.split_once(" bytes read, ").unwrap();
+    let (bytes, rest) = rest.split_once(" bytes fetched, ").unwrap();
     let peak = rest.strip_suffix(" bytes held").unwrap();
     (blocks.parse().unwrap(), bytes.parse().unwrap(), peak.parse().unwrap())
 }

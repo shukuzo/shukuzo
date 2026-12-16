@@ -48,7 +48,7 @@ pub(crate) fn table(
         return Ok(ViewTable::new(crate::table::empty(schema)?, None));
     } else {
         let prepared =
-            Prepared::new(statement, entry.clone(), Occurrence::Keys, value, blocks.clone())?;
+            Prepared::try_new(statement, entry.clone(), Occurrence::Keys, value, blocks.clone())?;
         Relation { schema, prepared: Arc::new(prepared) }
     };
     let table = Reader::new(Source::Keys, blocks.clone(), Arc::new(operator), None);

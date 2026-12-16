@@ -163,7 +163,7 @@ pub(crate) fn merkle(
     }
     // reason: ordered Entry::of groups are unique; apply moves their standalone depth-zero
     // nodes to the depths their neighbours determine without sorting the groups again.
-    let merkle = MerkleValues::new(Vec::new())?.apply(elements, |_, _| 0)?;
+    let merkle = MerkleValues::try_new(Vec::new())?.apply(elements, |_, _| 0)?;
     let _ = merkle.materialize(&mut db);
     Ok((merkle, db))
 }
@@ -187,7 +187,7 @@ fn opening_a_held_state_hashes_no_header() {
             logs: vec![sp_runtime::DigestItem::Other(vec![7; 1 << 20])],
         },
     };
-    let held = Materialized::new(
+    let held = Materialized::try_new(
         &state,
         Unfinalized::new(header.clone(), Vec::new(), Vec::new(), StateVersion::V1),
     )
@@ -305,7 +305,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         }
         let header = shukuzo_test_support::history::child(&previous, *sdk.root());
         let child_delta = delta.clone();
-        let held = Materialized::new(
+        let held = Materialized::try_new(
             &state,
             Unfinalized::new(
                 header.clone(),
@@ -772,7 +772,7 @@ fn sdk_iteration_survives_commit() {
                   finalized: crate::finality::Finalized| {
         let _import = store.import_lock().write();
         store.commit(
-            Materialized::new(
+            Materialized::try_new(
                 &store.state().unwrap(),
                 Unfinalized::new(
                     header.clone(),
@@ -823,7 +823,7 @@ fn sdk_iteration_survives_commit() {
         let _import = committing.import_lock().write();
         done.send(
             committing.commit(
-                Materialized::new(
+                Materialized::try_new(
                     &committing.state().unwrap(),
                     Unfinalized::new(
                         header,
@@ -1080,7 +1080,7 @@ fn unfinalized_merge_matches_ext() {
     {
         let _import = store.import_lock().write();
         store.commit(
-            Materialized::new(
+            Materialized::try_new(
                 &store.state().unwrap(),
                 Unfinalized::new(
                     second.clone(),
@@ -1155,7 +1155,7 @@ fn unfinalized_merge_matches_ext() {
         post.apply_transaction(expected.transaction_storage_root, expected.transaction);
         references.push(post);
         blocks.push(
-            Materialized::new(
+            Materialized::try_new(
                 &state,
                 Unfinalized::new(
                     Header {
@@ -1251,7 +1251,7 @@ fn flat_first_payload(version: StateVersion, fill: u8) -> Option<(Vec<u8>, Paylo
     }
     .unwrap();
     let mut published = store.core().facts();
-    published.view = Arc::new(crate::store::view::View::new(&store.core().state).unwrap());
+    published.view = Arc::new(crate::store::view::View::try_new(&store.core().state).unwrap());
     store.core().install(store.core().opened(published).unwrap());
     let state = store.state().unwrap();
     state.flat().rows(None).first(&key, key.len() * 2, None).unwrap()

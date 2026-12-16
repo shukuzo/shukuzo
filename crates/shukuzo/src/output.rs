@@ -96,7 +96,7 @@ fn file<W: Write + Send>(
     schema: &SchemaRef,
     format: export::Format,
 ) -> Result<Sink<W>, CommandError> {
-    Writer::new(output, Arc::clone(schema), format).map(Sink::File).map_err(CommandError::Write)
+    Writer::try_new(output, Arc::clone(schema), format).map(Sink::File).map_err(CommandError::Write)
 }
 
 /// Writes `batch` to `writer`, fixing a table's column widths by the first batch.

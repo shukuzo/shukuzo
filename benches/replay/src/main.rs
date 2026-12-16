@@ -361,10 +361,10 @@ impl Replay {
             None,
         )?;
         let admission = Store::admit_directory(from, CACHE_BYTES)?;
-        let (existing, _) = Request::new(document, &executor, None, admission.chain())?;
+        let (existing, _) = Request::try_new(document, &executor, None, admission.chain())?;
         let source = admission.open_existing(existing, resources())?;
         let blocks_per_file = NonZeroU32::new(source.chain().blocks_per_file());
-        let (request, storage) = Request::new(document, &executor, blocks_per_file, None)?;
+        let (request, storage) = Request::try_new(document, &executor, blocks_per_file, None)?;
         let pruning = Pruning { states: Some(WINDOW), blocks: Some(WINDOW) };
         let randomness = &shukuzo_store::testing::RANDOMNESS;
         let target = Store::open(into, request, Some(pruning), resources(), None, randomness)?;

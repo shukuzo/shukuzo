@@ -149,7 +149,7 @@ fn proof_commands_verify_raw_scope_without_a_store() {
         });
         assert_eq!(output, Vec::<u8>::new());
     }
-    let merkle = MerkleValues::new(Vec::new()).unwrap();
+    let merkle = MerkleValues::try_new(Vec::new()).unwrap();
     let (chain, header) = input(merkle.root());
     let proof = Proof {
         version: 1,
@@ -253,7 +253,7 @@ async fn proof_export_selects_kept_files() {
     .unwrap();
     let proof = Proof::read(&std::fs::read(&path).unwrap()[..], &mut Charge::default()).unwrap();
     let either::Either::Left(read) = proof
-        .verify(store.chain(), &Arc::new(shukuzo_core::memory::Budget::new(256 << 20).unwrap()))
+        .verify(store.chain(), &Arc::new(shukuzo_core::memory::Budget::try_new(256 << 20).unwrap()))
         .unwrap()
     else {
         panic!("point");
@@ -375,7 +375,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
             format!("0x{}", hex::encode(&key)): "0x09"
         }
     });
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -450,7 +450,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");
     store.close_all().unwrap();
 
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     for (trie, expected) in [(None, vec![8]), (Some(child.clone()), vec![10])] {
         let mut scope = vec!["--at", "31", "--key", &key_name];
         if trie.is_some() {

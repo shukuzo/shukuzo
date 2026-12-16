@@ -752,7 +752,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let open = || {
-        let (chain, storage) = crate::chain::Request::new(
+        let (chain, storage) = crate::chain::Request::try_new(
             &document,
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),

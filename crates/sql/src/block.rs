@@ -63,7 +63,7 @@ const _: () = assert!(
 /// The width of a hash column, in bytes.
 const HASH_WIDTH: i32 = 32;
 
-/// The counters of a scan: header bytes scanned, header payloads read and header logical decodes.
+/// The counters of a scan: header bytes fetched, header payloads read and header logical decodes.
 const COUNTERS: usize = 3;
 
 impl BlocksColumn {
@@ -438,7 +438,7 @@ impl BlocksTable {
         metrics: Option<&ExecutionPlanMetricsSet>,
     ) -> SendableRecordBatchStream {
         let counters = metrics.map(|metrics| {
-            ["header_bytes_scanned", "header_payloads_read", "header_logical_decodes"]
+            ["header_bytes_fetched", "header_payloads_read", "header_logical_decodes"]
                 .map(|name| MetricBuilder::new(metrics).counter(name, 0))
         });
         let source = self.clone();
@@ -533,7 +533,7 @@ impl BlocksTable {
             let scanned = self.headers(&range, memory, &mut hashes, &mut reads);
             if let Some(control) = control {
                 control.record_range(range.clone());
-                control.add_bytes(reads.requested_bytes);
+                control.add_bytes_fetched(reads.requested_bytes);
             }
             if let Some(counters) = counters {
                 // reason: both arrays carry the three header counters in the same order.

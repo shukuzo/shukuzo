@@ -10,7 +10,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan, Projection, TableScan, TableSc
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use shukuzo_kernel::limits::Depth;
 
-use crate::history::{HistoryTable, Selection};
+use crate::history::HistoryTable;
 use crate::{error, session, table};
 
 /// Narrows a typed history scan's `value` to the paths the projection directly above it reads,
@@ -218,7 +218,7 @@ fn narrow(
     Ok(Some(HistoryTable {
         inputs: raw.inputs.clone(),
         schema: fields,
-        selection: Some(Selection { _memory: memory, paths: Arc::from(paths) }),
+        selection: Some((memory, Arc::from(paths))),
         pool: Arc::clone(&raw.pool),
         ss58: raw.ss58,
         view: raw.view.clone(),

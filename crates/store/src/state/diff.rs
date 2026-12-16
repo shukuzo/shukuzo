@@ -240,7 +240,7 @@ impl DiffCursor {
                 return ControlFlow::Break(());
             }
             if let Some(row) =
-                Rows::new(Arc::clone(changes), child.map(ChildInfo::storage_key), prefix, after)
+                Rows::try_new(Arc::clone(changes), child.map(ChildInfo::storage_key), prefix, after)
             {
                 self.rows.push(row);
             }

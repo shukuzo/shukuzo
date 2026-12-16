@@ -213,14 +213,14 @@ pub(crate) fn refusal(
     #[expect(clippy::disallowed_methods, reason = "a refusal reports the statement's elapsed time")]
     let elapsed = started.elapsed().as_millis();
     let blocks = control.blocks_read();
-    let bytes = control.bytes_read();
+    let bytes = control.bytes_fetched();
     let advice = if denial.reader == "ORDER BY" {
         "Add LIMIT, or select fewer columns."
     } else {
         "Read fewer blocks or fewer columns."
     };
     let refusal = DataFusionError::ResourcesExhausted(format!(
-        "{denial}, after {elapsed} ms, {blocks} blocks read and {bytes} bytes read. {advice}"
+        "{denial}, after {elapsed} ms, {blocks} blocks read and {bytes} bytes fetched. {advice}"
     ));
     let mut cause = &error;
     let mut contexts = Vec::new();
@@ -243,6 +243,9 @@ pub(crate) fn refusal(
 }
 
 /// The three measurements of a completed statement, in Flight wire order.
+///
+/// Bytes fetched are spans of the store's closed files asked for by this statement;
+/// what memory already held costs none.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cost {
     pub blocks: u64,
@@ -256,13 +259,13 @@ impl Cost {
             .pool()
             .downcast_ref::<Pool>()
             .expect("served statements use the statement pool");
-        Self { blocks: control.blocks_read(), bytes: control.bytes_read(), peak: pool.peak() }
+        Self { blocks: control.blocks_read(), bytes: control.bytes_fetched(), peak: pool.peak() }
     }
 }
 
 impl fmt::Display for Cost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { blocks, bytes, peak } = self;
-        write!(f, "{blocks} blocks read, {bytes} bytes read, {peak} bytes held")
+        write!(f, "{blocks} blocks read, {bytes} bytes fetched, {peak} bytes held")
     }
 }

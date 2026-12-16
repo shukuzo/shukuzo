@@ -52,7 +52,7 @@ pub(crate) struct Writing<'store> {
 }
 
 impl<'store> Writing<'store> {
-    pub(crate) fn new(store: &'store Store) -> Result<Self, StoreError> {
+    pub(crate) fn try_new(store: &'store Store) -> Result<Self, StoreError> {
         Ok(Self {
             directory: &store.core().directory,
             // Directory spills and staged array pages are unnamed files, so outputs share scratch.
@@ -737,7 +737,7 @@ fn written_files(
     } else {
         Vec::new()
     };
-    let writing = Writing::new(store)?;
+    let writing = Writing::try_new(store)?;
     let lease = Arc::new({
         let _files_guard = store.core().files.read();
         store.core().lease(origin.flat)
@@ -782,7 +782,7 @@ fn preparation<'wanted>(
     if wanted.is_empty() {
         return Ok(None);
     }
-    index::closing::Preparation::new(
+    index::closing::Preparation::try_new(
         store,
         wanted,
         declarations,
@@ -1496,7 +1496,7 @@ fn file_record(
             for held in counts.values() {
                 count = count.checked_add(u64::from(*held)).ok_or(StoreError::CountOverflow)?;
             }
-            file::LogicalWrites::new(if count == 0 {
+            file::LogicalWrites::try_new(if count == 0 {
                 Vec::new()
             } else {
                 vec![(entry.clone(), count)]
@@ -1515,7 +1515,7 @@ pub(crate) struct Replacement {
 }
 
 impl Replacement {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         kind: Kind,
         range: file::Range,
         claim: &file::raw::Claim,
@@ -1773,10 +1773,10 @@ impl Revisions {
     pub(crate) fn matches(&self, table: &Blocks<'_>) -> Result<bool, StoreError> {
         let mut expected = self.rows.iter();
         for row in table.range(
-            crate::block::Key { number: *self.blocks.start(), hash: [0; blockchain::HASH_LEN] }
+            crate::block::Key { number: *self.blocks.start(), hash: [0; blockchain::HASH_BYTES] }
                 ..=crate::block::Key {
                     number: *self.blocks.end(),
-                    hash: [u8::MAX; blockchain::HASH_LEN],
+                    hash: [u8::MAX; blockchain::HASH_BYTES],
                 },
         )? {
             let (key, row) = row?;
@@ -1800,10 +1800,10 @@ impl Revisions {
             reason = "The blocks are a closing's range, which starts at or below its end."
         )]
         let captured = self.rows.range(
-            crate::block::Key { number: *blocks.start(), hash: [0; blockchain::HASH_LEN] }
+            crate::block::Key { number: *blocks.start(), hash: [0; blockchain::HASH_BYTES] }
                 ..=crate::block::Key {
                     number: *blocks.end(),
-                    hash: [u8::MAX; blockchain::HASH_LEN],
+                    hash: [u8::MAX; blockchain::HASH_BYTES],
                 },
         );
         for (key, _) in captured {
@@ -2060,7 +2060,7 @@ pub(crate) fn write(
     observer: Option<&mut index::closing::Closing<'_, '_>>,
     output: &mut fs::File,
 ) -> Result<Option<(file::raw::Claim, snapshot::Counts)>, StoreError> {
-    let writing = Writing::new(store)?;
+    let writing = Writing::try_new(store)?;
     let published = store.core().published.load_full();
     let written = Writer::prepare(&writing, &published, state, region.kind, range)?.write(
         region.rows,

@@ -529,7 +529,7 @@ mod tests {
                 };
                 elements.push(merkle::Row { entry, value: StorageBytes { hashed, bytes: value } });
             }
-            let expected = MerkleValues::new(elements).unwrap();
+            let expected = MerkleValues::try_new(elements).unwrap();
 
             assert_eq!(
                 nodes.get(&root, hash_db::EMPTY_PREFIX),

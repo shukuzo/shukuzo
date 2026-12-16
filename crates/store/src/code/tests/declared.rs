@@ -120,7 +120,7 @@ pub(crate) fn row(
 }
 
 fn metadata(code: &[u8]) -> crate::runtime::Metadata {
-    crate::runtime::Code::new(code, &shukuzo_test_support::runtime::executor())
+    crate::runtime::Code::try_new(code, &shukuzo_test_support::runtime::executor())
         .unwrap()
         .metadata()
         .unwrap()
@@ -730,11 +730,11 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
             charge,
         )
     };
-    let tiny = Arc::new(Budget::new(1).unwrap());
+    let tiny = Arc::new(Budget::try_new(1).unwrap());
     let mut refused = tiny.charge(0).unwrap();
     assert_eq!(read(10, &mut refused).unwrap_err().kind(), crate::ErrorKind::Exhausted);
     assert_eq!(tiny.remaining(), 1);
-    let budget = Arc::new(Budget::new(1 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(1 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let rows = read(10, &mut charge).unwrap();
     assert!(charge.bytes() > 0);
@@ -1336,7 +1336,7 @@ fn unread_metadata_keeps_the_recorded_cause() {
         Input { first: 0, codes: [acting::<u32>(1), code], substitutes: serde_json::json!({}) };
     let (_directory, store, _) =
         tests::coded(input, |number| usize::from(number >= 4), &[], |_| None, 8, None, 1024);
-    let budget = Arc::new(Budget::new(4 * size_of::<(u32, declared::Held)>()).unwrap());
+    let budget = Arc::new(Budget::try_new(4 * size_of::<(u32, declared::Held)>()).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let rows = store.read_view().extensions(&(6..=6), &mut charge).unwrap();
     assert_eq!(rows, [(4, declared::Held::Untyped(Some(hash)))]);

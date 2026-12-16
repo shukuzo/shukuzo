@@ -36,7 +36,7 @@ pub(crate) fn materialize(
 }
 
 fn merkle(value: u8) -> MerkleValues {
-    MerkleValues::new(vec![Row {
+    MerkleValues::try_new(vec![Row {
         entry: Entry::of(b"key").into_owned(),
         value: StorageBytes::inline(vec![value]),
     }])
@@ -117,7 +117,7 @@ fn proven_merkle_values_requires_every_root() {
 }
 
 fn charge() -> Charge {
-    Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap()).charge(0).unwrap()
+    Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap()).charge(0).unwrap()
 }
 
 #[test]
@@ -241,12 +241,12 @@ fn native_merkle_deltas_reposition_unchanged_boundaries() {
             Value::Inline(value),
         )
     };
-    let parent = MerkleValues::new(vec![Row {
+    let parent = MerkleValues::try_new(vec![Row {
         entry: Entry::of(&first).into_owned(),
         value: StorageBytes::inline(leaf(&first_key, &[7])),
     }])
     .unwrap();
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
     let before = budget.remaining();
     {
         let mut charge = budget.charge(0).unwrap();
@@ -269,7 +269,7 @@ fn native_merkle_deltas_reposition_unchanged_boundaries() {
         assert_eq!(back.elements()[0].value(), parent.elements()[0].value());
     }
     assert_eq!(budget.remaining(), before);
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let error = verify::apply(
         &parent,
@@ -284,7 +284,7 @@ fn native_merkle_deltas_reposition_unchanged_boundaries() {
 #[test]
 fn native_merkle_deltas_share_large_unchanged_short_values() {
     let bytes = 1 << 20;
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(4 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(4 << 20).unwrap());
     let mut retained = budget.charge(2 * bytes + (64 << 10)).unwrap();
     let first = [0x10; 32];
     let second = [0x11; 32];
@@ -298,7 +298,7 @@ fn native_merkle_deltas_share_large_unchanged_short_values() {
             Value::Inline(value),
         )
     };
-    let parent = MerkleValues::new(vec![
+    let parent = MerkleValues::try_new(vec![
         Row {
             entry: Entry::of(&first).into_owned(),
             value: StorageBytes::inline(leaf(&first_key, 1, &[7])),
@@ -352,7 +352,7 @@ fn native_merkle_deltas_share_large_unchanged_short_values() {
 #[test]
 fn proven_code_identities_are_charged_before_the_fold() {
     let code = |value: u8| {
-        let merkle = MerkleValues::new(vec![Row {
+        let merkle = MerkleValues::try_new(vec![Row {
             entry: Entry::of(sp_storage::well_known_keys::CODE).into_owned(),
             value: StorageBytes::inline(vec![value; 40]),
         }])
@@ -390,7 +390,7 @@ fn proven_code_identities_are_charged_before_the_fold() {
         let slots = count as usize * (size_of::<Finalized>() + size_of::<(u32, Option<H256>)>());
         let retained = verify::retained(code(1).elements()).unwrap();
         let peak = slots + retained * count.min(2) as usize;
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(peak).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(peak).unwrap());
         let proven = verify::merkle_values(rows(), &finalized, budget.charge(0).unwrap()).unwrap();
         assert_eq!(proven.code.len(), count as usize);
         assert_eq!(proven.code.capacity(), count as usize);
@@ -398,7 +398,7 @@ fn proven_code_identities_are_charged_before_the_fold() {
         assert_eq!(proven.charge.bytes(), slots);
         assert_eq!(proven.held.bytes(), retained);
         drop(proven);
-        let tight = Arc::new(shukuzo_core::memory::Budget::new(peak - 1).unwrap());
+        let tight = Arc::new(shukuzo_core::memory::Budget::try_new(peak - 1).unwrap());
         assert_eq!(
             verify::merkle_values(rows(), &finalized, tight.charge(0).unwrap()).unwrap_err().kind(),
             ErrorKind::Exhausted
@@ -417,7 +417,7 @@ fn proven_code_identities_are_charged_before_the_fold() {
         let (values, first) = verify::linked(rows(), &finalized).unwrap().swap_remove(0);
         let (step, charge) = (admitted.charge(0).unwrap(), admitted.charge(0).unwrap());
         let (result, _) = crate::tests::allocated(|| {
-            verify::Proven::new(values, first, step, count as usize, charge)
+            verify::Proven::try_new(values, first, step, count as usize, charge)
         });
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Exhausted);
         assert_eq!(
@@ -470,7 +470,7 @@ fn point_proof_admission_refusals_preserve_their_cause_and_release_charges() {
             }
         }
         .unwrap();
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         let proven = verify::read::read(&finalized, selected, &proof, &keys, &budget).unwrap();
         assert_eq!(proven.values(), &entries);
         drop(proven);

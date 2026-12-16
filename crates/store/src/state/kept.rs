@@ -212,7 +212,7 @@ pub(crate) enum PositionedRow<V> {
 impl<R: StorageRow> HistoryRows<R> {
     /// The selected main entries or child trie of the finalized state after the leased block,
     /// through the reader's publication.
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         publication: &Arc<Publication>,
         chain: &H256,
         block: Option<u32>,
@@ -1129,7 +1129,7 @@ impl Selections {
                     Some(child) => Entry::Child(Box::from(child.storage_key())),
                     None => Entry::Main(Entry::of(key).into_owned()),
                 };
-                let selection = Selection::new(published, block, &entry, key.len(), budget)?;
+                let selection = Selection::try_new(published, block, &entry, key.len(), budget)?;
                 selections.charge.reserve(&mut selections.entries, 1)?;
                 // reason: the entry's key bytes are held with its selection.
                 selections.charge.grow(parity_scale_codec::Encode::encoded_size(&entry))?;
@@ -1273,7 +1273,7 @@ impl Selection {
     }
 
     /// The selection of `entry` at `block` from `published`: one catalogue lookup.
-    fn new(
+    fn try_new(
         published: &Committed,
         block: u32,
         entry: &Entry,
@@ -1708,7 +1708,7 @@ pub(crate) mod tests {
         state: &crate::BlockTrie,
         from: Bound<&[u8]>,
     ) -> Option<(Vec<u8>, StorageBytes<Vec<u8>>)> {
-        HistoryRows::<file::Row>::new(
+        HistoryRows::<file::Row>::try_new(
             &Arc::new(Publication::current(store.core())),
             &store.chain().genesis_hash(),
             Some(number),
@@ -1757,7 +1757,7 @@ pub(crate) mod tests {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let merkle = MerkleValues::new(vec![Row {
+        let merkle = MerkleValues::try_new(vec![Row {
             entry: Entry::of(b"retained").into_owned(),
             value: StorageBytes::inline(vec![7; 4096]),
         }])
@@ -1765,7 +1765,7 @@ pub(crate) mod tests {
         let root = merkle.root();
         crate::store::tests::overlay(&store, merkle);
         let captured = store.state().unwrap();
-        let empty = MerkleValues::new(Vec::new()).unwrap();
+        let empty = MerkleValues::try_new(Vec::new()).unwrap();
         let replaced = empty.root();
         crate::store::tests::overlay(&store, empty);
         assert_eq!(captured.merkle().unwrap().root(), root);
@@ -1780,7 +1780,7 @@ pub(crate) mod tests {
             &[shukuzo_test_support::spec::small_genesis()],
         );
         // reason: a hashed short value is not its merkle value, so no held history answers it.
-        let merkle = MerkleValues::new(vec![Row {
+        let merkle = MerkleValues::try_new(vec![Row {
             entry: Entry::of(b"present").into_owned(),
             value: StorageBytes::hashed(vec![7; 32]),
         }])
@@ -1797,7 +1797,7 @@ pub(crate) mod tests {
             )
         };
         let next = |block: Option<u32>, child: Option<&ChildInfo>| {
-            HistoryRows::<file::Row>::new(
+            HistoryRows::<file::Row>::try_new(
                 &Arc::new(Publication::current(store.core())),
                 &genesis,
                 block,
@@ -1812,7 +1812,7 @@ pub(crate) mod tests {
             .transpose()
         };
         let rows = |upper: Bound<&[u8]>| {
-            HistoryRows::<file::Row>::new(
+            HistoryRows::<file::Row>::try_new(
                 &Arc::new(Publication::current(store.core())),
                 &genesis,
                 Some(100),
@@ -1995,7 +1995,7 @@ pub(crate) mod tests {
             let (region, _) = pin.region().unwrap();
             pin.region_bytes(&region).unwrap()
         };
-        let budget = Arc::new(Budget::new(2 * workspace + file::READ_BYTES).unwrap());
+        let budget = Arc::new(Budget::try_new(2 * workspace + file::READ_BYTES).unwrap());
         let mut charge = budget.charge(0).unwrap();
         let mut values = Vec::new();
         read_merkle(&held(), 1..=2, &mut values, &mut charge).unwrap();
@@ -2018,7 +2018,7 @@ pub(crate) mod tests {
                 trie_db::node::Value::Inline(&[value]),
             )
         };
-        let base = MerkleValues::new(vec![
+        let base = MerkleValues::try_new(vec![
             Row { entry: Entry::of(&prefix).into_owned(), value: StorageBytes::inline(leaf(1, 1)) },
             Row { entry: Entry::of(b"z").into_owned(), value: StorageBytes::inline(vec![9]) },
         ])
@@ -2154,7 +2154,7 @@ pub(crate) mod tests {
         let mut no_workspace = crate::tests::observed_charge(|_: usize| -> bool {
             panic!("borrowed live values and generation cursors need no payload workspace")
         });
-        let mut rows = crate::import::cursor::Rows::new(
+        let mut rows = crate::import::cursor::Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(b"changed").into_owned()))),
@@ -2228,8 +2228,8 @@ pub(crate) mod tests {
             assert!(store.close().unwrap().is_some());
         }
         let kept = state(&store, 4094);
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
-        let mut rows = HistoryRows::<file::Row>::new(
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
+        let mut rows = HistoryRows::<file::Row>::try_new(
             &Arc::new(Publication::current(store.core())),
             &store.chain().genesis_hash(),
             Some(4094),
@@ -2487,7 +2487,7 @@ pub(crate) mod tests {
             .iter()
             .map(|(number, kept)| next(&store, *number, kept, Bound::Unbounded))
             .collect();
-        let mut changes = crate::import::cursor::Rows::new(
+        let mut changes = crate::import::cursor::Rows::try_new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(b"raw").into_owned()))),
@@ -2860,7 +2860,7 @@ pub(crate) mod tests {
         let directories =
             [shukuzo_test_utils::directory::scratch(), shukuzo_test_utils::directory::scratch()];
         let stores = directories.each_ref().map(|directory| chain.open(directory.path(), Some(2)));
-        let budgets = [0, 1].map(|_| Arc::new(Budget::new(1 << 20).unwrap()));
+        let budgets = [0, 1].map(|_| Arc::new(Budget::try_new(1 << 20).unwrap()));
         let mut heads = stores.each_ref().map(|store| append(&chain, store, &chain.headers[0], 1));
         let mut readers = stores.each_ref().map(|store| state(store, heads[0].number));
         for (reader, budget) in readers.iter_mut().zip(&budgets) {
@@ -3546,7 +3546,7 @@ pub(crate) mod tests {
             let child = ChildInfo::new_default(&vec![7; child_length]);
             let prefixed = child.prefixed_storage_key();
             let entry = Entry::Child(child.storage_key().into());
-            let mut selection = Selection::new(&published, 0, &entry, 0, None).unwrap();
+            let mut selection = Selection::try_new(&published, 0, &entry, 0, None).unwrap();
             for key_length in key_lengths {
                 let key = vec![9; key_length];
                 let expected = <(&'static [u8], &'static [u8]) as redb::Value>::as_bytes(&(
@@ -3574,9 +3574,9 @@ pub(crate) mod tests {
         );
         let published = store.core().published.load_full();
         let entry = Entry::Child(b"later".as_slice().into());
-        let budget = Arc::new(Budget::new(1024).unwrap());
+        let budget = Arc::new(Budget::try_new(1024).unwrap());
         let available = budget.remaining();
-        let mut selection = Selection::new(&published, 0, &entry, 4, Some(&budget)).unwrap();
+        let mut selection = Selection::try_new(&published, 0, &entry, 4, Some(&budget)).unwrap();
         let capacity = selection.child.as_ref().unwrap().encoded.capacity();
         let remaining = budget.remaining();
         let longer = vec![9; 256];
@@ -3780,7 +3780,7 @@ pub(crate) mod tests {
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
         let published = store.core().published.load_full();
         assert!(published.published.indexes.contains_key(&start));
-        let budget = Arc::new(Budget::new(1 << 30).unwrap());
+        let budget = Arc::new(Budget::try_new(1 << 30).unwrap());
         let (mut merge, charge) = crate::close::merge::Merge::entry(
             &store.chain().genesis_hash(),
             &entry,
@@ -3870,7 +3870,7 @@ pub(crate) mod tests {
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
         let published = store.core().published.load_full();
         assert!(published.published.indexes.contains_key(&interval));
-        let budget = Arc::new(Budget::new(1 << 30).unwrap());
+        let budget = Arc::new(Budget::try_new(1 << 30).unwrap());
         let (mut merge, charge) = crate::close::merge::Merge::entry(
             &store.chain().genesis_hash(),
             &entry,

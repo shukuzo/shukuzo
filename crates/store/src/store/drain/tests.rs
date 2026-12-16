@@ -32,7 +32,7 @@ fn segment_rows_drop_sdk_records_at_drain() {
             StateVersion::V1,
         )
         .0;
-    let block = crate::unfinalized::Materialized::new(
+    let block = crate::unfinalized::Materialized::try_new(
         &state,
         crate::Unfinalized::new(header, writes, Vec::new(), StateVersion::V1),
     )
@@ -220,7 +220,7 @@ fn unmerged_segments_preserve_selected_history() {
             let _import = store.import_lock().write();
             store
                 .commit(
-                    crate::Materialized::new(
+                    crate::Materialized::try_new(
                         &store.state().unwrap(),
                         crate::Unfinalized::new(
                             header.clone(),
@@ -362,7 +362,7 @@ pub(crate) struct History {
     pub chain: crate::store::tests::Signed,
     pub sdk: sp_state_machine::InMemoryBackend<BlakeTwo256>,
     pub authorities: crate::finality::AuthoritySet,
-    pub _directory: shukuzo_test_utils::directory::Scratch,
+    pub directory: shukuzo_test_utils::directory::Scratch,
 }
 
 impl History {
@@ -415,7 +415,7 @@ impl History {
         store.close_all().unwrap();
         let authorities = store.authority_set();
         let states = vec![(chain.headers[0].clone(), sdk.clone())];
-        Self { store, states, chain, sdk, authorities, _directory: directory }
+        Self { store, states, chain, sdk, authorities, directory }
     }
 
     /// The Merkle values at the committed drained block.
@@ -510,15 +510,15 @@ impl History {
 
     /// This history with its store closed and opened again over its directory.
     pub(crate) fn reopened(self) -> Self {
-        let Self { store, states, chain, sdk, authorities, _directory } = self;
+        let Self { store, states, chain, sdk, authorities, directory } = self;
         drop(store);
         let store = crate::testing::open(
-            _directory.path(),
+            directory.path(),
             chain.chain(),
             None,
             crate::sync::testing::observed,
         );
-        Self { store, states, chain, sdk, authorities, _directory }
+        Self { store, states, chain, sdk, authorities, directory }
     }
 
     /// The next header, writing `main` and `children` over the last state and carrying `logs`,
@@ -556,7 +556,7 @@ impl History {
         let _import = self.store.import_lock().write();
         self.store
             .commit(
-                crate::Materialized::new(
+                crate::Materialized::try_new(
                     &self.store.state().unwrap(),
                     crate::Unfinalized::new(
                         finalized.header().clone(),
@@ -1474,7 +1474,7 @@ fn head_matches_sdk_across_seeded_random_history() {
         let header = shukuzo_test_support::history::child(parent, *history.sdk.root());
         let proof = history.chain.justify(&header);
         let _import = history.store.import_lock().write();
-        let materialized = crate::Materialized::new(
+        let materialized = crate::Materialized::try_new(
             &history.store.state().unwrap(),
             crate::Unfinalized::new(
                 header.clone(),

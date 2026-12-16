@@ -234,8 +234,9 @@ async fn http_keep_alive_answers_a_second_request_after_sixty_seconds() {
 
 #[tokio::test]
 async fn http_admission_drains_earlier_output() {
-    let root =
-        Arc::new(Budget::new(9 * ADMISSION_MAXIMUM + 8 * crate::rpc::answer::SMALL_BYTES).unwrap());
+    let root = Arc::new(
+        Budget::try_new(9 * ADMISSION_MAXIMUM + 8 * crate::rpc::answer::SMALL_BYTES).unwrap(),
+    );
     let held = root.charge(7 * ADMISSION_MAXIMUM).unwrap();
     let payload = "x".repeat(20 << 10);
     let expected = json!({"jsonrpc":"2.0", "id":1, "result":payload});

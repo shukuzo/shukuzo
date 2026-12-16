@@ -20,7 +20,7 @@ type Proof =
 
 fn decoded(bytes: &[u8]) -> Result<Proof, parity_scale_codec::Error> {
     let mut fragments = Vec::new();
-    for fragment in shukuzo_store::finality::WarpSyncProof::new(bytes)? {
+    for fragment in shukuzo_store::finality::WarpSyncProof::try_new(bytes)? {
         let (mut header, justification) = fragment?;
         fragments.push(sc_consensus_grandpa::warp_proof::WarpSyncFragment {
             header: shukuzo_core::block::Header::decode_all(&mut header)?,

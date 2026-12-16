@@ -341,7 +341,7 @@ mod tests {
             })
             .collect();
         let mut record = crate::close::tests::native_record(store, &kind, range, native);
-        record.writes = LogicalWrites::new(if rows.is_empty() {
+        record.writes = LogicalWrites::try_new(if rows.is_empty() {
             Vec::new()
         } else {
             vec![(entry.clone(), rows.len() as u64)]
@@ -664,7 +664,7 @@ mod tests {
             );
             let entry = Entry::Main(Entry::of(b"key").into_owned());
             let (kind, mut record) = written(&store, &entry, Range::Snapshot(4095), &[4095]);
-            record.writes = LogicalWrites::new(vec![
+            record.writes = LogicalWrites::try_new(vec![
                 (entry.clone(), 1),
                 (Entry::Child(vec![42; bytes].into()), 1),
             ])

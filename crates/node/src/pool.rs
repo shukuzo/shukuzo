@@ -461,7 +461,7 @@ pub struct TransactionPool {
 impl TransactionPool {
     /// The pool over `client` within `limits` and the task that serves it, whose validations
     /// `spawn` runs.
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         client: Arc<Client>,
         store: Arc<Store>,
         spawn: Arc<dyn SpawnNamed>,

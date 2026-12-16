@@ -144,7 +144,8 @@ pub(crate) fn inputs_at(
         serde_json::to_vec(&spec::document("generated", initial.clone(), &[fork])).unwrap();
     let executor = runtime::executor();
     let (chain, _) =
-        Request::new(&document, &executor, Some(NonZeroU32::new(width).unwrap()), None).unwrap();
+        Request::try_new(&document, &executor, Some(NonZeroU32::new(width).unwrap()), None)
+            .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(
         directory.path(),

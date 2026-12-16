@@ -587,7 +587,7 @@ impl History {
             return Err(StoreError::InvalidSource);
         };
         self.kept_at(entry, &blocks, self.budget.as_ref())?;
-        let mut rows = cursor::Rows::new(
+        let mut rows = cursor::Rows::try_new(
             Arc::clone(&self.core),
             &self.chain.genesis_hash(),
             kind.clone(),
@@ -886,7 +886,7 @@ impl History {
                 return Err(StoreError::MissingMetadata { block });
             }
             let domain = index::domain::TypeDomain::account(charge)?;
-            return index::LookupEncoding::new(&domain, None, charge);
+            return index::LookupEncoding::try_new(&domain, None, charge);
         }
         let flags = self.indices.indexed.get(entry).ok_or(StoreError::UnknownIndex { block })?;
         let (at, run) = self.indices.at(block)?;
@@ -897,7 +897,7 @@ impl History {
         if occurrence == Occurrence::Events && event.is_none() {
             return Err(StoreError::UnsupportedMetadata);
         }
-        let current = index::domain::TypeDomain::new(&declared, charge)?;
+        let current = index::domain::TypeDomain::try_new(&declared, charge)?;
         let predecessor = if occurrence == Occurrence::Keys
             && block == *run.blocks.start()
             && let Some(previous) = at.checked_sub(1)
@@ -906,11 +906,11 @@ impl History {
             && prior.blocks.end().checked_add(1) == Some(block)
         {
             let (older, _) = self.declaration(entry, prior, &mut scratch)?;
-            Some(index::domain::TypeDomain::new(&older, charge)?)
+            Some(index::domain::TypeDomain::try_new(&older, charge)?)
         } else {
             None
         };
-        index::LookupEncoding::new(&current, predecessor.as_ref(), charge)
+        index::LookupEncoding::try_new(&current, predecessor.as_ref(), charge)
     }
 
     /// Checks that the lookup's logical type and bounds are in this capture.
@@ -1550,7 +1550,7 @@ impl History {
         let first = projected.as_slice().partition_point(|row| row.at <= *blocks.start()) - 1;
         let tail =
             projected.as_slice().get(first..).expect("a partition point is at most the length");
-        let mut rows = Rows::new(budget)?;
+        let mut rows = Rows::try_new(budget)?;
         for availability::Row { at, available, absent } in
             tail.iter().take_while(|row| row.at <= *blocks.end())
         {
@@ -1684,7 +1684,7 @@ mod tests {
             entries: BTreeSet::from([entry.clone()]),
             blocks: blocks.clone(),
         };
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
         let history = store.history(&head, &[request], Some(&budget)).unwrap();
         let replay = history.wanted(&entry, blocks, Occurrence::Keys).unwrap();
         let before = budget.remaining();

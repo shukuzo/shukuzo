@@ -279,7 +279,7 @@ impl<F: FnMut() -> bool> Versions<'_, F> {
         let published = flat.publication.committed();
         let persisted_end = self.base.min(*self.blocks.end());
         if self.cursor.is_none() && floor <= persisted_end {
-            self.cursor = Some(VersionCursor::new(
+            self.cursor = Some(VersionCursor::try_new(
                 published,
                 &flat.chain.genesis_hash(),
                 flat.chain.blocks_per_file(),
@@ -384,7 +384,7 @@ struct StorageVersion {
 }
 
 impl VersionCursor {
-    fn new(
+    fn try_new(
         published: &crate::store::Committed,
         chain: &sp_core::H256,
         blocks_per_file: u32,

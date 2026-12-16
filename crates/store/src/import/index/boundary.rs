@@ -31,7 +31,7 @@ pub(crate) struct Boundary {
 }
 
 impl Boundary {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         older: &Arc<TypeDomain>,
         newer: &Arc<TypeDomain>,
         admit: &mut Charge,

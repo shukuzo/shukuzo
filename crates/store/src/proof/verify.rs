@@ -87,9 +87,9 @@ fn interval(
                 + 2 * size_of::<usize>(),
         )?;
     }
-    let values = MerkleValues::new(rows)?;
+    let values = MerkleValues::try_new(rows)?;
     let mut block = merkle.first;
-    let mut proven = Proven::new(values, finalized(headers, block)?, base, count, charge)?;
+    let mut proven = Proven::try_new(values, finalized(headers, block)?, base, count, charge)?;
     for change in &merkle.changes {
         let mut step = crate::import::charge(proven.budget(), 0)?;
         let stored: Vec<Change> = shukuzo_core::scale::decode_all_with(
@@ -154,7 +154,7 @@ mod tests {
             digest: Default::default(),
         };
         let chain = chain(&[spec::fork(0, (header.hash(), header.number))]);
-        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
+        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         for count in [8, 32] {
             let proof = Proof {
                 version: 1,
@@ -206,7 +206,7 @@ mod tests {
         }
         rows.push((Entry::of(&[0x40; 32]).into_owned(), Some(StorageBytes::inline(leaf(&[1; 8])))));
         rows.push((Entry::of(b"key").into_owned(), Some(StorageBytes::inline(short.to_vec()))));
-        MerkleValues::new(Vec::new()).unwrap().apply(rows, |key, _| key.len() * 2).unwrap()
+        MerkleValues::try_new(Vec::new()).unwrap().apply(rows, |key, _| key.len() * 2).unwrap()
     }
 
     /// A proof of blocks 1 to `states.len()` whose headers name each state's root, every block
@@ -268,7 +268,7 @@ mod tests {
             values(&[8], Some(&[2; 5])),
             values(&[9], None),
         ];
-        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
+        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         for last in 0..states.len() {
             let (chain, proof) = proof_over(&states[..=last]);
             let decoded = Proof::read(&proof.encode()[..], &mut Charge::default()).unwrap();
@@ -293,7 +293,10 @@ mod tests {
                         (Entry::of(&[0x10, key]).into_owned(), Some(StorageBytes::inline(value)))
                     })
                     .collect();
-                MerkleValues::new(Vec::new()).unwrap().apply(rows, |key, _| key.len() * 2).unwrap()
+                MerkleValues::try_new(Vec::new())
+                    .unwrap()
+                    .apply(rows, |key, _| key.len() * 2)
+                    .unwrap()
             })
             .collect()
     }
@@ -304,14 +307,15 @@ mod tests {
     fn reading_a_proof_charges_what_it_holds() {
         let (_, proof) = proof_over(&sixty_four_blocks());
         let bytes = proof.encode();
-        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 24).unwrap());
+        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(1 << 24).unwrap());
         let mut held = budget.charge(0).unwrap();
         let (read, peak) = crate::tests::allocated(|| Proof::read(&bytes[..], &mut held).unwrap());
         assert!(held.bytes() >= peak * 9 / 10, "charged {} of a {peak}-byte peak", held.bytes());
         assert_eq!(read.encode(), bytes);
         drop((read, held));
         assert_eq!(budget.remaining(), budget.limit());
-        let tight = std::sync::Arc::new(shukuzo_core::memory::Budget::new(peak * 9 / 10).unwrap());
+        let tight =
+            std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(peak * 9 / 10).unwrap());
         let mut rest = &bytes[..];
         let error = Proof::read(&mut rest, &mut tight.charge(0).unwrap()).unwrap_err();
         assert!(matches!(error, StoreError::InsufficientMemory));
@@ -327,7 +331,7 @@ mod tests {
         let held = 2 * size_of::<Header>()
             + size_of::<crate::finality::Finalized>()
             + size_of::<(u32, Option<H256>)>();
-        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 24).unwrap());
+        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(1 << 24).unwrap());
         let mut measured = Vec::new();
         for count in [8, 64] {
             let (chain, proof) = proof_over(&states[..count]);
@@ -346,7 +350,8 @@ mod tests {
             *sixty_four <= 2 * *eight,
             "eight and sixty-four blocks hold one block's values: {eight} {sixty_four}"
         );
-        let tight = std::sync::Arc::new(shukuzo_core::memory::Budget::new(peak * 9 / 10).unwrap());
+        let tight =
+            std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(peak * 9 / 10).unwrap());
         assert!(matches!(decoded.verify(chain, &tight), Err(StoreError::InsufficientMemory)));
         assert_eq!(tight.remaining(), tight.limit());
     }
@@ -357,7 +362,7 @@ mod tests {
     fn interval_proofs_refuse_forged_changes() {
         let states = [values(&[7], None), values(&[8], Some(&[1; 4])), values(&[9], None)];
         let (chain, proof) = proof_over(&states);
-        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
+        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         let refused = |altered: &Proof| {
             let error = Proof::read(&altered.encode()[..], &mut Charge::default())
                 .and_then(|decoded| decoded.verify(&chain, &budget).map(drop))

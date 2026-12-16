@@ -372,7 +372,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
         .unwrap();
     assert!(clipped_batches.iter().all(|batch| batch.num_rows() == 0));
     assert_eq!(clipped_control.blocks_read(), 0);
-    assert_eq!(clipped_control.bytes_read(), 0);
+    assert_eq!(clipped_control.bytes_fetched(), 0);
 
     let miss_session = head.session(None, 64 << 20).unwrap().unwrap();
     let miss_control = Arc::clone(miss_session.control());

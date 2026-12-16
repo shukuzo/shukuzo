@@ -28,7 +28,7 @@ pub(crate) fn run() {
         let reader = query::plan(&runtime, &owner, &head, SQL);
         let _entered = runtime.enter();
         let mut writer =
-            format.map(|format| Writer::new(std::io::sink(), reader.schema(), format).unwrap());
+            format.map(|format| Writer::try_new(std::io::sink(), reader.schema(), format).unwrap());
         let mut rows = 0;
         for batch in reader {
             let batch = batch.unwrap();

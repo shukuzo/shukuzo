@@ -100,7 +100,7 @@ fn metadata_negotiation_uses_the_declared_api() {
     for api in [1, 2] {
         let wasm = module(api, &[14, u32::MAX, 16, 15], &metadata, "", "");
 
-        let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
+        let code = Code::try_new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
         assert_eq!(code.version().spec_version, 17);
 
         assert_eq!(code.metadata().unwrap().original().encode(), metadata);
@@ -108,14 +108,14 @@ fn metadata_negotiation_uses_the_declared_api() {
     for api in [0, 3] {
         let wasm = module(api, &[16], &metadata, "", "");
 
-        let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
+        let code = Code::try_new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
         assert!(
             matches!(code.metadata(), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
         );
     }
     let wasm = module(2, &[13, 17, u32::MAX], &metadata, "", "");
 
-    let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
+    let code = Code::try_new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
     assert!(
         matches!(code.metadata(), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
     );
@@ -123,7 +123,7 @@ fn metadata_negotiation_uses_the_declared_api() {
     trailing.push(1);
     let wasm = module(1, &[], &trailing, "", "");
 
-    let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
+    let code = Code::try_new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
     let error = code.metadata().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Source);
     assert!(
@@ -145,18 +145,24 @@ fn metadata_negotiation_uses_the_declared_api() {
     .encode();
     let decoded = RuntimeMetadataPrefixed::decode_all(&mut returned.as_slice()).unwrap();
     assert_eq!(decoded.1.version(), 14);
-    let legacy =
-        Code::new(&module(1, &[], &returned, "", ""), &shukuzo_test_support::runtime::executor())
-            .unwrap();
+    let legacy = Code::try_new(
+        &module(1, &[], &returned, "", ""),
+        &shukuzo_test_support::runtime::executor(),
+    )
+    .unwrap();
     assert_eq!(legacy.metadata().unwrap().original().encode(), returned);
 
-    let code =
-        Code::new(&module(2, &[16], &metadata, "", ""), &shukuzo_test_support::runtime::executor())
-            .unwrap();
+    let code = Code::try_new(
+        &module(2, &[16], &metadata, "", ""),
+        &shukuzo_test_support::runtime::executor(),
+    )
+    .unwrap();
     assert_eq!(code.metadata().unwrap().original().encode(), metadata);
-    let code =
-        Code::new(&module(2, &[16], &returned, "", ""), &shukuzo_test_support::runtime::executor())
-            .unwrap();
+    let code = Code::try_new(
+        &module(2, &[16], &returned, "", ""),
+        &shukuzo_test_support::runtime::executor(),
+    )
+    .unwrap();
     let error = code.metadata().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Source);
     assert!(matches!(error, StoreError::UnsupportedMetadata), "{error:?}");
@@ -164,7 +170,7 @@ fn metadata_negotiation_uses_the_declared_api() {
     invalid[0] = 0;
     let wasm = module(1, &[], &invalid, "", "");
 
-    let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
+    let code = Code::try_new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
     assert!(
         matches!(code.metadata(), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::Decode(_)))
     );
@@ -186,7 +192,7 @@ fn metadata_call_is_stateless() {
             record["hash"].as_str().unwrap()
         );
 
-        let code = Code::new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
+        let code = Code::try_new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
         let version = versions["records"]
             .as_array()
             .unwrap()
@@ -219,7 +225,7 @@ fn metadata_call_is_stateless() {
         relay["metadata_hash"].as_str().unwrap()
     );
 
-    let code = Code::new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
+    let code = Code::try_new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
     assert_eq!(u64::from(code.version().spec_version), relay["spec_version"].as_u64().unwrap());
     assert_eq!(code.metadata().unwrap().original().encode(), expected);
 
@@ -234,13 +240,13 @@ fn metadata_call_is_stateless() {
             runtime["sha256"].as_str().unwrap()
         );
 
-        let code = Code::new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
+        let code = Code::try_new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
         assert_ne!(code.metadata().unwrap().original().encode(), Vec::<u8>::new());
     }
     let blob = vectors::protected("shapes/finney/runtime.code");
     let expected = vectors::protected("shapes/finney/metadata.scale");
 
-    let code = Code::new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
+    let code = Code::try_new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
     assert_eq!(
         hex::encode(code.hash()),
         "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189"

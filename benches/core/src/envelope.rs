@@ -116,9 +116,12 @@ impl Extrinsics {
             definitions: &wire.definitions,
             outer: outer_refs,
         };
-        let signer =
-            Signer::new(&wire.root, address_info.signer().map(|_| &address_binding), &mut charge)
-                .unwrap();
+        let signer = Signer::try_new(
+            &wire.root,
+            address_info.signer().map(|_| &address_binding),
+            &mut charge,
+        )
+        .unwrap();
         Self { wire, outer, selected, body, signer }
     }
 

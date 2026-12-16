@@ -295,7 +295,7 @@ pub(crate) fn write(
         .expect("genesis is never in a segment, so its first block has a parent");
     let range = Range::Changes(first..=last);
     let chain = store.chain().genesis_hash();
-    let writing = crate::close::Writing::new(store)?;
+    let writing = crate::close::Writing::try_new(store)?;
     let mut encoded = Vec::new();
     let mut logical = Vec::new();
     let changes_output = crate::close::write_kind(
@@ -344,7 +344,7 @@ pub(crate) fn write(
     )?;
     let mut segment = crate::close::finished(merkle_output, merkle_encoded)?;
     // reason: the range merge finds the entries its segments hold through their Merkle records.
-    let logical = file::LogicalWrites::new(logical)?;
+    let logical = file::LogicalWrites::try_new(logical)?;
     for merkle in &mut segment {
         merkle.record.writes = logical.clone();
     }

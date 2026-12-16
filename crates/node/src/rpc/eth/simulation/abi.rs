@@ -15,7 +15,7 @@ pub(crate) struct Fees {
 }
 
 impl Fees {
-    pub(crate) fn new(request: &TransactionRequest) -> Result<Self, RpcError> {
+    pub(crate) fn try_new(request: &TransactionRequest) -> Result<Self, RpcError> {
         match (request.gas_price, request.max_fee_per_gas, request.max_priority_fee_per_gas) {
             (Some(_), Some(_), Some(_)) => Err(runtime::error(
                 "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified",

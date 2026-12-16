@@ -225,7 +225,7 @@ impl fmt::Debug for Pool {
 impl Pool {
     /// An empty pool for `header`'s state in a new `pending` directory, with a `cache`-byte
     /// database cache.
-    pub fn new(store: &Store, header: Header, cache: usize) -> Result<Self, StoreError> {
+    pub fn try_new(store: &Store, header: Header, cache: usize) -> Result<Self, StoreError> {
         let directory = store.pending()?;
         let path = directory.path().join("state.redb");
         let file = fs::OpenOptions::new()

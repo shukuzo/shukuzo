@@ -137,7 +137,10 @@ impl Metrics {
         }
         // The SDK's unsigned start time cannot represent a clock before the Unix epoch.
         if let Ok(start) = status.started.wall.duration_since(SystemTime::UNIX_EPOCH) {
-            families.push(family(&self.start, vec![gauge(&self.start, float(start.as_secs()))]));
+            families.push(family(
+                &self.start,
+                vec![gauge(&self.start, crate::cast::round_u64_to_f64(start.as_secs()))],
+            ));
         }
         families
     }
@@ -184,17 +187,8 @@ pub(crate) fn register(
     sc_utils::metrics::register_globals(registry)
 }
 
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    reason = "a gauge is a double and a count below 2^53 is exact in it"
-)]
-fn float(count: u64) -> f64 {
-    count as f64
-}
-
 fn float_len(count: usize) -> f64 {
-    float(u64::try_from(count).expect("a usize count fits in 64 bits"))
+    crate::cast::round_u64_to_f64(u64::try_from(count).expect("a usize count fits in 64 bits"))
 }
 
 fn gauge(desc: &Desc, value: f64) -> Metric {

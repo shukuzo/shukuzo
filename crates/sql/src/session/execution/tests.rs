@@ -165,7 +165,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
         .await
         .unwrap();
     assert_eq!(numbers_control.blocks_read(), 0);
-    assert_eq!(numbers_control.bytes_read(), 0);
+    assert_eq!(numbers_control.bytes_fetched(), 0);
 
     let with_headers = head.session(None, 64 << 20).unwrap().unwrap();
     let headers_control = Arc::clone(with_headers.control());
@@ -188,7 +188,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
         .await
         .unwrap();
     assert_eq!(fresh_control.blocks_read(), 0);
-    assert_eq!(fresh_control.bytes_read(), 0);
+    assert_eq!(fresh_control.bytes_fetched(), 0);
 }
 
 #[tokio::test]
@@ -210,7 +210,7 @@ async fn sort_refusals_keep_the_denied_growth_before_and_after_buffering() {
         assert!(reason.ends_with("when ORDER BY asked for 131072 more"), "{text}");
         let (elapsed, reads) = progress.split_once(" ms, ").unwrap();
         let _ = elapsed.parse::<u128>().unwrap();
-        assert_eq!(reads, "0 blocks read and 0 bytes read. Add LIMIT, or select fewer columns.");
+        assert_eq!(reads, "0 blocks read and 0 bytes fetched. Add LIMIT, or select fewer columns.");
     }
 }
 
@@ -231,7 +231,7 @@ async fn explain_plans_the_child_without_reading_it() {
     assert!(text.contains("left input to build the JOIN"), "{text}");
     assert!(text.contains("all input for ORDER BY"), "{text}");
     assert!(!text.contains("Exec") && !text.contains("bytes"), "{text}");
-    assert_eq!((control.blocks_read(), control.bytes_read()), (0, 0));
+    assert_eq!((control.blocks_read(), control.bytes_fetched()), (0, 0));
 }
 
 fn signed_extrinsic(who: &AccountId32, amount: u64) -> OpaqueExtrinsic {
@@ -333,7 +333,7 @@ async fn statement_control_counts_closed_block_and_indexed_bytes() {
     .await;
     assert_eq!(rows, 3);
     assert_eq!(headers_only.blocks_read(), 3);
-    assert!(headers_only.bytes_read() > 0);
+    assert!(headers_only.bytes_fetched() > 0);
 
     let (rows, with_bodies) = run_cold(
         directory.path(),
@@ -344,7 +344,7 @@ async fn statement_control_counts_closed_block_and_indexed_bytes() {
     .await;
     assert_eq!(rows, 5);
     assert_eq!(with_bodies.blocks_read(), 3);
-    assert!(with_bodies.bytes_read() > headers_only.bytes_read());
+    assert!(with_bodies.bytes_fetched() > headers_only.bytes_fetched());
 
     let alice_ss58 = alice.to_ss58check_with_version(42_u16.into());
     let (rows, postings_only) = run_cold(
@@ -358,7 +358,7 @@ async fn statement_control_counts_closed_block_and_indexed_bytes() {
     .await;
     assert_eq!(rows, 1);
     assert_eq!(postings_only.blocks_read(), 0);
-    assert!(postings_only.bytes_read() > 0);
+    assert!(postings_only.bytes_fetched() > 0);
 
     let (rows, indexed_whole) = run_cold(
         directory.path(),
@@ -371,7 +371,7 @@ async fn statement_control_counts_closed_block_and_indexed_bytes() {
     .await;
     assert_eq!(rows, 3);
     assert_eq!(indexed_whole.blocks_read(), 1);
-    assert!(indexed_whole.bytes_read() > postings_only.bytes_read());
+    assert!(indexed_whole.bytes_fetched() > postings_only.bytes_fetched());
 }
 
 #[tokio::test]
@@ -390,7 +390,7 @@ async fn statement_control_deduplicates_split_blocks_across_deliveries() {
     .await;
     assert_eq!(rows, 3);
     assert_eq!(indexed_sliced.blocks_read(), 1);
-    assert!(indexed_sliced.bytes_read() > 0);
+    assert!(indexed_sliced.bytes_fetched() > 0);
 
     let (rows, point_multi) = run_cold(
         directory.path(),
@@ -401,7 +401,7 @@ async fn statement_control_deduplicates_split_blocks_across_deliveries() {
     .await;
     assert_eq!(rows, 6);
     assert_eq!(point_multi.blocks_read(), 1);
-    assert!(point_multi.bytes_read() > 0);
+    assert!(point_multi.bytes_fetched() > 0);
 
     let (rows, changes_multi) = run_cold(
         directory.path(),
@@ -412,5 +412,5 @@ async fn statement_control_deduplicates_split_blocks_across_deliveries() {
     .await;
     assert_eq!(rows, 6);
     assert_eq!(changes_multi.blocks_read(), 1);
-    assert!(changes_multi.bytes_read() > 0);
+    assert!(changes_multi.bytes_fetched() > 0);
 }

@@ -19,7 +19,7 @@ pub(crate) fn run() {
     let directory = shukuzo_test_utils::directory::scratch();
     let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) =
-        Request::new(&slice::document(), &executor, NonZeroU32::new(32), None).unwrap();
+        Request::try_new(&slice::document(), &executor, NonZeroU32::new(32), None).unwrap();
     let store = Store::open(
         directory.path(),
         chain,

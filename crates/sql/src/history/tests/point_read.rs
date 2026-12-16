@@ -247,7 +247,7 @@ async fn version_read_deduplicates_authenticated_overlapping_changes() {
     payload.extend(u32::try_from(encoded.len()).unwrap().to_le_bytes());
     payload.extend(encoded);
     let budget = proven.budget().unwrap();
-    let row = file::Row::new(&key(1), 4094, &payload, budget.limit()).unwrap();
+    let row = file::Row::try_new(&key(1), 4094, &payload, budget.limit()).unwrap();
     let _ =
         shukuzo_store::close::testing::record_rows(&store, &kind, &range, &[row], budget).unwrap();
     let files = store.files(Some(core::slice::from_ref(&entry)), 4093, 4095).unwrap();
@@ -380,7 +380,7 @@ async fn reads_only_located_pages() {
     let row = tests::rows(&mut session, &point(id)).await;
     assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), id);
     assert!(
-        metric(&mut session, &point(id), "bytes_scanned").await.iter().all(|bytes| *bytes == 0.0)
+        metric(&mut session, &point(id), "bytes_fetched").await.iter().all(|bytes| *bytes == 0.0)
     );
     assert!(
         metric(&mut session, &point(id), "payloads_read")
@@ -398,7 +398,7 @@ async fn reads_only_located_pages() {
     let counted = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {historical}")).await;
     assert_eq!(counters(&counted, "payloads_read"), vec![0.0]);
     assert_eq!(counters(&counted, "payloads_cached"), vec![1.0]);
-    let scans = counters(&counted, "bytes_scanned");
+    let scans = counters(&counted, "bytes_fetched");
     assert_ne!(scans, Vec::<f64>::new());
     for bytes in scans {
         assert!(bytes < bound as f64, "point read {bytes} bytes of {bound}");
@@ -484,7 +484,7 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
             .unwrap();
             session = tests::session(&store, 1 << 20).await;
             let explained = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
-            let scans = counters(&explained, "bytes_scanned");
+            let scans = counters(&explained, "bytes_fetched");
             assert!(!present || !scans.is_empty(), "{sql}: no file scan metric");
             let scanned = scans.iter().sum::<f64>();
             assert!(scanned < bound as f64, "{sql}: {scanned} >= {bound}");
@@ -630,7 +630,7 @@ async fn version_predicates_preserve_canonical_key_domains() {
                 let explain = format!("EXPLAIN ANALYZE {sql}");
                 let plan = session.prepare(&explain, parameters, false).await.unwrap().0;
                 let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
-                let scanned = counters(&rows[0], "bytes_scanned");
+                let scanned = counters(&rows[0], "bytes_fetched");
                 assert!(!found || !scanned.is_empty(), "{sql}: no file scan metric");
                 for bytes in scanned {
                     assert!(bytes <= bound as f64, "{sql}: {bytes} > {bound}");

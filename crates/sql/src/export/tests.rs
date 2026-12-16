@@ -17,7 +17,7 @@ use crate::export::{self, Format, Kind, Text, Writer};
 #[test]
 fn export_parquet_row_groups_bounded() {
     let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, false)]));
-    let writer = Writer::new(Vec::new(), Arc::clone(&schema), Format::Parquet).unwrap();
+    let writer = Writer::try_new(Vec::new(), Arc::clone(&schema), Format::Parquet).unwrap();
     let Kind::Parquet(writer) = writer.kind else {
         panic!("Parquet export constructed another format");
     };
@@ -85,18 +85,18 @@ fn exports_refuse_repeated_column_names_before_writing() {
     ]));
     for format in [Format::Json, Format::Parquet] {
         let mut bytes = Vec::new();
-        let error = Writer::new(&mut bytes, Arc::clone(&schema), format).unwrap_err();
+        let error = Writer::try_new(&mut bytes, Arc::clone(&schema), format).unwrap_err();
         assert!(format!("{error}").contains("duplicate"), "{format:?}: {error}");
         assert!(bytes.is_empty(), "{format:?}");
     }
     let mut bytes = Vec::new();
-    Writer::new(&mut bytes, Arc::clone(&schema), Format::Csv).unwrap().close().unwrap();
+    Writer::try_new(&mut bytes, Arc::clone(&schema), Format::Csv).unwrap().close().unwrap();
     assert_eq!(bytes, b"\"duplicate\",\"duplicate\"\n");
     let members = schema.fields().clone();
     let schema =
         Arc::new(Schema::new(vec![Field::new("record", DataType::Struct(members), false)]));
     let mut bytes = Vec::new();
-    let error = format!("{}", Writer::new(&mut bytes, schema, Format::Parquet).unwrap_err());
+    let error = format!("{}", Writer::try_new(&mut bytes, schema, Format::Parquet).unwrap_err());
     assert!(error.contains("duplicate export field \"duplicate\" at record"), "{error}");
     assert_eq!(bytes, Vec::<u8>::new());
 }
@@ -134,7 +134,7 @@ fn nested_text_survives_each_outer_format() {
     }
     let export = |format| {
         let mut bytes = Vec::new();
-        let mut writer = Writer::new(&mut bytes, batch.schema(), format).unwrap();
+        let mut writer = Writer::try_new(&mut bytes, batch.schema(), format).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         String::from_utf8(bytes).unwrap()
@@ -175,13 +175,13 @@ fn an_unprintable_time_refuses_the_batch_before_writing_rows() {
         let batch =
             RecordBatch::try_from_iter([("text", Arc::clone(&text)), ("nested", nested)]).unwrap();
         let mut csv = Vec::new();
-        let mut writer = Writer::new(&mut csv, batch.schema(), Format::Csv).unwrap();
+        let mut writer = Writer::try_new(&mut csv, batch.schema(), Format::Csv).unwrap();
         let error = writer.write(&batch).unwrap_err();
         assert!(matches!(error, ArrowError::CastError(_)), "{error}");
         drop(writer);
         assert_eq!(csv, b"\"text\",\"nested\"\n");
         let mut bytes = Vec::new();
-        let mut writer = Writer::new(&mut bytes, batch.schema(), Format::Json).unwrap();
+        let mut writer = Writer::try_new(&mut bytes, batch.schema(), Format::Json).unwrap();
         let error = writer.write(&batch).unwrap_err();
         assert!(
             matches!(error, ArrowError::InvalidArgumentError(ref reason)

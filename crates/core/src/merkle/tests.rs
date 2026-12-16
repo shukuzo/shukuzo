@@ -25,7 +25,7 @@ fn empty_trie_root_matches_sdk() {
 }
 
 fn values(value: u32) -> MerkleValues {
-    MerkleValues::new(vec![
+    MerkleValues::try_new(vec![
         Row {
             entry: Entry::of(b"a").into_owned(),
             value: StorageBytes::inline(value.to_le_bytes().to_vec()),
@@ -95,7 +95,7 @@ fn empty_apply_preserves_backing_and_cached_root() {
 
 #[test]
 fn apply_shares_short_payloads_and_refreshes_descendant_branches() {
-    let parent = MerkleValues::new(vec![
+    let parent = MerkleValues::try_new(vec![
         Row { entry: Entry::of(b"a").into_owned(), value: StorageBytes::inline(vec![1; 64]) },
         Row { entry: Entry::of(b"aa").into_owned(), value: StorageBytes::inline(vec![2; 32]) },
         Row { entry: Entry::of(b"z").into_owned(), value: StorageBytes::inline(vec![3; 33]) },
@@ -127,7 +127,7 @@ fn apply_shares_short_payloads_and_refreshes_descendant_branches() {
         StateVersion::V0,
     );
     assert_eq!(next.root(), expected);
-    let expected = MerkleValues::new(vec![
+    let expected = MerkleValues::try_new(vec![
         Row { entry: Entry::of(b"a").into_owned(), value: StorageBytes::inline(vec![1; 64]) },
         Row { entry: Entry::of(b"aa").into_owned(), value: StorageBytes::inline(vec![4; 32]) },
         Row { entry: Entry::of(b"z").into_owned(), value: StorageBytes::inline(vec![3; 33]) },
@@ -146,7 +146,7 @@ fn memoized_boundary_nodes_still_materialize_and_follow_root_role() {
         partial.len(),
         Value::Inline(&[7]),
     );
-    let parent = MerkleValues::new(vec![Row {
+    let parent = MerkleValues::try_new(vec![Row {
         entry: Entry::of(&key).into_owned(),
         value: StorageBytes::inline(encoded),
     }])
@@ -215,7 +215,7 @@ fn apply_matches_sdk_rebuild_and_shares_unchanged_elements() {
                 Row { entry, value: StorageBytes { hashed, bytes: value } }
             })
             .collect();
-        MerkleValues::new(rows).unwrap()
+        MerkleValues::try_new(rows).unwrap()
     };
     let child = |name: &[u8]| [well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, name].concat();
     let long = |first: u8, last: u8| {
@@ -270,7 +270,7 @@ fn apply_matches_sdk_rebuild_and_shares_unchanged_elements() {
     let mut state = BTreeMap::new();
     let mut db = MemoryDB::<BlakeTwo256>::default();
     let mut root = merkle::EMPTY_TRIE_ROOT;
-    let mut parent = MerkleValues::new(Vec::new()).unwrap();
+    let mut parent = MerkleValues::try_new(Vec::new()).unwrap();
     for (case, writes) in steps {
         {
             let mut trie =

@@ -233,7 +233,7 @@ pub(crate) struct Linked {
 type BlockBodies = Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)>;
 
 impl Linked {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         peer: &PeerId,
         blocks: Vec<sc_network_sync::BlockData>,
     ) -> Result<Self, ReputationChange> {
@@ -266,7 +266,7 @@ impl Linked {
 }
 
 fn response_budget() -> Budget {
-    Budget::new(RESPONSE_MEMORY).expect("the SDK response budget is positive")
+    Budget::try_new(RESPONSE_MEMORY).expect("the SDK response budget is positive")
 }
 
 fn spend(memory: &mut Budget, bytes: usize) -> Result<(), BlockResponseError> {

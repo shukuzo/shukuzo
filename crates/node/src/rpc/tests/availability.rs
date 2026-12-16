@@ -103,7 +103,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
                 value: StorageBytes::inline(vec![value]),
             });
         }
-        MerkleValues::new(rows).unwrap()
+        MerkleValues::try_new(rows).unwrap()
     });
     let headers =
         history::chain(0, generated::genesis().parent_hash, merkle.iter().map(MerkleValues::root));
@@ -171,7 +171,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
             &store,
             &kind,
             0,
-            &Arc::new(Budget::new(32 << 20).unwrap()),
+            &Arc::new(Budget::try_new(32 << 20).unwrap()),
         )
         .unwrap();
     }

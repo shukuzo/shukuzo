@@ -99,7 +99,7 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
         .iter()
         .map(|header| spec::fork(header.number.into(), (header.hash(), header.number)))
         .collect();
-    let chain = shukuzo_store::chain::Request::new(
+    let chain = shukuzo_store::chain::Request::try_new(
         &serde_json::to_vec(&spec::document("generated", state.clone(), &forks)).unwrap(),
         &runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -327,7 +327,7 @@ async fn flight_sql() {
     let (table_schema, expected_schema, expected) =
         wait::completed("the local query returns its rows", async {
             let head = Head::new(Arc::clone(&store));
-            let local = Session::new(&head, heads[0].clone(), 64 << 20).unwrap();
+            let local = Session::try_new(&head, heads[0].clone(), 64 << 20).unwrap();
             let refusal = local
                 .execute("SELECT * FROM \"Ledger\".\"Packets\"", Vec::new())
                 .await
@@ -338,13 +338,13 @@ async fn flight_sql() {
                 message.contains("WHERE block >= 100") && message.contains("without timestamp"),
                 "{message}"
             );
-            let full = Session::new(&head, heads[0].clone(), 64 << 20)
+            let full = Session::try_new(&head, heads[0].clone(), 64 << 20)
                 .unwrap()
                 .execute("SELECT * FROM \"Ledger\".\"Packets\" WHERE block >= 100", Vec::new())
                 .await
                 .unwrap();
             let table_schema = full.schema();
-            let projected = Session::new(&head, heads[0].clone(), 64 << 20)
+            let projected = Session::try_new(&head, heads[0].clone(), 64 << 20)
                 .unwrap()
                 .execute(sql, Vec::new())
                 .await

@@ -791,7 +791,7 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
     check_pruned_lookup_parent(&store, &first, &parent, &member);
 
     let blocks = first.number..=last.number;
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let history = store
         .history(
             &head,

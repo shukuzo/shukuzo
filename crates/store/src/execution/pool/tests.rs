@@ -67,7 +67,7 @@ fn source() -> InMemoryBackend<BlakeTwo256> {
 fn completed(store: &crate::Store, source: &InMemoryBackend<BlakeTwo256>) -> Completed {
     let root = *source.root();
     let header = shukuzo_test_support::history::child(store.chain().genesis(), root);
-    let pool = Pool::new(store, header, 1 << 20).unwrap();
+    let pool = Pool::try_new(store, header, 1 << 20).unwrap();
     pool.insert(&Response::whole(source.backend_storage(), &root).unwrap()).unwrap();
     pool.complete().unwrap()
 }
@@ -241,7 +241,7 @@ fn versioned(version: StateVersion) -> InMemoryBackend<BlakeTwo256> {
 /// A completed reception of `root` holding `response`'s rows.
 fn received(store: &crate::Store, response: &Response, root: H256) -> Completed {
     let header = shukuzo_test_support::history::child(store.chain().genesis(), root);
-    let pool = Pool::new(store, header, 1 << 20).unwrap();
+    let pool = Pool::try_new(store, header, 1 << 20).unwrap();
     pool.insert(response).unwrap();
     pool.complete().unwrap()
 }
@@ -471,7 +471,7 @@ fn streamed_state_memory_is_independent_of_key_count() {
         let root = *source.root();
         let proofs = proofs(&source, 16 << 10);
         let header = shukuzo_test_support::history::child(store.chain().genesis(), root);
-        let pool = Pool::new(&store, header.clone(), CACHE).unwrap();
+        let pool = Pool::try_new(&store, header.clone(), CACHE).unwrap();
         let (completed, reception) = crate::tests::allocated(|| {
             for (cursor, proof) in &proofs {
                 pool.insert(&checked(root, proof, cursor).0).unwrap();

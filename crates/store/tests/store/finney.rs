@@ -40,7 +40,7 @@ fn finney_vectors_fold() {
     assert_eq!(signing_set, expected["signing_set_id"].as_u64().unwrap());
     let mut document = source.clone();
     document["shukuzo"] = json!({"hardForks": []});
-    let (chain, _) = Request::new(
+    let (chain, _) = Request::try_new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(4096),
@@ -240,7 +240,7 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
         if !checkpointed {
             let _ = document.as_object_mut().unwrap().remove("grandpaWarpSyncCheckpoint").unwrap();
         }
-        let (chain, _) = Request::new(
+        let (chain, _) = Request::try_new(
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(4096),
@@ -331,7 +331,7 @@ fn raw_signer_decoder(
         versions: envelope.versions.iter().map(|(version, _)| (*version, Vec::new())).collect(),
     };
     let address_binding = shukuzo_core::decode::program::declared::Binding::from(&address_wire);
-    shukuzo_core::extrinsic::table::Signer::new(
+    shukuzo_core::extrinsic::table::Signer::try_new(
         &declared,
         address.signer().map(|_| &address_binding),
         charge,

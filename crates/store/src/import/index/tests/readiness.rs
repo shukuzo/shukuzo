@@ -46,7 +46,7 @@ fn event_rows(
     };
     let domain = run.domain()?;
     let mut admit = tests::admission();
-    let events = extract::Events::new(storage, &[(0, run.index.domain(), domain)], &mut admit)?;
+    let events = extract::Events::try_new(storage, &[(0, run.index.domain(), domain)], &mut admit)?;
     let mut rows = Vec::new();
     assert!(events.values(&source, 10, bytes, &[0], &mut admit, |_, row| {
         rows.push(row?);
@@ -251,7 +251,7 @@ fn prepared_rows(
     let head = store.finalized(None)?.unwrap();
     assert_eq!(head.header().number, 3);
     let blocks = 3..=3;
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let history = Arc::new(store.history(
         &head,
         &[crate::import::Requested {
@@ -456,7 +456,7 @@ fn prepared_lookup_matches_plain_and_compact_members() {
         for other in [&second, &first] {
             let suffix = (first.clone(), other.clone(), vec![0x5A_u8; padding]).encode();
             let key = tests::storage_key(&repeated, &suffix);
-            let budget = Arc::new(Budget::new(3 * suffix.len() + (64 << 10)).unwrap());
+            let budget = Arc::new(Budget::try_new(3 * suffix.len() + (64 << 10)).unwrap());
             let mut charge = budget.charge(0).unwrap();
             let (members, copies) = crate::tests::allocations_of(key.len(), || {
                 extract::storage_members(
@@ -680,7 +680,7 @@ fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_closed_range() {
     let (store, index) = open_chunk_source(directory.path(), Some(35), true);
     let before = store.revision();
     let history = chunk_history(&store, &index);
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let error =
         lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
     assert!(
@@ -721,7 +721,7 @@ fn a_closed_range_without_its_index_file_is_damage() {
     let (store, index) = open_chunk_source(directory.path(), None, true);
     forget(&store, &closed_keys(&store, &index, &[Occurrence::Events, Occurrence::Signers]));
     let history = chunk_history(&store, &index);
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let (files, revision, held) =
         (listing(directory.path()), store.revision(), index_files(&store, &index));
     for occurrence in [Occurrence::Events, Occurrence::Signers] {
@@ -741,7 +741,7 @@ fn a_range_closing_refused_returns_its_refusal_on_lookup() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), Some(20), true);
     assert_eq!(ready_chunks(&store, &index), []);
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let refused = |store: &Arc<crate::Store>| {
         let history = chunk_history(store, &index);
         let error =
@@ -802,7 +802,7 @@ fn a_derive_error_fails_the_fill_and_the_next_fill_derives() {
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), before + 1);
     let history = chunk_history(&store, &index);
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     assert_eq!(all_rows(&pinned), 5);
 }
@@ -824,7 +824,7 @@ fn lookups_require_a_held_range_and_fill_after_import() {
         )
         .unwrap();
     let waiting = store.revision();
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let error = store
         .prepare_lookup(
             Arc::new(before),
@@ -986,7 +986,7 @@ fn events_at(
     let requested = crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks };
     let blocks = requested.blocks.clone();
     let history = store.history(&head, &[requested], None)?;
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     store.prepare_lookup(
         Arc::new(history),
         index,
@@ -1033,7 +1033,7 @@ fn a_reader_leaves_the_store_byte_identical() {
         crate::store::tests::reader(directory.path(), crate::chain::Request::from(chain)).unwrap();
     let _ = store.read_view().clock().unwrap();
     let history = chunk_history(&store, &index);
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     assert_eq!(all_rows(&pinned), 5);
     drop((pinned, history, store));
@@ -1101,7 +1101,7 @@ fn process_stop_between_index_file_sync_and_catalogue_commit() {
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), revision + 1);
     let history = chunk_history(&store, &index);
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     assert_eq!(all_rows(&pinned), 5);
 }
@@ -1219,7 +1219,7 @@ fn genesis_open(directory: &Path, document: &[u8]) -> Arc<crate::Store> {
     let executor = shukuzo_test_support::runtime::executor();
     let blocks_per_file = core::num::NonZeroU32::new(32);
     let (chain, storage) =
-        crate::chain::Request::new(document, &executor, blocks_per_file, None).unwrap();
+        crate::chain::Request::try_new(document, &executor, blocks_per_file, None).unwrap();
     let store = crate::testing::open(
         directory,
         chain,
@@ -1243,7 +1243,7 @@ fn keys_at(store: &Arc<crate::Store>, index: &Entry, block: u32) -> usize {
     let blocks = block..=block;
     let requested = crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks };
     let history = Arc::new(store.history(&head, &[requested], None).unwrap());
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let pinned = store
         .prepare_lookup(
             history,

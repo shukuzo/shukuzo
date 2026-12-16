@@ -189,7 +189,7 @@ fn generated_history_from(base: StateVersion, replay: &Replay) -> GeneratedHisto
         &forks,
     ))
     .unwrap();
-    let (chain, genesis_storage) = shukuzo_store::chain::Request::new(
+    let (chain, genesis_storage) = shukuzo_store::chain::Request::try_new(
         &document,
         &runtime::executor(),
         Some(core::num::NonZeroU32::new(number + 2).unwrap()),
@@ -539,7 +539,7 @@ fn closed_block_justifications(
 async fn historical_execution_roots_100() {
     let count = 100;
     shukuzo_test_support::levels::levels();
-    let budget = Arc::new(Budget::new(256 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(256 << 20).unwrap());
     let replays = [StateVersion::V0, StateVersion::V1].map(|version| replay(count, version));
     for replay in &replays {
         for trie in 0..2 {
@@ -759,7 +759,7 @@ fn upgrade(
     second: &[u8],
 ) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H256; 2]) {
     let executor = runtime::executor();
-    let version = Code::new(first, &executor).unwrap().version().state_version();
+    let version = Code::try_new(first, &executor).unwrap().version().state_version();
     let genesis = Header {
         number: 0,
         parent_hash: H256::zero(),
@@ -848,7 +848,7 @@ static UPGRADE: std::sync::LazyLock<Upgrade> = std::sync::LazyLock::new(|| {
     let first = support::runtime_143().0.clone();
     let (second, version, root) = support::subtensor();
     assert_eq!(
-        Code::new(&first, &runtime::executor()).unwrap().version().state_version(),
+        Code::try_new(&first, &runtime::executor()).unwrap().version().state_version(),
         *version
     );
     let genesis = Header {
@@ -875,7 +875,7 @@ static UPGRADE: std::sync::LazyLock<Upgrade> = std::sync::LazyLock::new(|| {
         &forks,
     ))
     .unwrap();
-    let (chain, storage) = shukuzo_store::chain::Request::new(
+    let (chain, storage) = shukuzo_store::chain::Request::try_new(
         &document,
         &runtime::executor(),
         core::num::NonZeroU32::new(32),
@@ -961,7 +961,7 @@ async fn query(
         // reason: an edge renders an error with its cause chain.
         let source =
             Head::new(Arc::clone(store)).with_executor(Arc::new(client.executor().clone()));
-        let reader = Session::new(&source, head, 64 << 20)
+        let reader = Session::try_new(&source, head, 64 << 20)
             .map_err(|error| shukuzo_core::error::report(&error))?
             .execute(sql, Vec::new())
             .await
@@ -985,7 +985,7 @@ fn text(batch: &RecordBatch, column: usize) -> String {
 /// declares: its first variant, built from the declared variant names.
 fn any_proxy_type(code: &[u8]) -> (String, String) {
     let executor = runtime::executor();
-    let metadata = Code::new(code, &executor).unwrap().metadata().unwrap();
+    let metadata = Code::try_new(code, &executor).unwrap().metadata().unwrap();
     let frame_metadata::RuntimeMetadata::V16(declared) = &metadata.original().1 else {
         panic!("spec 447 declares metadata V16")
     };
@@ -1289,8 +1289,11 @@ async fn calls_pin_their_block() {
     assert_eq!(text(&retained, 0), "447");
     let head = store.finalized(None).unwrap().unwrap();
     let source = Head::new(Arc::clone(&store)).with_executor(Arc::new(client.executor().clone()));
-    let reader =
-        Session::new(&source, head, 64 << 20).unwrap().execute(&call(2), Vec::new()).await.unwrap();
+    let reader = Session::try_new(&source, head, 64 << 20)
+        .unwrap()
+        .execute(&call(2), Vec::new())
+        .await
+        .unwrap();
     for header in &headers[4..] {
         import(header);
     }
@@ -1457,7 +1460,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             assert_eq!(version.spec_version, code.version().spec_version);
         }
         let head = store.finalized(None).unwrap().unwrap();
-        let reader = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20)
+        let reader = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20)
             .unwrap()
             .execute(
                 "SELECT spec_version, spec_name FROM runtimes ORDER BY spec_version",
@@ -1900,7 +1903,7 @@ fn authenticated_bodies_precede_the_starting_state() {
     node::run(async {
         let history = generated_history_from(StateVersion::V1, &replay(2, StateVersion::V1));
         let (_source_directory, source) = commit_source(&history);
-        let budget = Arc::new(Budget::new(256 << 20).unwrap());
+        let budget = Arc::new(Budget::try_new(256 << 20).unwrap());
         let directory = written_history(&history, &source, &budget);
         let store = history.open(directory.path());
         let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
@@ -2138,7 +2141,7 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         async move {
             let head = store.finalized(None).unwrap().unwrap();
             let source = Head::new(Arc::clone(&store)).with_executor(executor);
-            let reader = Session::new(&source, head, 4 << 20)
+            let reader = Session::try_new(&source, head, 4 << 20)
                 .map_err(|error| shukuzo_core::error::report(&error))?
                 .execute(&format!("SELECT Example.read({argument}, block => 0)"), Vec::new())
                 .await
@@ -2300,7 +2303,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
         async move {
             let head = store.finalized(None).unwrap().unwrap();
             let source = Head::new(Arc::clone(&store)).with_executor(executor);
-            let reader = Session::new(&source, head, bytes)
+            let reader = Session::try_new(&source, head, bytes)
                 .map_err(|error| shukuzo_core::error::report(&error))?
                 .execute(&format!("SELECT Example.{method}({argument}, block => 0)"), Vec::new())
                 .await
@@ -2512,7 +2515,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     );
     let head = Head::new(Arc::clone(&store)).with_executor(executor);
     let at_one = store.finalized(Some(&sp_runtime::generic::BlockId::Number(1))).unwrap().unwrap();
-    let reader = Session::new(&head, at_one.clone(), 64 << 20).unwrap().execute(
+    let reader = Session::try_new(&head, at_one.clone(), 64 << 20).unwrap().execute(
         "SELECT block, timestamp, Example.read(true, block + 8, block => block) AS value FROM blocks ORDER BY block",
         Vec::new(),
     ).await.unwrap();
@@ -2545,7 +2548,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     assert!(values.column(2).is_null(1));
     assert_eq!(arrow::util::display::array_value_to_string(values.column(2), 0).unwrap(), "11");
 
-    let reader = Session::new(&head, at_one, 64 << 20)
+    let reader = Session::try_new(&head, at_one, 64 << 20)
         .unwrap()
         .execute(
             "SELECT Example.read(true, 8, block => 0)['shared'] AS earlier, \
@@ -2566,7 +2569,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     let latest = store.finalized(None).unwrap().unwrap();
     let before = shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash());
     let error = call_error(
-        Session::new(&head, latest, 64 << 20).unwrap(),
+        Session::try_new(&head, latest, 64 << 20).unwrap(),
         "SELECT Example.read(true, 9, block => block) FROM blocks WHERE block = 0",
     )
     .await;
@@ -2597,7 +2600,7 @@ async fn call_series_names_a_changed_result_declaration() {
     let head = Head::new(Arc::clone(&store)).with_executor(executor);
     let at = store.finalized(None).unwrap().unwrap();
     let error = call_error(
-        Session::new(&head, at, 64 << 20).unwrap(),
+        Session::try_new(&head, at, 64 << 20).unwrap(),
         "SELECT Example.read(block => block) FROM blocks WHERE block = 0",
     )
     .await;
@@ -2666,7 +2669,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     let head_before = store.head();
     let revision_before = store.revision();
     let point = "SELECT Example.read(block => 0)";
-    let unavailable = Session::new(&head, at.clone(), 64 << 20)
+    let unavailable = Session::try_new(&head, at.clone(), 64 << 20)
         .unwrap()
         .execute(point, Vec::new())
         .await
@@ -2683,7 +2686,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     assert_eq!(store.revision(), revision_before);
     let before = shukuzo_store::sync::testing::counts(&store).states(&target.hash());
     let error = call_error(
-        Session::new(&head, at.clone(), 64 << 20).unwrap(),
+        Session::try_new(&head, at.clone(), 64 << 20).unwrap(),
         "SELECT block FROM blocks WHERE block = 1 AND Example.read(block => block) = 0",
     )
     .await;
@@ -2691,7 +2694,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&target.hash()), before);
 
     assert!(!store.write_ranges(&at).iter().any(|range| range.contains(&2)));
-    let reader = Session::new(&head, at.clone(), 64 << 20)
+    let reader = Session::try_new(&head, at.clone(), 64 << 20)
         .unwrap()
         .execute("SELECT Example.read(block => 2)", Vec::new())
         .await
@@ -2704,7 +2707,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         .unwrap();
     assert_eq!(text(&row, 0), "7");
 
-    let reader = Session::new(&head, at.clone(), 64 << 20)
+    let reader = Session::try_new(&head, at.clone(), 64 << 20)
         .unwrap()
         .execute(
             "SELECT block, Example.read(block => block) FROM blocks \
@@ -2730,7 +2733,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()),
         shukuzo_store::sync::testing::counts(&store).states(&target.hash()),
     );
-    let reader = Session::new(&head, at, 64 << 20)
+    let reader = Session::try_new(&head, at, 64 << 20)
         .unwrap()
         .execute(
             "SELECT block, Example.read(block => block) FROM blocks WHERE block > 2",
@@ -2758,7 +2761,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     operation.update_storage(Vec::new(), Vec::new()).unwrap();
     operation.set_block_data(third, Some(Vec::new()), None, None, NewBlockState::Final).unwrap();
     store.commit_operation(operation).unwrap();
-    let reader = Session::new(&head, store.finalized(None).unwrap().unwrap(), 64 << 20)
+    let reader = Session::try_new(&head, store.finalized(None).unwrap().unwrap(), 64 << 20)
         .unwrap()
         .execute(
             "SELECT a.block, b.block, Example.read(block => a.block), Example.read(block => b.block) \
@@ -2952,7 +2955,7 @@ async fn runtime_call_resolves_module_error_against_post_state() {
     let head = Head::new(Arc::clone(&store)).with_executor(executor);
     let at_upgrade =
         store.finalized(Some(&sp_runtime::generic::BlockId::Number(4094))).unwrap().unwrap();
-    let session = Session::new(&head, at_upgrade, 64 << 20).unwrap();
+    let session = Session::try_new(&head, at_upgrade, 64 << 20).unwrap();
     let reader = session
         .execute(
             "SELECT value.pallet, value.name FROM (SELECT Example.read(block => 4094) AS value)",

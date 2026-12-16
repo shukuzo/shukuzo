@@ -37,7 +37,7 @@ pub struct Inventory {
 
 impl Inventory {
     /// Copies a sorted unique entry set under admission kept by its final shared owner.
-    pub fn new(
+    pub fn try_new(
         source: &BTreeSet<Entry>,
         budget: Option<&Arc<Budget>>,
     ) -> Result<Arc<Self>, StoreError> {
@@ -166,7 +166,7 @@ pub struct Rows {
 }
 
 impl Rows {
-    pub(crate) fn new(budget: Option<&Arc<Budget>>) -> Result<Self, StoreError> {
+    pub(crate) fn try_new(budget: Option<&Arc<Budget>>) -> Result<Self, StoreError> {
         Ok(Self {
             points: Vec::new(),
             charge: crate::import::charge(budget, size_of::<Self>() + 2 * size_of::<usize>())?,
@@ -771,7 +771,7 @@ fn floor(
 
 /// The block before the first identity row from `after` that no changes file of `written` holds.
 fn unwritten_before(
-    identities: &redb::ReadOnlyTable<u32, Option<[u8; crate::block::HASH_LEN]>>,
+    identities: &redb::ReadOnlyTable<u32, Option<[u8; crate::block::HASH_BYTES]>>,
     written: &[RangeInclusive<u32>],
     after: u32,
 ) -> Result<Option<u32>, StoreError> {
@@ -865,7 +865,7 @@ pub(crate) fn bodies(
 ) -> Result<Rows, StoreError> {
     nonempty(&blocks)?;
     let requested = BTreeSet::from([Entry::Extrinsics]);
-    let mut rows = Rows::new(budget)?;
+    let mut rows = Rows::try_new(budget)?;
     rows.push(
         *blocks.start(),
         BTreeSet::new(),

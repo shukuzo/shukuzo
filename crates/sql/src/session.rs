@@ -1,3 +1,5 @@
+//! A query session at one finalized block.
+
 use core::hash::BuildHasherDefault;
 use core::ops::ControlFlow;
 use std::collections::HashMap;
@@ -623,7 +625,7 @@ impl Session {
     /// A session at the finalized block `at` whose query alone holds a pool of `bytes`, without
     /// spilling. It shares `head`'s tables when `at` is the head `head` holds, and the
     /// declarations of its metadata identity with every head and session that holds them.
-    pub fn new(head: &Head, at: Finalized, bytes: usize) -> Result<Self, DataFusionError> {
+    pub fn try_new(head: &Head, at: Finalized, bytes: usize) -> Result<Self, DataFusionError> {
         let declared = head.declared_at(at)?;
         head.served(&declared, Arc::new(Pool::new(bytes)))
     }

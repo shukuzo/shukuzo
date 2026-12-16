@@ -184,7 +184,7 @@ fn open_with_blocks_per_file(
     forks: &[(H256, u32)],
     blocks_per_file: u32,
 ) -> (Arc<Store>, sp_storage::Storage) {
-    let (chain, storage) = Request::new(
+    let (chain, storage) = Request::try_new(
         &generated::document(forks),
         &shukuzo_test_support::runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
@@ -1818,7 +1818,7 @@ fn unrelated_headers_are_refused_before_a_window_can_be_held() {
     let bytes =
         encoded_response(vec![(headers[2].clone(), Vec::new()), (headers[1].clone(), Vec::new())]);
     let response = crate::request::block_response(&bytes, 2).unwrap();
-    let checked = crate::backfill::Response::new(
+    let checked = crate::backfill::Response::try_new(
         &PeerId::random(),
         response.blocks,
         crate::backfill::Occupancy { holding: 0, limit: crate::backfill::MAX_HELD_JUSTIFICATIONS },
@@ -2409,7 +2409,7 @@ fn response_limits_justifications_to_the_remaining_count() {
             block
         });
         for (count, bytes, kept, size) in [(1, 3, 2, 9), (2, 3, 1, 6), (1, 4, 1, 6)] {
-            let received = crate::backfill::Response::new(
+            let received = crate::backfill::Response::try_new(
                 &PeerId::random(),
                 blocks.to_vec(),
                 crate::backfill::Occupancy { holding: count, limit: 3 },
@@ -2437,7 +2437,7 @@ fn held_and_waiting_justifications_share_the_byte_bound() {
         ..Default::default()
     };
     let held = std::collections::BTreeMap::from([(1, (H256::zero(), vec![0; 3], peer))]);
-    let response = crate::backfill::Response::new(
+    let response = crate::backfill::Response::try_new(
         &peer,
         vec![block(2, 6)],
         crate::backfill::Occupancy { holding: 1, limit: 10 },
@@ -2453,7 +2453,7 @@ fn held_and_waiting_justifications_share_the_byte_bound() {
     let bytes =
         crate::backfill::justification_bytes(&held) + crate::backfill::waiting_proofs(&windows).1;
     assert_eq!((count, bytes), (2, 9));
-    let incoming = crate::backfill::Response::new(
+    let incoming = crate::backfill::Response::try_new(
         &peer,
         vec![block(3, 4)],
         crate::backfill::Occupancy { holding: count, limit: 10 },
@@ -2471,7 +2471,7 @@ fn held_and_waiting_justifications_share_the_byte_bound() {
     let bytes =
         crate::backfill::justification_bytes(&held) + crate::backfill::waiting_proofs(&windows).1;
     assert_eq!(bytes, 3);
-    let _ = crate::backfill::Response::new(
+    let _ = crate::backfill::Response::try_new(
         &peer,
         vec![block(3, 4)],
         crate::backfill::Occupancy { holding: 1, limit: 10 },
@@ -2488,7 +2488,7 @@ fn speculative_proof_bytes_do_not_block_the_frontier() {
     let store = warped(directory.path(), &headers, None);
     let top = headers.last().unwrap().number - 1;
     let header = headers[top as usize].clone();
-    let response = crate::backfill::Response::new(
+    let response = crate::backfill::Response::try_new(
         &PeerId::random(),
         vec![sc_network_sync::BlockData {
             header: header.encode(),
@@ -2950,7 +2950,7 @@ fn held_justifications_use_the_received_headers_hash() {
         .encode(),
         indexed_body: Vec::new(),
     };
-    let response = crate::backfill::Response::new(
+    let response = crate::backfill::Response::try_new(
         &PeerId::random(),
         vec![block],
         crate::backfill::Occupancy { holding: 0, limit: crate::backfill::MAX_HELD_JUSTIFICATIONS },
@@ -3002,7 +3002,7 @@ async fn ancestry_enactment_proof(set: Option<u64>) {
         document["shukuzo"]["hardForks"].as_array_mut().unwrap().push(serde_json::json!({
             "setId": 1, "block": [headers[4].hash(), 4], "authorities": [[key.public(), 1]], "lastFinalized": null,
         }));
-        let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &shukuzo_test_support::runtime::executor(), Some(core::num::NonZeroU32::new(FILE_BLOCKS).unwrap()), None).unwrap();
+        let (chain, storage) = Request::try_new(&serde_json::to_vec(&document).unwrap(), &shukuzo_test_support::runtime::executor(), Some(core::num::NonZeroU32::new(FILE_BLOCKS).unwrap()), None).unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = shukuzo_store::testing::open(directory.path(), chain, None, shukuzo_store::sync::testing::observed);
         let fragment = |number: usize| WarpSyncFragment { header: headers[number].clone(), justification: shukuzo_test_support::justification::justification(&headers[number], core::slice::from_ref(&key), 1, 1) };
@@ -3125,7 +3125,7 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
         };
         document["shukuzo"]["hardForks"] =
             serde_json::json!([fork(0, SHARED_PROOF_SIGNAL - 4), fork(1, SHARED_PROOF_SIGNAL + 2)]);
-        let (chain, storage) = Request::new(
+        let (chain, storage) = Request::try_new(
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             Some(core::num::NonZeroU32::new(FILE_BLOCKS).unwrap()),

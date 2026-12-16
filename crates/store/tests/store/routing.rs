@@ -14,7 +14,7 @@ fn merkle_materializes_top_nodes() {
     ];
     let mut expected = MemoryDB::<BlakeTwo256>::default();
     let root = shukuzo_core::merkle::testing::rebuild(&mut expected, &rows).unwrap();
-    let merkle = shukuzo_core::merkle::MerkleValues::new(vec![
+    let merkle = shukuzo_core::merkle::MerkleValues::try_new(vec![
         shukuzo_core::merkle::Row {
             entry: shukuzo_core::merkle::Entry::of(b"a").into_owned(),
             value: StorageBytes::inline(rows[0].value.bytes.clone()),

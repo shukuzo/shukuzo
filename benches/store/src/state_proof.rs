@@ -19,7 +19,7 @@ pub(crate) fn run() {
     let directory = shukuzo_test_utils::directory::scratch();
     let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) =
-        Request::new(&slice::document(), &executor, NonZeroU32::new(32), None).unwrap();
+        Request::try_new(&slice::document(), &executor, NonZeroU32::new(32), None).unwrap();
     let store = Store::open(
         directory.path(),
         chain,
@@ -53,7 +53,7 @@ pub(crate) fn run() {
     let keys = slice.changes[0][&None].iter().map(|(key, _)| key.clone()).collect::<BTreeSet<_>>();
     let proof =
         sp_state_machine::prove_read(TrieBackendBuilder::new(db, root).build(), &keys).unwrap();
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
 
     shukuzo_test_utils::bench::bench("verify a state proof", 500, || {
         verify::read::read(&finalized, None, &proof, &keys, &budget).unwrap()

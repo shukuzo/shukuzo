@@ -1610,7 +1610,7 @@ pub(crate) mod tests {
                 bootstrap,
                 [changes],
                 |state, header, main, children| {
-                    Materialized::new(state, Unfinalized::new(header, main, children, block))
+                    Materialized::try_new(state, Unfinalized::new(header, main, children, block))
                 }
             );
             let state = store.state().unwrap();
@@ -1847,7 +1847,7 @@ pub(crate) mod tests {
             panic!("generation transition candidate is missing")
         };
         assert_eq!(first_key, b"written");
-        let refused = Materialized::new(
+        let refused = Materialized::try_new(
             &state,
             Unfinalized::new(
                 Header { state_root: H256::repeat_byte(92), ..target.clone() },
@@ -2322,7 +2322,7 @@ pub(crate) mod tests {
         {
             let _import = store.import_lock().write();
             let block =
-                Materialized::new(&store.state().unwrap(), unfinalized(1, StateVersion::V1))
+                Materialized::try_new(&store.state().unwrap(), unfinalized(1, StateVersion::V1))
                     .unwrap();
             store
                 .commit(
@@ -2334,7 +2334,8 @@ pub(crate) mod tests {
         }
         let committed = store.state().unwrap();
         let second =
-            Materialized::new(&store.state().unwrap(), unfinalized(2, StateVersion::V0)).unwrap();
+            Materialized::try_new(&store.state().unwrap(), unfinalized(2, StateVersion::V0))
+                .unwrap();
         let parent = crate::state::tests::above(store.state().unwrap(), &[&second]).unwrap();
         let cache =
             Arc::new(crate::nodes::SharedCache::new(capacity, crate::SeedableRandomState::fixed()));
@@ -3209,7 +3210,7 @@ pub(crate) mod tests {
         let sdk = sdk.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
 
         let directory = shukuzo_test_utils::directory::scratch();
-        let (chain, storage) = crate::chain::Request::new(
+        let (chain, storage) = crate::chain::Request::try_new(
             &spec::small(&[spec::small_genesis()]),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(4096),
@@ -4319,7 +4320,7 @@ pub(crate) mod tests {
             let _import = store.import_lock().write();
             store
                 .commit(
-                    Materialized::new(
+                    Materialized::try_new(
                         &store.state().unwrap(),
                         Unfinalized::new(
                             header.clone(),

@@ -651,7 +651,7 @@ fn block_backfill_progress_ignores_head_growth() {
         let headers =
             history::chain(1, initial.genesis().hash(), [initial.genesis().state_root; 6]);
         let forks = [spec::fork(1, (headers[3].hash(), 4)), spec::fork(2, (headers[5].hash(), 6))];
-        let (chain, storage) = Request::new(
+        let (chain, storage) = Request::try_new(
             &spec::small(&forks),
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),

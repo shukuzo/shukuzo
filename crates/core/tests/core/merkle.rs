@@ -61,7 +61,7 @@ fn leaf_rows(keys: &[&[u8]]) -> Vec<Row> {
 #[test]
 fn merkle_values_laws() {
     assert!(matches!(
-        MerkleValues::new(vec![Row {
+        MerkleValues::try_new(vec![Row {
             entry: Entry::of(&[1; 32]).into_owned(),
             value: StorageBytes::inline(vec![255]),
         }]),
@@ -75,7 +75,7 @@ fn merkle_values_laws() {
         ),
     ] {
         assert_eq!(
-            MerkleValues::new(vec![Row {
+            MerkleValues::try_new(vec![Row {
                 entry: Entry::of(&[1; 32]).into_owned(),
                 value: StorageBytes::inline(value),
             }]),
@@ -83,14 +83,14 @@ fn merkle_values_laws() {
         );
     }
     assert!(matches!(
-        MerkleValues::new(vec![Row {
+        MerkleValues::try_new(vec![Row {
             entry: Entry::of(b":code").into_owned(),
             value: StorageBytes::hashed(vec![0; 31]),
         }]),
         Err(MerkleError::HashLengthMismatch { found: 31 })
     ));
     assert!(matches!(
-        MerkleValues::new(vec![Row {
+        MerkleValues::try_new(vec![Row {
             entry: Entry::of(&[1; 32]).into_owned(),
             value: StorageBytes::hashed(vec![0; 32]),
         }]),
@@ -110,7 +110,7 @@ fn merkle_values_laws() {
     ]
     .concat();
     assert!(matches!(
-        MerkleValues::new(vec![Row {
+        MerkleValues::try_new(vec![Row {
             entry: Entry::of(&[1; 32]).into_owned(),
             value: StorageBytes::inline(oversized),
         }]),
@@ -118,27 +118,27 @@ fn merkle_values_laws() {
     ));
     let wrong_prefix = leaf_rows(&[&[2; 32]]).remove(0).value.bytes;
     assert!(matches!(
-        MerkleValues::new(vec![Row {
+        MerkleValues::try_new(vec![Row {
             entry: Entry::of(&[1; 32]).into_owned(),
             value: StorageBytes::inline(wrong_prefix),
         }]),
         Err(MerkleError::PartialMismatch)
     ));
     assert!(matches!(
-        MerkleValues::new(vec![
+        MerkleValues::try_new(vec![
             Row { entry: Entry::of(b"a").into_owned(), value: StorageBytes::inline(vec![]) },
             Row { entry: Entry::of(b"a").into_owned(), value: StorageBytes::hashed(vec![0; 32]) }
         ]),
         Err(MerkleError::DuplicateKey)
     ));
-    assert_eq!(MerkleValues::new(vec![]).unwrap().elements(), []);
-    let short = MerkleValues::new(vec![Row {
+    assert_eq!(MerkleValues::try_new(vec![]).unwrap().elements(), []);
+    let short = MerkleValues::try_new(vec![Row {
         entry: Entry::of(b"key").into_owned(),
         value: StorageBytes::inline(vec![1; 64]),
     }])
     .unwrap();
     assert_eq!(short.elements()[0].key(), b"key");
-    let merkle = MerkleValues::new(leaf_rows(&[
+    let merkle = MerkleValues::try_new(leaf_rows(&[
         &[255; 32],
         b":code",
         well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
@@ -176,7 +176,7 @@ fn merkle_scale_round_trip() {
         .map(|Row { entry, value: StorageBytes { hashed, bytes: value } }| (entry, hashed, value))
         .collect::<Vec<_>>()
         .encode();
-    let merkle = MerkleValues::new(rows).unwrap();
+    let merkle = MerkleValues::try_new(rows).unwrap();
     let encoded = merkle.encode();
     assert_eq!(encoded, expected);
     assert_eq!(MerkleValues::decode(&encoded).unwrap(), merkle);
@@ -184,7 +184,7 @@ fn merkle_scale_round_trip() {
         Vec::<(Key<Box<[u8]>>, bool, Vec<u8>)>::decode_all(&mut encoded.as_slice()).unwrap();
     assert_eq!(decoded.len(), 8);
     assert_eq!(
-        MerkleValues::new(
+        MerkleValues::try_new(
             decoded
                 .into_iter()
                 .map(|(entry, hashed, value)| Row {
@@ -196,10 +196,11 @@ fn merkle_scale_round_trip() {
         .unwrap(),
         merkle
     );
-    let empty = MerkleValues::new(vec![]).unwrap();
+    let empty = MerkleValues::try_new(vec![]).unwrap();
     assert_eq!(MerkleValues::decode(&empty.encode()).unwrap(), empty);
     let child =
-        MerkleValues::new(leaf_rows(&[well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX])).unwrap();
+        MerkleValues::try_new(leaf_rows(&[well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX]))
+            .unwrap();
     assert_eq!(MerkleValues::decode(&child.encode()).unwrap(), child);
     let invalid = vec![(Entry::of(&[1; 32]).into_owned(), true, vec![0_u8; 32])].encode();
     assert!(matches!(MerkleValues::decode(&invalid), Err(MerkleError::MissingNode)));
@@ -392,9 +393,10 @@ fn bootstrap_trie_matches_sdk() {
 
 #[test]
 fn merkle_root_is_hashed() {
-    assert_eq!(MerkleValues::new(vec![]).unwrap().root(), merkle::EMPTY_TRIE_ROOT);
+    assert_eq!(MerkleValues::try_new(vec![]).unwrap().root(), merkle::EMPTY_TRIE_ROOT);
     let merkle =
-        MerkleValues::new(leaf_rows(&[well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX])).unwrap();
+        MerkleValues::try_new(leaf_rows(&[well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX]))
+            .unwrap();
     let StorageBytes { hashed, bytes } = merkle.elements()[0].value();
     assert!(!hashed);
     assert!(bytes.len() < 32);
@@ -432,7 +434,7 @@ fn neighbour_drop_preserves_root() {
     let mut nodes = TrieDBNodeIterator::new(&trie).unwrap();
     nodes.prefix(&third).unwrap();
     let (_, last, last_node) = nodes.next().unwrap().unwrap();
-    let refused = MerkleValues::new(vec![
+    let refused = MerkleValues::try_new(vec![
         Row {
             entry: Entry::of(&first).into_owned(),
             value: StorageBytes::inline(merged_node.data().to_vec()),
@@ -459,7 +461,7 @@ fn neighbour_drop_preserves_root() {
 
 #[test]
 fn incremental_merkle_refuses_changed_boundary_faults() {
-    let empty = MerkleValues::new(Vec::new()).unwrap();
+    let empty = MerkleValues::try_new(Vec::new()).unwrap();
     for rows in [
         vec![
             (Entry::of(b"b").into_owned(), Some(StorageBytes::inline(vec![1]))),
@@ -514,7 +516,7 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
         ],
     ] {
         let expected_rows = leaf_rows(&keys);
-        let expected = MerkleValues::new(expected_rows.clone()).unwrap();
+        let expected = MerkleValues::try_new(expected_rows.clone()).unwrap();
         let standalone = expected_rows
             .into_iter()
             .enumerate()
@@ -534,7 +536,7 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
                 (key, Some(StorageBytes { hashed, bytes }))
             })
             .collect();
-        let empty = MerkleValues::new(Vec::new()).unwrap();
+        let empty = MerkleValues::try_new(Vec::new()).unwrap();
         let next = empty.apply(standalone, |key, _| key.len() * 2).unwrap();
         assert_eq!(next, expected);
         assert_eq!(next.root(), expected.root());
@@ -550,7 +552,7 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
         assert_eq!(actual.drain(), reference.drain());
     }
     let bytes = leaf_rows(&[first.as_slice()]).remove(0).value.bytes;
-    let _ = MerkleValues::new(Vec::new())
+    let _ = MerkleValues::try_new(Vec::new())
         .unwrap()
         .apply(vec![(Entry::of(&first).into_owned(), Some(StorageBytes::inline(bytes)))], |_, _| {
             usize::MAX
@@ -561,7 +563,7 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
 #[test]
 fn incremental_merkle_keeps_mixed_short_representations_across_forks() {
     let hashed = BlakeTwo256::hash(&[2; 33]).as_bytes().to_vec();
-    let parent = MerkleValues::new(vec![
+    let parent = MerkleValues::try_new(vec![
         Row { entry: Entry::of(b"a").into_owned(), value: StorageBytes::inline(vec![1; 33]) },
         Row { entry: Entry::of(b"aa").into_owned(), value: StorageBytes::hashed(hashed.clone()) },
         Row { entry: Entry::of(b"b").into_owned(), value: StorageBytes::inline(vec![3; 32]) },
@@ -575,7 +577,7 @@ fn incremental_merkle_keeps_mixed_short_representations_across_forks() {
                 |_, depth| depth,
             )
             .unwrap();
-        let expected = MerkleValues::new(vec![
+        let expected = MerkleValues::try_new(vec![
             Row { entry: Entry::of(b"a").into_owned(), value: StorageBytes::inline(vec![1; 33]) },
             Row {
                 entry: Entry::of(b"aa").into_owned(),
@@ -605,7 +607,7 @@ fn incremental_merkle_update_sequence_matches_sdk() {
     let mut state = BTreeMap::<Vec<u8>, Vec<u8>>::new();
     let mut db = MemoryDB::<Blake2Hasher>::default();
     let mut root = merkle::EMPTY_TRIE_ROOT;
-    let mut parent = MerkleValues::new(Vec::new()).unwrap();
+    let mut parent = MerkleValues::try_new(Vec::new()).unwrap();
     let mut seed = 17_u32;
     for step in 0..128 {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -711,7 +713,7 @@ fn changes_derive_the_later_values() {
     let mut state = BTreeMap::<Vec<u8>, Vec<u8>>::new();
     let mut db = MemoryDB::<Blake2Hasher>::default();
     let mut root = merkle::EMPTY_TRIE_ROOT;
-    let mut parent = MerkleValues::new(Vec::new()).unwrap();
+    let mut parent = MerkleValues::try_new(Vec::new()).unwrap();
     let mut seed = 29_u32;
     for step in 0..160_usize {
         {
@@ -771,7 +773,7 @@ fn warmed_nonroot_boundaries_materialize_at_sdk_prefixes() {
         });
         expected.push((prefix, hash, node.data().to_vec()));
     }
-    let values = MerkleValues::new(rows).unwrap();
+    let values = MerkleValues::try_new(rows).unwrap();
     assert_eq!(values.root(), root);
     let mut actual = PrefixedMemoryDB::<BlakeTwo256>::default();
     assert_eq!(values.materialize(&mut actual), root);

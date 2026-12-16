@@ -76,9 +76,9 @@ pub struct StatementControl {
     blocks: Mutex<BlockSet>,
     #[expect(
         clippy::disallowed_types,
-        reason = "readers across operators accumulate one statement's byte read total"
+        reason = "concurrent operators share one statement's total of bytes fetched"
     )]
-    bytes_read: AtomicU64,
+    bytes_fetched: AtomicU64,
     pool: Arc<dyn MemoryPool>,
 }
 
@@ -86,7 +86,7 @@ impl fmt::Debug for StatementControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StatementControl")
             .field("blocks_read", &self.blocks_read())
-            .field("bytes_read", &self.bytes_read())
+            .field("bytes_fetched", &self.bytes_fetched())
             .finish_non_exhaustive()
     }
 }
@@ -98,9 +98,9 @@ impl StatementControl {
             blocks: Mutex::new(BlockSet::default()),
             #[expect(
                 clippy::disallowed_types,
-                reason = "matches the `bytes_read` counter declared on this type"
+                reason = "matches the `bytes_fetched` counter declared on this type"
             )]
-            bytes_read: AtomicU64::new(0),
+            bytes_fetched: AtomicU64::new(0),
             pool,
         }
     }
@@ -138,11 +138,11 @@ impl StatementControl {
         set.insert_range(run_start..=run_end);
     }
 
-    /// Adds `bytes` requested from storage by an operator of this statement.
-    pub fn add_bytes(&self, bytes: u64) {
+    /// Adds `bytes` fetched from closed files by one operator.
+    pub fn add_bytes_fetched(&self, bytes: u64) {
         if bytes != 0 {
             // reason: read counters are pure totals read after stream completion.
-            let _ = self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+            let _ = self.bytes_fetched.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -151,10 +151,10 @@ impl StatementControl {
         self.blocks.lock().count
     }
 
-    /// The total storage bytes requested by this statement.
-    pub fn bytes_read(&self) -> u64 {
+    /// The bytes this statement requested from closed files, excluding cache hits.
+    pub fn bytes_fetched(&self) -> u64 {
         // reason: read counters are pure totals synchronized by stream completion.
-        self.bytes_read.load(Ordering::Relaxed)
+        self.bytes_fetched.load(Ordering::Relaxed)
     }
 
     /// The memory pool selected for this statement.

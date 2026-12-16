@@ -109,7 +109,7 @@ fn statement_control_deduplicates_blocks_and_sums_bytes_across_deliveries() {
 
     control.record_range(core::ops::RangeInclusive::new(5, 3));
     assert_eq!(control.blocks_read(), 0);
-    assert_eq!(control.bytes_read(), 0);
+    assert_eq!(control.bytes_fetched(), 0);
 
     let deliveries: &[(&[u32], u64)] = &[
         (&[10, 11, 12], 120),
@@ -120,11 +120,11 @@ fn statement_control_deduplicates_blocks_and_sums_bytes_across_deliveries() {
     ];
     for &(blocks, bytes) in deliveries {
         control.record_blocks(blocks.iter().copied());
-        control.add_bytes(bytes);
+        control.add_bytes_fetched(bytes);
         reference.extend(blocks.iter().copied());
         expected_bytes += bytes;
         assert_eq!(control.blocks_read(), u64::try_from(reference.len()).unwrap());
-        assert_eq!(control.bytes_read(), expected_bytes);
+        assert_eq!(control.bytes_fetched(), expected_bytes);
     }
 
     for range in [3..=9, 15..=17, 0..=20, (u32::MAX - 2)..=u32::MAX] {
@@ -135,5 +135,5 @@ fn statement_control_deduplicates_blocks_and_sums_bytes_across_deliveries() {
     control.record_range(10..=10);
     control.record_range(u32::MAX..=u32::MAX);
     assert_eq!(control.blocks_read(), u64::try_from(reference.len()).unwrap());
-    assert_eq!(control.bytes_read(), expected_bytes);
+    assert_eq!(control.bytes_fetched(), expected_bytes);
 }

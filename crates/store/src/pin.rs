@@ -536,7 +536,7 @@ impl<'publication> Pin<'publication> {
             Arc::clone(&identity.as_ref().cache),
             Arc::clone(&identity.as_ref().checked),
         );
-        let mut reader = crate::file::raw::Pages::from_region(
+        let mut reader = crate::file::raw::Pages::open_region(
             crate::file::Input::Identity(identity),
             &file,
             region,
@@ -751,7 +751,11 @@ impl Clone for Kept {
 impl Kept {
     /// Mints, or shares across row aliases, the identity of `record` at `key`; the caller holds
     /// the files lock.
-    pub(crate) fn new<R>(core: &Arc<Core>, key: &(Kind, u32), record: R) -> Result<Self, StoreError>
+    pub(crate) fn try_new<R>(
+        core: &Arc<Core>,
+        key: &(Kind, u32),
+        record: R,
+    ) -> Result<Self, StoreError>
     where
         Arc<crate::file::Record>: From<R>,
     {
@@ -1164,7 +1168,7 @@ pub(crate) mod tests {
         // A range file of the same row takes the kept region with no lookup until damage.
         let file = RangeFile::new(
             (source.clone(), 1),
-            Kept::new(store.core(), &(source.clone(), 1), record.clone()).unwrap(),
+            Kept::try_new(store.core(), &(source.clone(), 1), record.clone()).unwrap(),
         );
         assert!(file.region().is_none());
         let (_, reads) = file.find(&store.chain().genesis_hash()).unwrap();

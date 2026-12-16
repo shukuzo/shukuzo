@@ -24,7 +24,8 @@ pub(crate) fn store() -> (Scratch, Arc<Store>) {
     let executor = shukuzo_test_support::runtime::executor();
     let files = NonZeroU32::new(32).unwrap();
     let (genesis, storage) =
-        Request::new(&spec::small(&[spec::small_genesis()]), &executor, Some(files), None).unwrap();
+        Request::try_new(&spec::small(&[spec::small_genesis()]), &executor, Some(files), None)
+            .unwrap();
     let header = Header {
         number: 100,
         parent_hash: Default::default(),
@@ -33,7 +34,7 @@ pub(crate) fn store() -> (Scratch, Arc<Store>) {
         digest: Default::default(),
     };
     let forks = [spec::fork(0, (header.hash(), header.number))];
-    let (chain, _) = Request::new(&spec::small(&forks), &executor, Some(files), None).unwrap();
+    let (chain, _) = Request::try_new(&spec::small(&forks), &executor, Some(files), None).unwrap();
     let (directory, store) = open(chain);
     let finalized = store.authority_set().advance(&[header], None).unwrap().unwrap();
     {

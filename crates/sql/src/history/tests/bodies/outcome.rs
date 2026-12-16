@@ -613,7 +613,7 @@ async fn point_schema_charges_only_the_history_through_its_block() {
         tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let limit = 64 << 10;
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(limit).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let read = |through, charge: &mut shukuzo_core::memory::Charge| {
         store.read_view().declarations(
