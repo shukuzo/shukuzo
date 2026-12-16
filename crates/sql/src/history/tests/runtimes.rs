@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, FixedSizeBinaryArray, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, AsArray as _, RecordBatch, StringArray};
 use datafusion::catalog::TableProvider;
-use datafusion::datasource::MemTable;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -11,6 +10,7 @@ use datafusion::physical_plan::ExecutionPlanProperties as _;
 use datafusion::prelude::SessionContext;
 use frame_metadata::v14;
 use futures::TryStreamExt as _;
+use parity_scale_codec::Encode as _;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
@@ -186,9 +186,7 @@ pub(crate) fn append_remaining(
 }
 
 /// The runtime inventory from the same captured code history a statement gives its providers.
-fn inventory(
-    tables: &crate::tables::Tables,
-) -> datafusion::common::Result<datafusion::catalog::view::ViewTable> {
+fn inventory(tables: &crate::tables::Tables) -> datafusion::common::Result<runtime::Runtimes> {
     runtime::table(tests::prepared(&tables.store, &tables.head).as_ref())
 }
 
@@ -288,6 +286,16 @@ async fn runtime_columns_are_lazy_and_captured() {
         context.sql("SELECT metadata_identity FROM runtimes").await.is_err(),
         "metadata_identity is no longer a column of runtimes"
     );
+    let matching = collect(
+        &context,
+        "SELECT first_block FROM runtimes WHERE spec_version=2 ORDER BY first_block LIMIT 1",
+    )
+    .await;
+    assert_eq!(matching.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[2]);
+    let lookups = || shukuzo_store::sync::testing::counts(&store).runtime_lookups;
+    let before = lookups();
+    let first = collect(&context, "SELECT * FROM runtimes ORDER BY first_block LIMIT 1").await;
+    assert_eq!((first.num_rows(), lookups() - before), (1, 1));
     for sql in [
         "SELECT * FROM runtimes LIMIT 0",
         "SELECT * FROM runtimes WHERE false",
@@ -336,6 +344,13 @@ async fn open_after_the_code_change() {
         [old_hash, new_hash]
     );
     assert_eq!(tests::count(&context, "SELECT count(*) FROM runtimes a JOIN runtimes b ON a.code_hash=b.code_hash WHERE a.spec_version=1").await, 2);
+
+    let (_directory, imported, _, _, _) = setup(&states, json!({}), json!({}), 11);
+    let at = sp_runtime::generic::BlockId::Number(10);
+    let pinned = Head::new(imported).session(Some(&at), 64 << 20).unwrap().unwrap();
+    let stream = pinned.stream("EXPLAIN SELECT * FROM runtimes", Vec::new()).await.unwrap();
+    let plan = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(plan[0].column(1).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("nothing")]);
 }
 
 #[tokio::test]
@@ -436,7 +451,13 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
                 .unwrap(),
         );
         let mut charge = captured.charge().unwrap();
-        let runs = runtime::runs(&captured, &(0..=head.header().number), &mut charge).unwrap();
+        let runs = shukuzo_store::code::declared::executed_codes(
+            &store.read_view(),
+            &captured,
+            &(0..=head.header().number),
+            &mut charge,
+        )
+        .unwrap();
         let calls = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         let allocated = calls.bytes;
         assert!(allocated < PAYLOAD as u64, "pass {pass} listing allocated {allocated} bytes");
@@ -586,48 +607,68 @@ async fn sql_relations_use_configured_batch_size() {
     assert_eq!(bounded, std::collections::BTreeSet::from([(1, 0)]));
 }
 
-/// The `runtimes` functions name prepared code by its row's hash: the version and metadata
-/// identity `runtimes/3` keeps for it are read without reading, hashing or deriving its bytes.
 #[tokio::test]
 async fn functions_read_prepared_code_by_hash() {
-    let original = tests::code(Vec::new());
+    let mut version =
+        shukuzo_test_support::runtime::version("chain", 101, 1, &[("Core", 4), ("Metadata", 2)]);
+    version.impl_name = "client".into();
+    version.impl_version = 3;
+    version.authoring_version = 4;
+    version.transaction_version = 5;
+    let legacy = shukuzo_test_support::runtime::empty_metadata().encode();
+    let selected = tests::bodies::metadata(scale_info::meta_type::<[u8; 32]>(), Vec::new());
+    let original = shukuzo_test_support::runtime::module(&[
+        ("Core_version", version.encode()),
+        ("Metadata_metadata_versions", vec![15_u32].encode()),
+        (
+            "Metadata_metadata_at_version",
+            Some(frame_metadata::RuntimeMetadataPrefixed::from(selected).encode()).encode(),
+        ),
+        ("Metadata_metadata", legacy.encode()),
+    ]);
     let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), original.clone())])];
     let (_directory, store, _headers, _authority, _document) =
         setup(&states, json!({}), json!({}), 0);
     let prepared = store.runtime(&original).unwrap();
     let session = tests::session(&store, 64 << 20).await;
-    let schema = Arc::new(runtime::fields().project(&[0, 1, 4]).unwrap());
-    let rows = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(arrow::array::UInt32Array::from(vec![0])),
-            Arc::new(arrow::array::UInt32Array::from(vec![0])),
-            Arc::new(
-                FixedSizeBinaryArray::try_from_iter(core::iter::once(prepared.hash())).unwrap(),
-            ),
-        ],
-    )
-    .unwrap();
-    let source = MemTable::try_new(schema, vec![vec![rows]]).unwrap();
-    let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(
-        "runtimes",
-        datafusion::datasource::provider_as_source(Arc::new(source)),
-        None,
-    )
-    .unwrap()
-    .build()
-    .unwrap();
     let context = tests::context(&session);
-    let _ = context
-        .register_table("runtimes", Arc::new(runtime::columns(&store, plan).unwrap()))
-        .unwrap();
-    let rows = collect(&context, "SELECT spec_version, spec_name FROM runtimes").await;
+    let _ =
+        context.register_table("runtimes", Arc::new(inventory(session.tables()).unwrap())).unwrap();
+    let rows = collect(&context, "SELECT * FROM runtimes").await;
     let version = prepared.version();
+    let column = |name| rows.column_by_name(name).unwrap();
+    assert_eq!(column("code_hash").as_fixed_size_binary().value(0), prepared.hash());
+    assert_eq!(column("spec_name").as_string::<i32>().value(0), &*version.spec_name);
+    assert_eq!(column("impl_name").as_string::<i32>().value(0), &*version.impl_name);
+    for (name, value) in [
+        ("spec_version", version.spec_version),
+        ("authoring_version", version.authoring_version),
+        ("impl_version", version.impl_version),
+        ("transaction_version", version.transaction_version),
+    ] {
+        assert_eq!(column(name).as_primitive::<arrow::datatypes::UInt32Type>().value(0), value);
+    }
     assert_eq!(
-        rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0),
-        version.spec_version
+        column("system_version").as_primitive::<arrow::datatypes::UInt8Type>().value(0),
+        version.system_version
     );
-    assert_eq!(rows.column(1).as_string::<i32>().value(0), &*version.spec_name);
+    let apis = column("apis").as_list::<i32>().value(0);
+    let ids = apis.as_struct().column_by_name("id").unwrap().as_fixed_size_binary();
+    let versions = apis
+        .as_struct()
+        .column_by_name("version")
+        .unwrap()
+        .as_primitive::<arrow::datatypes::UInt32Type>();
+    assert_eq!(apis.len(), version.apis.len());
+    for (index, (id, number)) in version.apis.iter().enumerate() {
+        assert_eq!(ids.value(index), id);
+        assert_eq!(versions.value(index), *number);
+    }
+    assert_eq!(column("metadata").as_binary_view().value(0), legacy);
+    assert_eq!(
+        prepared.serialized_metadata().unwrap().get(),
+        format!(r#""0x{}""#, hex::encode(legacy))
+    );
 }
 
 fn metadata_context(store: &Arc<Store>, head: u32) -> SessionContext {

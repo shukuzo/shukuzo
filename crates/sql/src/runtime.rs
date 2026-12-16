@@ -1,302 +1,282 @@
+//! The code that executed each uninterrupted run of blocks.
+
 use core::ops::RangeInclusive;
-use std::fmt;
 use std::sync::Arc;
 
-use arrow::array::builder::NullBufferBuilder;
 use arrow::array::{
-    Array as _, AsArray as _, FixedSizeBinaryBuilder, RecordBatch, StringBuilder, StructArray,
-    UInt32Builder,
+    ArrayBuilder, BinaryViewBuilder, FixedSizeBinaryBuilder, ListBuilder, RecordBatch,
+    StringBuilder, StructBuilder, UInt8Builder, UInt32Builder,
 };
-use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
-use datafusion::catalog::view::ViewTable;
-use datafusion::common::{Column, DataFusionError, Result, ScalarValue};
+use arrow::buffer::Buffer;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::ptr_eq::PtrEq;
-use datafusion::logical_expr::{
-    ColumnarValue, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
-};
-use datafusion::physical_plan::SendableRecordBatchStream;
-use datafusion::physical_plan::streaming::PartitionStream;
-use datafusion::prelude;
-use shukuzo_store::{Store, code};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
+use shukuzo_core::memory::Charge;
+use shukuzo_store::code::declared::{self, Execution};
+use shukuzo_store::{ReadView, code};
 
-use crate::relation::Fixed;
+use crate::relation::{self, UpperBound};
 use crate::session::execution::reader::Reader;
-use crate::{preparation, table};
+use crate::{block, error, preparation, table};
 
-/// The length of a code hash, in bytes.
-const HASH_BYTES: usize = 32;
-
-/// The length of a code hash as the width of an Arrow column.
 const HASH_WIDTH: i32 = 32;
-
-fn version() -> Vec<Field> {
-    vec![
-        Field::new("spec_name", DataType::Utf8, false),
-        Field::new("spec_version", DataType::UInt32, false),
-    ]
-}
+const API_WIDTH: i32 = 8;
+const API_BYTES: usize = 8;
 
 pub(crate) fn fields() -> SchemaRef {
-    let mut fields = vec![
+    let api = DataType::Struct(arrow::datatypes::Fields::from(vec![
+        Field::new("id", DataType::FixedSizeBinary(API_WIDTH), false),
+        Field::new("version", DataType::UInt32, false),
+    ]));
+    Arc::new(Schema::new(vec![
         Field::new("first_block", DataType::UInt32, false),
         Field::new("last_block", DataType::UInt32, false),
-    ];
-    fields.extend(version());
-    fields.push(Field::new("code_hash", DataType::FixedSizeBinary(HASH_WIDTH), false));
-    Arc::new(Schema::new(fields))
-}
-
-pub(crate) fn table(prepared: &preparation::Preparation) -> Result<ViewTable> {
-    let view = prepared.view();
-    let start = view.starting_state().map_err(crate::error::external("runtimes"))?;
-    let schema = Arc::new(fields().project(&[0, 1, 4])?);
-    let runs = Runs {
-        source: Arc::clone(prepared.source()),
-        states: start..=prepared.head().header().number,
-        schema,
-    };
-    let source = Fixed::Runtimes;
-    let table = Reader::new(source, runs.states.clone(), Arc::new(runs), None);
-    let plan = LogicalPlanBuilder::scan(
-        source.name(),
-        datafusion::datasource::provider_as_source(Arc::new(table)),
-        None,
-    )?
-    .build()?;
-    columns(view.store(), plan)
+        Field::new("spec_name", DataType::Utf8, false),
+        Field::new("spec_version", DataType::UInt32, false),
+        Field::new("code_hash", DataType::FixedSizeBinary(HASH_WIDTH), false),
+        Field::new("impl_name", DataType::Utf8, false),
+        Field::new("authoring_version", DataType::UInt32, false),
+        Field::new("impl_version", DataType::UInt32, false),
+        Field::new("apis", DataType::new_list(api, false), false),
+        Field::new("transaction_version", DataType::UInt32, false),
+        Field::new("system_version", DataType::UInt8, false),
+        Field::new("metadata", DataType::BinaryView, false),
+    ]))
 }
 
 #[derive(Debug)]
-struct Runs {
+pub(crate) struct Runtimes {
+    view: ReadView,
     source: Arc<code::Capture>,
-    states: RangeInclusive<u32>,
+    blocks: RangeInclusive<u32>,
+}
+
+pub(crate) fn table(prepared: &preparation::Preparation) -> Result<Runtimes> {
+    let view = prepared.view();
+    let state = view.starting_state().map_err(error::external("runtimes"))?;
+    let start = if state == 0 { 0 } else { state.saturating_add(1) };
+    Ok(Runtimes {
+        view: view.clone(),
+        source: Arc::clone(prepared.source()),
+        blocks: start..=prepared.head().header().number,
+    })
+}
+
+#[tonic::async_trait]
+impl TableProvider for Runtimes {
+    fn schema(&self) -> SchemaRef {
+        fields()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        let mut support = Vec::with_capacity(filters.len());
+        for filter in filters {
+            support.push(
+                if block::exact_number_filter(filter, "first_block")
+                    || block::exact_number_filter(filter, "last_block")
+                {
+                    TableProviderFilterPushDown::Exact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                },
+            );
+        }
+        Ok(support)
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = match projection {
+            Some(indices) => Arc::new(fields().project(indices)?),
+            None => fields(),
+        };
+        let scan = Scan {
+            view: self.view.clone(),
+            source: Arc::clone(&self.source),
+            blocks: self.blocks.clone(),
+            first: relation::block_bounds(
+                filters,
+                "first_block",
+                self.blocks.clone(),
+                UpperBound::Clamp,
+            ),
+            last: relation::block_bounds(
+                filters,
+                "last_block",
+                self.blocks.clone(),
+                UpperBound::Clamp,
+            ),
+            schema,
+        };
+        if scan.first.is_empty() || scan.last.is_empty() {
+            return Ok(Arc::new(EmptyExec::new(scan.schema)));
+        }
+        Ok(Arc::new(Reader::runtimes(scan, self.blocks.clone(), limit)))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Scan {
+    view: ReadView,
+    source: Arc<code::Capture>,
+    blocks: RangeInclusive<u32>,
+    first: RangeInclusive<u32>,
+    last: RangeInclusive<u32>,
     schema: SchemaRef,
 }
 
-pub(crate) struct Run {
-    first: u32,
-    last: u32,
-    hash: [u8; HASH_BYTES],
-}
-
-pub(crate) fn runs(
-    source: &code::Capture,
-    states: &RangeInclusive<u32>,
-    charge: &mut shukuzo_core::memory::Charge,
-) -> Result<Vec<Run>> {
-    let mut runs = Vec::<Run>::new();
-    let sources = source.sources();
-    charge
-        .reserve(&mut runs, sources.len())
-        .map_err(shukuzo_store::StoreError::from)
-        .map_err(crate::error::external("runtimes"))?;
-    let captured = sources
-        .filter_map(|(span, value)| preparation::overlap(span, states).map(|range| (range, value)));
-    for typed in code::typing(captured, states) {
-        let block = *typed.blocks.start();
-        let identity = typed
-            .value
-            .map(code::Source::identity)
-            .transpose()
-            .map_err(crate::error::external("runtimes"));
-        let Some(Some(code)) = identity.map_err(|error| error.context(format!("block {block}")))?
-        else {
-            return Err(crate::error::external("runtimes")(
-                shukuzo_store::StoreError::MissingCode { block },
-            ));
-        };
-        if let Some(previous) = runs.last_mut()
-            && previous.hash == code.hash
-        {
-            previous.last = *typed.blocks.end();
-        } else {
-            runs.push(Run { first: block, last: *typed.blocks.end(), hash: code.hash });
-        }
-    }
-    Ok(runs)
-}
-
-impl PartitionStream for Runs {
-    fn schema(&self) -> &SchemaRef {
+impl Scan {
+    pub(crate) fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
-    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let source = Arc::clone(&self.source);
-        let schema = Arc::clone(&self.schema);
-        let batch_size = ctx.session_config().batch_size();
-        let states = self.states.clone();
-        table::stream("runtimes", Arc::clone(&schema), ctx, move |output| {
+    pub(crate) fn execute(
+        &self,
+        context: Arc<TaskContext>,
+        fetch: Option<usize>,
+    ) -> SendableRecordBatchStream {
+        let scan = self.clone();
+        let batch_size = context.session_config().batch_size();
+        table::stream("runtimes", Arc::clone(&self.schema), context, move |output| {
             let mut charge = table::charge(Arc::new(output.new_empty()))?;
-            Ok(Batches {
-                runs: runs(&source, &states, &mut charge)?.into_iter(),
-                batch_size,
-                schema,
-                output: Arc::clone(output),
-                charge,
-            })
+            let mut runs =
+                declared::executed_codes(&scan.view, &scan.source, &scan.blocks, &mut charge)
+                    .map_err(error::external("runtimes"))?;
+            runs.retain(|run| {
+                scan.first.contains(run.blocks.start()) && scan.last.contains(run.blocks.end())
+            });
+            if let Some(fetch) = fetch {
+                runs.truncate(fetch);
+            }
+            let mut runs = runs.into_iter();
+            Ok(core::iter::from_fn(move || {
+                let rows = runs.len().min(batch_size);
+                if rows == 0 {
+                    return None;
+                }
+                let mut workspace = charge.split(0);
+                Some(scan.batch(runs.by_ref().take(rows), &mut workspace))
+            }))
         })
     }
-}
 
-struct Batches {
-    runs: std::vec::IntoIter<Run>,
-    batch_size: usize,
-    schema: SchemaRef,
-    output: Arc<datafusion::execution::memory_pool::MemoryReservation>,
-    #[expect(dead_code, reason = "keeps the runs charged until the iterator drops")]
-    charge: shukuzo_core::memory::Charge,
-}
-
-impl Iterator for Batches {
-    type Item = Result<RecordBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let rows = self.runs.len().min(self.batch_size);
-        if rows == 0 {
-            return None;
+    fn batch<R: ExactSizeIterator<Item = Execution>>(
+        &self,
+        runs: R,
+        charge: &mut Charge,
+    ) -> Result<RecordBatch> {
+        let fields = self.schema.fields();
+        let metadata = self.schema.column_with_name("metadata").is_some();
+        let details = fields.iter().any(|field| {
+            !matches!(field.name().as_str(), "first_block" | "last_block" | "code_hash")
+        });
+        let mut batch = StructBuilder::from_fields(fields.clone(), runs.len());
+        for run in runs {
+            let (version, mut bytes) = if details {
+                let destination = if metadata { Some(&mut *charge) } else { None };
+                let (version, bytes) =
+                    shukuzo_store::runtime::record(&self.view, &run.hash, destination)
+                        .map_err(error::external("runtime"))?;
+                (Some(version), bytes)
+            } else {
+                (None, None)
+            };
+            for (index, field) in fields.iter().enumerate() {
+                match (field.name().as_str(), &version) {
+                    ("first_block", _) => {
+                        column::<UInt32Builder>(&mut batch, index).append_value(*run.blocks.start())
+                    }
+                    ("last_block", _) => {
+                        column::<UInt32Builder>(&mut batch, index).append_value(*run.blocks.end())
+                    }
+                    ("code_hash", _) => column::<FixedSizeBinaryBuilder>(&mut batch, index)
+                        .append_value(run.hash)?,
+                    ("spec_name", Some(version)) => {
+                        text(column(&mut batch, index), &version.spec_name)?
+                    }
+                    ("spec_version", Some(version)) => column::<UInt32Builder>(&mut batch, index)
+                        .append_value(version.spec_version),
+                    ("impl_name", Some(version)) => {
+                        text(column(&mut batch, index), &version.impl_name)?
+                    }
+                    ("authoring_version", Some(version)) => {
+                        column::<UInt32Builder>(&mut batch, index)
+                            .append_value(version.authoring_version)
+                    }
+                    ("impl_version", Some(version)) => column::<UInt32Builder>(&mut batch, index)
+                        .append_value(version.impl_version),
+                    ("apis", Some(version)) => apis(column(&mut batch, index), &version.apis)?,
+                    ("transaction_version", Some(version)) => {
+                        column::<UInt32Builder>(&mut batch, index)
+                            .append_value(version.transaction_version)
+                    }
+                    ("system_version", Some(version)) => column::<UInt8Builder>(&mut batch, index)
+                        .append_value(version.system_version),
+                    ("metadata", _) => append_metadata(
+                        column(&mut batch, index),
+                        bytes.take().expect("the projection selects metadata"),
+                    )?,
+                    _ => unreachable!("a runtime field"),
+                }
+            }
+            batch.append(true);
         }
-        if let Err(error) = self.output.try_resize(rows * (HASH_BYTES + 2 * size_of::<u32>())) {
-            return Some(Err(error));
-        }
-        let mut first = UInt32Builder::with_capacity(rows);
-        let mut last = UInt32Builder::with_capacity(rows);
-        let mut hashes = FixedSizeBinaryBuilder::with_capacity(rows, HASH_WIDTH);
-        for run in self.runs.by_ref().take(rows) {
-            first.append_value(run.first);
-            last.append_value(run.last);
-            hashes.append_value(run.hash).expect("each hash has the column's width");
-        }
-        Some(
-            RecordBatch::try_new(
-                Arc::clone(&self.schema),
-                vec![Arc::new(first.finish()), Arc::new(last.finish()), Arc::new(hashes.finish())],
-            )
-            .map_err(DataFusionError::from),
-        )
+        Ok(RecordBatch::from(batch.finish()))
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
-struct Version {
-    store: PtrEq<Arc<Store>>,
-    signature: Signature,
-    fields: Fields,
+fn column<T: ArrayBuilder>(batch: &mut StructBuilder, index: usize) -> &mut T {
+    batch.field_builder(index).expect("the builder has the projected field's type")
 }
 
-impl fmt::Debug for Version {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Version").field("signature", &self.signature).finish_non_exhaustive()
-    }
+fn append_metadata(builder: &mut BinaryViewBuilder, bytes: Vec<u8>) -> Result<()> {
+    let length = u32::try_from(bytes.len()).expect("an opaque metadata length is a SCALE u32");
+    let block = builder.append_block(Buffer::from_vec(bytes));
+    builder.try_append_view(block, 0, length)?;
+    Ok(())
 }
 
-impl ScalarUDFImpl for Version {
-    fn name(&self) -> &str {
-        "Core_version"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arguments: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Struct(self.fields.clone()))
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Struct(self.fields.clone()),
-            args.arg_fields.iter().any(|field| field.is_nullable()),
+fn text(builder: &mut StringBuilder, value: &str) -> Result<()> {
+    if i32::try_from(builder.values_slice().len() + value.len()).is_err() {
+        return Err(DataFusionError::from(arrow::error::ArrowError::MemoryError(String::from(
+            "runtime field exceeds Arrow offset capacity",
         )))
+        .context("runtime"));
     }
-
-    fn is_strict(&self) -> bool {
-        true
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = args.args.iter().all(|input| matches!(input, ColumnarValue::Scalar(_)));
-        let rows = if scalar { 1 } else { args.number_rows };
-
-        let [input] = args.args.as_slice() else {
-            return Err(DataFusionError::Internal(String::from("Core_version takes one argument")));
-        };
-        let hashes = input.to_array(rows)?;
-        // reason: the exact signature fixes the coerced input array.
-        let hashes = hashes.as_fixed_size_binary();
-        let mut versions = UInt32Builder::with_capacity(rows);
-        let mut names = StringBuilder::with_capacity(rows, 0);
-        let mut nulls = NullBufferBuilder::new(rows);
-        for index in 0..rows {
-            if hashes.is_null(index) {
-                versions.append_null();
-                names.append_null();
-                nulls.append_null();
-                continue;
-            }
-            // reason: the exact FixedSizeBinary(32) signature fixes the hash length.
-            let hash = <[u8; HASH_BYTES]>::try_from(hashes.value(index))
-                .expect("the signature fixes a 32-byte hash");
-            let version =
-                self.store.runtime_version(&hash).map_err(crate::error::external("runtime"))?;
-            if i32::try_from(names.values_slice().len() + version.spec_name.len()).is_err() {
-                return Err(DataFusionError::from(arrow::error::ArrowError::MemoryError(
-                    String::from("runtime field exceeds Arrow offset capacity"),
-                ))
-                .context("runtime"));
-            }
-
-            versions.append_value(version.spec_version);
-            names.append_value(version.spec_name.as_ref());
-            nulls.append_non_null();
-        }
-        let array = Arc::new(StructArray::try_new(
-            self.fields.clone(),
-            vec![Arc::new(names.finish()), Arc::new(versions.finish())],
-            nulls.finish(),
-        )?);
-        let output = if scalar {
-            ColumnarValue::Scalar(ScalarValue::try_from_array(array.as_ref(), 0)?)
-        } else {
-            ColumnarValue::Array(array)
-        };
-
-        Ok(output)
-    }
+    builder.append_value(value);
+    Ok(())
 }
 
-pub(crate) fn columns(store: &Arc<Store>, plan: LogicalPlan) -> Result<ViewTable> {
-    let inputs = vec![DataType::FixedSizeBinary(HASH_WIDTH)];
-    let version = ScalarUDF::from(Version {
-        store: PtrEq::from(Arc::clone(store)),
-        signature: Signature::exact(inputs, Volatility::Immutable),
-        fields: Fields::from(version()),
-    });
-    let plan = LogicalPlanBuilder::from(plan)
-        .project([
-            prelude::col("first_block"),
-            prelude::col("last_block"),
-            prelude::col("code_hash"),
-            version.call(vec![prelude::col("code_hash")]).alias("Core_version"),
-        ])?
-        .project([
-            prelude::col("first_block"),
-            prelude::col("last_block"),
-            datafusion::functions::core::expr_fn::get_field(
-                prelude::col(Column::from_name("Core_version")),
-                "spec_name",
-            )
-            .alias("spec_name"),
-            datafusion::functions::core::expr_fn::get_field(
-                prelude::col(Column::from_name("Core_version")),
-                "spec_version",
-            )
-            .alias("spec_version"),
-            prelude::col("code_hash"),
-        ])?
-        .build()?;
-    Ok(ViewTable::new(plan, None))
+fn apis(
+    builder: &mut ListBuilder<Box<dyn ArrayBuilder>>,
+    values: &[([u8; API_BYTES], u32)],
+) -> Result<()> {
+    let items = builder
+        .values()
+        .as_any_mut()
+        .downcast_mut::<StructBuilder>()
+        .expect("an API has an id and a version");
+    for (id, version) in values {
+        column::<FixedSizeBinaryBuilder>(items, 0).append_value(id)?;
+        column::<UInt32Builder>(items, 1).append_value(*version);
+        items.append(true);
+    }
+    builder.append(true);
+    Ok(())
 }

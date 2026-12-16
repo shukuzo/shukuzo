@@ -23,12 +23,13 @@ use shukuzo_store::import::Direction;
 
 use crate::relation::Fixed;
 use crate::session::execution;
-use crate::{index, order};
+use crate::{index, order, runtime};
 
 #[derive(Debug, Clone)]
 enum Source {
     Fixed { relation: Fixed, input: Arc<dyn PartitionStream> },
     Keys { input: index::Relation, direction: Direction },
+    Runtimes(runtime::Scan),
 }
 
 #[derive(Debug, Clone)]
@@ -47,11 +48,7 @@ impl Reader {
         input: Arc<dyn PartitionStream>,
         fetch: Option<usize>,
     ) -> Self {
-        let columns: &[&str] = match fixed {
-            Fixed::Runtimes => &["first_block"],
-            Fixed::Metadata => &[],
-        };
-        let properties = order::properties(input.schema(), columns)
+        let properties = order::properties(input.schema(), &[])
             .with_scheduling_type(SchedulingType::Cooperative);
         Self {
             source: Source::Fixed { relation: fixed, input },
@@ -70,6 +67,22 @@ impl Reader {
             blocks,
             properties: Arc::new(properties),
             fetch: None,
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
+    pub(crate) fn runtimes(
+        input: runtime::Scan,
+        blocks: RangeInclusive<u32>,
+        fetch: Option<usize>,
+    ) -> Self {
+        let properties = order::properties(input.schema(), &["first_block"])
+            .with_scheduling_type(SchedulingType::Cooperative);
+        Self {
+            source: Source::Runtimes(input),
+            blocks,
+            properties: Arc::new(properties),
+            fetch,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -121,6 +134,7 @@ impl ExecutionPlan for Reader {
         match &self.source {
             Source::Fixed { relation, input: _ } => relation.name(),
             Source::Keys { input: _, direction: _ } => index::NAME,
+            Source::Runtimes(_) => Fixed::Runtimes.name(),
         }
     }
 
@@ -191,6 +205,9 @@ impl ExecutionPlan for Reader {
         }
         let stream = match &self.source {
             Source::Fixed { relation: _, input } => coop::make_cooperative(input.execute(context)),
+            Source::Runtimes(input) => {
+                return Ok(coop::make_cooperative(input.execute(context, self.fetch)));
+            }
             Source::Keys { input, direction } => {
                 return Ok(coop::make_cooperative(input.execute(context, *direction, self.fetch)));
             }

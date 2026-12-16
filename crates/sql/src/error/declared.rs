@@ -161,6 +161,7 @@ pub(crate) fn argument(field: &Field) -> DataFusionError {
 pub(crate) fn absent<Spans: Iterator<Item = RangeInclusive<u32>>>(
     name: &TableReference,
     block: u32,
+    empty: Option<&str>,
     spans: Spans,
 ) -> DataFusionError {
     let mut spans = spans.peekable();
@@ -178,8 +179,12 @@ pub(crate) fn absent<Spans: Iterator<Item = RangeInclusive<u32>>>(
         return DataFusionError::Plan(format!("no runtime of the chain declares {name}"));
     }
     let intervals = declared.join(", ");
+    let reason = match empty {
+        Some(kind) => format!(": the runtime's metadata there declares no {kind}"),
+        None => String::new(),
+    };
     DataFusionError::Plan(format!(
-        "{name} is not declared at block {block}. It is declared over blocks {intervals}."
+        "{name} is not declared at block {block}{reason}. It is declared over blocks {intervals}."
     ))
 }
 

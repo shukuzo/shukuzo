@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, ScalarValue};
-use datafusion::logical_expr::ColumnarValue;
+use datafusion::logical_expr::{ColumnarValue, Expr, LogicalPlan, ScalarUDF};
 use frame_metadata::v15;
 use parity_scale_codec::Encode as _;
 use scale_info::build::Fields;
@@ -16,6 +17,15 @@ use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use crate::call::declared::{self, InputShape};
 use crate::call::{Callable, Target};
 use crate::history::tests::{bodies, runtimes};
+
+async fn method(session: &crate::session::Session, sql: &str) -> Arc<ScalarUDF> {
+    let (plan, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let LogicalPlan::Projection(projection) = plan else { panic!("expected a projection") };
+    let [Expr::ScalarFunction(call)] = projection.expr.as_slice() else {
+        panic!("expected one method call")
+    };
+    Arc::clone(&call.func)
+}
 
 #[tokio::test]
 async fn null_arguments_follow_the_method_declaration() {
@@ -45,7 +55,7 @@ async fn null_arguments_follow_the_method_declaration() {
     let (_directory, store, _, _, _) =
         runtimes::setup(&[state], serde_json::json!({}), serde_json::json!({}), 0);
     let session = crate::session::Head::new(store).session(None, 64 << 20).unwrap().unwrap();
-    let function = &session.state().scalar_functions()["Api.page"];
+    let function = method(&session, "SELECT Api.page(NULL, 50, NULL)").await;
     let binding = function.inner().downcast_ref::<Callable>().unwrap();
     let Target::Method(methods) = binding.target().unwrap() else { panic!("expected method") };
     let mut charge = methods.charge().unwrap();
@@ -136,4 +146,45 @@ fn only_the_sdk_account_takes_ss58_text() {
         declared::array(&text, foreign_domain.field(), InputShape::Ordinary),
         Err(DataFusionError::Plan(message)) if message == "argument cannot convert Utf8 to BinaryView"
     ));
+}
+
+#[tokio::test]
+async fn absent_method_names_the_requested_block_and_every_declaration() {
+    let mut metadata = bodies::metadata(scale_info::meta_type::<[u8; 32]>(), Vec::new());
+    metadata.apis.push(v15::RuntimeApiMetadata {
+        name: "Api".into(),
+        methods: vec![v15::RuntimeApiMethodMetadata {
+            name: "foo".into(),
+            inputs: Vec::new(),
+            output: metadata.ty,
+            docs: Vec::new(),
+        }],
+        docs: Vec::new(),
+    });
+    let state = |code| BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code)]);
+    let present = state(runtime::metadata_code(1, 1, metadata.clone().into()));
+    metadata.apis[0].name = "Other".into();
+    let other = state(runtime::metadata_code(2, 1, metadata.into()));
+    let absent = state(runtime::metadata_code(3, 1, runtime::empty_metadata()));
+    let states = [present.clone(), other, absent, present];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    let owner = crate::session::Head::new(store);
+    let session = owner.session(None, 64 << 20).unwrap().unwrap();
+    let function = method(&session, "SELECT Api.foo()").await;
+    let binding = function.inner().downcast_ref::<Callable>().unwrap();
+    let Target::Method(methods) = binding.target().unwrap() else { panic!("expected a method") };
+    let view = &binding.0.scope.view;
+    assert_eq!(methods.index(view, 0).unwrap(), 0);
+    let error = methods.index(view, 1).unwrap_err();
+    assert_eq!(
+        crate::wording(&error).to_string(),
+        "runtime API Api.foo is not declared at block 1. It is declared over blocks 0 to 0, 3 to 3."
+    );
+    let error = methods.index(view, 2).unwrap_err();
+    assert_eq!(
+        crate::wording(&error).to_string(),
+        "runtime API Api.foo is not declared at block 2: the runtime's metadata there declares no runtime API. It is declared over blocks 0 to 0, 3 to 3."
+    );
 }

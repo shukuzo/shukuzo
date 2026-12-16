@@ -17,49 +17,34 @@ use crate::{memory, query, slice};
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;
 
-fn capture(
+fn runs(
     store: &Arc<Store>,
     at: &Finalized,
-    budget: &Arc<shukuzo_core::memory::Budget>,
-) -> Arc<code::Capture> {
+    charge: &mut shukuzo_core::memory::Charge,
+) -> Vec<code::declared::Execution> {
     let view = store.read_view();
-    Arc::new(
-        view.code_history(
+    let captured = view
+        .code_history(
             at,
             view.starting_state().unwrap()..=at.header().number,
             sp_core::traits::CallContext::Offchain,
-            Some(budget),
+            charge.budget(),
         )
-        .unwrap(),
-    )
-}
-
-fn runs(captured: &code::Capture, last: u32) -> Vec<(u32, u32, [u8; 32])> {
-    let mut runs = Vec::new();
-    for run in code::typing(captured.sources(), &(0..=last)) {
-        let hash = run.value.unwrap().identity().unwrap().unwrap().hash;
-        if let Some((_, end, previous)) = runs.last_mut()
-            && *previous == hash
-        {
-            *end = *run.blocks.end();
-        } else {
-            runs.push((*run.blocks.start(), *run.blocks.end(), hash));
-        }
-    }
-    runs
+        .unwrap();
+    code::declared::executed_codes(&view, &captured, &(0..=at.header().number), charge).unwrap()
 }
 
 fn direct(store: &Arc<Store>, at: &Finalized, count: usize, selection: &str) -> RecordBatch {
     let pool = memory::pool();
     let budget = memory::budget(&pool);
-    let captured = capture(store, at, &budget);
-    let mut held = runs(&captured, at.header().number);
+    let mut charge = budget.charge(0).unwrap();
+    let mut held = runs(store, at, &mut charge);
     held.truncate(count);
     let output = MemoryConsumer::new("runtime columns").register(&pool);
     output.try_grow(count * 256 + 1024).unwrap();
     let mut hashes = FixedSizeBinaryBuilder::with_capacity(count, 32);
-    for (_, _, hash) in &held {
-        hashes.append_value(hash).unwrap();
+    for run in &held {
+        hashes.append_value(run.hash).unwrap();
     }
     let mut fields = Vec::new();
     let mut columns: Vec<ArrayRef> = Vec::new();
@@ -68,16 +53,20 @@ fn direct(store: &Arc<Store>, at: &Finalized, count: usize, selection: &str) -> 
             Field::new("first_block", DataType::UInt32, false),
             Field::new("last_block", DataType::UInt32, false),
         ]);
-        columns.push(Arc::new(UInt32Array::from_iter_values(held.iter().map(|row| row.0))));
-        columns.push(Arc::new(UInt32Array::from_iter_values(held.iter().map(|row| row.1))));
+        columns.push(Arc::new(UInt32Array::from_iter_values(
+            held.iter().map(|row| *row.blocks.start()),
+        )));
+        columns.push(Arc::new(UInt32Array::from_iter_values(
+            held.iter().map(|row| *row.blocks.end()),
+        )));
     }
     fields.push(Field::new("code_hash", DataType::FixedSizeBinary(32), false));
     columns.push(Arc::new(hashes.finish()));
     if selection == "versions" {
         let mut specifications = UInt32Builder::with_capacity(count);
         let mut names = StringBuilder::with_capacity(count, 0);
-        for (_, _, hash) in &held {
-            let version = store.runtime_version(hash).unwrap();
+        for run in &held {
+            let version = store.runtime_version(&run.hash).unwrap();
             specifications.append_value(version.spec_version);
             names.append_value(version.spec_name.as_ref());
         }
@@ -110,8 +99,7 @@ pub(crate) fn run() {
     ] {
         let at = store.finalized(Some(&BlockId::Number(block))).unwrap().unwrap();
         let budget = memory::budget(&memory::pool());
-        let captured = capture(&store, &at, &budget);
-        let total = runs(&captured, block).len();
+        let total = runs(&store, &at, &mut budget.charge(0).unwrap()).len();
         let mut counts = vec![1, total.max(1)];
         counts.sort_unstable();
         counts.dedup();

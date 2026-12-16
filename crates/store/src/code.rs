@@ -105,30 +105,6 @@ impl Source {
         self.reader.core.chain.substitutes().values().any(|(from, _)| *from <= self.state)
     }
 
-    /// The hash of the code this source selects under any context, with the block from which a
-    /// substitute replaces the stored code, where one does; none where a substitute may apply and
-    /// the stored code's version is neither recorded nor held. `runtimes/3` answers that version,
-    /// so the code's bytes are read only where it records none, and no metadata is decoded.
-    pub fn identity(&self) -> Result<Option<Identity>, StoreError> {
-        let stored = self.hash;
-        if !self.replacement_possible() {
-            return Ok(Some(Identity { hash: stored.0, substitute: None }));
-        }
-        let version = match self.reader.runtimes.version(&stored.0)? {
-            Some(version) => version,
-            None => {
-                let Some(content) = self.content(self.reader.charge.budget())? else {
-                    return Ok(None);
-                };
-                content.code(&stored, &self.reader.runtimes)?.version().clone()
-            }
-        };
-        Ok(Some(match replaced(&self.reader.core.chain, self.state, version.spec_version) {
-            Some((from, code)) => Identity { hash: code.hash(), substitute: Some(from) },
-            None => Identity { hash: stored.0, substitute: None },
-        }))
-    }
-
     /// The selection of this source under `context`; none where its code or its kept header is
     /// absent.
     pub fn prepare(&self, context: CallContext) -> Result<Option<Selection>, StoreError> {
@@ -208,45 +184,6 @@ pub fn project<
         history::push(&mut rows, last, charge)?;
     }
     Ok(rows)
-}
-
-/// The code a source selects under any context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Identity {
-    /// The hash of the code.
-    pub hash: [u8; HASH_BYTES],
-    /// The block from which a substitute replaces the stored code, where one does.
-    pub substitute: Option<u32>,
-}
-
-/// States that select one code: its hash and the block from which a substitute replaces the
-/// stored code, where one does; `None` where [`Source::identity`] names none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Identified {
-    /// The source states the run covers.
-    pub states: RangeInclusive<u32>,
-    /// The selected code's hash and substitute start.
-    pub code: Option<Identity>,
-}
-
-/// The identities of all source intervals, coalescing equal neighbours; each run's slot is
-/// admitted to `charge`, which the caller keeps with the runs.
-pub fn identities<S: Borrow<Source>, I: IntoIterator<Item = (RangeInclusive<u32>, Option<S>)>>(
-    sources: I,
-    charge: &mut Charge,
-) -> Result<Vec<Identified>, StoreError> {
-    let mut runs: Vec<Identified> = Vec::new();
-    for (states, source) in sources {
-        let code = match source {
-            Some(source) => source.borrow().identity()?,
-            None => None,
-        };
-        match runs.last_mut() {
-            Some(last) if last.code == code => last.states = *last.states.start()..=*states.end(),
-            Some(_) | None => history::push(&mut runs, Identified { states, code }, charge)?,
-        }
-    }
-    Ok(runs)
 }
 
 /// Extends `kept` over `next` when both select the same runtime.

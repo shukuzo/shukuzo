@@ -683,3 +683,45 @@ pub(crate) fn selections<
     let runtime = (Kind::Storage.tag(), "");
     Ok(table.range((runtime, ("", 0))..=(runtime, ("", through)))?.map(selection))
 }
+
+/// An uninterrupted interval executed by one code, even if its metadata is unreadable.
+#[derive(Debug)]
+pub struct Execution {
+    /// The blocks the code executed, including genesis for state zero.
+    pub blocks: core::ops::RangeInclusive<u32>,
+    /// The executed code hash after substitution.
+    pub hash: [u8; code::HASH_BYTES],
+}
+
+/// Lists the codes that executed the blocks through the requested head.
+pub fn executed_codes(
+    view: &crate::ReadView,
+    capture: &code::Capture,
+    blocks: &core::ops::RangeInclusive<u32>,
+    charge: &mut shukuzo_core::memory::Charge,
+) -> Result<Vec<Execution>, StoreError> {
+    let mut runs = Vec::<Execution>::new();
+    charge.reserve(&mut runs, capture.sources().len())?;
+    for run in code::typing(capture.sources(), blocks) {
+        let block = *run.blocks.start();
+        let source = run.value.ok_or(StoreError::MissingCode { block })?;
+        let hash = if source.replacement_possible() {
+            let table = view.committed().read.open_table(DECLARATIONS)?;
+            let (_, runtime) = selections(&table, source.state)?
+                .next_back()
+                .transpose()?
+                .ok_or(StoreError::MissingCode { block })?;
+            runtime.code().ok_or(StoreError::MissingCode { block })?
+        } else {
+            source.stored_hash().0
+        };
+        if let Some(last) = runs.last_mut()
+            && last.hash == hash
+        {
+            last.blocks = *last.blocks.start()..=*run.blocks.end();
+        } else {
+            runs.push(Execution { blocks: run.blocks, hash });
+        }
+    }
+    Ok(runs)
+}

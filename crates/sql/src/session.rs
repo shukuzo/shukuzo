@@ -968,7 +968,7 @@ fn missing_call(
         }
     }
     spans.sort_unstable_by_key(|span| *span.start());
-    Ok(crate::error::declared::absent(&name, head, spans.into_iter()))
+    Ok(crate::error::declared::absent(&name, head, None, spans.into_iter()))
 }
 
 /// Whether `statement` is `DESCRIBE` or `DESC` of a table or of a statement.

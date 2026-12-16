@@ -160,6 +160,7 @@ impl Arm {
             Held::Typed { declared: None, retained: _ } => Err(error::declared::absent(
                 &self.name,
                 self.at,
+                None,
                 self.rows(view, kind, charge)?
                     .typed(&(0..=self.at))
                     .filter(|(_, _, held)| {

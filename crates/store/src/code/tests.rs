@@ -377,13 +377,7 @@ fn declared_sources_load_no_recorded_code() {
         crate::code::prepare(capture.sources(), CallContext::Offchain, &mut charge)
             .unwrap()
             .into_iter()
-            .map(|crate::code::Run { states, selection }| crate::code::Identified {
-                states,
-                code: selection.map(|selected| crate::code::Identity {
-                    hash: selected.code().hash(),
-                    substitute: selected.substitute(),
-                }),
-            })
+            .map(|run| run.selection.unwrap().code().hash())
             .collect();
     assert_eq!(identified.len(), 4);
     let expected_identities: Vec<_> = selections
@@ -399,7 +393,14 @@ fn declared_sources_load_no_recorded_code() {
         &store.state().unwrap().runtime_version().unwrap(),
         selections.last().unwrap().code().version()
     );
-    assert_eq!(crate::code::identities(capture.sources(), &mut charge).unwrap(), identified);
+    let executed = crate::code::declared::executed_codes(
+        &store.read_view(),
+        &capture,
+        &(0..=head.header().number),
+        &mut charge,
+    )
+    .unwrap();
+    assert_eq!(executed.iter().map(|run| run.hash).collect::<Vec<_>>(), identified);
     let runs = store
         .read_view()
         .runtime_runs(&(1..=head.header().number), &mut shukuzo_core::memory::Charge::default())

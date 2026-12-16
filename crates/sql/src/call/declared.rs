@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow::datatypes::{Field, FieldRef};
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::ColumnarValue;
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::decode::program::Program;
@@ -96,17 +96,23 @@ pub(crate) struct Methods {
     signatures: Vec<Signature>,
     inputs: Vec<FieldRef>,
     domain: Column<()>,
-    refusal: Option<Arc<DataFusionError>>,
+    name: (Function, Arc<str>),
+    unread: Option<(u32, Arc<DataFusionError>)>,
+    incompatible: Option<(u32, Arc<DataFusionError>)>,
     allocation: Charge,
+}
+
+fn method_kind(function: Function) -> Kind {
+    match function {
+        Function::Api => Kind::Api,
+        Function::View => Kind::View,
+        Function::Entry => unreachable!("only methods have runtime signatures"),
+    }
 }
 
 impl Methods {
     pub(crate) fn read(scope: &Scope, request: &Descriptor) -> Result<Self> {
-        let kind = match request.function {
-            Function::Api => Kind::Api,
-            Function::View => Kind::View,
-            Function::Entry => unreachable!("only methods have runtime signatures"),
-        };
+        let kind = method_kind(request.function);
         let mut allocation = scope.charge()?;
         let mut workspace = allocation.split(0);
         let head = scope.head.header().number;
@@ -119,14 +125,17 @@ impl Methods {
             &mut allocation,
         )?;
         let mut signatures = Vec::new();
-        let mut refusal = None;
+        let mut unread = None;
         for (_, blocks, held) in raw.typed(&(0..=head)).rev() {
             let Held::Typed { declared: Some((resolved, code)), retained: _ } = held else {
+                if matches!(held, Held::Typed { declared: None, retained: _ }) {
+                    continue;
+                }
                 let error = absent(&scope.view, request, *blocks.end(), held, &mut workspace)?;
                 if signatures.is_empty() {
                     return Err(error);
                 }
-                refusal = Some(Arc::new(error));
+                unread = Some((*blocks.end(), Arc::new(error)));
                 break;
             };
             let store = scope.view.store();
@@ -144,13 +153,15 @@ impl Methods {
             inputs.push(Fold::new(name.clone(), Vec::new()));
         }
         let mut output = Fold::new(String::from("value"), Vec::new());
+        let mut incompatible = None;
         let mut start = 0;
         for index in (0..signatures.len()).rev() {
             let suffix = signatures.get(index..).expect("the index names a signature");
             match align_method(request, suffix, index, &mut workspace, &mut inputs, &mut output) {
                 Ok(()) => {}
                 Err(error @ DataFusionError::Plan(_)) if suffix.len() > 1 => {
-                    refusal = Some(Arc::new(error));
+                    let failed = suffix.first().expect("two or more signatures");
+                    incompatible = Some((*failed.blocks.end(), Arc::new(error)));
                     start = index + 1;
                     break;
                 }
@@ -166,11 +177,8 @@ impl Methods {
             .finish(start, &mut workspace)
             .and_then(Shape::column)
             .map_err(declaration_error)?;
-        if start > 0 {
-            let first = *signatures.get(start).expect("the newest signature aligns").blocks.start();
-            signatures.retain(|run| *run.blocks.start() >= first);
-        }
-        Ok(Self { signatures, inputs: fields, domain, refusal, allocation })
+        let name = (request.function, Arc::clone(&request.name));
+        Ok(Self { signatures, inputs: fields, domain, name, unread, incompatible, allocation })
     }
 
     pub(crate) fn charge(&self) -> Result<Charge> {
@@ -228,7 +236,7 @@ impl Methods {
         block: u32,
         charge: &mut Charge,
     ) -> Result<Option<(usize, Vec<u8>)>> {
-        let index = self.index(block)?;
+        let index = self.index(&scope.view, block)?;
         // reason: the signature splits off the coordinates after exactly one value per input.
         if values.iter().zip(&self.inputs).any(|(input, field)| {
             !field.is_nullable()
@@ -250,14 +258,29 @@ impl Methods {
     fn last(&self) -> &Signature {
         self.signatures.last().expect("the method is declared at the session block")
     }
-    fn index(&self, block: u32) -> Result<usize> {
-        let count = self.signatures.partition_point(|run| *run.blocks.start() <= block);
-        let Some(index) = count.checked_sub(1) else {
-            return Err(DataFusionError::Shared(Arc::clone(
-                self.refusal.as_ref().expect("the prior declarations cannot be read"),
-            )));
-        };
-        Ok(index)
+    fn index(&self, view: &ReadView, block: u32) -> Result<usize> {
+        let index = self.signatures.partition_point(|run| *run.blocks.end() < block);
+        if self.signatures.get(index).is_some_and(|run| run.blocks.contains(&block)) {
+            if let Some((through, error)) = &self.incompatible
+                && block <= *through
+            {
+                return Err(DataFusionError::Shared(Arc::clone(error)));
+            }
+            return Ok(index);
+        }
+        if let Some((through, error)) = &self.unread
+            && block <= *through
+        {
+            return Err(DataFusionError::Shared(Arc::clone(error)));
+        }
+        let (function, name) = &self.name;
+        let kind = method_kind(*function);
+        let at = storage::Rows::through(kind, block);
+        let names = view.declared_names(kind, at..=at).map_err(error::external("calls"))?;
+        let empty = if names.is_empty() { Some(function.kind()) } else { None };
+        let name = TableReference::bare(format!("{} {name}", function.kind()));
+        let spans = self.signatures.iter().map(|run| run.blocks.clone());
+        Err(error::declared::absent(&name, block, empty, spans))
     }
 }
 
@@ -269,9 +292,6 @@ fn absent(
     charge: &mut Charge,
 ) -> Result<DataFusionError> {
     match held {
-        Held::Typed { declared: None, retained: _ } => {
-            Ok(DataFusionError::Plan(format!("{request} is not declared at block {block}")))
-        }
         Held::Unread(_) | Held::Untyped(Some(_)) => error::declared::failed_post_state(
             view,
             block,
@@ -283,8 +303,8 @@ fn absent(
         Held::Untyped(None) => {
             Ok(DataFusionError::Plan(format!("{request} has no runtime metadata at block {block}")))
         }
-        Held::Typed { declared: Some(_), retained: _ } => {
-            unreachable!("a declared method has a signature")
+        Held::Typed { declared: _, retained: _ } => {
+            unreachable!("the method has a declaration history")
         }
     }
 }

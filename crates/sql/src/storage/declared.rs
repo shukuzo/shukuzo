@@ -206,13 +206,13 @@ impl Declared {
     ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
         let Some(own) = self.at(name, block, charge)? else {
             let Some(pallet) = name.schema() else {
-                return Err(error::declared::absent(name, block, core::iter::empty()));
+                return Err(error::declared::absent(name, block, None, core::iter::empty()));
             };
             let head = self.session_head;
             let held = Rows::read(&self.view, Kind::Storage, pallet, name.table(), head, charge)?;
             let through = 0..=head;
             let spans = held.typed(&through).filter_map(span);
-            return Err(error::declared::absent(name, block, spans));
+            return Err(error::declared::absent(name, block, None, spans));
         };
         Ok((self.declarations().cloned().collect(), own))
     }

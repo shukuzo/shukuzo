@@ -443,6 +443,29 @@ impl Prepared {
         &self.version
     }
 
+    /// Reads the original export under the preparation lock. API 2 may have selected
+    /// a different export for typing.
+    fn legacy_metadata<C: core::borrow::Borrow<Code>, F: FnOnce() -> Result<C, StoreError>>(
+        &self,
+        code: F,
+        charge: Option<&mut shukuzo_core::memory::Charge>,
+    ) -> Result<OpaqueMetadata, StoreError> {
+        if let Some(response) = self.legacy.response.get() {
+            return opaque(response, charge);
+        }
+        let code = code()?;
+        let bytes = code.borrow().call(&OFFCHAIN, Call::METADATA.method(), &[])?;
+        let metadata = opaque(&bytes, charge)?;
+        code.borrow().publish(
+            self,
+            Preparation {
+                responses: vec![(Call::METADATA, &self.legacy, Arc::from(bytes))],
+                ..Preparation::default()
+            },
+        )?;
+        Ok(metadata)
+    }
+
     fn current(
         write: &redb::WriteTransaction,
         hash: &[u8; DIGEST_BYTES],
@@ -563,6 +586,46 @@ impl Prepared {
     }
 }
 
+fn opaque(
+    bytes: &[u8],
+    charge: Option<&mut shukuzo_core::memory::Charge>,
+) -> Result<OpaqueMetadata, StoreError> {
+    if let Some(charge) = charge {
+        charge.grow(bytes.len())?;
+    }
+    Ok(shukuzo_core::scale::decode_all(bytes)?)
+}
+
+/// Reads the executing code's version and, with a destination charge, its RPC metadata.
+pub fn record(
+    view: &crate::ReadView,
+    hash: &[u8; DIGEST_BYTES],
+    metadata: Option<&mut shukuzo_core::memory::Charge>,
+) -> Result<(RuntimeVersion, Option<Vec<u8>>), StoreError> {
+    let read = &view.committed().read;
+    let Some(charge) = metadata else {
+        let table = read.open_table(PREPARED)?;
+        let row = table.get(*hash)?.ok_or(StoreError::MissingRecord)?;
+        let version = RuntimeVersion::decode_with_version_hint(&mut row.value(), Some(COMPLETE))?;
+        return Ok((version, None));
+    };
+    let store = view.store();
+    let facts = preparation(store, hash, || {
+        let table = read.open_table(PREPARED)?;
+        table.get(*hash)?.map(|row| Prepared::decode(row.value()).map(Arc::new)).transpose()
+    })?
+    .ok_or(StoreError::MissingRecord)?;
+    if let Some(Err(reason)) = facts.selected.get() {
+        return Err(StoreError::UnreadDeclaration(Box::new(reason.clone())));
+    }
+    let _preparing_guard = facts.preparing.lock();
+    let bytes = facts.legacy_metadata(
+        || crate::code::history::runtime(store, hash, Some(Arc::clone(&facts))),
+        Some(charge),
+    )?;
+    Ok((facts.version.clone(), Some(sp_core::Bytes::from(bytes).0)))
+}
+
 impl Store {
     /// The version and metadata identity `runtimes/3` keeps for executed code `hash`, read without
     /// the code's bytes; `None` until a typed reader prepared that code.
@@ -588,6 +651,14 @@ fn stored_preparation(
     store: &Store,
     hash: &[u8; DIGEST_BYTES],
 ) -> Result<Option<Arc<Prepared>>, StoreError> {
+    preparation(store, hash, || row(store, hash, |bytes| Prepared::decode(bytes).map(Arc::new)))
+}
+
+fn preparation<F: FnOnce() -> Result<Option<Arc<Prepared>>, StoreError>>(
+    store: &Store,
+    hash: &[u8; DIGEST_BYTES],
+    load: F,
+) -> Result<Option<Arc<Prepared>>, StoreError> {
     store.core().report(&crate::sync::Event::RuntimeLookup);
     {
         let mut preparations = store.runtimes().preparations.lock();
@@ -596,7 +667,7 @@ fn stored_preparation(
             return Ok(Some(Arc::clone(facts)));
         }
     }
-    if let Some(facts) = row(store, hash, |row| Prepared::decode(row).map(Arc::new))? {
+    if let Some(facts) = load()? {
         let mut preparations = store.runtimes().preparations.lock();
         trim(&mut preparations, 0, idle_preparation);
         if let Some(existing) = preparations.get(hash) {
@@ -933,23 +1004,7 @@ impl Code {
         if let Some(serialized) = facts.serialized.get() {
             return Ok(Arc::clone(serialized));
         }
-        let metadata: OpaqueMetadata = match facts.legacy.response.get() {
-            Some(response) => shukuzo_core::scale::decode_all(response)?,
-            None => {
-                // reason: API 2 typing negotiates its export; the legacy RPC calls this export.
-                let bytes = self.call(&OFFCHAIN, "Metadata_metadata", &[])?;
-                let metadata: OpaqueMetadata = shukuzo_core::scale::decode_all(&bytes)?;
-                let response = Arc::<[u8]>::from(bytes);
-                self.publish(
-                    &facts,
-                    Preparation {
-                        responses: vec![(Call::METADATA, &facts.legacy, response)],
-                        ..Preparation::default()
-                    },
-                )?;
-                metadata
-            }
-        };
+        let metadata = facts.legacy_metadata(|| Ok(self), None)?;
         let serialized =
             Arc::from(serde_json::value::to_raw_value(&sp_core::Bytes::from(metadata))?);
         Ok(Arc::clone(facts.serialized.get_or_init(|| serialized)))
