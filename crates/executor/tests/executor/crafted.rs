@@ -734,7 +734,7 @@ fn versions_answer_as_the_sdk() {
     let [_, _, sdk_read, ours_read] = pair.versions(b"not a module");
     assert!(
         sdk_read.starts_with(
-            r#"Err("Failed to create runtime blob: Other(\"cannot deserialize module: "#
+            r#"Err("Failed to create runtime blob: Other(\"invalid wasm module: magic header not detected"#
         ),
         "{sdk_read}"
     );
@@ -817,9 +817,8 @@ fn uncached_calls_answer_as_the_sdk() {
     }
 }
 
-/// The SDK's `parity-wasm` parse refuses these before any compile, on the `set_code`
-/// (`read_runtime_version`) path too; it must hold for any opcode the executor lowers, and a
-/// dependency bump that unifies `sign_ext` or `multi_value` must fail this test.
+/// The SDK validates these features before compilation, including on the `set_code`
+/// (`read_runtime_version`) path and before the executor can lower any opcode.
 #[test]
 fn disabled_wasm_features_are_refused_as_the_sdk() {
     let pair = Pair::new();
@@ -830,62 +829,72 @@ fn disabled_wasm_features_are_refused_as_the_sdk() {
             "simd",
             wasm::MEMORY,
             "(func (drop (v128.const i32x4 0 0 0 0)))",
-            "cannot deserialize module",
+            "unexpected SIMD opcode: 0xfd",
         ),
         (
             "reference types",
             wasm::MEMORY,
             "(func (drop (ref.null func)))",
-            "cannot deserialize module",
+            "reference types support is not enabled",
         ),
         (
             "bulk memory",
             wasm::MEMORY,
             "(func (memory.copy (i32.const 0) (i32.const 0) (i32.const 0)))",
-            "cannot deserialize module: UnknownOpcode(252)",
+            "bulk memory support is not enabled",
         ),
         (
             "wide arithmetic",
             wasm::MEMORY,
             "(func i64.const 1 i64.const 2 i64.mul_wide_u drop drop)",
-            "cannot deserialize module: UnknownOpcode(252)",
+            "wide arithmetic support is not enabled",
         ),
         (
             "sign extension",
             wasm::MEMORY,
             "(func (drop (i32.extend8_s (i32.const 0))))",
-            "cannot deserialize module: UnknownOpcode(192)",
+            "sign extension operations support is not enabled",
         ),
         (
             "multi value",
             wasm::MEMORY,
             "(func (result i32 i32) (i32.const 0) (i32.const 0))",
-            "cannot deserialize module",
+            "func type returns multiple values but the multi-value feature is not enabled",
         ),
         (
             "multi value block",
             wasm::MEMORY,
             "(func (i32.const 0) (block (param i32) (result i32)) drop)",
-            "cannot deserialize module",
+            "when multi-value is not enabled",
         ),
-        ("multi memory", wasm::MEMORY, "(memory 1)", "cannot create module"),
-        ("threads", r#"(memory (export "memory") 1 2 shared)"#, "", "cannot deserialize module"),
-        ("memory64", r#"(memory (export "memory") i64 1)"#, "", "cannot deserialize module"),
+        ("multi memory", wasm::MEMORY, "(memory 1)", "multiple memories"),
+        (
+            "threads",
+            r#"(memory (export "memory") 1 2 shared)"#,
+            "",
+            "threads must be enabled for shared memories",
+        ),
+        (
+            "memory64",
+            r#"(memory (export "memory") i64 1)"#,
+            "",
+            "memory64 must be enabled for 64-bit memories",
+        ),
     ] {
         let wasm = wasm::runtime(&[memory, wasm::HEAP_BASE, ECHO, extra]);
-        let refused =
-            assert_refusals(pair.onchain(&wasm, "echo", b"ok"), "Err(RuntimeConstruction(");
+        let refused = assert_refusals(
+            pair.onchain(&wasm, "echo", b"ok"),
+            r#"Err(RuntimeConstruction(Other("invalid wasm module: "#,
+        );
         assert!(refused.contains(refusal), "{feature}: {refused}");
-        if refusal.starts_with("cannot deserialize module") {
-            let [sdk_ver, our_ver, sdk_read, our_read] = pair.versions(&wasm);
-            assert_eq!(our_ver, sdk_ver, "{feature} runtime_version");
-            assert_eq!(our_read, sdk_read, "{feature} read_runtime_version");
-            assert!(
-                our_read.starts_with("Err(\"Failed to create runtime blob: ")
-                    && our_read.contains(refusal),
-                "{feature} read_runtime_version: {our_read}",
-            );
-        }
+        let [sdk_ver, our_ver, sdk_read, our_read] = pair.versions(&wasm);
+        assert_eq!(our_ver, sdk_ver, "{feature} runtime_version");
+        assert_eq!(our_read, sdk_read, "{feature} read_runtime_version");
+        assert!(
+            our_read.starts_with("Err(\"Failed to create runtime blob: ")
+                && our_read.contains(refusal),
+            "{feature} read_runtime_version: {our_read}",
+        );
     }
     assert_answers(pair.onchain(&allowed, "echo", b"ok"), "Ok([111, 107])");
 }

@@ -10,6 +10,8 @@ This project follows PlainStyle. See the [Apache-2.0 licence](LICENSE).
 
 Run the build commands from the supplied checkout root with rustup's Cargo on PATH. `rust-toolchain.toml` pins Rust 1.100.0, clippy, rust-analyzer, rust-src, rustfmt and the `thumbv7em-none-eabi` target. The first build needs network access for those downloads, the locked crates.io dependencies and the pinned SDK.
 
+Cargo's duplicate `sc-informant` warning is expected because the pinned Subtensor repository ships both `vendor/polkadot-sdk/substrate/client/informant` and `vendor/sc-informant`, and the standard build uses the latter.
+
 On x86-64 Debian, install the native build tools and the curl client used below.
 
 ```sh

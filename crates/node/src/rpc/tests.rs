@@ -1526,7 +1526,8 @@ async fn runtime_version_answers_the_declared_version() {
     );
     let refused = commit(unvalidated).unwrap_err();
     assert!(
-        matches!(&*refused, sp_blockchain::Error::Backend(message) if message.contains("no memory section found")),
+        matches!(&*refused, sp_blockchain::Error::Backend(message)
+            if message.contains("invalid wasm module: type mismatch: expected i32 but nothing on stack")),
         "{refused}"
     );
     assert_eq!(client.info().best_hash, parent.hash());
