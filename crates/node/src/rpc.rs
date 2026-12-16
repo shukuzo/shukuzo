@@ -20,6 +20,7 @@ pub(crate) mod server;
 mod subtensor;
 
 use core::borrow::Borrow;
+use core::num::NonZero;
 use core::ops::ControlFlow;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -58,9 +59,12 @@ use tokio::sync::{mpsc, oneshot};
 use crate::service::consensus::ConsensusMode;
 use crate::service::{Client, TransactionPool};
 
-/// How many JSON-RPC calls run at once: the server serves on as many threads and its pool admits
-/// as many calls.
-pub(crate) const SERVING: usize = 2;
+/// Even on one CPU, each server starts at least two workers.
+const MIN_WORKERS: NonZero<usize> = NonZero::new(2).unwrap();
+
+fn serving_width(cpus: NonZero<usize>) -> NonZero<usize> {
+    NonZero::new(cpus.get() / 2).unwrap_or(MIN_WORKERS).max(MIN_WORKERS)
+}
 
 /// Reasons a JSON-RPC call of the node's own fails. Each answers the client once, as the error
 /// object that [`ErrorObjectOwned::from`] renders with the SDK's code and message.
@@ -252,6 +256,11 @@ pub(crate) struct Serving {
 }
 
 impl Listeners {
+    /// How many workers each server starts.
+    pub const fn width(&self) -> NonZero<usize> {
+        self.serving.rpc.width()
+    }
+
     /// Closes the P2P sockets as the network is built, so litep2p binds their addresses. Another
     /// process that takes one in between is refused by the node's check after the network starts.
     pub(crate) fn release(self) -> Serving {
@@ -267,8 +276,9 @@ pub fn reserve(
     config: &sc_service::Configuration,
     clock: fn() -> Instant,
     filter_seed: [u64; 2],
+    cpus: NonZero<usize>,
 ) -> Result<Listeners, BoxError> {
-    let rpc = server::bind(&config.rpc)?;
+    let rpc = server::bind(&config.rpc, cpus)?;
     let prometheus = match config.prometheus_config.clone() {
         Some(PrometheusConfig { port, registry }) => {
             Some((server::prometheus::bind(&port)?, registry))
@@ -353,7 +363,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         )?;
     }
     let hasher = *backend.hasher();
-    let serving = Arc::new(tokio::sync::Semaphore::new(SERVING));
+    let serving = Arc::new(tokio::sync::Semaphore::new(listeners.rpc.width().get()));
     if let Some((socket, registry)) = listeners.prometheus {
         let listener = crate::listener::listen(socket).map_err(application)?;
         crate::cli::logging::event::Serving::Prometheus {

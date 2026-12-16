@@ -1,5 +1,6 @@
 mod availability;
 
+use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::Poll;
 use core::time::Duration;
@@ -35,6 +36,13 @@ const POOL_PERMITS: usize = 2;
 const POOL: u32 = 4;
 const MAXIMUM: usize = 16 << 10;
 const ALLOCATED: u64 = 512 << 10;
+
+#[test]
+fn serving_width_follows_available_cpus() {
+    let widths = [1, 2, 4, 5, 16, 32]
+        .map(|cpus| crate::rpc::serving_width(NonZero::new(cpus).unwrap()).get());
+    assert_eq!(widths, [2, 2, 2, 2, 8, 16]);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_outer_receiver_releases_the_same_blocked_send() {
@@ -430,7 +438,7 @@ shukuzo_store::SeedableRandomState::fixed() ,
                 let runtime = tokio::runtime::Handle::current();
                 let (server, _methods) = crate::rpc::server::start(
                     &Arc::downgrade(&store),
-                    crate::rpc::server::bind(&config).unwrap(),
+                    crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
                     None,
                     &runtime,
                     crate::rpc::answer::self_admitted(module, &["state_call"]),
@@ -556,7 +564,7 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
     config.max_request_size = 1;
     config.max_response_size = 1;
     let runtime = tokio::runtime::Handle::current();
-    let bound = crate::rpc::server::bind(&config).unwrap();
+    let bound = crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap();
     let module = crate::rpc::eth::module(
         &simulation(
             crate::rpc::RuntimeCalls { client, memo: Arc::clone(&memo), store: Arc::clone(&store) },
@@ -1568,7 +1576,7 @@ async fn runtime_version_answers_the_declared_version() {
     let runtime = tokio::runtime::Handle::current();
     let (server, _methods) = crate::rpc::server::start(
         &Arc::downgrade(&store),
-        crate::rpc::server::bind(&config).unwrap(),
+        crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &runtime,
         module,
@@ -1770,7 +1778,7 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
     let runtime = tokio::runtime::Handle::current();
     let (server, _methods) = crate::rpc::server::start(
         &Arc::downgrade(&store),
-        crate::rpc::server::bind(&config).unwrap(),
+        crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &runtime,
         served,
@@ -1848,7 +1856,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
     let runtime = tokio::runtime::Handle::current();
     let (server, _methods) = crate::rpc::server::start(
         &Arc::downgrade(&store),
-        crate::rpc::server::bind(&config).unwrap(),
+        crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &runtime,
         served,
@@ -2371,7 +2379,11 @@ async fn key_methods_answer_the_sdks_whole_list() {
 #[test]
 fn a_json_rpc_listener_that_cannot_register_ends_the_node() {
     let (_directory, store, _finalized) = crate::tests::closing_store();
-    let bound = crate::rpc::server::bind(&crate::rpc::server::tests::configuration()).unwrap();
+    let bound = crate::rpc::server::bind(
+        &crate::rpc::server::tests::configuration(),
+        NonZero::<usize>::MIN,
+    )
+    .unwrap();
     // reason: a runtime without its IO driver refuses the listener's registration.
     let serving = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let (server, _methods) = crate::rpc::server::start(

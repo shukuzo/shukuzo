@@ -1,8 +1,7 @@
 //! The declarations of a pinned chain, one row per uninterrupted run.
 
 use core::fmt;
-use core::ops::RangeInclusive;
-use std::collections::BTreeSet;
+use core::ops::{RangeBounds, RangeInclusive};
 use std::sync::Arc;
 
 use arrow::array::{
@@ -12,24 +11,26 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{DataFusionError, Result, TableReference};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Expr, TableType};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use either::Either;
 use scale_info::TypeDefPrimitive;
 use shukuzo_core::decode;
 use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::schema::alignment::{FieldMode, Shape};
 use shukuzo_core::schema::declaration::{Fields, Tree};
 use shukuzo_kernel::limits::Depth;
-use shukuzo_store::ReadView;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Method, Resolved};
+use shukuzo_store::code::declared::{
+    Definition, DefinitionRun, Definitions, Kind, Method, ValueUse,
+};
+use shukuzo_store::{ReadView, code};
 
 use crate::errors::Errors;
-use crate::relation::Fixed;
+use crate::relation::{self, Exact, Fixed, UpperBound};
 use crate::session::execution::reader::Reader;
-use crate::{error, export, ss58, storage, table};
+use crate::{error, export, preparation, session, ss58, storage, table};
 
 const KINDS: [(Kind, &str); 7] = [
     (Kind::Storage, "entry"),
@@ -64,6 +65,18 @@ pub(crate) struct Metadata {
     pub head: u32,
 }
 
+fn kind_span(filter: &Expr) -> Option<(relation::Span<&str>, Exact)> {
+    relation::span(
+        filter,
+        "kind",
+        |expr| {
+            let Expr::Literal(value, _) = expr else { return None };
+            value.try_as_str()?
+        },
+        session::STATEMENT,
+    )
+}
+
 #[tonic::async_trait]
 impl TableProvider for Metadata {
     fn schema(&self) -> SchemaRef {
@@ -74,19 +87,62 @@ impl TableProvider for Metadata {
         TableType::View
     }
 
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        let mut pushdown = Vec::with_capacity(filters.len());
+        for filter in filters {
+            let exact = match kind_span(filter) {
+                Some((_, exact)) => Some(exact),
+                None => match relation::block_span(filter, "first_block", session::STATEMENT) {
+                    Some((_, exact)) => Some(exact),
+                    None => relation::block_span(filter, "last_block", session::STATEMENT)
+                        .map(|(_, exact)| exact),
+                },
+            };
+            pushdown.push(match exact {
+                Some(Exact::Yes) => TableProviderFilterPushDown::Exact,
+                Some(Exact::Hull) => TableProviderFilterPushDown::Inexact,
+                None => TableProviderFilterPushDown::Unsupported,
+            });
+        }
+        Ok(pushdown)
+    }
+
     async fn scan(
         &self,
         _state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = match projection {
             Some(indices) => Arc::new(fields().project(indices)?),
             None => fields(),
         };
-        let scan =
-            Scan { name: self.name.clone(), view: self.view.clone(), head: self.head, schema };
+        let mut kinds = Vec::from(KINDS);
+        for filter in filters {
+            if let Some((span, _)) = kind_span(filter) {
+                let bounds = (span.low, span.high);
+                kinds.retain(|(_, label)| RangeBounds::<&str>::contains(&bounds, label));
+            }
+        }
+        let blocks = 0..=self.head;
+        let scan = Scan {
+            name: self.name.clone(),
+            view: self.view.clone(),
+            head: self.head,
+            schema,
+            kinds,
+            first: relation::block_bounds(
+                filters,
+                "first_block",
+                blocks.clone(),
+                UpperBound::Clamp,
+            ),
+            last: relation::block_bounds(filters, "last_block", blocks, UpperBound::Clamp),
+        };
         Ok(Arc::new(Reader::new(Fixed::Metadata, 0..=self.head, Arc::new(scan), limit)))
     }
 }
@@ -97,6 +153,9 @@ struct Scan {
     view: ReadView,
     head: u32,
     schema: SchemaRef,
+    kinds: Vec<(Kind, &'static str)>,
+    first: RangeInclusive<u32>,
+    last: RangeInclusive<u32>,
 }
 
 impl PartitionStream for Scan {
@@ -105,9 +164,10 @@ impl PartitionStream for Scan {
     }
 
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let scan = self.clone();
+        let mut scan = self.clone();
         table::stream("metadata", Arc::clone(&self.schema), ctx, move |pending| {
             let mut workspace = table::charge(Arc::new(pending.new_empty()))?;
+            let mut available = Vec::new();
             let mut unread = None;
             scan.view
                 .visit_runtimes(&(0..=scan.head), &mut workspace, |run, _owner| {
@@ -115,6 +175,7 @@ impl PartitionStream for Scan {
                         unread = Some(*run.blocks.start());
                         return Ok(false);
                     }
+                    include(&mut available, code::parents(&run.blocks));
                     Ok(true)
                 })
                 .map_err(error::external("metadata"))?;
@@ -128,125 +189,105 @@ impl PartitionStream for Scan {
                     &mut workspace,
                 )?);
             }
-            if scan
+            if let Some(run) = scan
                 .view
                 .post_state_runtime(scan.head, &mut workspace)
                 .map_err(error::external("metadata"))?
-                .is_some_and(|run| run.resolution.is_err())
             {
-                return Err(error::declared::failed_post_state(
-                    &scan.view,
-                    scan.head,
-                    &scan.name,
-                    "metadata",
-                    None,
-                    &mut workspace,
-                )?);
+                if run.resolution.is_err() {
+                    return Err(error::declared::failed_post_state(
+                        &scan.view,
+                        scan.head,
+                        &scan.name,
+                        "metadata",
+                        None,
+                        &mut workspace,
+                    )?);
+                }
+                include(&mut available, scan.head..=scan.head);
             }
-            let head = scan.head;
-            let view = scan.view.clone();
-            let names = KINDS.into_iter().flat_map(move |kind| pallets(&view, head, &kind));
-            Ok(names.map(move |names| scan.batch(names, &mut workspace)))
+            let kinds = core::mem::take(&mut scan.kinds);
+            Ok(kinds
+                .into_iter()
+                .map(move |(kind, label)| scan.batch(kind, label, &available, &mut workspace)))
         })
     }
 }
 
-struct Pallet {
-    kind: Kind,
-    label: &'static str,
-    name: String,
-    members: BTreeSet<String>,
-}
-
-fn pallets(
-    view: &ReadView,
-    head: u32,
-    item: &(Kind, &'static str),
-) -> impl Iterator<Item = Result<Pallet>> + use<> {
-    let (kind, label) = *item;
-    let through = storage::Rows::through(kind, head);
-    match view.declared_names(kind, 0..=through) {
-        Ok(names) => Either::Left(
-            names.into_iter().map(move |(name, members)| Ok(Pallet { kind, label, name, members })),
-        ),
-        Err(failure) => Either::Right(core::iter::once(Err(error::external("metadata")(failure)))),
+// A missing runtime interrupts even a declaration that returns unchanged.
+fn include(available: &mut Vec<RangeInclusive<u32>>, states: RangeInclusive<u32>) {
+    if let Some(last) = available.last_mut()
+        && last.end().saturating_add(1) >= *states.start()
+    {
+        *last = *last.start()..=(*last.end()).max(*states.end());
+    } else {
+        available.push(states);
     }
 }
 
 impl Scan {
-    fn batch(&self, names: Result<Pallet>, workspace: &mut Charge) -> Result<RecordBatch> {
-        let pallet = names?;
-        let mut batch =
-            StructBuilder::from_fields(self.schema.fields().clone(), pallet.members.len());
-        if pallet.members.is_empty() {
-            // Only the family row can explain a pallet with no readable arm names.
-            self.member(&pallet, "", &mut batch, &mut workspace.split(0))?;
-        }
-        for name in &pallet.members {
-            self.member(&pallet, name, &mut batch, &mut workspace.split(0))?;
-        }
-        Ok(RecordBatch::from(batch.finish()))
-    }
-
-    fn member(
+    fn batch(
         &self,
-        family: &Pallet,
-        name: &str,
-        batch: &mut StructBuilder,
-        charge: &mut Charge,
-    ) -> Result<()> {
-        let label = family.label;
-        let pallet = family.name.as_str();
-        let kind = family.kind;
-        let rows = storage::Rows::read(&self.view, kind, pallet, name, self.head, charge)?;
-        let through = 0..=self.head;
-        let mut runs = rows.typed(&through).peekable();
-        // Bound: each pass consumes a run through the session block.
-        while let Some((_, blocks, held)) = runs.next() {
-            let resolved = match held {
-                Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
-                Held::Typed { declared: None, retained: _ } | Held::Untyped(None) => continue,
-                Held::Unread(_) | Held::Untyped(Some(_)) => {
-                    let dot = if name.is_empty() { "" } else { "." };
-                    let failed = if storage::Rows::post_state(kind) {
-                        error::declared::failed_post_state
-                    } else {
-                        error::declared::failed
-                    };
+        kind: Kind,
+        label: &'static str,
+        available: &[RangeInclusive<u32>],
+        workspace: &mut Charge,
+    ) -> Result<RecordBatch> {
+        let mut batch = StructBuilder::from_fields(self.schema.fields().clone(), 0);
+        let values = matches!(kind, Kind::Constant | Kind::Storage);
+        let detail = values
+            || self.schema.fields().iter().any(|field| {
+                matches!(
+                    field.name().as_str(),
+                    "pallet_index" | "index" | "arguments" | "type" | "description"
+                )
+            });
+        let failed = if storage::Rows::post_state(kind) {
+            error::declared::failed_post_state
+        } else {
+            error::declared::failed
+        };
+        let through = storage::Rows::through(kind, self.head);
+        let mut rows =
+            Definitions::try_new(&self.view, kind, through).map_err(error::external("metadata"))?;
+        // Bound: each pass reads one name change through the pinned state.
+        loop {
+            let mut charge = workspace.split(0);
+            let Some(run) = rows.next_run(&mut charge).map_err(error::external("metadata"))? else {
+                break;
+            };
+            for window in available {
+                let Some(states) = preparation::overlap(run.states().clone(), window) else {
+                    continue;
+                };
+                let (pallet, name) = run.name();
+                let dot = if name.is_empty() { "" } else { "." };
+                let blocks = if storage::Rows::post_state(kind) {
+                    states.clone()
+                } else {
+                    storage::Rows::first_block(*states.start())
+                        ..=states.end().saturating_add(1).min(self.head)
+                };
+                let row = Row { label, pallet, name, blocks };
+                if let Some(reason) = run.reason() {
                     return Err(failed(
                         &self.view,
-                        *blocks.start(),
+                        *row.blocks.start(),
                         &format_args!("{} {pallet}{dot}{name}", self.name),
                         label,
-                        held.reason(),
-                        charge,
+                        Some(reason),
+                        &mut charge,
                     )?);
                 }
-            };
-            let mut row = Row { label, pallet, name, blocks, resolved };
-            // Bound: consume the adjacent runs of the same declaration.
-            while let Some((_, more, Held::Typed { declared: Some((other, _)), retained: _ })) =
-                runs.peek()
-            {
-                if other.definition() != resolved.definition() {
-                    break;
+                let split = values && states.start() != states.end();
+                if !detail {
+                    row.append(self, &mut batch, &Description::default(), None);
+                } else if row.matches(self) || (split && row.can_match(self)) {
+                    row.emit(self, &rows, &run, states, &mut batch, &mut charge.split(0))?;
                 }
-                // A change to another pallet's arms affects this declaration only if it
-                // changes the value decoded from its default or constant.
-                if other != resolved
-                    && let Some(item) = Description::new(resolved.definition()).value
-                    && row.value(&item, &self.view, &mut charge.split(0))?
-                        != (Row { label, pallet, name, blocks: more.clone(), resolved: other })
-                            .value(&item, &self.view, &mut charge.split(0))?
-                {
-                    break;
-                }
-                row.blocks = *row.blocks.start()..=*more.end();
-                let _ = runs.next();
             }
-            row.append(self, batch, &mut charge.split(0))?;
         }
-        Ok(())
+        Ok(RecordBatch::from(batch.finish()))
     }
 }
 
@@ -255,13 +296,13 @@ struct Row<'declaration> {
     pallet: &'declaration str,
     name: &'declaration str,
     blocks: RangeInclusive<u32>,
-    resolved: &'declaration Resolved,
 }
 
 fn column<T: ArrayBuilder>(batch: &mut StructBuilder, index: usize) -> &mut T {
     batch.field_builder(index).expect("the builder has the projected field's type")
 }
 
+#[derive(Default)]
 struct Description<'declaration> {
     docs: &'declaration [String],
     indices: Option<[u8; 2]>,
@@ -331,9 +372,102 @@ impl<'declaration> Description<'declaration> {
 }
 
 impl Row<'_> {
-    fn append(&self, scan: &Scan, batch: &mut StructBuilder, charge: &mut Charge) -> Result<()> {
-        let Description { docs, indices, arguments, result, value } =
-            Description::new(self.resolved.definition());
+    fn emit(
+        mut self,
+        scan: &Scan,
+        rows: &Definitions,
+        run: &DefinitionRun,
+        states: RangeInclusive<u32>,
+        batch: &mut StructBuilder,
+        charge: &mut Charge,
+    ) -> Result<()> {
+        let definition = run.definition(charge).map_err(error::external("metadata"))?;
+        let description = Description::new(&definition);
+        let Some(item) = &description.value else {
+            self.append(scan, batch, &description, None);
+            return Ok(());
+        };
+        let render = scan.schema.column_with_name("value").is_some() && self.matches(scan);
+        // An empty list or absent option encodes no element whose outer can change its text.
+        let empty = item.bytes == [0]
+            && matches!(item.tree, Tree::List { length: None, element: _ } | Tree::Option(_));
+        if !render && (empty || states.start() == states.end()) {
+            self.append(scan, batch, &description, None);
+            return Ok(());
+        }
+        let mut first = *states.start();
+        let mut value: Option<String> = None;
+        // Bound: each step advances past a change to an outer used by this value.
+        loop {
+            let mut scratch = charge.split(0);
+            let Some((last, outer)) = rows
+                .value_layout(
+                    item.tree,
+                    item.definitions,
+                    &(first..=*states.end()),
+                    if render || value.is_some() { ValueUse::Always } else { ValueUse::OnChange },
+                    &mut scratch,
+                )
+                .map_err(error::external("metadata"))?
+            else {
+                break;
+            };
+            let binding = Binding {
+                tree: item.tree,
+                definitions: item.definitions,
+                outer: outer.each_ref().map(Option::as_ref),
+            };
+            let block = storage::Rows::first_block(first);
+            let text = Self::value(&binding, item.bytes, block, &scan.view, &mut scratch).map_err(
+                |failure| {
+                    failure.context(format!(
+                        "{}.{} at blocks {} to {}",
+                        self.pallet,
+                        self.name,
+                        block,
+                        self.blocks.end()
+                    ))
+                },
+            )?;
+            if let Some(previous) = &value
+                && previous != &text
+            {
+                let end = *self.blocks.end();
+                self.blocks = *self.blocks.start()..=block - 1;
+                self.append(scan, batch, &description, value.as_deref());
+                self.blocks = block..=end;
+            }
+            value = Some(text);
+            if last == *states.end() || empty {
+                break;
+            }
+            first = last + 1;
+        }
+        self.append(scan, batch, &description, value.as_deref());
+        Ok(())
+    }
+
+    fn can_match(&self, scan: &Scan) -> bool {
+        scan.first.start() <= scan.last.end()
+            && preparation::overlap(self.blocks.clone(), &scan.first).is_some()
+            && preparation::overlap(self.blocks.clone(), &scan.last).is_some()
+    }
+
+    fn matches(&self, scan: &Scan) -> bool {
+        scan.first.contains(self.blocks.start()) && scan.last.contains(self.blocks.end())
+    }
+
+    fn append(
+        &self,
+        scan: &Scan,
+        batch: &mut StructBuilder,
+        description: &Description<'_>,
+        value: Option<&str>,
+    ) {
+        if !self.matches(scan) {
+            return;
+        }
+        let Description { docs, indices, arguments, result, value: _ } = description;
         for (position, field) in scan.schema.fields().iter().enumerate() {
             match field.name().as_str() {
                 "first_block" => {
@@ -353,21 +487,7 @@ impl Row<'_> {
                     .append_option(arguments.as_ref().map(|item| format!("{item}"))),
                 "type" => column::<StringBuilder>(batch, position)
                     .append_option(result.as_ref().map(|item| format!("{item}"))),
-                "value" => column::<StringBuilder>(batch, position).append_option(
-                    value
-                        .as_ref()
-                        .map(|item| self.value(item, &scan.view, charge))
-                        .transpose()
-                        .map_err(|failure| {
-                            failure.context(format!(
-                                "{}.{} at blocks {} to {}",
-                                self.pallet,
-                                self.name,
-                                self.blocks.start(),
-                                self.blocks.end()
-                            ))
-                        })?,
-                ),
+                "value" => column::<StringBuilder>(batch, position).append_option(value),
                 "description" => {
                     column::<StringBuilder>(batch, position).append_value(docs.join("\n"))
                 }
@@ -375,27 +495,28 @@ impl Row<'_> {
             }
         }
         batch.append(true);
-        Ok(())
     }
 
-    fn value(&self, item: &Encoded<'_>, view: &ReadView, charge: &mut Charge) -> Result<String> {
-        let Encoded { tree, definitions, bytes } = *item;
-        let binding = self.resolved.bind(tree, definitions).map_err(error::external("metadata"))?;
-        let declaration = Declaration::bound_reserved("value", &binding, charge)
+    fn value(
+        binding: &Binding<'_>,
+        bytes: &[u8],
+        block: u32,
+        view: &ReadView,
+        charge: &mut Charge,
+    ) -> Result<String> {
+        let (selection, _owner) = Shape::bound_reserved("value", binding, charge)
+            .and_then(|shape| shape.finish(FieldMode::Public))
             .map_err(error::external("metadata"))?;
-        let domain =
-            Domain::new_charged(&[declaration], charge).map_err(error::external("metadata"))?;
         let format = ss58::format(view.store().chain().ss58_format());
-        let selection = domain.selection().with_ss58(format);
-        let program =
-            Program::declared(&binding, &selection, charge).map_err(error::external("metadata"))?;
+        let program = Program::declared(binding, &selection.with_ss58(format), charge)
+            .map_err(error::external("metadata"))?;
         let mut errors = Errors::new(
             view.clone(),
             format,
             crate::errors::ResolutionPoint::Execution,
             charge.split(0),
         );
-        let resolver = Some((*self.blocks.start(), errors.as_resolver()));
+        let resolver = Some((block, errors.as_resolver()));
         let (builder, rest) = program
             .decoder(1, charge)
             .and_then(|decoder| decoder.append_with(bytes, resolver, charge))

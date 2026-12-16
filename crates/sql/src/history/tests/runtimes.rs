@@ -660,8 +660,80 @@ async fn metadata_counts_each_named_record_once() {
 }
 
 #[tokio::test]
+async fn metadata_filters_before_rendering() {
+    let mut first = tests::bodies::metadata(scale_info::meta_type::<[u8; 32]>(), Vec::new());
+    first.pallets[0].constants.push(v14::PalletConstantMetadata {
+        name: String::from("Initial"),
+        ty: first.outer_enums.event_enum_ty,
+        value: vec![7, 1],
+        docs: Vec::new(),
+    });
+    let mut second = first.clone();
+    let event = second.pallets[0].event.as_ref().unwrap().ty.id;
+    let scale_info::TypeDef::Variant(arms) = &mut second.types.types[event as usize].ty.type_def
+    else {
+        unreachable!()
+    };
+    arms.variants[1].name = String::from("Renamed");
+    second.pallets[0].storage.as_mut().unwrap().entries[0].default.clear();
+    let state = |spec, runtime| {
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(spec, 1, runtime),
+        )])
+    };
+    let mut third = first.clone();
+    third.pallets[0].storage.as_mut().unwrap().entries[0].default.clear();
+    let valid = state(1, first.into());
+    let states =
+        [valid.clone(), state(2, second.into()), state(3, third.into()), valid.clone(), valid];
+    let (_directory, store, headers, mut authority, _) = setup(&states, json!({}), json!({}), 0);
+    append_remaining(&store, &mut authority, &headers, &states);
+    let context = metadata_context(&store, 2);
+    let calls = collect(&context, "SELECT value FROM metadata WHERE kind = 'call'").await;
+    assert_eq!(calls.num_rows(), 2);
+    for predicate in ["first_block <= 1", "last_block = 1"] {
+        let sql = format!("SELECT value FROM metadata WHERE kind = 'entry' AND {predicate}");
+        let rows = collect(&context, &sql).await;
+        assert_eq!(rows.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("[]")]);
+    }
+    let entries = collect(&context, "SELECT name FROM metadata WHERE kind = 'entry'").await;
+    assert_eq!(entries.num_rows(), 2);
+    assert_eq!(
+        tests::count(&context, "SELECT count(*) FROM metadata WHERE kind = 'constant'").await,
+        2
+    );
+    let changed =
+        collect(&context, "SELECT value FROM metadata WHERE kind = 'constant' AND first_block = 2")
+            .await;
+    assert_eq!(changed.num_rows(), 1);
+    assert!(changed.column(0).as_string::<i32>().value(0).contains("Renamed"));
+    let invalid = context.sql("SELECT value FROM metadata WHERE first_block = 2").await.unwrap();
+    let failure = invalid.collect().await.unwrap_err();
+    assert!(failure.to_string().contains("Ledger.Events"), "{failure}");
+
+    let context = metadata_context(&store, 4);
+    for (predicate, expected) in [("last_block > 10", 0), ("first_block = 4", 1)] {
+        let sql = format!("SELECT value FROM metadata WHERE kind = 'entry' AND {predicate}");
+        assert_eq!(collect(&context, &sql).await.num_rows(), expected);
+    }
+}
+
+#[tokio::test]
 async fn metadata_keeps_one_run_across_unrelated_outer_changes() {
-    let first = tests::bodies::metadata(scale_info::meta_type::<[u8; 32]>(), Vec::new());
+    let mut first = tests::bodies::metadata(scale_info::meta_type::<[u8; 32]>(), Vec::new());
+    let call = first.pallets[0].calls.as_ref().unwrap().ty.id;
+    let scale_info::TypeDef::Variant(arms) = &mut first.types.types[call as usize].ty.type_def
+    else {
+        unreachable!()
+    };
+    arms.variants[1].name = arms.variants[0].name.clone();
+    first.pallets[0].constants.push(v14::PalletConstantMetadata {
+        name: String::from("Initial"),
+        ty: first.outer_enums.call_enum_ty,
+        value: vec![7, 3],
+        docs: Vec::new(),
+    });
     let mut second = first.clone();
     let event = second.pallets[1].event.as_ref().unwrap().ty.id;
     let scale_info::TypeDef::Variant(arms) = &mut second.types.types[event as usize].ty.type_def
@@ -702,6 +774,10 @@ async fn metadata_keeps_one_run_across_unrelated_outer_changes() {
     let word = rows.column(2).as_string::<i32>().value(0);
     assert!(word.contains("ApplyExtrinsic(integer)"), "{word}");
     assert_eq!(rows.column(3).as_string::<i32>().value(0), "[]");
+    let names =
+        collect(&metadata_context(&store, 2), "SELECT name FROM metadata WHERE kind = 'constant'")
+            .await;
+    assert_eq!(names.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("Initial")]);
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 //! It answers as `sc-rpc-server`'s `start_server` does.
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use core::num::NonZeroU32;
+use core::num::{NonZero, NonZeroU32};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Weak};
@@ -321,11 +321,16 @@ struct Thread {
 
 /// The node's bound RPC endpoints and the one input allowance they share with the method table.
 pub(crate) struct Bound {
+    width: NonZero<usize>,
     endpoints: Vec<EndpointListener>,
     input: Arc<Budget>,
 }
 
 impl Bound {
+    pub(crate) const fn width(&self) -> NonZero<usize> {
+        self.width
+    }
+
     pub(crate) fn input(&self) -> &Arc<Budget> {
         &self.input
     }
@@ -349,7 +354,7 @@ const _: () = assert!(
 /// none (`lib.rs:130-140`), each through `listener::bind`: an optional address the host has no
 /// interface for is left out, and any other refusal names the listener and its address. Every
 /// endpoint serves with `config`'s own limits, which are the node's one statement of them.
-pub(crate) fn bind(config: &RpcConfiguration) -> Result<Bound, BoxError> {
+pub(crate) fn bind(config: &RpcConfiguration, cpus: NonZero<usize>) -> Result<Bound, BoxError> {
     let addresses: Vec<(SocketAddr, bool)> = match &config.addr {
         Some(endpoints) => {
             endpoints.iter().map(|endpoint| (endpoint.listen_addr, endpoint.is_optional)).collect()
@@ -393,7 +398,8 @@ pub(crate) fn bind(config: &RpcConfiguration) -> Result<Bound, BoxError> {
             "No listen address was successfully bound",
         )));
     }
-    Ok(Bound { endpoints: bound, input: input()? })
+    let width = crate::rpc::serving_width(cpus);
+    Ok(Bound { width, endpoints: bound, input: input()? })
 }
 
 #[expect(
@@ -415,7 +421,7 @@ pub(crate) fn start(
     serving: Arc<Semaphore>,
     first_request: Duration,
 ) -> Result<(Server, Arc<Methods>), BoxError> {
-    let Bound { endpoints, input } = bound;
+    let Bound { width, endpoints, input } = bound;
     for listener in &endpoints {
         let maximum =
             widen(listener.endpoint.max_payload_in_mb) * widen(MEGABYTE) + framing::HEAD_BYTES;
@@ -458,7 +464,7 @@ pub(crate) fn start(
         entries: Arc::new(entries),
     });
     let (stop, stopping) = watch::channel(false);
-    let threads = spawn_threads(&endpoints, &shared, &stopping)?;
+    let threads = spawn_threads(width, &endpoints, &shared, &stopping)?;
     let mut addresses = Vec::with_capacity(endpoints.len());
     for item in endpoints {
         addresses.push(item.address);
@@ -514,14 +520,15 @@ fn answer_slots(bound: &[EndpointListener]) -> usize {
 
 /// Starts the serving threads, each with the connections it is handed over a channel.
 fn spawn_threads(
+    width: NonZero<usize>,
     bound: &[EndpointListener],
     shared: &Arc<Shared>,
     stopping: &watch::Receiver<bool>,
 ) -> Result<Arc<[Thread]>, BoxError> {
-    let mut threads = Vec::with_capacity(crate::rpc::SERVING);
+    let mut threads = Vec::with_capacity(width.get());
     let backlog =
         bound.iter().map(|bound| widen(bound.endpoint.max_connections)).sum::<usize>().max(1);
-    for index in 0..crate::rpc::SERVING {
+    for index in 0..width.get() {
         let (sender, receiver) = mpsc::channel(backlog);
         #[expect(clippy::disallowed_types, reason = "the count that `Thread::open` declares")]
         let open = Arc::new(AtomicUsize::new(0));

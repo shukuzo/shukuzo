@@ -277,21 +277,18 @@ impl Pool {
         let read = db.begin_read()?;
         let main = read.open_table(MAIN)?;
         let children = read.open_table(CHILDREN)?;
-        Ok(Completed { main, children, _db: db, header, directory })
+        Ok(Completed { main, children, database: db, header, directory })
     }
 }
 
 /// A complete reception bound to its header; readers share it.
+#[expect(dead_code, reason = "keeps the database and its directory alive until the tables drop")]
 pub struct Completed {
     // Fields drop in order: the tables, then their database, then the directory holding it.
     main: MainTable,
     children: ChildTable,
-    _db: redb::Database,
+    database: redb::Database,
     header: Header,
-    #[expect(
-        dead_code,
-        reason = "keeps the reception's temporary directory alive until the database drops"
-    )]
     directory: tempfile::TempDir,
 }
 

@@ -203,7 +203,7 @@ async fn primary_keys_use_constraint_order_and_exact_names() {
 async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let built = history::tests::slice::build(32);
     let server = Server::new(Arc::new(Head::new(built.store)), 64 << 20, None);
-    let session = server.session(None).unwrap();
+    let session = server.session(&server.declared(None).unwrap(), None).unwrap();
     let state = session.state();
     let mut names = state.catalog_list().catalog_names();
     names.sort_unstable();

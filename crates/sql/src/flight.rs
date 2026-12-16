@@ -3,7 +3,7 @@
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Poll;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{
@@ -14,7 +14,6 @@ use arrow::compute::kernels::comparison;
 use arrow::datatypes::{ByteViewType, DataType, Field, Fields};
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow::ipc::{DateUnit, IntervalUnit, Precision, TimeUnit, Type};
-use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_descriptor::DescriptorType;
@@ -24,13 +23,14 @@ use arrow_flight::sql::metadata::{
 };
 use arrow_flight::sql::{
     ActionCreatePreparedStatementResult, Any, Command, CommandGetPrimaryKeys, CommandGetTables,
-    DoPutPreparedStatementResult, Nullable, ProstMessageExt as _, Searchable, SqlInfo,
-    SqlSupportedTransaction, TicketStatementQuery, XdbcDataType, XdbcDatetimeSubcode,
+    CommandStatementQuery, DoPutPreparedStatementResult, Nullable, ProstMessageExt as _,
+    Searchable, SqlInfo, SqlSupportedTransaction, TicketStatementQuery, XdbcDataType,
+    XdbcDatetimeSubcode,
 };
 use arrow_flight::{
     Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, Criteria,
     Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
-    HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult,
+    HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult, Ticket,
 };
 use datafusion::catalog::information_schema::InformationSchemaProvider;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
@@ -46,43 +46,41 @@ use flatbuffers::VerifierOptions;
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
 use parking_lot::Mutex;
 use prost::Message as _;
-use prost::bytes::Bytes;
+use prost::bytes::{Buf as _, Bytes};
 use shukuzo_core::block::Block;
 use shukuzo_kernel::limits::Depth;
 use sp_runtime::generic::BlockId;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Histogram, PrometheusError, Registry};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::metadata::{KeyRef, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::Refusal;
-use crate::flight::slots::{Claim, Reading, Slots};
 use crate::session::pool::{Cost, Pool};
 use crate::session::{self, Declaration, Flight, Head, Session};
 use crate::{status, table};
 
-mod slots;
 #[cfg(test)]
 mod tests;
 
-/// Prepared statement handles and unused result tickets one Flight connection holds at once.
+/// Prepared statements one Flight connection holds at once.
 pub const MAX_HANDLES: usize = 64;
-/// Concurrent Flight connections per process; each holds its own handles and stream.
-pub const MAX_CONNECTIONS: usize = 64;
-/// Statements the node holds at once, each with its own pool, from planning until its reader
-/// has its last message.
+/// Statement pools shared by planning and fetching.
 pub const SLOTS: usize = 16;
 /// The stack of each SQL serving thread, on which statements are planned.
 pub const PLANNING_STACK_BYTES: usize = 8 << 20;
+/// Tonic 0.14.7 allocates this much for the initial codec buffer of each call.
+const CODEC_BYTES: usize = 8 << 10;
 /// The Flight message limit and the combined wire and decoded prepared parameter budget.
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 /// Declared per-statement bookkeeping allowance; the SQL string and Arrow batch are charged separately.
 const PREPARED_OVERHEAD: usize = 4096;
 
-/// Attach one Arc through Tonic Connected; its socket owns the prepared statements
-/// and unused tickets. Handles cannot be reused on another connection.
+/// The prepared statements of one socket, attached through Tonic Connected.
 pub struct Connection {
-    handles: Mutex<Handles>,
+    statements: Mutex<BTreeMap<u64, PreparedStatement>>,
+    inputs: Arc<Semaphore>,
     #[expect(
         clippy::disallowed_types,
         reason = "the connection's tasks set the flag while the timer reads it"
@@ -97,18 +95,20 @@ impl core::fmt::Debug for Connection {
     }
 }
 
-/// Prepared statements and unused tickets of one connection, counted together.
-#[derive(Default)]
-struct Handles {
-    statements: BTreeMap<u64, PreparedStatement>,
-    queries: BTreeMap<u64, Claim>,
+#[derive(Debug)]
+struct Reservation {
+    prepared: MemoryReservation,
+    #[expect(
+        dead_code,
+        reason = "the server's input credit returns with the connection's reservation"
+    )]
+    input: OwnedSemaphorePermit,
 }
 
 struct PreparedStatement {
     sql: String,
-    parameters: Vec<ScalarAndMetadata>,
-    memory: MemoryReservation,
-    parameters_memory: MemoryReservation,
+    binding: Option<(Bytes, Reservation)>,
+    memory: Reservation,
 }
 
 /// The served statements and Flight calls, timed in the registry the node's configuration holds,
@@ -157,7 +157,7 @@ pub struct Server {
     metrics: Option<Metrics>,
     ipc_options: IpcWriteOptions,
     bytes: usize,
-    slots: Arc<Slots>,
+    slots: Arc<Semaphore>,
     #[expect(
         clippy::disallowed_types,
         reason = "every connection's handlers draw handle numbers from the one count"
@@ -172,10 +172,16 @@ impl core::fmt::Debug for Server {
 }
 
 impl Connection {
-    /// Prepared statements receive a separate connection budget from the node.
+    /// A standalone connection with its own input budget.
     pub fn new(bytes: usize) -> Self {
+        Self::shared(bytes, Arc::new(Semaphore::new(bytes)))
+    }
+
+    /// A connection with a prepared allowance of `bytes` within the server's input budget.
+    pub fn shared(bytes: usize, inputs: Arc<Semaphore>) -> Self {
         Self {
-            handles: Mutex::default(),
+            statements: Mutex::default(),
+            inputs,
             #[expect(
                 clippy::disallowed_types,
                 reason = "the flag that the `requested` field declares"
@@ -197,86 +203,64 @@ impl Connection {
         self.requested.load(Ordering::Acquire)
     }
 
-    #[expect(clippy::disallowed_types, reason = "the server's handle count, shared by connections")]
-    fn insert<T>(
-        &self,
-        sequence: &AtomicU64,
-        kind: fn(&mut Handles) -> &mut BTreeMap<u64, T>,
-        handle: T,
-    ) -> Result<Vec<u8>, Status> {
-        let mut handles = self.handles.lock();
-        if handles.statements.len() + handles.queries.len() == MAX_HANDLES {
-            return Err(Status::resource_exhausted(format!(
-                "a Flight connection holds at most {MAX_HANDLES} prepared handles and unused tickets"
-            )));
-        }
-        // reason: a u64 handle sequence cannot wrap within one process.
-        let id = sequence.fetch_add(1, Ordering::Relaxed);
-        let _ = kind(&mut handles).insert(id, handle);
-        Ok(Vec::from(id.to_be_bytes()))
+    fn input(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Status> {
+        let count = u32::try_from(bytes).expect("Flight input is bounded by its message size");
+        let Ok(credit) = Arc::clone(&self.inputs).try_acquire_many_owned(count) else {
+            return Err(Status::resource_exhausted("Flight input memory is full"));
+        };
+        Ok(credit)
     }
 
-    fn statement(
-        &self,
-        id: &[u8],
-    ) -> Result<(String, Vec<ScalarAndMetadata>, MemoryReservation), Status> {
-        let handles = self.handles.lock();
-        let Some(statement) = handles.statements.get(&handle(id)?) else {
+    fn reserve(&self, bytes: usize) -> Result<Reservation, Status> {
+        let prepared = MemoryConsumer::new("Flight prepared statement").register(&self.prepared);
+        prepared.try_grow(bytes).map_err(|error| sql_error(&error))?;
+        Ok(Reservation { prepared, input: self.input(bytes)? })
+    }
+
+    fn statement(&self, id: &[u8]) -> Result<(String, Bytes, Reservation), Status> {
+        let statements = self.statements.lock();
+        let Some(statement) = statements.get(&handle(id)?) else {
             return Err(Status::not_found("prepared statement does not belong to this connection"));
         };
-        let memory = statement.memory.new_empty();
-        memory
-            .try_grow(statement.memory.size() + statement.parameters_memory.size())
-            .map_err(|error| sql_error(&error))?;
-        Ok((statement.sql.clone(), statement.parameters.clone(), memory))
+        let (parameters, bytes) = match &statement.binding {
+            Some((row, memory)) => (row.clone(), memory.prepared.size()),
+            None => (Bytes::new(), 0),
+        };
+        let memory = self.reserve(statement.memory.prepared.size() + bytes)?;
+        Ok((statement.sql.clone(), parameters, memory))
     }
 
     #[expect(clippy::disallowed_types, reason = "the server's handle count, shared by connections")]
     fn prepare(&self, sequence: &AtomicU64, sql: String) -> Result<Vec<u8>, Status> {
-        let memory = MemoryConsumer::new("Flight prepared statement").register(&self.prepared);
-        memory.try_grow(PREPARED_OVERHEAD + sql.capacity()).map_err(|error| sql_error(&error))?;
-        let parameters_memory = memory.new_empty();
-        self.insert(
-            sequence,
-            |handles| &mut handles.statements,
-            PreparedStatement { sql, parameters: Vec::new(), memory, parameters_memory },
-        )
+        let memory = self.reserve(PREPARED_OVERHEAD + sql.capacity())?;
+        let mut statements = self.statements.lock();
+        if statements.len() == MAX_HANDLES {
+            return Err(Status::resource_exhausted(format!(
+                "a Flight connection holds at most {MAX_HANDLES} prepared handles"
+            )));
+        }
+        // reason: a u64 handle sequence cannot wrap within one process.
+        let id = sequence.fetch_add(1, Ordering::Relaxed);
+        let statement = PreparedStatement { sql, binding: None, memory };
+        let _ = statements.insert(id, statement);
+        Ok(Vec::from(id.to_be_bytes()))
     }
 
-    fn bind(&self, id: u64, batch: &RecordBatch) -> Result<(), Status> {
-        let memory = {
-            let handles = self.handles.lock();
-            let Some(statement) = handles.statements.get(&id) else {
-                return Err(Status::not_found("prepared statement was closed during binding"));
-            };
-            statement.memory.new_empty()
-        };
-        let schema = batch.schema();
-        let bytes = batch.get_array_memory_size() + schema.fields().size();
-        memory.try_grow(bytes).map_err(|error| sql_error(&error))?;
-        // reason: a batch holds one column for each field of its schema.
-        let pairs = batch.columns().iter().zip(schema.fields());
-        let parameters = pairs
-            .map(|(column, field)| {
-                ScalarValue::try_from_array(column, 0).map(|value| {
-                    ScalarAndMetadata::new(value, Some(FieldMetadata::from(field.as_ref())))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| sql_error(&error))?;
-        let mut handles = self.handles.lock();
-        let Some(target) = handles.statements.get_mut(&id) else {
+    fn bind(&self, id: u64, binding: (Bytes, usize)) -> Result<(), Status> {
+        let (parameters, bytes) = binding;
+        let memory = self.reserve(bytes)?;
+        let mut statements = self.statements.lock();
+        let Some(target) = statements.get_mut(&id) else {
             return Err(Status::not_found("prepared statement was closed during binding"));
         };
-        target.parameters = parameters;
-        target.parameters_memory = memory;
+        target.binding = Some((parameters, memory));
         Ok(())
     }
 }
 
 impl Server {
-    /// Each statement this server holds has its own pool of `bytes`, from planning until its
-    /// reader has its last message, and at most `SLOTS` are held at once. With `metrics`, it
+    /// Planning and fetching share `SLOTS` pools of `bytes` each. Planning releases its pool
+    /// when the call returns and fetching when the stream ends. With `metrics`, the server
     /// times each statement and call.
     pub fn new(head: Arc<Head>, bytes: usize, metrics: Option<Metrics>) -> Self {
         Self {
@@ -284,13 +268,25 @@ impl Server {
             metrics,
             ipc_options: IpcWriteOptions::default(),
             bytes,
-            slots: Arc::default(),
+            slots: Arc::new(Semaphore::new(SLOTS)),
             #[expect(
                 clippy::disallowed_types,
                 reason = "the count that the `sequence` field declares"
             )]
             sequence: AtomicU64::new(0),
         }
+    }
+
+    async fn place<T: prost::Message>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<OwnedSemaphorePermit, Status> {
+        if let Ok(place) = Arc::clone(&self.slots).try_acquire_owned() {
+            return Ok(place);
+        }
+        let _input_guard =
+            connection(request)?.input(request.get_ref().encoded_len().max(CODEC_BYTES))?;
+        Ok(Arc::clone(&self.slots).acquire_owned().await.expect("the server keeps its places open"))
     }
 
     /// One observation of `operation`'s histogram, from now to the timer's drop, where the server
@@ -310,16 +306,19 @@ impl Server {
     async fn create_statement(
         &self,
         connection: &Connection,
-        body: &[u8],
-        at: Option<&BlockId<Block>>,
+        request: &Request<Action>,
     ) -> Result<Vec<u8>, Status> {
-        let Command::ActionCreatePreparedStatementRequest(statement) = command(body)? else {
+        let at = at(request.metadata())?;
+        let _place_guard = self.place(request).await?;
+        let Command::ActionCreatePreparedStatementRequest(statement) =
+            command(&request.get_ref().body)?
+        else {
             return Err(Status::invalid_argument("expected CreatePreparedStatement request"));
         };
         read_only(statement.transaction_id.as_ref())?;
-        let _slot_guard = self.slots.claim(self.bytes)?;
+        let declared = self.declared(at.as_ref())?;
         let schemas = self
-            .session(at)?
+            .session(&declared, at.as_ref())?
             .schemas(&statement.query, None)
             .await
             .map_err(|error| sql_error(&error))?;
@@ -350,10 +349,13 @@ impl Server {
     }
 
     /// A session with its own pool.
-    fn session(&self, at: Option<&BlockId<Block>>) -> Result<Session, Status> {
-        let declared = self.declared(at)?;
+    fn session(
+        &self,
+        declared: &Arc<Declaration>,
+        at: Option<&BlockId<Block>>,
+    ) -> Result<Session, Status> {
         self.head
-            .served(&declared, Arc::new(Pool::new(self.bytes)))
+            .served(declared, Arc::new(Pool::new(self.bytes)))
             .map(|session| session.with_flight_options(at))
             .map_err(|error| sql_error(&error))
     }
@@ -361,31 +363,28 @@ impl Server {
     async fn execute(
         &self,
         query: Query,
-        at: Option<&BlockId<Block>>,
+        declared: &Arc<Declaration>,
     ) -> Result<(SendableRecordBatchStream, Option<Arc<Flight>>), Status> {
         match query {
-            Either::Left((sql, parameters, memory)) => {
-                let statement = self.timer(|metrics| &metrics.statement);
-                let session = self.session(at)?;
+            Either::Left((sql, parameters, _memory)) => {
+                let at = BlockId::Hash(declared.tables.head.hash());
+                let session = self.session(declared, Some(&at))?;
                 let slot = session.flight();
-                let batches =
-                    session.stream(&sql, parameters).await.map_err(|error| sql_error(&error))?;
-                let batches = RecordBatchStreamAdapter::new(
-                    batches.schema(),
-                    table::holding(batches, (statement, memory)),
-                );
-                Ok((Box::pin(batches), slot))
+                let batches = session
+                    .stream(&sql, values(parameters)?)
+                    .await
+                    .map_err(|error| sql_error(&error))?;
+                Ok((batches, slot))
             }
-            Either::Right(command) => Ok((self.discovery(command, at).await?, None)),
+            Either::Right(command) => Ok((Self::discovery(command, declared).await?, None)),
         }
     }
 
     async fn discovery(
-        &self,
         command: Command,
-        at: Option<&BlockId<Block>>,
+        declared: &Declaration,
     ) -> Result<SendableRecordBatchStream, Status> {
-        let (batch, declared) = {
+        let batch = {
             #[expect(
                 clippy::wildcard_enum_match_arm,
                 reason = "this match consumes an upstream enum"
@@ -394,7 +393,7 @@ impl Server {
                 Command::CommandGetTableTypes(command) => {
                     let mut builder = command.into_builder();
                     builder.append("VIEW");
-                    (builder.build(), self.declared(at)?)
+                    builder.build()
                 }
                 Command::CommandGetSqlInfo(command) => {
                     let mut builder = SqlInfoDataBuilder::new();
@@ -416,21 +415,16 @@ impl Server {
                     builder.append(SqlInfo::FlightSqlServerBulkIngestion, false);
                     let data =
                         builder.build().map_err(|error| Status::internal(format!("{error}")))?;
-                    (command.into_builder(&data).build(), self.declared(at)?)
+                    command.into_builder(&data).build()
                 }
-                Command::CommandGetXdbcTypeInfo(command) => {
-                    (type_info(command.data_type), self.declared(at)?)
-                }
+                Command::CommandGetXdbcTypeInfo(command) => type_info(command.data_type),
                 Command::CommandGetImportedKeys(_)
                 | Command::CommandGetExportedKeys(_)
-                | Command::CommandGetCrossReference(_) => (Ok(references()), self.declared(at)?),
+                | Command::CommandGetCrossReference(_) => Ok(references()),
                 listing @ (Command::CommandGetCatalogs(_)
                 | Command::CommandGetPrimaryKeys(_)
                 | Command::CommandGetDbSchemas(_)
-                | Command::CommandGetTables(_)) => {
-                    let declared = self.declared(at)?;
-                    (catalog(&declared.catalogs, listing).await?, declared)
-                }
+                | Command::CommandGetTables(_)) => catalog(&declared.catalogs, listing).await?,
                 other => return Err(Status::from(Refusal::unanswered(other.type_url()))),
             }
         };
@@ -707,27 +701,86 @@ fn matching(names: Vec<String>, pattern: Option<&str>) -> Result<Vec<String>, St
     Ok(output)
 }
 
-/// A statement's SQL, parameters and their memory reservation, or a discovery command.
-type Query = Either<(String, Vec<ScalarAndMetadata>, Option<MemoryReservation>), Command>;
+/// The SQL and its bound row, or a discovery command.
+type Query = Either<(String, Bytes, Option<Reservation>), Command>;
 
 fn query(request: &Request<FlightDescriptor>) -> Result<Query, Status> {
     let command = descriptor(request.get_ref())?;
-    let statement = {
-        #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-        match command {
-            Command::CommandStatementQuery(statement) => {
-                read_only(statement.transaction_id.as_ref())?;
-                (statement.query, Vec::new(), None)
-            }
-            Command::CommandPreparedStatementQuery(statement) => {
-                let (sql, parameters, memory) =
-                    connection(request)?.statement(&statement.prepared_statement_handle)?;
-                (sql, parameters, Some(memory))
-            }
-            other => return Ok(Either::Right(other)),
+    if let Command::CommandPreparedStatementQuery(statement) = command {
+        let (sql, row, memory) =
+            connection(request)?.statement(&statement.prepared_statement_handle)?;
+        return Ok(Either::Left((sql, row, Some(memory))));
+    }
+    statement(command, Bytes::new())
+}
+
+fn statement(command: Command, row: Bytes) -> Result<Query, Status> {
+    if let Command::CommandStatementQuery(statement) = command {
+        read_only(statement.transaction_id.as_ref())?;
+        return Ok(Either::Left((statement.query, row, None)));
+    }
+    if !row.is_empty() {
+        return Err(Status::invalid_argument("expected a result ticket"));
+    }
+    Ok(Either::Right(command))
+}
+
+/// A length-prefixed block hash followed by a delimited command and its optional bound row.
+fn ticket(declared: &Declaration, query: &Query, command: &Bytes) -> Result<Ticket, Status> {
+    let hash = declared.tables.head.hash();
+    let (command, row) = match query {
+        Either::Left((sql, row, Some(_))) => {
+            let request = CommandStatementQuery { query: sql.clone(), transaction_id: None };
+            (Bytes::from(request.as_any().encode_to_vec()), row.as_ref())
         }
+        Either::Left((_, _, None)) | Either::Right(_) => (command.clone(), [].as_slice()),
     };
-    Ok(Either::Left(statement))
+    let mut bytes = Vec::with_capacity(
+        1 + hash.as_bytes().len()
+            + prost::length_delimiter_len(command.len())
+            + command.len()
+            + row.len(),
+    );
+    bytes.push(
+        u8::try_from(hash.as_bytes().len()).expect("a block hash fits in one byte of length"),
+    );
+    bytes.extend_from_slice(hash.as_bytes());
+    prost::encode_length_delimiter(command.len(), &mut bytes)
+        .expect("a Vec grows to fit its input");
+    bytes.extend_from_slice(&command);
+    bytes.extend_from_slice(row);
+    let result = TicketStatementQuery { statement_handle: Bytes::from(bytes) };
+    let ticket = Ticket::new(result.as_any().encode_to_vec());
+    if ticket.encoded_len() > MAX_MESSAGE_BYTES {
+        return Err(Status::resource_exhausted(format!(
+            "Flight ticket exceeds {MAX_MESSAGE_BYTES} bytes"
+        )));
+    }
+    Ok(ticket)
+}
+
+fn fetch(request: &Ticket) -> Result<(Option<BlockId<Block>>, Query), Status> {
+    let Command::TicketStatementQuery(ticket) = command(&request.ticket)? else {
+        return Err(Status::invalid_argument("expected a result ticket"));
+    };
+    let mut bytes = ticket.statement_handle;
+    let Some((&length, rest)) = bytes.split_first() else {
+        return Err(Status::invalid_argument("expected a result ticket"));
+    };
+    let at = match length {
+        0 => None,
+        32 => {
+            let Some((hash, _)) = rest.split_first_chunk::<32>() else {
+                return Err(Status::invalid_argument("expected a result ticket"));
+            };
+            Some(BlockId::Hash(sp_core::H256::from(*hash)))
+        }
+        _ => return Err(Status::invalid_argument("expected a result ticket")),
+    };
+    bytes.advance(1 + usize::from(length));
+    let any = Any::decode_length_delimited(&mut bytes).map_err(|error| invalid(&error))?;
+    let command = Command::try_from(any).map_err(|error| invalid(&error))?;
+    Ok((at, statement(command, bytes)?))
 }
 
 #[tonic::async_trait]
@@ -746,11 +799,12 @@ impl FlightService for Server {
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.get_flight_info);
-        let connection = connection(&request)?;
         let at = at(request.metadata())?;
+        let _place_guard = self.place(&request).await?;
         let query = query(&request)?;
-        let claim = self.slots.claim(self.bytes)?;
-        let (batches, slot) = Box::pin(self.execute(query, at.as_ref())).await?;
+        let declared = self.declared(at.as_ref())?;
+        let ticket = ticket(&declared, &query, &request.get_ref().cmd)?;
+        let (batches, _) = Box::pin(self.execute(query, &declared)).await?;
         let mut schema = batches.schema().as_ref().clone();
         // reason: the session and discovery attach result status before a stream enters Flight; the
         // FlightInfo states it once, as its application metadata.
@@ -760,17 +814,9 @@ impl FlightService for Server {
             .expect("every query result carries its status in the schema metadata");
         let mut info = FlightInfo::new().with_app_metadata(status);
         info.schema = self.schema_bytes(&schema)?;
-        let messages = encode(batches, self.ipc_options.clone());
-        claim.park(Box::pin(completed(messages, slot)));
-        let id = connection.insert(&self.sequence, |handles| &mut handles.queries, claim)?;
-        let result_ticket = TicketStatementQuery { statement_handle: Bytes::from(id) };
         Ok(Response::new(
             info.with_descriptor(request.into_inner())
-                .with_endpoint(
-                    FlightEndpoint::new().with_ticket(arrow_flight::Ticket::new(
-                        result_ticket.as_any().encode_to_vec(),
-                    )),
-                )
+                .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
                 .with_ordered(true),
         ))
     }
@@ -782,13 +828,14 @@ impl FlightService for Server {
     ) -> Result<Response<SchemaResult>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.get_schema);
         let at = at(request.metadata())?;
+        let _place_guard = self.place(&request).await?;
         let query = query(&request)?;
-        let _slot_guard = self.slots.claim(self.bytes)?;
+        let declared = self.declared(at.as_ref())?;
         let (schema, _owners) = match query {
             Either::Left((sql, parameters, _memory)) => {
                 let result = self
-                    .session(at.as_ref())?
-                    .schema(&sql, parameters)
+                    .session(&declared, at.as_ref())?
+                    .schema(&sql, values(parameters)?)
                     .await
                     .map_err(|error| sql_error(&error))?;
                 (Arc::clone(result.fields()), Some(result))
@@ -796,7 +843,7 @@ impl FlightService for Server {
             Either::Right(command) => {
                 // reason: a described statement has no result yet, so its schema states no status.
                 let mut schema =
-                    self.discovery(command, at.as_ref()).await?.schema().as_ref().clone();
+                    Self::discovery(command, &declared).await?.schema().as_ref().clone();
                 let _ = schema.metadata.remove(status::STATUS);
                 (Arc::new(schema), None)
             }
@@ -806,22 +853,21 @@ impl FlightService for Server {
 
     async fn do_get(
         &self,
-        request: Request<arrow_flight::Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
         let call = self.timer(|metrics| &metrics.do_get);
-        let connection = connection(&request)?;
-        let Command::TicketStatementQuery(ticket) = command(&request.get_ref().ticket)? else {
-            return Err(Status::invalid_argument("expected a result ticket"));
-        };
-        let id = handle(&ticket.statement_handle)?;
-        let held = connection.handles.lock().queries.remove(&id);
-        let Some(claim) = held else {
-            return Err(Status::not_found("unused ticket does not belong to this connection"));
-        };
-        let Some(messages) = claim.resume() else {
-            return Err(Status::from(Refusal::unfetched()));
-        };
-        Ok(Response::new(Box::pin(table::holding(Reading::new(claim, messages), call))))
+        let place = self.place(&request).await?;
+        let (at, query) = fetch(request.get_ref())?;
+        let statement =
+            if query.is_left() { self.timer(|metrics| &metrics.statement) } else { None };
+        let declared = self.declared(at.as_ref())?;
+        let (batches, slot) = Box::pin(self.execute(query, &declared)).await?;
+        representable(batches.schema().fields(), "", session::STATEMENT)?;
+        let messages = encode(batches, self.ipc_options.clone());
+        Ok(Response::new(Box::pin(table::holding(
+            completed(messages, slot),
+            (call, statement, place),
+        ))))
     }
 
     async fn do_put(
@@ -842,23 +888,23 @@ impl FlightService for Server {
             return Err(Status::unimplemented("only prepared parameter binding accepts DoPut"));
         };
         let id = handle(&statement.prepared_statement_handle)?;
-        if !connection.handles.lock().statements.contains_key(&id) {
+        if !connection.statements.lock().contains_key(&id) {
             return Err(Status::not_found("prepared statement does not belong to this connection"));
         }
-        let data = stream::unfold(
-            Parameters { first: Some(first), input, received: 0, decoded: 0, schema: None },
-            next_parameter,
-        );
-        let mut batches = FlightRecordBatchStream::new_from_flight_data(data);
-        let Some(batch) = batches.try_next().await.map_err(parameter_error)? else {
+        let parameters = Parameters::try_new(&first)?;
+        let Some(row) = input.message().await? else {
             return Err(Status::invalid_argument("parameters require one Arrow row"));
         };
-        if batch.num_rows() != 1 || batches.try_next().await.map_err(parameter_error)?.is_some() {
+        let binding = {
+            let batch = parameters.batch(&row)?;
+            binding(first, row, &batch)
+        };
+        if input.message().await?.is_some() {
             return Err(Status::invalid_argument(
                 "parameters require exactly one Arrow row in one batch",
             ));
         }
-        connection.bind(id, &batch)?;
+        connection.bind(id, binding)?;
         let result = DoPutPreparedStatementResult { prepared_statement_handle: None };
         Ok(Response::new(Box::pin(stream::once(async move {
             Ok(PutResult { app_metadata: Bytes::from(result.encode_to_vec()) })
@@ -871,12 +917,10 @@ impl FlightService for Server {
     ) -> Result<Response<Self::DoActionStream>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.do_action);
         let connection = connection(&request)?;
-        let (metadata, _, action) = request.into_parts();
+        let action = request.get_ref();
         // plainstyle-allow(raw-identifier): `type` is the field name of the generated `Action`.
         let body = match action.r#type.as_str() {
-            "CreatePreparedStatement" => Some(
-                self.create_statement(&connection, &action.body, at(&metadata)?.as_ref()).await?,
-            ),
+            "CreatePreparedStatement" => Some(self.create_statement(&connection, &request).await?),
             "ClosePreparedStatement" => {
                 let Command::ActionClosePreparedStatementRequest(statement) =
                     command(&action.body)?
@@ -886,19 +930,23 @@ impl FlightService for Server {
                     ));
                 };
                 let id = handle(&statement.prepared_statement_handle)?;
-                let mut handles = connection.handles.lock();
-                let Some(_statement_guard) = handles.statements.remove(&id) else {
+                let mut statements = connection.statements.lock();
+                let Some(_statement_guard) = statements.remove(&id) else {
                     return Err(Status::not_found(
                         "prepared statement does not belong to this connection",
                     ));
                 };
-                if handles.statements.is_empty() {
+                if statements.is_empty() {
                     // reason: BTreeMap keeps an empty root; free it before its last charge.
-                    handles.statements = BTreeMap::new();
+                    *statements = BTreeMap::new();
                 }
                 None
             }
-            "CancelFlightInfo" => Some(cancel_tickets(&connection, action.body)?),
+            "CancelFlightInfo" => {
+                let _ = CancelFlightInfoRequest::decode(action.body.clone())
+                    .map_err(|error| invalid(&error))?;
+                Some(CancelFlightInfoResult::new(CancelStatus::NotCancellable).encode_to_vec())
+            }
             _ => return Err(Status::unimplemented("unsupported Flight action")),
         };
         Ok(Response::new(Box::pin(stream::iter(
@@ -915,10 +963,7 @@ impl FlightService for Server {
             [
                 ("CreatePreparedStatement", "Prepare one read-only SQL statement"),
                 ("ClosePreparedStatement", "Drop a prepared statement"),
-                (
-                    "CancelFlightInfo",
-                    "Drop unused result tickets; cancel DoGet by dropping its stream",
-                ),
+                ("CancelFlightInfo", "Tickets keep no result. Cancel DoGet by dropping its stream"),
             ]
             .into_iter()
             .map(|(name, description)| {
@@ -960,33 +1005,6 @@ impl FlightService for Server {
     }
 }
 
-/// The `CancelFlightInfo` action: drops the unused tickets that the request `body` names.
-fn cancel_tickets(connection: &Connection, body: Bytes) -> Result<Vec<u8>, Status> {
-    let cancel = CancelFlightInfoRequest::decode(body)
-        .map_err(|error| Status::invalid_argument(format!("{error}")))?;
-    let Some(info) = cancel.info else {
-        return Err(Status::invalid_argument("cancellation requires FlightInfo"));
-    };
-    let mut ids = Vec::new();
-    for endpoint in info.endpoint {
-        let Some(ticket) = endpoint.ticket else {
-            return Err(Status::invalid_argument("cancellation endpoint has no ticket"));
-        };
-        let Command::TicketStatementQuery(ticket) = command(&ticket.ticket)? else {
-            return Err(Status::invalid_argument("expected a result ticket"));
-        };
-        ids.push(handle(&ticket.statement_handle)?);
-    }
-    let mut handles = connection.handles.lock();
-    if ids.is_empty() || !ids.iter().all(|id| handles.queries.contains_key(id)) {
-        return Err(Status::not_found("unused ticket does not belong to this connection"));
-    }
-    for id in ids {
-        let _ = handles.queries.remove(&id);
-    }
-    Ok(CancelFlightInfoResult::new(CancelStatus::Cancelled).encode_to_vec())
-}
-
 fn connection<T>(request: &Request<T>) -> Result<Arc<Connection>, Status> {
     let Some(connection) = request.extensions().get::<Arc<Connection>>() else {
         return Err(Status::internal("Flight transport did not attach its connection"));
@@ -1011,9 +1029,9 @@ fn read_only<T>(transaction: Option<&T>) -> Result<(), Status> {
     }
 }
 
-fn command(bytes: &[u8]) -> Result<Command, Status> {
-    let any = Any::decode(bytes).map_err(|error| Status::invalid_argument(format!("{error}")))?;
-    Command::try_from(any).map_err(|error| Status::invalid_argument(format!("{error}")))
+fn command(bytes: &Bytes) -> Result<Command, Status> {
+    let any = Any::decode(bytes.clone()).map_err(|error| invalid(&error))?;
+    Command::try_from(any).map_err(|error| invalid(&error))
 }
 
 fn handle(bytes: &[u8]) -> Result<u64, Status> {
@@ -1023,36 +1041,78 @@ fn handle(bytes: &[u8]) -> Result<u64, Status> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-/// The decoding state of a parameter stream: its first message, already read, then the rest.
-struct Parameters {
-    first: Option<FlightData>,
-    input: Streaming<FlightData>,
-    received: usize,
-    decoded: usize,
-    schema: Option<arrow::datatypes::Schema>,
+/// The checked schema message of an upload or a ticket, waiting for its row.
+struct Parameters<'data> {
+    schema: arrow::ipc::Schema<'data>,
+    wire: usize,
 }
 
-/// The next checked message of a parameter stream, and the state after it.
-async fn next_parameter(
-    mut state: Parameters,
-) -> Option<(Result<FlightData, FlightError>, Parameters)> {
-    let data = match state.first.take() {
-        Some(first) => first,
-        None => match state.input.next().await? {
-            Ok(data) => data,
-            Err(status) => return Some((Err(FlightError::from(status)), state)),
-        },
-    };
-    state.received = state.received.saturating_add(data.encoded_len());
-    if state.received > MAX_MESSAGE_BYTES {
-        let status = Status::resource_exhausted(format!(
-            "prepared parameters exceed {MAX_MESSAGE_BYTES} wire bytes"
-        ));
-        return Some((Err(FlightError::from(status)), state));
+impl<'data> Parameters<'data> {
+    fn try_new(first: &'data FlightData) -> Result<Self, Status> {
+        let wire = Self::wire(first, 0)?;
+        let schema = parameter_data(first, &mut 0, None)?
+            .expect("the first parameter message carries a schema");
+        Ok(Self { schema, wire })
     }
-    let checked = parameter_data(&data, &mut state.decoded, &mut state.schema)
-        .and_then(|()| parameter_budget(state.received, state.decoded));
-    Some((checked.map(|()| data).map_err(FlightError::from), state))
+
+    fn wire(data: &FlightData, received: usize) -> Result<usize, Status> {
+        let wire = received + data.encoded_len();
+        if wire > MAX_MESSAGE_BYTES {
+            return Err(Status::resource_exhausted(format!(
+                "prepared parameters exceed {MAX_MESSAGE_BYTES} wire bytes"
+            )));
+        }
+        Ok(wire)
+    }
+
+    fn batch(self, row: &FlightData) -> Result<RecordBatch, Status> {
+        let wire = Self::wire(row, self.wire)?;
+        let schema = arrow::ipc::convert::fb_to_schema(self.schema);
+        let mut decoded = 0;
+        let _ = parameter_data(row, &mut decoded, Some(&schema))?;
+        parameter_budget(wire, decoded)?;
+        let dictionaries = HashMap::with_hasher(schema.metadata().hasher().clone());
+        arrow_flight::utils::flight_data_to_arrow_batch(row, Arc::new(schema), &dictionaries)
+            .map_err(|error| invalid(&error))
+    }
+}
+
+/// Only the IPC messages belong to the binding. The descriptor names the connection's handle.
+fn binding(mut schema: FlightData, mut row: FlightData, batch: &RecordBatch) -> (Bytes, usize) {
+    schema.flight_descriptor = None;
+    schema.app_metadata = Bytes::new();
+    row.flight_descriptor = None;
+    row.app_metadata = Bytes::new();
+    let mut bytes = schema.encode_length_delimited_to_vec();
+    row.encode_length_delimited(&mut bytes).expect("a Vec grows to fit its input");
+    let held = bytes.capacity() + batch.get_array_memory_size() + batch.schema().fields().size();
+    (Bytes::from(bytes), held)
+}
+
+fn values(mut bytes: Bytes) -> Result<Vec<ScalarAndMetadata>, Status> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let first = FlightData::decode_length_delimited(&mut bytes).map_err(|error| invalid(&error))?;
+    let parameters = Parameters::try_new(&first)?;
+    let row = FlightData::decode_length_delimited(&mut bytes).map_err(|error| invalid(&error))?;
+    if !bytes.is_empty() {
+        return Err(Status::invalid_argument(
+            "parameters require exactly one Arrow row in one batch",
+        ));
+    }
+    let batch = parameters.batch(&row)?;
+    let schema = batch.schema();
+    // reason: a batch holds one column for each field of its schema.
+    let pairs = batch.columns().iter().zip(schema.fields());
+    pairs
+        .map(|(column, field)| {
+            ScalarValue::try_from_array(column, 0).map(|value| {
+                ScalarAndMetadata::new(value, Some(FieldMetadata::from(field.as_ref())))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| sql_error(&error))
 }
 
 /// Each column in the uploaded row needs a type, so an ordinal cannot be skipped.
@@ -1149,11 +1209,11 @@ fn flat(field: &arrow::ipc::Field<'_>) -> bool {
         }
 }
 
-fn parameter_data(
-    data: &FlightData,
+fn parameter_data<'data>(
+    data: &'data FlightData,
     decoded: &mut usize,
-    schema: &mut Option<arrow::datatypes::Schema>,
-) -> Result<(), Status> {
+    schema: Option<&arrow::datatypes::Schema>,
+) -> Result<Option<arrow::ipc::Schema<'data>>, Status> {
     let options = VerifierOptions {
         max_apparent_size: MAX_MESSAGE_BYTES,
         // reason: flatbuffers VerifierOptions: only the size bound differs from the upstream defaults.
@@ -1162,7 +1222,11 @@ fn parameter_data(
     let message = arrow::ipc::root_as_message_with_opts(&options, &data.data_header)
         .map_err(|error| invalid(&error))?;
     if let Some(received) = message.header_as_schema() {
-        return parameter_schema(&received, schema);
+        parameter_schema(&received)?;
+        if schema.is_some() {
+            return Err(Status::invalid_argument("parameters carry one schema"));
+        }
+        return Ok(Some(received));
     }
     let Some(batch) = message.header_as_record_batch() else {
         return Err(Status::invalid_argument("parameters carry one schema and record batches"));
@@ -1176,7 +1240,7 @@ fn parameter_data(
     if batch.variadicBufferCounts().is_some_and(|counts| !counts.is_empty()) {
         return Err(Status::invalid_argument("flat parameters have no variadic buffers"));
     }
-    let Some(schema) = schema.as_ref() else {
+    let Some(schema) = schema else {
         return Err(Status::invalid_argument("parameters require a schema before their row"));
     };
     let Some(nodes) = batch.nodes() else {
@@ -1201,15 +1265,12 @@ fn parameter_data(
             )));
         }
     }
-    check_nodes(schema, &nodes, &buffers)
+    check_nodes(schema, &nodes, &buffers)?;
+    Ok(None)
 }
 
-/// Accepts the schema message of a parameter stream when it is the first, flat and in the host's
-/// byte order, and keeps it in `schema`.
-fn parameter_schema(
-    received: &arrow::ipc::Schema<'_>,
-    schema: &mut Option<arrow::datatypes::Schema>,
-) -> Result<(), Status> {
+/// Accepts flat fields in the host's byte order before the client sends its row.
+fn parameter_schema(received: &arrow::ipc::Schema<'_>) -> Result<(), Status> {
     // reason: the Flight decoder reads buffers in the host's byte order whatever the schema
     // states, so a schema in the other order would bind other numbers.
     if !received.endianness().equals_to_target_endianness() {
@@ -1233,10 +1294,6 @@ fn parameter_schema(
             field.type_type()
         )));
     }
-    if schema.is_some() {
-        return Err(Status::invalid_argument("parameters carry one schema"));
-    }
-    *schema = Some(arrow::ipc::convert::fb_to_schema(*received));
     Ok(())
 }
 
@@ -1281,16 +1338,6 @@ fn check_nodes(
         return Err(Status::invalid_argument("parameter batch has extra buffers"));
     }
     Ok(())
-}
-
-fn parameter_error(error: FlightError) -> Status {
-    {
-        #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-        match error {
-            FlightError::Tonic(status) => *status,
-            other => Status::invalid_argument(format!("{other}")),
-        }
-    }
 }
 
 /// The status of a statement's failure.

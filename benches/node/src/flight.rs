@@ -47,7 +47,7 @@ fn serve<F: FnOnce(&Runtime, Channel)>(store: Arc<Store>, run: F) {
         server,
         Duration::from_secs(10),
         Duration::from_secs(3600),
-        FLIGHT_BYTES / shukuzo_sql::flight::MAX_CONNECTIONS,
+        FLIGHT_BYTES,
     ));
     let channel = runtime.block_on(Channel::from_shared(uri).unwrap().connect()).unwrap();
     run(&runtime, channel);

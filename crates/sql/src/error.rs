@@ -8,7 +8,7 @@ use shukuzo_kernel::limits::Depth;
 use shukuzo_store::{ErrorKind, StoreError};
 use tonic::{Code, Status};
 
-use crate::{flight, session};
+use crate::session;
 
 #[cfg(test)]
 mod tests;
@@ -229,37 +229,6 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    /// A statement past the slots, each of whose `bytes` pools is at work or being read.
-    pub(crate) fn full(bytes: usize) -> Self {
-        Self::new(
-            Code::ResourceExhausted,
-            format!(
-                "this statement: {} statements are at work or being read, the most this node holds at once, each with {bytes} bytes. Send it again when one has ended.",
-                flight::SLOTS
-            ),
-        )
-    }
-
-    /// A result whose slot went to another statement before its reader fetched it.
-    pub(crate) fn unfetched() -> Self {
-        Self::new(
-            Code::Aborted,
-            String::from(
-                "this result was planned and not fetched, and its place went to another statement; send the statement again.",
-            ),
-        )
-    }
-
-    /// A result whose slot went to another statement while its reader did not read it.
-    pub(crate) fn unread() -> Self {
-        Self::new(
-            Code::Aborted,
-            String::from(
-                "this result was being fetched and not read further, and its place went to another statement; send the statement again.",
-            ),
-        )
-    }
-
     /// A request header `name` the node does not read.
     pub(crate) fn header(name: &str) -> Self {
         Self::new(

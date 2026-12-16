@@ -59,8 +59,6 @@ const ENTROPY_BYTES: usize = 32;
 const QUERY_BYTES: usize = 64 << 20;
 /// The pools of the statements the Flight server holds at once, each of `QUERY_BYTES`.
 const FLIGHT_BYTES: usize = shukuzo_sql::flight::SLOTS * QUERY_BYTES;
-/// Prepared statements share this declared connection allowance.
-const PREPARED_BYTES: usize = FLIGHT_BYTES / shukuzo_sql::flight::MAX_CONNECTIONS;
 const CONNECTION_AGE: Duration = Duration::from_secs(3600);
 
 /// Reasons a command fails.
@@ -669,7 +667,12 @@ async fn serve(
     // reason: an address in use fails before the long open; each socket listens only once its
     // server starts, so connections during the open are refused at once.
     let flight = bind("Flight SQL", "--flight-port", run.rpc, run.ports.flight)?;
-    let listeners = service::reserve(&config, startup.rpc_clock, startup.filter_seed)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the binary owns the choice of workers for the CPUs the process may use"
+    )]
+    let cpus = std::thread::available_parallelism()?;
+    let listeners = service::reserve(&config, startup.rpc_clock, startup.filter_seed, cpus)
         .map_err(CommandError::Listen)?;
     let (retention, store_randomness, hasher) = (run.pruning, startup.randomness, startup.hasher);
     let show_data = tracing::enabled!(target: "shukuzo::store", tracing::Level::INFO);
@@ -716,6 +719,7 @@ async fn serve(
     let server = flight_server(&configured, &store, &partial)?;
     let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
     let listening = addresses(&flight)?;
+    let width = listeners.width();
     let service::Started { task_manager, network, rpc, shutdown } =
         match service::start(listeners, configured, partial, &startup.started) {
             Ok(started) => started,
@@ -725,7 +729,7 @@ async fn serve(
                 return Err(CommandError::from(error));
             }
         };
-    if let Err(error) = spawn_flight(&task_manager, &store, flight, server) {
+    if let Err(error) = spawn_flight(&task_manager, &store, flight, server, width) {
         // reason: a failed start's report precedes the end of the tasks it started.
         *tasks = Some(task_manager);
         return Err(error);
@@ -757,6 +761,7 @@ fn spawn_flight(
     store: &Arc<Store>,
     sockets: Vec<listener::Socket>,
     server: Server,
+    width: core::num::NonZero<usize>,
 ) -> Result<(), CommandError> {
     let mut listening = Vec::with_capacity(sockets.len());
     for socket in sockets {
@@ -765,7 +770,7 @@ fn spawn_flight(
     // reason: dropping a runtime in the start's async context panics in Tokio, so nothing
     // fallible follows its build and only `Sql` drops it.
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(width.get())
         .thread_name("shukuzo-sql")
         .thread_stack_size(shukuzo_sql::flight::PLANNING_STACK_BYTES)
         .enable_all()
@@ -785,7 +790,7 @@ fn spawn_flight(
                 server,
                 shukuzo_node::sockets::FIRST_REQUEST,
                 CONNECTION_AGE,
-                PREPARED_BYTES,
+                FLIGHT_BYTES,
             )
             .await
             .map_err(CommandError::ServeFlight)?;

@@ -951,7 +951,7 @@ async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
     let mut config = crate::rpc::server::tests::configuration();
     let endpoint = crate::rpc::server::tests::endpoint(&config, "127.0.0.1:0".parse().unwrap());
     config.addr = Some(vec![endpoint; LISTENERS]);
-    let bound = crate::rpc::server::bind(&config).unwrap();
+    let bound = crate::rpc::server::bind(&config, core::num::NonZero::<usize>::MIN).unwrap();
     let root = Arc::clone(bound.input());
     #[expect(clippy::disallowed_types, reason = "the listener callbacks count entries and answers")]
     let (entered, completed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));

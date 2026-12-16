@@ -322,6 +322,25 @@ fn acting<T: TypeInfo + 'static>(spec: u32) -> Vec<u8> {
     shukuzo_test_support::runtime::metadata_code(spec, 1, metadata.into())
 }
 
+#[test]
+fn plain_arms_share_one_run() {
+    let input = Input {
+        first: 0,
+        codes: [acting::<u32>(1), acting::<u64>(2)],
+        substitutes: serde_json::json!({}),
+    };
+    let (_directory, store, _) =
+        tests::coded(input, |number| usize::from(number >= 8), &[], |_| None, 16, None, 1024);
+    let view = store.read_view();
+    for kind in [declared::Kind::Call, declared::Kind::Event] {
+        let rows = view.declarations(kind, "Generated", "Kept", 8, &mut Charge::default()).unwrap();
+        assert!(matches!(
+            rows.as_slice(),
+            [(0, declared::Held::Typed { declared: Some(_), retained: _ })]
+        ));
+    }
+}
+
 /// A call, an event and the extrinsic envelope are names of their own kind: each has a row
 /// where its members change and none where only a call nested in them does, so the call that
 /// takes any call and the envelope that carries one keep their first row.
@@ -1307,9 +1326,15 @@ fn admission_keeps_ambiguous_names_as_unread() {
         .unwrap();
     let [(0, declared::Held::Unread(reason))] = failed.as_slice() else { panic!("{failed:?}") };
     assert!(reason.to_string().contains("repeats a field name"), "{reason}");
+    assert!(matches!(
+        good.outer(OuterEnum::Event),
+        Err(StoreError::InvalidValue(shukuzo_core::decode::DecodeError::MissingDeclaration {
+            path: _
+        }))
+    ));
+    assert!(matches!(storage.outer(OuterEnum::Event),
+        Err(StoreError::UnreadDeclaration(cause)) if cause.as_ref() == reason.as_ref()));
     for bound in [&good, &storage] {
-        assert!(matches!(bound.outer(OuterEnum::Event),
-            Err(StoreError::UnreadDeclaration(cause)) if cause.as_ref() == reason.as_ref()));
         assert!(matches!(
             bound.outer(OuterEnum::Call),
             Err(StoreError::InvalidValue(shukuzo_core::decode::DecodeError::MissingDeclaration {

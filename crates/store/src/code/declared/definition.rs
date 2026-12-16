@@ -202,8 +202,6 @@ impl Definition {
                 references.extend(&entry.definitions);
             }
             Self::Call(wire) | Self::Event(wire) | Self::Error(wire) => {
-                references.calls = matches!(self, Self::Call(_));
-                references.events = matches!(self, Self::Event(_));
                 references.extend(wire.root.fields.iter().map(|(_, field)| field));
                 references.extend(&wire.definitions);
             }

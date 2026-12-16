@@ -363,11 +363,7 @@ async fn flight_sql() {
     let mut other = crate::flight::client(&uri, &task).await;
     let other_info =
         task.wait("the Flight query executes", other.execute(sql.into(), None)).await.unwrap();
-    let error = task
-        .wait("the Flight result stream opens", other.inner_mut().do_get(ticket(&info)))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::NotFound);
+    assert_eq!(rows(&mut other, info.clone(), &task).await, expected);
     assert_eq!(rows(&mut other, other_info, &task).await, expected);
 
     let mut own_prepared = prepare(&mut client, sql.into(), &task).await.unwrap();
@@ -399,15 +395,8 @@ async fn flight_sql() {
     let local: serde_json::Value =
         serde_json::from_str(&expected_schema.metadata()["shukuzo.status"]).unwrap();
     assert_eq!(stated, local);
-    let used = ticket(&info);
+    assert_eq!(rows(&mut client, info.clone(), &task).await, expected);
     assert_eq!(rows(&mut client, info, &task).await, expected);
-    assert!(
-        task.wait("the Flight result stream opens", client.do_get(used))
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("unused ticket")
-    );
 
     let request = CommandStatementQuery { query: sql.into(), transaction_id: None };
     let schema = task
@@ -584,13 +573,12 @@ async fn flight_sql() {
         .wait("the Flight query executes", client.execute("SELECT 9 AS value".into(), None))
         .await
         .unwrap();
-    let discarded = ticket(&info);
     let mut response = task
         .wait(
             "the Flight action response starts",
             client.do_action(Action::new(
                 "CancelFlightInfo",
-                CancelFlightInfoRequest::new(info).encode_to_vec(),
+                CancelFlightInfoRequest::new(info.clone()).encode_to_vec(),
             )),
         )
         .await
@@ -599,12 +587,11 @@ async fn flight_sql() {
         task.wait("the Flight response message", response.message()).await.unwrap().unwrap();
     assert_eq!(
         CancelFlightInfoResult::decode(result.body).unwrap().status,
-        CancelStatus::Cancelled as i32
+        CancelStatus::NotCancellable as i32
     );
     assert!(task.wait("the Flight response message", response.message()).await.unwrap().is_none());
     drop(response);
-    let _ =
-        task.wait("the Flight result stream opens", client.do_get(discarded)).await.unwrap_err();
+    assert_eq!(rows(&mut client, info, &task).await[0].num_rows(), 1);
     released(&store, 4, &task).await;
 
     let sql = "SELECT block FROM blocks WHERE block >= 100";
@@ -615,8 +602,10 @@ async fn flight_sql() {
     drop(client);
     released(&store, 4, &task).await;
     let mut fresh = crate::flight::client(&uri, &task).await;
-    let _ =
-        task.wait("the Flight result stream opens", fresh.do_get(ticket(&info))).await.unwrap_err();
+    assert_eq!(
+        rows(&mut fresh, info, &task).await.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        2
+    );
     let info = task
         .wait("the Flight query executes", fresh.execute("SELECT 11 AS value".into(), None))
         .await
@@ -669,10 +658,8 @@ async fn connection_ended<Probe: AsyncFnMut() -> Result<(), FlightError>>(
     .await
 }
 
-/// The maximum connection age ends a connection holding an unused ticket, so the ticket is gone
-/// although it has not expired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_connection_age_ends_a_connection_and_its_tickets() {
+async fn flight_tickets_outlive_the_connection_but_prepared_handles_do_not() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = restored(directory.path());
     let (uri, task) = start(store, 64 << 20, Duration::from_millis(500)).await;
@@ -693,12 +680,11 @@ async fn flight_connection_age_ends_a_connection_and_its_tickets() {
     .await;
     assert!(
         ended.contains(TRANSPORT)
-            || ended.contains("prepared statement does not belong to this connection")
-            || ended.contains("unused ticket does not belong to this connection"),
+            || ended.contains("prepared statement does not belong to this connection"),
         "{ended}"
     );
-    let result = task.wait("the Flight result stream opens", client.do_get(ticket(&info))).await;
-    assert!(result.is_err(), "maximum connection age must end the connection that held the ticket");
+    let mut fresh = crate::flight::client(&uri, &task).await;
+    assert_eq!(rows(&mut fresh, info, &task).await[0].num_rows(), 1);
     drop(client);
     task.abort();
     assert!(task.stopped().await.unwrap_err().is_cancelled());
@@ -1000,36 +986,27 @@ async fn flight_selects_authenticated_heads() {
     assert!(task.stopped().await.unwrap_err().is_cancelled());
 }
 
-/// Past every slot, a new statement takes the oldest unused ticket's: fetching that ticket says
-/// so through the transport, and every newer ticket still answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_new_statements_take_the_oldest_unused_ticket() {
+async fn flight_reads_a_client_ticket_twice() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = restored(directory.path());
     let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
     let mut client = client(&uri, &task).await;
-    let mut tickets = Vec::with_capacity(shukuzo_sql::flight::SLOTS + 1);
-    for _ in 0..=shukuzo_sql::flight::SLOTS {
-        tickets.push(
-            task.wait("the Flight query executes", client.execute("SELECT 1".into(), None))
-                .await
-                .unwrap(),
-        );
-    }
-    let refused = task
-        .wait("the Flight result stream opens", client.do_get(ticket(&tickets[0])))
-        .await
-        .unwrap_err();
-    let FlightError::Tonic(status) = refused else {
-        panic!("the refusal keeps its Flight status: {refused}")
+    let command = CommandStatementQuery {
+        query: "SELECT max(block) FROM blocks WHERE block >= 100".into(),
+        transaction_id: None,
     };
-    assert_eq!(status.code(), Code::Aborted);
-    assert_eq!(
-        status.message(),
-        "this result was planned and not fetched, and its place went to another statement; send the statement again."
-    );
-    for info in tickets.drain(1..) {
-        assert_eq!(rows(&mut client, info, &task).await.len(), 1);
+    let mut handle = vec![0];
+    Message::encode_length_delimited(&command.as_any(), &mut handle).unwrap();
+    let ticket = TicketStatementQuery { statement_handle: handle.into() };
+    let ticket = Ticket::new(ticket.as_any().encode_to_vec());
+    for _ in 0..2 {
+        let batches = task
+            .wait("the Flight result stream ends", async {
+                client.do_get(ticket.clone()).await.unwrap().try_collect::<Vec<_>>().await.unwrap()
+            })
+            .await;
+        assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().values(), &[100]);
     }
     drop(client);
     task.abort();
@@ -1346,81 +1323,31 @@ fn connected<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
 }
 
 #[tokio::test]
-async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
+async fn flight_cancellation_leaves_tickets_usable() {
     tokio::time::timeout(wait::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, _) = store(directory.path());
         let server = Server::new(Arc::new(Head::new(store)), 4 << 20, None);
         let owner = Arc::new(Connection::new(16 << 20));
         let other = Arc::new(Connection::new(16 << 20));
-        let describe = |query| {
-            FlightDescriptor::new_cmd(
-                CommandStatementQuery { query, transaction_id: None }.as_any().encode_to_vec(),
-            )
-        };
-        let owned = server
-            .get_flight_info(connected(describe("SELECT 7 AS value".into()), &owner))
-            .await
-            .unwrap()
-            .into_inner();
-        let foreign = server
-            .get_flight_info(connected(describe("SELECT 9 AS value".into()), &other))
-            .await
-            .unwrap()
-            .into_inner();
-        let mut empty = owned.clone();
-        empty.endpoint.clear();
-        let mut missing = owned.clone();
-        missing.endpoint[0].ticket = None;
-        let mut malformed = owned.clone();
-        malformed.endpoint[0].ticket = Some(Ticket::new(vec![0xFF]));
-        let mut wrong_command = owned.clone();
-        wrong_command.endpoint[0].ticket = Some(Ticket::new(
-            CommandStatementQuery { query: "SELECT 1".into(), transaction_id: None }
-                .as_any()
-                .encode_to_vec(),
-        ));
-        let mut short = owned.clone();
-        short.endpoint[0].ticket = Some(Ticket::new(
-            TicketStatementQuery { statement_handle: vec![0].into() }.as_any().encode_to_vec(),
-        ));
-        let mut unknown = owned.clone();
-        unknown.endpoint[0].ticket = Some(Ticket::new(
-            TicketStatementQuery { statement_handle: u64::MAX.to_be_bytes().to_vec().into() }
-                .as_any()
-                .encode_to_vec(),
-        ));
-        let mixed = |second: &FlightInfo| {
-            let mut info = owned.clone();
-            info.endpoint.extend(second.endpoint.clone());
-            info
-        };
-        for (info, expected) in [
-            (None, Code::InvalidArgument),
-            (Some(empty), Code::NotFound),
-            (Some(foreign.clone()), Code::NotFound),
-            (Some(mixed(&foreign)), Code::NotFound),
-            (Some(mixed(&unknown)), Code::NotFound),
-            (Some(mixed(&missing)), Code::InvalidArgument),
-            (Some(mixed(&malformed)), Code::InvalidArgument),
-            (Some(mixed(&wrong_command)), Code::InvalidArgument),
-            (Some(mixed(&short)), Code::InvalidArgument),
-        ] {
-            let result = server
-                .do_action(connected(
-                    Action::new(
-                        "CancelFlightInfo",
-                        CancelFlightInfoRequest { info }.encode_to_vec(),
-                    ),
-                    &owner,
-                ))
-                .await;
-            let Err(error) = result else {
-                panic!("invalid cancellation succeeded");
-            };
-            assert_eq!(error.code(), expected, "{error}");
-        }
-        for (connection, info, expected) in [(&owner, owned, "7"), (&other, foreign, "9")] {
+        let command =
+            CommandStatementQuery { query: "SELECT 7 AS value".into(), transaction_id: None };
+        let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
+        let info =
+            server.get_flight_info(connected(descriptor, &owner)).await.unwrap().into_inner();
+        let action = Action::new(
+            "CancelFlightInfo",
+            CancelFlightInfoRequest::new(info.clone()).encode_to_vec(),
+        );
+        let mut result = server.do_action(connected(action, &other)).await.unwrap().into_inner();
+        assert_eq!(
+            CancelFlightInfoResult::decode(result.try_next().await.unwrap().unwrap().body)
+                .unwrap()
+                .status,
+            CancelStatus::NotCancellable as i32,
+        );
+        assert!(result.try_next().await.unwrap().is_none());
+        for connection in [&owner, &other] {
             let response =
                 server.do_get(connected(ticket(&info), connection)).await.unwrap().into_inner();
             let mut batches =
@@ -1429,38 +1356,13 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
             assert_eq!(batch.num_rows(), 1);
             assert_eq!(
                 arrow::util::display::array_value_to_string(batch.column(0), 0).unwrap(),
-                expected
+                "7"
             );
             let status = Status::from(batches.try_next().await.unwrap_err());
             assert_eq!(status.code(), Code::Ok);
             assert!(status.metadata().contains_key("shukuzo-cost"));
             assert!(batches.try_next().await.unwrap().is_none());
         }
-        let info = server
-            .get_flight_info(connected(describe("SELECT 11".into()), &owner))
-            .await
-            .unwrap()
-            .into_inner();
-        let cancelled = ticket(&info);
-        let mut result = server
-            .do_action(connected(
-                Action::new("CancelFlightInfo", CancelFlightInfoRequest::new(info).encode_to_vec()),
-                &owner,
-            ))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(
-            CancelFlightInfoResult::decode(result.try_next().await.unwrap().unwrap().body)
-                .unwrap()
-                .status,
-            CancelStatus::Cancelled as i32,
-        );
-        assert!(result.try_next().await.unwrap().is_none());
-        let Err(error) = server.do_get(connected(cancelled, &owner)).await else {
-            panic!("cancelled ticket remained usable");
-        };
-        assert_eq!(error.code(), Code::NotFound);
     })
     .await
     .unwrap();

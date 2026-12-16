@@ -14,6 +14,7 @@ use shukuzo_node::{listener, sockets};
 use shukuzo_sql::flight::{self, Connection, Server};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::body::Body;
 use tonic::codegen::Service;
 use tonic::server::NamedService;
@@ -45,8 +46,9 @@ async fn accept(listeners: &[TcpListener]) -> TcpStream {
 struct Socket {
     io: TcpStream,
     connection: Arc<Connection>,
-    /// The socket's place and its first-request deadline.
-    socket: sockets::Socket,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    #[expect(dead_code, reason = "the socket returns its connection memory on drop")]
+    memory: OwnedSemaphorePermit,
 }
 
 #[derive(Clone)]
@@ -181,7 +183,7 @@ impl Service<http::Request<Body>> for Requests {
 ///
 /// A connection without a complete gRPC message or completed response within `first_request`
 /// closes. At `age`, the HTTP/2 connection drains its active streams before closing. A
-/// disconnected socket drops prepared handles and unused tickets. Dropping `DoGet` drops its query.
+/// disconnected socket drops its prepared handles. Dropping `DoGet` drops its query.
 ///
 /// # Errors
 ///
@@ -191,13 +193,13 @@ pub async fn serve(
     server: Server,
     first_request: Duration,
     age: Duration,
-    prepared_bytes: usize,
+    input_bytes: usize,
 ) -> Result<(), tonic::transport::Error> {
-    let sockets = Arc::new(sockets::Sockets::new(flight::MAX_CONNECTIONS, first_request));
+    let inputs = Arc::new(Semaphore::new(input_bytes));
     let incoming = stream::unfold(listeners, move |listeners| {
-        let sockets = Arc::clone(&sockets);
+        let inputs = Arc::clone(&inputs);
         async move {
-            let socket = admitted(&listeners, &sockets, prepared_bytes).await;
+            let socket = admitted(&listeners, &inputs, first_request).await;
             Some((Ok::<_, io::Error>(socket), listeners))
         }
     });
@@ -211,20 +213,39 @@ pub async fn serve(
         .await
 }
 
-/// The next accepted connection that a place admits; a socket beyond the listener's limit closes
-/// unread.
+// tokio-util 0.7.16 framed_impl.rs:25 and h2 0.4.20 framed_write.rs:67.
+const READ_BUFFER: usize = 8 << 10;
+const WRITE_BUFFER: usize = 16 << 10;
+// h2 hpack/decoder.rs:161 and hpack/encoder.rs:7. The HTTP/2 windows grant credit
+// without allocating it. Tonic allocates its codec buffers per call.
+const DECODE_BUFFER: usize = 4 << 10;
+const HEADER_TABLE: usize = 4 << 10;
+const CONNECTION_BYTES: usize = READ_BUFFER
+    + WRITE_BUFFER
+    + DECODE_BUFFER
+    + 2 * HEADER_TABLE
+    + size_of::<Socket>()
+    + size_of::<Connection>()
+    + size_of::<tokio::time::Sleep>();
+/// Prepared statements on one connection share 16 MiB of the input budget.
+const PREPARED_BYTES: usize = 16 << 20;
+
 async fn admitted(
     listeners: &[TcpListener],
-    sockets: &sockets::Sockets,
-    prepared_bytes: usize,
+    inputs: &Arc<Semaphore>,
+    first_request: Duration,
 ) -> Socket {
-    // Bound: each pass consumes one accepted connection.
-    loop {
-        let io = accept(listeners).await;
-        // reason: a held place bounds the memory held by prepared statements.
-        if let Some(socket) = sockets.admit() {
-            return Socket { io, connection: Arc::new(Connection::new(prepared_bytes)), socket };
-        }
+    let bytes = u32::try_from(CONNECTION_BYTES).expect("connection memory fits in u32");
+    let memory = Arc::clone(inputs)
+        .acquire_many_owned(bytes)
+        .await
+        .expect("the server keeps its input budget open");
+    let io = accept(listeners).await;
+    Socket {
+        io,
+        connection: Arc::new(Connection::shared(PREPARED_BYTES, Arc::clone(inputs))),
+        deadline: Some(Box::pin(tokio::time::sleep(first_request))),
+        memory,
     }
 }
 
@@ -243,8 +264,10 @@ impl AsyncRead for Socket {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if self.connection.requested() {
-            self.socket.requested();
-        } else if self.socket.poll_expired(cx).is_ready() {
+            self.deadline = None;
+        } else if let Some(deadline) = &mut self.deadline
+            && deadline.as_mut().poll(cx).is_ready()
+        {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "no Flight request before the first-request deadline",
@@ -528,6 +551,25 @@ mod tests {
                 assert!(connection.requested());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn accept_waits_for_connection_memory() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listeners = [listener];
+        let inputs = Arc::new(tokio::sync::Semaphore::new(crate::flight::CONNECTION_BYTES));
+        let first = TcpStream::connect(address).await.unwrap();
+        let held = crate::flight::admitted(&listeners, &inputs, sockets::FIRST_REQUEST).await;
+        let second = TcpStream::connect(address).await.unwrap();
+        let next = crate::flight::admitted(&listeners, &inputs, sockets::FIRST_REQUEST);
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(held);
+        let accepted =
+            shukuzo_test_utils::wait::completed("the queued socket is admitted", next).await;
+        assert_eq!(accepted.io.peer_addr().unwrap(), second.local_addr().unwrap());
+        drop(first);
     }
 
     const ROWS: usize = 4096;

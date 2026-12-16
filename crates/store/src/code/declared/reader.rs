@@ -1,5 +1,7 @@
 //! Resolves each name in the selection that types the source state.
 
+use core::fmt;
+use core::iter::Peekable;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -15,15 +17,29 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::declaration::{Address, Tree, Wire};
 
-use crate::StoreError;
 use crate::code::declared::definition::References;
 use crate::code::declared::{
     Declaration, Definition, Domain, Held, Kind, Outcomes, Resolution, Run, Runtime, Storage,
     StorageName, Unread,
 };
 use crate::code::{self, history};
+use crate::{ReadView, StoreError};
 
 type Outer = Option<Result<Arc<Wire<Tree>>, Arc<Unread>>>;
+
+fn required(layout: &Outer, kind: OuterEnum) -> Result<&Arc<Wire<Tree>>, StoreError> {
+    match layout {
+        Some(Ok(wire)) => Ok(wire),
+        Some(Err(reason)) => Err(StoreError::UnreadDeclaration(Box::new((**reason).clone()))),
+        None => {
+            let name = match kind {
+                OuterEnum::Call => "outer call",
+                OuterEnum::Event => "outer event",
+            };
+            Err(DecodeError::MissingDeclaration { path: String::from(name) }.into())
+        }
+    }
+}
 
 /// A declaration with the symbolic children used by this runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,15 +60,11 @@ impl Resolved {
 
     /// Requires the designated outer only when binding a value that uses it.
     pub fn outer(&self, kind: OuterEnum) -> Result<&Arc<Wire<Tree>>, StoreError> {
-        let (layout, name) = match kind {
-            OuterEnum::Call => (&self.outer[0], "outer call"),
-            OuterEnum::Event => (&self.outer[1], "outer event"),
+        let layout = match kind {
+            OuterEnum::Call => &self.outer[0],
+            OuterEnum::Event => &self.outer[1],
         };
-        match layout {
-            Some(Ok(wire)) => Ok(wire),
-            Some(Err(reason)) => Err(StoreError::UnreadDeclaration(Box::new((**reason).clone()))),
-            None => Err(DecodeError::MissingDeclaration { path: String::from(name) }.into()),
-        }
+        required(layout, kind)
     }
 
     /// Binds a tree and its local definitions, demanding only the outers reachable from `tree`.
@@ -438,8 +450,175 @@ pub(crate) fn read(
     Ok(rows)
 }
 
+type Layout = Option<Arc<Wire<Tree>>>;
+type NameKey = redb::AccessGuard<'static, ((u8, &'static str), (&'static str, u32))>;
+type NameRows = redb::Range<'static, ((u8, &'static str), (&'static str, u32)), &'static [u8]>;
 type DeclarationsTable =
     redb::ReadOnlyTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>;
+
+/// When the caller needs a value's outer bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueUse {
+    /// Render a projected value or compare it with the preceding value.
+    Always,
+    /// Only render if a referenced outer changes during the run.
+    OnChange,
+}
+
+/// The declaration changes of one kind, in pallet, member and source-state order.
+pub struct Definitions {
+    table: DeclarationsTable,
+    rows: Peekable<NameRows>,
+    through: u32,
+}
+
+impl Definitions {
+    /// Reads the named declarations through a source state without resolving their children.
+    pub fn try_new(view: &ReadView, kind: Kind, through: u32) -> Result<Self, StoreError> {
+        let table = view.committed().read.open_table(code::declared::DECLARATIONS)?;
+        let first = ((kind.tag(), ""), ("", 0));
+        let end = ((kind.tag() + 1, ""), ("", 0));
+        let rows = table.range(first..end)?.peekable();
+        Ok(Self { table, rows, through })
+    }
+
+    /// Binds the value through its next outer change, skipping unchanged runs unless projected.
+    pub fn value_layout(
+        &self,
+        tree: &Tree,
+        definitions: &[Tree],
+        states: &RangeInclusive<u32>,
+        usage: ValueUse,
+        charge: &mut Charge,
+    ) -> Result<Option<(u32, [Layout; 2])>, StoreError> {
+        let needed = References::reachable(tree, definitions);
+        let state = *states.start();
+        let mut end = *states.end();
+        if !needed.calls && !needed.events {
+            return Ok((usage == ValueUse::Always).then_some((end, [None, None])));
+        }
+        // Either outer can reach the other, but unchanged keys need no decoding.
+        let calls = self.outer_end(Kind::OuterCall, state, end)?;
+        let events = self.outer_end(Kind::OuterEvent, state, end)?;
+        if usage == ValueUse::OnChange && calls == end && events == end {
+            return Ok(None);
+        }
+        let mut input = Input::Recorded { table: &self.table, state };
+        let layouts = dependencies(needed, |kind| {
+            let (name, last) = match kind {
+                OuterEnum::Call => (Kind::OuterCall, calls),
+                OuterEnum::Event => (Kind::OuterEvent, events),
+            };
+            end = end.min(last);
+            let row = input.load(name, "", "", charge)?;
+            let (outer, references) = layout(row.as_ref());
+            Ok((Some((outer, kind)), references))
+        })?;
+        if usage == ValueUse::OnChange && end == *states.end() {
+            return Ok(None);
+        }
+        let [call, event] = layouts
+            .map(|item| item.map(|(outer, kind)| required(&outer, kind).cloned()).transpose());
+        Ok(Some((end, [call?, event?])))
+    }
+
+    /// Reads the next present step. Keep its charge until the step is dropped.
+    pub fn next_run(&mut self, charge: &mut Charge) -> Result<Option<DefinitionRun>, StoreError> {
+        // Bound: consume at least one name row on each pass.
+        loop {
+            let Some((key, value)) = self.rows.next().transpose()? else { return Ok(None) };
+            let (owner, (member, state)) = key.value();
+            if owner.1.is_empty() || state > self.through {
+                continue;
+            }
+            let mut rest = value.value();
+            let step: Option<Declaration> = shukuzo_core::scale::decode_prefix_with(
+                &mut rest,
+                |count| Ok(charge.grow(count)?),
+                StoreError::from,
+            )?;
+            let Some(step) = step else { continue };
+            // Retained prefixes follow the canonical step and may change on their own.
+            let (encoded, _) = value.value().split_at(value.value().len() - rest.len());
+            let mut end = self.through;
+            // Bound: consume only repeated steps of this name.
+            while let Some(Ok((next, bytes))) = self.rows.peek() {
+                let (pallet, (name, at)) = next.value();
+                if pallet != owner || name != member || at > end {
+                    break;
+                }
+                if !bytes.value().starts_with(encoded) {
+                    end = at - 1;
+                    break;
+                }
+                let _ = self.rows.next();
+            }
+            return Ok(Some(DefinitionRun { key, step, states: state..=end }));
+        }
+    }
+
+    fn outer_end(&self, name: Kind, state: u32, end: u32) -> Result<u32, StoreError> {
+        if state < end {
+            let key = (name.tag(), "");
+            let mut changes = self.table.range((key, ("", state + 1))..=(key, ("", end)))?;
+            if let Some((next, _)) = changes.next().transpose()? {
+                return Ok(next.value().1.1 - 1);
+            }
+        }
+        Ok(end)
+    }
+}
+
+impl fmt::Debug for Definitions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Definitions").field("through", &self.through).finish_non_exhaustive()
+    }
+}
+
+/// One name's uninterrupted definition, excluding changes to retained storage prefixes.
+pub struct DefinitionRun {
+    key: NameKey,
+    step: Declaration,
+    states: RangeInclusive<u32>,
+}
+
+impl DefinitionRun {
+    /// Source states before the next change of this name.
+    pub fn states(&self) -> &RangeInclusive<u32> {
+        &self.states
+    }
+
+    /// The pallet or API and its member, with an empty member for a family failure.
+    pub fn name(&self) -> (&str, &str) {
+        let ((_, pallet), (member, _)) = self.key.value();
+        (pallet, member)
+    }
+
+    /// The recorded reason the name could not be declared.
+    pub fn reason(&self) -> Option<&Unread> {
+        self.step.data.as_ref().err()
+    }
+
+    /// Reads the name's own type trees without resolving any outer declarations.
+    pub fn definition(&self, charge: &mut Charge) -> Result<Definition, StoreError> {
+        let kind = Kind::of(self.key.value().0.0)?;
+        let data = self
+            .step
+            .data
+            .as_ref()
+            .map_err(|reason| StoreError::UnreadDeclaration(Box::new(reason.clone())))?;
+        Definition::read(kind, self.step.prefix.as_ref(), data, charge)
+    }
+}
+
+impl fmt::Debug for DefinitionRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DefinitionRun")
+            .field("name", &self.name())
+            .field("states", &self.states)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The source of a point declaration, either captured in `declarations/1` or freshly compiled.
 enum Input<'read> {

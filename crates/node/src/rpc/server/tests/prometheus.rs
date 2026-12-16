@@ -141,8 +141,14 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
     );
     let port = SocketAddr::from(([127, 0, 0, 1], 0));
     config.prometheus_config = Some(PrometheusConfig { port, registry });
-    let listeners =
-        crate::rpc::reserve(&config, crate::rpc::tests::clock, [7, 19]).unwrap().release();
+    let listeners = crate::rpc::reserve(
+        &config,
+        crate::rpc::tests::clock,
+        [7, 19],
+        core::num::NonZero::<usize>::MIN,
+    )
+    .unwrap()
+    .release();
     let (socket, registry) = listeners.prometheus.unwrap();
     let listener = crate::listener::listen(socket).unwrap();
     let address = listener.local_addr().unwrap();

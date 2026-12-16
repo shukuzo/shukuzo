@@ -461,7 +461,7 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let configuration = crate::rpc::server::tests::configuration();
     let (server, _methods) = crate::rpc::server::start(
         &Arc::downgrade(&node.store),
-        crate::rpc::server::bind(&configuration).unwrap(),
+        crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap(),
         None,
         &runtime,
         module,
@@ -508,7 +508,7 @@ fn subscription_server(
     node.pool.add_permits(permits - 1);
     crate::rpc::server::start(
         &store,
-        crate::rpc::server::bind(&config).unwrap(),
+        crate::rpc::server::bind(&config, core::num::NonZero::<usize>::MIN).unwrap(),
         None,
         &runtime,
         node.module.clone(),

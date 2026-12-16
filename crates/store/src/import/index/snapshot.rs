@@ -73,11 +73,11 @@ impl Sorted {
 }
 
 /// The sorted rows of one index file or snapshot, with the scratch their runs spilled to.
+#[expect(dead_code, reason = "keeps the run directory and snapshot lease until the readers drop")]
 pub(crate) struct Runs {
     source: Sorted,
-    _directory: Option<tempfile::TempDir>,
+    directory: Option<tempfile::TempDir>,
     charge: Charge,
-    #[expect(dead_code, reason = "keeps the snapshot point leased while the runs are read")]
     lease: Arc<crate::store::Lease>,
 }
 
@@ -481,7 +481,7 @@ impl RunBuilder {
         };
         Ok(Runs {
             source: Sorted { runs, rows: self.rows },
-            _directory: self.scratch.map(|scratch| scratch.directory),
+            directory: self.scratch.map(|scratch| scratch.directory),
             charge: self.charge,
             lease: self.lease,
         })
@@ -613,7 +613,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn directory(&self) -> &tempfile::TempDir {
-            self._directory.as_ref().expect("a builder with scratch keeps its directory")
+            self.directory.as_ref().expect("a builder with scratch keeps its directory")
         }
 
         /// The bytes sorted rows hold: their run descriptors and the rows kept in memory.

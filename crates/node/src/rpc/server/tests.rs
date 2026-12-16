@@ -88,7 +88,7 @@ async fn input_completion_larger_than_the_root_is_refused_at_startup() {
     let runtime = tokio::runtime::Handle::current();
     let result = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &runtime,
         RpcModule::new(()),
@@ -188,7 +188,7 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
     ] {
         let (server, methods) = start(
             &Weak::new(),
-            bind(&config).unwrap(),
+            bind(&config, NonZero::<usize>::MIN).unwrap(),
             None,
             &runtime,
             module,
@@ -356,7 +356,7 @@ async fn sockets_hold_the_connection_limit_from_accept() {
         };
         let mut module = RpcModule::new(());
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
-        let bound = bind(&config).unwrap();
+        let bound = bind(&config, NonZero::<usize>::MIN).unwrap();
         let address = bound.endpoints[0].address;
         // reason: the listener accepts while its methods are held, and listens only once started.
         let served = start(
@@ -502,7 +502,7 @@ async fn websocket_upgrades_follow_the_origin_list() {
     let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
@@ -561,7 +561,7 @@ async fn notifications_beyond_the_response_size_end_the_session() {
         .unwrap();
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
@@ -607,7 +607,7 @@ async fn unknown_method_names_share_one_metric_label() {
     let registry = Registry::new();
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         Some(&registry),
         &tokio::runtime::Handle::current(),
         module,
@@ -672,7 +672,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
         module
     };
     // reason: the default endpoints refuse an occupied port as every listener does.
-    let Err(refused) = bind(&config) else {
+    let Err(refused) = bind(&config, NonZero::<usize>::MIN) else {
         panic!("the default endpoints bound an occupied port");
     };
     assert!(
@@ -685,7 +685,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     let registry = Registry::new();
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         Some(&registry),
         &tokio::runtime::Handle::current(),
         module(),
@@ -784,7 +784,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
 
     let endpoint = endpoint(&config, occupied_address);
     config.addr = Some(vec![endpoint.clone()]);
-    let Err(occupied) = bind(&config) else {
+    let Err(occupied) = bind(&config, NonZero::<usize>::MIN) else {
         panic!("an occupied address bound");
     };
     assert!(
@@ -796,7 +796,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     let mut optional = endpoint.clone();
     optional.is_optional = true;
     config.addr = Some(vec![optional.clone()]);
-    let Err(occupied) = bind(&config) else {
+    let Err(occupied) = bind(&config, NonZero::<usize>::MIN) else {
         panic!("an occupied optional address bound");
     };
     assert!(
@@ -808,7 +808,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     // reason: 2001:db8::/32 is reserved for documentation (RFC 3849), so no host has it.
     optional.listen_addr = "[2001:db8::1]:0".parse().unwrap();
     config.addr = Some(vec![optional.clone()]);
-    assert!(bind(&config).is_err());
+    assert!(bind(&config, NonZero::<usize>::MIN).is_err());
     let mut available = endpoint;
     available.listen_addr.set_port(0);
     // reason: every endpoint serves with the configuration's own limits.
@@ -819,7 +819,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     config.addr = Some(vec![optional, available]);
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module(),
@@ -895,7 +895,7 @@ fn shutdown_drops_methods_before_listeners_start() {
     // reason: the `Handle::block_on` call binds the socket but does not run this runtime's queued tasks.
     let owned = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         runtime.handle(),
         module,
@@ -946,7 +946,7 @@ async fn ws_calls_beyond_the_buffer_wait_for_a_slot() {
     let _ = module.register_method("fast", |_, _, _| "ran").unwrap();
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
@@ -1018,7 +1018,7 @@ async fn blocking_permit_survives_http_disconnect() {
     let pool = Arc::new(Semaphore::new(1));
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
@@ -1098,7 +1098,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
     let registry = Registry::new();
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&config).unwrap(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
         Some(&registry),
         &tokio::runtime::Handle::current(),
         module,
@@ -1365,7 +1365,7 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
     }
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&configuration()).unwrap(),
+        bind(&configuration(), NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         crate::rpc::answer::self_admitted(module, &["state_call"]),
@@ -1455,7 +1455,7 @@ async fn head_answers_carry_no_body() {
     let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
     let (server, _methods) = start(
         &Weak::new(),
-        bind(&configuration()).unwrap(),
+        bind(&configuration(), NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,

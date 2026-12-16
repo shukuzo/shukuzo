@@ -18,7 +18,8 @@ pub(crate) mod reader;
 pub use definition::{Arm, Constant, Definition, Domain, Hashers, Method, Storage};
 use parity_scale_codec::{Decode, Encode};
 pub use reader::{
-    ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, EventRecord, Resolved, Retained, UnreadError,
+    DefinitionRun, Definitions, ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, EventRecord,
+    Resolved, Retained, UnreadError, ValueUse,
 };
 use redb::{ReadableTable as _, TableDefinition, WriteTransaction};
 pub use shukuzo_core::extrinsic::Envelope;
