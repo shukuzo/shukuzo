@@ -916,3 +916,90 @@ async fn metadata_refuses_an_unread_runtime_or_family() {
         assert!(words.contains(reason), "{words}");
     }
 }
+
+fn large_metadata_code(spec: u32, payload_len: usize, tag: u8) -> Vec<u8> {
+    let mut data = shukuzo_test_support::runtime::Segment::default();
+    let version = shukuzo_test_support::runtime::version(
+        "generated",
+        spec,
+        1,
+        &[("Core", 4), ("Metadata", 2)],
+    );
+    let selected = tests::bodies::metadata(scale_info::meta_type::<[u8; 32]>(), Vec::new());
+    let mut functions = data.exports(&[
+        ("Core_version", version.encode()),
+        ("Metadata_metadata_versions", vec![15_u32].encode()),
+        (
+            "Metadata_metadata_at_version",
+            Some(frame_metadata::RuntimeMetadataPrefixed::from(selected).encode()).encode(),
+        ),
+    ]);
+    let compact = parity_scale_codec::Compact(u32::try_from(payload_len).unwrap()).encode();
+    assert_eq!(compact.len(), 4);
+    let prefix_le = u32::from_le_bytes(<[u8; 4]>::try_from(compact).unwrap());
+    let base: usize = 65_536;
+    let total = 4 + payload_len;
+    let extra_pages = (base + total).div_ceil(65_536).saturating_sub(2);
+    let packed = (u64::try_from(total).unwrap() << 32) | u64::try_from(base).unwrap();
+    functions.push_str(&format!(
+        r#"(func (export "Metadata_metadata") (param i32 i32) (result i64)
+            (drop (memory.grow (i32.const {extra_pages})))
+            (i32.store (i32.const {base}) (i32.const {prefix_le}))
+            (i32.store8 (i32.const {tag_at}) (i32.const {tag}))
+            (i64.const {packed}))"#,
+        tag_at = base + 4,
+    ));
+    data.module("", &functions)
+}
+
+#[tokio::test]
+async fn metadata_batches_split_at_batch_bytes() {
+    let half = crate::table::BATCH_BYTES / 2 + 64;
+    let oversized = crate::table::BATCH_BYTES + 64;
+    let specs = [(1_u32, half, 11_u8), (2, half, 22), (3, oversized, 33), (4, half, 44)];
+    let codes: Vec<_> =
+        specs.iter().map(|&(spec, len, tag)| large_metadata_code(spec, len, tag)).collect();
+    let states = [
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), codes[0].clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), codes[1].clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), codes[2].clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), codes[3].clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), codes[3].clone())]),
+    ];
+    let (_directory, store, headers, mut authority, _) = setup(&states, json!({}), json!({}), 0);
+    append_remaining(&store, &mut authority, &headers, &states);
+
+    let budget = 3 * crate::table::BATCH_BYTES;
+    let session = tests::session(&store, budget).await;
+    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let mut stream = session.stream("SELECT * FROM runtimes", Vec::new()).await.unwrap();
+    let mut batch_rows = Vec::new();
+    let mut observed = Vec::new();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        batch_rows.push(batch.num_rows());
+        let versions = batch
+            .column_by_name("spec_version")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::UInt32Type>();
+        let metadata = batch.column_by_name("metadata").unwrap().as_binary_view();
+        for row in 0..batch.num_rows() {
+            let bytes = metadata.value(row);
+            observed.push((versions.value(row), bytes.len(), bytes[0]));
+        }
+    }
+    drop(stream);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(batch_rows, [2, 1, 1]);
+    assert_eq!(observed, specs);
+
+    let session = tests::session(&store, budget).await;
+    let unprojected = session
+        .stream("SELECT first_block, spec_version FROM runtimes", Vec::new())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(unprojected.len(), 1);
+    assert_eq!(unprojected[0].num_rows(), specs.len());
+}

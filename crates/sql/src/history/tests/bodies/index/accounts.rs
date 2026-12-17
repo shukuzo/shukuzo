@@ -39,3 +39,15 @@ pub(crate) enum Nested {
     #[codec(index = 1)]
     Contains(Outer),
 }
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum LargeLedger {
+    #[codec(index = 2)]
+    Store(Vec<u8>),
+}
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum LargeCall {
+    #[codec(index = 7)]
+    Ledger(LargeLedger),
+}

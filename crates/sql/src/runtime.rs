@@ -171,14 +171,15 @@ impl Scan {
                     return None;
                 }
                 let mut workspace = charge.split(0);
-                Some(scan.batch(runs.by_ref().take(rows), &mut workspace))
+                Some(scan.batch(&mut runs, rows, &mut workspace))
             }))
         })
     }
 
-    fn batch<R: ExactSizeIterator<Item = Execution>>(
+    fn batch(
         &self,
-        runs: R,
+        runs: &mut std::vec::IntoIter<Execution>,
+        limit: usize,
         charge: &mut Charge,
     ) -> Result<RecordBatch> {
         let fields = self.schema.fields();
@@ -186,8 +187,8 @@ impl Scan {
         let details = fields.iter().any(|field| {
             !matches!(field.name().as_str(), "first_block" | "last_block" | "code_hash")
         });
-        let mut batch = StructBuilder::from_fields(fields.clone(), runs.len());
-        for run in runs {
+        let mut batch = StructBuilder::from_fields(fields.clone(), limit);
+        for run in runs.take(limit) {
             let (version, mut bytes) = if details {
                 let destination = if metadata { Some(&mut *charge) } else { None };
                 let (version, bytes) =
@@ -236,6 +237,9 @@ impl Scan {
                 }
             }
             batch.append(true);
+            if charge.bytes() >= table::BATCH_BYTES {
+                break;
+            }
         }
         Ok(RecordBatch::from(batch.finish()))
     }

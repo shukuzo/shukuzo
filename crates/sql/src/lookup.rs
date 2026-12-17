@@ -1,4 +1,3 @@
-use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -360,7 +359,7 @@ pub(crate) struct Group<'cursor, T> {
     pub rows: &'cursor [(u32, T)],
 }
 
-/// Reads one event block or a bounded slice of signer positions from the same member walk.
+/// Reads one block's deduplicated occurrences from a member walk.
 pub(crate) struct GroupedCursor<T> {
     cursor: PostingCursor,
     rows: Vec<(u32, T)>,
@@ -368,31 +367,16 @@ pub(crate) struct GroupedCursor<T> {
 }
 
 impl<T> GroupedCursor<T> {
+    pub(crate) const fn direction(&self) -> Direction {
+        self.cursor.direction
+    }
+
     pub(crate) fn next_group<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
         &mut self,
-        locate: F,
-    ) -> Result<Option<Group<'_, T>>> {
-        let Some(rows) = self.read(None, locate)? else { return Ok(None) };
-        let block = rows.first().expect("a group is nonempty").0;
-        Ok(Some(Group { block, rows }))
-    }
-
-    pub(crate) fn next_slice<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
-        &mut self,
-        bound: NonZeroUsize,
-        locate: F,
-    ) -> Result<Option<&[(u32, T)]>> {
-        self.read(Some(bound), locate)
-    }
-
-    fn read<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
-        &mut self,
-        bound: Option<NonZeroUsize>,
         mut locate: F,
-    ) -> Result<Option<&[(u32, T)]>> {
+    ) -> Result<Option<Group<'_, T>>> {
         self.rows.clear();
-        let mut start = 0;
-        // Bound: one block's occurrences or the requested number of rows.
+        // Bound: consumes one block's occurrences from the finite cursor.
         while let Some(found) = self.cursor.next_row() {
             let matched = found?;
             let row = locate(&matched.row, self.cursor.prefix())?;
@@ -401,22 +385,12 @@ impl<T> GroupedCursor<T> {
                 self.charge.reserve(&mut self.rows, additional).map_err(memory)?;
             }
             self.rows.push(row);
-            let more = self.cursor.cursor.continues();
-            if let Some(limit) = bound {
-                if self.cursor.direction == Direction::Reverse && !more {
-                    self.rows.get_mut(start..).expect("the current posting group").reverse();
-                    start = self.rows.len();
-                }
-                if self.rows.len() >= limit.get()
-                    && (self.cursor.direction == Direction::Forward || !more)
-                {
-                    break;
-                }
-            } else if !more {
+            if !self.cursor.cursor.continues() {
                 break;
             }
         }
-        Ok(if self.rows.is_empty() { None } else { Some(self.rows.as_slice()) })
+        let Some(&(block, _)) = self.rows.first() else { return Ok(None) };
+        Ok(Some(Group { block, rows: self.rows.as_slice() }))
     }
 }
 

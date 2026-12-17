@@ -2517,3 +2517,162 @@ async fn account_events_refuses_ineligible_middle_runtime_across_single_index_fi
         );
     }
 }
+
+#[tokio::test]
+async fn calls_prefer_signer_index_and_fall_through_to_calls_when_unindexed() {
+    let code = |indexed| {
+        let mut maps = Vec::new();
+        for &name in if indexed { &["First", "Second"][..] } else { &["First"][..] } {
+            maps.push(v15::StorageEntryMetadata {
+                name,
+                modifier: v15::StorageEntryModifier::Optional,
+                ty: v15::StorageEntryType::Map {
+                    hashers: vec![v15::StorageHasher::Identity],
+                    key: scale_info::meta_type::<AccountId32>(),
+                    value: scale_info::meta_type::<u32>(),
+                },
+                default: Vec::new(),
+                docs: Vec::new(),
+            });
+        }
+        shukuzo_test_support::runtime::metadata_code(
+            1 + u32::from(!indexed),
+            1,
+            bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), maps)
+                .into(),
+        )
+    };
+    let signed_call = |account, call| {
+        let address = MultiAddress::<AccountId32, u32>::Id(AccountId32::new([account; 32]));
+        let mut bytes = Preamble::Signed(address, [9_u8; 64], ()).encode();
+        bytes.extend(Call::Ledger(call).encode());
+        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+    };
+    let indexed = code(true);
+    let unindexed = code(false);
+    let indexed_state = BTreeMap::from([(well_known_keys::CODE.to_vec(), indexed.clone())]);
+    let unindexed_state = BTreeMap::from([(well_known_keys::CODE.to_vec(), unindexed)]);
+    let states = vec![
+        indexed_state.clone(),
+        indexed_state.clone(),
+        indexed_state.clone(),
+        indexed_state,
+        unindexed_state.clone(),
+        unindexed_state.clone(),
+        unindexed_state,
+    ];
+    let alice = 3_u8;
+    let bob = 5_u8;
+    let bodies = [
+        Vec::new(),
+        vec![signed_call(bob, Ledger::Store(1))],
+        vec![signed_call(alice, Ledger::Store(2))],
+        vec![signed_call(bob, Ledger::Store(3))],
+        vec![signed_call(alice, Ledger::Empty), signed_call(bob, Ledger::Store(4))],
+        vec![signed_call(bob, Ledger::Empty)],
+        vec![signed_call(alice, Ledger::Store(5))],
+    ];
+    let (_directory, store, _, _) = tests::bootstrapped(
+        indexed,
+        states,
+        bodies,
+        &tests::Setup { format: Some(42), snapshots: &[], close: true },
+    );
+    let alice_addr = AccountId32::new([alice; 32]).to_ss58check_with_version(42_u16.into());
+    for (table, name_filter) in
+        [("calls.Ledger.Store", ""), ("calls", "AND pallet = 'Ledger' AND name = 'Store'")]
+    {
+        let mut session = tests::session(&store, 64 << 20).await;
+        let sql = format!(
+            "SELECT block, extrinsic FROM {table} WHERE block BETWEEN 4094 AND 4097 {name_filter} AND address.\"Id\" = '{alice_addr}' ORDER BY block, extrinsic"
+        );
+        let rows = tests::rows(&mut session, &sql).await;
+        assert_eq!(event_block_indices(&rows), [(4095, 0)], "{sql}");
+        assert_eq!(session.control().blocks_read(), 2, "{sql}");
+
+        let mut session = tests::session(&store, 64 << 20).await;
+        let sql = format!(
+            "SELECT block, extrinsic FROM {table} WHERE block BETWEEN 4094 AND 4099 {name_filter} AND address.\"Id\" = '{alice_addr}' ORDER BY block, extrinsic"
+        );
+        let rows = tests::rows(&mut session, &sql).await;
+        assert_eq!(event_block_indices(&rows), [(4095, 0), (4099, 0)], "{sql}");
+        assert_eq!(session.control().blocks_read(), 3, "{sql}");
+    }
+}
+
+const STREAMED_BLOCKS: usize = 32;
+const STREAMED_PER_BLOCK: usize = 3;
+
+#[tokio::test]
+async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
+    let code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        bodies::calling::<accounts::LargeLedger, accounts::LargeCall>(
+            scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            Vec::new(),
+        )
+        .into(),
+    );
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
+    let payload_len = crate::table::BATCH_BYTES / STREAMED_BLOCKS;
+    let large = |tag: u8| {
+        let address = MultiAddress::<AccountId32, u32>::Id(AccountId32::new([3; 32]));
+        let mut bytes = Preamble::Signed(address, [9_u8; 64], ()).encode();
+        bytes.extend(
+            accounts::LargeCall::Ledger(accounts::LargeLedger::Store(vec![tag; payload_len]))
+                .encode(),
+        );
+        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+    };
+    let bodies: [Vec<OpaqueExtrinsic>; STREAMED_BLOCKS + 1] = core::array::from_fn(|slot| {
+        if slot == 0 {
+            Vec::new()
+        } else {
+            let tag = u8::try_from(slot).unwrap();
+            vec![large(tag), large(tag.wrapping_add(50)), large(tag.wrapping_add(100))]
+        }
+    });
+    let (_directory, store, _, _) = tests::bootstrapped(
+        code,
+        vec![state; STREAMED_BLOCKS + 1],
+        bodies,
+        &tests::Setup { format: Some(42), snapshots: &[], close: true },
+    );
+    let first: u32 = 4094;
+    let last = first + u32::try_from(STREAMED_BLOCKS).unwrap() - 1;
+    let budget = 5 * crate::table::BATCH_BYTES;
+    let mut session = tests::session(&store, budget).await;
+    let count = tests::rows(
+        &mut session,
+        &format!("SELECT count(*) FROM calls.Ledger.Store WHERE block BETWEEN {first} AND {last}"),
+    )
+    .await;
+    assert_eq!(
+        count.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+        i64::try_from(STREAMED_BLOCKS * STREAMED_PER_BLOCK).unwrap()
+    );
+
+    let mut forward = Vec::with_capacity(STREAMED_BLOCKS * STREAMED_PER_BLOCK);
+    for block in first..=last {
+        for ordinal in 0..u32::try_from(STREAMED_PER_BLOCK).unwrap() {
+            forward.push((block, ordinal));
+        }
+    }
+    let mut reverse = forward.clone();
+    reverse.reverse();
+    for (order, expected) in [("ASC", forward), ("DESC", reverse)] {
+        let session = tests::session(&store, budget).await;
+        let sql = format!(
+            "SELECT block, extrinsic FROM calls.Ledger.Store WHERE block BETWEEN {first} AND {last} ORDER BY block {order}, extrinsic {order}"
+        );
+        let (plan, stream) = tests::executed(&session, &sql).await;
+        let display =
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+        assert!(!display.contains("SortExec"), "{sql}: {display}");
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert!(batches.len() >= 2, "{sql} expected multiple batches, got {}", batches.len());
+        let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+        assert_eq!(event_block_indices(&rows), expected, "{sql}");
+    }
+}
