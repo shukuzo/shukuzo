@@ -289,9 +289,8 @@ pub(crate) fn run() {
     assert_eq!(head.header().number, LAST);
     let range = store.unclosed().unwrap().unwrap();
     assert_eq!(range, WIDTH..=LAST);
-    let runtime = query::runtime();
     let owner = Head::new(Arc::clone(&store));
-    let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
+    let answer = |sql: &str| query::batch(&owner, &head, sql);
     let mut cases = Vec::new();
     for name in ["Optional", "Default"] {
         let storage = Arc::new(DeclaredStorage::load(&store, "Measure", name, AT));

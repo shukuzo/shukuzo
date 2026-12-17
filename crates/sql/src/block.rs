@@ -746,7 +746,7 @@ impl BlocksTable {
                 memory.try_grow(count(range) * size_of::<shukuzo_store::finality::Row>())?;
                 held.reserve(count(range));
             }
-            let (_, source) = input.source.as_ref().expect("the batch has captured its headers");
+            let (_, source) = input.source.as_ref().expect("the file has captured its headers");
             Some(source.headers(
                 range.clone(),
                 self.direction(),

@@ -43,7 +43,7 @@ use shukuzo_test_utils::allocations;
 use sp_storage::well_known_keys;
 use tonic::{Request, Status};
 
-use crate::flight::{self, Connection, Server};
+use crate::flight::{self, Server};
 use crate::session::{self, Head};
 
 #[global_allocator]
@@ -82,9 +82,8 @@ impl Server {
         ));
         let server =
             Self::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
-        let connection = Arc::new(Connection::new(16 << 20));
-        let ticket = tickets(&server, &connection, "SELECT pin_block()", 1).await.pop().unwrap();
-        let batches = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+        let ticket = tickets(&server, "SELECT pin_block()", 1).await.pop().unwrap();
+        let batches = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
         let status = batches.try_collect::<Vec<_>>().await.unwrap_err();
         assert_eq!(status.code(), expected, "{status}");
         assert!(status.message().contains("client refused to pin the block"), "{status}");
@@ -96,42 +95,53 @@ impl Server {
     }
 }
 
-fn connected<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
-    let mut request = Request::new(value);
-    let _ = request.extensions_mut().insert(Arc::clone(connection));
-    request
+fn describe(query: &str) -> Request<FlightDescriptor> {
+    Request::new(FlightDescriptor::new_cmd(
+        CommandStatementQuery { query: query.into(), transaction_id: None }
+            .as_any()
+            .encode_to_vec(),
+    ))
 }
 
-fn describe(connection: &Arc<Connection>, query: &str) -> Request<FlightDescriptor> {
-    connected(
-        FlightDescriptor::new_cmd(
-            CommandStatementQuery { query: query.into(), transaction_id: None }
-                .as_any()
-                .encode_to_vec(),
-        ),
-        connection,
-    )
-}
-
-fn create_statement(connection: &Arc<Connection>, sql: &str) -> Request<arrow_flight::Action> {
+fn create_statement(sql: &str) -> Request<arrow_flight::Action> {
     let request = ActionCreatePreparedStatementRequest { query: sql.into(), transaction_id: None };
-    connected(
-        arrow_flight::Action::new("CreatePreparedStatement", request.as_any().encode_to_vec()),
-        connection,
-    )
+    Request::new(arrow_flight::Action::new(
+        "CreatePreparedStatement",
+        request.as_any().encode_to_vec(),
+    ))
+}
+
+fn prepared_descriptor(handle: prost::bytes::Bytes) -> FlightDescriptor {
+    let command = CommandPreparedStatementQuery { prepared_statement_handle: handle };
+    FlightDescriptor::new_cmd(command.as_any().encode_to_vec())
+}
+
+async fn bind_handle(
+    server: &Arc<Server>,
+    handle: prost::bytes::Bytes,
+    batch: &RecordBatch,
+) -> Result<prost::bytes::Bytes, Status> {
+    let mut messages =
+        arrow_flight::utils::batches_to_flight_data(&batch.schema(), vec![batch.clone()]).unwrap();
+    messages[0].flight_descriptor = Some(prepared_descriptor(handle));
+    let mut client = FlightServiceClient::new(FlightServiceServer::from_arc(Arc::clone(server)));
+    let mut replies = client.do_put(stream::iter(messages)).await?.into_inner();
+    let reply = replies.message().await?.expect("DoPut returns a PutResult");
+    let result = DoPutPreparedStatementResult::decode(reply.app_metadata).unwrap();
+    assert!(replies.message().await?.is_none());
+    Ok(result.prepared_statement_handle.expect("DoPut returns an updated handle"))
 }
 
 #[tokio::test]
 async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
     let (_scratch, store) = crate::history::tests::genesis_store_at(0, 10);
-    let server = Server::new(
+    let server = Arc::new(Server::new(
         Arc::new(Head::new(store)),
         64 << 20,
         1 << 30,
         None,
         tokio::runtime::Handle::current(),
-    );
-    let connection = Arc::new(Connection::new(16 << 20));
+    ));
     let block = Field::new("$1", DataType::UInt32, true);
     let typed = Schema::new(vec![block.clone()]);
     let pair = Schema::new(vec![block.clone(), block.with_name("$2")]);
@@ -157,15 +167,14 @@ async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
         ("VERSION AS OF $1", None, zero, 1),
     ] {
         let sql = format!("SELECT block, hash FROM blocks {clause}");
-        let mut replies =
-            server.do_action(create_statement(&connection, &sql)).await.unwrap().into_inner();
+        let mut replies = server.do_action(create_statement(&sql)).await.unwrap().into_inner();
         let body = replies.try_next().await.unwrap().unwrap().body;
         let Command::ActionCreatePreparedStatementResult(prepared) =
             flight::command(&body).unwrap()
         else {
             panic!("expected a prepared statement");
         };
-        let id = prepared.prepared_statement_handle;
+        let mut handle = prepared.prepared_statement_handle;
         if let Some(schema) = expected {
             let ipc = arrow_flight::IpcMessage(prepared.parameter_schema);
             assert_eq!(&Schema::try_from(ipc).unwrap(), schema, "{sql}");
@@ -180,18 +189,16 @@ async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
                     (format!("${}", index + 1), column)
                 }))
                 .unwrap();
-            bind(&connection, flight::handle(&id).unwrap(), &batch).unwrap();
+            handle = bind_handle(&server, handle, &batch).await.unwrap();
         }
-        let command = CommandPreparedStatementQuery { prepared_statement_handle: id };
-        let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
-        let request = connected(descriptor, &connection);
-        let info = server.get_flight_info(request).await.unwrap().into_inner();
+        let descriptor = prepared_descriptor(handle);
+        let info = server.get_flight_info(Request::new(descriptor)).await.unwrap().into_inner();
         if expected.is_some() {
             assert_eq!(prepared.dataset_schema, info.schema);
             assert_eq!(info.clone().try_decode_schema().unwrap().fields().len(), 2);
         }
         let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-        let data = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+        let data = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
         let mut batches =
             FlightRecordBatchStream::new_from_flight_data(statement_data(data).map(Ok));
         let batch = batches.try_next().await.unwrap().unwrap();
@@ -208,8 +215,8 @@ async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
         tokio::runtime::Handle::current(),
     );
     let sql = "SELECT key_0 FROM changes.Ledger.Map WHERE block BETWEEN 1 AND 2";
-    let schema = tight.get_schema(describe(&connection, sql)).await.unwrap_err();
-    let prepare = tight.do_action(create_statement(&connection, sql)).await.err().unwrap();
+    let schema = tight.get_schema(describe(sql)).await.unwrap_err();
+    let prepare = tight.do_action(create_statement(sql)).await.err().unwrap();
     for error in [schema, prepare] {
         assert_eq!(error.code(), tonic::Code::ResourceExhausted, "{error}");
         assert!(error.message().starts_with(&format!(
@@ -228,17 +235,16 @@ async fn flight_refused_preparation_leaves_no_handle() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT missing FROM blocks";
-    let expected = server.get_schema(describe(&connection, sql)).await.unwrap_err();
-    let error = server.do_action(create_statement(&connection, sql)).await.err().unwrap();
+    let expected = server.get_schema(describe(sql)).await.unwrap_err();
+    let error = server.do_action(create_statement(sql)).await.err().unwrap();
     assert_eq!(error.code(), expected.code());
     assert_eq!(error.message(), expected.message());
-    let request = create_statement(&connection, "SELECT block FROM blocks WHERE block = ?");
+    let request = create_statement("SELECT block FROM blocks WHERE block = ?");
     let error = server.do_action(request).await.err().unwrap();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert_eq!(error.message(), "Unknown placeholder: ?");
-    let mut request = create_statement(&connection, "SELECT 1");
+    let mut request = create_statement("SELECT 1");
     let _ = request.metadata_mut().insert("shukuzo-at", "invalid".parse().unwrap());
     let error = server.do_action(request).await.err().unwrap();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
@@ -247,17 +253,16 @@ async fn flight_refused_preparation_leaves_no_handle() {
         ("SELECT block FROM blocks WHERE block = $2", "$1"),
         ("SELECT block FROM blocks WHERE block = $1 AND $1 = $2", "$2"),
     ] {
-        let error = server.do_action(create_statement(&connection, sql)).await.err().unwrap();
+        let error = server.do_action(create_statement(sql)).await.err().unwrap();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert_eq!(error.message(), format!("cannot determine the type of {id}"));
     }
     let limit = flight::MAX_MESSAGE_BYTES / size_of::<Field>();
     for ordinal in [limit + 1, usize::MAX] {
-        let request = create_statement(&connection, &format!("SELECT ${ordinal}"));
+        let request = create_statement(&format!("SELECT ${ordinal}"));
         let error = server.do_action(request).await.err().unwrap();
         assert_eq!(error.code(), tonic::Code::ResourceExhausted);
     }
-    assert!(connection.statements.lock().is_empty());
 }
 
 #[tokio::test]
@@ -270,8 +275,7 @@ async fn flight_names_the_first_unsupported_header_in_name_order() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
-    let mut request = describe(&connection, "SELECT 1");
+    let mut request = describe("SELECT 1");
     let _ = request
         .metadata_mut()
         .insert("shukuzo-z", tonic::metadata::MetadataValue::from_static("z"));
@@ -349,18 +353,13 @@ async fn flight_completed_reader_returns_capacity_and_preserves_rows() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
     let session = server.planning.head.session(None, server.planning.bytes).unwrap().unwrap();
     let definition = Arc::clone(&session.state().scalar_functions()["to_timestamp"]);
     drop(session.schema("SELECT 7 AS value", Vec::new()).await.unwrap());
-    let info = server
-        .get_flight_info(describe(&connection, "SELECT 7 AS value"))
-        .await
-        .unwrap()
-        .into_inner();
+    let info = server.get_flight_info(describe("SELECT 7 AS value")).await.unwrap().into_inner();
     assert_eq!(server.planning.queries.held(), 0);
     let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-    let data = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+    let data = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
     let mut batches = FlightRecordBatchStream::new_from_flight_data(statement_data(data).map(Ok));
     let batch = tokio::time::timeout(Duration::from_secs(3), batches.try_next())
         .await
@@ -397,48 +396,19 @@ async fn flight_varchar_casts_use_utf8() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT CAST('text' AS VARCHAR) AS value";
-    let described = server.get_schema(describe(&connection, sql)).await.unwrap().into_inner();
+    let described = server.get_schema(describe(sql)).await.unwrap().into_inner();
     assert_eq!(Schema::try_from(described).unwrap().field(0).data_type(), &DataType::Utf8);
-    let info = server.get_flight_info(describe(&connection, sql)).await.unwrap().into_inner();
+    let info = server.get_flight_info(describe(sql)).await.unwrap().into_inner();
     assert_eq!(info.clone().try_decode_schema().unwrap().field(0).data_type(), &DataType::Utf8);
     let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-    let data = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+    let data = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
     let mut batches = FlightRecordBatchStream::new_from_flight_data(statement_data(data).map(Ok));
     let batch = batches.try_next().await.unwrap().unwrap();
     assert_eq!(batch.schema().field(0).data_type(), &DataType::Utf8);
     let values = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(values.value(0), "text");
     assert!(batches.try_next().await.unwrap().is_none());
-}
-
-#[test]
-fn flight_prepared_inputs_are_bounded_and_refunded() {
-    let connection = Connection::new(16 << 10);
-    let pool = Arc::clone(&connection.prepared);
-    let sequence = AtomicU64::new(0);
-    let id = connection.prepare(&sequence, "x".repeat(10 << 10)).unwrap();
-    let held = pool.reserved();
-    assert!(held >= 10 << 10);
-    assert_eq!(
-        connection.prepare(&sequence, "x".repeat(10 << 10)).unwrap_err().code(),
-        tonic::Code::ResourceExhausted
-    );
-    assert_eq!(connection.statement(&id).unwrap_err().code(), tonic::Code::ResourceExhausted);
-    assert_eq!(pool.reserved(), held);
-    drop(connection);
-    assert_eq!(pool.reserved(), 0);
-}
-
-fn bind(connection: &Connection, id: u64, batch: &RecordBatch) -> Result<(), Status> {
-    let [schema, row] =
-        arrow_flight::utils::batches_to_flight_data(&batch.schema(), vec![batch.clone()])
-            .unwrap()
-            .try_into()
-            .unwrap();
-    let checked = flight::Parameters::try_new(&schema)?.batch(&row)?;
-    connection.bind(id, flight::binding(schema, row, &checked))
 }
 
 #[tokio::test]
@@ -451,10 +421,8 @@ async fn flight_refuses_a_list_schema_before_its_row() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
-    let id = connection.prepare(&server.sequence, String::from("SELECT $1")).unwrap();
-    let command = CommandPreparedStatementQuery { prepared_statement_handle: id.into() };
-    let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
+    let handle = flight::statement_handle(String::from("SELECT $1"), &[]);
+    let descriptor = prepared_descriptor(handle);
     let mut client = FlightServiceClient::new(FlightServiceServer::new(server));
     let list = ListArray::from_iter_primitive::<UInt32Type, _, _>([Some(vec![Some(7)])]);
     let column: ArrayRef = Arc::new(list);
@@ -463,7 +431,7 @@ async fn flight_refuses_a_list_schema_before_its_row() {
         arrow_flight::utils::batches_to_flight_data(&batch.schema(), vec![batch]).unwrap();
     data[0].flight_descriptor = Some(descriptor);
     let input = stream::iter(data).take(1);
-    let error = client.do_put(connected(input, &connection)).await.unwrap_err();
+    let error = client.do_put(input).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert_eq!(
         error.message(),
@@ -481,10 +449,9 @@ async fn flight_rejects_malformed_tickets_and_unknown_blocks() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
     let ticket = |bytes: Vec<u8>| {
         let query = arrow_flight::sql::TicketStatementQuery { statement_handle: bytes.into() };
-        connected(Ticket::new(query.as_any().encode_to_vec()), &connection)
+        Request::new(Ticket::new(query.as_any().encode_to_vec()))
     };
     let command = CommandGetTables::default().as_any().encode_length_delimited_to_vec();
     let mut extra = vec![0];
@@ -512,27 +479,104 @@ async fn flight_rejects_malformed_tickets_and_unknown_blocks() {
     assert!(error.message().contains(&format!("block {hash:#x} is unknown")), "{error}");
 }
 
-#[test]
-fn flight_prepared_binding_preserves_old_values_on_refusal() {
-    let connection = Connection::new(16 << 10);
-    let pool = Arc::clone(&connection.prepared);
-    let id = connection.prepare(&AtomicU64::new(0), "SELECT $1".into()).unwrap();
-    let number = flight::handle(&id).unwrap();
-    let batch = |text: String| {
-        let values: ArrayRef = Arc::new(StringArray::from(vec![text]));
-        RecordBatch::try_from_iter([("value", values)]).unwrap()
+#[tokio::test]
+async fn flight_prepared_handles_are_stateless() {
+    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
+    let server = Arc::new(Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    ));
+    let mut replies = server
+        .do_action(create_statement("SELECT $1 AS value WHERE $1 <> X'00'"))
+        .await
+        .unwrap()
+        .into_inner();
+    let body = replies.try_next().await.unwrap().unwrap().body;
+    let Command::ActionCreatePreparedStatementResult(prepared) = flight::command(&body).unwrap()
+    else {
+        panic!("expected CreatePreparedStatement result");
     };
-    bind(&connection, number, &batch("before".into())).unwrap();
-    let held = pool.reserved();
-    assert!(bind(&connection, number, &batch("x".repeat(32 << 10))).is_err());
-    assert_eq!(pool.reserved(), held);
-    let (sql, parameters, memory) = connection.statement(&id).unwrap();
-    let parameters = flight::values(parameters).unwrap();
-    assert_eq!(parameters[0].value, datafusion::common::ScalarValue::Utf8(Some("before".into())));
-    drop(connection);
-    assert!(pool.reserved() > 0);
-    drop((sql, parameters, memory));
-    assert_eq!(pool.reserved(), 0);
+    let handle = prepared.prepared_statement_handle;
+
+    // Rebind replaces the prior row without carrying the old handle's bytes into `wire`.
+    let half = 3 * flight::MAX_MESSAGE_BYTES / 8;
+    let batch = |byte: u8| {
+        let column: ArrayRef = Arc::new(BinaryArray::from(vec![vec![byte; half].as_slice()]));
+        RecordBatch::try_from_iter([("value", column)]).unwrap()
+    };
+    let first = bind_handle(&server, handle.clone(), &batch(b'a')).await.unwrap();
+    assert_ne!(first, handle);
+    let second = bind_handle(&server, first.clone(), &batch(b'b')).await.unwrap();
+    assert_ne!(second, first);
+    assert!(second.len() < 2 * half, "rebind carried the prior row: {}", second.len());
+    let info = server
+        .get_flight_info(Request::new(prepared_descriptor(second.clone())))
+        .await
+        .unwrap()
+        .into_inner();
+    let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
+    assert_eq!(
+        flight::ticket_byte_len(second.len()),
+        tonic::codec::HEADER_SIZE + ticket.encoded_len()
+    );
+    let data = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
+    let mut batches = FlightRecordBatchStream::new_from_flight_data(statement_data(data).map(Ok));
+    let row = batches.try_next().await.unwrap().unwrap();
+    assert_eq!(row.column(0).as_binary::<i32>().value(0), vec![b'b'; half].as_slice());
+    assert!(batches.try_next().await.unwrap().is_none());
+
+    // Malformed handles (including non-statement commands) refuse with InvalidArgument.
+    let small: ArrayRef = Arc::new(BinaryArray::from(vec![b"x".as_slice()]));
+    let small = RecordBatch::try_from_iter([("value", small)]).unwrap();
+    let non_statement = prost::bytes::Bytes::from(
+        CommandGetTables::default().as_any().encode_length_delimited_to_vec(),
+    );
+    for malformed in [
+        prost::bytes::Bytes::new(),
+        prost::bytes::Bytes::from_static(&[0; 8]),
+        prost::bytes::Bytes::from_static(&[4, 1]),
+        non_statement,
+    ] {
+        let descriptor = prepared_descriptor(malformed.clone());
+        assert_eq!(
+            server.get_schema(Request::new(descriptor.clone())).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            server.get_flight_info(Request::new(descriptor)).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            bind_handle(&server, malformed, &small).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    // Oversized bound handle refuses with ResourceExhausted (including ticket overhead).
+    let oversized = flight::statement_handle("x".repeat(flight::MAX_MESSAGE_BYTES - 1024), &[]);
+    let medium: ArrayRef = Arc::new(BinaryArray::from(vec![vec![b'z'; 2048].as_slice()]));
+    let medium = RecordBatch::try_from_iter([("value", medium)]).unwrap();
+    let error = bind_handle(&server, oversized, &medium).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(error.message(), flight::request_too_large().message());
+
+    // ClosePreparedStatement returns an empty OK stream and refuses a malformed action body.
+    let close = ActionClosePreparedStatementRequest { prepared_statement_handle: second };
+    let action =
+        arrow_flight::Action::new("ClosePreparedStatement", close.as_any().encode_to_vec());
+    let mut replies = server.do_action(Request::new(action)).await.unwrap().into_inner();
+    assert!(replies.try_next().await.unwrap().is_none());
+    let malformed_close = arrow_flight::Action::new(
+        "ClosePreparedStatement",
+        CommandGetTables::default().as_any().encode_to_vec(),
+    );
+    assert_eq!(
+        server.do_action(Request::new(malformed_close)).await.err().unwrap().code(),
+        tonic::Code::InvalidArgument
+    );
 }
 
 /// Every decoded message after the schema: its payload and application metadata.
@@ -684,7 +728,6 @@ async fn flight_compacts_storage_value_views() {
         None,
     ));
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let connection = Arc::new(Connection::new(64 << 20));
     for bytes in [64 << 20, payload.get_array_memory_size()] {
         let mut head = Head::new(Arc::clone(&store));
         let source = Arc::clone(&payload);
@@ -702,7 +745,7 @@ async fn flight_compacts_storage_value_views() {
         let (mut batches, _control) = server
             .planning
             .execute(
-                flight::query(&describe(&connection, "SELECT payload()")).unwrap(),
+                flight::query(&describe("SELECT payload()")).unwrap(),
                 &server.planning.declared(None).unwrap(),
             )
             .await
@@ -904,7 +947,6 @@ async fn flight_compaction_refunds_after_a_later_column_fails() {
 #[tokio::test]
 async fn flight_server_uses_ipc_options() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let connection = Arc::new(Connection::new(64 << 20));
     for codec in [
         None,
         Some(arrow::ipc::CompressionType::LZ4_FRAME),
@@ -920,12 +962,12 @@ async fn flight_server_uses_ipc_options() {
         )
         .with_ipc_options(options);
         let info = server
-            .get_flight_info(describe(&connection, "SELECT 'Flight result' AS value"))
+            .get_flight_info(describe("SELECT 'Flight result' AS value"))
             .await
             .unwrap()
             .into_inner();
         let reader = server
-            .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
+            .do_get(Request::new(info.endpoint[0].ticket.clone().unwrap()))
             .await
             .unwrap()
             .into_inner();
@@ -943,16 +985,11 @@ async fn flight_server_uses_ipc_options() {
     }
 }
 
-/// `count` results of `sql` planned on `connection`, their tickets in the order they were made.
-async fn tickets(
-    server: &Server,
-    connection: &Arc<Connection>,
-    sql: &str,
-    count: usize,
-) -> Vec<Ticket> {
+/// `count` results of `sql`, their tickets in the order they were made.
+async fn tickets(server: &Server, sql: &str, count: usize) -> Vec<Ticket> {
     let mut tickets = Vec::with_capacity(count);
     for _ in 0..count {
-        let info = server.get_flight_info(describe(connection, sql)).await.unwrap().into_inner();
+        let info = server.get_flight_info(describe(sql)).await.unwrap().into_inner();
         tickets.push(info.endpoint[0].ticket.clone().unwrap());
     }
     tickets
@@ -961,12 +998,11 @@ async fn tickets(
 /// The results of `tickets`, fetched and each read up to its schema.
 async fn readers(
     server: &Server,
-    connection: &Arc<Connection>,
     tickets: Vec<Ticket>,
 ) -> Vec<<Server as arrow_flight::flight_service_server::FlightService>::DoGetStream> {
     let mut readers = Vec::with_capacity(tickets.len());
     for ticket in tickets {
-        let mut reader = server.do_get(connected(ticket, connection)).await.unwrap().into_inner();
+        let mut reader = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
         let _ = reader.next().await.unwrap().unwrap();
         readers.push(reader);
     }
@@ -983,15 +1019,13 @@ async fn flight_unread_streams_leave_room_for_a_row() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT * FROM generate_series(1, 16384)";
-    let stream = tickets(&server, &connection, sql, 1).await.pop().unwrap();
+    let stream = tickets(&server, sql, 1).await.pop().unwrap();
     shukuzo_test_utils::wait::completed("a row beside 32 unread streams", async {
-        let active = readers(&server, &connection, vec![stream; 32]).await;
+        let active = readers(&server, vec![stream; 32]).await;
         assert!(server.planning.queries.held() > active.len() * session::pool::SESSION_BYTES);
-        let other = Arc::new(Connection::new(16 << 20));
-        let ticket = tickets(&server, &other, "SELECT 7", 1).await.pop().unwrap();
-        let data = server.do_get(connected(ticket, &other)).await.unwrap().into_inner();
+        let ticket = tickets(&server, "SELECT 7", 1).await.pop().unwrap();
+        let data = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
         let mut batches =
             FlightRecordBatchStream::new_from_flight_data(statement_data(data).map(Ok));
         let row = batches.try_next().await.unwrap().unwrap();
@@ -1001,7 +1035,6 @@ async fn flight_unread_streams_leave_room_for_a_row() {
         while server.planning.queries.held() > 0 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(server.planning.queries.held(), 0);
     })
     .await;
 }
@@ -1113,21 +1146,20 @@ async fn flight_aggregate_evaluates_operators_only_once_read() {
     ));
     let server =
         Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
-    let connection = Arc::new(Connection::new(16 << 20));
     for sql in [
         "SELECT observe_operator(1) AS value",
         "SELECT value FROM generate_series(1, 8192) AS t(value) UNION ALL SELECT observe_operator(2) AS value",
         "SELECT sum(value) FROM (SELECT observe_operator(1) AS value UNION ALL SELECT observe_operator(2) AS value)",
     ] {
         calls.store(0, core::sync::atomic::Ordering::SeqCst);
-        let info = server.get_flight_info(describe(&connection, sql)).await.unwrap().into_inner();
+        let info = server.get_flight_info(describe(sql)).await.unwrap().into_inner();
         assert_eq!(
             calls.load(core::sync::atomic::Ordering::SeqCst),
             0,
             "an operator evaluated during GetFlightInfo: {sql}"
         );
         let mut delivery = server
-            .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
+            .do_get(Request::new(info.endpoint[0].ticket.clone().unwrap()))
             .await
             .unwrap()
             .into_inner();
@@ -1219,11 +1251,10 @@ async fn flight_rejects_a_nested_large_list_before_issuing_a_ticket() {
     ));
     let server =
         Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
-    let connection = Arc::new(Connection::new(16 << 20));
     let query = "SELECT nested() AS result";
     for error in [
-        server.get_schema(describe(&connection, query)).await.unwrap_err(),
-        server.get_flight_info(describe(&connection, query)).await.unwrap_err(),
+        server.get_schema(describe(query)).await.unwrap_err(),
+        server.get_flight_info(describe(query)).await.unwrap_err(),
     ] {
         assert_eq!(error.code(), tonic::Code::Unimplemented);
         assert_eq!(error.message(), "Flight results cannot carry the LargeList field result.inner");
@@ -1506,16 +1537,14 @@ fn flight_statements_at_the_token_bound_complete_on_a_serving_stack() {
                 None,
                 tokio::runtime::Handle::current(),
             );
-            let connection = Arc::new(Connection::new(16 << 20));
             let limit = usize::from(session::MAX_STATEMENT_TOKENS);
             let mut statements = deepest(limit);
             let commented = format!("{}\n-- {}", statements[0], "0+".repeat(limit));
             statements.push(commented);
             for sql in statements {
-                let info =
-                    server.get_flight_info(describe(&connection, &sql)).await.unwrap().into_inner();
+                let info = server.get_flight_info(describe(&sql)).await.unwrap().into_inner();
                 let reader = server
-                    .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
+                    .do_get(Request::new(info.endpoint[0].ticket.clone().unwrap()))
                     .await
                     .unwrap()
                     .into_inner();
@@ -1537,10 +1566,8 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
     let limit = usize::from(session::MAX_STATEMENT_TOKENS);
-    let unparsable =
-        server.get_schema(describe(&connection, &"FROM ".repeat(limit))).await.unwrap_err();
+    let unparsable = server.get_schema(describe(&"FROM ".repeat(limit))).await.unwrap_err();
     assert_eq!(unparsable.code(), tonic::Code::InvalidArgument);
     let addition = "0+".repeat(1_000) + "0";
     let predicate = "block=0 OR ".repeat(1_000) + "block=1";
@@ -1551,7 +1578,7 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
         (format!("SELECT block FROM blocks WHERE {predicate}"), 4008),
     ]);
     for (sql, tokens) in past {
-        let refused = server.get_schema(describe(&connection, &sql)).await.unwrap_err();
+        let refused = server.get_schema(describe(&sql)).await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{sql:.80}");
         assert_eq!(
             refused.message(),
@@ -1561,8 +1588,7 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
             )
         );
     }
-    let oversized =
-        server.get_schema(describe(&connection, &"0+".repeat(2 << 20))).await.unwrap_err();
+    let oversized = server.get_schema(describe(&"0+".repeat(2 << 20))).await.unwrap_err();
     assert_eq!(oversized.code(), tonic::Code::ResourceExhausted);
     assert_eq!(
         oversized.message(),
@@ -1576,33 +1602,20 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
 
 async fn marker_ticket(
     server: &Arc<Server>,
-    connection: &Arc<Connection>,
-    descriptor: &FlightDescriptor,
+    handle: prost::bytes::Bytes,
     marker: ArrayRef,
-) -> arrow_flight::FlightInfo {
+) -> (arrow_flight::FlightInfo, prost::bytes::Bytes) {
     let expected = marker.data_type().clone();
     let batch = RecordBatch::try_from_iter([("marker", marker)]).unwrap();
-    let mut messages =
-        arrow_flight::utils::batches_to_flight_data(&batch.schema(), vec![batch]).unwrap();
-    messages[0].flight_descriptor = Some(descriptor.clone());
-    let mut client = FlightServiceClient::new(FlightServiceServer::from_arc(Arc::clone(server)));
-    let mut replies =
-        client.do_put(connected(stream::iter(messages), connection)).await.unwrap().into_inner();
-    let reply = replies.message().await.unwrap().unwrap();
-    let result = DoPutPreparedStatementResult::decode(reply.app_metadata).unwrap();
-    assert!(result.prepared_statement_handle.is_none());
-    assert!(replies.message().await.unwrap().is_none());
-    let reply = server.get_schema(connected(descriptor.clone(), connection)).await.unwrap();
+    let bound = bind_handle(server, handle, &batch).await.unwrap();
+    let descriptor = prepared_descriptor(bound.clone());
+    let reply = server.get_schema(Request::new(descriptor.clone())).await.unwrap();
     let schema = Schema::try_from(reply.into_inner()).unwrap();
     assert_eq!(schema.field(1).data_type(), &expected);
     assert_eq!(server.planning.queries.held(), 0);
-    let info = server
-        .get_flight_info(connected(descriptor.clone(), connection))
-        .await
-        .unwrap()
-        .into_inner();
+    let info = server.get_flight_info(Request::new(descriptor)).await.unwrap().into_inner();
     assert_eq!(info.clone().try_decode_schema().unwrap(), schema);
-    info
+    (info, bound)
 }
 
 #[tokio::test]
@@ -1632,32 +1645,19 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
         None,
         tokio::runtime::Handle::current(),
     ));
-    let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT max(block) AS head, $1 AS marker FROM blocks WHERE header <> X''";
-    let id = connection.prepare(&server.sequence, String::from(sql)).unwrap();
-    let command = CommandPreparedStatementQuery { prepared_statement_handle: id.into() };
-    let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
-    let old =
-        marker_ticket(&server, &connection, &descriptor, Arc::new(StringArray::from(vec!["old"])))
-            .await;
+    let handle = flight::statement_handle(String::from(sql), &[]);
+    let (old, bound) =
+        marker_ticket(&server, handle, Arc::new(StringArray::from(vec!["old"]))).await;
     assert!(hook.0.lock().is_some());
     crate::history::tests::runtimes::append(&store, &mut authority, &headers[1], &state, &state);
-    let new =
-        marker_ticket(&server, &connection, &descriptor, Arc::new(UInt32Array::from(vec![33])))
-            .await;
+    let (new, rebound) = marker_ticket(&server, bound, Arc::new(UInt32Array::from(vec![33]))).await;
     assert!(hook.0.lock().is_some());
-    let close = ActionClosePreparedStatementRequest {
-        prepared_statement_handle: command.prepared_statement_handle,
-    };
+    let close = ActionClosePreparedStatementRequest { prepared_statement_handle: rebound };
     let action =
         arrow_flight::Action::new("ClosePreparedStatement", close.as_any().encode_to_vec());
-    let mut replies = server.do_action(connected(action, &connection)).await.unwrap().into_inner();
+    let mut replies = server.do_action(Request::new(action)).await.unwrap().into_inner();
     assert!(replies.try_next().await.unwrap().is_none());
-    assert_eq!(
-        server.get_schema(connected(descriptor, &connection)).await.unwrap_err().code(),
-        tonic::Code::NotFound
-    );
-    let other = Arc::new(Connection::new(16 << 20));
     for (info, expected, marker) in [
         (old, 0, datafusion::common::ScalarValue::from("old")),
         (new, 1, datafusion::common::ScalarValue::from(33_u32)),
@@ -1665,26 +1665,23 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
         assert!(info.app_metadata.is_empty());
         let schema = info.clone().try_decode_schema().unwrap();
         let ticket = info.endpoint[0].ticket.clone().unwrap();
-        for source in [&other, &connection] {
-            let reader =
-                server.do_get(connected(ticket.clone(), source)).await.unwrap().into_inner();
-            let mut batches =
-                FlightRecordBatchStream::new_from_flight_data(statement_data(reader).map(Ok));
-            let row = batches.try_next().await.unwrap().unwrap();
-            assert!(hook.0.lock().is_none());
-            assert_eq!(row.schema().fields(), schema.fields());
-            assert_eq!(status(&row.schema())["head"]["number"], expected);
-            assert_eq!(
-                arrow::array::as_primitive_array::<UInt32Type>(row.column(0)).value(0),
-                expected
-            );
-            assert_eq!(row.num_rows(), 1);
-            assert_eq!(
-                datafusion::common::ScalarValue::try_from_array(row.column(1), 0).unwrap(),
-                marker
-            );
-            assert!(batches.try_next().await.unwrap().is_none());
-        }
+        let reader = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
+        let mut batches =
+            FlightRecordBatchStream::new_from_flight_data(statement_data(reader).map(Ok));
+        let row = batches.try_next().await.unwrap().unwrap();
+        assert!(hook.0.lock().is_none());
+        assert_eq!(row.schema().fields(), schema.fields());
+        assert_eq!(status(&row.schema())["head"]["number"], expected);
+        assert_eq!(
+            arrow::array::as_primitive_array::<UInt32Type>(row.column(0)).value(0),
+            expected
+        );
+        assert_eq!(row.num_rows(), 1);
+        assert_eq!(
+            datafusion::common::ScalarValue::try_from_array(row.column(1), 0).unwrap(),
+            marker
+        );
+        assert!(batches.try_next().await.unwrap().is_none());
     }
 }
 
@@ -1771,9 +1768,8 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     let revision = receiver.revision();
     let server =
         Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
-    let connection = Arc::new(Connection::new(16 << 20));
     let request = || {
-        let mut request = describe(&connection, sql);
+        let mut request = describe(sql);
         let _ = request
             .metadata_mut()
             .insert("shukuzo-at", tonic::metadata::MetadataValue::from_static("4095"));
@@ -1785,7 +1781,7 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     assert_eq!(server.planning.queries.held(), 0);
     let during = server.get_flight_info(request()).await.unwrap().into_inner();
     let ticket = during.endpoint[0].ticket.clone().unwrap();
-    let mut reader = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+    let mut reader = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
     let _ = reader.next().await.unwrap().unwrap();
     assert_eq!(receiver.revision(), revision);
     let _ = shukuzo_store::close::testing::copy_test(
@@ -1803,7 +1799,7 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     assert_eq!(error.message(), expected);
     assert_eq!(server.planning.queries.held(), 0);
 
-    read_backfilled_ticket(&server, &connection, request(), &schema).await;
+    read_backfilled_ticket(&server, request(), &schema).await;
     let head = receiver.finalized(None).unwrap().unwrap();
     let captured = receiver.blocks(&head, 4094..=4094, None).unwrap();
     assert_eq!(
@@ -1814,7 +1810,6 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
 
 async fn read_backfilled_ticket(
     server: &Server,
-    connection: &Arc<Connection>,
     request: Request<FlightDescriptor>,
     schema: &Schema,
 ) {
@@ -1822,7 +1817,7 @@ async fn read_backfilled_ticket(
     assert_eq!(&after.clone().try_decode_schema().unwrap(), schema);
     assert!(after.app_metadata.is_empty());
     let reader = server
-        .do_get(connected(after.endpoint[0].ticket.clone().unwrap(), connection))
+        .do_get(Request::new(after.endpoint[0].ticket.clone().unwrap()))
         .await
         .unwrap()
         .into_inner();
@@ -1846,9 +1841,8 @@ async fn temporal_flight_names_parser_recursion_limit() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
     let sql = format!("SELECT {}0{}", "(".repeat(64), ")".repeat(64));
-    let refusal = server.get_schema(describe(&connection, &sql)).await.unwrap_err();
+    let refusal = server.get_schema(describe(&sql)).await.unwrap_err();
     assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
     assert!(refusal.message().contains("SQL parser recursion depth limit 50"), "{refusal}");
 }
@@ -1934,7 +1928,6 @@ async fn discovery_filters_names_before_building_fields() {
     );
 
     let server = Server::new(head, 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
-    let connection = Arc::new(Connection::new(16 << 20));
     for (schema, table, names) in [
         ("Pallet", "G_od", vec![Some("Good")]),
         ("Pallet", "GOOD", Vec::new()),
@@ -1951,10 +1944,9 @@ async fn discovery_filters_names_before_building_fields() {
             .as_any()
             .encode_to_vec(),
         );
-        let info =
-            server.get_flight_info(connected(descriptor, &connection)).await.unwrap().into_inner();
+        let info = server.get_flight_info(Request::new(descriptor)).await.unwrap().into_inner();
         let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-        let stream = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+        let stream = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
         let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
             stream.map_err(arrow_flight::error::FlightError::from),
         )
@@ -2003,10 +1995,8 @@ async fn flight_delivers_schema_while_first_batch_is_blocked() {
     *head.template_mut().config() = Some(config.with_extension(hook));
     let server =
         Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
-    let connection = Arc::new(Connection::new(16 << 20));
-    let ticket =
-        tickets(&server, &connection, "SELECT block, header FROM blocks", 1).await.pop().unwrap();
-    let mut stream = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+    let ticket = tickets(&server, "SELECT block, header FROM blocks", 1).await.pop().unwrap();
+    let mut stream = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
     shukuzo_test_utils::wait::completed("first batch blocks before reading history", blocked)
         .await
         .unwrap();
@@ -2048,21 +2038,16 @@ async fn flight_unread_answer_releases_statement_thread_after_one_chunk() {
         Some(metrics),
         pool.handle().clone(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
-    let multi = tickets(&server, &connection, "SELECT * FROM generate_series(1, 65536)", 1)
-        .await
-        .pop()
-        .unwrap();
+    let multi = tickets(&server, "SELECT * FROM generate_series(1, 65536)", 1).await.pop().unwrap();
     let mut unread = Vec::with_capacity(4);
     for _ in 0..4 {
-        unread
-            .push(server.do_get(connected(multi.clone(), &connection)).await.unwrap().into_inner());
+        unread.push(server.do_get(Request::new(multi.clone())).await.unwrap().into_inner());
     }
-    let point = tickets(&server, &connection, "SELECT 7", 1).await.pop().unwrap();
+    let point = tickets(&server, "SELECT 7", 1).await.pop().unwrap();
     let data = shukuzo_test_utils::wait::completed(
         "a point statement runs on the one-thread pool beside four unread answers",
         async {
-            let stream = server.do_get(connected(point, &connection)).await.unwrap().into_inner();
+            let stream = server.do_get(Request::new(point)).await.unwrap().into_inner();
             let mut batches =
                 FlightRecordBatchStream::new_from_flight_data(statement_data(stream).map(Ok));
             let row = batches.try_next().await.unwrap().unwrap();
@@ -2090,9 +2075,8 @@ async fn flight_do_get_planning_refusal_arrives_on_stream() {
         None,
         tokio::runtime::Handle::current(),
     );
-    let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT missing FROM blocks";
-    let expected = server.get_schema(describe(&connection, sql)).await.unwrap_err();
+    let expected = server.get_schema(describe(sql)).await.unwrap_err();
     let mut handle = vec![0];
     handle.extend_from_slice(
         &CommandStatementQuery { query: String::from(sql), transaction_id: None }
@@ -2103,7 +2087,7 @@ async fn flight_do_get_planning_refusal_arrives_on_stream() {
         statement_handle: prost::bytes::Bytes::from(handle),
     };
     let mut stream = server
-        .do_get(connected(Ticket::new(ticket.as_any().encode_to_vec()), &connection))
+        .do_get(Request::new(Ticket::new(ticket.as_any().encode_to_vec())))
         .await
         .unwrap()
         .into_inner();

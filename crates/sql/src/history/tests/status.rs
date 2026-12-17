@@ -374,13 +374,14 @@ async fn empty_history_preserves_status_inputs() {
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let session = tests::session(&store, 64 << 20).await;
     let captured = tests::captured(&tests::statement(&session), &entry);
-    captured
-        .scan_sources(&entry, 4093..=4095, |kind, _| {
-            assert!(matches!(kind, file::Storage::Snapshot(_)));
-            Ok(())
-        })
-        .unwrap();
-    assert!(captured.open_blocks().is_none());
+    let mut scan =
+        captured.scan(&Kind::Storage(file::Storage::Changes(entry.clone())), 4094..=4095).unwrap();
+    assert!(store.unclosed().unwrap().is_none());
+    assert!(
+        scan.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+            .unwrap()
+            .is_none()
+    );
     let expected = serde_json::json!({
         "from_block": 4094,
         "to_block": 4096,

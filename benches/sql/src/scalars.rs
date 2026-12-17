@@ -18,8 +18,8 @@ pub(crate) fn run() {
     let head = store.finalized(None).unwrap().unwrap();
     let owner = Head::new(store);
     let runtime = query::runtime();
-    let plan = |sql: &str| query::plan(&runtime, &owner, &head, sql);
-    let answer = |sql: &str| query::collect(&runtime, plan(sql));
+    let plan = |sql: &str| query::plan(&owner, &head, sql);
+    let answer = |sql: &str| query::collect(plan(sql));
     let enabled = functions::names(&answer(functions::SQL));
     let mut config = SessionConfig::new()
         .with_information_schema(false)

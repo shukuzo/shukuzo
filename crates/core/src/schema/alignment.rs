@@ -364,9 +364,11 @@ impl<S> Column<S> {
         self.shape.root.selection(Arc::clone(&self.field))
     }
 
-    /// Whether this aligned root is an SDK account.
-    pub const fn is_account(&self) -> bool {
-        matches!(self.shape.root.kind, Kind::Leaf(Leaf::Account))
+    /// Whether this aligned root is an SDK account, or an `Option` of one.
+    pub fn is_account(&self) -> bool {
+        let root = &self.shape.root.kind;
+        matches!(root, Kind::Leaf(Leaf::Account))
+            || matches!(root, Kind::Option(some) if matches!(some.kind, Kind::Leaf(Leaf::Account)))
     }
 
     /// Whether this aligned domain contains any SDK `ModuleError`.

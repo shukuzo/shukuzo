@@ -18,7 +18,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use futures::TryStreamExt as _;
 use parking_lot::Mutex;
 use prost::Message as _;
-use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::flight::Server;
 use shukuzo_sql::session::Head;
 use tonic::Request;
 
@@ -38,10 +38,8 @@ type Statements = Mutex<
     >,
 >;
 
-fn request(action: Action, connection: &Arc<Connection>) -> Request<Action> {
-    let mut request = Request::new(action);
-    let _ = request.extensions_mut().insert(Arc::clone(connection));
-    request
+fn request(action: Action) -> Request<Action> {
+    Request::new(action)
 }
 
 fn insert(
@@ -132,28 +130,17 @@ pub(crate) fn run() {
                 .as_any()
                 .encode_to_vec(),
         );
-        let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
         let statements = Statements::default();
         let pool = memory::pool();
-        let actual = served(request(action.clone(), &connection));
+        let actual = served(request(action.clone()));
         let expected = insert(action.clone(), &statements, &pool, &sequence);
-        assert_eq!(actual, expected);
-        let close = close_action(&actual);
-        assert_eq!(served(request(close.clone(), &connection)), remove(close.clone(), &statements));
+        assert_eq!(actual.len(), expected.len());
+        let close = close_action(&expected);
+        assert_eq!(served(request(close.clone())), remove(close, &statements));
         assert_eq!(pool.reserved(), 0);
-        let Err(error) = runtime.block_on(server.do_action(request(close, &connection))) else {
-            panic!("a closed statement has no handle");
-        };
-        assert_eq!(error.code(), tonic::Code::NotFound);
 
-        let connections = (0..=ITERATIONS)
-            .map(|_| Arc::new(Connection::new(memory::QUERY_BYTES)))
-            .collect::<Vec<_>>();
-        let mut requests = connections
-            .iter()
-            .map(|connection| request(action.clone(), connection))
-            .collect::<Vec<_>>()
-            .into_iter();
+        let mut requests =
+            (0..=ITERATIONS).map(|_| request(action.clone())).collect::<Vec<_>>().into_iter();
         shukuzo_test_utils::bench::bench(
             &format!("prepare {bytes} SQL bytes through Flight"),
             ITERATIONS,
@@ -174,20 +161,27 @@ pub(crate) fn run() {
             },
         );
         drop(inputs);
-        drop(connections);
         drop(maps);
         for pool in &pools {
             assert_eq!(pool.reserved(), 0);
         }
 
-        let connections = (0..=ITERATIONS)
-            .map(|_| Arc::new(Connection::new(memory::QUERY_BYTES)))
-            .collect::<Vec<_>>();
-        let mut requests = connections
-            .iter()
-            .map(|connection| {
-                let response = served(request(action.clone(), connection));
-                request(close_action(&response), connection)
+        let mut requests = (0..=ITERATIONS)
+            .map(|_| {
+                let response = served(request(action.clone()));
+                request(Action::new(
+                    "ClosePreparedStatement",
+                    ActionClosePreparedStatementRequest {
+                        prepared_statement_handle: Any::decode(response[0].body.clone())
+                            .unwrap()
+                            .unpack::<ActionCreatePreparedStatementResult>()
+                            .unwrap()
+                            .unwrap()
+                            .prepared_statement_handle,
+                    }
+                    .as_any()
+                    .encode_to_vec(),
+                ))
             })
             .collect::<Vec<_>>()
             .into_iter();

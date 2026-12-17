@@ -2284,11 +2284,8 @@ async fn head_tables_follow_state_import() {
     assert_eq!(read(&tests::reopen(directory.path(), &document)).await, [8]);
 }
 
-/// A request carrying its connection, as the Flight transport attaches one to every request.
 fn attached<T>(message: T) -> Request<T> {
-    let mut request = Request::new(message);
-    let _ = request.extensions_mut().insert(Arc::new(crate::flight::Connection::new(16 << 20)));
-    request
+    Request::new(message)
 }
 
 #[tokio::test]

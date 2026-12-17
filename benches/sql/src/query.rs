@@ -49,49 +49,29 @@ pub(crate) fn session(owner: &Head, head: Finalized) -> Result<Session, DataFusi
     Session::try_new(owner, head, memory::QUERY_BYTES)
 }
 
-pub(crate) fn plan(runtime: &Runtime, owner: &Head, head: &Finalized, sql: &str) -> Reader {
-    let _entered = runtime.enter();
+pub(crate) fn plan(owner: &Head, head: &Finalized, sql: &str) -> Reader {
     session(owner, head.clone()).unwrap().execute(sql, Vec::new()).unwrap()
 }
 
-pub(crate) fn drain(reader: Reader) -> Vec<RecordBatch> {
+pub(crate) fn collect(reader: Reader) -> Vec<RecordBatch> {
     reader.collect::<Result<Vec<_>, _>>().unwrap()
 }
 
-pub(crate) fn collect(runtime: &Runtime, reader: Reader) -> Vec<RecordBatch> {
-    let _entered = runtime.enter();
-    drain(reader)
+pub(crate) fn answer(owner: &Head, head: &Finalized, sql: &str) -> Vec<RecordBatch> {
+    collect(plan(owner, head, sql))
 }
 
-pub(crate) fn answer(
-    runtime: &Runtime,
-    owner: &Head,
-    head: &Finalized,
-    sql: &str,
-) -> Vec<RecordBatch> {
-    collect(runtime, plan(runtime, owner, head, sql))
-}
-
-pub(crate) fn batches(
-    runtime: &Runtime,
-    owner: &Head,
-    head: &Finalized,
-    sql: &str,
-) -> (SchemaRef, Vec<RecordBatch>) {
-    let reader = plan(runtime, owner, head, sql);
+pub(crate) fn batches(owner: &Head, head: &Finalized, sql: &str) -> (SchemaRef, Vec<RecordBatch>) {
+    let reader = plan(owner, head, sql);
     let schema = reader.schema();
-    (schema, collect(runtime, reader))
+    (schema, collect(reader))
 }
 
-pub(crate) fn batch(runtime: &Runtime, owner: &Head, head: &Finalized, sql: &str) -> RecordBatch {
-    let reader = plan(runtime, owner, head, sql);
-    let schema = reader.schema();
-    let _entered = runtime.enter();
-    let batches = drain(reader);
+pub(crate) fn batch(owner: &Head, head: &Finalized, sql: &str) -> RecordBatch {
+    let (schema, batches) = batches(owner, head, sql);
     arrow::compute::concat_batches(&schema, &batches).unwrap()
 }
 
-pub(crate) fn rows(runtime: &Runtime, reader: Reader) -> usize {
-    let _entered = runtime.enter();
+pub(crate) fn rows(reader: Reader) -> usize {
     reader.map(|batch| batch.unwrap().num_rows()).sum()
 }

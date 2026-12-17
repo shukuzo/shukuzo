@@ -22,7 +22,7 @@ use arrow_flight::sql::{
 use arrow_flight::{FlightData, FlightDescriptor};
 use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
-use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::flight::Server;
 use shukuzo_sql::session::Head;
 use tonic::Request;
 
@@ -31,12 +31,6 @@ use crate::{memory, query, small};
 const ITERATIONS: u32 = 16;
 
 type Declarations = BTreeMap<String, BTreeMap<String, SchemaRef>>;
-
-fn request<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
-    let mut request = Request::new(value);
-    let _ = request.extensions_mut().insert(Arc::clone(connection));
-    request
-}
 
 #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
 fn build(descriptor: FlightDescriptor, catalog: &str, declarations: &Declarations) -> RecordBatch {
@@ -97,9 +91,7 @@ pub(crate) fn run() {
         None,
         runtime.handle().clone(),
     );
-    let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
     let names = query::answer(
-        &runtime,
         &owner,
         &head,
         "SELECT table_catalog, table_schema, table_name FROM information_schema.tables \
@@ -125,10 +117,8 @@ pub(crate) fn run() {
                 .as_any()
                 .encode_to_vec(),
             );
-            let response = runtime
-                .block_on(server.get_schema(request(descriptor, &connection)))
-                .unwrap()
-                .into_inner();
+            let response =
+                runtime.block_on(server.get_schema(Request::new(descriptor))).unwrap().into_inner();
             let fields = Arc::new(Schema::try_from(&response).unwrap());
             let _ = declarations.entry(schema).or_default().insert(table, fields);
         }
@@ -142,7 +132,7 @@ pub(crate) fn run() {
             assert_eq!(info.endpoint.len(), 1);
             let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
             server
-                .do_get(request(ticket, &connection))
+                .do_get(Request::new(ticket))
                 .await
                 .unwrap()
                 .into_inner()
@@ -205,9 +195,7 @@ pub(crate) fn run() {
                 )
                 .unwrap()
         };
-        for messages in
-            [served(request(descriptor.clone(), &connection)), direct(descriptor.clone())]
-        {
+        for messages in [served(Request::new(descriptor.clone())), direct(descriptor.clone())] {
             let batches = decode(messages);
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].schema().fields(), expected.schema().fields());
@@ -216,7 +204,7 @@ pub(crate) fn run() {
         }
         let rows = expected.num_rows();
         let mut requests = (0..=ITERATIONS)
-            .map(|_| request(descriptor.clone(), &connection))
+            .map(|_| Request::new(descriptor.clone()))
             .collect::<Vec<_>>()
             .into_iter();
         shukuzo_test_utils::bench::bench(

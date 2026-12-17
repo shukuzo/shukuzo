@@ -22,7 +22,7 @@ use futures::TryStreamExt as _;
 use prost::Message as _;
 use tonic::Request;
 
-use crate::flight::{self, Connection, Server, tests};
+use crate::flight::{self, Server, tests};
 use crate::history;
 use crate::session::Head;
 
@@ -30,16 +30,11 @@ async fn discovery(server: &Server, command: Any) -> RecordBatch {
     let descriptor = FlightDescriptor::new_cmd(command.encode_to_vec());
     let schema = server.get_schema(Request::new(descriptor.clone())).await.unwrap().into_inner();
     let schema = Arc::new(Schema::try_from(schema).unwrap());
-    let connection = Arc::new(Connection::new(16 << 20));
-    let mut info = server
-        .get_flight_info(tests::connected(descriptor, &connection))
-        .await
-        .unwrap()
-        .into_inner();
+    let mut info = server.get_flight_info(Request::new(descriptor)).await.unwrap().into_inner();
     assert!(info.app_metadata.is_empty());
     let ticket = info.endpoint.pop().unwrap().ticket.unwrap();
     assert_eq!(*schema, info.try_decode_schema().unwrap());
-    let data = server.do_get(tests::connected(ticket, &connection)).await.unwrap().into_inner();
+    let data = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
     let mut messages = FlightDataDecoder::new(data.map_err(Into::into));
     let mut batches = Vec::new();
     while let Some(message) = messages.try_next().await.unwrap() {
@@ -50,7 +45,7 @@ async fn discovery(server: &Server, command: Any) -> RecordBatch {
                 assert!(tests::status(&sent)["head"].is_object());
             }
             DecodedPayload::RecordBatch(batch) => batches.push(batch),
-            DecodedPayload::None => panic!("discovery has no statement cost"),
+            DecodedPayload::None => panic!("discovery sends only schema and batches"),
         }
     }
     compute::concat_batches(&schema, &batches).unwrap()
@@ -322,12 +317,10 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
 }
 
 async fn statement(server: &Server, sql: &str) -> FlightDataDecoder {
-    let connection = Arc::new(Connection::new(16 << 20));
-    let mut info =
-        server.get_flight_info(tests::describe(&connection, sql)).await.unwrap().into_inner();
+    let mut info = server.get_flight_info(tests::describe(sql)).await.unwrap().into_inner();
     assert!(info.app_metadata.is_empty());
     let ticket = info.endpoint.pop().unwrap().ticket.unwrap();
-    let data = server.do_get(tests::connected(ticket, &connection)).await.unwrap().into_inner();
+    let data = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
     let data = data.inspect_ok(|message| {
         let header = arrow::ipc::root_as_message(&message.data_header).unwrap();
         assert!(matches!(
@@ -632,9 +625,7 @@ async fn explain(server: &Server, sql: &str, expected: &[(&str, &str)]) {
 
 async fn analyze(server: &Server, sql: &str, expected: u64) {
     let statement_sql = format!("EXPLAIN ANALYZE {sql}");
-    let connection = Arc::new(Connection::new(16 << 20));
-    let described =
-        server.get_schema(tests::describe(&connection, &statement_sql)).await.unwrap().into_inner();
+    let described = server.get_schema(tests::describe(&statement_sql)).await.unwrap().into_inner();
     let (batches, totals) = answer(statement(server, &statement_sql).await).await;
     let [report] = batches.as_slice() else { panic!("one report per statement") };
     assert_eq!(report.schema().fields(), Schema::try_from(described).unwrap().fields());

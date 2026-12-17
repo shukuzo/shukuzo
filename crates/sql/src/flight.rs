@@ -1,9 +1,8 @@
 //! The Arrow Flight SQL service over a store.
 
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Poll;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -36,15 +35,12 @@ use datafusion::catalog::information_schema::InformationSchemaProvider;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion::common::{Constraint, DataFusionError, ScalarValue};
-use datafusion::execution::memory_pool::{
-    GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
-};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use either::Either;
 use flatbuffers::VerifierOptions;
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
-use parking_lot::Mutex;
 use prost::Message as _;
 use prost::bytes::{Buf as _, Bytes};
 use shukuzo_core::block::Block;
@@ -52,7 +48,7 @@ use shukuzo_kernel::limits::Depth;
 use sp_runtime::generic::BlockId;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Histogram, PrometheusError, Registry};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tonic::metadata::{KeyRef, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -64,50 +60,10 @@ use crate::{status, table};
 #[cfg(test)]
 mod tests;
 
-/// Prepared statements one Flight connection holds at once.
-pub const MAX_HANDLES: usize = 64;
 /// The stack of each thread that plans and runs SQL.
 pub const PLANNING_STACK_BYTES: usize = 8 << 20;
-/// The refusal when a stream or prepared statement does not fit the shared input budget.
-pub const INPUT_FULL: &str = "Flight input memory is full";
 /// The Flight request limit and the combined wire and decoded prepared parameter budget.
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
-/// Declared per-statement bookkeeping allowance; the SQL string and Arrow batch are charged separately.
-const PREPARED_OVERHEAD: usize = 4096;
-
-/// The prepared statements of one socket, attached through Tonic Connected.
-pub struct Connection {
-    statements: Mutex<BTreeMap<u64, PreparedStatement>>,
-    inputs: Arc<Semaphore>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the connection's tasks set the flag while the timer reads it"
-    )]
-    requested: AtomicBool,
-    prepared: Arc<dyn MemoryPool>,
-}
-
-impl core::fmt::Debug for Connection {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Connection").finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug)]
-struct Reservation {
-    prepared: MemoryReservation,
-    #[expect(
-        dead_code,
-        reason = "the server's input credit returns with the connection's reservation"
-    )]
-    input: OwnedSemaphorePermit,
-}
-
-struct PreparedStatement {
-    sql: String,
-    binding: Option<(Bytes, Reservation)>,
-    memory: Reservation,
-}
 
 /// The served statements and Flight calls, timed in the registry the node's configuration holds,
 /// as the store times its operations (`shukuzo_store::metrics`).
@@ -148,15 +104,9 @@ impl Metrics {
 }
 
 /// The Flight SQL service: answers SQL and prepared statements over one store.
-/// Every request carries the extension its transport inserts: the `Arc<Connection>` of its socket.
 pub struct Server {
     planning: Arc<Planning>,
     metrics: Option<Metrics>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "every connection's handlers draw handle numbers from the one count"
-    )]
-    sequence: AtomicU64,
 }
 
 struct Planning {
@@ -170,94 +120,6 @@ struct Planning {
 impl core::fmt::Debug for Server {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Server").field("bytes", &self.planning.bytes).finish_non_exhaustive()
-    }
-}
-
-impl Connection {
-    /// A standalone connection with its own input budget.
-    pub fn new(bytes: usize) -> Self {
-        Self::shared(bytes, Arc::new(Semaphore::new(bytes)))
-    }
-
-    /// A connection with a prepared allowance of `bytes` within the server's input budget.
-    pub fn shared(bytes: usize, inputs: Arc<Semaphore>) -> Self {
-        Self {
-            statements: Mutex::default(),
-            inputs,
-            #[expect(
-                clippy::disallowed_types,
-                reason = "the flag that the `requested` field declares"
-            )]
-            requested: AtomicBool::new(false),
-            prepared: Arc::new(GreedyMemoryPool::new(bytes)),
-        }
-    }
-
-    /// Records the start of a Flight request.
-    pub fn request(&self) {
-        // reason: the flag publishes only itself; the reader acts on the flag alone.
-        self.requested.store(true, Ordering::Release);
-    }
-
-    /// Whether a Flight request has started on this connection.
-    pub fn requested(&self) -> bool {
-        // reason: pairs with the store in `request`; no other memory depends on the flag.
-        self.requested.load(Ordering::Acquire)
-    }
-
-    /// The server's input budget, shared with this connection's prepared statements.
-    pub fn inputs(&self) -> &Semaphore {
-        &self.inputs
-    }
-
-    fn reserve(&self, bytes: usize) -> Result<Reservation, Status> {
-        let prepared = MemoryConsumer::new("Flight prepared statement").register(&self.prepared);
-        prepared.try_grow(bytes).map_err(|error| sql_error(&error))?;
-        let count = u32::try_from(bytes).expect("prepared memory is bounded by its pool");
-        let Ok(input) = Arc::clone(&self.inputs).try_acquire_many_owned(count) else {
-            return Err(Status::resource_exhausted(INPUT_FULL));
-        };
-        Ok(Reservation { prepared, input })
-    }
-
-    fn statement(&self, id: &[u8]) -> Result<(String, Bytes, Reservation), Status> {
-        let statements = self.statements.lock();
-        let Some(statement) = statements.get(&handle(id)?) else {
-            return Err(Status::not_found("prepared statement does not belong to this connection"));
-        };
-        let (parameters, bytes) = match &statement.binding {
-            Some((row, memory)) => (row.clone(), memory.prepared.size()),
-            None => (Bytes::new(), 0),
-        };
-        let memory = self.reserve(statement.memory.prepared.size() + bytes)?;
-        Ok((statement.sql.clone(), parameters, memory))
-    }
-
-    #[expect(clippy::disallowed_types, reason = "the server's handle count, shared by connections")]
-    fn prepare(&self, sequence: &AtomicU64, sql: String) -> Result<Vec<u8>, Status> {
-        let memory = self.reserve(PREPARED_OVERHEAD + sql.capacity())?;
-        let mut statements = self.statements.lock();
-        if statements.len() == MAX_HANDLES {
-            return Err(Status::resource_exhausted(format!(
-                "a Flight connection holds at most {MAX_HANDLES} prepared handles"
-            )));
-        }
-        // reason: a u64 handle sequence cannot wrap within one process.
-        let id = sequence.fetch_add(1, Ordering::Relaxed);
-        let statement = PreparedStatement { sql, binding: None, memory };
-        let _ = statements.insert(id, statement);
-        Ok(Vec::from(id.to_be_bytes()))
-    }
-
-    fn bind(&self, id: u64, binding: (Bytes, usize)) -> Result<(), Status> {
-        let (parameters, bytes) = binding;
-        let memory = self.reserve(bytes)?;
-        let mut statements = self.statements.lock();
-        let Some(target) = statements.get_mut(&id) else {
-            return Err(Status::not_found("prepared statement was closed during binding"));
-        };
-        target.binding = Some((parameters, memory));
-        Ok(())
     }
 }
 
@@ -280,11 +142,6 @@ impl Server {
                 pool,
             }),
             metrics,
-            #[expect(
-                clippy::disallowed_types,
-                reason = "the count that the `sequence` field declares"
-            )]
-            sequence: AtomicU64::new(0),
         }
     }
 
@@ -294,11 +151,7 @@ impl Server {
         self.metrics.as_ref().map(|metrics| operation(metrics).start_timer())
     }
 
-    async fn create_statement(
-        &self,
-        connection: &Connection,
-        request: &Request<Action>,
-    ) -> Result<Vec<u8>, Status> {
+    async fn create_statement(&self, request: &Request<Action>) -> Result<Vec<u8>, Status> {
         let at = at(request.metadata())?;
         let Command::ActionCreatePreparedStatementRequest(statement) =
             command(&request.get_ref().body)?
@@ -323,14 +176,20 @@ impl Server {
             Ok((statement.query, dataset, parameters))
         }))
         .await?;
-        let id = connection.prepare(&self.sequence, sql)?;
-        Ok(ActionCreatePreparedStatementResult {
-            prepared_statement_handle: Bytes::from(id),
+        let handle = statement_handle(sql, &[]);
+        let body = ActionCreatePreparedStatementResult {
+            prepared_statement_handle: handle.clone(),
             dataset_schema,
             parameter_schema,
         }
         .as_any()
-        .encode_to_vec())
+        .encode_to_vec();
+        if tonic::codec::HEADER_SIZE + field_len(body.len()) > MAX_MESSAGE_BYTES
+            || ticket_byte_len(handle.len()) > MAX_MESSAGE_BYTES
+        {
+            return Err(request_too_large());
+        }
+        Ok(body)
     }
 }
 
@@ -369,7 +228,7 @@ impl Planning {
 
     async fn describe(&self, query: Query, declared: &Arc<Declaration>) -> Result<Bytes, Status> {
         match query {
-            Either::Left((sql, parameters, _memory)) => {
+            Either::Left((sql, parameters)) => {
                 let at = BlockId::Hash(declared.tables.head.hash());
                 let (session, _charge) = self.session(declared, Some(&at))?;
                 let result = session
@@ -390,7 +249,7 @@ impl Planning {
         declared: &Arc<Declaration>,
     ) -> Result<(SendableRecordBatchStream, Option<(Arc<Flight>, Charge)>), Status> {
         match query {
-            Either::Left((sql, parameters, _memory)) => {
+            Either::Left((sql, parameters)) => {
                 let at = BlockId::Hash(declared.tables.head.hash());
                 let (session, charge) = self.session(declared, Some(&at))?;
                 let flight = session.flight().expect("a served session has Flight options");
@@ -727,14 +586,12 @@ fn matching(names: Vec<String>, pattern: Option<&str>) -> Result<Vec<String>, St
 }
 
 /// The SQL and its bound row, or a discovery command.
-type Query = Either<(String, Bytes, Option<Reservation>), Command>;
+type Query = Either<(String, Bytes), Command>;
 
 fn query(request: &Request<FlightDescriptor>) -> Result<Query, Status> {
     let command = command(&request.get_ref().cmd)?;
-    if let Command::CommandPreparedStatementQuery(statement) = command {
-        let (sql, row, memory) =
-            connection(request)?.statement(&statement.prepared_statement_handle)?;
-        return Ok(Either::Left((sql, row, Some(memory))));
+    if let Command::CommandPreparedStatementQuery(prepared) = command {
+        return Ok(Either::Left(prepared_query(prepared.prepared_statement_handle)?));
     }
     statement(command, Bytes::new())
 }
@@ -742,12 +599,63 @@ fn query(request: &Request<FlightDescriptor>) -> Result<Query, Status> {
 fn statement(command: Command, row: Bytes) -> Result<Query, Status> {
     if let Command::CommandStatementQuery(statement) = command {
         read_only(statement.transaction_id.as_ref())?;
-        return Ok(Either::Left((statement.query, row, None)));
+        return Ok(Either::Left((statement.query, row)));
     }
     if !row.is_empty() {
         return Err(Status::invalid_argument("expected a result ticket"));
     }
     Ok(Either::Right(command))
+}
+
+fn parse_payload(mut bytes: Bytes) -> Result<Query, Status> {
+    let any = Any::decode_length_delimited(&mut bytes).map_err(|error| invalid(&error))?;
+    let command = Command::try_from(any).map_err(|error| invalid(&error))?;
+    statement(command, bytes)
+}
+
+fn prepared_query(handle: Bytes) -> Result<(String, Bytes), Status> {
+    match parse_payload(handle)? {
+        Either::Left(statement) => Ok(statement),
+        Either::Right(_) => Err(Status::invalid_argument("expected a prepared statement handle")),
+    }
+}
+
+const HASH_PREFIX_LEN: usize = 1 + size_of::<sp_core::H256>();
+
+fn encoded(hash: Option<&sp_core::H256>, command: &[u8], row: &[u8]) -> Vec<u8> {
+    let prefix = if hash.is_some() { HASH_PREFIX_LEN } else { 0 };
+    let mut bytes = Vec::with_capacity(
+        prefix + prost::length_delimiter_len(command.len()) + command.len() + row.len(),
+    );
+    if let Some(hash) = hash {
+        bytes.push(
+            u8::try_from(hash.as_bytes().len()).expect("a block hash fits in one byte of length"),
+        );
+        bytes.extend_from_slice(hash.as_bytes());
+    }
+    prost::encode_length_delimiter(command.len(), &mut bytes)
+        .expect("a Vec grows to fit its input");
+    bytes.extend_from_slice(command);
+    bytes.extend_from_slice(row);
+    bytes
+}
+
+fn statement_handle(sql: String, row: &[u8]) -> Bytes {
+    let request =
+        CommandStatementQuery { query: sql, transaction_id: None }.as_any().encode_to_vec();
+    Bytes::from(encoded(None, &request, row))
+}
+
+fn field_len(bytes: usize) -> usize {
+    if bytes == 0 { 0 } else { 1 + prost::length_delimiter_len(bytes) + bytes }
+}
+
+fn ticket_byte_len(payload_len: usize) -> usize {
+    let statement_handle = HASH_PREFIX_LEN + payload_len;
+    let ticket_query = field_len(statement_handle);
+    let type_url = TicketStatementQuery::default().as_any().type_url.len();
+    let any = field_len(type_url) + field_len(ticket_query);
+    tonic::codec::HEADER_SIZE + field_len(any)
 }
 
 /// The same limit applies to a received request and the ticket issued for a later request.
@@ -758,27 +666,15 @@ pub fn request_too_large() -> Status {
 /// A length-prefixed block hash followed by a delimited command and its optional bound row.
 fn ticket(declared: &Declaration, query: &Query, command: &Bytes) -> Result<Ticket, Status> {
     let hash = declared.tables.head.hash();
-    let (command, row) = match query {
-        Either::Left((sql, row, Some(_))) => {
-            let request = CommandStatementQuery { query: sql.clone(), transaction_id: None };
-            (Bytes::from(request.as_any().encode_to_vec()), row.as_ref())
+    let bytes = match query {
+        Either::Left((sql, row)) => {
+            let request = CommandStatementQuery { query: sql.clone(), transaction_id: None }
+                .as_any()
+                .encode_to_vec();
+            encoded(Some(&hash), &request, row)
         }
-        Either::Left((_, _, None)) | Either::Right(_) => (command.clone(), [].as_slice()),
+        Either::Right(_) => encoded(Some(&hash), command, &[]),
     };
-    let mut bytes = Vec::with_capacity(
-        1 + hash.as_bytes().len()
-            + prost::length_delimiter_len(command.len())
-            + command.len()
-            + row.len(),
-    );
-    bytes.push(
-        u8::try_from(hash.as_bytes().len()).expect("a block hash fits in one byte of length"),
-    );
-    bytes.extend_from_slice(hash.as_bytes());
-    prost::encode_length_delimiter(command.len(), &mut bytes)
-        .expect("a Vec grows to fit its input");
-    bytes.extend_from_slice(&command);
-    bytes.extend_from_slice(row);
     let result = TicketStatementQuery { statement_handle: Bytes::from(bytes) };
     let ticket = Ticket::new(result.as_any().encode_to_vec());
     if tonic::codec::HEADER_SIZE + ticket.encoded_len() > MAX_MESSAGE_BYTES {
@@ -806,9 +702,7 @@ fn fetch(request: &Ticket) -> Result<(Option<BlockId<Block>>, Query), Status> {
         _ => return Err(Status::invalid_argument("expected a result ticket")),
     };
     bytes.advance(1 + usize::from(length));
-    let any = Any::decode_length_delimited(&mut bytes).map_err(|error| invalid(&error))?;
-    let command = Command::try_from(any).map_err(|error| invalid(&error))?;
-    Ok((at, statement(command, bytes)?))
+    Ok((at, parse_payload(bytes)?))
 }
 
 fn job<T: Send + 'static, F: FnOnce() -> Result<T, Status> + Send + 'static>(
@@ -942,40 +836,41 @@ impl FlightService for Server {
         request: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoPutStream>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.do_put);
-        let connection = connection(&request)?;
         let mut input = request.into_inner();
-        let Some(first) = input.message().await? else {
+        let Some(mut first) = input.message().await? else {
             return Err(Status::invalid_argument("parameter stream is empty"));
         };
-        let Some(descriptor) = first.flight_descriptor.as_ref() else {
+        let Some(descriptor) = first.flight_descriptor.take() else {
             return Err(Status::invalid_argument("parameter stream has no descriptor"));
         };
-        self::descriptor(descriptor)?;
+        self::descriptor(&descriptor)?;
         let Command::CommandPreparedStatementQuery(statement) = command(&descriptor.cmd)? else {
             return Err(Status::unimplemented("only prepared parameter binding accepts DoPut"));
         };
-        let id = handle(&statement.prepared_statement_handle)?;
-        if !connection.statements.lock().contains_key(&id) {
-            return Err(Status::not_found("prepared statement does not belong to this connection"));
-        }
+        let (sql, _) = prepared_query(statement.prepared_statement_handle)?;
         let parameters = Parameters::try_new(&first)?;
         let Some(row) = input.message().await? else {
             return Err(Status::invalid_argument("parameters require one Arrow row"));
         };
-        let binding = {
-            let batch = parameters.batch(&row)?;
-            binding(first, row, &batch)
-        };
+        let _ = parameters.batch(&row)?;
         if input.message().await?.is_some() {
             return Err(Status::invalid_argument(
                 "parameters require exactly one Arrow row in one batch",
             ));
         }
-        connection.bind(id, binding)?;
-        let result = DoPutPreparedStatementResult { prepared_statement_handle: None };
-        Ok(Response::new(Box::pin(stream::once(async move {
-            Ok(PutResult { app_metadata: Bytes::from(result.encode_to_vec()) })
-        }))))
+        let handle = statement_handle(sql, &binding(first, row));
+        let result = PutResult {
+            app_metadata: Bytes::from(
+                DoPutPreparedStatementResult { prepared_statement_handle: Some(handle.clone()) }
+                    .encode_to_vec(),
+            ),
+        };
+        if tonic::codec::HEADER_SIZE + result.encoded_len() > MAX_MESSAGE_BYTES
+            || ticket_byte_len(handle.len()) > MAX_MESSAGE_BYTES
+        {
+            return Err(request_too_large());
+        }
+        Ok(Response::new(Box::pin(stream::once(async move { Ok(result) }))))
     }
 
     async fn do_action(
@@ -983,30 +878,16 @@ impl FlightService for Server {
         request: Request<Action>,
     ) -> Result<Response<Self::DoActionStream>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.do_action);
-        let connection = connection(&request)?;
         let action = request.get_ref();
         // plainstyle-allow(raw-identifier): `type` is the field name of the generated `Action`.
         let body = match action.r#type.as_str() {
-            "CreatePreparedStatement" => Some(self.create_statement(&connection, &request).await?),
+            "CreatePreparedStatement" => Some(self.create_statement(&request).await?),
             "ClosePreparedStatement" => {
-                let Command::ActionClosePreparedStatementRequest(statement) =
-                    command(&action.body)?
-                else {
+                let Command::ActionClosePreparedStatementRequest(_) = command(&action.body)? else {
                     return Err(Status::invalid_argument(
                         "expected ClosePreparedStatement request",
                     ));
                 };
-                let id = handle(&statement.prepared_statement_handle)?;
-                let mut statements = connection.statements.lock();
-                let Some(_statement_guard) = statements.remove(&id) else {
-                    return Err(Status::not_found(
-                        "prepared statement does not belong to this connection",
-                    ));
-                };
-                if statements.is_empty() {
-                    // reason: BTreeMap keeps an empty root; free it before its last charge.
-                    *statements = BTreeMap::new();
-                }
                 None
             }
             "CancelFlightInfo" => {
@@ -1072,13 +953,6 @@ impl FlightService for Server {
     }
 }
 
-fn connection<T>(request: &Request<T>) -> Result<Arc<Connection>, Status> {
-    let Some(connection) = request.extensions().get::<Arc<Connection>>() else {
-        return Err(Status::internal("Flight transport did not attach its connection"));
-    };
-    Ok(Arc::clone(connection))
-}
-
 /// A command descriptor carries no path.
 fn descriptor(descriptor: &FlightDescriptor) -> Result<(), Status> {
     // plainstyle-allow(raw-identifier): `type` is the field name of the generated `FlightDescriptor`.
@@ -1099,13 +973,6 @@ fn read_only<T>(transaction: Option<&T>) -> Result<(), Status> {
 fn command(bytes: &Bytes) -> Result<Command, Status> {
     let any = Any::decode(bytes.clone()).map_err(|error| invalid(&error))?;
     Command::try_from(any).map_err(|error| invalid(&error))
-}
-
-fn handle(bytes: &[u8]) -> Result<u64, Status> {
-    let Ok(bytes) = <[u8; size_of::<u64>()]>::try_from(bytes) else {
-        return Err(Status::invalid_argument("Flight handle must contain eight bytes"));
-    };
-    Ok(u64::from_be_bytes(bytes))
 }
 
 /// The checked schema message of an upload or a ticket, waiting for its row.
@@ -1134,8 +1001,8 @@ impl<'data> Parameters<'data> {
     }
 }
 
-/// Only the IPC messages belong to the binding. The descriptor names the connection's handle.
-fn binding(mut schema: FlightData, mut row: FlightData, batch: &RecordBatch) -> (Bytes, usize) {
+/// Only the IPC messages belong to the binding.
+fn binding(mut schema: FlightData, mut row: FlightData) -> Bytes {
     schema.flight_descriptor = None;
     schema.app_metadata = Bytes::new();
     row.flight_descriptor = None;
@@ -1143,8 +1010,7 @@ fn binding(mut schema: FlightData, mut row: FlightData, batch: &RecordBatch) -> 
     let mut bytes = schema.encode_length_delimited_to_vec();
     bytes.reserve_exact(row.encoded_len() + prost::length_delimiter_len(row.encoded_len()));
     row.encode_length_delimited(&mut bytes).expect("a Vec grows to fit its input");
-    let held = bytes.capacity() + batch.get_array_memory_size() + batch.schema().fields().size();
-    (Bytes::from(bytes), held)
+    Bytes::from(bytes)
 }
 
 fn values(mut bytes: Bytes) -> Result<Vec<ScalarAndMetadata>, Status> {

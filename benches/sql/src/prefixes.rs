@@ -214,7 +214,6 @@ fn direct(
 }
 
 pub(crate) fn run() {
-    let runtime = query::runtime();
     for concat in [false, true] {
         let layout = if concat { "concat" } else { "identity" };
         for side in [1, 4, 16] {
@@ -254,7 +253,7 @@ pub(crate) fn run() {
                 cases.push((name, selected, sql, expected(&storage, &input, concat, selected)));
             }
             let owner = Head::new(Arc::clone(&store));
-            let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
+            let answer = |sql: &str| query::batch(&owner, &head, sql);
             let run = |place: &str| {
                 assert_eq!(store.head(), Some((last, head.hash())));
                 assert_eq!(verify(&store, &head, &input), complete);

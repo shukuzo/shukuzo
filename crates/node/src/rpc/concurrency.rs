@@ -104,9 +104,10 @@ impl Connection {
     /// The permits a call of `callback` holds while it runs. Methods that admit their own
     /// work and unsubscriptions take none here. Queueing an unsubscription behind the work it
     /// cancels would prevent release.
-    /// Every waiting callback holds a connection slot. A `Sync` callback answered immediately
-    /// holds pool weight only (`admit_now`), as a batch's point read does (`weight`); a single
-    /// point read answered in place uses neither (`Calls::point`).
+    /// A waiting callback holds a connection slot, except a subscription waiting on the root. A
+    /// `Sync` callback answered immediately holds pool weight only (`admit_now`), as a batch's
+    /// point read does (`weight`); a single point read answered in place uses neither
+    /// (`Calls::point`).
     pub(crate) async fn admit(
         &self,
         callback: &MethodCallback,

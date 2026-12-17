@@ -2239,21 +2239,17 @@ fn fixture_read(
 )> {
     let captured = captured(statement, entry);
     captured
-        .scan_sources(entry, blocks.clone(), |kind, span| {
-            if matches!(kind, file::Storage::Changes(_)) || *span.start() == 0 {
-                let first = from.max(*span.start());
-                let last = (*span.end()).min(*blocks.end());
-                if first <= last {
-                    initial.push((kind.clone(), first..=last));
-                }
-            }
-            Ok(())
-        })
+        .require(&BTreeSet::from([entry.clone()]), blocks.clone(), None)
         .map_err(crate::error::external("history"))?;
-    if let Some(open) = captured.open_blocks()
-        && let Some(part) = crate::preparation::overlap(open, &(from..=*blocks.end()))
-    {
-        initial.push((file::Storage::Changes(entry.clone()), part));
+    let start = from.max(*blocks.start());
+    if start <= *blocks.end() {
+        if start == 0 {
+            initial.push((file::Storage::Snapshot(entry.clone()), 0..=0));
+        }
+        let changes = start.max(1);
+        if changes <= *blocks.end() {
+            initial.push((file::Storage::Changes(entry.clone()), changes..=*blocks.end()));
+        }
     }
     let inputs = initial
         .into_iter()

@@ -12,7 +12,7 @@ use arrow_flight::{FlightDescriptor, SchemaAsIpc, SchemaResult};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
 use prost::Message as _;
-use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::flight::Server;
 use shukuzo_sql::session::Head;
 use tonic::Request;
 
@@ -25,8 +25,8 @@ pub(crate) fn run() {
     let head = store.finalized(None).unwrap().unwrap();
     let owner = Arc::new(Head::new(store));
     let runtime = query::runtime();
-    let declared = query::plan(&runtime, &owner, &head, functions::SQL);
-    let enabled = functions::names(&query::collect(&runtime, declared));
+    let declared = query::plan(&owner, &head, functions::SQL);
+    let enabled = functions::names(&query::collect(declared));
     let mut config = SessionConfig::new()
         .with_information_schema(false)
         .with_create_default_catalog_and_schema(false);
@@ -49,7 +49,6 @@ pub(crate) fn run() {
         None,
         runtime.handle().clone(),
     );
-    let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
     for fields in [1, 16, 256] {
         let columns = (0..fields)
             .map(|index| format!("{} AS value_{index}", index + 2))
@@ -61,11 +60,7 @@ pub(crate) fn run() {
                 .as_any()
                 .encode_to_vec(),
         );
-        let request = || {
-            let mut request = Request::new(descriptor.clone());
-            let _ = request.extensions_mut().insert(Arc::clone(&connection));
-            request
-        };
+        let request = || Request::new(descriptor.clone());
         let expected = direct(&sql);
         let actual = runtime.block_on(server.get_schema(request())).unwrap().into_inner();
         assert_eq!(actual, expected);

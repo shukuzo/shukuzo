@@ -16,7 +16,7 @@ use arrow_flight::sql::{
 use arrow_flight::{Action, ActionType, Criteria, Empty, FlightDescriptor, Ticket};
 use futures::TryStreamExt as _;
 use prost::Message as _;
-use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::flight::Server;
 use shukuzo_sql::session::Head;
 use tonic::{Code, Request, Response, Status};
 
@@ -26,7 +26,6 @@ const ITERATIONS: u32 = 64;
 
 struct Calls {
     server: Server,
-    connection: Arc<Connection>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -44,9 +43,7 @@ fn same(actual: &Status, expected: &Status) {
 
 impl Calls {
     fn request<T>(&self, body: T) -> Request<T> {
-        let mut request = Request::new(body);
-        let _ = request.extensions_mut().insert(Arc::clone(&self.connection));
-        request
+        Request::new(body)
     }
 
     fn refusal<
@@ -92,7 +89,6 @@ pub(crate) fn run() {
             None,
             runtime.handle().clone(),
         ),
-        connection: Arc::new(Connection::new(memory::QUERY_BYTES)),
         runtime,
     };
     let listed = |request| {

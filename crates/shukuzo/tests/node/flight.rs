@@ -32,7 +32,7 @@ use prost::Message;
 use scale_info::TypeInfo;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_flight::flight;
-use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::flight::Server;
 use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
@@ -273,10 +273,6 @@ async fn prepare(
     serving.wait("the prepared statement is created", client.prepare(sql, None)).await
 }
 
-/// The transport failure of a connection the server ended, however it surfaces: a reset, a broken
-/// pipe or a cancelled request.
-const TRANSPORT: &str = "tonic::transport::Error(Transport";
-
 fn ticket(info: &FlightInfo) -> Ticket {
     assert_eq!(info.endpoint.len(), 1);
     info.endpoint[0].ticket.clone().unwrap()
@@ -375,14 +371,15 @@ async fn flight_sql() {
     let mut own_prepared = prepare(&mut client, sql.into(), &task).await.unwrap();
     let mut other_prepared = prepare(&mut other, sql.into(), &task).await.unwrap();
     let own_info = task.wait("the Flight query executes", own_prepared.execute()).await.unwrap();
-    let error = task
+    let cross_info = task
         .wait(
             "the Flight information returns",
             other.inner_mut().get_flight_info(own_info.flight_descriptor.clone().unwrap()),
         )
         .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::NotFound);
+        .unwrap()
+        .into_inner();
+    assert_eq!(rows(&mut other, cross_info, &task).await, expected);
     assert_eq!(rows(&mut client, own_info, &task).await, expected);
     assert_eq!(
         rows(
@@ -618,81 +615,7 @@ async fn flight_sql() {
         .await
         .unwrap();
     assert_eq!(rows(&mut fresh, info, &task).await[0].num_rows(), 1);
-
-    let mut statements = Vec::new();
-    for _ in 0..shukuzo_sql::flight::MAX_HANDLES {
-        statements.push(prepare(&mut fresh, "SELECT $1 = 0".into(), &task).await.unwrap());
-    }
-    let error = prepare(&mut fresh, "SELECT 1".into(), &task).await.unwrap_err();
-    assert!(
-        error.to_string().contains(&format!("at most {}", shukuzo_sql::flight::MAX_HANDLES)),
-        "{error}"
-    );
-    task.wait("the prepared statement closes", statements.pop().unwrap().close()).await.unwrap();
-    task.wait(
-        "the prepared statement closes",
-        prepare(&mut fresh, "SELECT 1".into(), &task).await.unwrap().close(),
-    )
-    .await
-    .unwrap();
-    for statement in statements {
-        task.wait("the prepared statement closes", statement.close()).await.unwrap();
-    }
     drop(fresh);
-    task.abort();
-    assert!(task.stopped().await.unwrap_err().is_cancelled());
-}
-
-async fn connection_ended<Probe: AsyncFnMut() -> Result<(), FlightError>>(
-    task: &Serving,
-    mut probe: Probe,
-) -> String {
-    wait::value(
-        "maximum connection age ends the connection",
-        wait::ANSWER,
-        || "the prepared statement still belongs to the connection".to_owned(),
-        task.died(),
-        async {
-            loop {
-                if let Err(error) = probe().await {
-                    break error.to_string();
-                }
-                // reason: the client exposes no notification for the connection dropping its handles.
-                tokio::time::sleep(shukuzo_test_utils::process::INTERVAL).await;
-            }
-        },
-    )
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_tickets_outlive_the_connection_but_prepared_handles_do_not() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = restored(directory.path());
-    let (uri, task) = start(store, 64 << 20, Duration::from_millis(500)).await;
-    let mut client = client(&uri, &task).await;
-    let info = task
-        .wait(
-            "the Flight query executes",
-            client.execute("SELECT block FROM blocks WHERE block >= 100".into(), None),
-        )
-        .await
-        .unwrap();
-    let mut prepared = prepare(&mut client, "SELECT 1".into(), &task).await.unwrap();
-    let ended = connection_ended(&task, async || {
-        let probe = prepared.execute().await?;
-        let _ = client.do_get(ticket(&probe)).await?.try_collect::<Vec<_>>().await?;
-        Ok(())
-    })
-    .await;
-    assert!(
-        ended.contains(TRANSPORT)
-            || ended.contains("prepared statement does not belong to this connection"),
-        "{ended}"
-    );
-    let mut fresh = crate::flight::client(&uri, &task).await;
-    assert_eq!(rows(&mut fresh, info, &task).await[0].num_rows(), 1);
-    drop(client);
     task.abort();
     assert!(task.stopped().await.unwrap_err().is_cancelled());
 }
@@ -899,13 +822,21 @@ async fn flight_parameters_are_flat_scalars() {
             .await
             .unwrap()
             .into_inner();
-        assert!(
-            task.wait("the Flight response message", response.message()).await.unwrap().is_some()
+        let reply =
+            task.wait("the Flight response message", response.message()).await.unwrap().unwrap();
+        let updated = arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
+            .unwrap()
+            .prepared_statement_handle
+            .unwrap();
+        let bound_descriptor = FlightDescriptor::new_cmd(
+            CommandPreparedStatementQuery { prepared_statement_handle: updated }
+                .as_any()
+                .encode_to_vec(),
         );
         let info = task
             .wait(
                 "the Flight information returns",
-                client.inner_mut().get_flight_info(descriptor.clone()),
+                client.inner_mut().get_flight_info(bound_descriptor),
             )
             .await
             .unwrap()
@@ -1247,11 +1178,19 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
             .await
             .unwrap()
             .into_inner();
-        assert!(
-            task.wait("the previous parameter binding is acknowledged", bound.message())
-                .await
-                .unwrap()
-                .is_some()
+        let reply = task
+            .wait("the previous parameter binding is acknowledged", bound.message())
+            .await
+            .unwrap()
+            .unwrap();
+        let updated = arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
+            .unwrap()
+            .prepared_statement_handle
+            .unwrap();
+        let bound_descriptor = FlightDescriptor::new_cmd(
+            CommandPreparedStatementQuery { prepared_statement_handle: updated }
+                .as_any()
+                .encode_to_vec(),
         );
 
         let mut wire = messages(b"wire");
@@ -1308,7 +1247,7 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
             let info = task
                 .wait(
                     "the previous parameter binding executes",
-                    client.inner_mut().get_flight_info(descriptor.clone()),
+                    client.inner_mut().get_flight_info(bound_descriptor.clone()),
                 )
                 .await
                 .unwrap()
@@ -1326,12 +1265,6 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
     .unwrap();
 }
 
-fn connected<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
-    let mut request = Request::new(value);
-    let _ = request.extensions_mut().insert(Arc::clone(connection));
-    request
-}
-
 #[tokio::test]
 async fn flight_cancellation_leaves_tickets_usable() {
     tokio::time::timeout(wait::ANSWER, async {
@@ -1344,18 +1277,15 @@ async fn flight_cancellation_leaves_tickets_usable() {
             None,
             tokio::runtime::Handle::current(),
         );
-        let owner = Arc::new(Connection::new(16 << 20));
-        let other = Arc::new(Connection::new(16 << 20));
         let command =
             CommandStatementQuery { query: "SELECT 7 AS value".into(), transaction_id: None };
         let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
-        let info =
-            server.get_flight_info(connected(descriptor, &owner)).await.unwrap().into_inner();
+        let info = server.get_flight_info(Request::new(descriptor)).await.unwrap().into_inner();
         let action = Action::new(
             "CancelFlightInfo",
             CancelFlightInfoRequest::new(info.clone()).encode_to_vec(),
         );
-        let mut result = server.do_action(connected(action, &other)).await.unwrap().into_inner();
+        let mut result = server.do_action(Request::new(action)).await.unwrap().into_inner();
         assert_eq!(
             CancelFlightInfoResult::decode(result.try_next().await.unwrap().unwrap().body)
                 .unwrap()
@@ -1363,22 +1293,16 @@ async fn flight_cancellation_leaves_tickets_usable() {
             CancelStatus::NotCancellable as i32,
         );
         assert!(result.try_next().await.unwrap().is_none());
-        for connection in [&owner, &other] {
-            let response =
-                server.do_get(connected(ticket(&info), connection)).await.unwrap().into_inner();
-            let mut batches =
-                FlightRecordBatchStream::new_from_flight_data(response.map_err(FlightError::from));
-            let batch = batches.try_next().await.unwrap().unwrap();
-            assert_eq!(batch.num_rows(), 1);
-            assert_eq!(
-                arrow::util::display::array_value_to_string(batch.column(0), 0).unwrap(),
-                "7"
-            );
-            let status = Status::from(batches.try_next().await.unwrap_err());
-            assert_eq!(status.code(), Code::Ok);
-            assert!(status.metadata().contains_key("shukuzo-cost"));
-            assert!(batches.try_next().await.unwrap().is_none());
-        }
+        let response = server.do_get(Request::new(ticket(&info))).await.unwrap().into_inner();
+        let mut batches =
+            FlightRecordBatchStream::new_from_flight_data(response.map_err(FlightError::from));
+        let batch = batches.try_next().await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(arrow::util::display::array_value_to_string(batch.column(0), 0).unwrap(), "7");
+        let status = Status::from(batches.try_next().await.unwrap_err());
+        assert_eq!(status.code(), Code::Ok);
+        assert!(status.metadata().contains_key("shukuzo-cost"));
+        assert!(batches.try_next().await.unwrap().is_none());
     })
     .await
     .unwrap();
@@ -1411,7 +1335,6 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
             None,
             tokio::runtime::Handle::current(),
         );
-        let connection = Arc::new(Connection::new(16 << 20));
         for transaction_id in
             [None, Some(bytes::Bytes::new()), Some(bytes::Bytes::from_static(&[1, 2, 3])), None]
         {
@@ -1424,22 +1347,16 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
                 .as_any()
                 .encode_to_vec(),
             );
-            checked(
-                server.get_schema(connected(descriptor.clone(), &connection)).await,
-                transactional,
-            );
-            checked(
-                server.get_flight_info(connected(descriptor, &connection)).await,
-                transactional,
-            );
+            checked(server.get_schema(Request::new(descriptor.clone())).await, transactional);
+            checked(server.get_flight_info(Request::new(descriptor)).await, transactional);
             let prepared =
                 ActionCreatePreparedStatementRequest { query: "SELECT 1".into(), transaction_id };
             checked(
                 server
-                    .do_action(connected(
-                        Action::new("CreatePreparedStatement", prepared.as_any().encode_to_vec()),
-                        &connection,
-                    ))
+                    .do_action(Request::new(Action::new(
+                        "CreatePreparedStatement",
+                        prepared.as_any().encode_to_vec(),
+                    )))
                     .await,
                 transactional,
             );

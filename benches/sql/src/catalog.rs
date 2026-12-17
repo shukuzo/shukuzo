@@ -44,7 +44,7 @@ pub(crate) fn run() {
     let open = last - (last + 1) % BLOCKS_PER_FILE + 1;
     let owner = Head::new(Arc::clone(&store));
     let runtime = query::runtime();
-    let answer = |at: &Finalized, sql: &str| query::answer(&runtime, &owner, at, sql);
+    let answer = |at: &Finalized, sql: &str| query::answer(&owner, at, sql);
     let enabled = functions::names(&answer(&head, functions::SQL));
     let mut template = SessionStateBuilder::new_with_default_features()
         .with_config(SessionConfig::new().with_information_schema(false));

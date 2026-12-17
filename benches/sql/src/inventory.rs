@@ -1,5 +1,5 @@
 //! Compare the SQL runtime runs with code identities read directly at each captured state.
-//! The slice, declaration owner and one-worker Tokio runtime are built once.
+//! The slice and declaration owner are built once.
 use std::sync::Arc;
 
 use arrow::array::{
@@ -88,8 +88,7 @@ pub(crate) fn run() {
     let first = shukuzo_test_support::slice::slice().first.0.number;
     let open = last - (last + 1) % BLOCKS_PER_FILE + 1;
     let owner = Head::new(Arc::clone(&store));
-    let runtime = query::runtime();
-    let answer = |at: &Finalized, sql: &str| query::answer(&runtime, &owner, at, sql);
+    let answer = |at: &Finalized, sql: &str| query::answer(&owner, at, sql);
     for (place, block) in [
         ("head", last),
         ("open", open),

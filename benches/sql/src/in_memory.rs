@@ -29,14 +29,14 @@ pub(crate) fn run() {
     let runtime = query::runtime();
     // reason: the node holds one owner of the head's declarations for every statement it serves.
     let owner = Head::new(Arc::clone(&store));
-    let plan = |sql: &str| query::plan(&runtime, &owner, &head, sql);
+    let plan = |sql: &str| query::plan(&owner, &head, sql);
     let answer = |sql: &str| {
         let reader = plan(sql);
-        query::rows(&runtime, reader)
+        query::rows(reader)
     };
     let reader = plan(SQL);
     let schema = reader.schema();
-    let batches = query::collect(&runtime, reader);
+    let batches = query::collect(reader);
     let context = SessionContext::new();
     let _ = context
         .register_table("account", Arc::new(MemTable::try_new(schema, vec![batches]).unwrap()))

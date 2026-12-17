@@ -1,8 +1,8 @@
 //! Recorded Finney extrinsic positions beside native reads of the complete bodies.
 //! Open and closed partners hold the same finalized head, block ranges and complete recorded
 //! extrinsic bytes. Earlier ranges are already filed; closing only moves the final complete
-//! range. Each operation captures sources and charges fresh 64 MiB pools. Store, declarations
-//! and one-worker Tokio runtime are shared; importing and closing stay outside measurement.
+//! range. Each operation captures sources and charges fresh 64 MiB pools. Store and
+//! declarations are shared; importing and closing stay outside measurement.
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
@@ -116,8 +116,7 @@ pub(crate) fn run() {
     let complete = recorded(unclosed.clone());
     assert_eq!(complete.num_rows(), BLOCKS_PER_FILE as usize);
     let owner = Head::new(Arc::clone(&store));
-    let runtime = query::runtime();
-    let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
+    let answer = |sql: &str| query::answer(&owner, &head, sql);
     let run = |place: &str| {
         assert_eq!(store.head(), Some((last, head.hash())));
         let captured = direct(&store, &head, unclosed.clone());

@@ -542,7 +542,7 @@ pub fn open_admitted(
     let mut opening = admission
         .accept(chain, pruning, resources, config.prometheus_registry(), randomness)?
         .opening()?;
-    // Bound: run at most two pieces, recovery then one unfinished close, until ready or failed.
+    // Bound: Loading and at most one unfinished close precede readiness or failure.
     let store = loop {
         match opening {
             shukuzo_store::Opening::Ready(store) => break store,

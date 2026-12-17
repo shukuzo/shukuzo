@@ -223,16 +223,13 @@ impl Subscriptions {
         answer: MethodResponse,
         maximum: usize,
     ) -> Reply {
-        if !answer.is_subscription() {
+        if !answer.is_subscription() || answer.as_result().len() > maximum {
             self.channel
                 .borrow_mut()
                 .as_mut()
                 .expect("a subscription call made the channel before its completion")
                 .replies
                 .retain(|(_, pending)| !pending.same(reservation));
-            return Reply::Call(answer);
-        }
-        if answer.as_result().len() > maximum {
             return Reply::Call(answer);
         }
         let queued = reservation
@@ -2097,6 +2094,48 @@ pub(crate) mod tests {
         assert!(calls.answers.remaining() < calls.answers.limit());
         assert_eq!(small.into_bytes().as_ref(), expected[0].as_bytes());
         assert_eq!(large.into_bytes().as_ref(), expected[1].as_bytes());
+        assert_eq!(calls.answers.remaining(), calls.answers.limit());
+    }
+
+    #[tokio::test]
+    async fn oversized_subscription_rejection_releases_reply_entry() {
+        let calls = calls(jsonrpsee::RpcModule::new(()), Vec::new(), SMALL_MAXIMUM);
+        let subscriptions = Subscriptions::new(
+            BoundedSubscriptions::new(1),
+            Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
+            1,
+        );
+        let request = Request::admitted(
+            SMALL_MAXIMUM,
+            0,
+            calls.connection.clone(),
+            &calls.answers,
+            &calls.answer_slots,
+        )
+        .await
+        .unwrap();
+        let reservation = request
+            .response(&Id::Number(7))
+            .unwrap()
+            .subscription_reply(&Id::Number(7), size_of::<(Option<bytes::Bytes>, Serialization)>())
+            .await
+            .unwrap();
+        let _sink = subscriptions.sink(reservation.clone());
+        let oversized = MethodResponse::subscription_response(
+            Id::Number(7),
+            ResponsePayload::<()>::error(ErrorObjectOwned::owned(
+                1,
+                "x".repeat(SMALL_MAXIMUM + 64),
+                None::<()>,
+            )),
+            usize::MAX,
+        );
+        assert!(oversized.is_subscription());
+        assert!(oversized.as_result().len() > SMALL_MAXIMUM);
+        let reply = subscriptions.completed(&reservation, oversized, SMALL_MAXIMUM);
+        drop(reservation);
+        drop(request);
+        drop(reply);
         assert_eq!(calls.answers.remaining(), calls.answers.limit());
     }
 

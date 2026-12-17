@@ -29,14 +29,11 @@ pub(crate) fn run() {
         .next()
         .map(|(key, _)| hex::encode(&key[48..]))
         .unwrap();
-    // reason: a session's stream runs the partitions DataFusion spawns on the runtime's worker
-    // while the calling thread reads its batches, so the runtime keeps one worker of its own.
-    let runtime = query::runtime();
     // reason: the node holds one owner of the head's declarations for every statement it serves.
     let owner = Head::new(Arc::clone(&store));
     let answer = |sql: &str| {
-        let reader = query::plan(&runtime, &owner, &head, sql);
-        let rows = query::rows(&runtime, reader);
+        let reader = query::plan(&owner, &head, sql);
+        let rows = query::rows(reader);
         assert_eq!(rows, 1, "{sql}");
     };
     shukuzo_test_utils::bench::bench("answer SELECT 1", 50, || answer("SELECT 1"));

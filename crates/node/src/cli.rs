@@ -363,9 +363,8 @@ impl Location {
     }
 }
 
-/// The worker threads of the process's Tokio runtime. The network, sync, Flight SQL and its result
-/// streams, and JSON-RPC's accept and socket readiness run there; a synchronous wait on a worker
-/// goes through `block_in_place`.
+/// The worker threads of the process's Tokio runtime. The network, sync, and JSON-RPC's accept and
+/// socket readiness run there; a synchronous wait on a worker goes through `block_in_place`.
 const NODE_WORKERS: usize = 2;
 
 /// The process's Tokio runtime on `NODE_WORKERS` workers, counting its threads in the SDK's thread

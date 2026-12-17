@@ -13,19 +13,13 @@ use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
 use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
-use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::flight::Server;
 use shukuzo_sql::session::Head;
 use tonic::Request;
 
 use crate::{memory, query, small};
 
 const ITERATIONS: u32 = 16;
-
-fn request<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
-    let mut request = Request::new(value);
-    let _ = request.extensions_mut().insert(Arc::clone(connection));
-    request
-}
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
@@ -39,7 +33,6 @@ pub(crate) fn run() {
         None,
         runtime.handle().clone(),
     );
-    let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
     let served = |sql: &str| {
         runtime.block_on(async {
             let descriptor = FlightDescriptor::new_cmd(
@@ -47,15 +40,11 @@ pub(crate) fn run() {
                     .as_any()
                     .encode_to_vec(),
             );
-            let info = server
-                .get_flight_info(request(descriptor, &connection))
-                .await
-                .unwrap()
-                .into_inner();
+            let info = server.get_flight_info(Request::new(descriptor)).await.unwrap().into_inner();
             assert_eq!(info.endpoint.len(), 1);
             let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
             server
-                .do_get(request(ticket, &connection))
+                .do_get(Request::new(ticket))
                 .await
                 .unwrap()
                 .into_inner()
@@ -65,7 +54,7 @@ pub(crate) fn run() {
         })
     };
     let direct = |sql: &str| {
-        let (schema, batches) = query::batches(&runtime, &owner, &head, sql);
+        let (schema, batches) = query::batches(&owner, &head, sql);
         assert_eq!(batches.len(), 1);
         runtime
             .block_on(

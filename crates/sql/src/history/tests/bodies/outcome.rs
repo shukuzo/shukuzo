@@ -1333,7 +1333,6 @@ async fn discovery_uses_the_same_body_schema_as_the_session_block() {
          WHERE table_schema = 'public' AND table_name LIKE 'extrin_ics' ORDER BY ordinal_position",
     )
     .await;
-    let connection = Arc::new(crate::flight::Connection::new(16 << 20));
     let server = crate::flight::Server::new(
         Arc::new(Head::new(store)),
         64 << 20,
@@ -1345,10 +1344,9 @@ async fn discovery_uses_the_same_body_schema_as_the_session_block() {
         query: String::from("SELECT * FROM extrinsics WHERE block = 4095"),
         transaction_id: None,
     };
-    let mut descriptor = tonic::Request::new(FlightDescriptor::new_cmd(
-        prost::Message::encode_to_vec(&request.as_any()),
-    ));
-    let _ = descriptor.extensions_mut().insert(Arc::clone(&connection));
+    let descriptor = tonic::Request::new(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
+        &request.as_any(),
+    )));
     let described =
         Schema::try_from(server.get_schema(descriptor).await.unwrap().into_inner()).unwrap();
     let request = CommandGetTables {
@@ -1357,13 +1355,11 @@ async fn discovery_uses_the_same_body_schema_as_the_session_block() {
         include_schema: true,
         ..Default::default()
     };
-    let mut descriptor = tonic::Request::new(FlightDescriptor::new_cmd(
-        prost::Message::encode_to_vec(&request.as_any()),
-    ));
-    let _ = descriptor.extensions_mut().insert(Arc::clone(&connection));
+    let descriptor = tonic::Request::new(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
+        &request.as_any(),
+    )));
     let mut reply = server.get_flight_info(descriptor).await.unwrap().into_inner();
-    let mut ticket = tonic::Request::new(reply.endpoint.remove(0).ticket.unwrap());
-    let _ = ticket.extensions_mut().insert(connection);
+    let ticket = tonic::Request::new(reply.endpoint.remove(0).ticket.unwrap());
     let response = server.do_get(ticket).await.unwrap().into_inner();
     let batches: Vec<_> = FlightRecordBatchStream::new_from_flight_data(
         response.map_err(arrow_flight::error::FlightError::from),

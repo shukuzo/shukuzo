@@ -590,12 +590,6 @@ impl History {
         Ok(rows)
     }
 
-    /// The committed open blocks this capture reads: every entry's changes after the flat state.
-    pub fn open_blocks(&self) -> Option<RangeInclusive<u32>> {
-        let first = self.origin?.changes();
-        if first <= *self.blocks.end() { Some(first..=*self.blocks.end()) } else { None }
-    }
-
     /// The store's first history point: the first block whose snapshots a typed read starts at.
     pub fn first(&self) -> Option<u32> {
         self.first
@@ -626,23 +620,6 @@ impl History {
         let facts = &self.sources.published;
         self.emit_files(entry, blocks, budget, facts, &facts.catalogue, emit)?;
         Ok(rows)
-    }
-
-    /// Emits the captured files for one read after checking that the requested state is kept.
-    pub fn scan_sources<Emit: FnMut(&Storage, RangeInclusive<u32>) -> Result<(), StoreError>>(
-        &self,
-        entry: &Entry,
-        blocks: RangeInclusive<u32>,
-        emit: Emit,
-    ) -> Result<(), StoreError> {
-        let budget = self.budget.as_ref();
-        let through = self.file_blocks(&blocks)?;
-        if through.end() > self.blocks.end() {
-            return Err(StoreError::MissingHistory { block: *through.start() });
-        }
-        self.kept_at(entry, &through, budget)?;
-        let facts = &self.sources.published;
-        self.emit_files(entry, blocks, budget, facts, &facts.catalogue, emit)
     }
 
     /// Uses the private replay predecessor only when deriving an on-window lookup.

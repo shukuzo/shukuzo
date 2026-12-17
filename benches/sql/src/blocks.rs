@@ -1,7 +1,7 @@
 //! Block-number and hash answers beside direct captured store headers and Arrow
 //! construction. Both paths read identical ascending ranges with fresh 64 MiB pools. The
 //! recorded slice is built once, including its bootstrap, commits and complete-range closing;
-//! its store, declaration owner and one-worker Tokio runtime are shared by every line.
+//! its store and declaration owner are shared by every line.
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -48,8 +48,7 @@ pub(crate) fn run() {
     let first = shukuzo_test_support::slice::slice().first.0.number;
     let open = last - (last + 1) % BLOCKS_PER_FILE + 1;
     let owner = Head::new(Arc::clone(&store));
-    let runtime = query::runtime();
-    let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
+    let answer = |sql: &str| query::answer(&owner, &head, sql);
     for count in [1, 8, 16] {
         let places = [
             ("head", last + 1 - count),

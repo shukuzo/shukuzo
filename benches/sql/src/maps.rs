@@ -327,7 +327,6 @@ fn direct(
 }
 
 pub(crate) fn run() {
-    let runtime = query::runtime();
     let batch_rows = SessionConfig::new().batch_size();
     for rows in [1, 16, 256] {
         let (_directory, store, input) = store(rows);
@@ -340,7 +339,7 @@ pub(crate) fn run() {
         let typed = DeclaredStorage::load(&store, "Measure", "Map", AT);
         let complete = verify(&store, &head, &input, batch_rows);
         let owner = Head::new(Arc::clone(&store));
-        let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
+        let answer = |sql: &str| query::batch(&owner, &head, sql);
         let run = |place: &str| {
             assert_eq!(store.head(), Some((last, head.hash())));
             assert_eq!(verify(&store, &head, &input, batch_rows), complete);

@@ -736,10 +736,10 @@ fn derived_changes_survive_reopen() {
                 assert_matches!(exact, Err(StoreError::MissingHistory { block: 27 }));
                 assert!(matches!(cursor, Err(StoreError::MissingHistory { block: 27 })));
                 for start in [27, 28] {
-                    assert_matches!(
-                        history.scan_sources(&first, start..=31, |_, _| panic!("unseeded scan")),
+                    assert!(matches!(
+                        history.scan(&Kind::Storage(Storage::Changes(first.clone())), start..=31),
                         Err(StoreError::MissingHistory { block }) if block == start
-                    );
+                    ));
                 }
             }
             if omitted == [(Kind::Storage(Storage::Changes(Entry::Extrinsics)), 28)] {

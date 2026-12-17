@@ -633,7 +633,7 @@ pub(crate) fn prerequisite(
             if start < first {
                 return Err(StoreError::MissingHistory { block: start });
             }
-            let floor = floor(store, &published.published, catalogue, entry, first);
+            let floor = floor(store, &published.published, catalogue, entry, start);
             if floor <= start {
                 return Ok(());
             }
@@ -750,23 +750,21 @@ fn closed(
 }
 
 /// The first block from which the store keeps `entry`'s history for reconstruction
-/// in a store keeping every entry: its latest snapshot at or before the pruning window's first
-/// block, whose later changes pruning keeps, else that block, and never before the starting state.
+/// at `at`: its latest snapshot at or before `at`, whose later changes pruning keeps, else the
+/// pruning window's first block.
 fn floor(
     store: &Store,
     facts: &Published,
     catalogue: &crate::store::FileCatalogue<'_>,
     entry: &Entry,
-    start: u32,
+    at: u32,
 ) -> u32 {
-    let Some(window) = crate::prune::window(store, facts) else { return start };
-    let first = *window.start();
-    let anchor = crate::state::kept::holding::bounded(facts, catalogue.latest(entry, first), first);
-    let kept = match anchor.snapshot() {
+    let Some(window) = crate::prune::window(store, facts) else { return at };
+    let anchor = crate::state::kept::holding::bounded(facts, catalogue.latest(entry, at), at);
+    match anchor.snapshot() {
         Some(crate::import::history::point::Catalogued { key: (_, from), held: _ }) => *from,
-        None => first,
-    };
-    kept.max(start)
+        None => *window.start(),
+    }
 }
 
 /// The block before the first identity row from `after` that no changes file of `written` holds.

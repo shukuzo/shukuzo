@@ -66,7 +66,7 @@ pub fn bind(
         {
             Ok(None)
         }
-        // plainstyle-allow(io-error-constructor): public `io::Result` signature cannot change, and returning the raw OS error would drop the listener name, address and flag
+        // plainstyle-allow(io-error-constructor): returning the raw OS error would drop the listener name, address and flag
         Err(error) => Err(io::Error::new(
             error.kind(),
             format!(
@@ -89,7 +89,7 @@ pub fn listen(socket: Socket) -> io::Result<std::net::TcpListener> {
         let error = io::Error::from_raw_os_error(error.raw_os_error());
         return match socket.local_addr() {
             Ok(address) => {
-                // plainstyle-allow(io-error-constructor): public `io::Result` signature cannot change, and returning the raw OS error would drop the bound address
+                // plainstyle-allow(io-error-constructor): returning the raw OS error would drop the bound address
                 Err(io::Error::new(error.kind(), format!("listen at {address}: {error}")))
             }
             Err(_) => Err(error),

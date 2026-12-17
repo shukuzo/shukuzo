@@ -158,6 +158,23 @@ fn only_the_sdk_account_takes_ss58_text() {
     ));
 }
 
+#[test]
+fn optional_sdk_account_argument_accepts_fixed_binary_from_ss58() {
+    let mut registry = Registry::new();
+    let optional_id = registry.register_type(&scale_info::meta_type::<Option<AccountId32>>()).id;
+    let metadata = runtime::registry_metadata(registry.into());
+    let runtime = shukuzo_core::schema::declaration::Runtime::read(&metadata.1).unwrap();
+    let tree = runtime.tree(optional_id).unwrap();
+    let mut charge = Charge::default();
+    let domain = Shape::bound("sdk", &tree.root, &mut charge).unwrap().column().unwrap();
+    let account = AccountId32::new([7; 32]);
+    let format = Format::bind(42).unwrap();
+    let value = ScalarValue::FixedSizeBinary(32, Some(AsRef::<[u8]>::as_ref(&account).to_vec()));
+
+    let encoded = declared::encode_argument(&domain, &value, Some(format), &mut charge).unwrap();
+    assert_eq!(encoded, Some(account).encode());
+}
+
 #[tokio::test]
 async fn absent_method_names_the_requested_block_and_every_declaration() {
     let mut metadata = bodies::metadata(scale_info::meta_type::<[u8; 32]>(), Vec::new());

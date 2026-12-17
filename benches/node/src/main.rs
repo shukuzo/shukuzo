@@ -59,7 +59,7 @@ fn main() -> std::process::ExitCode {
     );
     let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
         &[("announcement", announcement::run)],
-        // Serving fixtures retain a cache worker or an assembled service, often both.
+        // Serving fixtures retain an assembled service.
         &[
             ("rpc", rpc::run),
             ("blocks", blocks::run),

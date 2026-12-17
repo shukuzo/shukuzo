@@ -62,15 +62,12 @@ pub(crate) fn run() {
     }
     let (signer, _) = signed.iter().max_by_key(|(_, count)| **count).unwrap();
     let signer = hex::encode(signer);
-    // reason: a session's stream runs the partitions DataFusion spawns on the runtime's worker
-    // while the calling thread reads its batches, so the runtime keeps one worker of its own.
-    let runtime = query::runtime();
     // reason: the node holds one owner of the head's declarations for every statement it serves.
     let owner = Head::new(Arc::clone(&store));
     let new_owner = || Head::new(Arc::clone(&store));
     let rows = |owner: &Head, sql: &str| -> usize {
-        let reader = query::plan(&runtime, owner, &head, sql);
-        query::rows(&runtime, reader)
+        let reader = query::plan(owner, &head, sql);
+        query::rows(reader)
     };
 
     shukuzo_test_utils::bench::bench("start a session", 200, || {

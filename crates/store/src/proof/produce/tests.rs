@@ -684,7 +684,7 @@ fn a_public_anchor_survives_the_head_becoming_historical() {
         crate::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks: 31..=63 };
     let history = store.history(&finalized, &[request], None).unwrap();
     assert!(matches!(
-        history.scan_sources(&entry, 31..=31, |_, _| Ok(())),
+        history.scan(&file::Kind::Storage(file::Storage::Changes(entry.clone())), 31..=31),
         Err(crate::StoreError::MissingHistory { block: 31 })
     ));
     let proof =
@@ -763,16 +763,14 @@ fn a_floor_snapshot_keeps_its_predecessor_private() {
     let request =
         crate::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks: 63..=63 };
     let history = store.history(&finalized, &[request], None).unwrap();
-    let mut snapshots = Vec::new();
-    history
-        .scan_sources(&entry, 63..=63, |kind, range| {
-            if matches!(kind, file::Storage::Snapshot(_)) {
-                snapshots.push(range);
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(snapshots.as_slice(), core::slice::from_ref(&(63..=63)));
+    let (row, _) = history.point_row(
+        &entry,
+        63,
+        key,
+        crate::availability::Provenance::Reported,
+        &mut shukuzo_core::memory::Charge::default(),
+    );
+    assert!(row.unwrap().is_none());
 
     let proof =
         crate::proof::produce::interval(&store, 63..=63, &BTreeSet::from([entry]), None).unwrap();
@@ -781,6 +779,31 @@ fn a_floor_snapshot_keeps_its_predecessor_private() {
     };
     assert!(!files.contains(&file));
     assert!(files.contains(&replacement));
+    assert!(proof.verify(store.chain(), &crate::store::tests::budget()).unwrap().is_right());
+}
+
+#[test]
+fn interval_proof_accepts_code_prerequisite_before_floor_snapshot() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), Some(1));
+    let code = Entry::Main(Entry::of(sp_core::storage::well_known_keys::CODE).into_owned());
+    let mut head = chain.headers[0].clone();
+    for _ in 30..=63 {
+        head = retention::append(&chain, &store, &head, Vec::new(), Vec::new());
+    }
+    assert_eq!(head.number, 63);
+    let bytes = store.value(&head.hash(), sp_core::storage::well_known_keys::CODE).unwrap();
+    let _ =
+        snapshot_at(&store, &code, 63, sp_core::storage::well_known_keys::CODE, bytes.as_deref());
+    assert_eq!(store.prune().unwrap(), Some(63));
+    let proof = crate::proof::produce::interval(
+        &store,
+        63..=63,
+        &BTreeSet::from([Entry::Extrinsics]),
+        None,
+    )
+    .unwrap();
     assert!(proof.verify(store.chain(), &crate::store::tests::budget()).unwrap().is_right());
 }
 

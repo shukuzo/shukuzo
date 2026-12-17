@@ -748,7 +748,8 @@ impl Session {
         let (control, started) = self.start();
         control::contained_future(self.schema_inner(sql, parameters))
             .await
-            .map_err(|error| pool::refusal(error, &control, started))
+            .map_err(move |error| pool::refusal(error, &control, started))
+            .map(Result::ok)
     }
 
     fn start(&self) -> (Arc<StatementControl>, std::time::Instant) {
@@ -834,7 +835,8 @@ impl Session {
         mut self,
         sql: &str,
         parameters: Option<Vec<ScalarAndMetadata>>,
-    ) -> Result<Option<(exported::SchemaResult, ParameterFields)>, DataFusionError> {
+    ) -> Result<Result<(exported::SchemaResult, ParameterFields), state::Return>, DataFusionError>
+    {
         let mut fields = ParameterFields::default();
         let mode = match parameters {
             Some(values) => Parameters::Bound(values),
@@ -842,7 +844,7 @@ impl Session {
         };
         let Some((plan, statement)) = self.prepare_inner(sql, mode, Relations::Declared).await?
         else {
-            return Ok(None);
+            return Ok(Err(state::Return(Some(self))));
         };
         let schema = if fields.count == 0 {
             execution::physical_plan(&self.state, &plan).await?.schema()
@@ -854,7 +856,7 @@ impl Session {
             statement.field_owners(),
             state::Return(Some(self)),
         );
-        Ok(Some((result, fields)))
+        Ok(Ok((result, fields)))
     }
 
     /// Binds the declaration to this statement's publication and follows finality when unpinned.

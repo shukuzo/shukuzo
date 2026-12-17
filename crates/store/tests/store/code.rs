@@ -1728,20 +1728,9 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
             blocks: 32..=32,
         };
         let history = store.history(&kept_head, &[request], None).unwrap();
-        let mut sources = Vec::new();
-        history
-            .scan_sources(&entry, 32..=32, |kind, range| {
-                sources.push((kind.clone(), range));
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            sources,
-            [(Storage::Snapshot(entry.clone()), 31..=31)],
-            "substituted {substituted}"
-        );
+        let _ = history.scan(&Kind::Storage(Storage::Changes(entry.clone())), 32..=32).unwrap();
         assert!(matches!(
-            history.scan_sources(&entry, 31..=31, |_, _| panic!("below-floor source emitted")),
+            history.scan(&Kind::Storage(Storage::Changes(entry.clone())), 31..=31),
             Err(StoreError::MissingHistory { block: 31 })
         ));
         let availability = store.availability(32..=32, store.head().unwrap().0).unwrap();

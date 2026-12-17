@@ -339,8 +339,11 @@ impl Unchecked {
         headers: Headers,
     ) -> Result<Capture, StoreError> {
         let Self { at, states, context, charge, lease } = self;
-        if header_in(store.core(), current, at.0)? != Some(at.1) {
+        let Some(kept) = header_in(store.core(), current, at.0)? else {
             return Err(StoreError::MissingCode { block: at.0 });
+        };
+        if kept != at.1 {
+            return Err(StoreError::RecordMismatch);
         }
         let (sources, charge, reader) = history::leased_sources(
             store,

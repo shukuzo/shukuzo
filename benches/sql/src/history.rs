@@ -181,8 +181,7 @@ pub(crate) fn run() {
     let range = store.unclosed().unwrap().unwrap();
     assert_eq!(*range.start() + BLOCKS_PER_FILE - 1, end);
     let owner = Head::new(Arc::clone(&store));
-    let runtime = query::runtime();
-    let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
+    let answer = |sql: &str| query::answer(&owner, &head, sql);
     let mut declarations = Vec::new();
     for (name, sequence, names) in
         [("Number", false, &["block", "value"][..]), ("Events", true, &["block"][..])]

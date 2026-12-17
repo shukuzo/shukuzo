@@ -101,7 +101,7 @@ pub(crate) fn run() {
     let complete = batch(&recorded, true);
     let owner = Head::new(Arc::clone(&store));
     let runtime = query::runtime();
-    let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
+    let answer = |sql: &str| query::answer(&owner, &head, sql);
     let directional = |reverse, count, headers| {
         read(&store, &head, range.clone(), reverse, count, headers, &memory::pool())
     };

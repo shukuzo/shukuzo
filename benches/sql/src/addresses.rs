@@ -42,7 +42,7 @@ pub(crate) fn run() {
     let format = store.chain().ss58_format().unwrap();
     let owner = Head::new(store);
     let runtime = query::runtime();
-    let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
+    let answer = |sql: &str| query::batch(&owner, &head, sql);
     let enabled = functions::names(&[answer(functions::SQL)]);
     let mut config = SessionConfig::new()
         .with_information_schema(false)

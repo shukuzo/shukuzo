@@ -793,6 +793,7 @@ fn spawn_flight(
         .thread_name("shukuzo-sql")
         .enable_all()
         .build()?;
+    let wire = sql.wire.insert(wire);
     let server = Server::new(flight_sql.0, QUERY_BYTES, QUERY_MEMORY, flight_sql.1, pool);
     // reason: a Flight SQL failure ends the store, so its task is an ordinary one. The
     // SDK's essential-task wrapper would log its end without the cause first.
@@ -816,7 +817,6 @@ fn spawn_flight(
             // reason: its incoming connections never end, so serving that returns has failed.
             Err(CommandError::ServingClosed)
         }));
-    sql.wire = Some(wire);
     task_manager.spawn_handle().spawn("flight-sql", None, async move {
         let _sql_guard = sql;
         serving

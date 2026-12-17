@@ -230,8 +230,7 @@ pub(crate) fn run() {
         .ss58_format()
         .and_then(|format| shukuzo_core::ss58::Format::bind(u16::from(format)));
     let owner = Head::new(Arc::clone(&store));
-    let runtime = query::runtime();
-    let answer = |sql: &str| query::batches(&runtime, &owner, &head, sql);
+    let answer = |sql: &str| query::batches(&owner, &head, sql);
     let cases = [
         ("Number", "scalar", &scalar, &number, None, vec![1]),
         ("Account", "present", &map, &account, Some(present_ids.as_slice()), vec![1, 8, POINTS]),

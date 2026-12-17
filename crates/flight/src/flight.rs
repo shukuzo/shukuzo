@@ -1,7 +1,7 @@
 //! Flight SQL connections, request deadlines and HTTP/2 streams.
 
 use core::pin::Pin;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -12,7 +12,7 @@ use arrow_flight::flight_service_server::FlightServiceServer;
 use futures::{StreamExt as _, stream};
 use hyper::body::{Bytes, Frame};
 use shukuzo_node::{listener, sockets};
-use shukuzo_sql::flight::{self, Connection, Server};
+use shukuzo_sql::flight::{self, Server};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -25,6 +25,40 @@ use tonic::transport::server::Connected;
 
 /// Concurrent HTTP/2 streams per Flight connection.
 const STREAMS: usize = 64;
+/// The refusal when a stream does not fit the shared input budget.
+const INPUT_FULL: &str = "Flight input memory is full";
+
+struct Connection {
+    inputs: Arc<Semaphore>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the connection's tasks set the flag while the timer reads it"
+    )]
+    requested: AtomicBool,
+}
+
+impl Connection {
+    fn new(inputs: Arc<Semaphore>) -> Self {
+        Self {
+            inputs,
+            #[expect(
+                clippy::disallowed_types,
+                reason = "the flag that the `requested` field declares"
+            )]
+            requested: AtomicBool::new(false),
+        }
+    }
+
+    fn request(&self) {
+        // reason: the flag publishes only itself; the reader acts on the flag alone.
+        self.requested.store(true, Ordering::Release);
+    }
+
+    fn requested(&self) -> bool {
+        // reason: pairs with the store in `request`; no other memory depends on the flag.
+        self.requested.load(Ordering::Acquire)
+    }
+}
 
 /// Accepts the next connection on any of `listeners`, of which there is at least one.
 async fn accept(listeners: &[TcpListener]) -> TcpStream {
@@ -74,8 +108,8 @@ struct Charge {
 impl Charge {
     fn grow(&self, bytes: usize) -> Result<(), Status> {
         let count = u32::try_from(bytes).expect("a Flight request fits in u32");
-        let Ok(permit) = self.connection.inputs().try_acquire_many(count) else {
-            return Err(Status::resource_exhausted(flight::INPUT_FULL));
+        let Ok(permit) = self.connection.inputs.try_acquire_many(count) else {
+            return Err(Status::resource_exhausted(INPUT_FULL));
         };
         permit.forget();
         // reason: the count publishes no other memory.
@@ -86,7 +120,7 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.connection.inputs().add_permits(*self.bytes.get_mut());
+        self.connection.inputs.add_permits(*self.bytes.get_mut());
     }
 }
 
@@ -301,7 +335,7 @@ impl Service<http::Request<Body>> for Requests {
             .expect("the Flight socket attaches its connection");
         connection.request();
         let charge = Charge {
-            connection: Arc::clone(&connection),
+            connection,
             #[expect(
                 clippy::disallowed_types,
                 reason = "the count that the `bytes` field declares"
@@ -311,7 +345,6 @@ impl Service<http::Request<Body>> for Requests {
         if let Err(status) = charge.grow(STREAM_BYTES) {
             return Box::pin(core::future::ready(Ok(status.into_http())));
         }
-        let _ = req.extensions_mut().insert(connection);
         let memory = Arc::new(charge);
         let request = req.map(|body| Input {
             body,
@@ -336,9 +369,8 @@ impl Service<http::Request<Body>> for Requests {
 /// Serves Flight on `listeners` until the transport fails.
 ///
 /// A connection has `first_request` to start a request. Each stream has that long to send its
-/// request body. At `age`, the HTTP/2 connection drains its active streams before closing. A
-/// disconnected socket drops its prepared handles. Dropping `DoGet` drops its query, as does
-/// waiting for stream credit for [`sockets::KEEPALIVE_TIMEOUT`].
+/// request body. At `age`, the HTTP/2 connection drains its active streams before closing. Dropping
+/// `DoGet` drops its query, as does waiting for stream credit for [`sockets::KEEPALIVE_TIMEOUT`].
 ///
 /// # Errors
 ///
@@ -413,8 +445,6 @@ const CONNECTION_BYTES: usize = WINDOW
     + size_of::<Socket>()
     + size_of::<Connection>()
     + size_of::<Sleep>();
-/// Prepared statements on one connection share 16 MiB of the input budget.
-const PREPARED_BYTES: usize = 16 << 20;
 
 async fn admitted(
     listeners: &[TcpListener],
@@ -429,7 +459,7 @@ async fn admitted(
     let io = accept(listeners).await;
     Socket {
         io,
-        connection: Arc::new(Connection::shared(PREPARED_BYTES, Arc::clone(inputs))),
+        connection: Arc::new(Connection::new(Arc::clone(inputs))),
         outputs: Arc::default(),
         deadline: Box::pin(tokio::time::sleep(first_request)),
         memory,
@@ -544,7 +574,7 @@ mod tests {
     use tonic::body::Body;
     use tonic::codegen::Service as _;
 
-    use crate::flight::{Outputs, Requests};
+    use crate::flight::{Connection, Outputs, Requests};
 
     fn store() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
         let (chain, storage) = shukuzo_store::chain::Request::try_new(
@@ -586,18 +616,13 @@ mod tests {
         }
     }
 
-    fn request(
-        body: Body,
-        method: &str,
-        connection: &Arc<shukuzo_sql::flight::Connection>,
-    ) -> http::Request<Body> {
+    fn request(body: Body, method: &str, connection: &Arc<Connection>) -> http::Request<Body> {
         let mut request = http::Request::builder()
             .method("POST")
             .uri(format!("/arrow.flight.protocol.FlightService/{method}"))
             .header("content-type", "application/grpc")
             .body(body)
             .unwrap();
-        let _ = request.extensions_mut().insert(Arc::clone(connection));
         let _ =
             request.extensions_mut().insert((Arc::clone(connection), Arc::<Outputs>::default()));
         request
@@ -626,7 +651,8 @@ mod tests {
             (&["Handshake", "DoExchange", "Unknown"][..], &message[..], false),
         ] {
             for &method in methods {
-                let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
+                let connection =
+                    Arc::new(Connection::new(Arc::new(tokio::sync::Semaphore::new(16 << 20))));
                 let input = async || {
                     if chunks.is_empty() && !trailers {
                         Body::empty()
@@ -1040,8 +1066,7 @@ mod tests {
         let data = Bytes::from(vec![0; 8192]);
         let budget = 3 * (stream + prefix.len()) + 2 * data.len();
         let inputs = Arc::new(tokio::sync::Semaphore::new(budget));
-        let connection =
-            Arc::new(shukuzo_sql::flight::Connection::shared(16 << 20, Arc::clone(&inputs)));
+        let connection = Arc::new(Connection::new(Arc::clone(&inputs)));
         let mut partial = |method| {
             let frames = futures::stream::iter([prefix.clone(), data.clone()])
                 .map(|bytes| Ok::<_, tonic::Status>(Frame::data(bytes)))
@@ -1100,10 +1125,8 @@ mod tests {
         );
         let descriptor =
             FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
-        let mut request = tonic::Request::new(descriptor.clone());
-        let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
-        let _ = request.extensions_mut().insert(connection);
-        let expected = server.get_schema(request).await.unwrap().into_inner();
+        let expected =
+            server.get_schema(tonic::Request::new(descriptor.clone())).await.unwrap().into_inner();
         let (address, task) = start(server, first_request, AGE).await;
         for method in ["GetSchema", "DoPut", "ListActions", "Handshake", "DoExchange"] {
             let mut socket = open(address).await;
@@ -1177,10 +1200,8 @@ mod tests {
         );
         let descriptor =
             FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
-        let mut request = tonic::Request::new(descriptor.clone());
-        let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
-        let _ = request.extensions_mut().insert(connection);
-        let expected = server.get_schema(request).await.unwrap().into_inner();
+        let expected =
+            server.get_schema(tonic::Request::new(descriptor.clone())).await.unwrap().into_inner();
         let (address, task) = start(server, Duration::from_millis(500), AGE).await;
         for method in ["Handshake", "DoExchange", "Unknown"] {
             let mut socket = open(address).await;

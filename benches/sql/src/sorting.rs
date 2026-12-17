@@ -16,7 +16,7 @@ pub(crate) fn run() {
     let owner = Head::new(store);
     let answer = |sql: &str| {
         let session = owner.session(None, crate::memory::QUERY_BYTES).unwrap().unwrap();
-        query::drain(session.execute(sql, Vec::new()).unwrap())
+        query::collect(session.execute(sql, Vec::new()).unwrap())
     };
     for rows in [1_i64, 8, 32, 8192, 65_536, 131_072, 200_000, 1_000_000] {
         let sql = format!("SELECT i FROM generate_series(1,{rows}) AS g(i) ORDER BY i DESC");

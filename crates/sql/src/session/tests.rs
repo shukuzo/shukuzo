@@ -299,7 +299,7 @@ fn token_bound_statements_fit_the_work_budget() {
         statements.push(sql);
     }
     statements.push(format!("{}\n-- {}", statements[0], "0+".repeat(bound)));
-    // reason: planning runs inline on a SQL serving thread, so it gets that thread's stack.
+    // reason: planning runs on a statement pool thread, so it gets that thread's stack.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(crate::flight::PLANNING_STACK_BYTES)
@@ -507,7 +507,7 @@ fn number_literals_read_positionally() {
     }
 }
 
-/// Statements at the token bound plan and run on a SQL serving thread's stack: a left-deep sum, a left-deep division,
+/// Statements at the token bound plan and run on a statement pool thread's stack: a left-deep sum, a left-deep division,
 /// a disjunction, and parentheses and `CASE` nested to the parser's depth limit. Scalar
 /// subqueries nested to that limit are refused by the planning bound before planning.
 #[test]
@@ -642,4 +642,25 @@ fn arguments_use_datafusion_constants() {
             .unwrap_err();
         assert!(error.to_string().contains("bound constants"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn deferred_prepare_returns_session_state() {
+    let (_directory, store) = crate::history::tests::genesis_store(2);
+    let head = Head::new(store);
+    let declared = head.declared(None).unwrap().unwrap();
+    let start = || {
+        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+            Arc::new(crate::session::pool::Pool::new(64 << 20));
+        let offered = Arc::as_ptr(&pool);
+        let session = head.served(&declared, pool).unwrap();
+        let reused = !core::ptr::eq(offered, Arc::as_ptr(session.control().pool()));
+        (session, reused)
+    };
+    let (first, first_reused) = start();
+    assert!(!first_reused);
+    assert!(first.schemas("SELECT * FROM blocks VERSION AS OF $1", None).await.unwrap().is_none());
+    let (second, second_reused) = start();
+    assert!(second_reused);
+    assert!(second.schemas("SELECT * FROM blocks VERSION AS OF $1", None).await.unwrap().is_none());
 }

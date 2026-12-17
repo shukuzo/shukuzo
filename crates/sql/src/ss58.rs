@@ -223,13 +223,13 @@ pub(crate) fn expressions(
             }
             return core::ops::ControlFlow::Continue(());
         }
-        let udf = match bindings.get(&format!("{}", function.name)) {
-            Ok(udf) => udf,
-            Err(error) => return core::ops::ControlFlow::Break(Err(error)),
-        };
         if let [owner, member] = function.name.0.as_slice()
             && let (Some(owner), Some(member)) = (owner.as_ident(), member.as_ident())
         {
+            let udf = match bindings.get(&format!("{}.{}", owner.value, member.value)) {
+                Ok(udf) => udf,
+                Err(error) => return core::ops::ControlFlow::Break(Err(error)),
+            };
             let Some(udf) = udf else {
                 return core::ops::ControlFlow::Break(Ok(Some((
                     owner.value.clone(),

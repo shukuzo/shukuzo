@@ -282,3 +282,16 @@ async fn a_statement_resolves_only_the_names_it_uses() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn quoted_declared_function_name_does_not_report_missing_declaration() {
+    let (_directory, store) = crate::history::tests::genesis_store(2);
+    let head = crate::session::Head::new(store);
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let error = session
+        .prepare("SELECT \"Ledger\".\"Map\"(1)", Vec::new(), false)
+        .await
+        .expect_err("quoted two-part function name should be refused by the engine");
+    let text = crate::error::wording(&error).to_string();
+    assert_eq!(text, "Invalid function '\"Ledger\".\"Map\"'; Possible function 'Ledger.Map'");
+}

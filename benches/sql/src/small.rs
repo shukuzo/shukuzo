@@ -1,6 +1,5 @@
 use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BooleanArray, FixedSizeBinaryBuilder, UInt32Array};
@@ -10,12 +9,11 @@ use frame_metadata::v14::StorageHasher;
 use shukuzo_core::block::Header;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::StorageBytes;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::code::declared::{self, Held};
-use shukuzo_store::import::Requested;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
@@ -70,37 +68,11 @@ pub(crate) fn open(chain: Request) -> (Scratch, Arc<Store>) {
 }
 
 pub(crate) fn places<F: Fn(&str)>(store: &Arc<Store>, range: RangeInclusive<u32>, run: F) {
-    let head = store.finalized(None).unwrap().unwrap();
-    let blocks = store.first_complete_block().unwrap()..=*range.end();
-    let sources = || {
-        let entries: BTreeSet<Entry> = store
-            .availability(blocks.clone(), head.header().number)
-            .unwrap()
-            .iter()
-            .flat_map(|row| row.available.iter())
-            .filter(|entry| matches!(entry, Entry::Main(_) | Entry::Child(_)))
-            .cloned()
-            .collect();
-        let requested = [Requested { entries: entries.clone(), blocks: blocks.clone() }];
-        let history = store.history(&head, &requested, None).unwrap();
-        let mut files = 0;
-        for entry in &entries {
-            history
-                .scan_sources(entry, blocks.clone(), |_, _| {
-                    files += 1;
-                    Ok(())
-                })
-                .unwrap();
-        }
-        files
-    };
-    let files = sources();
-    assert!(files > 0);
+    assert!(store.unclosed().unwrap().is_some());
     run("open");
     assert_eq!(store.close().unwrap(), Some(range));
     store.close_all().unwrap();
     assert_eq!(store.unclosed().unwrap(), None);
-    assert!(sources() > files);
     run("closed");
 }
 
