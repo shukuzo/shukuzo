@@ -47,7 +47,9 @@ fn event_rows(
     };
     let domain = &run.domain;
     let mut admit = tests::admission();
-    let events = extract::Events::try_new(storage, &[(0, run.index.domain(), domain)], &mut admit)?;
+    let Entry::Index(path) = index else { unreachable!("index entry") };
+    let path = path.to_string();
+    let events = extract::Events::try_new(storage, &[(0, path.as_str(), domain)], &mut admit)?;
     let mut rows = Ordinals::default();
     assert!(events.values(10, bytes, &[0], &mut Ordinals::default(), &mut admit, |_, row| {
         rows.event(10, row?);

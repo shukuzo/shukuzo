@@ -497,7 +497,12 @@ fn scanner_reserves_its_workspace_before_allocating() {
     let mut charge = crate::support::decode::limited(1);
     let selection = crate::support::schema::scan_selection();
     let (result, refused) = shukuzo_test_utils::allocations::counted(|| {
-        Program::reporting(&declared.binding(), &selection, |_| Ok(Some(0)), &mut charge)
+        Program::reporting(
+            &declared.binding(),
+            &selection,
+            shukuzo_core::decode::program::declared::Report::Members(&mut |_| Ok(Some(0))),
+            &mut charge,
+        )
     });
     let AlignmentError::Decode(DecodeError::InsufficientMemory { requested }) = result.unwrap_err()
     else {
@@ -508,21 +513,37 @@ fn scanner_reserves_its_workspace_before_allocating() {
     assert_eq!(refused.allocations, 0);
 
     let (mut probe, sizes) = crate::support::decode::reservations(1 << 20);
-    let probed =
-        Program::reporting(&declared.binding(), &selection, |_| Ok(Some(0)), &mut probe).unwrap();
+    let probed = Program::reporting(
+        &declared.binding(),
+        &selection,
+        shukuzo_core::decode::program::declared::Report::Members(&mut |_| Ok(Some(0))),
+        &mut probe,
+    )
+    .unwrap();
     let peak = sizes.lock().unwrap().iter().copied().max().unwrap();
     let expected_used = probe.budget().unwrap().limit() - probe.budget().unwrap().remaining();
     drop(probed);
     let mut tight = crate::support::decode::limited(peak - 1);
     assert!(matches!(
-        Program::reporting(&declared.binding(), &selection, |_| Ok(Some(0)), &mut tight),
+        Program::reporting(
+            &declared.binding(),
+            &selection,
+            shukuzo_core::decode::program::declared::Report::Members(&mut |_| Ok(Some(0))),
+            &mut tight,
+        ),
         Err(AlignmentError::Decode(DecodeError::InsufficientMemory { requested: _ }))
     ));
     assert_eq!(tight.bytes(), 0);
 
     let (mut charge, sizes) = crate::support::decode::reservations(peak);
     let (program, compiled) = shukuzo_test_utils::allocations::counted(|| {
-        Program::reporting(&declared.binding(), &selection, |_| Ok(Some(0)), &mut charge).unwrap()
+        Program::reporting(
+            &declared.binding(),
+            &selection,
+            shukuzo_core::decode::program::declared::Report::Members(&mut |_| Ok(Some(0))),
+            &mut charge,
+        )
+        .unwrap()
     });
     let budget = charge.budget().unwrap();
     let used = budget.limit() - budget.remaining();

@@ -13,7 +13,6 @@ use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
 use scale_info::TypeDef;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::declaration::Tree;
 
 use crate::columns::Declared;
 
@@ -57,7 +56,7 @@ pub(crate) fn run() {
     let scanner = Program::reporting(
         &records.binding(),
         &crate::columns::scan_selection(),
-        |site| Ok(matches!(site.tree, Tree::Account).then_some(0)),
+        shukuzo_core::decode::program::declared::Report::Account,
         &mut Charge::default(),
     )
     .unwrap();

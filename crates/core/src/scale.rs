@@ -177,8 +177,47 @@ pub fn decode_all_with_depth<
     admit: Admit,
     invalid: Invalid,
 ) -> Result<T, E> {
-    let value = admitted(&mut bytes, limit, admit, &invalid)?;
+    let mut slice = Slice(&mut bytes);
+    let value = admitted(&mut slice, limit, admit, &invalid)?;
     complete(value, bytes).map_err(invalid)
+}
+
+pub(crate) struct Slice<'call, 'bytes>(&'call mut &'bytes [u8]);
+
+impl<'call, 'bytes> Slice<'call, 'bytes> {
+    pub(crate) const fn new(bytes: &'call mut &'bytes [u8]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl Input for Slice<'_, '_> {
+    #[inline]
+    fn remaining_len(&mut self) -> Result<Option<usize>, parity_scale_codec::Error> {
+        Ok(Some(self.0.len()))
+    }
+
+    #[inline]
+    fn read(&mut self, into: &mut [u8]) -> Result<(), parity_scale_codec::Error> {
+        let Some((head, tail)) = self.0.split_at_checked(into.len()) else {
+            return Err(parity_scale_codec::Error::from("Not enough data to fill buffer"));
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "head has into.len() elements: it was cut by split_at_checked above"
+        )]
+        into.copy_from_slice(head);
+        *self.0 = tail;
+        Ok(())
+    }
+
+    #[inline]
+    fn read_byte(&mut self) -> Result<u8, parity_scale_codec::Error> {
+        let Some((&first, tail)) = self.0.split_first() else {
+            return Err(parity_scale_codec::Error::from("Not enough data to fill buffer"));
+        };
+        *self.0 = tail;
+        Ok(first)
+    }
 }
 
 fn complete<T>(value: T, bytes: &[u8]) -> Result<T, ScaleError> {
@@ -201,18 +240,22 @@ struct Admitted<'call, I, A> {
 impl<I: Input, A: FnMut(usize) -> Result<(), parity_scale_codec::Error>> Input
     for Admitted<'_, I, A>
 {
+    #[inline]
     fn remaining_len(&mut self) -> Result<Option<usize>, parity_scale_codec::Error> {
         self.input.remaining_len()
     }
 
+    #[inline]
     fn read(&mut self, into: &mut [u8]) -> Result<(), parity_scale_codec::Error> {
         self.input.read(into)
     }
 
+    #[inline]
     fn read_byte(&mut self) -> Result<u8, parity_scale_codec::Error> {
         self.input.read_byte()
     }
 
+    #[inline]
     fn on_before_alloc_mem(&mut self, bytes: usize) -> Result<(), parity_scale_codec::Error> {
         (self.admit)(bytes)
     }

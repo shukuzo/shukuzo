@@ -11,7 +11,8 @@ use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::Decode as _;
 use sp_runtime::generic::Preamble;
 
-use crate::decode::program::declared::{Binding, Selection};
+use crate::decode::program::declared::{Binding, Report, Selection};
+use crate::decode::program::walk::Stored;
 use crate::decode::program::{Decoder, Program, ScannedMember};
 use crate::decode::{Column, DecodeError, admission};
 use crate::extrinsic::{Envelope, ExtrinsicError};
@@ -125,13 +126,7 @@ impl CallWalk {
         charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
         let field = Arc::new(Field::new("call", DataType::Null, true));
-        Program::reporting(
-            source,
-            &Selection::new(field),
-            |site| Ok(if matches!(site.tree, Tree::OuterCall) { Some(0) } else { None }),
-            charge,
-        )
-        .map(Self)
+        Program::reporting(source, &Selection::new(field), Report::Calls, charge).map(Self)
     }
 
     /// Reports the trailing byte count and each call in its original position.
@@ -164,7 +159,7 @@ impl Calls {
     /// Compiles the components the signer does not consume.
     pub fn try_new(
         envelope: &crate::schema::declaration::Wire<Envelope<Tree>>,
-        outer: [Option<&Arc<crate::schema::declaration::Wire<Tree>>>; 2],
+        outer: [Option<&Stored>; 2],
         signer: Option<&Signer>,
         charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
@@ -284,7 +279,7 @@ impl DeclaredBody {
     /// last active selected wire root.
     pub fn compile(
         envelope: &crate::schema::declaration::Wire<Envelope<Tree>>,
-        outer: [Option<&Arc<crate::schema::declaration::Wire<Tree>>>; 2],
+        outer: [Option<&Stored>; 2],
         selected: Fields,
         ss58: Option<crate::ss58::Format>,
         admit: &mut Charge,
@@ -297,7 +292,7 @@ impl DeclaredBody {
         }
         let (call_target, targets, need_extensions) = Self::root_needs(&envelope.root, &selected);
         let call = match call_target {
-            Some(field) => Some(Program::declared(
+            Some(field) => Some(Program::delimited(
                 &Binding { tree: &envelope.root.components[2], definitions, outer },
                 &Selection::new(Arc::clone(field)).with_ss58(ss58),
                 admit,

@@ -9,6 +9,7 @@
 //! as one group.
 
 use core::ops::{ControlFlow, Range};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -19,22 +20,21 @@ use arrow::array::{
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, FieldRef, i256};
-use parity_scale_codec::{Compact, Decode};
+use parity_scale_codec::{Compact, Decode, Encode as _};
 use scale_bits::scale::format::Format;
 use scale_info::TypeDefPrimitive;
 use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
 use shukuzo_kernel::limits::Depth;
 
-use crate::decode::program::declared::{Binding, Selection};
+use crate::decode::program::declared::{Binding, OuterLink, Report, Selection};
 use crate::decode::program::views::{Tags, Views};
 use crate::decode::{self, Column, DecodeError, admission};
 use crate::memory::{Charge, MemoryError};
 
 pub mod declared;
-mod views;
-
-/// The values of the index byte that tags a variant.
-const INDEX_VALUES: usize = 256;
+pub mod views;
+pub mod walk;
+use crate::decode::program::walk::Stored;
 
 /// The largest value of a compact in its one-byte mode.
 const MAX_COMPACT_SINGLE: u32 = 0b0011_1111;
@@ -42,15 +42,9 @@ const MAX_COMPACT_SINGLE: u32 = 0b0011_1111;
 /// The largest value of a compact in its two-byte mode.
 const MAX_COMPACT_DOUBLE: u32 = 0b0011_1111_1111_1111;
 
-/// The width a compact integer decodes at, which is also its column's type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Width {
-    U8,
-    U16,
-    U32,
-    U64,
-    U128,
-}
+mod lowered;
+
+pub(crate) use lowered::{Branch, Skip, Span, Walk, Width};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Leaf {
@@ -97,92 +91,16 @@ impl Leaf {
     }
 }
 
-/// How an unselected value is passed over: a fixed number of bytes, or a walk of its layout.
-#[derive(Clone, Copy)]
-pub(crate) enum Skip {
-    /// The value's size and the walk of its leaves, which a short input runs to fail as its first
-    /// incomplete leaf does.
-    Bytes {
-        size: usize,
-        exact: u32,
-    },
-    Walk(u32),
-}
-
-/// The layout of a value whose size its bytes decide.
-enum Walk {
-    /// A fixed-size leaf: integers fail short input as the codec does, raw bytes as missing input.
-    Leaf {
-        size: usize,
-        codec: bool,
-    },
-    /// A fixed-size item repeated, on the short-input path of a fixed array.
-    Repeat {
-        size: usize,
-        exact: u32,
-        length: u32,
-    },
-    Bool,
-    Char,
-    /// A length-prefixed run of bytes, validating UTF-8 for text in a checked pass.
-    Prefixed {
-        text: bool,
-    },
-    Compact(Width),
-    Fields(Box<[Skip]>),
-    Sequence {
-        item: Branch,
-        length: Option<u32>,
-    },
-    Variant {
-        positions: Box<[u16; INDEX_VALUES]>,
-        arms: Box<[Branch]>,
-    },
-    Bits(Format),
-    /// A value of a recursive type: it takes one level of its depth.
-    Nested {
-        recursive: u32,
-        inner: Skip,
-    },
-    /// A value of a type a scan reports, with its range, before the values inside it.
-    Report {
-        ty: u32,
-        inner: Skip,
-        compact: Option<Width>,
-    },
-}
-
-impl Walk {
-    /// The separately allocated tables a scanner retains for a walk.
-    fn owned_bytes(&self) -> usize {
+impl Skip {
+    pub(crate) const fn id(self) -> u32 {
         match self {
-            Self::Fields(fields) => size_of_val(&**fields),
-            Self::Variant { positions, arms } => size_of_val(&**positions) + size_of_val(&**arms),
-            Self::Leaf { size: _, codec: _ }
-            | Self::Repeat { size: _, exact: _, length: _ }
-            | Self::Bool
-            | Self::Char
-            | Self::Prefixed { text: _ }
-            | Self::Compact(_)
-            | Self::Sequence { item: _, length: _ }
-            | Self::Bits(_)
-            | Self::Nested { recursive: _, inner: _ }
-            | Self::Report { ty: _, inner: _, compact: _ } => 0,
+            Self::Bytes { size: _, exact } | Self::Walk(exact) => exact,
         }
     }
 }
 
-/// A part's fixed region, ordinary layout, nested choice, or fixed-width report.
-#[derive(Clone, Copy)]
-enum Branch {
-    Bytes { size: usize, exact: u32 },
-    Walk(u32),
-    Variant(u32),
-    Report(u32),
-}
-
 impl Branch {
-    fn skip(self) -> Skip {
+    pub(crate) fn as_skip(self) -> Skip {
         match self {
             Self::Bytes { size, exact } => Skip::Bytes { size, exact },
             Self::Walk(walk) | Self::Variant(walk) | Self::Report(walk) => Skip::Walk(walk),
@@ -356,11 +274,11 @@ pub(crate) struct Node {
 }
 
 impl Variant {
-    fn positions<'layout>(&'layout self, layout: &'layout Layout) -> &'layout [u16; INDEX_VALUES] {
-        let Walk::Variant { positions, arms: _ } = entry(&layout.walks, self.walk) else {
+    fn tags<'layout>(&self, layout: &'layout Layout) -> &'layout [u8] {
+        let Walk::Variant(span) = entry(&layout.walks, self.walk) else {
             unreachable!("a variant refers to its own walk")
         };
-        positions
+        span_slice(&layout.arm_tags, *span)
     }
 
     fn count(&self) -> usize {
@@ -394,6 +312,9 @@ struct Layout {
     field: FieldRef,
     ops: Vec<Op>,
     walks: Vec<Walk>,
+    fields: Vec<Skip>,
+    arm_tags: Vec<u8>,
+    arm_branches: Vec<Branch>,
     /// Retained bytes of the compiled program, estimated once at construction.
     bytes: usize,
     /// The continuations beyond the local cursor needed by the deepest list cut.
@@ -412,6 +333,11 @@ struct Layout {
     /// How the root type is passed over unselected.
     pass: Skip,
     allocation: Charge,
+}
+
+fn span_slice<T>(table: &[T], span: Span) -> &[T] {
+    let range = span.range().expect("compiled span fits usize");
+    table.get(range).expect("compiled span lies in table")
 }
 
 impl Layout {
@@ -452,10 +378,7 @@ impl Layout {
         ) {
             return source;
         }
-        let walk = match step {
-            Skip::Bytes { size: _, exact } => exact,
-            Skip::Walk(walk) => walk,
-        };
+        let walk = step.id();
         let Some(node) = self.nodes.iter().rposition(|node| node.walks.contains(&walk)) else {
             return source;
         };
@@ -514,7 +437,15 @@ impl Program {
         selection: &Selection,
         charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
-        declared::compile(source, selection, charge)
+        declared::compile(source, selection, None, OuterLink::Link, charge)
+    }
+
+    pub(crate) fn delimited(
+        source: &Binding<'_>,
+        selection: &Selection,
+        charge: &mut Charge,
+    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        declared::compile(source, selection, None, OuterLink::Delimited, charge)
     }
 
     /// Compiles a wire walk that reports each occurrence of the SDK account type.
@@ -522,7 +453,9 @@ impl Program {
         source: &Binding<'_>,
         charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
-        declared::compile_address(source, charge)
+        let selection =
+            Selection::new(Arc::new(arrow::datatypes::Field::new("address", DataType::Null, true)));
+        declared::compile(source, &selection, Some(Report::Account), OuterLink::Link, charge)
     }
 
     /// Compiles a wire walk that validates one value without writing output columns.
@@ -530,20 +463,18 @@ impl Program {
         source: &Binding<'_>,
         charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
-        declared::compile_skip(source, charge)
+        let field = Arc::new(arrow::datatypes::Field::new("skip", DataType::Null, true));
+        declared::compile(source, &Selection::new(field), None, OuterLink::Link, charge)
     }
 
-    /// Compiles the same wire walk with local member numbers for scans. A binding is chosen
-    /// once for each declaration site, including sites inside a recursive body.
-    pub fn reporting<
-        Bind: FnMut(Binding<'_>) -> Result<Option<u32>, crate::schema::alignment::AlignmentError>,
-    >(
+    /// Compiles the local member reports and binds classes of the linked walks.
+    pub fn reporting(
         source: &Binding<'_>,
         selection: &Selection,
-        report: Bind,
+        report: Report<'_>,
         charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
-        declared::compile_reporting(source, selection, report, charge)
+        declared::compile(source, selection, Some(report), OuterLink::Link, charge)
     }
 
     /// About the bytes this program holds: itself, its field and its op, walk and column tables.
@@ -664,7 +595,6 @@ impl Program {
             depths: &mut vec![0; self.layout.recursive],
             scratch: &mut [],
             frames: &mut [],
-            labels: None,
             calls: (&[], &[]),
             found: None,
             errors: None,
@@ -696,7 +626,6 @@ impl Program {
                 depths: &mut depths,
                 scratch: &mut [],
                 frames: &mut [],
-                labels: None,
                 calls: (&[], &[]),
                 found: Some(Found { reports: &mut reports, length: start.len() }),
                 errors: None,
@@ -718,8 +647,12 @@ pub(crate) struct Compiler<Source> {
     schema: Source,
     ops: Vec<Op>,
     walks: Vec<Walk>,
+    fields: Vec<Skip>,
+    arm_tags: Vec<u8>,
+    arm_branches: Vec<Branch>,
     nodes: Vec<Node>,
     scratches: u32,
+    intern: Option<BTreeMap<Vec<u8>, u32>>,
 }
 
 /// The members of a Struct field.
@@ -741,11 +674,21 @@ fn sibling_like(nodes: &[Node], parent: u32, field: &FieldRef) -> Option<u32> {
 
 impl<Source> Compiler<Source> {
     fn new(schema: Source) -> Self {
-        Self { schema, ops: Vec::new(), walks: Vec::new(), nodes: Vec::new(), scratches: 0 }
+        Self {
+            schema,
+            ops: Vec::new(),
+            walks: Vec::new(),
+            fields: Vec::new(),
+            arm_tags: Vec::new(),
+            arm_branches: Vec::new(),
+            nodes: Vec::new(),
+            scratches: 0,
+            intern: None,
+        }
     }
 
     fn finish(self, field: FieldRef, root: u32, pass: Skip, recursive: usize) -> Program {
-        let frames = continuations(&self.walks, &self.ops);
+        let frames = continuations(&self.walks, &self.fields, &self.arm_branches, &self.ops);
         let growth = admission::coefficient(field.data_type(), decode::ARROW);
         let uses_errors = self
             .ops
@@ -756,9 +699,11 @@ impl<Source> Compiler<Source> {
             + 2 * size_of::<usize>()
             + self.ops.capacity() * size_of::<Op>()
             + self.walks.capacity() * size_of::<Walk>()
+            + self.fields.capacity() * size_of::<Skip>()
+            + self.arm_tags.capacity()
+            + self.arm_branches.capacity() * size_of::<Branch>()
             + self.nodes.capacity() * size_of::<Node>()
             + self.ops.iter().map(Op::owned_bytes).sum::<usize>()
-            + self.walks.iter().map(Walk::owned_bytes).sum::<usize>()
             + self
                 .nodes
                 .iter()
@@ -768,6 +713,9 @@ impl<Source> Compiler<Source> {
             field,
             ops: self.ops,
             walks: self.walks,
+            fields: self.fields,
+            arm_tags: self.arm_tags,
+            arm_branches: self.arm_branches,
             bytes,
             frames,
             nodes: self.nodes,
@@ -864,6 +812,7 @@ impl<Source> Compiler<Source> {
 
     /// A fixed-size leaf whose short input is missing input.
     fn fixed(&mut self, size: usize) -> Skip {
+        let size = to_u64(size);
         let Skip::Walk(exact) = self.walk(Walk::Leaf { size, codec: false }) else {
             unreachable!("walk slot")
         };
@@ -872,6 +821,7 @@ impl<Source> Compiler<Source> {
 
     /// A fixed-size leaf whose short input fails as the codec does.
     fn fixed_codec(&mut self, size: usize) -> Skip {
+        let size = to_u64(size);
         let Skip::Walk(exact) = self.walk(Walk::Leaf { size, codec: true }) else {
             unreachable!("walk slot")
         };
@@ -884,18 +834,51 @@ impl<Source> Compiler<Source> {
         match region.exacts[..] {
             [exact] => Skip::Bytes { size: region.size, exact },
             _ => {
-                let exacts = region.exacts.iter().map(|&exact| Skip::Walk(exact));
-                let Skip::Walk(exact) = self.walk(Walk::Fields(exacts.collect())) else {
-                    unreachable!("walk slot")
-                };
-                Skip::Bytes { size: region.size, exact }
+                let skips: Vec<_> = region.exacts.iter().map(|&exact| Skip::Walk(exact)).collect();
+                Skip::Bytes { size: region.size, exact: self.push_fields(&skips).id() }
             }
         }
     }
 
-    fn walk(&mut self, walk: Walk) -> Skip {
+    fn interned<F: FnOnce() -> Vec<u8>>(&mut self, key: F) -> Option<Skip> {
+        let map = self.intern.as_mut()?;
+        let key = key();
+        if let Some(&id) = map.get(&key) {
+            return Some(Skip::Walk(id));
+        }
+        let _ = map.insert(key, to_id(self.walks.len()));
+        None
+    }
+
+    fn push_fields(&mut self, skips: &[Skip]) -> Skip {
+        if let Some(hit) = self.interned(|| (1_u8, skips).encode()) {
+            return hit;
+        }
+        let start = to_id(self.fields.len());
+        self.fields.extend_from_slice(skips);
+        self.raw_walk(Walk::Fields(Span { start, len: to_id(skips.len()) }))
+    }
+
+    fn push_variant(&mut self, tags: &[u8], branches: &[Branch]) -> Skip {
+        if let Some(hit) = self.interned(|| (2_u8, tags, branches).encode()) {
+            return hit;
+        }
+        let start = to_id(self.arm_tags.len());
+        self.arm_tags.extend_from_slice(tags);
+        self.arm_branches.extend_from_slice(branches);
+        self.raw_walk(Walk::Variant(Span { start, len: to_id(tags.len()) }))
+    }
+
+    fn raw_walk(&mut self, walk: Walk) -> Skip {
         self.walks.push(walk);
         Skip::Walk(to_id(self.walks.len() - 1))
+    }
+
+    fn walk(&mut self, walk: Walk) -> Skip {
+        if let Some(hit) = self.interned(|| (0_u8, &walk).encode()) {
+            return hit;
+        }
+        self.raw_walk(walk)
     }
 
     fn primitive(&mut self, primitive: &TypeDefPrimitive) -> Skip {
@@ -914,7 +897,8 @@ impl<Source> Compiler<Source> {
 
     fn repeat(&mut self, skip: Skip, length: Option<u32>) -> Skip {
         if let (Skip::Bytes { size, exact }, Some(length)) = (skip, length)
-            && let Some(total) = size.checked_mul(to_usize(length))
+            && let Some(total) = size.checked_mul(u64::from(length))
+            && usize::try_from(total).is_ok()
         {
             let Skip::Walk(repeated) = self.walk(Walk::Repeat { size, exact, length }) else {
                 unreachable!("walk slot")
@@ -922,15 +906,16 @@ impl<Source> Compiler<Source> {
             return Skip::Bytes { size: total, exact: repeated };
         }
         let item = self.branch(skip);
-        self.walk(Walk::Sequence { item, length })
+        let (length, fixed) = match length {
+            Some(length) => (length, true),
+            None => (0, false),
+        };
+        self.walk(Walk::Sequence { item, length, fixed })
     }
 
     fn branch(&self, skip: Skip) -> Branch {
         match skip {
-            Skip::Bytes { size, exact } => Branch::Bytes { size, exact },
-            Skip::Walk(walk)
-                if matches!(entry(&self.walks, walk), Walk::Variant { positions: _, arms: _ }) =>
-            {
+            Skip::Walk(walk) if matches!(entry(&self.walks, walk), Walk::Variant(_)) => {
                 Branch::Variant(walk)
             }
             Skip::Walk(walk)
@@ -941,6 +926,7 @@ impl<Source> Compiler<Source> {
             {
                 Branch::Report(walk)
             }
+            Skip::Bytes { size, exact } => Branch::Bytes { size, exact },
             Skip::Walk(walk) => Branch::Walk(walk),
         }
     }
@@ -948,16 +934,19 @@ impl<Source> Compiler<Source> {
     fn add_field(&mut self, skip: Skip, region: &mut Region, skips: &mut Vec<Skip>) {
         let parts = match skip {
             Skip::Walk(walk) => match entry(&self.walks, walk) {
-                Walk::Fields(parts)
-                    if (1..=2).contains(&parts.len())
-                        && parts.iter().all(|part| match *part {
-                            Skip::Bytes { size: _, exact: _ } => true,
-                            Skip::Walk(child) => {
-                                !matches!(entry(&self.walks, child), Walk::Fields(_))
-                            }
-                        }) =>
-                {
-                    [parts.first().copied(), parts.get(1).copied()]
+                Walk::Fields(span) if (1..=2).contains(&span.len) => {
+                    let range = span.range().expect("compiled fields span fits usize");
+                    let slice =
+                        self.fields.get(range).expect("compiled fields span lies in fields");
+                    let flat = slice.iter().all(|part| match *part {
+                        Skip::Bytes { size: _, exact: _ } => true,
+                        Skip::Walk(child) => !matches!(entry(&self.walks, child), Walk::Fields(_)),
+                    });
+                    if flat {
+                        [slice.first().copied(), slice.get(1).copied()]
+                    } else {
+                        [Some(skip), None]
+                    }
                 }
                 Walk::Fields(_)
                 | Walk::Leaf { size: _, codec: _ }
@@ -966,8 +955,8 @@ impl<Source> Compiler<Source> {
                 | Walk::Char
                 | Walk::Prefixed { text: _ }
                 | Walk::Compact(_)
-                | Walk::Sequence { item: _, length: _ }
-                | Walk::Variant { positions: _, arms: _ }
+                | Walk::Sequence { item: _, length: _, fixed: _ }
+                | Walk::Variant(_)
                 | Walk::Bits(_)
                 | Walk::Nested { recursive: _, inner: _ }
                 | Walk::Report { ty: _, inner: _, compact: _ } => [Some(skip), None],
@@ -979,14 +968,14 @@ impl<Source> Compiler<Source> {
         }
     }
 
-    fn end_fields(&mut self, region: &Region, mut skips: Vec<Skip>) -> Skip {
+    fn end_fields(&mut self, region: &Region, skips: &mut Vec<Skip>) -> Skip {
         if !region.exacts.is_empty() {
             skips.push(self.joined(region));
         }
-        match &skips[..] {
+        match skips.as_slice() {
             [] => self.fixed(0),
             [skip] => *skip,
-            _ => self.walk(Walk::Fields(skips.into_boxed_slice())),
+            all => self.push_fields(all),
         }
     }
 
@@ -997,14 +986,14 @@ impl<Source> Compiler<Source> {
             Skip::Bytes { size, exact } => {
                 if !region.extend(size, exact) {
                     skips.push(self.joined(region));
-                    *region = Region::default();
+                    region.clear();
                     let _ = region.extend(size, exact);
                 }
             }
             Skip::Walk(_) => {
                 if !region.exacts.is_empty() {
                     skips.push(self.joined(region));
-                    *region = Region::default();
+                    region.clear();
                 }
                 skips.push(skip);
             }
@@ -1014,38 +1003,44 @@ impl<Source> Compiler<Source> {
 
 /// Outer continuations required by the deepest variable list cut. Walks are placed after
 /// their parts; recursive placeholders become native nested walks, which need no continuation.
-fn continuations(walks: &[Walk], ops: &[Op]) -> usize {
+fn continuations(walks: &[Walk], fields: &[Skip], arm_branches: &[Branch], ops: &[Op]) -> usize {
     if !ops.iter().any(|op| cut_walk(op).is_some()) {
         return 0;
     }
     let mut depths: Vec<usize> = Vec::with_capacity(walks.len());
     for current in walks {
         let next = match current {
-            Walk::Fields(fields) => fields
-                .iter()
-                .enumerate()
-                .map(|(index, &part)| {
-                    cut_depth(&depths, part) + usize::from(index + 1 < fields.len())
-                })
-                .fold(0, usize::max),
-            Walk::Sequence { item, length }
+            Walk::Fields(span) => {
+                let slice = fields
+                    .get(span.range().expect("compiled fields span fits usize"))
+                    .expect("compiled fields span lies in fields");
+                slice
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &part)| {
+                        cut_depth(&depths, part) + usize::from(index + 1 < slice.len())
+                    })
+                    .fold(0, usize::max)
+            }
+            Walk::Sequence { item, length, fixed }
                 if !matches!(item, Branch::Bytes { size: _, exact: _ }) =>
             {
-                cut_depth(&depths, item.skip())
-                    + match length {
-                        None => 1,
-                        Some(length) => usize::from(*length > 1),
-                    }
+                cut_depth(&depths, item.as_skip())
+                    + if *fixed { usize::from(*length > 1) } else { 1 }
             }
-            Walk::Variant { arms, positions: _ } => arms
-                .iter()
-                .map(|arm| match *arm {
-                    Branch::Bytes { size: _, exact: _ } => 0,
-                    Branch::Walk(walk) | Branch::Variant(walk) | Branch::Report(walk) => {
-                        *entry(&depths, walk)
-                    }
-                })
-                .fold(0, usize::max),
+            Walk::Variant(span) => {
+                let arms = arm_branches
+                    .get(span.range().expect("compiled variant span fits usize"))
+                    .expect("compiled variant span lies in branches");
+                arms.iter()
+                    .map(|&arm| match arm {
+                        Branch::Bytes { size: _, exact: _ } => 0,
+                        Branch::Walk(walk) | Branch::Variant(walk) | Branch::Report(walk) => {
+                            *entry(&depths, walk)
+                        }
+                    })
+                    .fold(0, usize::max)
+            }
             Walk::Report { inner, ty: _, compact: _ } => cut_depth(&depths, *inner),
             Walk::Leaf { size: _, codec: _ }
             | Walk::Repeat { size: _, exact: _, length: _ }
@@ -1053,7 +1048,7 @@ fn continuations(walks: &[Walk], ops: &[Op]) -> usize {
             | Walk::Char
             | Walk::Prefixed { text: _ }
             | Walk::Compact(_)
-            | Walk::Sequence { item: _, length: _ }
+            | Walk::Sequence { item: _, length: _, fixed: _ }
             | Walk::Bits(_)
             | Walk::Nested { recursive: _, inner: _ } => 0,
         };
@@ -1086,20 +1081,32 @@ fn cut_walk(op: &Op) -> Option<u32> {
 /// Adjacent fixed-size regions gathered to be passed as one.
 #[derive(Default)]
 struct Region {
-    size: usize,
+    size: u64,
     /// Each region's short-input walk, in order.
     exacts: Vec<u32>,
 }
 
 impl Region {
+    fn clear(&mut self) {
+        self.size = 0;
+        self.exacts.clear();
+    }
+
     /// Adds a region; `false` where the total size would exceed `usize`, which no input reaches,
     /// so the regions stay apart.
-    fn extend(&mut self, size: usize, exact: u32) -> bool {
+    fn extend(&mut self, size: u64, exact: u32) -> bool {
         let Some(total) = self.size.checked_add(size) else { return false };
+        if usize::try_from(total).is_err() {
+            return false;
+        }
         self.size = total;
         self.exacts.push(exact);
         true
     }
+}
+
+fn fixed_len(size: u64) -> usize {
+    usize::try_from(size).expect("admitted fixed size fits usize")
 }
 
 fn width(primitive: &TypeDefPrimitive) -> Width {
@@ -1615,15 +1622,21 @@ fn list_count(input: &mut &[u8]) -> Result<usize, DecodeError> {
     item_count(u128::from(count))
 }
 
-/// A variant's SCALE index and its position in declaration order.
-fn index(input: &mut &[u8], positions: &[u16; INDEX_VALUES]) -> Result<(u8, usize), DecodeError> {
-    let (&index, rest) = input.split_first().ok_or(DecodeError::UnexpectedEnd)?;
-    let position = *positions.get(usize::from(index)).expect("a position for every index byte");
-    if position == u16::MAX {
-        return Err(DecodeError::UnknownVariant { index });
+/// Position of a SCALE variant tag in a sorted tag slice.
+pub(crate) fn find_tag(tags: &[u8], tag: u8) -> Result<usize, DecodeError> {
+    let at = usize::from(tag);
+    if tags.get(at) == Some(&tag) {
+        return Ok(at);
     }
+    tags.binary_search(&tag).map_err(|_missing| DecodeError::UnknownVariant { index: tag })
+}
+
+/// A variant's SCALE index and its position in declaration order.
+fn index(input: &mut &[u8], tags: &[u8]) -> Result<usize, DecodeError> {
+    let (&tag, rest) = input.split_first().ok_or(DecodeError::UnexpectedEnd)?;
+    let position = find_tag(tags, tag)?;
     *input = rest;
-    Ok((index, usize::from(position)))
+    Ok(position)
 }
 
 /// A sequence's declared item count, refused where `usize` does not count it.
@@ -1807,7 +1820,6 @@ impl<'program, 'input> Decoder<'program, 'input> {
             depths: &mut self.depths,
             scratch: &mut self.scratch,
             frames: &mut self.frames,
-            labels: None,
             calls: (&[], &[]),
             found: None,
             errors,
@@ -2103,8 +2115,6 @@ pub(crate) struct Run<'run, 'program, 'input> {
     scratch: &'run mut [Scratch<'input>],
     /// Outer continuations of a list's cut; passing and scanning use the native stack.
     frames: &'run mut [Entered],
-    /// Positions consumed by the first two variant steps of a selected outer.
-    labels: Option<[Option<u8>; 2]>,
     /// The extrinsic's root call and the reports of its completed scan.
     calls: (&'run [u8], &'run [ScannedMember]),
     /// A scan's reports of the value it walks; a decode reports nothing.
@@ -2155,14 +2165,14 @@ impl ScannedMember {
         let mut input = record.get(self.range.clone()).ok_or(DecodeError::UnexpectedEnd)?;
         let Some(width) = self.compact else { return Ok(input) };
         *integer = small(width, &mut input)?.to_le_bytes();
-        let bytes = match width {
+        let len = match width {
             Width::U8 => 1,
             Width::U16 => 2,
             Width::U32 => 4,
             Width::U64 => 8,
             Width::U128 => 16,
         };
-        Ok(integer.get(..bytes).expect("each compact width fits in the integer buffer"))
+        Ok(integer.get(..len).expect("each compact width fits in the integer buffer"))
     }
 }
 
@@ -2290,6 +2300,18 @@ impl<'input> Run<'_, '_, 'input> {
         views.append(bytes, charge)
     }
 
+    fn write_label(
+        &mut self,
+        node: u32,
+        row: usize,
+        outer: &Stored,
+        id: u32,
+    ) -> Result<(), DecodeError> {
+        let (column, charge) = self.charged_column(node, row)?;
+        let Values::Views(views) = column else { unreachable!("outer labels use views") };
+        views.append_view(outer.buffer(), outer.view(id), charge)
+    }
+
     /// Writes `count` rows valid from `at`.
     fn valid(&mut self, node: u32, at: At<'_>, count: usize) -> Result<(), DecodeError> {
         let values = self.column(node, at.row(0))?;
@@ -2376,7 +2398,7 @@ impl<'input> Run<'_, '_, 'input> {
                 Ok(())
             }
             Op::Variant(variant) => {
-                let positions = variant.positions(program);
+                let tags = variant.tags(program);
                 let mut lists = core::mem::take(entry_mut(self.scratch, variant.scratch));
                 room(self.admit, &mut lists.choices, inputs.len())?;
                 let choices = &mut lists.choices;
@@ -2387,9 +2409,9 @@ impl<'input> Run<'_, '_, 'input> {
                         else {
                             unreachable!("declared enum tags are text views")
                         };
-                        let block = values.block(names, admit)?;
+                        let block = values.share(names.names(), admit)?;
                         each(inputs, at, Every, values.as_mut(), |column, input| {
-                            let (_, position) = index(input, positions)?;
+                            let position = index(input, tags)?;
                             column.tag(names, block, position);
                             choices.push(position);
                             Ok(())
@@ -2400,7 +2422,7 @@ impl<'input> Run<'_, '_, 'input> {
                     }
                     None => {
                         for (row, input) in inputs.iter_mut().enumerate() {
-                            let (_, position) = index(input, positions)
+                            let position = index(input, tags)
                                 .map_err(|error| program.refusal(Some(variant.node), row, error))?;
                             choices.push(position);
                         }
@@ -2757,7 +2779,7 @@ impl<'input> Run<'_, '_, 'input> {
             return Ok(());
         }
         let size = match cut {
-            Skip::Bytes { size: size @ 1.., exact: _ } => Some(size),
+            Skip::Bytes { size: size @ 1.., exact: _ } => Some(fixed_len(size)),
             Skip::Bytes { size: 0, exact: _ } | Skip::Walk(_) => None,
         };
         let whole = size.is_some_and(|size| fits_whole(inputs, &lists.choices, size));
@@ -3076,12 +3098,12 @@ impl<'input> Run<'_, '_, 'input> {
     /// Passes a fixed-size region; a short input fails as its first incomplete leaf does.
     fn bump(
         &mut self,
-        size: usize,
+        size: u64,
         exact: u32,
         input: &mut &[u8],
         depth: Depth,
     ) -> Result<(), DecodeError> {
-        match input.get(size..) {
+        match input.get(fixed_len(size)..) {
             Some(rest) => {
                 *input = rest;
                 Ok(())
@@ -3116,7 +3138,6 @@ impl<'input> Run<'_, '_, 'input> {
         input: &mut &[u8],
         nesting: Depth,
     ) -> Result<(), DecodeError> {
-        let program = self.program;
         let checked = !CUT;
         let mut active = None;
         let mut depth = 0;
@@ -3129,10 +3150,10 @@ impl<'input> Run<'_, '_, 'input> {
                     self.bump(size, exact, input, nesting)?;
                     None
                 }
-                Skip::Walk(walk) => match entry(&program.walks, walk) {
+                Skip::Walk(walk) => match entry(&self.program.walks, walk) {
                     // A fixed region the input may be too short for.
                     Walk::Leaf { size, codec: false } => {
-                        let Some(rest) = input.get(*size..) else {
+                        let Some(rest) = input.get(fixed_len(*size)..) else {
                             return Err(DecodeError::UnexpectedEnd);
                         };
                         *input = rest;
@@ -3140,7 +3161,7 @@ impl<'input> Run<'_, '_, 'input> {
                     }
                     // A codec leaf fails as the codec does.
                     Walk::Leaf { size, codec: true } => {
-                        let Some(rest) = input.get(*size..) else { return Err(short()) };
+                        let Some(rest) = input.get(fixed_len(*size)..) else { return Err(short()) };
                         *input = rest;
                         None
                     }
@@ -3166,13 +3187,14 @@ impl<'input> Run<'_, '_, 'input> {
                         let _ = small(*width, input)?;
                         None
                     }
-                    Walk::Fields(fields) if !CUT => {
-                        for &field in fields.iter() {
+                    Walk::Fields(span) if !CUT => {
+                        for &field in span_slice(&self.program.fields, *span) {
                             self.skip(field, input, nesting)?;
                         }
                         None
                     }
-                    Walk::Fields(fields) => {
+                    Walk::Fields(span) => {
+                        let fields = span_slice(&self.program.fields, *span);
                         if fields.len() > 1 {
                             entered = Some(Entered { walk, position: 1 });
                         }
@@ -3183,10 +3205,11 @@ impl<'input> Run<'_, '_, 'input> {
                         self.items(item, to_usize(*length), input, nesting)?;
                         None
                     }
-                    Walk::Sequence { item, length } => {
-                        let count = match length {
-                            None => item_count(small(Width::U64, input)?)?,
-                            Some(length) => to_usize(*length),
+                    Walk::Sequence { item, length, fixed } => {
+                        let count = if *fixed {
+                            to_usize(*length)
+                        } else {
+                            item_count(small(Width::U64, input)?)?
                         };
                         admission::reserve(self.admit, count)?;
                         if !CUT || matches!(item, Branch::Bytes { size: _, exact: _ }) {
@@ -3199,16 +3222,17 @@ impl<'input> Run<'_, '_, 'input> {
                                 .checked_sub(1)
                                 .filter(|position| *position > 0)
                                 .map(|position| Entered { walk, position });
-                            Some(item.skip())
+                            Some(item.as_skip())
                         }
                     }
-                    Walk::Variant { positions: _, arms: _ } => self.select(walk, input, nesting)?,
+                    Walk::Variant(_) => self.select(walk, input, nesting)?,
                     Walk::Bits(format) => {
-                        let bits = scale_bits::scale::decode_using_format_from(input, *format)?;
+                        let format = format.0;
+                        let bits = scale_bits::scale::decode_using_format_from(input, format)?;
                         let count = bits.len();
                         let encoded = take(input, bits.encoded_size())?;
                         if checked {
-                            padding(encoded, count, *format)?;
+                            padding(encoded, count, format)?;
                         }
                         None
                     }
@@ -3264,17 +3288,15 @@ impl<'input> Run<'_, '_, 'input> {
         // Bound: each nested variant consumes a tag until a payload or end of input.
         loop {
             // reason: variant branches are classified when compiled.
-            let Walk::Variant { positions, arms } = entry(&program.walks, selected) else {
+            let Walk::Variant(span) = entry(&program.walks, selected) else {
                 unreachable!("a directly nested variant layout")
             };
-            let (_, position) = index(input, positions)
+            let position = index(input, span_slice(&program.arm_tags, *span))
                 .map_err(|error| program.walk_refusal(Skip::Walk(selected), error))?;
-            if let Some(labels) = &mut self.labels
-                && let Some(slot) = labels.iter_mut().find(|slot| slot.is_none())
+            match *span_slice(&program.arm_branches, *span)
+                .get(position)
+                .expect("a position names an arm")
             {
-                *slot = Some(u8::try_from(position).expect("distinct indices fit a byte"));
-            }
-            match *arms.get(position).expect("a position names an arm") {
                 Branch::Bytes { size, exact } => {
                     self.bump(size, exact, input, depth)?;
                     return Ok(None);
@@ -3314,14 +3336,15 @@ impl<'input> Run<'_, '_, 'input> {
 
     fn resume(&self, entered: &mut Entered) -> (Option<Skip>, bool) {
         match entry(&self.program.walks, entered.walk) {
-            Walk::Fields(fields) => {
+            Walk::Fields(span) => {
+                let fields = span_slice(&self.program.fields, *span);
                 let child = *fields.get(entered.position).expect("a position names a field");
                 entered.position += 1;
                 (Some(child), entered.position < fields.len())
             }
-            Walk::Sequence { item, length: _ } => {
+            Walk::Sequence { item, length: _, fixed: _ } => {
                 entered.position -= 1;
-                (Some(item.skip()), entered.position > 0)
+                (Some(item.as_skip()), entered.position > 0)
             }
             // reason: walk enters continuations only for the composite layouts above.
             Walk::Leaf { size: _, codec: _ }
@@ -3330,7 +3353,7 @@ impl<'input> Run<'_, '_, 'input> {
             | Walk::Char
             | Walk::Prefixed { text: _ }
             | Walk::Compact(_)
-            | Walk::Variant { positions: _, arms: _ }
+            | Walk::Variant(_)
             | Walk::Bits(_)
             | Walk::Nested { recursive: _, inner: _ }
             | Walk::Report { ty: _, inner: _, compact: _ } => {
@@ -3392,7 +3415,7 @@ impl<'input> Run<'_, '_, 'input> {
                     return self.fixed_items(size, exact, count, input, depth);
                 };
                 for _ in 0..count {
-                    let Some(rest) = input.get(size..) else {
+                    let Some(rest) = input.get(fixed_len(size)..) else {
                         return self.bump(size, exact, input, depth);
                     };
                     let start = found.length - input.len();
@@ -3411,19 +3434,20 @@ impl<'input> Run<'_, '_, 'input> {
     /// Passes over `count` items of `size` bytes each.
     fn fixed_items(
         &mut self,
-        size: usize,
+        size: u64,
         exact: u32,
         count: usize,
         input: &mut &[u8],
         depth: Depth,
     ) -> Result<(), DecodeError> {
-        match size.checked_mul(count) {
+        let len = fixed_len(size);
+        match len.checked_mul(count) {
             Some(total) if total <= input.len() => {
                 *input = input.get(total..).expect("a total within the input");
                 Ok(())
             }
             _ => {
-                let whole = input.len() / size.max(1) * size;
+                let whole = input.len() / len.max(1) * len;
                 *input = input.get(whole..).expect("whole items within the input");
                 self.bump(size, exact, input, depth)
             }
@@ -3442,12 +3466,17 @@ mod tests {
     use scale_info::Registry;
 
     use crate::decode::DecodeError;
-    use crate::decode::program::Program;
-    use crate::decode::program::declared::outer::SelectedArm;
-    use crate::decode::program::declared::{Binding, Selection};
+    use crate::decode::program::declared::{Binding, Report, Selection, Site};
+    use crate::decode::program::walk::{self, Stored};
+    use crate::decode::program::{Branch, Program, Skip, Walk, to_usize};
     use crate::memory::Charge;
     use crate::schema::OuterEnum;
     use crate::schema::declaration::{Arm, Runtime, Tree, Wire};
+
+    fn store_outer(kind: OuterEnum, wire: &Wire<Tree>) -> Stored {
+        let bytes = walk::encode(kind, wire, |_| Ok(Vec::new())).unwrap();
+        Stored::read(&bytes, &mut Charge::default()).unwrap()
+    }
 
     fn reported<T: scale_info::TypeInfo + 'static, E: scale_info::TypeInfo + 'static>()
     -> (Program, u32, u32) {
@@ -3459,18 +3488,20 @@ mod tests {
         let root_wire = runtime.tree(root).unwrap();
         let element_wire = runtime.tree(element).unwrap();
         let selection = Selection::new(Arc::new(Field::new("scan", DataType::Null, true)));
+        let mut select = |site: Site<'_>| {
+            let Site::Local(site) = site else { return Ok(None) };
+            if site.tree == &root_wire.root {
+                Ok(Some(0))
+            } else if site.tree == &element_wire.root {
+                Ok(Some(1))
+            } else {
+                Ok(None)
+            }
+        };
         let program = Program::reporting(
             &(&root_wire).into(),
             &selection,
-            |site| {
-                if site.tree == &root_wire.root {
-                    Ok(Some(0))
-                } else if site.tree == &element_wire.root {
-                    Ok(Some(1))
-                } else {
-                    Ok(None)
-                }
-            },
+            Report::Members(&mut select),
             &mut Charge::default(),
         )
         .unwrap();
@@ -3484,10 +3515,13 @@ mod tests {
             name: "Deep".into(),
             fields: vec![(None, Tree::Primitive(scale_info::TypeDefPrimitive::U8))],
         };
-        let outer = Arc::new(Wire {
-            root: Tree::Option(Box::new(Tree::Enum(vec![deep]))),
-            definitions: Vec::new(),
-        });
+        let outer = store_outer(
+            OuterEnum::Call,
+            &Wire {
+                root: Tree::Option(Box::new(Tree::Enum(vec![deep.clone()]))),
+                definitions: Vec::new(),
+            },
+        );
         let source =
             Binding { tree: &Tree::OuterCall, definitions: &[], outer: [Some(&outer), None] };
         let fields = ["pallet", "name"].map(|name| Field::new(name, DataType::Utf8View, true));
@@ -3535,19 +3569,19 @@ mod tests {
                 }
             }
         }
+        assert_eq!(outer.indices("Some", "Deep"), Some([1, 0]));
         let selection = Selection::new(Arc::new(Field::new("deep", DataType::UInt8, true)));
-        let selected = SelectedArm::try_new(
-            &[Some(outer), None],
-            OuterEnum::Call,
-            "Some",
-            "Deep",
-            &selection,
-            &mut charge,
-        )
-        .unwrap();
-        let mut rows = selected.decoder(2, &mut charge).unwrap();
+        let payload =
+            Program::declared(&(&deep.fields[0].1).into(), &selection, &mut charge).unwrap();
+        let mut rows = payload.decoder(2, &mut charge).unwrap();
         for input in inputs {
-            rows = selected.append(rows, input, &mut charge).unwrap();
+            if let Some(rest) = input.strip_prefix(&[1, 0]) {
+                let (next, tail) = rows.append(rest, &mut charge).unwrap();
+                assert_eq!(tail, b"");
+                rows = next;
+            } else {
+                rows.append_null(&mut charge).unwrap();
+            }
         }
         let column = rows.finish(&mut charge).unwrap();
         assert_eq!(
@@ -3558,14 +3592,17 @@ mod tests {
 
     #[test]
     fn delimited_headers_refuse_at_the_call_column() {
-        let outer = Arc::new(Wire {
-            root: Tree::Enum(vec![Arm {
-                index: 2,
-                name: "Second".into(),
-                fields: vec![(None, Tree::Option(Box::new(Tree::Record(Vec::new()))))],
-            }]),
-            definitions: Vec::new(),
-        });
+        let outer = store_outer(
+            OuterEnum::Call,
+            &Wire {
+                root: Tree::Enum(vec![Arm {
+                    index: 2,
+                    name: "Second".into(),
+                    fields: vec![(None, Tree::Option(Box::new(Tree::Record(Vec::new()))))],
+                }]),
+                definitions: Vec::new(),
+            },
+        );
         let source =
             Binding { tree: &Tree::OuterCall, definitions: &[], outer: [Some(&outer), None] };
         let name = Field::new("name", DataType::Utf8View, true);
@@ -3587,6 +3624,37 @@ mod tests {
                 assert!(matches!(*source, DecodeError::UnknownVariant { index: 9 }));
             }
         }
+    }
+
+    #[test]
+    fn stored_sequence_of_fixed_array_uses_fixed_branch() {
+        let array = Tree::List {
+            length: Some(4),
+            element: Box::new(Tree::Primitive(scale_info::TypeDefPrimitive::U16)),
+        };
+        let outer = store_outer(
+            OuterEnum::Call,
+            &Wire {
+                root: Tree::List { length: None, element: Box::new(array) },
+                definitions: Vec::new(),
+            },
+        );
+        let source =
+            Binding { tree: &Tree::OuterCall, definitions: &[], outer: [Some(&outer), None] };
+        let mut charge = Charge::default();
+        let program = Program::skip_declared(&source, &mut charge).unwrap();
+        let Walk::Nested { inner: Skip::Walk(root), recursive: _ } = program.layout.walks[0] else {
+            panic!("linked outer root is nested");
+        };
+        assert!(matches!(
+            program.layout.walks[to_usize(root)],
+            Walk::Sequence { item: Branch::Bytes { size: 8, exact: _ }, length: 0, fixed: false }
+        ));
+        let encoded = vec![[1_u16, 2, 3, 4], [5, 6, 7, 8]].encode();
+        let (mut input, mut short) = (encoded.as_slice(), &encoded[..encoded.len() - 1]);
+        program.pass(&mut input, &mut charge).unwrap();
+        assert_eq!(input, b"");
+        assert!(matches!(program.pass(&mut short, &mut charge), Err(DecodeError::Column { .. })));
     }
 
     fn check<T: scale_info::TypeInfo + Encode + 'static, E: scale_info::TypeInfo + 'static>(

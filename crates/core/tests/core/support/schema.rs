@@ -8,11 +8,40 @@ use frame_metadata::RuntimeMetadataPrefixed;
 use scale_info::{PortableRegistry, Registry, TypeInfo};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
+use shukuzo_core::decode::program::walk::{self, Stored};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::SchemaError;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
+use shukuzo_core::schema::{OuterEnum, SchemaError};
 use shukuzo_core::ss58::Format;
+
+pub fn store_outer<F: FnMut(Binding<'_>) -> Result<Vec<(String, u32)>, AlignmentError>>(
+    kind: OuterEnum,
+    wire: &Wire<Tree>,
+    aliases: F,
+) -> Stored {
+    let bytes = walk::encode(kind, wire, aliases).unwrap();
+    Stored::read(&bytes, &mut Charge::default()).unwrap()
+}
+
+pub fn stored_outers(runtime: &Runtime<'_>) -> Result<[Option<Stored>; 2], SchemaError> {
+    let [call, event] = runtime.outer();
+    Ok([
+        call.map(|id| {
+            runtime
+                .outer_tree(id)
+                .map(|wire| store_outer(OuterEnum::Call, &wire, |_| Ok(Vec::new())))
+        })
+        .transpose()?,
+        event
+            .map(|id| {
+                runtime
+                    .outer_tree(id)
+                    .map(|wire| store_outer(OuterEnum::Event, &wire, |_| Ok(Vec::new())))
+            })
+            .transpose()?,
+    ])
+}
 
 /// One declared root from a runtime's metadata, ready to compile or encode.
 #[derive(Debug)]
@@ -20,7 +49,7 @@ pub struct Declared {
     pub metadata: Arc<RuntimeMetadataPrefixed>,
     pub id: u32,
     pub wire: Arc<Wire<Tree>>,
-    pub outer: [Option<Arc<Wire<Tree>>>; 2],
+    pub outer: [Option<Stored>; 2],
     pub declaration: Declaration,
     pub domain: Domain,
     pub field: FieldRef,
@@ -29,11 +58,7 @@ pub struct Declared {
 impl Declared {
     pub fn try_new(metadata: Arc<RuntimeMetadataPrefixed>, id: u32) -> Result<Self, SchemaError> {
         let runtime = Runtime::read(&metadata.1)?;
-        let [call, event] = runtime.outer();
-        let outer = [
-            call.map(|id| runtime.outer_tree(id).map(Arc::new)).transpose()?,
-            event.map(|id| runtime.outer_tree(id).map(Arc::new)).transpose()?,
-        ];
+        let outer = stored_outers(&runtime)?;
         let wire = Arc::new(runtime.tree(id)?);
         let binding = Binding {
             tree: &wire.root,

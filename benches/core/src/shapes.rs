@@ -180,7 +180,7 @@ fn finney() {
     let _ = Program::reporting(
         &records.binding(),
         &crate::columns::scan_selection(),
-        |_| Ok(None),
+        shukuzo_core::decode::program::declared::Report::Members(&mut |_| Ok(None)),
         &mut Charge::default(),
     )
     .unwrap()

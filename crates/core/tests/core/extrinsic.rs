@@ -628,7 +628,11 @@ fn nested_calls_close_to_runtime_depth() {
     let table = body(RuntimeMetadata::V16(metadata.clone()));
     let runtime = declaration::Runtime::read(&owner.1).unwrap();
     let call_wire = runtime.tree(metadata.extrinsic.call_ty.id).unwrap();
-    let outer_call = Arc::new(runtime.outer_tree(runtime.outer()[0].unwrap()).unwrap());
+    let outer_call = crate::support::schema::store_outer(
+        shukuzo_core::schema::OuterEnum::Call,
+        &runtime.outer_tree(runtime.outer()[0].unwrap()).unwrap(),
+        |_| Ok(Vec::new()),
+    );
     let binding = Binding {
         tree: &call_wire.root,
         definitions: &call_wire.definitions,

@@ -826,10 +826,36 @@ fn a_compact_reports_no_more_types_than_a_walk_nests() {
         match Declared::try_new(Arc::clone(&metadata), call) {
             Ok(call_declared) => {
                 assert!(compiles, "{depth}");
+                let runtime = Runtime::read(&metadata.1).unwrap();
+                let outer_call = crate::support::schema::store_outer(
+                    OuterEnum::Call,
+                    &runtime.outer_tree(call).unwrap(),
+                    |site| {
+                        Ok(if matches!(site.tree, declaration::Tree::Compact(_)) {
+                            vec![(String::from("compact"), 0)]
+                        } else {
+                            Vec::new()
+                        })
+                    },
+                );
+                let binding = shukuzo_core::decode::program::declared::Binding {
+                    tree: &call_declared.wire.root,
+                    definitions: &call_declared.wire.definitions,
+                    outer: [Some(&outer_call), None],
+                };
                 let scanner = Program::reporting(
-                    &call_declared.binding(),
+                    &binding,
                     &crate::support::schema::scan_selection(),
-                    |site| Ok(matches!(site.tree, declaration::Tree::Compact(_)).then_some(0)),
+                    shukuzo_core::decode::program::declared::Report::Members(
+                        &mut |site| match site {
+                            shukuzo_core::decode::program::declared::Site::Local(site) => {
+                                Ok(matches!(site.tree, declaration::Tree::Compact(_)).then_some(0))
+                            }
+                            shukuzo_core::decode::program::declared::Site::Stored(aliases) => {
+                                Ok(aliases.iter().any(|(path, _)| path == "compact").then_some(0))
+                            }
+                        },
+                    ),
                     &mut Charge::default(),
                 )
                 .unwrap();
@@ -870,23 +896,54 @@ fn an_outer_compact_over_another_outer_type_is_refused() {
         let root_id = declared.custom.map["first"].ty.id;
         let runtime = Runtime::read(&metadata.1).unwrap();
         let [outer_call, outer_event] = runtime.outer();
-        let outer = [
-            outer_call.map(|id| runtime.outer_tree(id).unwrap()).map(Arc::new),
-            outer_event.map(|id| runtime.outer_tree(id).unwrap()).map(Arc::new),
-        ];
-        let wire = runtime.tree(root_id).unwrap();
-        let binding = shukuzo_core::decode::program::declared::Binding {
-            tree: &wire.root,
-            definitions: &wire.definitions,
-            outer: [outer[0].as_ref(), outer[1].as_ref()],
+        let build = || -> Result<_, shukuzo_core::schema::alignment::AlignmentError> {
+            let outer = [
+                outer_call
+                    .map(|id| {
+                        let bytes = shukuzo_core::decode::program::walk::encode(
+                            OuterEnum::Call,
+                            &runtime.outer_tree(id).unwrap(),
+                            |_| Ok(Vec::new()),
+                        )?;
+                        Ok::<_, shukuzo_core::schema::alignment::AlignmentError>(
+                            shukuzo_core::decode::program::walk::Stored::read(
+                                &bytes,
+                                &mut Charge::default(),
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .transpose()?,
+                outer_event
+                    .map(|id| {
+                        let bytes = shukuzo_core::decode::program::walk::encode(
+                            OuterEnum::Event,
+                            &runtime.outer_tree(id).unwrap(),
+                            |_| Ok(Vec::new()),
+                        )?;
+                        Ok::<_, shukuzo_core::schema::alignment::AlignmentError>(
+                            shukuzo_core::decode::program::walk::Stored::read(
+                                &bytes,
+                                &mut Charge::default(),
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .transpose()?,
+            ];
+            let wire = runtime.tree(root_id).unwrap();
+            let binding = shukuzo_core::decode::program::declared::Binding {
+                tree: &wire.root,
+                definitions: &wire.definitions,
+                outer: [outer[0].as_ref(), outer[1].as_ref()],
+            };
+            shukuzo_core::schema::alignment::Declaration::bound(
+                "value",
+                &binding,
+                &mut Charge::default(),
+            )
         };
-        let refused = shukuzo_core::schema::alignment::Declaration::bound(
-            "value",
-            &binding,
-            &mut Charge::default(),
-        )
-        .err()
-        .unwrap();
+        let refused = build().err().unwrap();
         assert!(refused.is_incompatible(), "{refused:?}");
     }
 }

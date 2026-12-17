@@ -283,7 +283,12 @@ fn values_decode_consecutive_records() {
     let scanner = Program::reporting(
         &declared.binding(),
         &schema::scan_selection(),
-        |site| Ok(matches!(site.tree, declaration::Tree::Recursive(0)).then_some(id)),
+        shukuzo_core::decode::program::declared::Report::Members(&mut |site| {
+            let shukuzo_core::decode::program::declared::Site::Local(site) = site else {
+                return Ok(None);
+            };
+            Ok(matches!(site.tree, declaration::Tree::Recursive(0)).then_some(id))
+        }),
         &mut Charge::default(),
     )
     .unwrap();
@@ -390,7 +395,12 @@ fn a_scan_refused_its_reports_leaves_the_program_reusable() {
     let scanner = Program::reporting(
         &declared.binding(),
         &schema::scan_selection(),
-        |site| Ok(matches!(site.tree, declaration::Tree::Recursive(0)).then_some(id)),
+        shukuzo_core::decode::program::declared::Report::Members(&mut |site| {
+            let shukuzo_core::decode::program::declared::Site::Local(site) = site else {
+                return Ok(None);
+            };
+            Ok(matches!(site.tree, declaration::Tree::Recursive(0)).then_some(id))
+        }),
         &mut Charge::default(),
     )
     .unwrap();
@@ -966,7 +976,7 @@ fn values_admit_zero_sized_sequences_and_stop_nested_skips() {
         let scanner = Program::reporting(
             &declared.binding(),
             &schema::scan_selection(),
-            |_| Ok(None),
+            shukuzo_core::decode::program::declared::Report::Members(&mut |_| Ok(None)),
             &mut Charge::default(),
         )
         .unwrap();
@@ -1040,7 +1050,10 @@ fn check_compacts<T: Encode + TypeInfo + 'static>(first: T, last: T) {
         let scanner = Program::reporting(
             &declared.binding(),
             &schema::scan_selection(),
-            |site| {
+            shukuzo_core::decode::program::declared::Report::Members(&mut |site| {
+                let shukuzo_core::decode::program::declared::Site::Local(site) = site else {
+                    return Ok(None);
+                };
                 let slot = match site.tree {
                     declaration::Tree::Record(fields) if fields.len() == 3 => Some(0),
                     declaration::Tree::Compact(_) => Some(1),
@@ -1048,7 +1061,7 @@ fn check_compacts<T: Encode + TypeInfo + 'static>(first: T, last: T) {
                     _ => None,
                 };
                 Ok(slot.filter(|slot| wanted.contains(slot)))
-            },
+            }),
             &mut Charge::default(),
         )
         .unwrap();
@@ -1096,10 +1109,13 @@ fn scans_report_compacts_and_their_inner_values_independently() {
     let scanner = Program::reporting(
         &declared.binding(),
         &schema::scan_selection(),
-        |site| {
+        shukuzo_core::decode::program::declared::Report::Members(&mut |site| {
+            let shukuzo_core::decode::program::declared::Site::Local(site) = site else {
+                return Ok(None);
+            };
             Ok(matches!(site.tree, declaration::Tree::Record(fields) if fields.is_empty())
                 .then_some(0))
-        },
+        }),
         &mut Charge::default(),
     )
     .unwrap();

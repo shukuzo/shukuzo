@@ -311,8 +311,25 @@ fn program_decodes_every_type_as_the_visitor() {
     let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("kept V16 metadata") };
     let types = &metadata.types;
     let runtime = Runtime::read(&owner.1).unwrap();
-    let outer: [Option<Arc<Wire<Tree>>>; 2] =
-        runtime.outer().map(|id| id.map(|id| Arc::new(runtime.outer_tree(id).unwrap())));
+    let outer: [Option<crate::decode::program::walk::Stored>; 2] =
+        [crate::schema::OuterEnum::Call, crate::schema::OuterEnum::Event]
+            .into_iter()
+            .zip(runtime.outer())
+            .map(|(kind, id)| {
+                id.map(|id| {
+                    let bytes = crate::decode::program::walk::encode(
+                        kind,
+                        &runtime.outer_tree(id).unwrap(),
+                        |_| Ok(Vec::new()),
+                    )
+                    .unwrap();
+                    crate::decode::program::walk::Stored::read(&bytes, &mut Charge::default())
+                        .unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
     let mut accepted = Vec::new();
     for ty in &types.types {
         if !inhabited(types, ty.id, 0) {

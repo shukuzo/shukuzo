@@ -7,9 +7,10 @@ use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use scale_info::TypeDefPrimitive;
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::decode::program::declared::Binding;
+use shukuzo_core::decode::program::declared::{Binding, Report, Site};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
+use shukuzo_core::schema::OuterEnum;
+use shukuzo_core::schema::declaration::{Runtime, Tree};
 use shukuzo_core::storage::KeyBatch;
 use shukuzo_test_utils::vectors;
 
@@ -119,8 +120,36 @@ fn finney_event_scans_report_compact_u64_values() {
     };
     let runtime = Runtime::read(&metadata.1).unwrap();
     let record_declared = Declared::try_new(Arc::clone(&metadata), sequence.type_param.id).unwrap();
-    let outer: [Option<Arc<Wire<Tree>>>; 2] =
-        runtime.outer().map(|id| id.map(|id| Arc::new(runtime.outer_tree(id).unwrap())));
+    let aliases = |site: Binding<'_>| {
+        let mut names = Vec::new();
+        match site.tree {
+            Tree::Account => names.push((String::from("account"), 0)),
+            Tree::Primitive(TypeDefPrimitive::U64) => names.push((String::from("u64"), 0)),
+            Tree::Compact(inner)
+                if matches!(inner.as_ref(), Tree::Primitive(TypeDefPrimitive::U64)) =>
+            {
+                names.push((String::from("u64"), 0));
+            }
+            _ => {}
+        }
+        Ok(names)
+    };
+    let outer = [
+        runtime.outer()[0].map(|id| {
+            crate::support::schema::store_outer(
+                OuterEnum::Call,
+                &runtime.outer_tree(id).unwrap(),
+                aliases,
+            )
+        }),
+        runtime.outer()[1].map(|id| {
+            crate::support::schema::store_outer(
+                OuterEnum::Event,
+                &runtime.outer_tree(id).unwrap(),
+                aliases,
+            )
+        }),
+    ];
     let binding = Binding {
         tree: &record_declared.wire.root,
         definitions: &record_declared.wire.definitions,
@@ -129,16 +158,27 @@ fn finney_event_scans_report_compact_u64_values() {
     let scanner = Program::reporting(
         &binding,
         &crate::support::schema::scan_selection(),
-        |site| match site.tree {
-            Tree::Account => Ok(Some(0)),
-            Tree::Primitive(TypeDefPrimitive::U64) => Ok(Some(1)),
-            Tree::Compact(inner)
-                if matches!(inner.as_ref(), Tree::Primitive(TypeDefPrimitive::U64)) =>
-            {
-                Ok(Some(1))
+        Report::Members(&mut |site| match site {
+            Site::Local(site) => match site.tree {
+                Tree::Account => Ok(Some(0)),
+                Tree::Primitive(TypeDefPrimitive::U64) => Ok(Some(1)),
+                Tree::Compact(inner)
+                    if matches!(inner.as_ref(), Tree::Primitive(TypeDefPrimitive::U64)) =>
+                {
+                    Ok(Some(1))
+                }
+                _ => Ok(None),
+            },
+            Site::Stored(names) => {
+                if names.iter().any(|(path, _)| path == "account") {
+                    Ok(Some(0))
+                } else if names.iter().any(|(path, _)| path == "u64") {
+                    Ok(Some(1))
+                } else {
+                    Ok(None)
+                }
             }
-            _ => Ok(None),
-        },
+        }),
         &mut Charge::default(),
     )
     .unwrap();

@@ -10,6 +10,7 @@ use scale_info::Path;
 use scale_info::form::PortableForm;
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::declared::Binding;
+use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::extrinsic::Envelope;
 use shukuzo_core::extrinsic::table::Signer;
 use shukuzo_core::memory::Charge;
@@ -25,11 +26,11 @@ use crate::code::declared::{
 use crate::code::{self, history};
 use crate::{ReadView, StoreError};
 
-type Outer = Option<Result<Arc<Wire<Tree>>, Arc<Unread>>>;
+type Outer = Option<Result<Stored, Arc<Unread>>>;
 
-fn required(layout: &Outer, kind: OuterEnum) -> Result<&Arc<Wire<Tree>>, StoreError> {
+fn required(layout: &Outer, kind: OuterEnum) -> Result<&Stored, StoreError> {
     match layout {
-        Some(Ok(wire)) => Ok(wire),
+        Some(Ok(stored)) => Ok(stored),
         Some(Err(reason)) => Err(StoreError::UnreadDeclaration(Box::new((**reason).clone()))),
         None => {
             let name = match kind {
@@ -59,12 +60,8 @@ impl Resolved {
     }
 
     /// Requires the designated outer only when binding a value that uses it.
-    pub fn outer(&self, kind: OuterEnum) -> Result<&Arc<Wire<Tree>>, StoreError> {
-        let layout = match kind {
-            OuterEnum::Call => &self.outer[0],
-            OuterEnum::Event => &self.outer[1],
-        };
-        required(layout, kind)
+    pub fn outer(&self, kind: OuterEnum) -> Result<&Stored, StoreError> {
+        required(kind.slot(self.outer.each_ref()), kind)
     }
 
     /// Binds a tree and its local definitions, demanding only the outers reachable from `tree`.
@@ -78,13 +75,13 @@ impl Resolved {
         // Bound: each pass fills one of two outer slots until none is needed or lookup fails.
         loop {
             if needed.calls && outer[0].is_none() {
-                let wire = self.outer(OuterEnum::Call)?;
-                outer[0] = Some(wire);
-                needed.events |= References::wire_of(wire).events;
+                let stored = self.outer(OuterEnum::Call)?;
+                outer[0] = Some(stored);
+                needed.events |= stored.peer() == Some(OuterEnum::Event);
             } else if needed.events && outer[1].is_none() {
-                let wire = self.outer(OuterEnum::Event)?;
-                outer[1] = Some(wire);
-                needed.calls |= References::wire_of(wire).calls;
+                let stored = self.outer(OuterEnum::Event)?;
+                outer[1] = Some(stored);
+                needed.calls |= stored.peer() == Some(OuterEnum::Call);
             } else {
                 break;
             }
@@ -121,17 +118,6 @@ impl Resolved {
         let mut record = EventRecord::of(&self.definition)?;
         record.record = self.bind(record.record.tree, record.record.definitions)?;
         Ok(record)
-    }
-
-    /// Which outer event pallet indices wrap a pallet event enum.
-    pub fn event_keyed(&self) -> Result<[bool; crate::schema::events::OUTER_VARIANTS], StoreError> {
-        let Some(outer) = self.outer[1].as_ref() else {
-            return Err(StoreError::UnsupportedEventShape);
-        };
-        let outer = outer
-            .as_deref()
-            .map_err(|reason| StoreError::UnreadDeclaration(Box::new((**reason).clone())))?;
-        crate::schema::events::keyed(outer)
     }
 }
 
@@ -377,8 +363,8 @@ fn layout(row: Option<&Row>) -> (Outer, References) {
         Err(reason) => Some(Err(Arc::clone(reason))),
         Ok(None) => None,
         Ok(Some(held)) => {
-            let Definition::Outer(wire) = held.as_ref() else { unreachable!("outer row") };
-            Some(Ok(Arc::clone(wire)))
+            let Definition::Outer(stored) = held.as_ref() else { unreachable!("outer row") };
+            Some(Ok(stored.clone()))
         }
     };
     (outer, row.references)
@@ -540,11 +526,13 @@ fn outer_end(
     Ok(end)
 }
 
-type Layout = Option<Arc<Wire<Tree>>>;
+type Layout = Option<Stored>;
 type NameKey = redb::AccessGuard<'static, ((u8, &'static str), (&'static str, u32))>;
 type NameRows = redb::Range<'static, ((u8, &'static str), (&'static str, u32)), &'static [u8]>;
 type DeclarationsTable =
     redb::ReadOnlyTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>;
+type DeclarationsWriteTable<'read> =
+    redb::Table<'read, ((u8, &'static str), (&'static str, u32)), &'static [u8]>;
 
 /// When the caller needs a value's outer bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,7 +678,61 @@ impl fmt::Debug for DefinitionRun {
 /// The source of a point declaration, either captured in `declarations/1` or freshly compiled.
 enum Input<'read> {
     Recorded { table: &'read DeclarationsTable, state: u32 },
+    Written { table: Box<DeclarationsWriteTable<'read>>, state: u32 },
     Fresh(code::declared::compile::Names),
+}
+
+fn load_table<T: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>>(
+    table: &T,
+    state: u32,
+    kind: Kind,
+    pallet: &str,
+    member: &str,
+    charge: &mut Charge,
+) -> Result<Option<Row>, StoreError> {
+    let name = (kind.tag(), pallet);
+    let mut range = table.range((name, (member, 0))..=(name, (member, state)))?;
+    let last = range.next_back().transpose()?;
+    let Some((key, value)) = last else { return Ok(None) };
+    let mut scratch = charge.split(0);
+    let mut row = stored(kind, key.value().1.1, value.value(), charge, &mut scratch)?;
+    row.retained = Vec::new();
+    Ok(Some(row))
+}
+
+fn collect_indices<
+    T: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+>(
+    table: &T,
+    state: u32,
+    entries: &mut BTreeSet<Entry>,
+    charge: &mut Charge,
+) -> Result<(), StoreError> {
+    let start = (Kind::Index.tag(), "");
+    let end = (Kind::Index.tag() + 1, "");
+    let mut current = String::new();
+    let mut active = false;
+    for item in table.range((start, ("", 0))..(end, ("", 0)))? {
+        let (key, value) = item?;
+        let (_, (path, at)) = key.value();
+        let changed = path != current;
+        if changed && active {
+            insert_index(&current, entries, charge)?;
+        }
+        if changed {
+            current.clear();
+            current.push_str(path);
+            active = false;
+        }
+        if at <= state {
+            // A stored row encodes `(Option<Declaration>, Vec<[u8; 32]>)`.
+            active = value.value().first() == Some(&1);
+        }
+    }
+    if active {
+        insert_index(&current, entries, charge)?;
+    }
+    Ok(())
 }
 
 impl Input<'_> {
@@ -710,14 +752,10 @@ impl Input<'_> {
                     .transpose()
             }
             Self::Recorded { table, state } => {
-                let name = (kind.tag(), pallet);
-                let mut range = table.range((name, (member, 0))..=(name, (member, *state)))?;
-                let last = range.next_back().transpose()?;
-                let Some((key, value)) = last else { return Ok(None) };
-                let mut scratch = charge.split(0);
-                let mut row = stored(kind, key.value().1.1, value.value(), charge, &mut scratch)?;
-                row.retained = Vec::new();
-                Ok(Some(row))
+                load_table(*table, *state, kind, pallet, member, charge)
+            }
+            Self::Written { table, state } => {
+                load_table(table.as_ref(), *state, kind, pallet, member, charge)
             }
         }
     }
@@ -788,8 +826,7 @@ pub(crate) fn storage_at(
 /// Cached shared outer-enum layouts for one point read.
 #[derive(Default)]
 struct OuterCache {
-    calls: Option<(Outer, References)>,
-    events: Option<(Outer, References)>,
+    slots: [Option<(Outer, References)>; 2],
 }
 
 impl OuterCache {
@@ -799,13 +836,11 @@ impl OuterCache {
         kind: OuterEnum,
         charge: &mut Charge,
     ) -> Result<(Outer, References), StoreError> {
-        let (slot, name) = match kind {
-            OuterEnum::Call => (&mut self.calls, Kind::OuterCall),
-            OuterEnum::Event => (&mut self.events, Kind::OuterEvent),
-        };
+        let slot = kind.slot(self.slots.each_mut());
         if let Some((layout, refs)) = slot {
             return Ok((layout.clone(), *refs));
         }
+        let name = kind.slot([Kind::OuterCall, Kind::OuterEvent]);
         let loaded = input.load(name, "", "", charge)?;
         let pair = layout(loaded.as_ref());
         *slot = Some(pair.clone());
@@ -835,13 +870,15 @@ impl<'read> Point<'read> {
         else {
             return Err(StoreError::RecordMismatch);
         };
-        Ok(Self {
-            input: Input::Recorded { table, state },
-            outcomes,
-            charge,
-            outers: OuterCache::default(),
-            storages: BTreeMap::new(),
-        })
+        Ok(Self::new(Input::Recorded { table, state }, outcomes, charge))
+    }
+
+    pub(crate) fn written(
+        table: DeclarationsWriteTable<'read>,
+        state: u32,
+        outcomes: Outcomes,
+    ) -> Self {
+        Self::new(Input::Written { table: Box::new(table), state }, outcomes, Charge::default())
     }
 
     pub(crate) fn fresh(metadata: &crate::runtime::Metadata) -> Result<Self, StoreError> {
@@ -851,13 +888,7 @@ impl<'read> Point<'read> {
             .as_ref()
             .map_err(|reason| StoreError::UnreadDeclaration(Box::new(reason.clone())))?
             .clone();
-        Ok(Self {
-            input,
-            outcomes,
-            charge: Charge::default(),
-            outers: OuterCache::default(),
-            storages: BTreeMap::new(),
-        })
+        Ok(Self::new(input, outcomes, Charge::default()))
     }
 
     /// All active index entries declared at this point.
@@ -870,30 +901,10 @@ impl<'read> Point<'read> {
                 }
             }
             Input::Recorded { table, state } => {
-                let start = (Kind::Index.tag(), "");
-                let end = (Kind::Index.tag() + 1, "");
-                let mut current = String::new();
-                let mut active = false;
-                for item in table.range((start, ("", 0))..(end, ("", 0)))? {
-                    let (key, value) = item?;
-                    let (_, (path, at)) = key.value();
-                    let changed = path != current;
-                    if changed && active {
-                        insert_index(&current, &mut entries, charge)?;
-                    }
-                    if changed {
-                        current.clear();
-                        current.push_str(path);
-                        active = false;
-                    }
-                    if at <= *state {
-                        // A stored row encodes `(Option<Declaration>, Vec<[u8; 32]>)`.
-                        active = value.value().first() == Some(&1);
-                    }
-                }
-                if active {
-                    insert_index(&current, &mut entries, charge)?;
-                }
+                collect_indices(*table, *state, &mut entries, charge)?;
+            }
+            Input::Written { table, state } => {
+                collect_indices(table.as_ref(), *state, &mut entries, charge)?;
             }
         }
         Ok(entries)
@@ -994,6 +1005,10 @@ impl<'read> Point<'read> {
             Err(StoreError::UnreadDeclaration(_)) => Ok(None),
             result => result,
         }
+    }
+
+    fn new(input: Input<'read>, outcomes: Outcomes, charge: Charge) -> Self {
+        Self { input, outcomes, charge, outers: OuterCache::default(), storages: BTreeMap::new() }
     }
 }
 

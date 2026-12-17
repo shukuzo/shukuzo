@@ -5,9 +5,10 @@ use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::decode::program::declared::Binding;
+use shukuzo_core::decode::program::declared::{Binding, Report, Site};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
+use shukuzo_core::schema::OuterEnum;
+use shukuzo_core::schema::declaration::{Runtime, Tree};
 
 /// The account values in the event records of Finney blocks 8,870,129, 8,870,204 and 8,874,603,
 /// as `state_getStorage` of `System.Events` at each block returns them. Per block: its records,
@@ -28,8 +29,28 @@ fn finney_event_scans_report_every_value_of_their_types() {
     };
     let runtime = Runtime::read(&metadata.1).unwrap();
     let wire = Arc::new(runtime.tree(sequence.type_param.id).unwrap());
-    let outer: [Option<Arc<Wire<Tree>>>; 2] =
-        runtime.outer().map(|id| id.map(|id| Arc::new(runtime.outer_tree(id).unwrap())));
+    let outer = [
+        runtime.outer()[0].map(|id| {
+            crate::support::schema::store_outer(
+                OuterEnum::Call,
+                &runtime.outer_tree(id).unwrap(),
+                |_| Ok(Vec::new()),
+            )
+        }),
+        runtime.outer()[1].map(|id| {
+            crate::support::schema::store_outer(
+                OuterEnum::Event,
+                &runtime.outer_tree(id).unwrap(),
+                |site| {
+                    Ok(if matches!(site.tree, Tree::Account) {
+                        vec![("account".into(), 0)]
+                    } else {
+                        Vec::new()
+                    })
+                },
+            )
+        }),
+    ];
     let binding = Binding {
         tree: &wire.root,
         definitions: &wire.definitions,
@@ -45,7 +66,12 @@ fn finney_event_scans_report_every_value_of_their_types() {
     let program = Program::reporting(
         &binding,
         &crate::support::schema::scan_selection(),
-        |site| Ok(matches!(site.tree, Tree::Account).then_some(account_id)),
+        Report::Members(&mut |site| match site {
+            Site::Local(site) => Ok(matches!(site.tree, Tree::Account).then_some(account_id)),
+            Site::Stored(aliases) => {
+                Ok(aliases.iter().any(|(path, _)| path == "account").then_some(account_id))
+            }
+        }),
         &mut Charge::default(),
     )
     .unwrap();

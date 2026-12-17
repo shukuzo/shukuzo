@@ -1,7 +1,6 @@
 //! Compiling and round-tripping declared extrinsic bodies in tests.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray as _, UInt8Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
@@ -19,7 +18,7 @@ use sp_runtime::generic::Preamble;
 /// Compiled declared extrinsic decoder, signer extractor, and encoder declarations for one runtime.
 pub struct Body {
     pub wire: Wire<Envelope<Tree>>,
-    pub outer: [Option<Arc<Wire<Tree>>>; 2],
+    pub outer: [Option<shukuzo_core::decode::program::walk::Stored>; 2],
     pub address_info: Address,
     pub body: DeclaredBody,
     pub signer: Signer,
@@ -54,10 +53,7 @@ impl Body {
             components: [address_tree, sig_tree, call_tree],
             versions,
         })?;
-        let outer = [
-            runtime.outer()[0].map(|id| runtime.outer_tree(id).map(Arc::new)).transpose()?,
-            runtime.outer()[1].map(|id| runtime.outer_tree(id).map(Arc::new)).transpose()?,
-        ];
+        let outer = crate::support::schema::stored_outers(&runtime)?;
         let outer_refs = [outer[0].as_ref(), outer[1].as_ref()];
         let mut charge = Charge::default();
         let bind = |tree| Binding { tree, definitions: &wire.definitions, outer: outer_refs };

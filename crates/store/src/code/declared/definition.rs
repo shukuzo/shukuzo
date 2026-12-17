@@ -1,14 +1,15 @@
 //! The payload of a name row. Its key supplies the kind and the declared names.
 
 use core::slice;
-use std::sync::Arc;
 
 use frame_decode::storage;
 use frame_metadata::v14::{StorageEntryModifier, StorageHasher};
 use parity_scale_codec::{Decode, Encode};
+use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::extrinsic::Envelope;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::scale;
+use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
 use shukuzo_kernel::limits::Depth;
 
@@ -145,8 +146,8 @@ pub enum Definition {
     Api(Wire<Method>),
     /// A view and its entry point identifier.
     View(Wire<(Method, [u8; VIEW_ID_BYTES])>),
-    /// The selected runtime's designated outer, including non-wrapping variants.
-    Outer(Arc<Wire<Tree>>),
+    /// The selected runtime's designated outer walk, including non-wrapping variants.
+    Outer(Stored),
     /// The declared sources and members of an index.
     Index(Domain),
     /// The unique event record source and signer path, without registry positions.
@@ -180,10 +181,7 @@ impl Definition {
             Kind::Constant => Self::Constant(decode(bytes, charge)?),
             Kind::Api => Self::Api(decode(bytes, charge)?),
             Kind::View => Self::View(decode(bytes, charge)?),
-            Kind::OuterCall | Kind::OuterEvent => {
-                charge.grow(code::history::arc_bytes::<Wire<Tree>>())?;
-                Self::Outer(Arc::new(decode(bytes, charge)?))
-            }
+            Kind::OuterCall | Kind::OuterEvent => Self::Outer(Stored::read(bytes, charge)?),
             Kind::Index => Self::Index(decode(bytes, charge)?),
             Kind::Sources => {
                 let (event, signer) = decode(bytes, charge)?;
@@ -222,7 +220,11 @@ impl Definition {
             }
             Self::Api(wire) => references.method(&wire.root, &wire.definitions),
             Self::View(wire) => references.method(&wire.root.0, &wire.definitions),
-            Self::Outer(wire) => references.wire(wire),
+            Self::Outer(stored) => match stored.peer() {
+                Some(OuterEnum::Call) => references.calls = true,
+                Some(OuterEnum::Event) => references.events = true,
+                None => {}
+            },
             Self::Sources { event: _, signer: _ } => {}
             Self::Index(domain) => {
                 for candidate in &domain.candidates {
@@ -267,12 +269,6 @@ impl References {
                 references.visit(body, Some((&mut visited, &mut pending)), WALK);
             }
         }
-        references
-    }
-
-    pub(crate) fn wire_of(wire: &Wire<Tree>) -> Self {
-        let mut references = Self::default();
-        references.wire(wire);
         references
     }
 

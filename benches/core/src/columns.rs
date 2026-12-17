@@ -8,19 +8,37 @@ use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, Registry, TypeInfo};
 use shukuzo_core::decode::program::declared::{Binding, Selection};
+use shukuzo_core::decode::program::walk::{self, Stored};
 use shukuzo_core::decode::program::{Decoder, Program};
 use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
 use shukuzo_core::ss58::Format;
 
 const ROWS: usize = 4096;
 
+pub(crate) fn stored_outers(runtime: &Runtime<'_>) -> [Option<Stored>; 2] {
+    let [call, event] = runtime.outer();
+    let pack = |kind, id| {
+        let bytes = walk::encode(kind, &runtime.outer_tree(id).unwrap(), |site| {
+            Ok(if matches!(site.tree, Tree::Account) {
+                vec![(String::from("account"), 0)]
+            } else {
+                Vec::new()
+            })
+        })
+        .unwrap();
+        Stored::read(&bytes, &mut Charge::default()).unwrap()
+    };
+    [call.map(|id| pack(OuterEnum::Call, id)), event.map(|id| pack(OuterEnum::Event, id))]
+}
+
 pub(crate) struct Declared {
     pub metadata: Arc<RuntimeMetadataPrefixed>,
     pub id: u32,
     pub wire: Arc<Wire<Tree>>,
-    pub outer: [Option<Arc<Wire<Tree>>>; 2],
+    pub outer: [Option<Stored>; 2],
     pub declaration: Declaration,
     pub field: FieldRef,
 }
@@ -28,8 +46,7 @@ pub(crate) struct Declared {
 impl Declared {
     pub(crate) fn from_metadata(metadata: Arc<RuntimeMetadataPrefixed>, id: u32) -> Self {
         let runtime = Runtime::read(&metadata.1).unwrap();
-        let outer =
-            runtime.outer().map(|outer| outer.map(|id| Arc::new(runtime.outer_tree(id).unwrap())));
+        let outer = stored_outers(&runtime);
         let wire = Arc::new(runtime.tree(id).unwrap());
         let binding = Binding {
             tree: &wire.root,

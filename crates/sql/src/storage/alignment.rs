@@ -821,14 +821,21 @@ mod tests {
         let declarations = ["amount", "flag", "index"].map(|name| {
             let field = Tree::Option(Box::new(Tree::Bytes(None)));
             let root = Tree::Record(vec![(Some(String::from(name)), field)]);
-            Arc::new(Definition::Outer(Arc::new(Wire { root, definitions: Vec::new() })))
+            Arc::new(Definition::Constant(Wire {
+                root: shukuzo_store::code::declared::Constant {
+                    ty: root,
+                    value: Vec::new(),
+                    docs: Vec::new(),
+                },
+                definitions: Vec::new(),
+            }))
         });
         let mut charge = Charge::default();
         let mut fold = Fold::value(Vec::new());
         for (index, slot) in [0, 0, 1, 2, 2].into_iter().enumerate().rev() {
             let definition = &declarations[slot];
-            let Definition::Outer(wire) = definition.as_ref() else { unreachable!() };
-            let change = fold.push(index, definition, &wire.root, &mut charge).unwrap();
+            let Definition::Constant(wire) = definition.as_ref() else { unreachable!() };
+            let change = fold.push(index, definition, &wire.root.ty, &mut charge).unwrap();
             assert!(change.is_none());
         }
         assert_eq!(fold.runs.len(), declarations.len());

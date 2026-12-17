@@ -33,7 +33,7 @@ use calls::{Call, SystemCall};
 
 pub(crate) struct Extrinsics {
     pub wire: Wire<extrinsic::Envelope<Tree>>,
-    pub outer: [Option<Arc<Wire<Tree>>>; 2],
+    pub outer: [Option<shukuzo_core::decode::program::walk::Stored>; 2],
     pub selected: Fields,
     pub body: DeclaredBody,
     pub signer: Signer,
@@ -66,10 +66,7 @@ impl Extrinsics {
                 versions,
             })
             .unwrap();
-        let outer = [
-            runtime.outer()[0].map(|id| Arc::new(runtime.outer_tree(id).unwrap())),
-            runtime.outer()[1].map(|id| Arc::new(runtime.outer_tree(id).unwrap())),
-        ];
+        let outer = crate::columns::stored_outers(runtime);
         let outer_refs = [outer[0].as_ref(), outer[1].as_ref()];
         let mut charge = Charge::default();
         let field_for = |name: &str, tree: &Tree, nullable: bool, charge: &mut Charge| {

@@ -10,6 +10,7 @@ use datafusion::common::{DataFusionError, Result};
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
+use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -211,7 +212,7 @@ struct StorageOptions<'shape> {
     value_literal: Option<&'shape dyn Array>,
 }
 
-type OuterRef<'outer> = Option<&'outer Arc<shukuzo_core::schema::declaration::Wire<Tree>>>;
+type OuterRef<'outer> = Option<&'outer Stored>;
 
 fn compile_keys(
     entry: &shukuzo_core::schema::declaration::Wire<code::declared::Storage>,
@@ -441,7 +442,7 @@ fn envelope_fields(
 
 fn compile_envelope(
     envelope: &shukuzo_core::schema::declaration::Wire<shukuzo_core::extrinsic::Envelope<Tree>>,
-    outer: [Option<&Arc<shukuzo_core::schema::declaration::Wire<Tree>>>; 2],
+    outer: [Option<&Stored>; 2],
     selected: arrow::datatypes::Fields,
     decoding: &Decoding<'_>,
     charge: &mut Charge,

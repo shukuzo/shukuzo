@@ -34,6 +34,10 @@ impl Tags {
         Ok(Self { views: views.into_boxed_slice(), names: Buffer::from_vec(bytes) })
     }
 
+    pub(crate) const fn names(&self) -> &Buffer {
+        &self.names
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         size_of_val(self.views.as_ref()) + self.names.capacity()
     }
@@ -139,11 +143,15 @@ impl Views {
         Ok(())
     }
 
-    pub(crate) fn block(&mut self, tags: &Tags, admit: &mut Charge) -> Result<u32, DecodeError> {
-        if tags.names.is_empty() {
+    pub(crate) fn share(
+        &mut self,
+        buffer: &Buffer,
+        admit: &mut Charge,
+    ) -> Result<u32, DecodeError> {
+        if buffer.is_empty() {
             return Ok(0);
         }
-        if let Some(position) = self.blocks.iter().position(|block| block.ptr_eq(&tags.names)) {
+        if let Some(position) = self.blocks.iter().position(|block| block.ptr_eq(buffer)) {
             let Ok(block) = u32::try_from(position) else {
                 return Err(DecodeError::LengthOverflow);
             };
@@ -152,10 +160,25 @@ impl Views {
         let Ok(block) = u32::try_from(self.blocks.len()) else {
             return Err(DecodeError::LengthOverflow);
         };
-        admission::reserve(admit, tags.names.capacity())?;
+        admission::reserve(admit, buffer.capacity())?;
         admit.reserve(&mut self.blocks, 1).map_err(DecodeError::Memory)?;
-        self.blocks.push(tags.names.clone());
+        self.blocks.push(buffer.clone());
         Ok(block)
+    }
+
+    pub(crate) fn append_view(
+        &mut self,
+        buffer: &Buffer,
+        mut value: u128,
+        admit: &mut Charge,
+    ) -> Result<(), DecodeError> {
+        let view = ByteView::from(value);
+        if program::to_usize(view.length) > program::INLINE_NAME_BYTES {
+            value = view.with_buffer_index(self.share(buffer, admit)?).as_u128();
+        }
+        self.rows.push(value);
+        self.valid.append_non_null();
+        Ok(())
     }
 
     pub(crate) fn tag(&mut self, tags: &Tags, block: u32, position: usize) {
@@ -191,4 +214,22 @@ fn view(bytes: &mut Vec<u8>, value: &[u8]) -> Result<u128, DecodeError> {
         bytes.extend_from_slice(value);
     }
     Ok(arrow::array::make_view(value, 0, offset))
+}
+
+/// Builds one `Utf8View` column from label positions, sharing `outer`'s UTF-8-checked label buffer.
+pub fn outer<I: ExactSizeIterator<Item = u32>>(
+    outer: &program::walk::Stored,
+    ids: I,
+    admit: &mut Charge,
+) -> Result<ArrayRef, DecodeError> {
+    admission::reserve(admit, ids.len() * size_of::<u128>())?;
+    let mut rows = Vec::with_capacity(ids.len());
+    let mut shared = false;
+    for id in ids {
+        let value = outer.view(id);
+        shared |= program::to_usize(ByteView::from(value).length) > program::INLINE_NAME_BYTES;
+        rows.push(value);
+    }
+    let blocks = if shared { vec![outer.buffer().clone()] } else { Vec::new() };
+    Ok(Arc::new(StringViewArray::new(ScalarBuffer::from(rows), blocks, None)))
 }

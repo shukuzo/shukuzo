@@ -93,10 +93,22 @@ pub(crate) fn run() {
             let program = Program::reporting(
                 &declared.binding(),
                 &crate::columns::scan_selection(),
-                |site| {
-                    Ok((report_accounts && matches!(site.tree, Tree::Account))
-                        .then_some(account_id))
-                },
+                shukuzo_core::decode::program::declared::Report::Members(&mut |site| {
+                    if !report_accounts {
+                        return Ok(None);
+                    }
+                    match site {
+                        shukuzo_core::decode::program::declared::Site::Local(site) => {
+                            Ok(matches!(site.tree, Tree::Account).then_some(account_id))
+                        }
+                        shukuzo_core::decode::program::declared::Site::Stored(aliases) => {
+                            Ok(aliases
+                                .iter()
+                                .any(|(path, _)| path == "account")
+                                .then_some(account_id))
+                        }
+                    }
+                }),
                 &mut Charge::default(),
             )
             .unwrap();

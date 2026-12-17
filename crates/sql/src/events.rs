@@ -1,12 +1,10 @@
 use core::num::NonZeroUsize;
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::{ControlFlow, Range, RangeInclusive};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, AsArray as _, BinaryViewArray, RecordBatch, RecordBatchOptions, UInt32Array,
-};
+use arrow::array::{ArrayRef, BinaryViewArray, RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{Session, TableProvider};
@@ -22,12 +20,14 @@ use datafusion::physical_plan::{
     SortOrderPushdownResult,
 };
 use parity_scale_codec::{Compact, Decode as _};
-use shukuzo_core::decode::program::declared::Selection;
-use shukuzo_core::decode::program::{Program, ScannedMember};
+use shukuzo_core::decode::program::declared::{Binding, Report, Selection};
+use shukuzo_core::decode::program::walk::Stored;
+use shukuzo_core::decode::program::{Program, ScannedMember, views};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
-use shukuzo_core::schema::SchemaError;
 use shukuzo_core::schema::alignment::{AlignmentError, FieldMode, Shape};
+use shukuzo_core::schema::declaration::Tree;
+use shukuzo_core::schema::{OuterEnum, SchemaError};
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::code::declared::{EventRecord, Kind, Outcomes, Resolved, StorageName};
 use shukuzo_store::finality::Finalized;
@@ -41,8 +41,6 @@ use crate::session::control::StatementControl;
 use crate::tables::Statement;
 use crate::{block, error, history, relation, session, status, storage, table};
 
-/// Maximum pallet tag values tracked in an event runtime's direct-event table.
-const PALLET_TAGS_LEN: usize = 256;
 /// Scratch budget slots per run during event reader preparation.
 const REQUIRE_SCRATCH_LEN: usize = 12;
 /// Maximum same-run block groups resolved in one batched `AsOf` pair lookup.
@@ -52,9 +50,37 @@ const KEY_WRITE_BATCH_LEN: usize = 64;
 /// One validated event record, before Arrow projection. The bytes borrow the captured row.
 #[derive(Clone, Copy)]
 pub(crate) struct Record<'record> {
-    pub index: u32,
     pub bytes: &'record [u8],
-    pub event: &'record [u8],
+    pub index: u32,
+    pub event_start: u32,
+    pub event_len: u32,
+    pub pallet: u32,
+    pub name: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Before,
+    After,
+}
+
+impl<'record> Record<'record> {
+    pub(crate) fn event(&self) -> &'record [u8] {
+        self.bytes.get(self.range()).expect("event slice lies inside its record")
+    }
+
+    fn side(&self, side: Side) -> &'record [u8] {
+        let range = self.range();
+        match side {
+            Side::Before => self.bytes.get(..range.start).expect("event start lies in record"),
+            Side::After => self.bytes.get(range.end..).expect("event end lies in record"),
+        }
+    }
+
+    fn range(&self) -> Range<usize> {
+        let start = usize::try_from(self.event_start).expect("record offset fits usize");
+        start..start + usize::try_from(self.event_len).expect("record length fits usize")
+    }
 }
 
 /// One event an index posting names in its block: its position and its pallet and variant
@@ -83,7 +109,7 @@ pub(crate) struct Run {
 
 pub(crate) struct RecordScan {
     scan: Program,
-    keyed: [bool; PALLET_TAGS_LEN],
+    outer: Stored,
     selected: Selected,
     storage: Resolved,
     allocation: Charge,
@@ -292,11 +318,20 @@ fn visit_record<'input, F: FnMut(Record<'input>) -> Result<()>>(
     found: &[ScannedMember],
     each: &mut F,
 ) -> Result<bool> {
-    let event = event_bytes(&run.keyed, bytes, found).map_err(at_record(block, index))?;
+    let (event_range, [pallet, name]) =
+        event_bytes(&run.outer, bytes, found).map_err(at_record(block, index))?;
+    let event = bytes.get(event_range.clone()).expect("event slice lies inside its record");
     if !run.selected.matches(event) {
         return Ok(true);
     }
-    let record = Record { index, bytes, event };
+    let record = Record {
+        bytes,
+        index,
+        event_start: u32::try_from(event_range.start).expect("record offset fits u32"),
+        event_len: u32::try_from(event_range.len()).expect("record length fits u32"),
+        pallet,
+        name,
+    };
     let Some(remaining) = witnesses else {
         each(record)?;
         return Ok(true);
@@ -305,7 +340,7 @@ fn visit_record<'input, F: FnMut(Record<'input>) -> Result<()>>(
     while let Some(((_, witness), rest)) = remaining.split_first()
         && witness.index == index
     {
-        if !record.event.starts_with(&witness.tags) {
+        if !record.event().starts_with(&witness.tags) {
             return Err(mismatch(block, index));
         }
         each(record)?;
@@ -349,16 +384,19 @@ impl RecordScan {
     ) -> Result<Self, StoreError> {
         allocation.grow(size_of::<Self>())?;
         let EventRecord { record, event, position: _ } = storage.event_record()?;
-        let keyed = storage.event_keyed()?;
+        let outer = storage.outer(OuterEnum::Event)?.clone();
+        if !outer.has_pallets() {
+            return Err(StoreError::UnsupportedMetadata);
+        }
         let field = Arc::new(Field::new("record", DataType::Null, true));
         let scan = Program::reporting(
             &record,
             &Selection::new(field),
-            |site| Ok(if core::ptr::eq(site.tree, event) { Some(0) } else { None }),
+            Report::Event(event),
             &mut allocation,
         )
         .map_err(alignment_error)?;
-        Ok(Self { scan, keyed, selected, storage, allocation })
+        Ok(Self { scan, outer, selected, storage, allocation })
     }
 }
 
@@ -530,6 +568,7 @@ struct Compiled {
 }
 
 struct Decoding {
+    outer: Stored,
     output: Programs,
     predicate: Option<(Arc<Predicate>, Programs)>,
     errors: crate::errors::Errors,
@@ -537,7 +576,7 @@ struct Decoding {
 
 struct Programs {
     sources: Vec<Source>,
-    record: Option<Program>,
+    sides: [Option<Program>; 2],
     value: Option<calls::Payload>,
 }
 
@@ -614,33 +653,12 @@ impl Input {
 }
 
 impl Projection {
-    fn layout(
-        &self,
-        input: &Input,
-        records: &mut RecordScan,
-    ) -> Result<(Vec<Source>, Option<Selection>)> {
+    fn layout(&self, input: &Input) -> Result<(Vec<Source>, [Option<Selection>; 2])> {
         let schema = &self.schema;
-        let local;
-        let _field_guard;
-        let aligned = if let Some(aligned) = &input.record {
-            Some(aligned)
-        } else if schema.fields().find("name").is_some() || schema.fields().find("pallet").is_some()
-        {
-            let EventRecord { record, position, event: _ } =
-                records.storage.event_record().map_err(error::external("events"))?;
-            let (selection, owner) = Shape::bound("record", record.tree, &mut records.allocation)
-                .and_then(|shape| shape.finish(FieldMode::Public))
-                .map_err(error::external("events"))?;
-            local = (selection, position);
-            _field_guard = owner;
-            Some(&local)
-        } else {
-            None
-        };
         let mut columns = Vec::new();
-        let selection = match aligned {
+        let selections = match &input.record {
             Some((selection, direct)) => self.columns(selection, *direct, &mut columns)?,
-            None => None,
+            None => [None, None],
         };
         let sources = schema
             .fields()
@@ -651,6 +669,8 @@ impl Projection {
                 "event" => Source::Index,
                 "value" => Source::Value,
                 "encoded" => Source::Encoded,
+                "pallet" => Source::Pallet,
+                "name" => Source::Name,
                 _ => {
                     columns
                         .iter()
@@ -660,7 +680,7 @@ impl Projection {
                 }
             })
             .collect();
-        Ok((sources, selection))
+        Ok((sources, selections))
     }
 
     fn columns<'field>(
@@ -668,51 +688,45 @@ impl Projection {
         selection: &'field Selection,
         direct: usize,
         columns: &mut Vec<(&'field str, Source)>,
-    ) -> Result<Option<Selection>> {
-        let schema = &self.schema;
-        let mut paths = Vec::new();
-        let mut slot = 0;
-
+    ) -> Result<[Option<Selection>; 2]> {
+        let (mut before, mut after) = (Vec::new(), Vec::new());
         for (index, field) in members(selection.field())?.iter().enumerate() {
-            if index == direct {
-                let selected = members(field)?.iter().enumerate().filter(|(_, member)| {
-                    member.name() != "encoded" && schema.fields().find(member.name()).is_some()
-                });
-                let start = paths.len();
-                for (child, (position, member)) in selected.enumerate() {
-                    paths.push(vec![index, position]);
-                    columns.push((member.name().as_str(), Source::Event { slot, child }));
-                }
-                if paths.len() > start {
-                    slot += 1;
-                }
-            } else if schema.fields().find(field.name()).is_some() {
-                paths.push(vec![index]);
-                columns.push((field.name().as_str(), Source::Record(slot)));
-                slot += 1;
+            if index == direct || self.schema.fields().find(field.name()).is_none() {
+                continue;
             }
+            let (side, paths) = if index < direct {
+                (Side::Before, &mut before)
+            } else {
+                (Side::After, &mut after)
+            };
+            columns.push((field.name().as_str(), Source::Record { side, slot: paths.len() }));
+            paths.push([index]);
         }
-
-        let selected = if paths.is_empty() {
-            None
-        } else {
-            let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-            Some(selection.project(&paths).map_err(error::external("events"))?)
-        };
-        Ok(selected)
+        Ok([project_side(selection, &before)?, project_side(selection, &after)?])
     }
 
     fn compile(&self, input: &Input, run: &Run, records: &mut RecordScan) -> Result<Programs> {
-        let (sources, selected) = self.layout(input, records)?;
-        let record = if let Some(selection) = &selected {
-            let EventRecord { record, event: _, position: _ } =
-                records.storage.event_record().map_err(error::external("events"))?;
-            Some(
-                Program::declared(&record, selection, &mut records.allocation)
-                    .map_err(error::external("events"))?,
-            )
-        } else {
-            None
+        let (sources, [before_sel, after_sel]) = self.layout(input)?;
+        let sides = match (before_sel, after_sel) {
+            (None, None) => [None, None],
+            (before, after) => {
+                let EventRecord { record, event: _, position } =
+                    records.storage.event_record().map_err(error::external("events"))?;
+                let Tree::Record(fields) = record.tree.body() else {
+                    return Err(error::external("events")(StoreError::UnsupportedEventShape));
+                };
+                let alloc = &mut records.allocation;
+                [
+                    compile_side(fields, 0..position, before.as_ref(), &record, alloc)?,
+                    compile_side(
+                        fields,
+                        position + 1..fields.len(),
+                        after.as_ref(),
+                        &record,
+                        alloc,
+                    )?,
+                ]
+            }
         };
         let value = if let Some(runs) = &input.typed
             && self.schema.fields().find("value").is_some()
@@ -725,8 +739,38 @@ impl Projection {
         } else {
             None
         };
-        Ok(Programs { sources, record, value })
+        Ok(Programs { sources, sides, value })
     }
+}
+
+fn project_side(selection: &Selection, paths: &[[usize; 1]]) -> Result<Option<Selection>> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<_> = paths.iter().map(<[usize; 1]>::as_slice).collect();
+    Ok(Some(selection.project(&refs).map_err(error::external("events"))?))
+}
+
+fn compile_side(
+    fields: &[(Option<String>, Tree)],
+    range: Range<usize>,
+    selection: Option<&Selection>,
+    record: &Binding<'_>,
+    allocation: &mut Charge,
+) -> Result<Option<Program>> {
+    let Some(selection) = selection else { return Ok(None) };
+    let slice = fields.get(range.clone()).expect("event field position lies in record");
+    let mut members = Vec::with_capacity(slice.len());
+    for (offset, (name, tree)) in slice.iter().enumerate() {
+        let label = match name {
+            Some(name) => name.clone(),
+            None => format!("_{}", range.start + offset),
+        };
+        members.push((Some(label), tree.clone()));
+    }
+    let tree = Tree::Record(members);
+    let binding = Binding { tree: &tree, definitions: record.definitions, outer: record.outer };
+    Ok(Some(Program::declared(&binding, selection, allocation).map_err(error::external("events"))?))
 }
 
 struct Projection {
@@ -741,8 +785,9 @@ enum Source {
     Index,
     Value,
     Encoded,
-    Record(usize),
-    Event { slot: usize, child: usize },
+    Pallet,
+    Name,
+    Record { side: Side, slot: usize },
 }
 
 const _: () = assert!(
@@ -1109,11 +1154,7 @@ impl EventsScan {
     fn compile(&self, run: Run, charge: &mut Charge) -> Result<Compiled> {
         let mut records = run.scan(&self.input.reader, charge)?;
         if let Some(name) = &self.name {
-            let wire = records
-                .storage
-                .outer(shukuzo_core::schema::OuterEnum::Event)
-                .map_err(error::external("events"))?;
-            records.selected = name.select(wire);
+            records.selected = name.select(&records.outer);
         }
         let output = self.output.compile(&self.input, &run, &mut records)?;
         let predicate = if let Some(predicate) = &self.predicate {
@@ -1138,7 +1179,7 @@ impl EventsScan {
             crate::errors::ResolutionPoint::Execution,
             charge.split(0),
         );
-        let decoding = Decoding { output, predicate, errors };
+        let decoding = Decoding { outer: records.outer.clone(), output, predicate, errors };
         Ok(Compiled { run, records, decoding })
     }
 }
@@ -1664,6 +1705,7 @@ impl Decoding {
             let mut scratch = admit.split(0);
             let batch = programs.decode(
                 &scan.input.reader.view,
+                &self.outer,
                 &predicate.schema,
                 &candidates.rows,
                 &mut self.errors,
@@ -1680,6 +1722,7 @@ impl Decoding {
         }
         let batch = self.output.decode(
             &scan.input.reader.view,
+            &self.outer,
             &scan.output.schema,
             &candidates.rows,
             &mut self.errors,
@@ -1690,18 +1733,19 @@ impl Decoding {
 }
 
 impl Programs {
-    fn records(
-        &self,
+    fn decode_side(
+        program: Option<&Program>,
         rows: &[(u32, Record<'_>)],
+        side: Side,
         errors: &mut crate::errors::Errors,
         window: &mut Charge,
     ) -> Result<Option<ArrayRef>> {
-        let Some(program) = &self.record else { return Ok(None) };
+        let Some(program) = program else { return Ok(None) };
         let mut decoder = program.decoder(rows.len(), window).map_err(error::external("events"))?;
         for &(block, row) in rows {
             let resolver = Some((block, errors.as_resolver()));
             let (next, remaining) = decoder
-                .append_with(row.bytes, resolver, window)
+                .append_with(row.side(side), resolver, window)
                 .map_err(error::external("events"))?;
             if !remaining.is_empty() {
                 return Err(DataFusionError::Internal(String::from(
@@ -1717,13 +1761,17 @@ impl Programs {
     fn decode(
         &self,
         view: &ReadView,
+        outer: &Stored,
         schema: &SchemaRef,
         rows: &[(u32, Record<'_>)],
         errors: &mut crate::errors::Errors,
         window: &mut Charge,
     ) -> Result<RecordBatch> {
-        let record = self.records(rows, errors, window)?;
-        let record = record.as_ref().map(arrow::array::AsArray::as_struct);
+        let [before, after] = &self.sides;
+        let before = Self::decode_side(before.as_ref(), rows, Side::Before, errors, window)?;
+        let after = Self::decode_side(after.as_ref(), rows, Side::After, errors, window)?;
+        let before = before.as_ref().map(arrow::array::AsArray::as_struct);
+        let after = after.as_ref().map(arrow::array::AsArray::as_struct);
         let mut columns = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
             let column: ArrayRef = match *source {
@@ -1744,29 +1792,32 @@ impl Programs {
                 }
                 Source::Value => {
                     self.value.as_ref().expect("a typed event selects its payload").values(
-                        rows.iter().map(|(block, row)| (*block, row.event)),
+                        rows.iter().map(|(block, row)| (*block, row.event())),
                         None,
                         errors,
                         window,
                     )?
                 }
                 Source::Encoded => {
-                    let bytes = rows.iter().map(|(_, row)| row.event.len()).sum::<usize>();
+                    let bytes = rows.iter().map(|(_, row)| row.event().len()).sum::<usize>();
                     window.grow(rows.len() * size_of::<u128>() + bytes).map_err(memory)?;
                     Arc::new(BinaryViewArray::from_iter_values(
-                        rows.iter().map(|(_, row)| row.event),
+                        rows.iter().map(|(_, row)| row.event()),
                     ))
                 }
-                Source::Record(slot) => {
+                Source::Pallet => {
+                    views::outer(outer, rows.iter().map(|(_, row)| row.pallet), window)
+                        .map_err(error::external("events"))?
+                }
+                Source::Name => views::outer(outer, rows.iter().map(|(_, row)| row.name), window)
+                    .map_err(error::external("events"))?,
+                Source::Record { side, slot } => {
+                    let record = match side {
+                        Side::Before => before,
+                        Side::After => after,
+                    };
                     Arc::clone(record.expect("the scan selected record fields").column(slot))
                 }
-                Source::Event { slot, child } => Arc::clone(
-                    record
-                        .expect("the scan selected event fields")
-                        .column(slot)
-                        .as_struct()
-                        .column(child),
-                ),
             };
             columns.push(column);
         }
@@ -1935,19 +1986,19 @@ fn witness(
     Ok((row.block, Witness { index, tags: *tags }))
 }
 
-pub(crate) fn event_bytes<'record>(
-    keyed: &[bool; PALLET_TAGS_LEN],
-    bytes: &'record [u8],
+pub(crate) fn event_bytes(
+    outer: &Stored,
+    bytes: &[u8],
     found: &[ScannedMember],
-) -> Result<&'record [u8], StoreError> {
+) -> Result<(Range<usize>, [u32; 2]), StoreError> {
     let event =
         found.iter().find(|member| member.ty() == 0).ok_or(StoreError::UnsupportedEventShape)?;
-    let encoded = bytes.get(event.range().clone()).ok_or(StoreError::UnsupportedEventShape)?;
-    let [pallet, _arm] = encoded.first_chunk::<2>().ok_or(StoreError::UnsupportedEventShape)?;
-    if !keyed.get(usize::from(*pallet)).copied().unwrap_or(false) {
+    let range = event.range().clone();
+    let encoded = bytes.get(range.clone()).ok_or(StoreError::UnsupportedEventShape)?;
+    let Ok([Some(pallet), Some(name)]) = outer.header(encoded) else {
         return Err(StoreError::UnsupportedEventShape);
-    }
-    Ok(encoded)
+    };
+    Ok((range, [pallet, name]))
 }
 
 fn alignment_error(error: AlignmentError) -> StoreError {

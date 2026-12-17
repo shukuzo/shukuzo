@@ -832,7 +832,7 @@ fn read(
     records: &mut Vec<Read>,
 ) -> impl FnMut(crate::events::Record<'_>) -> datafusion::common::Result<()> + '_ {
     |record| {
-        records.push((record.index, record.bytes.to_vec(), record.event.to_vec()));
+        records.push((record.index, record.bytes.to_vec(), record.event().to_vec()));
         Ok(())
     }
 }

@@ -190,12 +190,18 @@ pub(crate) fn outer(kind: u8, block: u32, code: &[u8]) -> Row {
     let meta = metadata(code);
     let schema = types(&meta);
     let [call, event] = schema.outer();
-    let id = match kind {
-        8 => call.unwrap(),
-        9 => event.unwrap(),
+    let (outer_kind, id) = match kind {
+        8 => (OuterEnum::Call, call.unwrap()),
+        9 => (OuterEnum::Event, event.unwrap()),
         _ => unreachable!("outer kind"),
     };
-    ((kind, String::new(), String::new(), block), payload(schema.outer_tree(id).unwrap().encode()))
+    let bytes = shukuzo_core::decode::program::walk::encode(
+        outer_kind,
+        &schema.outer_tree(id).unwrap(),
+        |_| Ok(Vec::new()),
+    )
+    .unwrap();
+    ((kind, String::new(), String::new(), block), payload(bytes))
 }
 
 pub(crate) fn selected(block: u32, code: &[u8]) -> Row {
@@ -329,6 +335,40 @@ fn acting<T: TypeInfo + 'static>(spec: u32) -> Vec<u8> {
 }
 
 #[test]
+fn refold_preserves_other_rows() {
+    let code = acting::<u32>(1);
+    let chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code.clone()))],
+    )]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let write = store.core().db.begin_write().unwrap();
+    let state = chain.headers[0].number;
+    let before = rows(&store);
+    let old = types_of_outers(&code);
+    {
+        let mut table = write.open_table(declared::DECLARATIONS).unwrap();
+        for (kind, value) in [(8, &old[0]), (9, &old[1])] {
+            let _ = table.insert(((kind, ""), ("", state)), value.as_slice()).unwrap();
+        }
+    }
+    let initial = revision(&store);
+    for _ in 0..2 {
+        declared::fold(&write, &store).unwrap();
+        let table = write.open_table(declared::DECLARATIONS).unwrap();
+        assert_eq!(table_rows(&table), before);
+        assert_eq!(declared::revision(&table).unwrap(), initial + 1);
+    }
+}
+
+fn types_of_outers(code: &[u8]) -> [Vec<u8>; 2] {
+    let metadata = metadata(code);
+    let schema = types(&metadata);
+    schema.outer().map(|id| payload(schema.outer_tree(id.unwrap()).unwrap().encode()))
+}
+
+#[test]
 fn plain_arms_share_one_run() {
     let input = Input {
         first: 0,
@@ -418,11 +458,19 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
         for (state, bytes) in [(0, first), (8, second)] {
             let meta = metadata(bytes);
             let schema = types(&meta);
+            let expected_bytes = shukuzo_core::decode::program::walk::encode(
+                OuterEnum::Call,
+                &schema.outer_tree(schema.outer()[0].unwrap()).unwrap(),
+                |_| Ok(Vec::new()),
+            )
+            .unwrap();
+            let expected_stored = shukuzo_core::decode::program::walk::Stored::read(
+                &expected_bytes,
+                &mut Charge::default(),
+            )
+            .unwrap();
             let (_, outers) = view.outers_at(state, &[&Tree::OuterCall], &[], &mut charge).unwrap();
-            assert_eq!(
-                outers[0].as_deref().unwrap(),
-                &schema.outer_tree(schema.outer()[0].unwrap()).unwrap()
-            );
+            assert_eq!(outers[0].as_ref().unwrap(), &expected_stored);
             assert!(outers[1].is_none());
         }
         let (_, outers) = view.outers_at(8, &[&Tree::OuterCall], &[], &mut charge).unwrap();
@@ -882,10 +930,19 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
         let bound = view.storage_at(source, at + 1, &mut Charge::default()).unwrap();
         assert_eq!(bound.definition(), definition);
         assert!(bound.outers()[0].is_none());
-        assert_eq!(
-            bound.outer(OuterEnum::Event).unwrap().pallets().unwrap().choices().len(),
-            count
-        );
+        let outer = bound.outer(OuterEnum::Event).unwrap();
+        if count == 1 {
+            let _ = outer.header(&[15, 0]).unwrap_err();
+        } else {
+            let [pallet, _] = outer.header(&[15, 0]).unwrap();
+            let names = shukuzo_core::decode::program::views::outer(
+                outer,
+                [pallet.unwrap()].into_iter(),
+                &mut Charge::default(),
+            )
+            .unwrap();
+            assert_eq!(arrow::array::AsArray::as_string_view(&names).value(0), "Added");
+        }
     }
     let mut earlier = budget.charge(0).unwrap();
     assert_eq!(read(0, &mut earlier).unwrap(), rows);

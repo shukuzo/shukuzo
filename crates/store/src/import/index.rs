@@ -31,9 +31,6 @@ use crate::file::raw::Presence;
 pub(crate) use crate::import::index::snapshot::{RunBuilder, Runs, Scratch};
 use crate::{ErrorKind, StoreError, availability, file, import};
 
-/// Pallet indices a byte names.
-const PALLET_COUNT: usize = 256;
-
 /// One index's resolved declaration, compiled value domain, and posting sources for a runtime run.
 #[derive(Clone)]
 pub(crate) struct IndexRun {

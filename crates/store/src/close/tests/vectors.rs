@@ -164,15 +164,7 @@ fn typed_rows_follow_arrow_shape() {
             assert!(event.is_valid(row) && event.columns().iter().all(|field| field.is_valid(row)));
             let pallet_name = event.column(0).as_string_view().value(row);
             let variant_name = event.column(1).as_string_view().value(row);
-            let pallet_arm = outer_events
-                .pallets()
-                .unwrap()
-                .choices()
-                .find(|arm| arm.name() == pallet_name)
-                .unwrap();
-            let inner = outer_events.wrapped(&pallet_arm).unwrap();
-            let event_arm = inner.choices().find(|arm| arm.name() == variant_name).unwrap();
-            assert_eq!([pallet_arm.index(), event_arm.index()], encoded[..2]);
+            assert_eq!(outer_events.indices(pallet_name, variant_name).unwrap(), encoded[..2]);
             assert_eq!(event.column(2).as_binary_view().value(row), encoded);
             assert!(topics.is_valid(row));
             let expected = Vec::<[u8; 32]>::decode(&mut input).unwrap();

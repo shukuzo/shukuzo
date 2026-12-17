@@ -6,9 +6,11 @@ use std::sync::Arc;
 use frame_metadata::v14::StorageEntryType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::Encode;
+use shukuzo_core::decode::program::walk;
 use shukuzo_core::extrinsic::Envelope;
 use shukuzo_core::merkle::{Entry, Key};
-use shukuzo_core::schema::declaration::{Address, Compiler, Outer, Runtime, Wire};
+use shukuzo_core::schema::OuterEnum;
+use shukuzo_core::schema::declaration::{Address, Compiler, Outer, Runtime, Tree, Wire};
 
 use crate::StoreError;
 use crate::code::declared::{
@@ -205,17 +207,49 @@ pub(crate) fn resolve(
         let sources = Ok((event, signer).encode());
         let _ = names
             .insert(Name::new(Kind::Sources, "", ""), Declaration { prefix: None, data: sources });
+        let candidates = domains(&types, pallets, names);
         // reason: both arrays hold two entries, outer call then outer event.
-        for (kind, id) in [Kind::OuterCall, Kind::OuterEvent].into_iter().zip(types.outer()) {
+        for ((kind, outer_kind), id) in
+            [(Kind::OuterCall, OuterEnum::Call), (Kind::OuterEvent, OuterEnum::Event)]
+                .into_iter()
+                .zip(types.outer())
+        {
             if let Some(id) = id {
-                let encoded = types.outer_tree(id).map(|tree| tree.encode()).map_err(unread);
+                let encoded = encode_outer(&types, outer_kind, id, &candidates);
                 let _ = names
                     .insert(Name::new(kind, "", ""), Declaration { prefix: None, data: encoded });
             }
         }
-        domains(&types, pallets, names);
     }
     Ok(resolved)
+}
+
+fn encode_outer(
+    types: &Runtime<'_>,
+    kind: OuterEnum,
+    id: u32,
+    candidates: &[(String, Vec<Wire<Tree>>)],
+) -> Result<Vec<u8>, Unread> {
+    let wire = types.outer_tree(id).map_err(unread)?;
+    let mut scratch = shukuzo_core::memory::Charge::default();
+    walk::encode(kind, &wire, |site| outer_aliases(&site, candidates, &mut scratch)).map_err(unread)
+}
+
+fn outer_aliases(
+    site: &shukuzo_core::decode::program::declared::Binding<'_>,
+    candidates: &[(String, Vec<Wire<Tree>>)],
+    scratch: &mut shukuzo_core::memory::Charge,
+) -> Result<Vec<(String, u32)>, shukuzo_core::schema::alignment::AlignmentError> {
+    let mut aliases = Vec::new();
+    for (path, group) in candidates {
+        for (slot, candidate) in group.iter().enumerate() {
+            if crate::import::index::domain::same_wire(candidate, site, scratch)? {
+                aliases
+                    .push((path.clone(), u32::try_from(slot).expect("candidate count fits u32")));
+            }
+        }
+    }
+    Ok(aliases)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -295,7 +329,11 @@ fn arms(types: &Runtime<'_>, names: &mut Names, pallet: &str, index: u8, kind: K
     }
 }
 
-fn domains(types: &Runtime<'_>, pallets: &crate::schema::Declarations, names: &mut Names) {
+fn domains(
+    types: &Runtime<'_>,
+    pallets: &crate::schema::Declarations,
+    names: &mut Names,
+) -> Vec<(String, Vec<Wire<Tree>>)> {
     let registry = types.registry();
     let mut charge = shukuzo_core::memory::Charge::default();
     let indices = match crate::pruning::indices(registry, pallets, None, &mut charge) {
@@ -305,13 +343,14 @@ fn domains(types: &Runtime<'_>, pallets: &crate::schema::Declarations, names: &m
                 Name::new(Kind::Index, "", ""),
                 Declaration { prefix: None, data: Err(unread(error)) },
             );
-            return;
+            return Vec::new();
         }
     };
     let owners: BTreeMap<_, _> = pallets
         .iter()
         .flat_map(|pallet| pallet.entries().map(|(name, entry, _)| (entry, (pallet.name(), name))))
         .collect();
+    let mut active = Vec::new();
     for (index, entries) in indices {
         let Entry::Index(path) = index else { unreachable!("indices are named by a path") };
         let mut sources = Vec::new();
@@ -335,17 +374,19 @@ fn domains(types: &Runtime<'_>, pallets: &crate::schema::Declarations, names: &m
             .filter(|ty| ty.ty.path == path)
             .map(|ty| types.tree(ty.id))
             .collect();
+        let member = path.to_string();
         let data = match candidates {
             Ok(mut candidates) => {
                 candidates.sort_by_cached_key(Encode::encode);
                 candidates.dedup();
-                Ok(Domain { sources, candidates }.encode())
+                let encoded = Ok(Domain { sources, candidates: candidates.clone() }.encode());
+                active.push((member.clone(), candidates));
+                encoded
             }
             Err(error) => Err(unread(error)),
         };
-        let _ = names.insert(
-            Name::new(Kind::Index, "", &path.to_string()),
-            Declaration { prefix: None, data },
-        );
+        let _ =
+            names.insert(Name::new(Kind::Index, "", &member), Declaration { prefix: None, data });
     }
+    active
 }

@@ -393,7 +393,14 @@ fn finney_events_name_the_raw_signers_account() {
     assert_eq!(account, raw_signer::ACCOUNT);
 
     let wire = runtime.tree(ty.id).unwrap();
-    let outer_event = Arc::new(runtime.outer_tree(runtime.outer()[1].unwrap()).unwrap());
+    let outer_bytes = shukuzo_core::decode::program::walk::encode(
+        shukuzo_core::schema::OuterEnum::Event,
+        &runtime.outer_tree(runtime.outer()[1].unwrap()).unwrap(),
+        |_| Ok(Vec::new()),
+    )
+    .unwrap();
+    let outer_event =
+        shukuzo_core::decode::program::walk::Stored::read(&outer_bytes, &mut charge).unwrap();
     let binding = shukuzo_core::decode::program::declared::Binding {
         tree: &wire.root,
         definitions: &wire.definitions,

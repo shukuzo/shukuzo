@@ -189,6 +189,43 @@ async fn call_scan_preserves_positions_before_selecting_the_payload() {
 }
 
 #[tokio::test]
+async fn equal_signatures_use_their_own_outer() {
+    let first = metadata(scale_info::meta_type::<AccountId32>(), Vec::new());
+    let mut second = first.clone();
+    let id = second.outer_enums.call_enum_ty.id;
+    let scale_info::TypeDef::Variant(outer) = &mut second.types.types[id as usize].ty.type_def
+    else {
+        unreachable!()
+    };
+    outer.variants[0].name = String::from("Renamed");
+    let state = |version, meta: v15::RuntimeMetadataV15| {
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            runtime::metadata_code(version, 1, meta.into()),
+        )])
+    };
+    let second = state(2, second);
+    let bytes = (Preamble::<(), (), ()>::Bare(4), Call::Ledger(Ledger::Empty)).encode();
+    let body = OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap();
+    let (_directory, store, _, _) = tests::closed(
+        vec![state(1, first), second.clone(), second],
+        [Vec::new(), vec![body.clone()], vec![body]],
+        None,
+        &[],
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT block, pallet FROM calls WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
+    )
+    .await;
+    assert_eq!(
+        rows.column(1).as_string_view().iter().collect::<Vec<_>>(),
+        [Some("Ledger"), Some("Renamed")]
+    );
+}
+
+#[tokio::test]
 async fn calls_limit_stops_inside_a_body() {
     let code = runtime::metadata_code(
         1,
@@ -1379,9 +1416,22 @@ impl TestBody {
                 versions,
             })
             .unwrap();
+        let store_outer = |kind, id| {
+            let bytes = shukuzo_core::decode::program::walk::encode(
+                kind,
+                &runtime.outer_tree(id).unwrap(),
+                |_| Ok(Vec::new()),
+            )
+            .unwrap();
+            shukuzo_core::decode::program::walk::Stored::read(
+                &bytes,
+                &mut shukuzo_core::memory::Charge::default(),
+            )
+            .unwrap()
+        };
         let outer = [
-            runtime.outer()[0].map(|id| Arc::new(runtime.outer_tree(id).unwrap())),
-            runtime.outer()[1].map(|id| Arc::new(runtime.outer_tree(id).unwrap())),
+            runtime.outer()[0].map(|id| store_outer(shukuzo_core::schema::OuterEnum::Call, id)),
+            runtime.outer()[1].map(|id| store_outer(shukuzo_core::schema::OuterEnum::Event, id)),
         ];
         let outer_refs = [outer[0].as_ref(), outer[1].as_ref()];
         let mut charge = shukuzo_core::memory::Charge::default();

@@ -5,18 +5,18 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
 use parity_scale_codec::{Compact, Decode as _};
-use shukuzo_core::decode::program::declared::{Binding, Selection};
+use shukuzo_core::decode::program::declared::{Report, Selection, Site};
+use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::extrinsic::table::{Payload, Signer};
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::AlignmentError;
-use shukuzo_core::schema::declaration::{Tree, Wire};
 
 use crate::code::declared::{self, Resolved};
 use crate::import::index::boundary::Member;
-use crate::import::index::domain::{self, TypeDomain};
+use crate::import::index::domain::TypeDomain;
 use crate::import::index::identity::Occurrence;
 use crate::import::index::items::{Event, Ordinals};
 use crate::{ErrorKind, IndexInput, StoreError};
@@ -101,54 +101,43 @@ const _: () = assert!(
 /// index `domains` names by its wanted file, one walk serving them all.
 pub(crate) struct Events {
     program: Program,
-    keyed: [bool; crate::import::index::PALLET_COUNT],
+    outer: Stored,
     targets: Vec<Target>,
 }
 
 impl Events {
     pub(crate) fn try_new(
         storage: &Resolved,
-        domains: &[(usize, &declared::Domain, &Arc<TypeDomain>)],
+        domains: &[(usize, &str, &Arc<TypeDomain>)],
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
         let declared::EventRecord { record, event, position: _ } = storage.event_record()?;
-        let keyed = crate::schema::events::keyed(storage.outer(OuterEnum::Event)?)?;
-        let mut scratch = admit.split(0);
-        let mut candidates: Vec<&Wire<Tree>> = Vec::new();
+        let outer = storage.outer(OuterEnum::Event)?.clone();
+        if !outer.has_pallets() {
+            return Err(StoreError::UnsupportedMetadata);
+        }
         let mut targets = Vec::new();
         admit.reserve(&mut targets, domains.len())?;
-        for &(at, declared, domain) in domains {
-            let mut slots = Vec::new();
-            admit.reserve(&mut slots, declared.candidates.len())?;
-            for (slot, candidate) in declared.candidates.iter().enumerate() {
-                let id = candidate_id(&mut candidates, candidate, &mut scratch)?;
-                let report = u32::try_from(id + 1).ok().ok_or(StoreError::SizeOverflow)?;
-                slots.push((report, slot));
-            }
-            targets.push(Target { at, domain: Arc::clone(domain), slots });
+        for &(at, _, domain) in domains {
+            targets.push(Target { at, domain: Arc::clone(domain), slots: Vec::new() });
         }
+        let mut next_report: u32 = 1;
+        let mut bind = admit.split(0);
         let field = Arc::new(Field::new("record", DataType::Null, true));
         let program = Program::reporting(
             &record,
             &Selection::new(field),
-            |site| {
-                if core::ptr::eq(site.tree, event) {
-                    return Ok(Some(0));
-                }
-                for (id, candidate) in candidates.iter().enumerate() {
-                    if domain::same_wire(candidate, &site, &mut scratch)? {
-                        let report = u32::try_from(id + 1)
-                            .ok()
-                            .ok_or(AlignmentError::Memory(MemoryError::Overflow))?;
-                        return Ok(Some(report));
-                    }
-                }
-                Ok(None)
+            Report::Occurrences {
+                event,
+                select: &mut |site| {
+                    bind_aliases(&site, domains, &mut targets, &mut next_report, &mut bind)
+                },
             },
             admit,
         )
         .map_err(alignment_error)?;
-        Ok(Self { program, keyed, targets })
+        admit.absorb(bind);
+        Ok(Self { program, outer, targets })
     }
 
     /// Walks the event records of `value` once, handing each of the wanted files `takers` its
@@ -224,7 +213,7 @@ impl Events {
         let Some(&tags) = encoded.first_chunk::<2>() else {
             return Err(unsupported_event(block, position));
         };
-        if self.keyed.get(usize::from(tags[0])) != Some(&true) {
+        if !self.outer.is_keyed(tags[0]) {
             return Err(unsupported_event(block, position));
         }
         names.push(Occurrence::EventNames, tags, block, position, &[]);
@@ -309,21 +298,6 @@ struct Record<'event> {
     bytes: &'event [u8],
 }
 
-fn candidate_id<'tree>(
-    candidates: &mut Vec<&'tree Wire<Tree>>,
-    candidate: &'tree Wire<Tree>,
-    scratch: &mut Charge,
-) -> Result<usize, StoreError> {
-    for (position, seen) in candidates.iter().enumerate() {
-        if domain::same_wire(seen, &Binding::from(candidate), scratch).map_err(alignment_error)? {
-            return Ok(position);
-        }
-    }
-    scratch.reserve(candidates, 1)?;
-    candidates.push(candidate);
-    Ok(candidates.len() - 1)
-}
-
 fn unsupported_event(block: u32, position: u32) -> StoreError {
     at_input(block, IndexInput::Event(Some(position)), StoreError::UnsupportedEventShape)
 }
@@ -357,6 +331,35 @@ pub(crate) fn alignment_error(error: AlignmentError) -> StoreError {
         | AlignmentError::Arrow(_)
         | AlignmentError::OutsideDomain) => StoreError::InvalidIndexDomain(Arc::new(cause)),
     }
+}
+
+fn bind_aliases(
+    site: &Site<'_>,
+    domains: &[(usize, &str, &Arc<TypeDomain>)],
+    targets: &mut [Target],
+    next_report: &mut u32,
+    bind: &mut Charge,
+) -> Result<Option<u32>, AlignmentError> {
+    let Site::Stored(aliases) = *site else { return Ok(None) };
+    let mut matched = false;
+    // reason: `targets` was built with one entry per domain.
+    for ((_, path, _), target) in domains.iter().zip(targets) {
+        let Some(&(_, slot)) = aliases.iter().find(|(alias, _)| alias.as_str() == *path) else {
+            continue;
+        };
+        let slot = usize::try_from(slot)
+            .map_err(|_overflow| AlignmentError::Memory(MemoryError::Overflow))?;
+        bind.reserve(&mut target.slots, 1)?;
+        target.slots.push((*next_report, slot));
+        matched = true;
+    }
+    if !matched {
+        return Ok(None);
+    }
+    let id = *next_report;
+    *next_report =
+        next_report.checked_add(1).ok_or(AlignmentError::Memory(MemoryError::Overflow))?;
+    Ok(Some(id))
 }
 
 #[cfg(test)]

@@ -10,15 +10,17 @@ use scale_info::TypeDefPrimitive;
 use shukuzo_kernel::limits::Depth;
 
 use crate::decode::program::{
-    self, Compiler, Layout, Leaf, Node, Op, Program, Region, Sequence, Skip, Tag, Tags, Variant,
-    Walk,
+    self, Compiler, Layout, Leaf, Node, Op, Program, Region, Sequence, Skip, Span, Tag, Tags,
+    Variant, Walk,
 };
 use crate::decode::{self, DecodeError, admission};
 use crate::memory::Charge;
 use crate::schema::alignment::AlignmentError;
-use crate::schema::declaration::{Choices, Fields, Payload, Tree, Variants, Wire};
+use crate::schema::declaration::{Bits, Choices, Fields, Payload, Tree, Variants, Wire};
 
-pub mod outer;
+pub(crate) mod outer;
+use crate::decode::program::walk::{self, Class, Graph, Stored};
+use crate::schema::OuterEnum;
 
 /// The shared output field and the positions where NULL already means absence.
 /// Projection preserves member names, including the item of a list.
@@ -79,7 +81,7 @@ pub struct Binding<'tree> {
     /// Its local recursive definitions, in first-use order.
     pub definitions: &'tree [Tree],
     /// The selected runtime's call and event declarations.
-    pub outer: [Option<&'tree Arc<Wire<Tree>>>; 2],
+    pub outer: [Option<&'tree Stored>; 2],
 }
 
 impl<'tree> From<&'tree Tree> for Binding<'tree> {
@@ -94,32 +96,107 @@ impl<'tree> From<&'tree Wire<Tree>> for Binding<'tree> {
     }
 }
 
-// One scope for the declaration, one for each symbolic outer.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Scope {
-    Member,
-    Call,
-    Event,
+/// A member of the local declaration or a report class already lowered at admission.
+#[derive(Debug, Clone, Copy)]
+pub enum Site<'tree> {
+    /// A local member and its definitions.
+    Local(Binding<'tree>),
+    /// All index path and candidate slot aliases of a class in one outer.
+    Stored(&'tree [(String, u32)]),
 }
 
-type MemberReport<'report> =
-    dyn FnMut(Binding<'_>) -> Result<Option<u32>, AlignmentError> + 'report;
+/// Chooses the report number for a member or stored class.
+pub type Select<'report> = dyn FnMut(Site<'_>) -> Result<Option<u32>, AlignmentError> + 'report;
 
-pub(crate) enum Report<'report> {
+/// Which ranges a scan reports.
+pub enum Report<'report> {
+    /// All calls in wire order.
+    Calls,
+    /// Only the signed account.
     Account,
-    Members(&'report mut MemberReport<'report>),
+    /// Only this direct event member.
+    Event(&'report Tree),
+    /// Selected classes inside the direct event.
+    Occurrences {
+        /// The direct event field whose descendants are reported.
+        event: &'report Tree,
+        /// Selector invoked for each stored report class.
+        select: &'report mut Select<'report>,
+    },
+    /// Selected sites throughout the value.
+    Members(&'report mut Select<'report>),
 }
 
-pub(crate) struct Target<'tree> {
-    report: Option<Report<'tree>>,
+impl core::fmt::Debug for Report<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Calls => "Report::Calls",
+            Self::Account => "Report::Account",
+            Self::Event(_) => "Report::Event(..)",
+            Self::Occurrences { event: _, select: _ } => "Report::Occurrences(..)",
+            Self::Members(_) => "Report::Members(..)",
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OuterLink {
+    Link,
+    Lower,
+    Delimited,
+}
+
+pub(crate) struct Target<'tree, 'report> {
+    report: Option<Report<'report>>,
     source: Binding<'tree>,
     ss58: Option<crate::ss58::Format>,
-    scope: Scope,
-    slots: BTreeMap<(Scope, Option<u32>), u32>,
-    pending: Vec<(Scope, &'tree Tree)>,
+    slots: BTreeMap<u32, u32>,
+    pending: Vec<&'tree Tree>,
+    outer_link: OuterLink,
     references: Vec<(u32, u32)>,
+    outers: Vec<(u32, OuterEnum, LinkMode)>,
     reserved: Vec<u32>,
     allocation: Charge,
+}
+
+#[derive(Default)]
+struct Linked {
+    silent: [Option<(u32, Skip)>; 2],
+    active: [Option<(u32, Skip)>; 2],
+    queue: Vec<(OuterEnum, LinkMode)>,
+    patches: Vec<(u32, OuterEnum, LinkMode)>,
+    recursive: usize,
+}
+
+impl Linked {
+    fn slot(&mut self, kind: OuterEnum, mode: LinkMode) -> &mut Option<(u32, Skip)> {
+        let bucket = if mode == LinkMode::Silent { &mut self.silent } else { &mut self.active };
+        kind.slot(bucket.each_mut())
+    }
+
+    fn enqueue(
+        &mut self,
+        kind: OuterEnum,
+        mode: LinkMode,
+        outer: [Option<&Stored>; 2],
+    ) -> Result<(), AlignmentError> {
+        if kind.slot(outer).is_none() {
+            return Err(AlignmentError::UnknownDeclaration);
+        }
+        let next = program::to_id(self.recursive);
+        if self.slot(kind, mode).is_none() {
+            *self.slot(kind, mode) = Some((next, Skip::Walk(0)));
+            self.recursive += 1;
+            self.queue.push((kind, mode));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkMode {
+    Silent,
+    Active,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,99 +214,71 @@ struct Part {
     direct: bool,
 }
 
+impl<'tree> Target<'tree, '_> {
+    fn new(source: &Binding<'tree>, allocation: Charge) -> Self {
+        Self {
+            report: None,
+            source: *source,
+            ss58: None,
+            slots: BTreeMap::new(),
+            pending: Vec::new(),
+            outer_link: OuterLink::Link,
+            references: Vec::new(),
+            outers: Vec::new(),
+            reserved: Vec::new(),
+            allocation,
+        }
+    }
+}
+
+pub(crate) fn lower(wire: &Wire<Tree>, select: &mut Select<'_>) -> Result<Graph, AlignmentError> {
+    let binding = Binding::from(wire);
+    let mut target = Target::new(&binding, Charge::default());
+    target.report = Some(Report::Members(select));
+    target.outer_link = OuterLink::Lower;
+    let mut compiler = Compiler::new(target);
+    compiler.intern = Some(BTreeMap::new());
+    let root = compiler.part(&wire.root, None, Place::Ordinary, decode::ARROW)?.pass;
+    let bodies = compiler.resolve()?;
+    let outers = compiler
+        .schema
+        .outers
+        .into_iter()
+        .map(|(walk, kind, _)| (walk, kind == OuterEnum::Event))
+        .collect();
+    Ok(Graph {
+        walks: compiler.walks,
+        fields: compiler.fields,
+        arm_tags: compiler.arm_tags,
+        arm_branches: compiler.arm_branches,
+        root,
+        bodies,
+        outers,
+        classes: Vec::new(),
+    })
+}
+
 pub(crate) fn compile(
     source: &Binding<'_>,
     selection: &Selection,
-    charge: &mut Charge,
-) -> Result<Program, AlignmentError> {
-    compile_payload(source, Payload::Single(source.tree), Place::Ordinary, selection, None, charge)
-}
-
-pub(crate) fn compile_address(
-    source: &Binding<'_>,
-    charge: &mut Charge,
-) -> Result<Program, AlignmentError> {
-    let field = Arc::new(arrow::datatypes::Field::new("address", DataType::Null, true));
-    compile_payload(
-        source,
-        Payload::Single(source.tree),
-        Place::Ordinary,
-        &Selection::new(field),
-        Some(Report::Account),
-        charge,
-    )
-}
-
-pub(crate) fn compile_skip(
-    source: &Binding<'_>,
-    charge: &mut Charge,
-) -> Result<Program, AlignmentError> {
-    let field = Arc::new(arrow::datatypes::Field::new("skip", DataType::Null, true));
-    compile_payload(
-        source,
-        Payload::Single(source.tree),
-        Place::Ordinary,
-        &Selection::new(field),
-        None,
-        charge,
-    )
-}
-
-pub(crate) fn compile_reporting<Bind: FnMut(Binding<'_>) -> Result<Option<u32>, AlignmentError>>(
-    source: &Binding<'_>,
-    selection: &Selection,
-    mut report: Bind,
-    charge: &mut Charge,
-) -> Result<Program, AlignmentError> {
-    compile_payload(
-        source,
-        Payload::Single(source.tree),
-        Place::Ordinary,
-        selection,
-        Some(Report::Members(&mut report)),
-        charge,
-    )
-}
-
-pub(crate) fn compile_payload<'tree>(
-    source: &Binding<'tree>,
-    payload: Payload<'_>,
-    place: Place,
-    selection: &Selection,
-    report: Option<Report<'tree>>,
+    report: Option<Report<'_>>,
+    outer_link: OuterLink,
     charge: &mut Charge,
 ) -> Result<Program, AlignmentError> {
     let field = selection.field();
-    let target = Target {
-        report,
-        source: *source,
-        ss58: selection.ss58,
-        scope: Scope::Member,
-        slots: BTreeMap::new(),
-        pending: Vec::new(),
-        references: Vec::new(),
-        reserved: Vec::new(),
-        allocation: charge.split(0),
-    };
+    let mut target = Target::new(source, charge.split(0));
+    target.report = report;
+    target.ss58 = selection.ss58;
+    target.outer_link = outer_link;
     let mut compiler = Compiler::new(target);
     admission::reserve(
         &mut compiler.schema.allocation,
         size_of::<Layout>() + 2 * size_of::<usize>(),
     )?;
     let root = compiler.output(None, field, Some(&selection.nulls), Some(1), decode::ARROW)?;
-    let part = match payload {
-        Payload::Single(tree) => compiler.part(tree, Some(root), place, decode::ARROW)?,
-        Payload::Record(fields) => compiler.record(
-            fields,
-            Some(root),
-            place,
-            decode::ARROW.descend().ok_or(AlignmentError::Nesting)?,
-        )?,
-        Payload::Unit => {
-            compiler.part(&Tree::Record(Vec::new()), Some(root), place, decode::ARROW)?
-        }
-    };
-    let recursive = compiler.resolve()?;
+    let part = compiler.part(source.tree, Some(root), Place::Ordinary, decode::ARROW)?;
+    let recursive = compiler.resolve()?.len();
+    let recursive = compiler.link_outers(recursive)?;
     let op = part.write.expect("a selected root has an operation");
     let allocation = core::mem::take(&mut compiler.schema.allocation);
     Ok(compiler.finish(Arc::clone(field), op, part.pass, recursive).own_build(allocation))
@@ -257,51 +306,217 @@ fn member_error(error: AlignmentError, member: &str) -> AlignmentError {
     AlignmentError::Decode(DecodeError::MissingDeclaration { path })
 }
 
-impl Compiler<Target<'_>> {
-    fn reference(&mut self, scope: Scope, local: Option<u32>) -> Result<Skip, AlignmentError> {
-        let recursive = self.slot(scope, local)?;
+impl Compiler<Target<'_, '_>> {
+    fn reference(&mut self, local: u32) -> Result<Skip, AlignmentError> {
+        let recursive = self.slot(local)?;
         // Each occurrence belongs to its own selected field. Only the body is shared.
         let walk = program::to_id(self.walks.len());
         self.schema.references.push((walk, recursive));
-        Ok(self.walk(Walk::Fields(Box::default())))
+        Ok(self.raw_walk(Walk::Fields(Span { start: 0, len: 0 })))
     }
 
-    fn slot(&mut self, scope: Scope, local: Option<u32>) -> Result<u32, AlignmentError> {
-        if let Some(&slot) = self.schema.slots.get(&(scope, local)) {
+    fn slot(&mut self, local: u32) -> Result<u32, AlignmentError> {
+        if let Some(&slot) = self.schema.slots.get(&local) {
             return Ok(slot);
         }
-        let source = self.schema.source;
-        let outer = match scope {
-            Scope::Member => None,
-            Scope::Call => source.outer[0],
-            Scope::Event => source.outer[1],
-        };
-        let tree = match (scope, local, outer) {
-            (Scope::Member, Some(index), _) => source.definitions.get(program::to_usize(index)),
-            (_, Some(index), Some(wire)) => wire.definitions.get(program::to_usize(index)),
-            (_, None, Some(wire)) => Some(&wire.root),
-            (_, _, None) => None,
-        }
-        .ok_or(AlignmentError::UnknownDeclaration)?;
-        admission::reserve(&mut self.schema.allocation, 4 * size_of::<(Scope, &Tree, Skip)>())?;
+        let tree = self
+            .schema
+            .source
+            .definitions
+            .get(program::to_usize(local))
+            .ok_or(AlignmentError::UnknownDeclaration)?;
+        admission::reserve(&mut self.schema.allocation, 4 * size_of::<(&Tree, Skip)>())?;
         let slot = program::to_id(self.schema.pending.len());
-        let _ = self.schema.slots.insert((scope, local), slot);
-        self.schema.pending.push((scope, tree));
+        let _ = self.schema.slots.insert(local, slot);
+        self.schema.pending.push(tree);
         Ok(slot)
     }
 
-    fn resolve(&mut self) -> Result<usize, AlignmentError> {
+    fn resolve(&mut self) -> Result<Vec<Skip>, AlignmentError> {
         let mut bodies = Vec::with_capacity(self.schema.pending.len());
-        // Bound: consume one unique scope and slot until the queue runs out or a body fails.
-        while let Some(&(scope, tree)) = self.schema.pending.get(bodies.len()) {
-            self.schema.scope = scope;
+        // Bound: each local slot enters the queue once.
+        while let Some(&tree) = self.schema.pending.get(bodies.len()) {
             bodies.push(self.part(tree, None, Place::Ordinary, decode::ARROW)?.pass);
         }
         for &(walk, recursive) in &self.schema.references {
             let inner = *program::entry(&bodies, recursive);
             *program::entry_mut(&mut self.walks, walk) = Walk::Nested { recursive, inner };
         }
-        Ok(bodies.len())
+        Ok(bodies)
+    }
+
+    fn link_outers(&mut self, recursive: usize) -> Result<usize, AlignmentError> {
+        let patches = core::mem::take(&mut self.schema.outers);
+        if patches.is_empty() {
+            return Ok(recursive);
+        }
+        let mut linked = Linked { patches, recursive, ..Linked::default() };
+        for index in 0..linked.patches.len() {
+            let (_, kind, mode) = *linked.patches.get(index).expect("patch index lies in patches");
+            linked.enqueue(kind, mode, self.schema.source.outer)?;
+        }
+        let mut cursor = 0;
+        // Bound: at most two outer declarations in each mode (silent and reporting) enter the queue.
+        while let Some(&(kind, mode)) = linked.queue.get(cursor) {
+            cursor += 1;
+            self.link_one(kind, mode, &mut linked)?;
+        }
+        for (walk_id, target, mode) in core::mem::take(&mut linked.patches) {
+            let (slot, inner) = linked.slot(target, mode).expect("enqueued outer was linked");
+            *program::entry_mut(&mut self.walks, walk_id) = Walk::Nested { recursive: slot, inner };
+        }
+        Ok(linked.recursive)
+    }
+
+    fn link_one(
+        &mut self,
+        kind: OuterEnum,
+        mode: LinkMode,
+        linked: &mut Linked,
+    ) -> Result<(), AlignmentError> {
+        let stored = kind.slot(self.schema.source.outer).expect("enqueued outer exists in source");
+        let mut scratch_charge = self.schema.allocation.split(0);
+        let graph = stored.decode_graph(&mut scratch_charge)?;
+        if graph.arm_tags.len() != graph.arm_branches.len() {
+            return Err(walk::bad());
+        }
+        let selected = select_classes(mode, &graph.classes, &mut self.schema.report)?;
+        let charge = &mut self.schema.allocation;
+        let walks = graph.walks.len() + graph.outers.len() + LINK_SLACK;
+        reserve_table(charge, &mut self.walks, walks)?;
+        reserve_table(charge, &mut self.fields, graph.fields.len() + LINK_SLACK)?;
+        reserve_table(charge, &mut self.arm_tags, graph.arm_tags.len())?;
+        reserve_table(charge, &mut self.arm_branches, graph.arm_branches.len())?;
+        let body_base = linked.recursive;
+        linked.recursive += graph.bodies.len();
+        let (mut scratch, mut mapped, mut next_outer) =
+            (LinkScratch::default(), Vec::with_capacity(graph.walks.len()), 0);
+        for (index, walk) in graph.walks.iter().enumerate() {
+            let step = if let Some(&(walk_id, event)) = graph.outers.get(next_outer)
+                && walk_id == program::to_id(index)
+            {
+                next_outer += 1;
+                let target = if event { OuterEnum::Event } else { OuterEnum::Call };
+                linked.enqueue(target, mode, self.schema.source.outer)?;
+                let placeholder = self.raw_walk(Walk::Fields(Span { start: 0, len: 0 }));
+                linked.patches.push((placeholder.id(), target, mode));
+                placeholder
+            } else {
+                self.link_step(&graph, walk, &mapped, selected.as_deref(), &mut scratch)?
+            };
+            mapped.push(step);
+        }
+        if next_outer != graph.outers.len() {
+            return Err(walk::bad());
+        }
+        let bodies: Vec<_> =
+            graph.bodies.iter().map(|&body| map_skip(body, &mapped)).collect::<Result<_, _>>()?;
+        for (walk_id, target) in scratch.local {
+            let slot = program::to_id(body_base + program::to_usize(target));
+            let inner = *program::entry(&bodies, target);
+            *program::entry_mut(&mut self.walks, walk_id) = Walk::Nested { recursive: slot, inner };
+        }
+        let mut root = map_skip(graph.root, &mapped)?;
+        if mode == LinkMode::Active
+            && kind == OuterEnum::Call
+            && matches!(self.schema.report, Some(Report::Calls))
+        {
+            reserve_table(&mut self.schema.allocation, &mut self.walks, 1)?;
+            root = self.walk(Walk::Report { ty: 0, inner: root, compact: None });
+        }
+        linked.slot(kind, mode).as_mut().expect("enqueued outer has slot").1 = root;
+        Ok(())
+    }
+
+    fn link_fields(
+        &mut self,
+        graph: &Graph,
+        span: Span,
+        mapped: &[Skip],
+        scratch: &mut LinkScratch,
+    ) -> Result<Skip, AlignmentError> {
+        let Some(parts) = span.range().and_then(|range| graph.fields.get(range)) else {
+            return Err(walk::bad());
+        };
+        reserve_table(&mut self.schema.allocation, &mut self.walks, parts.len() + 2)?;
+        reserve_table(&mut self.schema.allocation, &mut self.fields, parts.len() * 4)?;
+        scratch.region.clear();
+        scratch.skips.clear();
+        for &part in parts {
+            self.add_field(map_skip(part, mapped)?, &mut scratch.region, &mut scratch.skips);
+        }
+        Ok(self.end_fields(&scratch.region, &mut scratch.skips))
+    }
+
+    fn link_step(
+        &mut self,
+        graph: &Graph,
+        walk: &Walk,
+        mapped: &[Skip],
+        selected: Option<&[Option<u32>]>,
+        scratch: &mut LinkScratch,
+    ) -> Result<Skip, AlignmentError> {
+        reserve_table(&mut self.schema.allocation, &mut self.walks, 2)?;
+        Ok(match walk {
+            Walk::Leaf { size, codec: _ } => {
+                let Ok(_) = usize::try_from(*size) else { return Err(walk::bad()) };
+                self.walk(walk.clone())
+            }
+            Walk::Bool
+            | Walk::Char
+            | Walk::Prefixed { text: _ }
+            | Walk::Compact(_)
+            | Walk::Bits(_) => self.walk(walk.clone()),
+            Walk::Repeat { size, exact, length } => {
+                let Ok(_) = usize::try_from(*size) else { return Err(walk::bad()) };
+                let exact = map_skip(Skip::Walk(*exact), mapped)?.id();
+                self.walk(Walk::Repeat { size: *size, exact, length: *length })
+            }
+            Walk::Fields(span) => self.link_fields(graph, *span, mapped, scratch)?,
+            Walk::Sequence { item, length, fixed } => self.repeat(
+                map_skip(item.as_skip(), mapped)?,
+                if *fixed { Some(*length) } else { None },
+            ),
+            Walk::Variant(span) => {
+                let Some(range) = span.range() else { return Err(walk::bad()) };
+                let (Some(tags), Some(branches)) =
+                    (graph.arm_tags.get(range.clone()), graph.arm_branches.get(range))
+                else {
+                    return Err(walk::bad());
+                };
+                if tags.array_windows::<2>().any(|&[previous, next]| next <= previous) {
+                    return Err(walk::bad());
+                }
+                reserve_table(&mut self.schema.allocation, &mut self.arm_tags, tags.len())?;
+                reserve_table(&mut self.schema.allocation, &mut self.arm_branches, tags.len())?;
+                let start = program::to_id(self.arm_tags.len());
+                self.arm_tags.extend_from_slice(tags);
+                for &branch in branches {
+                    self.arm_branches.push(self.branch(map_skip(branch.as_skip(), mapped)?));
+                }
+                self.walk(Walk::Variant(Span { start, len: program::to_id(tags.len()) }))
+            }
+            Walk::Nested { recursive, inner: _ } => {
+                if program::to_usize(*recursive) >= graph.bodies.len() {
+                    return Err(walk::bad());
+                }
+                let placeholder = self.raw_walk(Walk::Fields(Span { start: 0, len: 0 }));
+                scratch.local.push((placeholder.id(), *recursive));
+                placeholder
+            }
+            Walk::Report { ty, inner, compact } => {
+                if program::to_usize(*ty) >= graph.classes.len() {
+                    return Err(walk::bad());
+                }
+                let inner = map_skip(*inner, mapped)?;
+                match selected.and_then(|list| list.get(program::to_usize(*ty))) {
+                    Some(&Some(slot)) => {
+                        self.walk(Walk::Report { ty: slot, inner, compact: *compact })
+                    }
+                    Some(&None) | None => inner,
+                }
+            }
+        })
     }
 
     fn output(
@@ -367,39 +582,38 @@ impl Compiler<Target<'_>> {
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
         let first = program::to_id(self.walks.len());
-        let mut part = self.lower(tree, output, place, depth)?;
-        if let Some(report) = &mut self.schema.report {
-            let source = self.schema.source;
-            let definitions = match self.schema.scope {
-                Scope::Member => source.definitions,
-                Scope::Call => {
-                    &source.outer[0].expect("a call scope has a bound declaration").definitions
-                }
-                Scope::Event => {
-                    &source.outer[1].expect("an event scope has a bound declaration").definitions
-                }
-            };
-            let selected = match report {
-                Report::Account => {
-                    if matches!(tree, Tree::Account) {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                }
-                Report::Members(select) => {
-                    select(Binding { tree, definitions, outer: source.outer })?
-                }
-            };
-            if let Some(ty) = selected {
-                let inner = part.pass;
-                let compact = if place == Place::Compact && !matches!(tree, Tree::Compact(_)) {
-                    self.plain_width(inner)
+        let binding = Binding {
+            tree,
+            definitions: self.schema.source.definitions,
+            outer: self.schema.source.outer,
+        };
+        let selected = match &mut self.schema.report {
+            Some(Report::Account) => {
+                if matches!(tree, Tree::Account) {
+                    Some(0)
                 } else {
                     None
-                };
-                part.pass = self.walk(Walk::Report { ty, inner, compact });
+                }
             }
+            Some(Report::Event(event) | Report::Occurrences { event, select: _ }) => {
+                if core::ptr::eq(tree, *event) {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            Some(Report::Members(select)) => select(Site::Local(binding))?,
+            Some(Report::Calls) | None => None,
+        };
+        let mut part = self.lower(tree, output, place, depth)?;
+        if let Some(ty) = selected {
+            let inner = part.pass;
+            let compact = if place == Place::Compact && !matches!(tree, Tree::Compact(_)) {
+                self.plain_width(inner)
+            } else {
+                None
+            };
+            part.pass = self.walk(Walk::Report { ty, inner, compact });
         }
         if let Some(node) = output {
             program::entry_mut(&mut self.nodes, node).walks =
@@ -420,8 +634,8 @@ impl Compiler<Target<'_>> {
             | Walk::Char
             | Walk::Prefixed { text: _ }
             | Walk::Fields(_)
-            | Walk::Sequence { item: _, length: _ }
-            | Walk::Variant { positions: _, arms: _ }
+            | Walk::Sequence { item: _, length: _, fixed: _ }
+            | Walk::Variant(_)
             | Walk::Bits(_)
             | Walk::Nested { recursive: _, inner: _ } => None,
         }
@@ -474,7 +688,7 @@ impl Compiler<Target<'_>> {
             Tree::Account => self.account(output),
             Tree::ModuleError => self.module_error(output),
             Tree::Recursive(index) => {
-                let pass = self.reference(self.schema.scope, Some(*index))?;
+                let pass = self.reference(*index)?;
                 if let Some(node) = output
                     && *self.data(node) != DataType::BinaryView
                 {
@@ -484,25 +698,45 @@ impl Compiler<Target<'_>> {
                     .map(|node| self.push(Op::Encoded(outer::Encoded::recursive(node, pass))));
                 Ok(Part { pass, write, direct: false })
             }
-            Tree::OuterCall | Tree::OuterEvent => {
-                let scope =
-                    if matches!(tree, Tree::OuterCall) { Scope::Call } else { Scope::Event };
-                let pass = self.reference(scope, None)?;
-                let write = if let Some(node) = output {
-                    let wire = match scope {
-                        Scope::Call => self.schema.source.outer[0],
-                        Scope::Event => self.schema.source.outer[1],
-                        Scope::Member => unreachable!("outer reference"),
-                    }
-                    .ok_or(AlignmentError::UnknownDeclaration)?;
-                    let opaque = outer::Encoded::outer(self, node, pass, wire)?;
-                    Some(self.push(Op::Encoded(opaque)))
-                } else {
-                    None
-                };
-                Ok(Part { pass, write, direct: false })
-            }
+            Tree::OuterCall => self.outer_part(tree, OuterEnum::Call, output),
+            Tree::OuterEvent => self.outer_part(tree, OuterEnum::Event, output),
         }
+    }
+
+    fn outer_part(
+        &mut self,
+        tree: &Tree,
+        kind: OuterEnum,
+        output: Option<u32>,
+    ) -> Result<Part, AlignmentError> {
+        if self.schema.outer_link != OuterLink::Lower
+            && kind.slot(self.schema.source.outer).is_none()
+        {
+            return Err(AlignmentError::UnknownDeclaration);
+        }
+        let pass = if self.schema.outer_link == OuterLink::Delimited && output.is_some() {
+            Skip::Walk(0)
+        } else {
+            let mode = if let Some(Report::Occurrences { event, select: _ }) = self.schema.report
+                && !core::ptr::eq(tree, event)
+            {
+                LinkMode::Silent
+            } else {
+                LinkMode::Active
+            };
+            let walk = program::to_id(self.walks.len());
+            self.schema.outers.push((walk, kind, mode));
+            self.raw_walk(Walk::Fields(Span { start: 0, len: 0 }))
+        };
+        let write = if let Some(node) = output {
+            let outer =
+                kind.slot(self.schema.source.outer).ok_or(AlignmentError::UnknownDeclaration)?;
+            let opaque = outer::Encoded::outer(self, node, pass, outer.clone())?;
+            Some(self.push(Op::Encoded(opaque)))
+        } else {
+            None
+        };
+        Ok(Part { pass, write, direct: false })
     }
 
     fn account(&mut self, output: Option<u32>) -> Result<Part, AlignmentError> {
@@ -550,7 +784,7 @@ impl Compiler<Target<'_>> {
         let direct = match (pass, output) {
             (Skip::Bytes { size: size @ 1.., exact: _ }, Some(node)) => {
                 let data = self.data(node);
-                data.primitive_width() == Some(size)
+                data.primitive_width().map(program::to_u64) == Some(size)
                     || matches!(data, DataType::FixedSizeBinary(_))
                     || matches!(leaf, Leaf::U128 | Leaf::I128)
             }
@@ -606,6 +840,7 @@ impl Compiler<Target<'_>> {
         let mut skips = Vec::new();
         let mut ops = Vec::new();
         let member = if place == Place::Compact { place } else { Place::Ordinary };
+        reserve_table(&mut self.schema.allocation, &mut self.fields, fields.len() * 2)?;
         for (index, (name, field)) in fields.iter().enumerate() {
             let child = output.and_then(|parent| match name {
                 Some(name) => self.child(parent, name),
@@ -623,7 +858,12 @@ impl Compiler<Target<'_>> {
                 ops.push(self.operation(&part));
             }
         }
-        let pass = self.end_fields(&region, skips);
+        reserve_table(
+            &mut self.schema.allocation,
+            &mut self.fields,
+            skips.len() + region.exacts.len(),
+        )?;
+        let pass = self.end_fields(&region, &mut skips);
         drop(region);
         let write = if let Some(node) = output {
             let members = self.folded(ops);
@@ -699,21 +939,14 @@ impl Compiler<Target<'_>> {
         }
         let some = self.part(inner, output, Place::Reserved, depth)?;
         let empty = self.fixed(0);
-        let mut positions = self.positions()?;
-        let [none, present, ..] = &mut *positions;
-        *none = 0;
-        *present = 1;
-        let arms = Box::new([self.branch(empty), self.branch(some.pass)]);
-        let pass = self.walk(Walk::Variant { positions, arms });
+        let branches = [self.branch(empty), self.branch(some.pass)];
+        reserve_table(&mut self.schema.allocation, &mut self.arm_tags, 2)?;
+        reserve_table(&mut self.schema.allocation, &mut self.arm_branches, 2)?;
+        let pass = self.push_variant(&[0, 1], &branches);
         let some = self.operation(&some);
         let scratch = self.scratch();
         let write = Some(self.push(Op::Option { some, scratch }));
         Ok(Part { pass, write, direct: false })
-    }
-
-    fn positions(&mut self) -> Result<Box<[u16; program::INDEX_VALUES]>, AlignmentError> {
-        admission::reserve(&mut self.schema.allocation, size_of::<[u16; program::INDEX_VALUES]>())?;
-        Ok(Box::new([u16::MAX; program::INDEX_VALUES]))
     }
 
     fn choices(
@@ -723,23 +956,23 @@ impl Compiler<Target<'_>> {
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
         let tag = self.variant_tag(output)?;
-        let mut positions = self.positions()?;
-        let allocation = &mut self.schema.allocation;
-        admission::vector::<program::Branch>(allocation, choices.len())?;
-        let mut branches = Vec::with_capacity(choices.len());
+        let (mut tags, mut branches) =
+            (Vec::with_capacity(choices.len()), Vec::with_capacity(choices.len()));
         let mut arms = if output.is_some() {
-            admission::vector::<Option<u32>>(allocation, choices.len())?;
+            admission::vector::<Option<u32>>(&mut self.schema.allocation, choices.len())?;
             Vec::with_capacity(choices.len())
         } else {
             Vec::new()
         };
+        let mut sorted: Vec<_> = choices.collect();
+        sorted.sort_unstable_by_key(crate::schema::declaration::Choice::index);
         let mut unit = None;
-        for (position, choice) in choices.clone().enumerate() {
-            let slot = positions.get_mut(usize::from(choice.index())).expect("one slot per byte");
-            if *slot != u16::MAX || (output.is_some() && choice.name() == "tag") {
+        for choice in &sorted {
+            if tags.last().is_some_and(|&previous| previous == choice.index())
+                || (output.is_some() && choice.name() == "tag")
+            {
                 return Err(AlignmentError::IncompatibleMember(String::from(choice.name())));
             }
-            *slot = u16::from(u8::try_from(position).expect("distinct indices fit a byte"));
             let child = output.and_then(|node| self.child(node, choice.name()));
             let part = match choice.payload() {
                 Payload::Unit => Part {
@@ -756,27 +989,28 @@ impl Compiler<Target<'_>> {
                         .map_err(|error| member_error(error, choice.name()))?
                 }
             };
+            tags.push(choice.index());
             branches.push(self.branch(part.pass));
             if output.is_some() {
-                let op = if matches!(choice.payload(), Payload::Unit) {
-                    None
-                } else {
-                    Some(self.operation(&part))
-                };
-                arms.push(op);
+                arms.push(match choice.payload() {
+                    Payload::Unit => None,
+                    Payload::Single(_) | Payload::Record(_) => Some(self.operation(&part)),
+                });
             }
         }
-        let pass = self.walk(Walk::Variant { positions, arms: branches.into_boxed_slice() });
+        reserve_table(&mut self.schema.allocation, &mut self.arm_tags, tags.len())?;
+        reserve_table(&mut self.schema.allocation, &mut self.arm_branches, branches.len())?;
+        let pass = self.push_variant(&tags, &branches);
         let Some(node) = output else { return Ok(Part { pass, write: None, direct: false }) };
         let Skip::Walk(walk) = pass else { unreachable!("variant walk") };
         let tag = match tag {
-            Some(target) => {
-                let names = Tags::try_new(
-                    choices.map(|choice| choice.name()),
+            Some(target) => Some(Tag {
+                node: target,
+                names: Tags::try_new(
+                    sorted.iter().map(crate::schema::declaration::Choice::name),
                     &mut self.schema.allocation,
-                )?;
-                Some(Tag { node: target, names })
-            }
+                )?,
+            }),
             None => None,
         };
         let flat = arms.iter().flatten().all(|&op| self.flat(op));
@@ -813,7 +1047,7 @@ impl Compiler<Target<'_>> {
         {
             return Err(AlignmentError::Incompatible);
         }
-        let pass = self.walk(Walk::Bits(format));
+        let pass = self.walk(Walk::Bits(Bits(format)));
         let write = output.map(|node| self.push(Op::Bits { node, format }));
         Ok(Part { pass, write, direct: false })
     }
@@ -885,4 +1119,72 @@ fn fits(primitive: &TypeDefPrimitive, data: &DataType) -> bool {
     };
     *data == DataType::Decimal256(39, 0)
         || same_sign && data.primitive_width().is_some_and(|width| width >= bytes)
+}
+
+fn map_skip(skip: Skip, mapped: &[Skip]) -> Result<Skip, AlignmentError> {
+    let Some(&target) = mapped.get(program::to_usize(skip.id())) else { return Err(walk::bad()) };
+    match skip {
+        Skip::Walk(_) => Ok(target),
+        Skip::Bytes { size, exact: _ } => {
+            let Ok(_) = usize::try_from(size) else { return Err(walk::bad()) };
+            Ok(Skip::Bytes { size, exact: target.id() })
+        }
+    }
+}
+
+fn select_classes(
+    mode: LinkMode,
+    classes: &[Class],
+    report: &mut Option<Report<'_>>,
+) -> Result<Option<Vec<Option<u32>>>, AlignmentError> {
+    if mode == LinkMode::Silent {
+        return Ok(None);
+    }
+    match report {
+        None | Some(Report::Event(_) | Report::Calls) => Ok(None),
+        Some(Report::Account) => Ok(Some(
+            classes.iter().map(|class| if class.account { Some(0) } else { None }).collect(),
+        )),
+        Some(Report::Members(select) | Report::Occurrences { event: _, select }) => classes
+            .iter()
+            .map(|class| select(Site::Stored(&class.aliases)))
+            .collect::<Result<_, _>>()
+            .map(Some),
+    }
+}
+
+#[derive(Default)]
+struct LinkScratch {
+    region: Region,
+    skips: Vec<Skip>,
+    local: Vec<(u32, u32)>,
+}
+
+const MIN_TABLE_CAPACITY: usize = 8;
+const LINK_SLACK: usize = 64;
+
+#[inline]
+fn reserve_table<T>(
+    charge: &mut Charge,
+    vec: &mut Vec<T>,
+    extra: usize,
+) -> Result<(), AlignmentError> {
+    if extra > vec.capacity() - vec.len() {
+        grow_table(charge, vec, extra)?;
+    }
+    Ok(())
+}
+
+// reason: reserve_table::<Branch> took 1.05% of calls LIMIT 2 when growth stayed inline.
+#[cold]
+fn grow_table<T>(
+    charge: &mut Charge,
+    vec: &mut Vec<T>,
+    extra: usize,
+) -> Result<(), AlignmentError> {
+    let free = vec.capacity() - vec.len();
+    let grow = (extra - free).max(vec.capacity()).max(MIN_TABLE_CAPACITY);
+    admission::reserve(charge, grow * size_of::<T>())?;
+    vec.reserve(extra);
+    Ok(())
 }

@@ -72,7 +72,11 @@ pub(crate) fn run() {
                     Program::reporting(
                         &declared.binding(),
                         &columns::scan_selection(),
-                        |site| {
+                        shukuzo_core::decode::program::declared::Report::Members(&mut |site| {
+                            let shukuzo_core::decode::program::declared::Site::Local(site) = site
+                            else {
+                                return Ok(None);
+                            };
                             let slot = match (mode, site.tree) {
                                 (
                                     "scan reporting integers",
@@ -89,7 +93,7 @@ pub(crate) fn run() {
                                 _ => None,
                             };
                             Ok(slot)
-                        },
+                        }),
                         &mut Charge::default(),
                     )
                     .unwrap()

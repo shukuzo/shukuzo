@@ -140,15 +140,17 @@ impl Schema {
         let Some((from, Runtime::Read(hash))) = selected else {
             return Ok((state, Self::default()));
         };
-        let Some(Ok((resolution, version))) =
+        let Some(Ok((resolution, _))) =
             crate::runtime::current(write, &hash)?.and_then(|row| row.selected)
         else {
             return Err(StoreError::MissingRecord);
         };
-        let responses = write.open_table(crate::runtime::RESPONSES)?;
-        let metadata =
-            crate::runtime::recorded_metadata(&responses, &hash, version, Some(resolution), None)?;
-        Ok((from, Self::try_new(&mut Point::fresh(&metadata)?)?))
+        let outcomes = resolution
+            .as_ref()
+            .as_ref()
+            .map_err(|reason| StoreError::UnreadDeclaration(Box::new(reason.clone())))?
+            .clone();
+        Ok((from, Self::try_new(&mut Point::written(declarations, state, outcomes))?))
     }
 
     fn try_new(point: &mut Point<'_>) -> Result<Self, StoreError> {
@@ -175,9 +177,15 @@ impl Schema {
             }
         };
         if let Some((entry, storage)) = event {
+            let mut paths = Vec::with_capacity(indices.len());
+            for item in indices.keys() {
+                let Entry::Index(path) = item else { unreachable!("indices are named by a path") };
+                paths.push(path.segments.join("::"));
+            }
             let mut domains = Vec::with_capacity(indices.len());
-            for (at, run) in indices.values().enumerate() {
-                domains.push((at, run.index.domain(), &run.domain));
+            // reason: `paths` was built with one entry per key of `indices`.
+            for (at, (path, run)) in paths.iter().zip(indices.values()).enumerate() {
+                domains.push((at, path.as_str(), &run.domain));
             }
             let compiled = supported(extract::Events::try_new(&storage, &domains, &mut charge))?;
             if let Some(scan) = compiled {

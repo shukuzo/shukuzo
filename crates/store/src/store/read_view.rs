@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use redb::ReadableTableMetadata as _;
 use shukuzo_core::block::Block;
+use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
-use shukuzo_core::schema::declaration::{Tree, Wire};
+use shukuzo_core::schema::declaration::Tree;
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
@@ -16,7 +17,7 @@ use crate::finality::{self, Finalized};
 use crate::store::{self, Clock, Committed, Hold, Store};
 use crate::{StoreError, availability, import};
 
-type Outer = Option<Arc<Wire<Tree>>>;
+type Outer = Option<Stored>;
 
 /// A publication shared by the captures of a statement. Drop it after selecting those captures;
 /// the resulting readers keep the specific sources they use.

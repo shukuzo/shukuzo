@@ -3,15 +3,15 @@ use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryViewArray, BinaryViewBuilder, ByteView,
-    StringViewBuilder, UInt32Array,
+    Array as _, ArrayRef, AsArray as _, BinaryViewArray, BinaryViewBuilder, ByteView, UInt32Array,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, TableReference};
 use datafusion::logical_expr::{Expr, Operator};
 use either::Either;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
-use shukuzo_core::decode::program::{Program, ScannedMember};
+use shukuzo_core::decode::program::walk::Stored;
+use shukuzo_core::decode::program::{Program, ScannedMember, views};
 use shukuzo_core::extrinsic::table::CallWalk;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
@@ -143,18 +143,11 @@ impl Name {
             || equality(filter, "name") == Some(&self.variant)
     }
 
-    pub(crate) fn select(&self, wire: &Wire<Tree>) -> Selected {
-        match self.indices(wire) {
+    pub(crate) fn select(&self, outer: &Stored) -> Selected {
+        match outer.indices(&self.pallet, &self.variant) {
             Some(tags) => Selected::Arm(tags),
             None => Selected::Absent,
         }
-    }
-
-    fn indices(&self, wire: &Wire<Tree>) -> Option<[u8; 2]> {
-        let pallet = wire.pallets()?.choices().find(|arm| arm.name() == self.pallet.as_ref())?;
-        let variant =
-            wire.wrapped(&pallet)?.choices().find(|arm| arm.name() == self.variant.as_ref())?;
-        Some([pallet.index(), variant.index()])
     }
 }
 
@@ -597,7 +590,7 @@ impl Read {
 }
 
 pub(crate) struct Source {
-    call: Arc<Wire<Tree>>,
+    call: Stored,
     walk: CallWalk,
     programs: Programs,
 }
@@ -613,7 +606,7 @@ impl Source {
     pub(crate) fn open(
         read: &Read,
         name: Option<&Name>,
-        outer: (&Arc<Wire<Tree>>, Option<&Arc<Wire<Tree>>>),
+        outer: (&Stored, Option<&Stored>),
         block: u32,
         output: &(&Fields, Option<&[Vec<usize>]>),
         predicate: Option<&Arc<Predicate>>,
@@ -641,7 +634,7 @@ impl Source {
             Binding { tree: &Tree::OuterCall, definitions: &[], outer: [Some(call), event] };
         let walk = CallWalk::try_new(&source, charge).map_err(error::external("calls"))?;
         let programs = Programs { selected, payload, predicate: predicate.cloned(), condition };
-        Ok(Self { call: Arc::clone(call), walk, programs })
+        Ok(Self { call: call.clone(), walk, programs })
     }
 
     pub(crate) fn wire(fields: &Fields) -> Fields {
@@ -676,7 +669,7 @@ impl Source {
             .column_by_name("encoded")
             .expect("a wire call has encoded bytes")
             .as_binary_view();
-        let mut result = Expanded::new(fields, calls);
+        let mut result = Expanded::new(fields, calls, Some(self.call.clone()));
         for indices in [&mut result.parents, &mut result.positions].into_iter().flatten() {
             charge.reserve(indices, calls.len()).map_err(error::external("calls"))?;
         }
@@ -684,8 +677,8 @@ impl Source {
             predicate.schema.fields().find("pallet").is_some()
                 || predicate.schema.fields().find("name").is_some()
         });
-        let wire = if result.pallets.is_some() || result.names.is_some() || named {
-            Some(self.call.as_ref())
+        let outer = if result.pallets.is_some() || result.names.is_some() || named {
+            Some(&self.call)
         } else {
             None
         };
@@ -704,7 +697,7 @@ impl Source {
                         )));
                     }
                     let input =
-                        Members { calls, row, block, wire, direction, reports: (bytes, members) };
+                        Members { calls, row, block, outer, direction, reports: (bytes, members) };
                     self.programs.emit(&input, &mut result, limit - start, charge, &mut columns)
                 })
                 .map_err(|failure| {
@@ -748,7 +741,7 @@ struct Members<'input> {
     calls: &'input BinaryViewArray,
     row: usize,
     block: u32,
-    wire: Option<&'input Wire<Tree>>,
+    outer: Option<&'input Stored>,
     direction: Direction,
     reports: (&'input [u8], &'input [ScannedMember]),
 }
@@ -776,7 +769,7 @@ impl Programs {
             Direction::Reverse => Either::Right(order.rev()),
         };
         let all = self.predicate.is_none() && matches!(self.selected, Selected::All);
-        if all && result.encoded.is_none() && input.wire.is_none() {
+        if all && result.encoded.is_none() && input.outer.is_none() {
             let taken = remaining.min(input.reports.1.len());
             result.count += taken;
             if let Some(positions) = &mut result.positions {
@@ -800,7 +793,8 @@ impl Programs {
             if positions.is_empty() {
                 return Ok(());
             }
-            let mut projected = Expanded::new(predicate.schema.fields(), input.calls);
+            let mut projected =
+                Expanded::new(predicate.schema.fields(), input.calls, input.outer.cloned());
             projected.fill(input, positions.iter().copied(), &mut self.condition, &mut scratch)?;
             if let Some(parents) = &mut projected.parents {
                 scratch.reserve(parents, positions.len()).map_err(error::external("calls"))?;
@@ -823,8 +817,9 @@ pub(crate) struct Expanded {
     count: usize,
     parents: Option<Vec<u32>>,
     positions: Option<Vec<u32>>,
-    pallets: Option<StringViewBuilder>,
-    names: Option<StringViewBuilder>,
+    outer: Option<Stored>,
+    pallets: Option<Vec<u32>>,
+    names: Option<Vec<u32>>,
     encoded: Option<BinaryViewBuilder>,
     parts: Vec<ArrayRef>,
 }
@@ -848,16 +843,22 @@ impl Expanded {
                 self.positions.take().expect("the scan projects call positions"),
             )),
             "pallet" => {
-                Arc::new(self.pallets.as_mut().expect("the scan projects pallets").finish())
+                let outer = self.outer.as_ref().expect("the scan holds outer call labels");
+                let ids = self.pallets.take().expect("the scan projects pallets");
+                views::outer(outer, ids.into_iter(), charge).map_err(error::external("calls"))?
             }
-            "name" => Arc::new(self.names.as_mut().expect("the scan projects names").finish()),
+            "name" => {
+                let outer = self.outer.as_ref().expect("the scan holds outer call labels");
+                let ids = self.names.take().expect("the scan projects names");
+                views::outer(outer, ids.into_iter(), charge).map_err(error::external("calls"))?
+            }
             "encoded" => Arc::new(self.encoded.as_mut().expect("the scan projects bytes").finish()),
             "value" => concatenate(field, &self.parts, charge)?,
             _ => unreachable!("a call member column"),
         })
     }
 
-    fn new(fields: &Fields, calls: &BinaryViewArray) -> Self {
+    fn new(fields: &Fields, calls: &BinaryViewArray, outer: Option<Stored>) -> Self {
         let parents = fields.iter().any(|field| {
             matches!(field.name().as_str(), "block" | "timestamp" | "extrinsic" | "address")
         });
@@ -874,8 +875,9 @@ impl Expanded {
             count: 0,
             parents: if parents { Some(Vec::new()) } else { None },
             positions: fields.find("call").map(|_| Vec::new()),
-            pallets: fields.find("pallet").map(|_| StringViewBuilder::new()),
-            names: fields.find("name").map(|_| StringViewBuilder::new()),
+            outer,
+            pallets: fields.find("pallet").map(|_| Vec::new()),
+            names: fields.find("name").map(|_| Vec::new()),
             encoded,
             parts: Vec::new(),
         }
@@ -913,7 +915,7 @@ impl Expanded {
             for position in positions {
                 let (offset, value) = input.value(position);
                 self.position(position);
-                self.append(input.wire, view, offset, value, charge)?;
+                self.append(input.outer, view, offset, value, charge)?;
             }
         }
         Ok(())
@@ -937,7 +939,7 @@ impl Expanded {
 
     fn append(
         &mut self,
-        wire: Option<&Wire<Tree>>,
+        outer: Option<&Stored>,
         view: ByteView,
         offset: usize,
         bytes: &[u8],
@@ -952,27 +954,15 @@ impl Expanded {
                 encoded.try_append_view(view.buffer_index, view.offset + start, length)?;
             }
         }
-        let Some(wire) = wire else { return Ok(()) };
-        let [pallet_index, arm_index, ..] = bytes else {
-            unreachable!("a call has two discriminants")
-        };
-        let pallet = wire
-            .pallets()
-            .and_then(|arms| arms.choices().find(|arm| arm.index() == *pallet_index))
-            .expect("a scanned call has a pallet");
-        if let Some(pallets) = &mut self.pallets {
-            charge
-                .grow(size_of::<u128>() + pallet.name().len())
-                .map_err(error::external("calls"))?;
-            pallets.append_value(pallet.name());
+        let Some(outer) = outer else { return Ok(()) };
+        if self.pallets.is_none() && self.names.is_none() {
+            return Ok(());
         }
-        if let Some(names) = &mut self.names {
-            let name = wire
-                .wrapped(&pallet)
-                .and_then(|arms| arms.choices().find(|arm| arm.index() == *arm_index))
-                .expect("a scanned call has a name");
-            charge.grow(size_of::<u128>() + name.name().len()).map_err(error::external("calls"))?;
-            names.append_value(name.name());
+        let [pallet, name] = outer.header(bytes).map_err(error::external("calls"))?;
+        for (column, label) in [(&mut self.pallets, pallet), (&mut self.names, name)] {
+            let Some(column) = column else { continue };
+            charge.reserve(column, 1).map_err(error::external("calls"))?;
+            column.push(label.expect("a scanned call has its label"));
         }
         Ok(())
     }

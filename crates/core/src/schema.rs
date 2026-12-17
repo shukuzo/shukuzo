@@ -165,6 +165,17 @@ pub enum OuterEnum {
     Event,
 }
 
+impl OuterEnum {
+    /// Selects the entry for this outer enum from a `[call, event]` pair.
+    pub fn slot<T>(self, pair: [T; 2]) -> T {
+        let [call, event] = pair;
+        match self {
+            Self::Call => call,
+            Self::Event => event,
+        }
+    }
+}
+
 /// Where a declared field stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {

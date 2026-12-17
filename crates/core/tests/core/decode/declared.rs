@@ -9,8 +9,8 @@ use scale_bits::scale::format::{Format, OrderFormat, StoreFormat};
 use scale_info::TypeDefPrimitive;
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::decode::program::declared::outer::SelectedArm;
-use shukuzo_core::decode::program::declared::{Binding, Selection};
+use shukuzo_core::decode::program::declared::{Binding, Report, Selection, Site};
+use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::AlignmentError;
@@ -238,7 +238,7 @@ fn incompatible_fields_unbound_layouts_and_ambiguous_tags_are_refused() {
     }
 }
 
-fn calls(second: Tree) -> [Option<Arc<Wire<Tree>>>; 2] {
+fn calls(second: Tree) -> [Option<Stored>; 2] {
     let arm =
         |index, name: &str, value| Arm { index, name: name.into(), fields: vec![(None, value)] };
     let outer = Wire {
@@ -252,7 +252,7 @@ fn calls(second: Tree) -> [Option<Arc<Wire<Tree>>>; 2] {
             arm(2, "Recurse", Tree::OuterCall),
         ])],
     };
-    [Some(Arc::new(outer)), None]
+    [Some(crate::support::schema::store_outer(OuterEnum::Call, &outer, |_| Ok(Vec::new()))), None]
 }
 
 #[test]
@@ -292,7 +292,11 @@ fn both_indices_are_tested_before_reading_a_payload() {
     assert!(
         matches!(decode::rows(&calls, &[&[2, 9]]), Err(DecodeError::Column { source, field: _, position: 0 }) if matches!(*source, DecodeError::UnknownVariant { index: 9 }))
     );
-    let unit = Arc::new(Wire { root: Tree::Record(Vec::new()), definitions: Vec::new() });
+    let unit = crate::support::schema::store_outer(
+        OuterEnum::Call,
+        &Wire { root: Tree::Record(Vec::new()), definitions: Vec::new() },
+        |_| Ok(Vec::new()),
+    );
     let call = Binding { outer: [Some(&unit), None], ..source };
     let unit_program = Program::declared(&call, &fields, &mut charge).unwrap();
     let unit_row = decode::rows(&unit_program, &[&[]]).unwrap();
@@ -300,91 +304,64 @@ fn both_indices_are_tested_before_reading_a_payload() {
     assert!(no_labels.column(0).is_null(0));
     assert!(no_labels.column(1).is_null(0));
     assert_eq!(no_labels.column(2).as_binary_view().iter().collect::<Vec<_>>(), [Some(&[][..])]);
+    let stored = outer[0].as_ref().unwrap();
+    assert_eq!(stored.indices("First", "Value"), Some([1, 1]));
+    assert_eq!(stored.indices("Byte", "Value"), None);
     let selection = Selection::new(field("n", DataType::UInt16));
-    let program =
-        SelectedArm::try_new(&outer, OuterEnum::Call, "First", "Value", &selection, &mut charge)
-            .unwrap();
-    assert!(matches!(
-        SelectedArm::try_new(&outer, OuterEnum::Call, "Byte", "Value", &selection, &mut charge),
-        Err(AlignmentError::UnknownDeclaration)
-    ));
-    let other = Program::declared(
+    let program = Program::declared(
         &(&Tree::Primitive(TypeDefPrimitive::U8)).into(),
-        &Selection::new(field("m", DataType::UInt16)),
+        &selection,
         &mut charge,
     )
     .unwrap();
-    for row in [&[2, 1][..], &[1, 1, 77]] {
-        let rows = other.decoder(1, &mut charge).unwrap();
-        assert!(matches!(
-            program.append(rows, row, &mut charge),
-            Err(AlignmentError::Incompatible)
-        ));
-    }
     let mut rows = program.decoder(3, &mut charge).unwrap();
     for row in [&[2, 1][..], &[1, 2], &[1, 1, 77]] {
-        rows = program.append(rows, row, &mut charge).unwrap();
+        let _ = stored.header(row);
+        if let Some(rest) = row.strip_prefix(&[1, 1]) {
+            let (next, tail) = rows.append(rest, &mut charge).unwrap();
+            assert_eq!(tail, b"");
+            rows = next;
+        } else {
+            rows.append_null(&mut charge).unwrap();
+        }
     }
     let values = rows.finish(&mut charge).unwrap();
     assert_eq!(
         values.value().as_primitive::<UInt16Type>().iter().collect::<Vec<_>>(),
         [None, None, Some(77)]
     );
-    let mut refused = |row, at| {
-        let mut rows = program.decoder(2, &mut charge).unwrap();
-        for _ in 0..at {
-            rows = program.append(rows, &[2, 1], &mut charge).unwrap();
-        }
-        let error = program.append(rows, row, &mut charge).unwrap_err();
-        let AlignmentError::Decode(DecodeError::Column { field, position, source }) = error else {
-            panic!("{error:?}");
-        };
-        assert_eq!(position, at);
-        assert!(Arc::ptr_eq(&field, selection.field()));
-        *source
-    };
-    for at in [0, 1] {
-        assert!(matches!(refused(&[1], at), DecodeError::UnexpectedEnd));
-        for row in [&[1, 9], &[9, 1], &[2, 9]] {
-            assert!(matches!(refused(row, at), DecodeError::UnknownVariant { index: 9 }));
-        }
-        assert!(matches!(refused(&[1, 1], at), DecodeError::Decode(_)));
-        assert!(matches!(refused(&[1, 1, 2, 3], at), DecodeError::UnexpectedTrailingBytes));
+    assert!(matches!(stored.header(&[1]), Err(DecodeError::UnexpectedEnd)));
+    for row in [&[1, 9], &[9, 1], &[2, 9]] {
+        assert!(matches!(stored.header(row), Err(DecodeError::UnknownVariant { index: 9 })));
     }
+    assert!(matches!(
+        decode::cause(
+            &program.decoder(1, &mut charge).unwrap().append(&[], &mut charge).unwrap_err()
+        ),
+        DecodeError::Decode(_)
+    ));
+    let (_, tail) = program.decoder(1, &mut charge).unwrap().append(&[2, 3], &mut charge).unwrap();
+    assert_eq!(tail, &[3]);
 }
 
 #[test]
 fn an_option_wrapped_by_an_outer_declares_two_arms() {
     let mut charge = Charge::default();
     let outer = calls(Tree::Option(Box::new(Tree::Primitive(TypeDefPrimitive::U8))));
+    let stored = outer[0].as_ref().unwrap();
+    assert!(matches!(stored.header(&[2]), Err(DecodeError::UnexpectedEnd)));
+    assert!(matches!(stored.header(&[2, 9]), Err(DecodeError::UnknownVariant { index: 9 })));
+    assert_eq!(stored.indices("Second", "Some"), Some([2, 1]));
+    assert_eq!(stored.indices("Second", "None"), Some([2, 0]));
     let selection = Selection::new(field("n", DataType::UInt16));
-    let first =
-        SelectedArm::try_new(&outer, OuterEnum::Call, "First", "Value", &selection, &mut charge)
-            .unwrap();
-    for row in [&[2][..], &[2, 9]] {
-        let rows = first.decoder(2, &mut charge).unwrap();
-        let rows = first.append(rows, &[2, 0], &mut charge).unwrap();
-        let error = first.append(rows, row, &mut charge).unwrap_err();
-        let AlignmentError::Decode(DecodeError::Column { field, position: 1, source }) = error
-        else {
-            panic!("{error:?}");
-        };
-        assert!(Arc::ptr_eq(&field, selection.field()));
-        match row {
-            [2] => assert!(matches!(*source, DecodeError::UnexpectedEnd)),
-            [2, 9] => assert!(matches!(*source, DecodeError::UnknownVariant { index: 9 })),
-            _ => unreachable!(),
-        }
-    }
-
-    let some =
-        SelectedArm::try_new(&outer, OuterEnum::Call, "Second", "Some", &selection, &mut charge)
-            .unwrap();
-    let none = SelectedArm::try_new(
-        &outer,
-        OuterEnum::Call,
-        "Second",
-        "None",
+    let some = Program::declared(
+        &(&Tree::Primitive(TypeDefPrimitive::U8)).into(),
+        &selection,
+        &mut charge,
+    )
+    .unwrap();
+    let none = Program::declared(
+        &(&Tree::Record(Vec::new())).into(),
         &Selection::new(field("unit", DataType::Boolean)),
         &mut charge,
     )
@@ -393,8 +370,21 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
     let mut one = some.decoder(2, &mut charge).unwrap();
     let mut empty = none.decoder(2, &mut charge).unwrap();
     for input in inputs {
-        one = some.append(one, input, &mut charge).unwrap();
-        empty = none.append(empty, input, &mut charge).unwrap();
+        let _ = stored.header(input).unwrap();
+        if let Some(rest) = input.strip_prefix(&[2, 1]) {
+            let (next, tail) = one.append(rest, &mut charge).unwrap();
+            assert_eq!(tail, b"");
+            one = next;
+        } else {
+            one.append_null(&mut charge).unwrap();
+        }
+        if let Some(rest) = input.strip_prefix(&[2, 0]) {
+            let (next, tail) = empty.append(rest, &mut charge).unwrap();
+            assert_eq!(tail, b"");
+            empty = next;
+        } else {
+            empty.append_null(&mut charge).unwrap();
+        }
     }
     assert_eq!(
         one.finish(&mut charge)
@@ -778,14 +768,18 @@ fn recursive_members_end_before_the_next_selected_field() {
 
 #[test]
 fn a_symbolic_outer_uses_its_own_recursive_directory() {
-    let outer = Arc::new(Wire {
-        root: Tree::Enum(vec![Arm {
-            index: 5,
-            name: "One".into(),
-            fields: vec![(None, Tree::Recursive(0))],
-        }]),
-        definitions: vec![Tree::Option(Box::new(Tree::OuterEvent))],
-    });
+    let outer = crate::support::schema::store_outer(
+        OuterEnum::Event,
+        &Wire {
+            root: Tree::Enum(vec![Arm {
+                index: 5,
+                name: "One".into(),
+                fields: vec![(None, Tree::Recursive(0))],
+            }]),
+            definitions: vec![Tree::Option(Box::new(Tree::OuterEvent))],
+        },
+        |_| Ok(Vec::new()),
+    );
     let root = Tree::Record(vec![
         (None, Tree::Recursive(0)),
         (None, Tree::OuterEvent),
@@ -833,7 +827,7 @@ fn reports_distinguish_empty_descendants_from_an_empty_sibling() {
         path: scale_info::Path { segments: vec!["Key".into()] },
         inner: Box::new(Tree::Primitive(TypeDefPrimitive::U32)),
     };
-    let event = Arc::new(Wire {
+    let event_wire = Wire {
         root: Tree::Enum(vec![Arm {
             index: 8,
             name: "Ledger".into(),
@@ -847,6 +841,17 @@ fn reports_distinguish_empty_descendants_from_an_empty_sibling() {
             )],
         }]),
         definitions: Vec::new(),
+    };
+    let event = crate::support::schema::store_outer(OuterEnum::Event, &event_wire, |site| {
+        Ok(match site.tree {
+            Tree::Wrapper { path, inner: _ } if path.segments == ["Key"] => {
+                vec![(String::from("Key"), 0)]
+            }
+            Tree::Named { path, inner: _ } if path.segments == ["Empty"] => {
+                vec![(String::from("Empty"), 0)]
+            }
+            _ => Vec::new(),
+        })
     });
     let tree = Tree::Record(vec![
         (None, Tree::Option(Box::new(Tree::OuterEvent))),
@@ -861,14 +866,19 @@ fn reports_distinguish_empty_descendants_from_an_empty_sibling() {
     let program = Program::reporting(
         &source,
         &Selection::new(field("record", DataType::Null)),
-        |site| {
-            Ok(match site.tree {
+        Report::Members(&mut |site| match site {
+            Site::Local(site) => Ok(match site.tree {
                 Tree::OuterEvent if core::ptr::eq(site.tree, direct) => Some(0),
                 Tree::Wrapper { path, inner: _ } if path.segments == ["Key"] => Some(1),
                 Tree::Named { path, inner: _ } if path.segments == ["Empty"] => Some(2),
                 _ => None,
-            })
-        },
+            }),
+            Site::Stored(aliases) => Ok(aliases.iter().find_map(|(path, _)| match path.as_str() {
+                "Key" => Some(1),
+                "Empty" => Some(2),
+                _ => None,
+            })),
+        }),
         &mut charge,
     )
     .unwrap();
@@ -886,4 +896,49 @@ fn reports_distinguish_empty_descendants_from_an_empty_sibling() {
         .unwrap();
     assert!(stop.is_break());
     assert_eq!(input, [55]);
+}
+
+#[test]
+fn non_enum_outer_does_not_take_nested_outer_labels() {
+    let call = crate::support::schema::store_outer(
+        OuterEnum::Call,
+        &Wire {
+            root: Tree::Enum(vec![Arm {
+                index: 0,
+                name: "Ledger".into(),
+                fields: vec![(
+                    None,
+                    Tree::Enum(vec![Arm { index: 0, name: "Empty".into(), fields: Vec::new() }]),
+                )],
+            }]),
+            definitions: Vec::new(),
+        },
+        |_| Ok(Vec::new()),
+    );
+    let event = crate::support::schema::store_outer(
+        OuterEnum::Event,
+        &Wire { root: Tree::Record(vec![(None, Tree::OuterCall)]), definitions: Vec::new() },
+        |_| Ok(Vec::new()),
+    );
+    let source =
+        Binding { tree: &Tree::OuterEvent, definitions: &[], outer: [Some(&call), Some(&event)] };
+    let fields = vec![
+        Field::new("pallet", DataType::Utf8View, true),
+        Field::new("name", DataType::Utf8View, true),
+        Field::new("encoded", DataType::BinaryView, true),
+    ];
+    let field = Arc::new(Field::new("event", DataType::Struct(fields.into()), false));
+    let mut charge = Charge::default();
+    let program = Program::declared(&source, &Selection::new(field), &mut charge).unwrap();
+    let rows = program.decoder(1, &mut charge).unwrap();
+    let (rows, rest) = rows.append(&[0, 0], &mut charge).unwrap();
+    assert_eq!(rest, b"");
+    let column = rows.finish(&mut charge).unwrap();
+    let values = column.value().as_struct();
+    assert_eq!(values.column(0).as_string_view().iter().collect::<Vec<_>>(), [None]);
+    assert_eq!(values.column(1).as_string_view().iter().collect::<Vec<_>>(), [None]);
+    assert_eq!(
+        values.column(2).as_binary_view().iter().collect::<Vec<_>>(),
+        [Some(&[0_u8, 0][..])]
+    );
 }

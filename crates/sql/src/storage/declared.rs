@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result, TableReference};
 use frame_decode::storage::StorageHasher;
+use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::declaration::{Tree, Wire};
@@ -387,7 +388,7 @@ fn missing_owner(name: &TableReference, first: u32) -> DataFusionError {
     ))
 }
 
-type Outer = Option<Arc<Wire<Tree>>>;
+type Outer = Option<Stored>;
 
 /// Reads only the outer declarations reachable from `trees` at source state `state`.
 pub(crate) fn outers(
