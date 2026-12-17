@@ -756,7 +756,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     assert_eq!(budget.remaining(), budget.limit());
     assert_eq!(
         from_state(&store, &state, &index, &[], &budget, None).err().unwrap().kind(),
-        ErrorKind::Unavailable
+        ErrorKind::Damaged
     );
     assert_eq!(budget.remaining(), budget.limit());
     let small = Arc::new(Budget::try_new(1024).unwrap());

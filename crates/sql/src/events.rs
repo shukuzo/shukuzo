@@ -418,7 +418,7 @@ pub(crate) fn fields(
     let Ok(EventRecord { record, event: _, position: direct }) = EventRecord::of(definition) else {
         return Ok(base_schema());
     };
-    let (selection, _owner) = Shape::bound("record", &record, &mut scratch)
+    let (selection, _owner) = Shape::bound("record", record.tree, &mut scratch)
         .and_then(|shape| shape.finish(FieldMode::Public))
         .map_err(error::external("events"))?;
     let payload = arm.map(|arm| arm.field(view, Kind::Event, charge)).transpose()?;
@@ -577,7 +577,7 @@ impl Input {
             let Ok(record) = EventRecord::of(definition) else { continue };
             let _ = direct.get_or_insert(record.position);
             if fold
-                .push(index, definition, &record.record, &mut scratch)
+                .push(index, definition, record.record.tree, &mut scratch)
                 .map_err(error::external("events"))?
                 .is_some()
             {
@@ -628,7 +628,7 @@ impl Projection {
         {
             let EventRecord { record, position, event: _ } =
                 records.storage.event_record().map_err(error::external("events"))?;
-            let (selection, owner) = Shape::bound("record", &record, &mut records.allocation)
+            let (selection, owner) = Shape::bound("record", record.tree, &mut records.allocation)
                 .and_then(|shape| shape.finish(FieldMode::Public))
                 .map_err(error::external("events"))?;
             local = (selection, position);
@@ -893,7 +893,7 @@ fn narrow_event_blocks(
             && !selected.is_empty()
         {
             let clock = view.clock().map_err(error::external("timestamp"))?;
-            selected = block::time::narrowed(&clock, selected, &times, filter, "block")?;
+            selected = block::time::narrowed(&clock, selected, &times, filter)?;
         }
     }
     Ok(selected)

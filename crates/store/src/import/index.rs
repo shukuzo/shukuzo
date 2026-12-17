@@ -289,7 +289,7 @@ fn declarations<'schemas>(
     let points = range.clone();
     let from = schemas.partition_point(|(run, _)| *run.end() < point);
     let to = schemas.partition_point(|(run, _)| run.start() <= points.end());
-    let selected = schemas.get(from..to).ok_or(StoreError::MissingMetadata { block: point })?;
+    let selected = schemas.get(from..to).ok_or(StoreError::RecordMismatch)?;
     let mut runs = Vec::new();
     admit.reserve(&mut runs, selected.len())?;
     for (run, schema) in selected {
@@ -306,7 +306,7 @@ fn declarations<'schemas>(
         )]
         let next = end.map_or(Some(point), |end| end.checked_add(1));
         if next.as_ref() != Some(source.start()) {
-            return Err(StoreError::MissingMetadata { block: point });
+            return Err(StoreError::RecordMismatch);
         }
         end = Some(*source.end());
         if source.end() >= points.start() && declaration.is_none() {
@@ -324,7 +324,7 @@ fn declarations<'schemas>(
         }
     }
     if end != Some(*points.end()) {
-        return Err(StoreError::MissingMetadata { block: point });
+        return Err(StoreError::RecordMismatch);
     }
     runs.dedup_by(merge);
     Ok(Selection { runs, required })

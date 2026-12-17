@@ -440,7 +440,6 @@ impl BlocksTable {
                     range,
                     &times,
                     filter,
-                    "block",
                 )?;
             }
         }
@@ -601,9 +600,7 @@ impl BlocksTable {
             if let Some(from) = self.view.lowest_number()
                 && from <= head
             {
-                let message = format!(
-                    "{name}: this node keeps blocks {from} to {head}. Bound block at or after {from}."
-                );
+                let message = format!("{name}: this node keeps blocks {from} to {head}.");
                 return Err(crate::error::converted(crate::error::SqlError::BlockNotKept(
                     message.into_boxed_str(),
                 )));

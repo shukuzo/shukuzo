@@ -224,7 +224,7 @@ fn compile_arm(
     };
     let binding =
         arm.resolved.bind(&tree, &wire.definitions).map_err(|error| store_refusal(block, error))?;
-    let (selection, owner) = Shape::bound("value", &binding, charge)
+    let (selection, owner) = Shape::bound("value", &tree, charge)
         .and_then(|shape| shape.finish(FieldMode::Public))
         .map_err(|error| alignment_refusal(block, &arm.pallet, &arm.name, error))?;
     let program = Program::declared(&binding, &selection.with_ss58(ss58), charge)
@@ -239,7 +239,7 @@ fn store_refusal(block: u32, error: StoreError) -> DecodeError {
     if let StoreError::MemoryAdmission(source) = error {
         return DecodeError::Memory(MemoryError::Reservation(source));
     }
-    DecodeError::InvalidModule { block, reason: format!("{error}").into_boxed_str() }
+    DecodeError::InvalidModule { block, reason: crate::error::store_fact(&error).into_boxed_str() }
 }
 
 fn alignment_refusal(block: u32, pallet: &str, name: &str, error: AlignmentError) -> DecodeError {

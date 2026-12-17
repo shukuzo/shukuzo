@@ -164,8 +164,7 @@ fn a_failure_reads_in_the_words_of_its_statement() {
         ("SELECT nope FROM blocks WHERE block = 100", "column 'nope' not found"),
         (
             "SELECT block, count(*) AS block FROM blocks WHERE block = 100 GROUP BY block",
-            "the output has the column blocks.block and another column named block; give one \
-             of them another name with AS",
+            "the output has the column blocks.block and another column named block",
         ),
         ("SELECT 1 +", "Expected: an expression, found: EOF"),
         ("SELECT 1 / 0", "division by zero"),

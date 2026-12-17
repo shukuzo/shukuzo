@@ -7,6 +7,7 @@ use redb::ReadableTableMetadata as _;
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
+use shukuzo_core::schema::declaration::{Tree, Wire};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
@@ -14,6 +15,8 @@ use sp_runtime::generic::BlockId;
 use crate::finality::{self, Finalized};
 use crate::store::{self, Clock, Committed, Hold, Store};
 use crate::{StoreError, availability, import};
+
+type Outer = Option<Arc<Wire<Tree>>>;
 
 /// A publication shared by the captures of a statement. Drop it after selecting those captures;
 /// the resulting readers keep the specific sources they use.
@@ -244,7 +247,7 @@ impl ReadView {
                 Ok(false)
             },
         )?;
-        selected.ok_or(StoreError::MissingMetadata { block })
+        selected.ok_or(StoreError::MissingHistory { block })
     }
 
     /// Resolves the storage entry typing `block` and only its required outer declarations.
@@ -258,6 +261,24 @@ impl ReadView {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
         let (state, _) = crate::code::state(block);
         crate::code::declared::reader::storage_at(&table, state, name, charge)
+    }
+
+    /// Resolves only the outer declarations reachable from `trees` at source state `state`,
+    /// together with the source-state interval over which they hold unchanged.
+    pub fn outers_at(
+        &self,
+        state: u32,
+        trees: &[&Tree],
+        definitions: &[Tree],
+        charge: &mut Charge,
+    ) -> Result<(RangeInclusive<u32>, [Outer; 2]), StoreError> {
+        crate::code::declared::reader::outers_at(
+            &self.published.read,
+            state,
+            trees,
+            definitions,
+            charge,
+        )
     }
 
     /// The declarations of `pallet`.`member` at source states `0..=through`, in order.

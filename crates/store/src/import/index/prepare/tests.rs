@@ -696,9 +696,9 @@ fn lookups_before_the_start_refuse_as_unavailable() {
             "Signers 4093..=4095: 2 rows",
             "Keys 4092..=4095: Unavailable MissingParentState { block: 4092 }",
             "Keys 4091..=4095: Unavailable MissingParentState { block: 4091 }",
-            "Events 4091..=4095: Unavailable MissingCode { block: 4090 }",
+            "Events 4091..=4095: Unavailable MissingHistory { block: 4091 }",
             "Keys 4090..=4095: Unavailable MissingParentState { block: 4090 }",
-            "Events 4090..=4095: Unavailable MissingCode { block: 4089 }",
+            "Events 4090..=4095: Unavailable MissingHistory { block: 4090 }",
         ]
     );
 }

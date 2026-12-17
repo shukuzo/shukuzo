@@ -131,12 +131,16 @@ pub(crate) struct Run {
 
 impl Indices {
     fn at(&self, block: u32) -> Result<(usize, &Run), StoreError> {
+        if self.indexed.is_empty() {
+            return Err(StoreError::MissingMetadata { block });
+        }
         let at = self.runs.partition_point(|run| *run.blocks.end() < block);
-        let run = self
-            .runs
-            .get(at)
-            .filter(|run| run.blocks.contains(&block) && run.code.is_some())
-            .ok_or(StoreError::MissingMetadata { block })?;
+        let Some(run) = self.runs.get(at).filter(|run| run.blocks.contains(&block)) else {
+            return Err(StoreError::MissingHistory { block });
+        };
+        if run.code.is_none() {
+            return Err(StoreError::MissingMetadata { block });
+        }
         Ok((at, run))
     }
 }
@@ -334,9 +338,12 @@ fn index_inputs(
         let Some(range) = within(interval, &blocks) else { return Ok(true) };
         let mut scratch = working.split(0);
         for (span, kept) in close::changes::split_kept(range, &held, &mut scratch)? {
-            let key = match (kept, &runtime) {
-                (true, declared::Runtime::Read(hash)) => Some(*hash),
-                _ => None,
+            if !kept {
+                continue;
+            }
+            let key = match &runtime {
+                declared::Runtime::Read(hash) => Some(*hash),
+                declared::Runtime::Unread(_) | declared::Runtime::Missing => None,
             };
             let mut point = match key {
                 Some(hash) => Some(Point::recorded(
@@ -990,12 +997,16 @@ impl History {
         read: F,
     ) -> Result<T, StoreError> {
         let Run { blocks: range, events: _, signers: _, code: key } = run;
-        let block = *range.start();
-        let hash = key.ok_or(StoreError::MissingMetadata { block })?;
+        let hash = key.ok_or(StoreError::RecordMismatch)?;
         let table = self.sources.read.open_table(declared::DECLARATIONS)?;
         let prepared = self.sources.read.open_table(crate::runtime::PREPARED)?;
-        let mut point =
-            Point::recorded(&table, &prepared, code::state(block).0, &hash, charge.split(0))?;
+        let mut point = Point::recorded(
+            &table,
+            &prepared,
+            code::state(*range.start()).0,
+            &hash,
+            charge.split(0),
+        )?;
         read(&mut point, charge)
     }
 

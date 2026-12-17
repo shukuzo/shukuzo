@@ -5,7 +5,7 @@ use core::ops::RangeInclusive;
 use arrow::datatypes::Field;
 use datafusion::common::{DataFusionError, Result, TableReference};
 use shukuzo_core::memory::Charge;
-use shukuzo_store::code::declared::{Held, Outcomes, Run, Unread};
+use shukuzo_store::code::declared::{Held, Outcomes, Run, Runtime, Unread};
 use shukuzo_store::{ReadView, StoreError};
 
 use crate::error::{self, SqlError};
@@ -102,16 +102,13 @@ impl Rule {
                         .map(|entry| format!("{}.{}", entry.pallet, entry.name))
                         .collect();
                     let listed = join(&names, "and");
-                    format!(
-                        "{} storage entries holding its event records, {listed}. Read them as the tables {listed}.",
-                        names.len()
-                    )
+                    format!("{} storage entries holding its event records, {listed}.", names.len())
                 }
             },
             Self::Account => {
                 let later = match next {
                     Some(first) => {
-                        format!("Start at block {first}, where its runtime declares one.")
+                        format!("The next runtime declaring one starts at block {first}.")
                     }
                     None => later,
                 };
@@ -131,12 +128,17 @@ impl Rule {
             Self::Events | Self::Account => "events",
             Self::Call => "extrinsics",
         };
-        error::external(operation)(if view.head().is_some_and(|(head, _)| block <= head) {
-            StoreError::MissingMetadata { block }
-        } else {
-            StoreError::MissingHistory { block }
-        })
+        missing_runtime(view, operation, block)
     }
+}
+
+fn missing_runtime(view: &ReadView, operation: &'static str, block: u32) -> DataFusionError {
+    let error = match view.selection(block) {
+        Ok((_, Runtime::Missing)) => StoreError::MissingMetadata { block },
+        Ok((_, Runtime::Read(_) | Runtime::Unread(_))) => StoreError::RecordMismatch,
+        Err(error) => error,
+    };
+    error::external(operation)(error)
 }
 
 fn undeclared(run: &Run, written: &dyn core::fmt::Display, outcome: String) -> SqlError {
@@ -208,7 +210,7 @@ pub(crate) fn payload(
     let first = selected.start();
     let last = selected.end();
     DataFusionError::Plan(format!(
-        "{name}{path}: the declaration at block {previous} is {before} (spec {old}), incompatible with {after} (spec {new}) over blocks {first} to {last}. Write {name} VERSION AS OF {previous} to read it."
+        "{name}{path}: the declaration at block {previous} is {before} (spec {old}), incompatible with {after} (spec {new}) over blocks {first} to {last}."
     ))
 }
 
@@ -217,14 +219,14 @@ pub(crate) fn column(
     blocks: RangeInclusive<u32>,
     reason: core::fmt::Arguments<'_>,
     missing: &str,
-    predicate: core::fmt::Arguments<'_>,
-    omitted: &str,
+    next: Option<&str>,
 ) -> DataFusionError {
     let first = blocks.start();
     let last = blocks.end();
-    let message = format!(
-        "{written}: {reason}. Blocks {first}..={last} {missing}. Write WHERE {predicate}, or select the columns without {omitted}."
-    );
+    let message = match next {
+        Some(next) => format!("{written}: {reason}. Blocks {first}..={last} {missing}. {next}"),
+        None => format!("{written}: {reason}. Blocks {first}..={last} {missing}."),
+    };
     error::converted(SqlError::ColumnBound(message.into_boxed_str()))
 }
 
@@ -263,17 +265,13 @@ pub(crate) fn envelope(
         Ok(true)
     })
     .map_err(error::external("extrinsics"))?;
-    let bound = match next {
-        Some(first) => format!("block >= {first}"),
-        None => format!("block < {}", run.blocks.start()),
-    };
+    let next = next.map(|first| format!("The next readable envelope starts at block {first}."));
     Ok(column(
         &written,
         run.blocks,
         format_args!("runtime {} declares {reason}", run.spec),
         "have no readable extrinsic envelope",
-        format_args!("{bound}"),
-        "address and extensions",
+        next.as_deref(),
     ))
 }
 
@@ -289,7 +287,7 @@ pub(crate) fn failed(
     let Some(run) =
         view.runtime_runs(&(block..=block), charge).map_err(error::external("declarations"))?.pop()
     else {
-        return Err(error::external("declarations")(StoreError::MissingMetadata { block }));
+        return Err(missing_runtime(view, "declarations", block));
     };
     Ok(failed_run(&run, written, what, reason))
 }
@@ -306,7 +304,7 @@ pub(crate) fn failed_post_state(
     let Some(run) =
         view.post_state_runtime(block, charge).map_err(error::external("declarations"))?
     else {
-        return Err(error::external("declarations")(StoreError::MissingMetadata { block }));
+        return Err(error::external("declarations")(StoreError::RecordMismatch));
     };
     Ok(failed_run(&run, written, what, reason))
 }
@@ -342,7 +340,7 @@ fn unread(reason: &Unread, next: Option<u32>) -> String {
 
 fn advice(next: Option<u32>) -> String {
     match next {
-        Some(first) => format!("Read blocks from {first} on."),
+        Some(first) => format!("The next readable runtime starts at block {first}."),
         None => String::from("No later runtime of this chain supplies the required declaration."),
     }
 }

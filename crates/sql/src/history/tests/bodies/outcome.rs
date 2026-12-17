@@ -347,7 +347,7 @@ async fn the_call_rule_precedes_the_body_table_at_the_head_and_in_history() {
             refusal(
                 &session,
                 "SELECT address FROM extrinsics WHERE block = 4094",
-                &["address", &format!("4093..={last}"), "without address and extensions"],
+                &["address", &format!("4093..={last}"), "have no readable extrinsic envelope"],
             )
             .await;
         }
@@ -520,7 +520,11 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
     )
     .await;
     let text = crate::error::wording(&error).to_string();
-    assert!(text.contains("4294967295") && text.contains("WHERE block >= 4095"), "{text}");
+    assert!(
+        text.contains("4294967295")
+            && text.contains("The next readable envelope starts at block 4095."),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -609,7 +613,7 @@ async fn point_schema_charges_only_the_history_through_its_block() {
     native.pallets[0].name = "Generated".into();
     native.pallets[0].storage.as_mut().unwrap().entries[0].name = "Records".into();
     let before = shukuzo_test_support::runtime::metadata_code(1, 1, native.clone().into());
-    add_event_pallets(&mut native, 200);
+    native.pallets[0].storage.as_mut().unwrap().entries[0].docs = vec!["x".repeat(70 << 10)];
     let after = shukuzo_test_support::runtime::metadata_code(2, 1, native.into());
     let states: Vec<_> = (0..=16)
         .map(|state| {
@@ -1084,7 +1088,7 @@ async fn an_earlier_event_cannot_add_a_removed_field_to_the_selected_type() {
         let (directory, store, _, _) =
             tests::imported(states, [Vec::new(), vec![body()], Vec::new()], None, &[], false);
         let session = tests::session(&store, 64 << 20).await;
-        refusal(&session, sql, &["blocks 4095 to 4095", "VERSION AS OF 4094"]).await;
+        refusal(&session, sql, &["blocks 4095 to 4095", "declaration at block 4094"]).await;
         let _ = session.prepare(&format!("EXPLAIN {selected}"), Vec::new(), false).await.unwrap();
         let error = tests::first_error(&session, selected).await;
         assert_eq!(

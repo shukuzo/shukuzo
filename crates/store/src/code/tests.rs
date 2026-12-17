@@ -1319,6 +1319,24 @@ fn code_identities_survive_reopen_and_pruning() {
     let mut named = expected[changes.partition_point(|(block, _)| *block <= first) - 1..].to_vec();
     named[0].0 = first..=*named[0].0.end();
     assert_eq!(hashes(&store, first..=head), named);
+    {
+        let published = store.core().published.load_full();
+        assert!(!crate::code::history::before_ethereum(&store, &published, 1..=first).unwrap());
+        assert!(!crate::code::history::before_ethereum(&store, &published, 1..=head).unwrap());
+        assert!(
+            crate::code::history::before_ethereum(&store, &published, (first + 1)..=head).unwrap()
+        );
+    }
+    assert_eq!(
+        crate::ethereum::lookup(
+            &store,
+            crate::ethereum::Target::Block,
+            &H256::repeat_byte(9),
+            crate::ethereum::Scope::Canonical,
+        )
+        .unwrap(),
+        crate::ethereum::Lookup::Incomplete
+    );
     drop(store);
     let store = reopen();
     assert_eq!(rows(&store), pruned);

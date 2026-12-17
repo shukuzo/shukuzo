@@ -14,7 +14,7 @@ use shukuzo_core::block::Header;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_core::schema::alignment::{Declaration, Domain};
-use shukuzo_core::schema::{OuterEnum, declaration};
+use shukuzo_core::schema::declaration;
 use shukuzo_store::chain::Request;
 use shukuzo_store::code::declared::Held;
 use shukuzo_store::file::{Kind, Storage};
@@ -958,14 +958,23 @@ fn storage_name(
 }
 
 fn compile_body(
-    resolved: &code::declared::Resolved,
+    view: &shukuzo_store::ReadView,
+    state: u32,
+    definition: &code::declared::Definition,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<shukuzo_core::extrinsic::table::DeclaredBody, StoreError> {
-    let envelope = resolved.envelope();
+    let code::declared::Definition::Extension(envelope) = definition else {
+        panic!("expected extension definition")
+    };
     let align_tree = |name: &str,
                       tree: &declaration::Tree,
                       charge: &mut shukuzo_core::memory::Charge| {
-        let binding = resolved.bind(tree, &envelope.definitions)?;
+        let (_, outers) = view.outers_at(state, &[tree], &envelope.definitions, charge)?;
+        let binding = shukuzo_core::decode::program::declared::Binding {
+            tree,
+            definitions: &envelope.definitions,
+            outer: outers.each_ref().map(Option::as_ref),
+        };
         let decl = Declaration::bound(name, &binding, charge).unwrap();
         Ok::<_, StoreError>(Domain::new_charged(&[decl], charge).unwrap().field().as_ref().clone())
     };
@@ -992,7 +1001,13 @@ fn compile_body(
         call,
         extensions,
     ]);
-    let outer = [resolved.outer(OuterEnum::Call).ok(), resolved.outer(OuterEnum::Event).ok()];
+    let (_, loaded) = view.outers_at(
+        state,
+        &[&envelope.root.components[0], &envelope.root.components[1], &envelope.root.components[2]],
+        &envelope.definitions,
+        charge,
+    )?;
+    let outer = loaded.each_ref().map(Option::as_ref);
     Ok(shukuzo_core::extrinsic::table::DeclaredBody::compile(
         envelope,
         outer,
@@ -1004,11 +1019,15 @@ fn compile_body(
 }
 
 fn decode_declared_storage(
-    resolved: &code::declared::Resolved,
+    view: &shukuzo_store::ReadView,
+    state: u32,
+    definition: &code::declared::Definition,
     batch: &RecordBatch,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<RecordBatch, StoreError> {
-    let storage = resolved.storage();
+    let code::declared::Definition::Storage { entry: storage, prefix: _ } = definition else {
+        panic!("expected storage definition")
+    };
     let rows = batch.num_rows();
     let suffixes = batch.column(0).as_binary::<i32>();
     let mut slices: Vec<&[u8]> = (0..rows).map(|row| suffixes.value(row)).collect();
@@ -1025,7 +1044,13 @@ fn decode_declared_storage(
             v14::StorageHasher::Blake2_256 | v14::StorageHasher::Twox256 => (32, false),
         };
         if reversible {
-            let binding = resolved.bind(&storage.root.keys[position], &storage.definitions)?;
+            let key_tree = &storage.root.keys[position];
+            let (_, outers) = view.outers_at(state, &[key_tree], &storage.definitions, charge)?;
+            let binding = shukuzo_core::decode::program::declared::Binding {
+                tree: key_tree,
+                definitions: &storage.definitions,
+                outer: outers.each_ref().map(Option::as_ref),
+            };
             let decl = Declaration::bound(&name, &binding, charge).unwrap();
             let domain = Domain::new_charged(&[decl], charge).unwrap();
             let program = Program::declared(&binding, &domain.selection(), charge).unwrap();
@@ -1082,7 +1107,13 @@ fn decode_declared_storage(
     fields.push(Field::new("hashed", DataType::Boolean, true));
     columns.push(Arc::clone(batch.column(2)));
 
-    let binding = resolved.bind(&storage.root.value, &storage.definitions)?;
+    let (_, outers) =
+        view.outers_at(state, &[&storage.root.value], &storage.definitions, charge)?;
+    let binding = shukuzo_core::decode::program::declared::Binding {
+        tree: &storage.root.value,
+        definitions: &storage.definitions,
+        outer: outers.each_ref().map(Option::as_ref),
+    };
     let decl = Declaration::bound("value", &binding, charge).unwrap();
     let domain = Domain::new_charged(&[decl], charge).unwrap();
     let program = Program::declared(&binding, &domain.selection(), charge).unwrap();
@@ -1126,17 +1157,13 @@ fn typed_rows(
         )?;
         let state = code::state(block).0;
         if *entry == Entry::Extrinsics {
-            let found = store.read_view().declarations(
-                code::declared::Kind::Extension,
-                "",
-                "",
-                state,
-                &mut charge,
-            )?;
-            if let Some((_, Held::Typed { declared: Some((resolved, _)), retained: _ })) =
+            let view = store.read_view();
+            let found =
+                view.declarations(code::declared::Kind::Extension, "", "", state, &mut charge)?;
+            if let Some((_, Held::Typed { declared: Some((definition, _)), retained: _ })) =
                 found.last()
             {
-                let body = compile_body(resolved, &mut charge)?;
+                let body = compile_body(&view, state, definition, &mut charge)?;
                 let raw = batch.column(3).as_binary::<i32>();
                 let values: Vec<Option<&[u8]>> = (0..batch.num_rows())
                     .map(|row| raw.is_valid(row).then(|| raw.value(row)))
@@ -1157,17 +1184,24 @@ fn typed_rows(
             && let Some(metadata) = declaration(store, block)?
             && let Some((pallet, name)) = storage_name(&metadata.original().1, prefix)
         {
-            let found = store.read_view().declarations(
+            let view = store.read_view();
+            let found = view.declarations(
                 code::declared::Kind::Storage,
                 &pallet,
                 &name,
                 state,
                 &mut charge,
             )?;
-            if let Some((_, Held::Typed { declared: Some((resolved, _)), retained: _ })) =
+            if let Some((_, Held::Typed { declared: Some((definition, _)), retained: _ })) =
                 found.last()
             {
-                output.push(decode_declared_storage(resolved, &batch, &mut charge)?);
+                output.push(decode_declared_storage(
+                    &view,
+                    state,
+                    definition,
+                    &batch,
+                    &mut charge,
+                )?);
                 continue;
             }
         }
@@ -1602,9 +1636,8 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
                 )
                 .unwrap();
                 // reason: the store holds no state before its bootstrap at 28.
-                assert_eq!(unknown[0].states, 0..=27);
-                assert!(unknown[0].selection.is_none());
-                assert_eq!(unknown[1].selection.as_ref().map(|selected| selected.at().0), Some(28));
+                assert_eq!(*unknown[0].states.start(), 28);
+                assert_eq!(unknown[0].selection.as_ref().map(|selected| selected.at().0), Some(28));
             }
             let earlier = earlier.unwrap();
 
@@ -2240,10 +2273,10 @@ fn schema_range_partitions_by_entry() {
             .map(|block| {
                 let state = code::state(block).0;
                 let (_, held) = rows.iter().rev().find(|(at, _)| *at <= state).unwrap();
-                let Held::Typed { declared: Some((resolved, _)), retained: _ } = held else {
+                let Held::Typed { declared: Some((definition, _)), retained: _ } = held else {
                     panic!("expected typed storage run")
                 };
-                (block, Arc::clone(resolved.definition()))
+                (block, Arc::clone(definition))
             })
             .collect();
         blocks.windows(2).map(|pair| pair[0].1 == pair[1].1).collect::<Vec<_>>()

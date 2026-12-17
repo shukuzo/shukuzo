@@ -299,7 +299,10 @@ async fn newest_calls_stop_at_the_declaration_change() {
         crate::error::wording(&error).to_string(),
         crate::error::wording(&earlier).to_string()
     );
-    assert!(crate::error::wording(&error).to_string().contains("VERSION AS OF 4094"), "{error}");
+    assert!(
+        crate::error::wording(&error).to_string().contains("declaration at block 4094"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -325,8 +328,8 @@ async fn refuses_a_change_of_positional_arity() {
         let mut stream = session.stream(sql, Vec::new()).await.unwrap();
         let error = stream.try_next().await.unwrap_err();
         let report = shukuzo_core::error::report(&error);
-        let advice = format!("Write {relation} VERSION AS OF 4094 to read it.");
-        for expected in [advice.as_str(), "4095", "spec 1", "spec 2"] {
+        let expected = format!("{relation}: the declaration at block 4094 is");
+        for expected in [expected.as_str(), "4095", "spec 1", "spec 2"] {
             assert!(report.contains(expected), "{report}");
         }
     }

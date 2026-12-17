@@ -11,7 +11,7 @@ use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::schema::alignment::{AlignmentError, Column, Shape};
 use shukuzo_core::schema::declaration::Tree;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Method, Resolved};
+use shukuzo_store::code::declared::{Definition, Held, Kind, Method};
 use shukuzo_store::{ReadView, StoreError};
 
 use crate::call::{Descriptor, Function, Scope, output};
@@ -24,14 +24,13 @@ const VIEW_ID_BYTES: usize = 32;
 
 struct Signature {
     blocks: RangeInclusive<u32>,
-    spec: u32,
-    resolved: Resolved,
+    definition: Arc<Definition>,
     view: Option<[u8; VIEW_ID_BYTES]>,
 }
 
 impl Signature {
-    fn new(blocks: RangeInclusive<u32>, spec: u32, resolved: Resolved) -> Self {
-        let view = match resolved.definition().as_ref() {
+    fn new(blocks: RangeInclusive<u32>, definition: Arc<Definition>) -> Self {
+        let view = match definition.as_ref() {
             Definition::Api(_) => None,
             Definition::View(wire) => Some(wire.root.1),
             Definition::Storage { prefix: _, entry: _ }
@@ -44,11 +43,11 @@ impl Signature {
             | Definition::Sources { event: _, signer: _ }
             | Definition::Extension(_) => unreachable!("only a view or API declares a method"),
         };
-        Self { blocks, spec, resolved, view }
+        Self { blocks, definition, view }
     }
 
     fn parts(&self) -> (&Method, &[Tree]) {
-        match self.resolved.definition().as_ref() {
+        match self.definition.as_ref() {
             Definition::Api(wire) => (&wire.root, &wire.definitions),
             Definition::View(wire) => (&wire.root.0, &wire.definitions),
             Definition::Storage { prefix: _, entry: _ }
@@ -80,14 +79,6 @@ impl Signature {
             )));
         };
         Ok(tree)
-    }
-
-    fn binding<'tree>(&'tree self, tree: &'tree Tree) -> Result<Binding<'tree>> {
-        self.resolved.bind(tree, self.definitions()).map_err(error::external("call declarations"))
-    }
-
-    fn output_binding(&self) -> Result<Binding<'_>> {
-        self.binding(&self.method().output)
     }
 }
 
@@ -129,7 +120,7 @@ impl Methods {
         let mut signatures = Vec::new();
         let mut unread = None;
         for (_, blocks, held) in raw.typed(&(0..=head)).rev() {
-            let Held::Typed { declared: Some((resolved, code)), retained: _ } = held else {
+            let Held::Typed { declared: Some((definition, _)), retained: _ } = held else {
                 if matches!(held, Held::Typed { declared: None, retained: _ }) {
                     continue;
                 }
@@ -140,13 +131,8 @@ impl Methods {
                 unread = Some((*blocks.end(), Arc::new(error)));
                 break;
             };
-            let store = scope.view.store();
-            let spec = store
-                .runtime_version(code)
-                .map_err(error::external("call declarations"))?
-                .spec_version;
             allocation.reserve(&mut signatures, 1).map_err(memory_error)?;
-            signatures.push(Signature::new(blocks, spec, resolved.clone()));
+            signatures.push(Signature::new(blocks, Arc::clone(definition)));
         }
         signatures.reverse();
         let last = signatures.last().expect("the method is declared at the session block");
@@ -159,7 +145,8 @@ impl Methods {
         let mut start = 0;
         for index in (0..signatures.len()).rev() {
             let suffix = signatures.get(index..).expect("the index names a signature");
-            match align_method(request, suffix, index, &mut workspace, &mut inputs, &mut output) {
+            let target = (&scope.view, request);
+            match align_method(target, suffix, index, &mut workspace, &mut inputs, &mut output) {
                 Ok(()) => {}
                 Err(error @ DataFusionError::Plan(_)) if suffix.len() > 1 => {
                     let failed = suffix.first().expect("two or more signatures");
@@ -196,21 +183,34 @@ impl Methods {
         scope: &Scope,
         outputs: &[Option<(u32, usize, output::Output)>],
         charge: &mut Charge,
-    ) -> Result<Vec<Option<Program>>> {
+    ) -> Result<Vec<(RangeInclusive<u32>, usize, Program)>> {
         let format = crate::ss58::format(scope.view.store().chain().ss58_format());
         let selection = self.domain.selection().with_ss58(format);
-        let mut programs = Vec::new();
-        charge.reserve(&mut programs, self.signatures.len()).map_err(memory_error)?;
-        programs.resize_with(self.signatures.len(), || None);
-        for (_, index, _) in outputs.iter().flatten() {
-            let slot = programs.get_mut(*index).expect("one slot per signature");
-            if slot.is_none() {
-                let run = self.signatures.get(*index).expect("the input named its signature");
-                *slot = Some(
-                    Program::declared(&run.output_binding()?, &selection, charge)
-                        .map_err(declaration_error)?,
-                );
+        let mut programs: Vec<(RangeInclusive<u32>, usize, Program)> = Vec::new();
+        for (block, index, _) in outputs.iter().flatten() {
+            if programs.iter().any(|(span, sig, _)| *sig == *index && span.contains(block)) {
+                continue;
             }
+            let run = self.signatures.get(*index).expect("the input named its signature");
+            let tree = &run.method().output;
+            let definitions = run.definitions();
+            let mut scratch = charge.split(0);
+            let (outer_span, loaded) = storage::outers(
+                &scope.view,
+                *block,
+                &[tree],
+                definitions,
+                "call declarations",
+                &mut scratch,
+            )?;
+            let binding =
+                Binding { tree, definitions, outer: loaded.each_ref().map(Option::as_ref) };
+            let program =
+                Program::declared(&binding, &selection, charge).map_err(declaration_error)?;
+            let span = (*run.blocks.start()).max(*outer_span.start())
+                ..=(*run.blocks.end()).min(*outer_span.end());
+            charge.reserve(&mut programs, 1).map_err(memory_error)?;
+            programs.push((span, *index, program));
         }
         Ok(programs)
     }
@@ -253,9 +253,13 @@ impl Methods {
         }
         let signature = self.signatures.get(index).expect("the block has a signature");
         let format = crate::ss58::format(scope.view.store().chain().ss58_format());
-        encode(signature, self.last(), values, row, format, charge)
-            .map(|input| Some((index, input)))
-            .map_err(|error| error.context(format!("block {block} (spec {})", signature.spec)))
+        match encode(signature, self.last(), values, row, format, charge) {
+            Ok(input) => Ok(Some((index, input))),
+            Err(failure) => {
+                let spec = spec_at(&scope.view, block, charge)?;
+                Err(failure.context(format!("block {block} (spec {spec})")))
+            }
+        }
     }
     fn last(&self) -> &Signature {
         self.signatures.last().expect("the method is declared at the session block")
@@ -311,8 +315,19 @@ fn absent(
     }
 }
 
+fn spec_at(view: &ReadView, block: u32, charge: &mut Charge) -> Result<u32> {
+    let mut scratch = charge.split(0);
+    let Some(run) = view
+        .post_state_runtime(block, &mut scratch)
+        .map_err(error::external("call declarations"))?
+    else {
+        return Err(DataFusionError::Internal(format!("no runtime selected at block {block}")));
+    };
+    Ok(run.spec)
+}
+
 fn align_method<'tree>(
-    request: &Descriptor,
+    target: (&ReadView, &Descriptor),
     declarations: &'tree [Signature],
     index: usize,
     charge: &mut Charge,
@@ -320,15 +335,20 @@ fn align_method<'tree>(
     output: &mut Fold<'tree>,
 ) -> Result<()> {
     let first = declarations.first().expect("the method is declared at the session block");
-    names(request, first, declarations)?;
+    names(target, first, declarations, charge)?;
     for input in inputs {
-        let binding = first.binding(first.parameter(input.name())?)?;
-        align(request, declarations, index, input, &binding, charge)?;
+        align(target, declarations, index, input, first.parameter(input.name())?, charge)?;
     }
-    align(request, declarations, index, output, &first.output_binding()?, charge)
+    align(target, declarations, index, output, &first.method().output, charge)
 }
 
-fn names(request: &Descriptor, first: &Signature, declarations: &[Signature]) -> Result<()> {
+fn names(
+    target: (&ReadView, &Descriptor),
+    first: &Signature,
+    declarations: &[Signature],
+    charge: &mut Charge,
+) -> Result<()> {
+    let (view, request) = target;
     let first_inputs = &first.method().inputs;
     for run in declarations.iter().take(2) {
         let run_inputs = &run.method().inputs;
@@ -342,14 +362,14 @@ fn names(request: &Descriptor, first: &Signature, declarations: &[Signature]) ->
         if repeated || !same {
             let before: Vec<_> = first_inputs.iter().map(|(name, _)| name).collect();
             let after: Vec<_> = run_inputs.iter().map(|(name, _)| name).collect();
+            let old_spec = spec_at(view, *first.blocks.start(), charge)?;
+            let new_spec = spec_at(view, *run.blocks.start(), charge)?;
             return Err(DataFusionError::Plan(format!(
                 "cannot read {request} over blocks {} to {}: at block {} the parameter names \
-                 change from {before:?} (spec {}) to {after:?} (spec {}), or are repeated",
+                 change from {before:?} (spec {old_spec}) to {after:?} (spec {new_spec}), or are repeated",
                 first.blocks.start(),
                 declarations.last().expect("a call has a declaration").blocks.end(),
                 run.blocks.start(),
-                first.spec,
-                run.spec
             )));
         }
     }
@@ -357,29 +377,31 @@ fn names(request: &Descriptor, first: &Signature, declarations: &[Signature]) ->
 }
 
 fn align<'tree>(
-    request: &Descriptor,
+    target: (&ReadView, &Descriptor),
     signatures: &'tree [Signature],
     index: usize,
     column: &mut Fold<'tree>,
-    binding: &Binding<'tree>,
+    tree: &'tree Tree,
     charge: &mut Charge,
 ) -> Result<()> {
+    let (view, request) = target;
     let old = signatures.first().expect("the method has a declaration");
-    let Some(Disagreement { before, after, member, left, right }) = column
-        .push(index, old.resolved.definition(), binding, charge)
-        .map_err(declaration_error)?
+    let Some(Disagreement { before, after, member, left, right }) =
+        column.push(index, &old.definition, tree, charge).map_err(declaration_error)?
     else {
         return Ok(());
     };
     let new = signatures.get(after - before).expect("the index names a signature");
     let last = signatures.last().expect("a call has a declaration");
+    let old_spec = spec_at(view, *old.blocks.start(), charge)?;
+    let new_spec = spec_at(view, *new.blocks.start(), charge)?;
     Err(storage::changed(
         &format!("{request}.{}", column.name()),
         &member,
         Some(&(*old.blocks.start()..=*last.blocks.end())),
         *new.blocks.start(),
-        (old.spec, left),
-        (new.spec, right),
+        (old_spec, left),
+        (new_spec, right),
     ))
 }
 
@@ -404,8 +426,7 @@ fn encode(
             )));
         };
         let mut workspace = charge.split(0);
-        let binding = run.binding(tree)?;
-        let domain = Shape::bound(name, &binding, &mut workspace)
+        let domain = Shape::bound(name, tree, &mut workspace)
             .and_then(Shape::column)
             .map_err(declaration_error)?;
         let scalar;

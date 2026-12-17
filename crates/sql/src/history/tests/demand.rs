@@ -229,3 +229,17 @@ async fn changes_count_genesis_lists_and_deletes_once() {
         assert_eq!(values.value_length(0), 0_i32);
     }
 }
+
+#[tokio::test]
+async fn unprojected_value_has_no_program() {
+    let (_directory, store) = closed_history(&scale_info::meta_type::<u32>(), [vec![1]]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT key_0 FROM changes.Measure.Writes WHERE block = 4094";
+    let row = tests::rows(&mut session, sql).await;
+    assert_eq!(row.column(0).as_primitive::<UInt32Type>().values(), &[0]);
+    let error = tests::first_error(&session, &sql.replace("key_0", "value")).await;
+    assert!(
+        crate::error::wording(&error).to_string().contains("Not enough data to fill buffer"),
+        "{error}"
+    );
+}

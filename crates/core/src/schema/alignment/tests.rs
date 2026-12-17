@@ -379,7 +379,7 @@ fn range_positional_projection_aligns_one_position_and_checks_arity() {
     let budget = Arc::new(Budget::try_new(MAX_BYTES).unwrap());
     let mut caller = budget.charge(0).unwrap();
     let [first, next] = [wire::<(u16, u8)>(false), wire::<(u32, bool)>(false)].map(|wire| {
-        Shape::bound("value", &(&wire).into(), &mut caller).unwrap().project(&paths).unwrap()
+        Shape::bound("value", &wire.root, &mut caller).unwrap().project(&paths).unwrap()
     });
     let (selection, owner) = first.merge(next).unwrap().finish(FieldMode::Public).unwrap();
     assert_eq!(selection.field(), aligned.field());

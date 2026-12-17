@@ -86,8 +86,7 @@ fn a_refusal_says_what_holds_the_statement_and_which_reader_asked() {
     assert_eq!(
         crate::error::wording(&refusal).to_string(),
         "the statement held 65011712 of the 67108864 bytes a statement holds, 44040192 of them in \
-         history input, when state output asked for 4194304 more. Read fewer blocks or fewer \
-         columns."
+         history input, when state output asked for 4194304 more."
     );
     let decode = crate::error::external("runtime call decode")(refusal);
     let shared = DataFusionError::Shared(Arc::new(decode)).context("Core.version at block 1");
@@ -153,7 +152,7 @@ fn reserved_settle_records_over_limit_growth_and_refuses_next_admission() {
     assert_eq!(
         crate::error::wording(&refusal).to_string(),
         "the statement held 1280 of the 1024 bytes a statement holds, 1280 of them in output, \
-         when reader asked for 1 more. Read fewer blocks or fewer columns."
+         when reader asked for 1 more."
     );
 
     // Partial shrink while still over limit succeeds and keeps pool exact.
@@ -232,7 +231,7 @@ async fn sort_refusals_keep_the_denied_growth_before_and_after_buffering() {
         assert!(reason.ends_with("when ORDER BY asked for 131072 more"), "{text}");
         let (elapsed, reads) = progress.split_once(" ms, ").unwrap();
         let _ = elapsed.parse::<u128>().unwrap();
-        assert_eq!(reads, "0 blocks read and 0 bytes fetched. Add LIMIT, or select fewer columns.");
+        assert_eq!(reads, "0 blocks read and 0 bytes fetched.");
     }
 }
 

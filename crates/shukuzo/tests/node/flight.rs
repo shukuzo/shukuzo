@@ -344,7 +344,8 @@ async fn flight_sql() {
                 local.execute("SELECT * FROM \"Ledger\".\"Packets\"", Vec::new()).err().unwrap();
             let message = shukuzo_core::error::report(&refusal);
             assert!(
-                message.contains("WHERE block >= 100") && message.contains("without timestamp"),
+                message.contains("runtime from block 100")
+                    && message.contains("headers whose time it cannot state"),
                 "{message}"
             );
             let full = Session::try_new(&head, at.clone(), 64 << 20)

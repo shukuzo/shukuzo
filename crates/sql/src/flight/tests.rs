@@ -249,12 +249,7 @@ async fn flight_refused_preparation_leaves_no_handle() {
     ] {
         let error = server.do_action(create_statement(&connection, sql)).await.err().unwrap();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert_eq!(
-            error.message(),
-            format!(
-                "cannot determine the type of {id}; use it where the statement gives it a type"
-            )
-        );
+        assert_eq!(error.message(), format!("cannot determine the type of {id}"));
     }
     let limit = flight::MAX_MESSAGE_BYTES / size_of::<Field>();
     for ordinal in [limit + 1, usize::MAX] {
@@ -1091,7 +1086,7 @@ fn flight_statements_share_query_memory() {
     assert_eq!(
         error.message(),
         format!(
-            "the statement held {column} of the {both} bytes a statement holds, {column} of them in encoded answer, when column asked for {both} more. Read fewer blocks or fewer columns."
+            "the statement held {column} of the {both} bytes a statement holds, {column} of them in encoded answer, when column asked for {both} more."
         )
     );
 }
@@ -1231,10 +1226,7 @@ async fn flight_rejects_a_nested_large_list_before_issuing_a_ticket() {
         server.get_flight_info(describe(&connection, query)).await.unwrap_err(),
     ] {
         assert_eq!(error.code(), tonic::Code::Unimplemented);
-        assert_eq!(
-            error.message(),
-            "Flight results cannot carry the LargeList field result.inner; cast it to a List"
-        );
+        assert_eq!(error.message(), "Flight results cannot carry the LargeList field result.inner");
     }
     assert_eq!(server.planning.queries.held(), 0);
 }
@@ -1294,9 +1286,7 @@ fn flight_refuses_large_lists_through_every_container() {
                 assert_eq!(status.code(), tonic::Code::Unimplemented);
                 assert_eq!(
                     status.message(),
-                    format!(
-                        "Flight results cannot carry the LargeList field {path}; cast it to a List"
-                    )
+                    format!("Flight results cannot carry the LargeList field {path}")
                 );
             } else {
                 result.unwrap();
@@ -1577,7 +1567,7 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
     assert_eq!(
         oversized.message(),
         format!(
-            "the statement is {} bytes; a statement has at most {}. Pass long values as parameters.",
+            "the statement is {} bytes; a statement has at most {}.",
             4 << 20,
             session::max_statement_bytes()
         )
@@ -1775,7 +1765,7 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     let sql = "SELECT b.block, b.extrinsic, p.value FROM extrinsics b CROSS JOIN Measure.Reading VERSION AS OF 4095 p WHERE b.block = 4094";
     let fixed = head.session(Some(&at), 64 << 20).unwrap().unwrap();
     let before = fixed.stream(sql, Vec::new()).await.unwrap().try_next().await.unwrap_err();
-    let expected = "extrinsics: no history is kept at block 4094; `shukuzo status` names the history this store keeps";
+    let expected = "extrinsics: no history is kept at block 4094";
     assert_eq!(crate::error::wording(&before).to_string(), expected);
     let initial = receiver.head();
     let revision = receiver.revision();

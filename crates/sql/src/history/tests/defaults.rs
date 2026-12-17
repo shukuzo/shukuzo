@@ -434,10 +434,7 @@ async fn a_null_key_cannot_hide_an_unavailable_block() {
     let kept = tests::rows(&mut session, "SELECT Visible.Map(NULL, 2, block => 4095)").await;
     assert!(kept.column(0).is_null(0));
     let missing = refused(&session, "SELECT Visible.Map(1, 2, block => 4094)").await;
-    assert_eq!(
-        missing,
-        "point: no history is kept at block 4094; `shukuzo status` names the history this store keeps"
-    );
+    assert_eq!(missing, "point: no history is kept at block 4094");
     for sql in [
         "SELECT Visible.Map(NULL, 2, block => 4094)",
         "SELECT Visible.Map(k, 2, block => b) FROM (VALUES (1, 4095), (NULL, 4094)) AS t(k, b)",

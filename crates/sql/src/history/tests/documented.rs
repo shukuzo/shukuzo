@@ -260,12 +260,23 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             .unwrap()
             .unwrap();
             let shukuzo_core::merkle::Entry::Main(prefix) = &declaration.entry else { panic!() };
-            let (_, resolved) =
-                declaration.resolve(&built.store.read_view(), number, &mut charge).unwrap();
-            let storage = resolved.storage();
+            let view = built.store.read_view();
+            let shukuzo_store::code::declared::Definition::Storage { entry: storage, prefix: _ } =
+                declaration.definition().as_ref()
+            else {
+                panic!("storage entry")
+            };
+            let state = shukuzo_store::code::state(number).0;
+            let (_, key_outers) = view
+                .outers_at(state, &[&storage.root.keys[0]], &storage.definitions, &mut charge)
+                .unwrap();
             let key_decl = shukuzo_core::schema::alignment::Declaration::bound(
                 "key_0",
-                &resolved.bind(&storage.root.keys[0], &storage.definitions).unwrap(),
+                &shukuzo_core::decode::program::declared::Binding {
+                    tree: &storage.root.keys[0],
+                    definitions: &storage.definitions,
+                    outer: key_outers.each_ref().map(Option::as_ref),
+                },
                 &mut charge,
             )
             .unwrap();
@@ -289,13 +300,20 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             let key = [prefix.bytes(), suffix.as_slice()].concat();
             let (selection, _owner) = shukuzo_core::schema::alignment::Shape::bound_reserved(
                 "value",
-                &resolved.bind(&storage.root.value, &storage.definitions).unwrap(),
+                &storage.root.value,
                 &mut charge,
             )
             .and_then(|shape| shape.finish(shukuzo_core::schema::alignment::FieldMode::Public))
             .unwrap();
+            let (_, val_outers) = view
+                .outers_at(state, &[&storage.root.value], &storage.definitions, &mut charge)
+                .unwrap();
             let val_program = shukuzo_core::decode::program::Program::declared(
-                &resolved.bind(&storage.root.value, &storage.definitions).unwrap(),
+                &shukuzo_core::decode::program::declared::Binding {
+                    tree: &storage.root.value,
+                    definitions: &storage.definitions,
+                    outer: val_outers.each_ref().map(Option::as_ref),
+                },
                 &selection,
                 &mut charge,
             )
@@ -427,9 +445,7 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
     let error = session.prepare(&invalid, Vec::new(), false).await.map(|_| ()).unwrap_err();
     assert_eq!(
         crate::error::wording(&error).to_string(),
-        format!(
-            "extrinsics: no history is kept at block {missing}; `shukuzo status` names the history this store keeps"
-        )
+        format!("extrinsics: no history is kept at block {missing}")
     );
 }
 
@@ -607,11 +623,8 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
         answer(&session, "SELECT count(*) AS n FROM extrinsics WHERE block = 8870703").await.0,
         ["{\"n\":12}"]
     );
-    let missing = |refused: &str, block: u32| {
-        format!(
-            "{refused}: no history is kept at block {block}; `shukuzo status` names the history this store keeps"
-        )
-    };
+    let missing =
+        |refused: &str, block: u32| format!("{refused}: no history is kept at block {block}");
     for (sql, expected) in [
         (
             "SELECT count(*) FROM extrinsics WHERE block BETWEEN 8870703 AND 8870704",
@@ -639,10 +652,7 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
             "WITH x AS (SELECT block, extrinsic FROM extrinsics ORDER BY block LIMIT 1) SELECT count(*) FROM x WHERE block = 8870600",
             missing("extrinsics", 1),
         ),
-        (
-            "SELECT count(*) FROM events WHERE block = 8870575",
-            "events: no storage metadata is kept at block 8870575".to_owned(),
-        ),
+        ("SELECT count(*) FROM events WHERE block = 8870575", missing("events", 8_870_575)),
     ] {
         let error = crate::history::tests::first_error(&session, sql).await;
         assert_eq!(crate::error::wording(&error).to_string(), expected, "{sql}");

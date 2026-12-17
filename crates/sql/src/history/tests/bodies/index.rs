@@ -179,7 +179,7 @@ async fn needs_its_sources() {
     ).await;
     assert_eq!(
         crate::error::wording(&error).to_string(),
-        "extrinsics: no history is kept at block 4094; `shukuzo status` names the history this store keeps"
+        "extrinsics: no history is kept at block 4094"
     );
 }
 
@@ -1187,7 +1187,7 @@ async fn public_event_lookup_refuses_a_late_bad_record_for_an_absent_value() {
     let error = tests::first_error(&session, sql).await;
     assert_eq!(
         crate::error::wording(&error).to_string(),
-        "The events index has no rows for block 1, which this store keeps. Lookups over ranges without that block answer."
+        "The events index has no rows for block 1, which this store keeps."
     );
     let stream = session.stream("SELECT * FROM events WHERE block = 1", Vec::new()).await.unwrap();
     let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
@@ -1265,9 +1265,7 @@ async fn absent_names_require_their_sources() {
                 let error = tests::first_error(&session, &format!("{sql}{limit}")).await;
                 assert_eq!(
                     crate::error::wording(&error).to_string(),
-                    format!(
-                        "{context}: no history is kept at block 4094; `shukuzo status` names the history this store keeps"
-                    ),
+                    format!("{context}: no history is kept at block 4094"),
                     "{sql}{limit}"
                 );
             }
@@ -1786,7 +1784,7 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
             );
             let error = tests::first_error(&session, sql).await;
             let detail = if duplicate {
-                "2 storage entries holding its event records, Ledger.Events and Ledger.Different. Read them as the tables Ledger.Events and Ledger.Different."
+                "2 storage entries holding its event records, Ledger.Events and Ledger.Different."
             } else {
                 "no storage entry whose value is a list of records holding its event type. No later runtime of this chain supplies the required declaration."
             };
@@ -1878,7 +1876,7 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
         let error = tests::first_error(&session, &sql).await;
         assert_eq!(
             crate::error::wording(&error).to_string(),
-            "The event_names index has no rows for block 4094, which this store keeps. Lookups over ranges without that block answer."
+            "The event_names index has no rows for block 4094, which this store keeps."
         );
     }
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
@@ -2200,7 +2198,13 @@ async fn lookup_refusals_name_the_first_uncovered_block() {
         ),
         (
             format!("SELECT block FROM keys(X'{account}') LIMIT 1"),
-            "is not indexed at block 0; lookup can start at block 4094",
+            "lookup: no history is kept at block 0",
+        ),
+        (
+            format!(
+                "SELECT block FROM keys(X'{account}') WHERE block BETWEEN 4093 AND 4095 LIMIT 1"
+            ),
+            "have no typed parent state; lookup can start at block 4094",
         ),
     ] {
         let refused = tests::first_error(&session, &sql).await;
@@ -2302,5 +2306,49 @@ async fn filtered_counts_visit_only_matching_rows() {
             "{sql}"
         );
         assert!(!display.contains("FilterExec"), "{sql}: {display}");
+    }
+}
+
+#[tokio::test]
+async fn below_the_floor_every_relation_refuses_missing_history() {
+    let (_directory, store, _) = store();
+    let signer = AccountId32::new([3; 32]).to_ss58check_with_version(42_u16.into());
+    let zero_hash = "00".repeat(32);
+    for (sql, expected) in [
+        ("SELECT block FROM extrinsics WHERE block = 4092", "extrinsics"),
+        ("SELECT block FROM calls WHERE block = 4092", "extrinsics"),
+        ("SELECT block FROM events WHERE block = 4092", "events"),
+        ("SELECT block FROM changes.Renamed.Second WHERE block = 4092", "changes"),
+        (
+            &format!(
+                "SELECT block FROM extrinsics WHERE block = 4092 AND address.\"Id\" = '{signer}'"
+            ),
+            "extrinsics",
+        ),
+        (
+            &format!("SELECT block FROM extrinsics WHERE block = 4092 AND hash = X'{zero_hash}'"),
+            "extrinsics",
+        ),
+        ("SELECT block FROM calls.Renamed.Empty VERSION AS OF 4092", "declarations"),
+        ("SELECT block FROM extrinsics ORDER BY block DESC", "extrinsics"),
+        ("SELECT block FROM calls ORDER BY block DESC", "extrinsics"),
+        ("SELECT block FROM events ORDER BY block DESC", "events"),
+        (
+            &format!(
+                "SELECT block FROM extrinsics WHERE address.\"Id\" = '{signer}' ORDER BY block DESC"
+            ),
+            "extrinsics",
+        ),
+    ] {
+        let session = tests::session(&store, 64 << 20).await;
+        let error = match session.stream(sql, Vec::new()).await {
+            Ok(rows) => rows.try_collect::<Vec<_>>().await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert_eq!(
+            crate::error::wording(&error).to_string(),
+            format!("{expected}: no history is kept at block 4092"),
+            "{sql}"
+        );
     }
 }

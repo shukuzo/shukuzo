@@ -257,8 +257,7 @@ fn binary_commands() {
     assert_eq!(log.matches("client connection bound").count(), 1, "{log}");
     let output = shell(&["--connect", &flight], &input);
     let text = String::from_utf8(output.stdout).unwrap();
-    // reason: history begins after the bootstrap block 29, which keeps no code that executed
-    // it, so no metadata types it.
+    // reason: block 29 is the bootstrap block, so the state typing it is not kept.
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(values(&text) == ["20", "30"], "{text}; {errors}");
     assert_eq!(footers(&text).len(), 2, "{text}");
@@ -269,10 +268,7 @@ fn binary_commands() {
     assert!(!refusal.contains("bytes held"));
     assert!(cost(old).2 > 0);
     assert_eq!(*latest, *measured);
-    assert!(
-        errors.contains("Public.Item at block 29: runtime metadata is unavailable"),
-        "{errors}"
-    );
+    assert_eq!(*refusal, "declarations: no history is kept at block 29");
     assert!(!errors.contains("Tonic error") && !errors.contains("code:"), "{errors}");
     assert!(process.stop("-INT", wait::STOP).success());
 }

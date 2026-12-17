@@ -186,8 +186,11 @@ pub fn project<
     Ok(rows)
 }
 
-/// Extends `kept` over `next` when both select the same runtime.
+/// Extends `kept` over `next` when both are adjacent and select the same runtime.
 fn merge(next: &Run, kept: &mut Run) -> bool {
+    if kept.states.end().checked_add(1) != Some(*next.states.start()) {
+        return false;
+    }
     let same = match (&kept.selection, &next.selection) {
         (None, None) => true,
         (Some(left), Some(right)) => left.kind.same(&right.kind),
@@ -646,7 +649,7 @@ pub(crate) fn prepare_held(
 ) -> Result<(), StoreError> {
     let Some(identity) = state.code_hash()? else { return Ok(()) };
     let number = state.position()?.number;
-    let bytes = blob(state, number)?;
+    let bytes = blob(state)?;
     let pages = heap_pages(
         state.get(None, well_known_keys::HEAP_PAGES)?.as_ref().map(|value| value.bytes.as_slice()),
     );
@@ -681,9 +684,9 @@ fn source(state: &FlatStorage) -> Result<(crate::block::Key, H256), StoreError> 
     Ok((at, hash))
 }
 
-fn blob(state: &FlatStorage, block: u32) -> Result<Vec<u8>, StoreError> {
+fn blob(state: &FlatStorage) -> Result<Vec<u8>, StoreError> {
     let value = state.get(None, well_known_keys::CODE)?;
-    let Some(value) = value else { return Err(StoreError::MissingCode { block }) };
+    let Some(value) = value else { return Err(StoreError::RecordMismatch) };
     Ok(value.bytes)
 }
 
@@ -697,9 +700,7 @@ pub(crate) fn version(
     let (at, hash) = source(state)?;
     let version = match runtimes.version(&hash.0) {
         Ok(Some(version)) => version,
-        Ok(None) => {
-            runtimes.code_with(&hash.0, || blob(state, at.number), || Ok(None))?.version().clone()
-        }
+        Ok(None) => runtimes.code_with(&hash.0, || blob(state), || Ok(None))?.version().clone(),
         Err(StoreError::Decode(source)) => {
             return Err(StoreError::InvalidScale(shukuzo_core::scale::ScaleError::Decode(source)));
         }
@@ -716,6 +717,6 @@ pub(crate) fn original(
     state: &FlatStorage,
 ) -> Result<((u32, H256), Arc<Code>), StoreError> {
     let (at, hash) = source(state)?;
-    let code = runtimes.code(&hash.0, || blob(state, at.number))?;
+    let code = runtimes.code(&hash.0, || blob(state))?;
     Ok(((at.number, H256::from(at.hash)), code))
 }

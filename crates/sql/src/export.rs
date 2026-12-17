@@ -94,7 +94,7 @@ impl<W: Write + Send> Writer<W> {
             Format::Parquet => {
                 if let Some(name) = duplicate_name(schema.fields()) {
                     return Err(ArrowError::SchemaError(format!(
-                        "duplicate export field {name:?} at row; use unique field names"
+                        "duplicate export field {name:?} at row"
                     )));
                 }
                 for field in schema.fields() {
@@ -113,7 +113,7 @@ impl<W: Write + Send> Writer<W> {
             Format::Json => {
                 if let Some(name) = duplicate_name(schema.fields()) {
                     return Err(ArrowError::SchemaError(format!(
-                        "JSON has duplicate object key {name:?} at row; use unique field names"
+                        "JSON has duplicate object key {name:?} at row"
                     )));
                 }
                 let text = Text::try_new(&schema)?;
@@ -174,7 +174,7 @@ impl Text {
         for field in schema.fields() {
             let Some(kind) = plain(field.data_type(), session::STATEMENT) else {
                 return Err(ArrowError::SchemaError(format!(
-                    "the column {} nests too deeply to print; select the fields below it",
+                    "the column {} nests too deeply to print",
                     field.name()
                 )));
             };
@@ -301,7 +301,7 @@ impl EncoderFactory for Hex {
         }
         if nonfinite(array) {
             return Err(ArrowError::InvalidArgumentError(format!(
-                "JSON requires CAST(expr AS VARCHAR) for nonfinite numbers at {}",
+                "JSON cannot write nonfinite numbers at {}",
                 field.name()
             )));
         }
@@ -606,18 +606,12 @@ fn parquet(kind: &DataType, path: &str, depth: Depth) -> Result<(), ArrowError> 
         )));
     };
     match kind {
-        DataType::Union(_, _) => {
-            reject(path, kind, "union_tag(expr) and union_extract(expr, 'variant')")
-        }
-        DataType::RunEndEncoded(_, _) => reject(path, kind, "CAST(expr AS its logical value type)"),
-        DataType::Time32(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+        DataType::Union(_, _)
+        | DataType::RunEndEncoded(_, _)
+        | DataType::Time32(TimeUnit::Microsecond | TimeUnit::Nanosecond)
         | DataType::Time64(TimeUnit::Second | TimeUnit::Millisecond)
-        | DataType::Interval(IntervalUnit::MonthDayNano) => {
-            reject(path, kind, "CAST(expr AS VARCHAR)")
-        }
-        DataType::FixedSizeBinary(width) if *width <= 0 => {
-            reject(path, kind, "decode(encode(expr, 'hex'), 'hex')")
-        }
+        | DataType::Interval(IntervalUnit::MonthDayNano) => reject(path, kind),
+        DataType::FixedSizeBinary(width) if *width <= 0 => reject(path, kind),
         DataType::Decimal32(precision, scale) => {
             decimal(path, kind, *precision, *scale, datatypes::DECIMAL32_MAX_PRECISION)
         }
@@ -670,12 +664,10 @@ fn parquet(kind: &DataType, path: &str, depth: Depth) -> Result<(), ArrowError> 
 
 fn members(fields: &Fields, kind: &DataType, path: &str, depth: Depth) -> Result<(), ArrowError> {
     if fields.is_empty() {
-        return reject(path, kind, "select a supported scalar field");
+        return reject(path, kind);
     }
     if let Some(name) = duplicate_name(fields) {
-        return Err(ArrowError::SchemaError(format!(
-            "duplicate export field {name:?} at {path}; use unique field names"
-        )));
+        return Err(ArrowError::SchemaError(format!("duplicate export field {name:?} at {path}")));
     }
     for child in fields {
         parquet(child.data_type(), &format!("{path}.{}", child.name()), depth)?;
@@ -746,16 +738,12 @@ fn dictionary(
         | DataType::Union(_, _)
         | DataType::Dictionary(_, _)
         | DataType::Map(_, _)
-        | DataType::RunEndEncoded(_, _) => {
-            reject(path, kind, "CAST(expr AS its logical value type)")
-        }
+        | DataType::RunEndEncoded(_, _) => reject(path, kind),
     }
 }
 
-fn reject(path: &str, kind: &DataType, conversion: &str) -> Result<(), ArrowError> {
-    Err(ArrowError::SchemaError(format!(
-        "unsupported export field {path}: {kind}; use {conversion}"
-    )))
+fn reject(path: &str, kind: &DataType) -> Result<(), ArrowError> {
+    Err(ArrowError::SchemaError(format!("unsupported export field {path}: {kind}")))
 }
 
 /// Accepts a decimal of `precision` and `scale` whose precision is at most `maximum`.
@@ -767,7 +755,7 @@ fn decimal(
     maximum: u8,
 ) -> Result<(), ArrowError> {
     if !(1..=maximum).contains(&precision) || scale < 0 || scale.cast_unsigned() > precision {
-        reject(path, kind, "CAST(expr AS VARCHAR)")
+        reject(path, kind)
     } else {
         Ok(())
     }

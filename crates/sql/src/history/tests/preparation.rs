@@ -322,9 +322,7 @@ async fn changes_stop_at_the_first_gap_in_scan_order() {
         assert_eq!(blocks, expected);
         assert_eq!(
             crate::error::wording(&error).to_string(),
-            format!(
-                "changes: no history is kept at block {gap}; `shukuzo status` names the history this store keeps"
-            )
+            format!("changes: no history is kept at block {gap}")
         );
     }
 }

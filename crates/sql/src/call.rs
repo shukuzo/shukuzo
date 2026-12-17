@@ -64,7 +64,7 @@ pub(crate) struct Functions(BTreeMap<Arc<str>, Arc<Descriptor>>);
 
 /// The names used by a statement share one view, pin and charge owner.
 pub(crate) struct Bindings<'plan> {
-    functions: &'plan Functions,
+    functions: &'plan Arc<Functions>,
     state: &'plan mut SessionState,
     statement: &'plan crate::tables::Statement,
     executor: Option<&'plan Arc<Executor>>,
@@ -74,27 +74,19 @@ pub(crate) struct Bindings<'plan> {
 }
 
 impl<'plan> Bindings<'plan> {
-    pub(crate) fn try_new(
-        functions: &'plan Functions,
+    pub(crate) fn new(
+        functions: &'plan Arc<Functions>,
         state: &'plan mut SessionState,
         statement: &'plan crate::tables::Statement,
         control: &'plan Arc<StatementControl>,
         executor: Option<&'plan Arc<Executor>>,
         names: Option<&'plan mut Vec<Arc<str>>>,
-        references: &[TableReference],
-    ) -> Result<Self> {
-        let mut bindings =
-            Self { functions, state, statement, executor, control, names, scope: None };
-        if references.iter().any(|name| {
-            name.schema() == Some("information_schema")
-                && (name.table().eq_ignore_ascii_case("routines")
-                    || name.table().eq_ignore_ascii_case("parameters"))
-        }) {
-            for descriptor in functions.0.values() {
-                let _ = bindings.register(descriptor)?;
-            }
-        }
-        Ok(bindings)
+    ) -> Self {
+        Self { functions, state, statement, executor, control, names, scope: None }
+    }
+
+    pub(crate) fn listing(&mut self) -> Arc<Listing> {
+        Arc::new(Listing { functions: Arc::clone(self.functions), scope: self.scope() })
     }
 
     pub(crate) fn get(&mut self, name: &str) -> Result<Option<Arc<ScalarUDF>>> {
@@ -105,8 +97,8 @@ impl<'plan> Bindings<'plan> {
         self.register(descriptor).map(Some)
     }
 
-    fn register(&mut self, descriptor: &Arc<Descriptor>) -> Result<Arc<ScalarUDF>> {
-        let scope = self.scope.get_or_insert_with(|| {
+    fn scope(&mut self) -> Arc<Scope> {
+        Arc::clone(self.scope.get_or_insert_with(|| {
             Arc::new(Scope {
                 view: self.statement.view.clone(),
                 head: self.statement.tables.head.clone(),
@@ -114,16 +106,17 @@ impl<'plan> Bindings<'plan> {
                 executor: self.executor.cloned(),
                 control: Arc::clone(self.control),
             })
-        });
+        }))
+    }
+
+    fn register(&mut self, descriptor: &Arc<Descriptor>) -> Result<Arc<ScalarUDF>> {
+        let scope = self.scope();
         #[expect(
             clippy::disallowed_types,
             reason = "each binding resolves its declaration once for that statement"
         )]
-        let binding = Binding {
-            descriptor: Arc::clone(descriptor),
-            scope: Arc::clone(scope),
-            declaration: OnceLock::new(),
-        };
+        let binding =
+            Binding { descriptor: Arc::clone(descriptor), scope, declaration: OnceLock::new() };
         let function = Callable(PtrEq::from(Arc::new(binding)));
         let udf = Arc::new(ScalarUDF::from(function));
         let _ = self.state.register_udf(Arc::clone(&udf))?;
@@ -131,6 +124,85 @@ impl<'plan> Bindings<'plan> {
             names.push(Arc::clone(&descriptor.name));
         }
         Ok(udf)
+    }
+}
+
+/// The statement's declared functions for `information_schema.routines` and `parameters`.
+pub(crate) struct Listing {
+    functions: Arc<Functions>,
+    scope: Arc<Scope>,
+}
+
+impl fmt::Debug for Listing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Listing").field(&self.functions.0.len()).finish()
+    }
+}
+
+impl Listing {
+    pub(crate) fn names(&self) -> Vec<Arc<str>> {
+        self.functions.0.keys().cloned().collect()
+    }
+
+    pub(crate) fn describe(&self, name: &str) -> Result<Arc<ScalarUDF>> {
+        let descriptor = self.functions.0.get(name).expect("listed name came from this listing");
+        let target = resolve_target(&self.scope, descriptor)
+            .map_err(|failure| name_error(descriptor.name.as_ref(), failure))?;
+        let (signature, documentation, return_field) = describe_target(&descriptor.name, &target);
+        drop(target);
+        let body = ListedBody {
+            name: Arc::clone(&descriptor.name),
+            signature,
+            documentation,
+            return_field,
+        };
+        Ok(Arc::new(ScalarUDF::from(Listed(PtrEq::from(Arc::new(body))))))
+    }
+}
+
+fn name_error(name: &str, failure: DataFusionError) -> DataFusionError {
+    // A Context names the place that raised it, never the declaration; Plan and Undeclared carry it.
+    if matches!(failure, DataFusionError::ResourcesExhausted(_) | DataFusionError::Context(_, _)) {
+        failure.context(name)
+    } else {
+        failure
+    }
+}
+
+#[derive(Debug)]
+struct ListedBody {
+    name: Arc<str>,
+    signature: Signature,
+    documentation: Documentation,
+    return_field: FieldRef,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Listed(PtrEq<Arc<ListedBody>>);
+
+impl ScalarUDFImpl for Listed {
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    fn documentation(&self) -> Option<&Documentation> {
+        Some(&self.0.documentation)
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0.signature
+    }
+
+    fn return_type(&self, _arguments: &[DataType]) -> Result<DataType> {
+        Ok(self.0.return_field.data_type().clone())
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
+        Ok(Arc::clone(&self.0.return_field))
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        unreachable!("listed functions are never invoked")
     }
 }
 
@@ -221,46 +293,75 @@ pub(crate) fn arity(function: &ScalarUDF) -> Result<usize> {
     callable.target().map(Target::arity)
 }
 
+fn describe_target(name: &str, target: &Target) -> (Signature, Documentation, FieldRef) {
+    let inputs = target.inputs();
+    let mut documentation = Documentation::builder(
+        datafusion::logical_expr::DocSection::default(),
+        target.docs().join("\n"),
+        format!(
+            "{name}({})",
+            inputs.iter().map(|field| field.name().as_str()).collect::<Vec<_>>().join(", ")
+        ),
+    );
+    for field in &inputs {
+        documentation = documentation.with_argument(field.name(), format!("{}", field.data_type()));
+    }
+    // The exact signature describes the chain. Optional coordinates follow the inputs.
+    let mut signature = Signature::user_defined(Volatility::Volatile);
+    signature.type_signature = TypeSignature::OneOf(vec![
+        TypeSignature::UserDefined,
+        TypeSignature::Exact(inputs.iter().map(|field| field.data_type().clone()).collect()),
+    ]);
+    signature.parameter_names = Some(
+        (0..inputs.len())
+            .map(|index| format!("arg_{index}"))
+            .chain(["block", "timestamp"].map(String::from))
+            .collect(),
+    );
+    (signature, documentation.build(), target.field())
+}
+
+fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
+    crate::probe::count(crate::probe::Site::Resolve { store: scope.view.store() }, 1);
+    if let Some(other) = descriptor.conflict {
+        return Err(DataFusionError::Plan(format!(
+            "{} names both a {} and a {} at block {}",
+            descriptor.name,
+            descriptor.function.kind(),
+            other.kind(),
+            scope.head.header().number
+        )));
+    }
+    match descriptor.function {
+        Function::Entry => {
+            let name = &descriptor.entry;
+            let history = storage::Declared::read(
+                &scope.view,
+                name,
+                scope.head.header().number,
+                scope.charge()?,
+            )?;
+            let (chain, current) =
+                history.point(name, scope.head.header().number, &mut scope.charge()?)?;
+            let columns = storage::chain_shape(None, name, scope.head.header().number, &chain)?;
+            Ok(Target::Entry { history, columns, current })
+        }
+        Function::Api | Function::View => {
+            declared::Methods::read(scope, descriptor).map(Box::new).map(Target::Method)
+        }
+    }
+}
+
 impl Callable {
     fn declaration(&self) -> &Declaration {
         self.0.declaration.get_or_init(|| {
-            let mut signature = Signature::user_defined(Volatility::Volatile);
-            let target = self.resolve().map_err(Arc::new);
-            let documentation = if let Ok(target) = &target {
-                let inputs = target.inputs();
-                let mut documentation = Documentation::builder(
-                    datafusion::logical_expr::DocSection::default(),
-                    target.docs().join("\n"),
-                    format!(
-                        "{}({})",
-                        self.name(),
-                        inputs
-                            .iter()
-                            .map(|field| field.name().as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                );
-                for field in &inputs {
-                    documentation =
-                        documentation.with_argument(field.name(), format!("{}", field.data_type()));
+            let target = resolve_target(&self.0.scope, &self.0.descriptor).map_err(Arc::new);
+            let (signature, documentation) = match &target {
+                Ok(target) => {
+                    let (signature, documentation, _) = describe_target(self.name(), target);
+                    (signature, Some(documentation))
                 }
-                // The exact signature describes the chain. Optional coordinates follow the inputs.
-                signature.type_signature = TypeSignature::OneOf(vec![
-                    TypeSignature::UserDefined,
-                    TypeSignature::Exact(
-                        inputs.iter().map(|field| field.data_type().clone()).collect(),
-                    ),
-                ]);
-                signature.parameter_names = Some(
-                    (0..inputs.len())
-                        .map(|index| format!("arg_{index}"))
-                        .chain(["block", "timestamp"].map(String::from))
-                        .collect(),
-                );
-                Some(documentation.build())
-            } else {
-                None
+                Err(_) => (Signature::user_defined(Volatility::Volatile), None),
             };
             Box::new(Declaration { signature, documentation, target })
         })
@@ -271,38 +372,6 @@ impl Callable {
             .target
             .as_ref()
             .map_err(|error| DataFusionError::Shared(Arc::clone(error)))
-    }
-
-    fn resolve(&self) -> Result<Target> {
-        let scope = &self.0.scope;
-        let descriptor = &self.0.descriptor;
-        if let Some(other) = descriptor.conflict {
-            return Err(DataFusionError::Plan(format!(
-                "{} names both a {} and a {} at block {}",
-                descriptor.name,
-                descriptor.function.kind(),
-                other.kind(),
-                scope.head.header().number
-            )));
-        }
-        match descriptor.function {
-            Function::Entry => {
-                let name = &descriptor.entry;
-                let history = storage::Declared::read(
-                    &scope.view,
-                    name,
-                    scope.head.header().number,
-                    scope.charge()?,
-                )?;
-                let (chain, current) =
-                    history.point(name, scope.head.header().number, &mut scope.charge()?)?;
-                let columns = storage::chain_shape(None, name, scope.head.header().number, &chain)?;
-                Ok(Target::Entry { history, columns, current })
-            }
-            Function::Api | Function::View => {
-                declared::Methods::read(scope, descriptor).map(Box::new).map(Target::Method)
-            }
-        }
     }
 }
 
@@ -692,9 +761,7 @@ fn values(
                 .post_state_runtime(block, &mut input_charge)
                 .map_err(error::external("view function"))?
             else {
-                return Err(error::external("view function")(StoreError::MissingMetadata {
-                    block,
-                }));
+                return Err(error::external("view function")(StoreError::RecordMismatch));
             };
             return Err(DataFusionError::Plan(format!(
                 "The runtime at block {block} (spec {}, blocks {} to {}) declares no view function {}.",
@@ -738,16 +805,12 @@ fn decode(
         None
     };
     let programs = methods.programs(scope, &outputs, &mut workspace)?;
-    let Some((mut active, first)) = programs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, program)| program.as_ref().map(|found| (index, found)))
-        .next()
-    else {
+    let Some((first_span, first_index, first)) = programs.first() else {
         let empty = arrow::array::new_null_array(methods.field().data_type(), outputs.len());
         return schema::output::array(&empty, charge)
             .map_err(error::external("runtime call result"));
     };
+    let mut active = (first_span.clone(), *first_index);
     let mut builder = first.decoder(outputs.len(), &mut charge).map_err(invalid_result)?;
     for output in &outputs {
         let Some((block, index, output)) = output else {
@@ -760,14 +823,14 @@ fn decode(
             output.bytes()
         };
         let resolver = errors.as_mut().map(|errors| (*block, errors.as_resolver()));
-        if *index != active {
-            let program = programs
-                .get(*index)
-                .and_then(Option::as_ref)
+        if *index != active.1 || !active.0.contains(block) {
+            let (span, sig, program) = programs
+                .iter()
+                .find(|(span, sig, _)| *sig == *index && span.contains(block))
                 .expect("each call output has a decoder");
             builder =
                 builder.bind(program, &mut charge).map_err(error::external("runtime call"))?;
-            active = *index;
+            active = (span.clone(), *sig);
         }
         let (next, rest) = builder.append_with(value, resolver, &mut charge).map_err(|error| {
             invalid_result(error).context(format!("{request} at block {block}"))

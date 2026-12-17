@@ -225,9 +225,7 @@ impl MemoryPool for Pool {
             additional,
         };
         let denial = held.denied.insert(Either::Left(denial));
-        Err(DataFusionError::ResourcesExhausted(format!(
-            "{denial}. Read fewer blocks or fewer columns."
-        )))
+        Err(DataFusionError::ResourcesExhausted(format!("{denial}.")))
     }
 
     fn reserved(&self) -> usize {
@@ -339,13 +337,8 @@ pub(crate) fn refusal(
     let elapsed = started.elapsed().as_millis();
     let blocks = control.blocks_read();
     let bytes = control.bytes_fetched();
-    let advice = if denial.reader == "ORDER BY" {
-        "Add LIMIT, or select fewer columns."
-    } else {
-        "Read fewer blocks or fewer columns."
-    };
     let refusal = DataFusionError::ResourcesExhausted(format!(
-        "{denial}, after {elapsed} ms, {blocks} blocks read and {bytes} bytes fetched. {advice}"
+        "{denial}, after {elapsed} ms, {blocks} blocks read and {bytes} bytes fetched."
     ));
     let mut cause = &error;
     let mut contexts = Vec::new();

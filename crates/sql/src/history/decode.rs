@@ -13,10 +13,11 @@ use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::schema::declaration::Tree;
 use shukuzo_core::storage::KeyBatch;
 use shukuzo_store::file::Version;
 use shukuzo_store::import::Direction;
-use shukuzo_store::{ReadView, StoreError, schema};
+use shukuzo_store::{ReadView, StoreError, code, schema};
 
 use crate::history::{Declared, Typed};
 use crate::{calls, error, table};
@@ -95,45 +96,55 @@ impl Recipe {
                 let view = decoding.view.expect("a storage read pins a publication");
                 let at = if removed { storage.first } else { block };
                 let mut scratch = charge.split(0);
-                let (span, resolved) = storage.resolve(view, at, &mut scratch)?;
+                let span = crate::storage::readable(view, &storage.name, at, &mut scratch)?;
                 let blocks = if removed { 0..=u32::MAX } else { span };
-                let condition = if let Some(predicate) =
-                    decoding.scan.and_then(|scan| scan.predicate.as_ref())
+                let predicate = decoding.scan.and_then(|scan| scan.predicate.as_ref());
+                let entry = storage.wire();
+                let mut trees: Vec<&Tree> = entry.root.keys.iter().collect();
+                if !removed
+                    && (decoding.fields.fields().find("value").is_some()
+                        || predicate
+                            .is_some_and(|filter| filter.schema.fields().find("value").is_some()))
                 {
+                    trees.push(&entry.root.value);
+                }
+                let (_, loaded) = crate::storage::outers(
+                    view,
+                    code::state(at).0,
+                    &trees,
+                    &entry.definitions,
+                    "declarations",
+                    &mut scratch,
+                )?;
+                let outer = loaded.each_ref().map(Option::as_ref);
+                let options = StorageOptions {
+                    aligned: typed.aligned.as_deref(),
+                    value_paths: decoding.paths,
+                    removed,
+                    ss58: decoding.ss58,
+                    value_literal: decoding.scan.and_then(|scan| scan.value_literal.as_deref()),
+                };
+                let condition = if let Some(predicate) = predicate {
+                    let filter = StorageOptions {
+                        aligned: typed.aligned.as_deref(),
+                        value_paths: predicate.paths.as_deref(),
+                        removed,
+                        ss58: decoding.ss58,
+                        value_literal: None,
+                    };
                     Some(Box::new(compile_storage(
-                        &resolved,
+                        entry,
+                        outer,
                         &predicate.schema,
-                        &StorageOptions {
-                            aligned: typed.aligned.as_deref(),
-                            value_paths: predicate.paths.as_deref(),
-                            removed,
-                            ss58: decoding.ss58,
-                            value_literal: None,
-                        },
+                        &filter,
                         charge.split(0),
                     )?))
                 } else {
                     None
                 };
-                let projection = compile_storage(
-                    &resolved,
-                    decoding.fields,
-                    &StorageOptions {
-                        aligned: typed.aligned.as_deref(),
-                        value_paths: decoding.paths,
-                        removed,
-                        ss58: decoding.ss58,
-                        value_literal: decoding.scan.and_then(|scan| scan.value_literal.as_deref()),
-                    },
-                    charge,
-                )?;
-                Ok(Self::Storage {
-                    blocks,
-                    declaration: Arc::clone(storage),
-                    removed,
-                    projection,
-                    condition,
-                })
+                let projection = compile_storage(entry, outer, decoding.fields, &options, charge)?;
+                let declaration = Arc::clone(storage);
+                Ok(Self::Storage { blocks, declaration, removed, projection, condition })
             }
             Declared::Bodies { source, calls } => {
                 let body = source.open(block, &mut charge)?;
@@ -176,9 +187,8 @@ pub(crate) struct DeclaredStorage {
     hashers: Vec<StorageHasher>,
     key_mask: Vec<bool>,
     keys: Vec<Program>,
-    value: Program,
+    value: Option<Program>,
     value_equals: Option<Vec<u8>>,
-    decode_value: bool,
     limit: usize,
     #[expect(dead_code, reason = "holds the storage programs against the query budget")]
     charge: Charge,
@@ -201,50 +211,48 @@ struct StorageOptions<'shape> {
     value_literal: Option<&'shape dyn Array>,
 }
 
+type OuterRef<'outer> = Option<&'outer Arc<shukuzo_core::schema::declaration::Wire<Tree>>>;
+
 fn compile_keys(
-    resolved: &shukuzo_store::code::declared::Resolved,
+    entry: &shukuzo_core::schema::declaration::Wire<code::declared::Storage>,
+    outer: [OuterRef<'_>; 2],
     target: &SchemaRef,
     options: &StorageOptions<'_>,
     hashers: &[StorageHasher],
     key_mask: &[bool],
     charge: &mut Charge,
 ) -> Result<Vec<Program>> {
-    let storage = resolved.storage();
-    let aligned = options.aligned;
     let mut keys = Vec::with_capacity(hashers.len());
     // reason: key_mask has one slot per hasher.
     for (position, (&hasher, &selected)) in hashers.iter().zip(key_mask).enumerate() {
-        let key_tree = storage.root.keys.get(position).expect("each hasher has a key declaration");
-        let binding = resolved
-            .bind(key_tree, &storage.definitions)
-            .map_err(error::external("declarations"))?;
+        let tree = entry.root.keys.get(position).expect("each hasher has a key declaration");
+        let binding = Binding { tree, definitions: &entry.definitions, outer };
         let program = if hasher.ends_with_key() && selected {
             let col_name = format!("key_{position}");
-            let selection = match aligned.and_then(|aligned| aligned.domain(&col_name)) {
+            let selection = match options.aligned.and_then(|aligned| aligned.domain(&col_name)) {
                 Some(domain) => domain.selection(),
                 None => Selection::new(Arc::new(target.field_with_name(&col_name)?.clone())),
             }
             .with_ss58(options.ss58);
             Program::declared(&binding, &selection, charge)
-                .map_err(error::external("history projection"))?
         } else {
             Program::skip_declared(&binding, charge)
-                .map_err(error::external("history projection"))?
-        };
+        }
+        .map_err(error::external("history projection"))?;
         keys.push(program);
     }
     Ok(keys)
 }
 
 fn compile_storage(
-    resolved: &shukuzo_store::code::declared::Resolved,
+    entry: &shukuzo_core::schema::declaration::Wire<code::declared::Storage>,
+    outer: [OuterRef<'_>; 2],
     target: &SchemaRef,
     options: &StorageOptions<'_>,
     mut charge: Charge,
 ) -> Result<DeclaredStorage> {
     let StorageOptions { aligned, value_paths: _, removed, ss58, value_literal } = *options;
-    let storage = resolved.storage();
-    let hashers: Vec<_> = storage.root.hashers().collect();
+    let hashers: Vec<_> = entry.root.hashers().collect();
     let mut key_mask = vec![false; hashers.len()];
     let mut columns = Vec::with_capacity(target.fields().len());
     let mut value_field = None;
@@ -271,15 +279,15 @@ fn compile_storage(
             }
         }
     }
-    let keys = compile_keys(resolved, target, options, &hashers, &key_mask, &mut charge)?;
-    let value_binding = resolved
-        .bind(&storage.root.value, &storage.definitions)
-        .map_err(error::external("declarations"))?;
+    let keys = compile_keys(entry, outer, target, options, &hashers, &key_mask, &mut charge)?;
     let value_field = value_field.filter(|_| !removed);
-    let value = compile_value(&value_binding, value_field, options, &mut charge)?;
+    let value = match value_field {
+        Some(field) => Some(compile_value(entry, outer, field, options, &mut charge)?),
+        None => None,
+    };
     let value_equals = match value_literal {
         Some(literal) if !removed => {
-            encode_value_literal(&value_binding, aligned, literal, ss58, &mut charge)?
+            encode_value_literal(&entry.root.value, aligned, literal, ss58, &mut charge)?
         }
         Some(_) | None => None,
     };
@@ -292,22 +300,18 @@ fn compile_storage(
         keys,
         value,
         value_equals,
-        decode_value: value_field.is_some(),
         limit,
         charge,
     })
 }
 
 fn compile_value(
-    binding: &Binding<'_>,
-    field: Option<&arrow::datatypes::FieldRef>,
+    entry: &shukuzo_core::schema::declaration::Wire<code::declared::Storage>,
+    outer: [OuterRef<'_>; 2],
+    field: &arrow::datatypes::FieldRef,
     options: &StorageOptions<'_>,
     charge: &mut Charge,
 ) -> Result<Program> {
-    let Some(field) = field else {
-        return Program::skip_declared(binding, charge)
-            .map_err(error::external("history projection"));
-    };
     let selection = match options.aligned.and_then(|aligned| aligned.domain("value")) {
         Some(domain) => {
             let selection = domain.selection();
@@ -326,11 +330,12 @@ fn compile_value(
         }
     }
     .with_ss58(options.ss58);
-    Program::declared(binding, &selection, charge).map_err(error::external("history projection"))
+    let binding = Binding { tree: &entry.root.value, definitions: &entry.definitions, outer };
+    Program::declared(&binding, &selection, charge).map_err(error::external("history projection"))
 }
 
 fn encode_value_literal(
-    binding: &Binding<'_>,
+    tree: &Tree,
     aligned: Option<&crate::storage::Aligned>,
     literal: &dyn Array,
     ss58: Option<shukuzo_core::ss58::Format>,
@@ -341,7 +346,7 @@ fn encode_value_literal(
     };
     let mut scratch = charge.split(0);
     let declaration =
-        shukuzo_core::schema::alignment::Shape::bound_reserved("value", binding, &mut scratch)
+        shukuzo_core::schema::alignment::Shape::bound_reserved("value", tree, &mut scratch)
             .map_err(error::external("history projection"))?;
     if !aligned_domain.shape().same_encoding(&declaration) {
         return Ok(None);
@@ -366,29 +371,52 @@ fn compile_body(
 ) -> Result<DeclaredBodyProjection> {
     let target = decoding.fields.fields();
     let predicate = decoding.scan.and_then(|scan| scan.predicate.as_ref());
-    let calls = if let Some(read) = read {
-        Some(Box::new(calls::Source::open(
-            read,
-            decoding.scan.and_then(|scan| scan.name.as_ref()),
-            Arc::clone(declared),
-            block,
-            &(target, decoding.paths),
-            predicate,
-            &mut charge,
-        )?))
-    } else {
-        None
-    };
     let filtered = predicate.map(|filter| filter.schema.fields());
-    let (output, condition) = if calls.is_some() {
+    let (output, condition) = if read.is_some() {
         let wire = calls::Source::wire(filtered.unwrap_or(target));
         (wire, filtered.map(|_| envelope_fields(target, read)))
     } else {
         (envelope_fields(target, read), filtered.map(|fields| envelope_fields(fields, read)))
     };
-    let body = compile_envelope(declared, output, decoding, &mut charge)?;
+    let view = decoding.view.expect("a body read pins a publication");
+    let envelope = declared.envelope();
+    let mut trees: Vec<&Tree> = if read.is_some() { vec![&Tree::OuterCall] } else { Vec::new() };
+    DeclaredBody::needed(&envelope.root, &output, &mut trees);
+    if let Some(fields) = &condition {
+        DeclaredBody::needed(&envelope.root, fields, &mut trees);
+    }
+    let operation = if read.is_some() { "calls" } else { "declarations" };
+    let mut outer_charge = charge.split(0);
+    let (_, loaded) = crate::storage::outers(
+        view,
+        code::state(block).0,
+        &trees,
+        &envelope.definitions,
+        operation,
+        &mut outer_charge,
+    )?;
+    let calls = if let Some(read) = read {
+        let [Some(call), event] = &loaded else {
+            unreachable!("outers loaded OuterCall");
+        };
+        let source = calls::Source::open(
+            read,
+            decoding.scan.and_then(|scan| scan.name.as_ref()),
+            (call, event.as_ref()),
+            block,
+            &(target, decoding.paths),
+            predicate,
+            &mut charge,
+        )?;
+        charge.absorb(outer_charge);
+        Some(Box::new(source))
+    } else {
+        None
+    };
+    let outer = loaded.each_ref().map(Option::as_ref);
+    let body = compile_envelope(envelope, outer, output, decoding, &mut charge)?;
     let condition = match condition {
-        Some(fields) => compile_envelope(declared, fields, decoding, &mut charge)?,
+        Some(fields) => compile_envelope(envelope, outer, fields, decoding, &mut charge)?,
         None => None,
     };
     Ok(DeclaredBodyProjection { body, condition, calls, charge })
@@ -412,7 +440,8 @@ fn envelope_fields(
 }
 
 fn compile_envelope(
-    declared: &crate::storage::BodyDeclaration,
+    envelope: &shukuzo_core::schema::declaration::Wire<shukuzo_core::extrinsic::Envelope<Tree>>,
+    outer: [Option<&Arc<shukuzo_core::schema::declaration::Wire<Tree>>>; 2],
     selected: arrow::datatypes::Fields,
     decoding: &Decoding<'_>,
     charge: &mut Charge,
@@ -420,11 +449,7 @@ fn compile_envelope(
     if selected.is_empty() {
         return Ok(None);
     }
-    let outer = [
-        declared.resolved.outer(shukuzo_core::schema::OuterEnum::Call).ok(),
-        declared.resolved.outer(shukuzo_core::schema::OuterEnum::Event).ok(),
-    ];
-    DeclaredBody::compile(declared.resolved.envelope(), outer, selected, decoding.ss58, charge)
+    DeclaredBody::compile(envelope, outer, selected, decoding.ss58, charge)
         .map(Some)
         .map_err(body_error)
 }
@@ -475,10 +500,6 @@ pub(crate) fn timestamp_column(
 }
 
 impl DeclaredStorage {
-    pub(crate) const fn value(&self) -> &Program {
-        &self.value
-    }
-
     fn decode_versions(
         &self,
         rows: &[Version<'_>],
@@ -594,19 +615,16 @@ impl DeclaredStorage {
             .grow(slice.len() * row_overhead)
             .map_err(StoreError::from)
             .map_err(error::external("history"))?;
-        let mut value = if self.decode_value {
-            Some(
-                self.value()
-                    .decoder(slice.len(), &mut window)
-                    .map_err(error::external("history"))?,
-            )
-        } else {
-            None
-        };
+        let mut value = self
+            .value
+            .as_ref()
+            .map(|program| program.decoder(slice.len(), &mut window))
+            .transpose()
+            .map_err(error::external("history"))?;
         let mut suffixes = Vec::with_capacity(slice.len());
         let mut blocks = Vec::with_capacity(slice.len());
         for row in slice {
-            self.decode_row(row, &mut value, errors.as_deref_mut(), point_block, &mut window)?;
+            Self::decode_row(row, &mut value, errors.as_deref_mut(), point_block, &mut window)?;
             suffixes.push(
                 row.key.get(prefix.len()..).expect("each row starts with the checked entry prefix"),
             );
@@ -632,35 +650,27 @@ impl DeclaredStorage {
         schema::output::owned(batch, window).map_err(error::external("history"))
     }
 
-    fn decode_row<'program, 'input>(
-        &'program self,
+    fn decode_row<'input>(
         row: &Version<'input>,
-        value: &mut Option<shukuzo_core::decode::program::Decoder<'program, 'input>>,
+        value: &mut Option<shukuzo_core::decode::program::Decoder<'_, 'input>>,
         errors: Option<&mut crate::errors::Errors>,
         point_block: Option<u32>,
         window: &mut Charge,
     ) -> Result<()> {
-        let Some(StorageBytes { hashed: _, mut bytes }) = row.value else {
-            if let Some(decoder) = value {
-                decoder.append_null(window).map_err(error::external("history"))?;
-            }
+        let Some(mut decoder) = value.take() else { return Ok(()) };
+        let Some(StorageBytes { hashed: _, bytes }) = row.value else {
+            decoder.append_null(window).map_err(error::external("history"))?;
+            *value = Some(decoder);
             return Ok(());
         };
-        if let Some(decoder) = value.take() {
-            let error_block = point_block.unwrap_or(row.block);
-            let resolver = errors.map(|errors| (error_block, errors.as_resolver()));
-            let (next, rest) =
-                decoder.append_with(bytes, resolver, window).map_err(error::external("history"))?;
-            bytes = rest;
-            *value = Some(next);
-        } else {
-            self.value()
-                .pass(&mut bytes, &mut window.split(0))
-                .map_err(error::external("history"))?;
-        }
-        if !bytes.is_empty() {
+        let error_block = point_block.unwrap_or(row.block);
+        let resolver = errors.map(|errors| (error_block, errors.as_resolver()));
+        let (next, rest) =
+            decoder.append_with(bytes, resolver, window).map_err(error::external("history"))?;
+        if !rest.is_empty() {
             return Err(error::external("history")(StoreError::UnexpectedBytes));
         }
+        *value = Some(next);
         Ok(())
     }
 

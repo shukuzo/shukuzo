@@ -1054,14 +1054,14 @@ impl FlightService for Server {
         &self,
         _request: Request<Criteria>,
     ) -> Result<Response<Self::ListFlightsStream>, Status> {
-        Err(Status::unimplemented("use Flight SQL discovery commands"))
+        Err(Status::unimplemented("This node does not implement ListFlights."))
     }
 
     async fn poll_flight_info(
         &self,
         _request: Request<FlightDescriptor>,
     ) -> Result<Response<PollInfo>, Status> {
-        Err(Status::unimplemented("use GetFlightInfo followed by DoGet"))
+        Err(Status::unimplemented("This node does not implement PollFlightInfo."))
     }
 
     async fn do_exchange(
@@ -1182,9 +1182,7 @@ fn parameter_fields(
     for ordinal in 1..=parameters.count {
         let id = format!("${ordinal}");
         let Some(field) = parameters.inferred.remove(&ordinal) else {
-            return Err(Status::invalid_argument(format!(
-                "cannot determine the type of {id}; use it where the statement gives it a type"
-            )));
+            return Err(Status::invalid_argument(format!("cannot determine the type of {id}")));
         };
         fields.push(Arc::unwrap_or_clone(field).with_name(id));
     }
@@ -1609,7 +1607,7 @@ fn representable(fields: &Fields, path: &str, depth: Depth) -> Result<(), Status
         let children = match field.data_type() {
             DataType::LargeList(_) | DataType::LargeListView(_) => {
                 return Err(Status::unimplemented(format!(
-                    "Flight results cannot carry the LargeList field {path}; cast it to a List"
+                    "Flight results cannot carry the LargeList field {path}"
                 )));
             }
             DataType::List(child)

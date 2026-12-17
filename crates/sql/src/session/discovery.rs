@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use arrow::array::{AsArray as _, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, AsArray as _, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::information_schema::InformationSchemaProvider;
 use datafusion::catalog::{
@@ -9,14 +9,21 @@ use datafusion::catalog::{
 };
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DataFusionError, Result, TableReference};
-use datafusion::execution::SessionState;
+use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::{
     Expr, LogicalPlan, Operator, TableProviderFilterPushDown, TableType,
 };
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use futures::TryStreamExt as _;
 use shukuzo_kernel::limits::Depth;
 
-use crate::session;
+use crate::{call, session};
+
+const TABLE_COLUMNS: &[&str] = &["table_catalog", "table_schema", "table_name"];
+const ROUTINE_COLUMNS: &[&str] = &["specific_name", "routine_name"];
+const PARAMETER_COLUMNS: &[&str] = &["specific_name"];
 
 pub(crate) fn requested(references: &[TableReference], catalog: &str) -> bool {
     references.iter().any(|name| {
@@ -25,27 +32,37 @@ pub(crate) fn requested(references: &[TableReference], catalog: &str) -> bool {
     })
 }
 
-pub(crate) fn prune(plan: LogicalPlan, state: Option<&SessionState>) -> Result<LogicalPlan> {
-    let Some(state) = state else { return Ok(plan) };
+pub(crate) fn prune(
+    plan: LogicalPlan,
+    discover: Option<(&SessionState, Option<&Arc<call::Listing>>)>,
+) -> Result<LogicalPlan> {
+    let Some((state, listing)) = discover else { return Ok(plan) };
     let catalogs = state.catalog_list();
-    Ok(plan.transform_up_with_subqueries(|plan| Ok(columns(plan, catalogs)))?.data)
+    Ok(plan.transform_up_with_subqueries(|plan| replace(plan, catalogs, listing))?.data)
 }
 
-fn columns(plan: LogicalPlan, catalogs: &Arc<dyn CatalogProviderList>) -> Transformed<LogicalPlan> {
-    if let LogicalPlan::TableScan(mut scan) = plan {
-        if scan.table_name.schema() == Some("information_schema")
-            && scan.table_name.table() == "columns"
-        {
-            let schema = scan.source.schema();
-            scan.source = datafusion::datasource::provider_as_source(Arc::new(Columns {
-                catalogs: Arc::clone(catalogs),
-                schema,
-            }));
-            return Transformed::yes(LogicalPlan::TableScan(scan));
-        }
-        return Transformed::no(LogicalPlan::TableScan(scan));
+fn replace(
+    plan: LogicalPlan,
+    catalogs: &Arc<dyn CatalogProviderList>,
+    listing: Option<&Arc<call::Listing>>,
+) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::TableScan(mut scan) = plan else { return Ok(Transformed::no(plan)) };
+    if scan.table_name.schema() != Some("information_schema") {
+        return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
     }
-    Transformed::no(plan)
+    let provider: Arc<dyn TableProvider> = match scan.table_name.table() {
+        "columns" => {
+            Arc::new(Columns { catalogs: Arc::clone(catalogs), schema: scan.source.schema() })
+        }
+        table @ ("routines" | "parameters") if let Some(listing) = listing => {
+            let inner = datafusion::datasource::source_as_provider(&scan.source)?;
+            let columns = if table == "routines" { ROUTINE_COLUMNS } else { PARAMETER_COLUMNS };
+            Arc::new(Routines { inner, listing: Arc::clone(listing), columns })
+        }
+        _ => return Ok(Transformed::no(LogicalPlan::TableScan(scan))),
+    };
+    scan.source = datafusion::datasource::provider_as_source(provider);
+    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
 }
 
 #[derive(Debug)]
@@ -68,15 +85,7 @@ impl TableProvider for Columns {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        let mut supported = Vec::with_capacity(filters.len());
-        for filter in filters {
-            supported.push(if name_filter(filter, session::STATEMENT) {
-                TableProviderFilterPushDown::Exact
-            } else {
-                TableProviderFilterPushDown::Unsupported
-            });
-        }
-        Ok(supported)
+        Ok(pushdown(filters, TABLE_COLUMNS, &TableProviderFilterPushDown::Exact))
     }
 
     async fn scan(
@@ -86,24 +95,26 @@ impl TableProvider for Columns {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let names = Schema::new(Vec::from(
-            ["table_catalog", "table_schema", "table_name"]
-                .map(|name| Field::new(name, DataType::Utf8, false)),
-        ));
-        let df_schema = DFSchema::try_from(names.clone())?;
-        let names = Arc::new(names);
-        let filters: Vec<_> = filters
-            .iter()
-            .map(|filter| state.create_physical_expr(filter.clone(), &df_schema))
-            .collect::<Result<_>>()?;
+        let (names, filters) = compile_filters(state, TABLE_COLUMNS, filters)?;
         let catalogs = MemoryCatalogProviderList::new();
         for name in self.catalogs.catalog_names() {
             let Some(catalog) = self.catalogs.catalog(&name) else { continue };
             let selected = MemoryCatalogProvider::new();
             for schema_name in catalog.schema_names() {
                 let Some(schema) = catalog.schema(&schema_name) else { continue };
-                let names_in_schema = schema.table_names();
-                let kept = kept_tables(&names, &name, &schema_name, names_in_schema, &filters)?;
+                let tables = schema.table_names();
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(StringArray::from_iter_values(core::iter::repeat_n(
+                        name.as_str(),
+                        tables.len(),
+                    ))),
+                    Arc::new(StringArray::from_iter_values(core::iter::repeat_n(
+                        schema_name.as_str(),
+                        tables.len(),
+                    ))),
+                    Arc::new(StringArray::from_iter_values(&tables)),
+                ];
+                let kept = kept_names(&names, columns, tables, &filters)?;
                 let matching = matching_tables(schema.as_ref(), kept).await?;
                 if !matching.table_names().is_empty() {
                     let _ = selected.register_schema(&schema_name, Arc::new(matching))?;
@@ -121,6 +132,93 @@ impl TableProvider for Columns {
     }
 }
 
+#[derive(Debug)]
+struct Routines {
+    inner: Arc<dyn TableProvider>,
+    listing: Arc<call::Listing>,
+    columns: &'static [&'static str],
+}
+
+#[tonic::async_trait]
+impl TableProvider for Routines {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        Ok(pushdown(filters, self.columns, &TableProviderFilterPushDown::Inexact))
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let inner = self.inner.scan(state, projection, &[], limit).await?;
+        let schema = inner.schema();
+        let (names, filters) = compile_filters(state, self.columns, filters)?;
+        let candidates = self.listing.names();
+        let values: ArrayRef =
+            Arc::new(StringArray::from_iter_values(candidates.iter().map(AsRef::as_ref)));
+        let columns = vec![values; self.columns.len()];
+        let kept = kept_names(&names, columns, candidates, &filters)?;
+        let stream: Arc<dyn PartitionStream> = Arc::new(RoutinesStream {
+            schema: Arc::clone(&schema),
+            inner,
+            listing: Arc::clone(&self.listing),
+            kept,
+        });
+        Ok(Arc::new(StreamingTableExec::try_new(schema, vec![stream], None, [], false, None)?))
+    }
+}
+
+#[derive(Debug)]
+struct RoutinesStream {
+    schema: SchemaRef,
+    inner: Arc<dyn ExecutionPlan>,
+    listing: Arc<call::Listing>,
+    kept: Vec<Arc<str>>,
+}
+
+impl PartitionStream for RoutinesStream {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let (inner, listing, kept) =
+            (Arc::clone(&self.inner), Arc::clone(&self.listing), self.kept.clone());
+        let stream = futures::stream::once(async move {
+            let mut scalar = ctx.scalar_functions().clone();
+            for name in kept {
+                let _ = scalar.insert(String::from(name.as_ref()), listing.describe(&name)?);
+            }
+            let scoped = Arc::new(TaskContext::new(
+                ctx.task_id(),
+                ctx.session_id(),
+                ctx.session_config().clone(),
+                scalar,
+                ctx.higher_order_functions().clone(),
+                ctx.aggregate_functions().clone(),
+                ctx.window_functions().clone(),
+                ctx.runtime_env(),
+            ));
+            inner.execute(0, scoped)
+        })
+        .try_flatten();
+        Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&self.schema), stream))
+    }
+}
+
 async fn matching_tables(
     source: &dyn datafusion::catalog::SchemaProvider,
     names: Vec<String>,
@@ -134,7 +232,39 @@ async fn matching_tables(
     Ok(matching)
 }
 
-fn name_filter(expr: &Expr, depth: Depth) -> bool {
+fn pushdown(
+    filters: &[&Expr],
+    columns: &[&str],
+    accepted: &TableProviderFilterPushDown,
+) -> Vec<TableProviderFilterPushDown> {
+    let mut supported = Vec::with_capacity(filters.len());
+    for filter in filters {
+        supported.push(if name_filter(filter, columns, session::STATEMENT) {
+            accepted.clone()
+        } else {
+            TableProviderFilterPushDown::Unsupported
+        });
+    }
+    supported
+}
+
+fn compile_filters(
+    state: &dyn Session,
+    columns: &[&str],
+    filters: &[Expr],
+) -> Result<(SchemaRef, Vec<Arc<dyn PhysicalExpr>>)> {
+    let fields: Vec<_> =
+        columns.iter().map(|name| Field::new(*name, DataType::Utf8, false)).collect();
+    let names = Schema::new(fields);
+    let df_schema = DFSchema::try_from(names.clone())?;
+    let mut compiled = Vec::with_capacity(filters.len());
+    for filter in filters {
+        compiled.push(state.create_physical_expr(filter.clone(), &df_schema)?);
+    }
+    Ok((Arc::new(names), compiled))
+}
+
+fn name_filter(expr: &Expr, columns: &[&str], depth: Depth) -> bool {
     let Some(below) = depth.descend() else { return false };
     #[expect(
         clippy::wildcard_enum_match_arm,
@@ -142,16 +272,17 @@ fn name_filter(expr: &Expr, depth: Depth) -> bool {
     )]
     match expr {
         Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
-            name_filter(&binary.left, below) && name_filter(&binary.right, below)
+            name_filter(&binary.left, columns, below) && name_filter(&binary.right, columns, below)
         }
-        Expr::Not(input) => name_filter(input, below),
+        Expr::Not(input) => name_filter(input, columns, below),
         Expr::BinaryExpr(binary) => {
-            let left_name = name(&binary.left) && literal(&binary.right);
-            let compares_names = left_name || (name(&binary.right) && literal(&binary.left));
+            let left_name = name(&binary.left, columns) && literal(&binary.right);
+            let compares_names =
+                left_name || (name(&binary.right, columns) && literal(&binary.left));
             matches!(binary.op, Operator::Eq | Operator::NotEq) && compares_names
         }
-        Expr::Like(like) => name(&like.expr) && literal(&like.pattern),
-        Expr::InList(list) => name(&list.expr) && list.list.iter().all(literal),
+        Expr::Like(like) => name(&like.expr, columns) && literal(&like.pattern),
+        Expr::InList(list) => name(&list.expr, columns) && list.list.iter().all(literal),
         _ => false,
     }
 }
@@ -160,29 +291,21 @@ fn literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(..))
 }
 
-fn name(expr: &Expr) -> bool {
-    matches!(expr, Expr::Column(column) if matches!(column.name.as_str(), "table_catalog" | "table_schema" | "table_name"))
+fn name(expr: &Expr, columns: &[&str]) -> bool {
+    matches!(expr, Expr::Column(column) if columns.contains(&column.name.as_str()))
 }
 
-fn kept_tables(
+fn kept_names<S>(
     schema: &SchemaRef,
-    catalog: &str,
-    namespace: &str,
-    tables: Vec<String>,
+    columns: Vec<ArrayRef>,
+    candidates: Vec<S>,
     filters: &[Arc<dyn PhysicalExpr>],
-) -> Result<Vec<String>> {
-    if filters.is_empty() || tables.is_empty() {
-        return Ok(tables);
+) -> Result<Vec<S>> {
+    if filters.is_empty() || candidates.is_empty() {
+        return Ok(candidates);
     }
-    let count = tables.len();
-    let batch = RecordBatch::try_new(
-        Arc::clone(schema),
-        vec![
-            Arc::new(StringArray::from_iter_values(core::iter::repeat_n(catalog, count))),
-            Arc::new(StringArray::from_iter_values(core::iter::repeat_n(namespace, count))),
-            Arc::new(StringArray::from_iter_values(&tables)),
-        ],
-    )?;
+    let count = candidates.len();
+    let batch = RecordBatch::try_new(Arc::clone(schema), columns)?;
     let mut kept = vec![true; count];
     for filter in filters {
         let matches = filter.evaluate(&batch)?.into_array(count)?;
@@ -192,7 +315,7 @@ fn kept_tables(
         }
     }
     // reason: one kept flag was recorded for each candidate.
-    Ok(tables
+    Ok(candidates
         .into_iter()
         .zip(kept)
         .filter_map(|(name, keep)| if keep { Some(name) } else { None })

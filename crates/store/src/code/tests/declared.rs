@@ -387,11 +387,15 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
         [(declared::Kind::Call, "Generated", "Nested"), (declared::Kind::Extension, "", "")]
     {
         let bound = view.declarations(kind, pallet, member, 8, &mut charge).unwrap();
-        let declared::Held::Typed { declared: Some((definition, _)), retained: _ } = &bound[0].1
+        let declared::Held::Typed { declared: Some((definition, hash)), retained } = &bound[0].1
         else {
             panic!("declared name")
         };
-        match definition.definition().as_ref() {
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].0, 0);
+        assert_eq!(*hash, BlakeTwo256::hash(first).0);
+        assert_eq!(retained.as_slice(), []);
+        match definition.as_ref() {
             declared::Definition::Call(wire) => {
                 assert_eq!(kind, declared::Kind::Call);
                 assert_eq!(wire.root.indices, [0, 2]);
@@ -403,38 +407,30 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
                     view.extensions(&core::ops::RangeInclusive::new(1, 0), &mut charge).unwrap(),
                     []
                 );
-                assert_eq!(view.extensions(&(8..=8), &mut charge).unwrap(), bound[..1]);
+                assert_eq!(view.extensions(&(8..=8), &mut charge).unwrap(), bound);
                 assert_eq!(view.extensions(&(8..=9), &mut charge).unwrap(), bound);
-                assert_eq!(view.extensions(&(9..=9), &mut charge).unwrap(), bound[1..]);
+                assert_eq!(view.extensions(&(9..=9), &mut charge).unwrap()[0].0, 8);
                 assert_eq!(wire.root.components[2], Tree::OuterCall);
                 assert_eq!(wire.root.versions, [(0, Vec::new())]);
             }
             _ => panic!("unexpected declaration"),
         }
-        assert_eq!(bound.len(), 2);
-        for ((state, held), (expected, bytes)) in bound.iter().zip([(0, first), (8, second)]) {
-            assert_eq!(*state, expected);
-            let declared::Held::Typed { declared: Some((resolved, hash)), retained } = held else {
-                panic!("selected runtime")
-            };
-            assert_eq!(*hash, BlakeTwo256::hash(bytes).0);
-            assert_eq!(retained.as_slice(), [], "state {state}");
-            assert!(Arc::ptr_eq(resolved.definition(), definition.definition()));
+        for (state, bytes) in [(0, first), (8, second)] {
             let meta = metadata(bytes);
             let schema = types(&meta);
+            let (_, outers) = view.outers_at(state, &[&Tree::OuterCall], &[], &mut charge).unwrap();
             assert_eq!(
-                resolved.outer(OuterEnum::Call).unwrap().as_ref(),
+                outers[0].as_deref().unwrap(),
                 &schema.outer_tree(schema.outer()[0].unwrap()).unwrap()
             );
-            assert!(resolved.outers()[1].is_none());
+            assert!(outers[1].is_none());
         }
-        let declared::Held::Typed { declared: Some((resolved, code)), retained: _ } = &bound[1].1
-        else {
-            unreachable!()
+        let (_, outers) = view.outers_at(8, &[&Tree::OuterCall], &[], &mut charge).unwrap();
+        let binding = shukuzo_core::decode::program::declared::Binding {
+            tree: &Tree::OuterCall,
+            definitions: &[],
+            outer: outers.each_ref().map(Option::as_ref),
         };
-        let spec = store.prepared(code).unwrap().unwrap().0.spec_version;
-        assert_eq!(spec, 2);
-        let binding = resolved.bind(&Tree::OuterCall, &[]).unwrap();
         // Generated.Nested(Generated.Changed(u64::MAX)) needs the second registry.
         let encoded = [vec![0, 2, 0, 1], u64::MAX.encode()].concat();
         let call =
@@ -859,11 +855,10 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
     let rows = read(10, &mut charge).unwrap();
     assert!(charge.bytes() > 0);
     assert_eq!(budget.remaining() + charge.bytes(), 1 << 20);
-    let declared::Held::Typed { declared: Some((definition, _)), retained: _ } = &rows[0].1 else {
+    let declared::Held::Typed { declared: Some((definition, hash)), retained } = &rows[0].1 else {
         panic!("declared storage")
     };
-    let declared::Definition::Storage { prefix: key, entry } = definition.definition().as_ref()
-    else {
+    let declared::Definition::Storage { prefix: key, entry } = definition.as_ref() else {
         panic!("storage")
     };
     assert_eq!(*key, prefix("Physical", "Records"));
@@ -877,21 +872,15 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
             ])),
         }
     );
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, 0);
+    assert_eq!(*hash, BlakeTwo256::hash(&codes[0]).0);
+    assert_eq!(retained.as_slice(), []);
     let view = store.read_view();
     let source = outcomes.event_source().unwrap();
-    let [first_hash, next_hash] = codes.each_ref().map(|bytes| BlakeTwo256::hash(bytes).0);
-    for ((state, held), (at, code, count)) in
-        rows.iter().zip([(0, first_hash, 1), (10, next_hash, 2)])
-    {
-        assert_eq!(*state, at);
-        let declared::Held::Typed { declared: Some((bound, hash)), retained } = held else {
-            panic!("storage")
-        };
-        assert_eq!(*hash, code);
-        assert_eq!(&view.storage_at(source, at + 1, &mut Charge::default()).unwrap(), bound);
-        assert_eq!(retained.as_slice(), [], "state {state}");
-        assert!(Arc::ptr_eq(definition.definition(), bound.definition()));
+    for (at, count) in [(0, 1), (10, 2)] {
+        let bound = view.storage_at(source, at + 1, &mut Charge::default()).unwrap();
+        assert_eq!(bound.definition(), definition);
         assert!(bound.outers()[0].is_none());
         assert_eq!(
             bound.outer(OuterEnum::Event).unwrap().pallets().unwrap().choices().len(),
@@ -899,8 +888,7 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
         );
     }
     let mut earlier = budget.charge(0).unwrap();
-    assert_eq!(read(0, &mut earlier).unwrap(), rows[..1]);
-    assert!(earlier.bytes() < charge.bytes());
+    assert_eq!(read(0, &mut earlier).unwrap(), rows);
     drop(earlier);
 
     let held = charge.bytes();
@@ -1008,8 +996,7 @@ fn admission_and_the_reader_have_the_same_nesting_boundary() {
             else {
                 panic!("{name}")
             };
-            let declared::Definition::Storage { entry, prefix: _ } = bound.definition().as_ref()
-            else {
+            let declared::Definition::Storage { entry, prefix: _ } = bound.as_ref() else {
                 panic!("{name}")
             };
             assert_eq!(entry.root.value, schema.tree(id).unwrap().root);
@@ -1234,9 +1221,7 @@ fn an_index_keeps_every_declaration_at_its_path_and_only_reversible_sources() {
     let declared::Held::Typed { declared: Some((bound, _)), retained: _ } = &rows[1].1 else {
         panic!("index")
     };
-    let declared::Definition::Index(domain) = bound.definition().as_ref() else {
-        panic!("index domain")
-    };
+    let declared::Definition::Index(domain) = bound.as_ref() else { panic!("index domain") };
     let mut expected = ["First", "Second"].map(|name| declared::StorageName {
         pallet: String::from("Generated"),
         name: String::from(name),
@@ -1336,31 +1321,27 @@ fn selected_methods_constants_and_errors_keep_their_complete_declarations() {
     };
     let number = Tree::Primitive(TypeDefPrimitive::U32);
     let api = read(declared::Kind::Api, "Demo", "read");
-    let view = read(declared::Kind::View, "Demo", "read");
-    let declared::Definition::Api(method) = api.definition().as_ref() else { panic!("API") };
-    let declared::Definition::View(function) = view.definition().as_ref() else { panic!("view") };
+    let view_fn = read(declared::Kind::View, "Demo", "read");
+    let declared::Definition::Api(method) = api.as_ref() else { panic!("API") };
+    let declared::Definition::View(function) = view_fn.as_ref() else { panic!("view") };
     assert_eq!(method.root.inputs, [("request".into(), Tree::OuterCall)]);
     assert_eq!(method.root.output, number);
     assert_eq!(method.root.docs, ["Result"]);
     assert_eq!(function.root.0, method.root);
     assert_eq!(function.root.1, [37; 32]);
-    let _ = api.outer(OuterEnum::Call).unwrap();
-    assert_eq!(view.outers(), api.outers());
+    let (_, outers) = view.outers_at(0, &[&Tree::OuterCall], &[], &mut Charge::default()).unwrap();
+    assert!(outers[0].is_some());
     let constant = read(declared::Kind::Constant, "Demo", "Limit");
-    let declared::Definition::Constant(value) = constant.definition().as_ref() else {
-        panic!("constant")
-    };
+    let declared::Definition::Constant(value) = constant.as_ref() else { panic!("constant") };
     assert_eq!(value.root.ty, number);
     assert_eq!(value.root.value, 31_u32.encode());
     assert_eq!(value.root.docs, ["Ceiling"]);
     let error = read(declared::Kind::Error, "Demo", "Changed");
-    let declared::Definition::Error(arm) = error.definition().as_ref() else { panic!("error") };
+    let declared::Definition::Error(arm) = error.as_ref() else { panic!("error") };
     assert_eq!(arm.root.indices, [13, 1]);
     assert_eq!(arm.root.fields, [(None, number)]);
     let envelope = read(declared::Kind::Extension, "", "");
-    let declared::Definition::Extension(wire) = envelope.definition().as_ref() else {
-        panic!("envelope")
-    };
+    let declared::Definition::Extension(wire) = envelope.as_ref() else { panic!("envelope") };
     assert!(wire.root.general);
     assert_eq!(wire.root.versions, [(0, Vec::new()), (7, Vec::new())]);
 }
@@ -1411,36 +1392,37 @@ fn admission_keeps_ambiguous_names_as_unread() {
         bound
     };
     let good = read(declared::Kind::Event, "Changed");
-    let declared::Definition::Event(wire) = good.definition().as_ref() else { panic!("event") };
+    let declared::Definition::Event(wire) = good.as_ref() else { panic!("event") };
     assert_eq!(wire.root.indices, [0, 1]);
     assert_eq!(wire.root.fields, [(None, Tree::Primitive(TypeDefPrimitive::U32))]);
     let storage = read(declared::Kind::Storage, "Records");
-    assert!(
-        matches!(storage.definition().as_ref(), declared::Definition::Storage { prefix: key, entry: _ }
-        if *key == prefix("Physical", "Records"))
-    );
+    let declared::Definition::Storage { prefix: key, entry } = storage.as_ref() else {
+        panic!("storage")
+    };
+    assert_eq!(*key, prefix("Physical", "Records"));
     let failed = store
         .read_view()
         .declarations(declared::Kind::OuterEvent, "", "", 0, &mut Charge::default())
         .unwrap();
     let [(0, declared::Held::Unread(reason))] = failed.as_slice() else { panic!("{failed:?}") };
     assert!(reason.to_string().contains("repeats a field name"), "{reason}");
+    assert_eq!(
+        store
+            .read_view()
+            .outers_at(0, &[&wire.root.fields[0].1], &wire.definitions, &mut Charge::default())
+            .unwrap()
+            .1,
+        [None, None]
+    );
     assert!(matches!(
-        good.outer(OuterEnum::Event),
-        Err(StoreError::InvalidValue(shukuzo_core::decode::DecodeError::MissingDeclaration {
-            path: _
-        }))
+        store.read_view().outers_at(
+            0,
+            &[&entry.root.value],
+            &entry.definitions,
+            &mut Charge::default(),
+        ),
+        Err(StoreError::UnreadDeclaration(cause)) if cause.as_ref() == reason.as_ref()
     ));
-    assert!(matches!(storage.outer(OuterEnum::Event),
-        Err(StoreError::UnreadDeclaration(cause)) if cause.as_ref() == reason.as_ref()));
-    for bound in [&good, &storage] {
-        assert!(matches!(
-            bound.outer(OuterEnum::Call),
-            Err(StoreError::InvalidValue(shukuzo_core::decode::DecodeError::MissingDeclaration {
-                path: _
-            }))
-        ));
-    }
 }
 
 fn selected_metadata(store: &Store, block: u32) -> Result<(), StoreError> {
@@ -1451,7 +1433,7 @@ fn selected_metadata(store: &Store, block: u32) -> Result<(), StoreError> {
 #[test]
 fn missing_metadata_keeps_the_missing_source_state() {
     let (_directory, store, _) = tests::coded(Input::kept(8), |_| 0, &[], |_| None, 12, None, 1024);
-    assert!(matches!(selected_metadata(&store, 8), Err(StoreError::MissingCode { block: 7 })));
+    assert!(matches!(selected_metadata(&store, 8), Err(StoreError::MissingHistory { block: 8 })));
     selected_metadata(&store, 9).unwrap();
 }
 
@@ -1588,4 +1570,53 @@ fn listing_separates_execution_from_post_state_at_an_upgrade() {
     assert!(history["Generated"].contains("Removed"));
     assert_eq!(rows(&store), before);
     assert_eq!(revision(&store), initial);
+}
+
+#[test]
+fn recorded_initial_missing_is_kept_and_coded_starts_write_none() {
+    for first in [0, 8] {
+        let (_directory, store, [code, _]) =
+            tests::coded(Input::kept(first), |_| 0, &[], |_| None, 12, None, 1024);
+        let selections: Vec<_> = rows(&store)
+            .into_iter()
+            .filter(|((kind, pallet, member, _), _)| {
+                *kind == 0 && pallet.is_empty() && member.is_empty()
+            })
+            .collect();
+        assert_eq!(selections, [selected(first, &code)]);
+        let mut visited = Vec::new();
+        let read = store.core().db.begin_read().unwrap();
+        declared::reader::visit(&read, &(0..=12), 12, |range, runtime| {
+            visited.push((range, runtime));
+            Ok(true)
+        })
+        .unwrap();
+        let start = if first == 0 { 0 } else { first + 1 };
+        assert_eq!(visited, [(start..=12, Runtime::Read(BlakeTwo256::hash(&code).0))]);
+    }
+    let (_directory, store, _) = tests::coded(Input::kept(0), |_| 0, &[], |_| None, 4, None, 1024);
+    let write = store.core().db.begin_write().unwrap();
+    {
+        let mut identities = write.open_table(crate::code::history::IDENTITIES).unwrap();
+        identities.retain(|_, _| false).unwrap();
+        crate::code::history::record::<crate::code::history::CodeHash>(&mut identities, 0, None)
+            .unwrap();
+    }
+    declared::fold(&write, &store).unwrap();
+    store.commit_flushed(write, store.core().facts()).unwrap();
+    let selections: Vec<_> = rows(&store)
+        .into_iter()
+        .filter(|((kind, pallet, member, _), _)| {
+            *kind == 0 && pallet.is_empty() && member.is_empty()
+        })
+        .collect();
+    assert_eq!(selections, [((0, String::new(), String::new(), 0), Runtime::Missing.encode())]);
+    let mut visited = Vec::new();
+    let read = store.core().db.begin_read().unwrap();
+    declared::reader::visit(&read, &(0..=4), 4, |range, runtime| {
+        visited.push((range, runtime));
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(visited, [(0..=4, Runtime::Missing)]);
 }

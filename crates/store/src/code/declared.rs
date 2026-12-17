@@ -146,8 +146,8 @@ impl Kind {
 pub enum Held {
     /// The runtimes from this state on answer for their metadata.
     Typed {
-        /// The complete declaration and the code whose facts type this row.
-        declared: Option<(Resolved, [u8; code::HASH_BYTES])>,
+        /// The name's own declaration and the code whose facts type this row.
+        declared: Option<(Arc<Definition>, [u8; code::HASH_BYTES])>,
         /// The earlier prefixes of the name that no runtime has declared since, ascending:
         /// their rows read as removed.
         retained: Vec<Retained>,
@@ -405,7 +405,8 @@ impl History {
             distinct(steps, &None);
         }
         self.names.retain(|_, steps| !steps.is_empty());
-        distinct(&mut self.selected, &Runtime::Missing);
+        let mut last = None;
+        self.selected.retain(|_, step| last.replace(step.clone()).as_ref() != Some(step));
     }
 
     /// Keeps the first known state after the insertion as a boundary even for names whose
@@ -724,27 +725,39 @@ pub fn executed_codes(
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<Vec<Execution>, StoreError> {
     let mut runs = Vec::<Execution>::new();
+    if blocks.is_empty() {
+        return Ok(runs);
+    }
     charge.reserve(&mut runs, capture.sources().len())?;
+    let mut expected = *blocks.start();
     for run in code::typing(capture.sources(), blocks) {
         let block = *run.blocks.start();
+        if block > expected {
+            return Err(StoreError::MissingHistory { block: expected });
+        }
         let source = run.value.ok_or(StoreError::MissingCode { block })?;
         let hash = if source.replacement_possible() {
             let table = view.committed().read.open_table(DECLARATIONS)?;
             let (_, runtime) = selections(&table, 0..=source.state)?
                 .next_back()
                 .transpose()?
-                .ok_or(StoreError::MissingCode { block })?;
-            runtime.code().ok_or(StoreError::MissingCode { block })?
+                .ok_or(StoreError::MissingRecord)?;
+            runtime.code().ok_or(StoreError::RecordMismatch)?
         } else {
             source.stored_hash().0
         };
+        let end = *run.blocks.end();
         if let Some(last) = runs.last_mut()
             && last.hash == hash
         {
-            last.blocks = *last.blocks.start()..=*run.blocks.end();
+            last.blocks = *last.blocks.start()..=end;
         } else {
             runs.push(Execution { blocks: run.blocks, hash });
         }
+        if end == *blocks.end() {
+            return Ok(runs);
+        }
+        expected = end + 1;
     }
-    Ok(runs)
+    Err(StoreError::MissingHistory { block: expected })
 }

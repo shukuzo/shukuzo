@@ -18,8 +18,10 @@ fn a_store_refusal_reads_in_the_stores_words() {
     }));
     assert_eq!(
         error::wording(&refused).to_string(),
-        "blocks timestamp: no history is kept at block 1; `shukuzo status` names the history this store keeps"
+        "blocks timestamp: no history is kept at block 1"
     );
+    let damaged = error::external("declarations")(StoreError::RecordMismatch);
+    assert_eq!(error::wording(&damaged).to_string(), "declarations: database records disagree");
 }
 
 #[test]
@@ -163,7 +165,7 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
             Ok(missing.clone()),
             Some(10),
             "events('5F\u{2026}')",
-            "events('5F\u{2026}') over blocks 4 to 9: the runtime of these blocks (spec 7) declares no sp_core::crypto::AccountId32, so no account appears in them. Start at block 10, where its runtime declares one.",
+            "events('5F\u{2026}') over blocks 4 to 9: the runtime of these blocks (spec 7) declares no sp_core::crypto::AccountId32, so no account appears in them. The next runtime declaring one starts at block 10.",
         ),
         (
             Rule::Account,
@@ -177,42 +179,42 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
             Ok(events.clone()),
             Some(10),
             "events",
-            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares no storage entry whose value is a list of records holding its event type. Read blocks from 10 on.",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares no storage entry whose value is a list of records holding its event type. The next readable runtime starts at block 10.",
         ),
         (
             Rule::Events,
             Ok(entries.clone()),
             Some(10),
             "events",
-            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 storage entries holding its event records, System.Events and Foo.Events. Read them as the tables System.Events and Foo.Events.",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 storage entries holding its event records, System.Events and Foo.Events.",
         ),
         (
             Rule::Events,
             Ok(missing.clone()),
             Some(10),
             "events",
-            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares no type wrapping every pallet's events. Read blocks from 10 on.",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares no type wrapping every pallet's events. The next readable runtime starts at block 10.",
         ),
         (
             Rule::Events,
             Ok(several.clone()),
             Some(10),
             "events",
-            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 types wrapping every pallet's events. Read blocks from 10 on.",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 types wrapping every pallet's events. The next readable runtime starts at block 10.",
         ),
         (
             Rule::Call,
             Ok(missing.clone()),
             Some(10),
             "extrinsics",
-            "extrinsics over blocks 4 to 9: the runtime of these blocks (spec 7) declares no type wrapping every pallet's calls. Read blocks from 10 on.",
+            "extrinsics over blocks 4 to 9: the runtime of these blocks (spec 7) declares no type wrapping every pallet's calls. The next readable runtime starts at block 10.",
         ),
         (
             Rule::Call,
             Ok(several.clone()),
             Some(10),
             "extrinsics",
-            "extrinsics over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 types wrapping every pallet's calls. Read blocks from 10 on.",
+            "extrinsics over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 types wrapping every pallet's calls. The next readable runtime starts at block 10.",
         ),
         (
             Rule::Events,
@@ -226,7 +228,7 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
             Err(Unread::Version(13)),
             Some(10),
             "events",
-            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares metadata this node does not read (metadata version 13). Read blocks from 10 on.",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares metadata this node does not read (metadata version 13). The next readable runtime starts at block 10.",
         ),
     ] {
         let run = Run { blocks: 4..=9, spec: 7, resolution };

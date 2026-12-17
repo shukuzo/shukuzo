@@ -8,7 +8,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::Declaration;
 use shukuzo_core::schema::declaration::Tree;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
+use shukuzo_store::code::declared::{Definition, Held, Kind};
 use shukuzo_test_utils::vectors;
 use sp_runtime::OpaqueExtrinsic;
 use sp_storage::well_known_keys;
@@ -62,32 +62,45 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         let view = store.read_view();
         let mut charge = Charge::default();
         let (state_at, _) = shukuzo_store::code::state(4094);
-        let event_resolved = match view
+        let event_def = match view
             .declarations(Kind::Storage, "System", "Events", state_at, &mut charge)
             .unwrap()
             .pop()
             .unwrap()
             .1
         {
-            Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
+            Held::Typed { declared: Some((definition, _)), retained: _ } => definition,
             other => panic!("unexpected System.Events declaration: {other:?}"),
         };
+        let Definition::Storage { entry: event_storage, prefix: _ } = event_def.as_ref() else {
+            panic!("storage definition")
+        };
+        let (_, event_outers) = view
+            .outers_at(
+                state_at,
+                &[&event_storage.root.value],
+                &event_storage.definitions,
+                &mut charge,
+            )
+            .unwrap();
         let event_decl = Declaration::bound(
             "value",
-            &event_resolved
-                .bind(&event_resolved.storage().root.value, &event_resolved.storage().definitions)
-                .unwrap(),
+            &shukuzo_core::decode::program::declared::Binding {
+                tree: &event_storage.root.value,
+                definitions: &event_storage.definitions,
+                outer: event_outers.each_ref().map(Option::as_ref),
+            },
             &mut charge,
         )
         .unwrap();
-        let ext_resolved = match view
+        let ext_def = match view
             .declarations(Kind::Extension, "", "", state_at, &mut charge)
             .unwrap()
             .pop()
             .unwrap()
             .1
         {
-            Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
+            Held::Typed { declared: Some((definition, _)), retained: _ } => definition,
             other => panic!("unexpected Extension declaration: {other:?}"),
         };
 
@@ -127,24 +140,30 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         )
         .await;
         assert_eq!(items.num_rows(), body.len(), "{number} body");
-        check_extrinsics(&ext_resolved, &items, &body, native, ss58, &mut charge);
+        check_extrinsics((&view, state_at), &ext_def, &items, &body, native, ss58, &mut charge);
     }
 }
 
 fn check_extrinsics(
-    resolved: &Resolved,
+    (view, state_at): (&shukuzo_store::ReadView, u32),
+    definition: &Definition,
     batch: &arrow::array::RecordBatch,
     body: &[Vec<u8>],
     native: &frame_metadata::v16::RuntimeMetadataV16,
     ss58: Option<shukuzo_core::ss58::Format>,
     charge: &mut Charge,
 ) {
-    let Definition::Extension(envelope) = resolved.definition().as_ref() else {
-        panic!("extension definition")
-    };
+    let Definition::Extension(envelope) = definition else { panic!("extension definition") };
+    let (_, addr_outers) = view
+        .outers_at(state_at, &[&envelope.root.components[0]], &envelope.definitions, charge)
+        .unwrap();
     let address_decl = Declaration::bound(
         "address",
-        &resolved.bind(&envelope.root.components[0], &envelope.definitions).unwrap(),
+        &shukuzo_core::decode::program::declared::Binding {
+            tree: &envelope.root.components[0],
+            definitions: &envelope.definitions,
+            outer: addr_outers.each_ref().map(Option::as_ref),
+        },
         charge,
     )
     .unwrap();
@@ -156,9 +175,15 @@ fn check_extrinsics(
             let record = Tree::Record(
                 fields.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
             );
+            let (_, ext_outers) =
+                view.outers_at(state_at, &[&record], &envelope.definitions, charge).unwrap();
             let decl = Declaration::bound(
                 &version.to_string(),
-                &resolved.bind(&record, &envelope.definitions).unwrap(),
+                &shukuzo_core::decode::program::declared::Binding {
+                    tree: &record,
+                    definitions: &envelope.definitions,
+                    outer: ext_outers.each_ref().map(Option::as_ref),
+                },
                 charge,
             )
             .unwrap();

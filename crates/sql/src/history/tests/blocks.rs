@@ -531,7 +531,7 @@ async fn preserve_closed_bodies() {
                 .await;
         assert_eq!(
             crate::error::wording(&error).to_string(),
-            "blocks: this node keeps blocks 4092 to 4095. Bound block at or after 4092."
+            "blocks: this node keeps blocks 4092 to 4095."
         );
     }
 }
@@ -711,7 +711,10 @@ async fn block_timestamps_follow_slots_across_closing() {
     }
     assert!(stream.try_next().await.unwrap().is_none());
     let error = store.read_view().clock().unwrap().require(&(4095..=4096)).unwrap_err();
-    assert!(matches!(error, shukuzo_store::StoreError::MissingCode { block: 4096 }), "{error:?}");
+    assert!(
+        matches!(error, shukuzo_store::StoreError::MissingHistory { block: 4096 }),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -1041,8 +1044,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     let text = crate::wording(&error).to_string();
     assert!(
         text.contains("runtime from block 4093")
-            && text.contains("WHERE block >= 4093")
-            && text.contains("without timestamp"),
+            && text.contains("headers whose time it cannot state"),
         "{text}"
     );
     let latest =
@@ -1084,7 +1086,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     let error = tests::first_error(&session, body_sql).await;
     assert_eq!(
         crate::error::wording(&error).to_string(),
-        "extrinsics: no history is kept at block 4095; `shukuzo status` names the history this store keeps"
+        "extrinsics: no history is kept at block 4095"
     );
     let sql = "SELECT block, hash FROM blocks WHERE block=4095 UNION ALL SELECT block, hash FROM blocks WHERE block=4095";
     let (logical, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
@@ -1708,12 +1710,9 @@ async fn temporal_version_keeps_the_slot_prefix_after_reopen() {
         ("'1970-01-01T00:00:00.040000001Z'", "1970-01-01T00:00:00.040Z (block 2)"),
         (
             "'1970-01-01T00:00:00.020'",
-            "TIMESTAMP AS OF '1970-01-01T00:00:00.020': not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z').",
+            "TIMESTAMP AS OF '1970-01-01T00:00:00.020': not a timestamp, date, or time with its offset.",
         ),
-        (
-            "now()",
-            "TIMESTAMP AS OF now(): not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z').",
-        ),
+        ("now()", "TIMESTAMP AS OF now(): not a timestamp, date, or time with its offset."),
     ] {
         let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
         let error = session.prepare(&query, Vec::new(), false).await.err().unwrap();
@@ -1809,10 +1808,7 @@ async fn temporal_block_coverage_follows_the_authored_number() {
         assert_eq!(tests::rows(&mut session, &sql).await.num_rows(), 0);
         let error = tests::first_error(&session, &format!("SELECT count(*) FROM {name}")).await;
         let wording = crate::error::wording(&error);
-        assert_eq!(
-            wording.to_string(),
-            format!("{name}: this node keeps blocks 4092 to 4095. Bound block at or after 4092.")
-        );
+        assert_eq!(wording.to_string(), format!("{name}: this node keeps blocks 4092 to 4095."));
         assert_eq!(tonic::Status::from(wording).code(), tonic::Code::NotFound);
     }
     let rows = tests::rows(
@@ -1858,7 +1854,7 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
         tests::rows(&mut session, "SELECT value FROM Timestamp.Now VERSION AS OF 4094").await;
     assert_eq!(at, version);
     let span = "this node keeps blocks from 1970-01-01T01:08:13Z (block 4093) to 1970-01-01T01:08:15Z (block 4095).";
-    let remedy = "this node holds the runtime from block 4093. Blocks 1..=4092 are headers whose time it cannot state. Write WHERE block >= 4093, or select the columns without timestamp.";
+    let remedy = "this node holds the runtime from block 4093. Blocks 1..=4092 are headers whose time it cannot state.";
     for (source, condition, clause, written, reason) in [
         (
             "blocks",
@@ -1949,7 +1945,7 @@ async fn suffix_stream_refuses_at_gap() {
     assert_eq!(blocks, [4095, 4094]);
     assert_eq!(
         crate::error::wording(&error).to_string(),
-        "extrinsics: no history is kept at block 4092; `shukuzo status` names the history this store keeps"
+        "extrinsics: no history is kept at block 4092"
     );
 }
 

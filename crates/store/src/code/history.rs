@@ -317,7 +317,7 @@ pub(crate) fn prepare(
             let bytes = match &content {
                 Some(Content::Code(code)) => code.blob(),
                 Some(Content::Blob(blob)) => blob.bytes(),
-                None => return Err(StoreError::MissingCode { block: number }),
+                None => return Err(StoreError::RecordMismatch),
             };
             store.runtimes().prepare(&identity, bytes, pages)
         })
@@ -381,15 +381,13 @@ fn resolve_in(
         };
         let held = matches!((start, head), (Some(from), Some(to)) if from <= number && number <= to)
             || available.iter().any(|held| held.contains(&number));
-        let hash = if held {
-            let Some(latest) = identities.iter().take_while(|(at, _)| *at <= number).last() else {
-                return Err(StoreError::MissingRecord);
-            };
-            latest.1
-        } else {
-            None
+        if !held {
+            continue;
+        }
+        let Some(latest) = identities.iter().take_while(|(at, _)| *at <= number).last() else {
+            return Err(StoreError::MissingRecord);
         };
-        extend(store, &mut result, &mut charge, number..=end, hash.as_ref())?;
+        extend(store, &mut result, &mut charge, number..=end, latest.1.as_ref())?;
     }
     Ok((result, charge))
 }
@@ -404,6 +402,7 @@ fn extend(
     hash: Option<&H256>,
 ) -> Result<(), StoreError> {
     if let Some(Resolved { range, hash: previous }) = result.last_mut()
+        && range.end().checked_add(1) == Some(*span.start())
         && previous.as_ref() == hash
         && !store.chain().substitutes().values().any(|(at, _)| at == span.start())
     {
@@ -474,22 +473,17 @@ fn holds_header(
 }
 
 /// The code bytes at one captured state if its authenticated identity matches `hash`.
-fn blob(
-    store: &Store,
-    point: u32,
-    hash: &H256,
-    budget: Option<&Arc<Budget>>,
-) -> Result<Option<Content>, StoreError> {
+fn blob(store: &Store, point: u32, hash: &H256) -> Result<Content, StoreError> {
     let current = store.core().published.load_full();
     let resolved = {
-        let (mut resolved, _resolved) = resolve_in(store, &current, point..=point, budget)?;
-        resolved.pop().and_then(|run| run.hash)
+        let (mut resolved, _resolved) = resolve_in(store, &current, point..=point, None)?;
+        resolved.pop().ok_or(StoreError::MissingHistory { block: point })?
     };
-    if resolved.as_ref() != Some(hash) {
-        return Ok(None);
+    if resolved.hash.as_ref() != Some(hash) {
+        return Err(StoreError::RecordMismatch);
     }
-    let publication = crate::state::kept::Publication::new(store.core(), current).charged(budget);
-    read(&publication, store.runtimes(), point, hash, budget)
+    let publication = crate::state::kept::Publication::new(store.core(), current);
+    read(&publication, store.runtimes(), point, hash, None)?.ok_or(StoreError::RecordMismatch)
 }
 
 /// A runtime named by authenticated code history or the chain input, without hashing bytes.
@@ -523,9 +517,7 @@ pub(crate) fn runtime(
         None => head,
     };
     let _lease_guard = store.core().lease(point);
-    let Some(content) = blob(store, point, &H256::from(*hash), None)? else {
-        return Err(StoreError::MissingCode { block: point });
-    };
+    let content = blob(store, point, &H256::from(*hash))?;
     match content {
         Content::Code(code) => Ok(store.runtimes().attach(&code)),
         Content::Blob(blob) => store.runtimes().code_with(hash, || Ok(blob.bytes()), || Ok(facts)),
@@ -542,9 +534,13 @@ pub(crate) fn before_ethereum(
     if published.published.complete.is_none_or(|first| *parents.start() < first) {
         return Ok(false);
     }
-    let (resolved, _charge_guard) = resolve_in(store, published, parents, None)?;
+    let (resolved, _charge_guard) = resolve_in(store, published, parents.clone(), None)?;
     let publication = crate::state::kept::Publication::new(store.core(), Arc::clone(published));
+    let mut expected = Some(*parents.start());
     for Resolved { range, hash } in resolved {
+        if expected != Some(*range.start()) {
+            return Ok(false);
+        }
         let Some(hash) = hash else { return Ok(false) };
         let Some(content) = read(&publication, store.runtimes(), *range.start(), &hash, None)?
         else {
@@ -564,8 +560,9 @@ pub(crate) fn before_ethereum(
         if !code::before_ethereum(store.chain(), store.runtimes(), *range.start(), runtime) {
             return Ok(false);
         }
+        expected = range.end().checked_add(1);
     }
-    Ok(true)
+    Ok(expected == parents.end().checked_add(1))
 }
 
 /// Kept `:code` bytes with the charge their allocation follows for as long as they live.

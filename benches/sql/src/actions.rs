@@ -141,14 +141,14 @@ pub(crate) fn run() {
         Criteria::default(),
         |request| calls.server.list_flights(request),
         Code::Unimplemented,
-        || Status::unimplemented("use Flight SQL discovery commands"),
+        || Status::unimplemented("This node does not implement ListFlights."),
     );
     calls.refusal(
         "query polling",
         FlightDescriptor::new_cmd(Vec::new()),
         |request| calls.server.poll_flight_info(request),
         Code::Unimplemented,
-        || Status::unimplemented("use GetFlightInfo followed by DoGet"),
+        || Status::unimplemented("This node does not implement PollFlightInfo."),
     );
     calls.refusal(
         "path descriptor",

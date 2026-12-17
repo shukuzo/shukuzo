@@ -118,29 +118,32 @@ impl DeclaredStorage {
             .chain()
             .ss58_format()
             .and_then(|format| shukuzo_core::ss58::Format::bind(u16::from(format)));
-        let rows = store
-            .read_view()
-            .declarations(
-                declared::Kind::Storage,
-                pallet,
-                name,
-                shukuzo_store::code::state(block).0,
-                &mut charge,
-            )
-            .unwrap();
-        let Some((_, Held::Typed { declared: Some((resolved, _)), retained: _ })) = rows.last()
+        let view = store.read_view();
+        let state = shukuzo_store::code::state(block).0;
+        let rows =
+            view.declarations(declared::Kind::Storage, pallet, name, state, &mut charge).unwrap();
+        let Some((_, Held::Typed { declared: Some((definition, _)), retained: _ })) = rows.last()
         else {
             panic!("expected typed storage declaration for {pallet}.{name} at {block}");
         };
-        let storage = resolved.storage();
+        let declared::Definition::Storage { entry: storage, prefix: _ } = definition.as_ref()
+        else {
+            panic!("expected storage entry for {pallet}.{name}");
+        };
         let mut fields = Vec::new();
         let mut keys = Vec::new();
         for (position, hasher) in storage.root.hashers.iter().enumerate() {
             let key_name = format!("key_{position}");
             let (hash_len, reversible) = hasher_shape(hasher);
             if reversible {
-                let binding =
-                    resolved.bind(&storage.root.keys[position], &storage.definitions).unwrap();
+                let key_tree = &storage.root.keys[position];
+                let (_, outers) =
+                    view.outers_at(state, &[key_tree], &storage.definitions, &mut charge).unwrap();
+                let binding = shukuzo_core::decode::program::declared::Binding {
+                    tree: key_tree,
+                    definitions: &storage.definitions,
+                    outer: outers.each_ref().map(Option::as_ref),
+                };
                 let decl = Declaration::bound(&key_name, &binding, &mut charge).unwrap();
                 let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
                 let program =
@@ -159,7 +162,14 @@ impl DeclaredStorage {
         }
         fields.push(Field::new("block", DataType::UInt32, false));
         fields.push(Field::new("hashed", DataType::Boolean, true));
-        let binding = resolved.bind(&storage.root.value, &storage.definitions).unwrap();
+        let (_, outers) = view
+            .outers_at(state, &[&storage.root.value], &storage.definitions, &mut charge)
+            .unwrap();
+        let binding = shukuzo_core::decode::program::declared::Binding {
+            tree: &storage.root.value,
+            definitions: &storage.definitions,
+            outer: outers.each_ref().map(Option::as_ref),
+        };
         let decl = Declaration::bound("value", &binding, &mut charge).unwrap();
         let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
         let value =

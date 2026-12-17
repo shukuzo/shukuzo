@@ -507,7 +507,7 @@ impl Row<'_> {
         view: &ReadView,
         charge: &mut Charge,
     ) -> Result<String> {
-        let (selection, _owner) = Shape::bound_reserved("value", binding, charge)
+        let (selection, _owner) = Shape::bound_reserved("value", binding.tree, charge)
             .and_then(|shape| shape.finish(FieldMode::Public))
             .map_err(error::external("metadata"))?;
         let format = ss58::format(view.store().chain().ss58_format());

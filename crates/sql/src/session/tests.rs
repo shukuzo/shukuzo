@@ -469,10 +469,7 @@ fn statement_bytes_are_bounded_before_tokenizing() {
         assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "length {}", sql.len());
         assert_eq!(
             refused.message(),
-            format!(
-                "the statement is {} bytes; a statement has at most {limit}. Pass long values as parameters.",
-                sql.len()
-            )
+            format!("the statement is {} bytes; a statement has at most {limit}.", sql.len())
         );
     }
 }

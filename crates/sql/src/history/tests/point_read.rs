@@ -137,8 +137,7 @@ async fn a_window_checks_the_write_range_before_looking_up_a_key() {
         assert!(
             text.contains("runtime from block 4093")
                 && text.contains("4092..=4092")
-                && text.contains("WHERE block >= 4093")
-                && text.contains("without timestamp"),
+                && text.contains("headers whose time it cannot state"),
             "{sql}: {text}"
         );
     }
@@ -575,8 +574,8 @@ async fn version_predicates_preserve_canonical_key_domains() {
             file_bytes(directory.path(), &store, Entry::Main(Entry::of(&prefix).into_owned()))
         });
         let mut charge = shukuzo_core::memory::Charge::default();
-        let rows = store
-            .read_view()
+        let view = store.read_view();
+        let rows = view
             .declarations(
                 shukuzo_store::code::declared::Kind::Storage,
                 "Measure",
@@ -586,14 +585,25 @@ async fn version_predicates_preserve_canonical_key_domains() {
             )
             .unwrap();
         let shukuzo_store::code::declared::Held::Typed {
-            declared: Some((resolved, _)),
+            declared: Some((definition, _)),
             retained: _,
         } = &rows.last().unwrap().1
         else {
             panic!("declared storage");
         };
-        let storage = resolved.storage();
-        let binding = resolved.bind(&storage.root.keys[0], &storage.definitions).unwrap();
+        let shukuzo_store::code::declared::Definition::Storage { entry: storage, prefix: _ } =
+            definition.as_ref()
+        else {
+            panic!("storage entry");
+        };
+        let (_, outers) = view
+            .outers_at(4095, &[&storage.root.keys[0]], &storage.definitions, &mut charge)
+            .unwrap();
+        let binding = shukuzo_core::decode::program::declared::Binding {
+            tree: &storage.root.keys[0],
+            definitions: &storage.definitions,
+            outer: outers.each_ref().map(Option::as_ref),
+        };
         let declaration =
             shukuzo_core::schema::alignment::Declaration::bound("key_0", &binding, &mut charge)
                 .unwrap();

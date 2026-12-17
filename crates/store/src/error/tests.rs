@@ -37,7 +37,7 @@ fn messages_name_the_payload_and_not_the_cause() {
     }
     assert_eq!(
         StoreError::MissingHistory { block: 7 }.to_string(),
-        "no history is kept at block 7; `shukuzo status` names the history this store keeps"
+        "no history is kept at block 7"
     );
     assert_eq!(
         format!("{}", StoreError::MissingStore { path: std::path::PathBuf::from("/x/store") }),

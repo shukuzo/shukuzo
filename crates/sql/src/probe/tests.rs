@@ -8,7 +8,9 @@ pub(crate) fn count(site: Site<'_>, amount: usize) {
     for watched in WATCHED.lock().iter() {
         let matches = match (site, &watched.subject) {
             (Site::EventsPassed { value }, Subject::Events(bytes)) => *value == bytes,
-            (Site::BodyRead { store }, Subject::Body(owner)) => {
+            (Site::BodyRead { store }, Subject::Body(owner))
+            | (Site::OuterRead { store }, Subject::Outer(owner))
+            | (Site::Resolve { store }, Subject::Function(owner)) => {
                 core::ptr::eq(store, owner.as_ref())
             }
             _ => false,
@@ -32,7 +34,10 @@ pub(crate) fn reach(site: Site<'_>) {
             }
             crate::tables::tests::before_history(config);
         }
-        Site::EventsPassed { value: _ } | Site::BodyRead { store: _ } => {}
+        Site::EventsPassed { value: _ }
+        | Site::BodyRead { store: _ }
+        | Site::OuterRead { store: _ }
+        | Site::Resolve { store: _ } => {}
     }
 }
 
@@ -42,6 +47,8 @@ static WATCHED: parking_lot::Mutex<Vec<Arc<Watched>>> = parking_lot::Mutex::new(
 enum Subject {
     Events(Vec<u8>),
     Body(Arc<shukuzo_store::Store>),
+    Outer(Arc<shukuzo_store::Store>),
+    Function(Arc<shukuzo_store::Store>),
 }
 
 struct Watched {
@@ -58,6 +65,14 @@ impl Watch {
 
     pub(crate) fn bodies(store: &Arc<shukuzo_store::Store>) -> Self {
         Self::start(Subject::Body(Arc::clone(store)))
+    }
+
+    pub(crate) fn outers(store: &Arc<shukuzo_store::Store>) -> Self {
+        Self::start(Subject::Outer(Arc::clone(store)))
+    }
+
+    pub(crate) fn functions(store: &Arc<shukuzo_store::Store>) -> Self {
+        Self::start(Subject::Function(Arc::clone(store)))
     }
 
     pub(crate) fn passes(&self) -> usize {

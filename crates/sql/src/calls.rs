@@ -14,12 +14,11 @@ use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::extrinsic::table::CallWalk;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
 use shukuzo_core::schema::declaration::{Tree, Wire};
-use shukuzo_store::ReadView;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Unread};
+use shukuzo_store::code::declared::{Definition, Held, Kind, Unread};
 use shukuzo_store::import::Direction;
+use shukuzo_store::{ReadView, code};
 
 use crate::errors::{Errors, ResolutionPoint};
 use crate::predicate::Predicate;
@@ -75,17 +74,31 @@ impl Payload {
     }
 
     fn compile(
-        resolved: &Resolved,
+        view: &ReadView,
+        block: u32,
+        definition: &Definition,
         selection: &Selection,
         owner: Arc<FieldOwner>,
         charge: &mut Charge,
     ) -> Result<Self> {
-        let (Definition::Call(arm) | Definition::Event(arm)) = resolved.definition().as_ref()
-        else {
+        let (Definition::Call(arm) | Definition::Event(arm)) = definition else {
             return Err(DataFusionError::Internal(String::from("expected a call or event")));
         };
         let tree = Tree::Record(arm.root.fields.clone());
-        let binding = resolved.bind(&tree, &arm.definitions).map_err(error::external("payload"))?;
+        let mut scratch = charge.split(0);
+        let (_, loaded) = storage::outers(
+            view,
+            code::state(block).0,
+            &[&tree],
+            &arm.definitions,
+            "payload",
+            &mut scratch,
+        )?;
+        let binding = Binding {
+            tree: &tree,
+            definitions: &arm.definitions,
+            outer: loaded.each_ref().map(Option::as_ref),
+        };
         let program =
             Program::declared(&binding, selection, charge).map_err(error::external("payload"))?;
         Ok(Self { indices: arm.root.indices, program: (program, owner) })
@@ -170,8 +183,8 @@ impl Arm {
     ) -> Result<FieldRef> {
         let mut scratch = charge.split(0);
         match self.read(view, kind, self.at, &mut scratch)? {
-            Held::Typed { declared: Some((resolved, _)), retained: _ } => {
-                let (selection, _) = payload_type(resolved.definition(), &mut scratch)?
+            Held::Typed { declared: Some((definition, _)), retained: _ } => {
+                let (selection, _) = payload_type(&definition, &mut scratch)?
                     .finish(mode(kind))
                     .map_err(error::external("payload"))?;
                 Ok(Arc::clone(selection.field()))
@@ -233,7 +246,7 @@ impl Arm {
     }
 }
 
-fn payload_arm(definition: &Definition) -> &Wire<shukuzo_store::code::declared::Arm> {
+fn payload_arm(definition: &Definition) -> &Wire<code::declared::Arm> {
     let (Definition::Call(arm) | Definition::Event(arm)) = definition else {
         unreachable!("only calls and events have a payload")
     };
@@ -242,7 +255,7 @@ fn payload_arm(definition: &Definition) -> &Wire<shukuzo_store::code::declared::
 
 fn payload_type(definition: &Definition, charge: &mut Charge) -> Result<Shape> {
     let tree = Tree::Record(payload_arm(definition).root.fields.clone());
-    Shape::bound("value", &Binding::from(&tree), charge).map_err(error::external("payload"))
+    Shape::bound("value", &tree, charge).map_err(error::external("payload"))
 }
 
 fn mode(kind: Kind) -> FieldMode {
@@ -436,10 +449,15 @@ impl Runs {
         let mut scratch = charge.split(0);
         let held = self.arm.read(&self.view, self.kind, block, &mut scratch)?;
         match held {
-            Held::Typed { declared: Some((resolved, _)), retained: _ } => {
-                Payload::compile(&resolved, selection, Arc::clone(&self.owner), &mut scratch)
-                    .map(Some)
-            }
+            Held::Typed { declared: Some((definition, _)), retained: _ } => Payload::compile(
+                &self.view,
+                block,
+                &definition,
+                selection,
+                Arc::clone(&self.owner),
+                &mut scratch,
+            )
+            .map(Some),
             Held::Typed { declared: None, retained: _ } => Ok(None),
             Held::Unread(_) | Held::Untyped(_) => unreachable!("the scan entered a readable arm"),
         }
@@ -579,7 +597,7 @@ impl Read {
 }
 
 pub(crate) struct Source {
-    body: Arc<storage::BodyDeclaration>,
+    call: Arc<Wire<Tree>>,
     walk: CallWalk,
     programs: Programs,
 }
@@ -595,12 +613,13 @@ impl Source {
     pub(crate) fn open(
         read: &Read,
         name: Option<&Name>,
-        body: Arc<storage::BodyDeclaration>,
+        outer: (&Arc<Wire<Tree>>, Option<&Arc<Wire<Tree>>>),
         block: u32,
         output: &(&Fields, Option<&[Vec<usize>]>),
         predicate: Option<&Arc<Predicate>>,
         charge: &mut Charge,
     ) -> Result<Self> {
+        let (call, event) = outer;
         let mut condition = None;
         let mut selected = Selected::All;
         let mut payload = None;
@@ -616,13 +635,13 @@ impl Source {
                 payload = Some(Self::compile(runs, block, output.1, charge)?);
             }
         } else if let Some(name) = name {
-            let wire = body.resolved.outer(OuterEnum::Call).map_err(error::external("calls"))?;
-            selected = name.select(wire);
+            selected = name.select(call);
         }
-        let source = body.resolved.bind(&Tree::OuterCall, &[]).map_err(error::external("calls"))?;
+        let source =
+            Binding { tree: &Tree::OuterCall, definitions: &[], outer: [Some(call), event] };
         let walk = CallWalk::try_new(&source, charge).map_err(error::external("calls"))?;
         let programs = Programs { selected, payload, predicate: predicate.cloned(), condition };
-        Ok(Self { body, walk, programs })
+        Ok(Self { call: Arc::clone(call), walk, programs })
     }
 
     pub(crate) fn wire(fields: &Fields) -> Fields {
@@ -666,13 +685,7 @@ impl Source {
                 || predicate.schema.fields().find("name").is_some()
         });
         let wire = if result.pallets.is_some() || result.names.is_some() || named {
-            Some(
-                self.body
-                    .resolved
-                    .outer(OuterEnum::Call)
-                    .map_err(error::external("calls"))?
-                    .as_ref(),
-            )
+            Some(self.call.as_ref())
         } else {
             None
         };

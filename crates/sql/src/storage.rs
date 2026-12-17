@@ -22,7 +22,7 @@ pub(crate) use alignment::{
     Aligned, BodyDeclaration, BodySource, Disagreement, Fold, Projection, bodies, body_fields,
     changed, member_path, runtime,
 };
-pub(crate) use declared::{Declaration, Declared, Rows, Run, unknown};
+pub(crate) use declared::{Declaration, Declared, Rows, Run, outers, readable, unknown};
 pub(crate) use entry::Reader;
 
 #[derive(Clone)]
@@ -124,12 +124,8 @@ impl KeyPart {
         }
         let name = format!("key_{root}");
         let tree = declared.storage().keys.get(root).expect("each reversible hasher has a key");
-        let mut native = schema::alignment::Shape::bound(
-            &name,
-            &shukuzo_core::decode::program::declared::Binding::from(tree),
-            charge,
-        )
-        .map_err(error::external("storage key declaration"))?;
+        let mut native = schema::alignment::Shape::bound(&name, tree, charge)
+            .map_err(error::external("storage key declaration"))?;
         let (field, owner) =
             native.argument().map_err(error::external("storage key declaration"))?;
         let values = if value.data_type().is_nested() {

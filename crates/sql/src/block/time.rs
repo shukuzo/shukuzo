@@ -63,20 +63,13 @@ pub(crate) fn instant(value: &ScalarValue) -> Option<i128> {
     }
 }
 
-fn below(
-    written: &dyn core::fmt::Display,
-    column: &'static str,
-    from: u32,
-    first: u32,
-    end: u32,
-) -> DataFusionError {
+fn below(written: &dyn core::fmt::Display, from: u32, first: u32, end: u32) -> DataFusionError {
     error::declared::column(
         written,
         first..=end.min(from - 1),
         format_args!("this node holds the runtime from block {from}"),
         "are headers whose time it cannot state",
-        format_args!("{column} >= {from}"),
-        "timestamp",
+        None,
     )
 }
 
@@ -90,13 +83,7 @@ pub(crate) fn require(
     let first = (*reached.start()).max(1);
     let from = *clock.blocks().start();
     if first < from && first <= *reached.end() {
-        return Err(below(
-            &"timestamp",
-            "block",
-            from,
-            (*requested.start()).max(1),
-            *requested.end(),
-        ));
+        return Err(below(&"timestamp", from, (*requested.start()).max(1), *requested.end()));
     }
     clock.require(reached).map_err(error::external("timestamp"))
 }
@@ -232,7 +219,6 @@ pub(crate) fn narrowed(
     blocks: RangeInclusive<u32>,
     times: &Span<i128>,
     written: &dyn core::fmt::Display,
-    column: &'static str,
 ) -> Result<RangeInclusive<u32>> {
     let from = *clock.blocks().start();
     let end = *blocks.end();
@@ -242,13 +228,13 @@ pub(crate) fn narrowed(
     let first = (*blocks.start()).max(1);
     if first < from {
         if from > end {
-            return Err(below(written, column, from, first, end));
+            return Err(below(written, from, first, end));
         }
         let held = i128::from(clock.at(from).map_err(error::external("timestamp"))?) * MILLIS;
         match times.low {
             Bound::Included(value) | Bound::Excluded(value) if value >= held => {}
             Bound::Included(_) | Bound::Excluded(_) | Bound::Unbounded => {
-                return Err(below(written, column, from, first, end));
+                return Err(below(written, from, first, end));
             }
         }
     }

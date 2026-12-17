@@ -769,40 +769,18 @@ impl Statement {
     }
 }
 
-/// Pushes filters and projections into catalog scans and resolves their declarations.
+/// Pushes filters and projections into joins and scans and resolves catalog declarations.
 pub(crate) fn materialize(
     state: &SessionState,
     statement: &Statement,
     plan: LogicalPlan,
 ) -> Result<LogicalPlan> {
-    if !has_catalog_scan(&plan)? {
-        return Ok(plan);
-    }
     let pushed = push_filters_and_projections(state, plan, session::STATEMENT)?;
     let mut collected = Vec::new();
     collect_scans(state, statement, &pushed, None, &[], &mut collected, session::STATEMENT)?;
     let mut cursor = collected.into_iter();
     let materialized = replace_scans(statement, pushed, &mut cursor, session::STATEMENT)?;
     Ok(materialized)
-}
-
-fn has_catalog_scan(mut plan: &LogicalPlan) -> Result<bool> {
-    // Bound: unwraps one Explain wrapper per pass until reaching its inner plan.
-    while let LogicalPlan::Explain(explain) = plan {
-        plan = &explain.plan;
-    }
-    let mut found = false;
-    let _ = plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::TableScan(scan) = node
-            && let Ok(provider) = datasource::source_as_provider(&scan.source)
-            && provider.downcast_ref::<CatalogScan>().is_some()
-        {
-            found = true;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(found)
 }
 
 fn push_filters_and_projections(
@@ -1266,11 +1244,10 @@ fn select_blocks(
     statement: &Statement,
     mut blocks: RangeInclusive<u32>,
     times: Option<&block::time::Filter>,
-    column: &'static str,
 ) -> Result<RangeInclusive<u32>> {
     if let Some(times) = times {
         let clock = statement.view.clock().map_err(error::external("timestamp"))?;
-        blocks = block::time::narrowed(&clock, blocks, &times.span, &times.written, column)?;
+        blocks = block::time::narrowed(&clock, blocks, &times.span, &times.written)?;
     }
     Ok(blocks)
 }
@@ -1392,7 +1369,7 @@ fn plan_events_scan(
         statement.tables.head.header().number,
         upper,
     );
-    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
+    let blocks = select_blocks(statement, blocks, filters.times)?;
     if !blocks.is_empty() {
         availability::requested(&blocks, &statement.tables.head)
             .map_err(error::external("events"))?;
@@ -1429,7 +1406,7 @@ fn plan_lookup_scan(
     let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
     let blocks =
         relation::block_bounds(filters.filters, "block", blocks.clone(), UpperBound::Clamp);
-    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
+    let blocks = select_blocks(statement, blocks, filters.times)?;
     Ok(PlannedScan::Lookup(Box::new(PlannedLookup { events, entry, value: value.clone(), blocks })))
 }
 
@@ -1443,7 +1420,7 @@ fn plan_blocks_scan(
         None => statement.tables.head.header().number,
     };
     let blocks = relation::block_bounds(filters.filters, "block", 0..=cap, UpperBound::Clamp);
-    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
+    let blocks = select_blocks(statement, blocks, filters.times)?;
     Ok(PlannedScan::Blocks { blocks })
 }
 
@@ -1480,7 +1457,7 @@ fn plan_extrinsics_scan(
 ) -> Result<PlannedScan> {
     let last = statement.tables.head.header().number;
     let (cap, blocks) = history_bounds(filters.filters, FIRST_EXECUTED_BLOCK, last, upper);
-    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
+    let blocks = select_blocks(statement, blocks, filters.times)?;
     if blocks.is_empty() {
         let schema = catalog_scan.empty_body(statement, cap, &projection)?;
         return Ok(PlannedScan::Empty { schema });
@@ -1571,7 +1548,7 @@ fn plan_point_scan(
         let state_start = *clock.blocks().start() - 1;
         let narrowed_blocks =
             relation::block_bounds(filters.filters, "block", state_start..=at, UpperBound::Clamp);
-        let narrowed_blocks = select_blocks(statement, narrowed_blocks, filters.times, "block")?;
+        let narrowed_blocks = select_blocks(statement, narrowed_blocks, filters.times)?;
         block::time::require(&statement.view, &narrowed_blocks, &narrowed_blocks)?;
         if filters.times.is_some() || narrowed_blocks != (state_start..=at) {
             Some(narrowed_blocks)
@@ -1596,7 +1573,7 @@ fn plan_changes_scan(
     let declared = statement.storage_declarations(name, last)?;
     let mut charge = statement.declaration_charge()?;
     let (chain, _) = declared.point(name, last, &mut charge)?;
-    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
+    let blocks = select_blocks(statement, blocks, filters.times)?;
     let kept: Vec<_> = statement
         .view
         .write_ranges(&statement.tables.head)

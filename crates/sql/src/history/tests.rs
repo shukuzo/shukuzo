@@ -393,10 +393,10 @@ fn fields(
                         matches!(
                             held,
                             shukuzo_store::code::declared::Held::Typed {
-                                declared: Some((resolved, _)),
+                                declared: Some((definition, _)),
                                 retained: _
                             } if matches!(
-                                resolved.definition().as_ref(),
+                                definition.as_ref(),
                                 shukuzo_store::code::declared::Definition::Storage { prefix, entry: _ }
                                     if prefix == &target_prefix
                             )
@@ -1880,10 +1880,10 @@ async fn typed_point(
                 matches!(
                     held,
                     shukuzo_store::code::declared::Held::Typed {
-                        declared: Some((resolved, _)),
+                        declared: Some((definition, _)),
                         retained: _
                     } if matches!(
-                        resolved.definition().as_ref(),
+                        definition.as_ref(),
                         shukuzo_store::code::declared::Definition::Storage { prefix, entry: _ }
                             if prefix == target_prefix
                     )
@@ -2335,10 +2335,10 @@ fn test_typed(
                         matches!(
                             held,
                             shukuzo_store::code::declared::Held::Typed {
-                                declared: Some((resolved, _)),
+                                declared: Some((definition, _)),
                                 retained: _
                             } if matches!(
-                                resolved.definition().as_ref(),
+                                definition.as_ref(),
                                 shukuzo_store::code::declared::Definition::Storage { prefix, entry: _ }
                                     if prefix == target_prefix
                             )
@@ -2503,7 +2503,7 @@ async fn using_columns_keep_their_common_type() {
         let error = session.prepare(&sql, Vec::new(), false).await.unwrap_err();
         assert_eq!(
             crate::wording(&error).to_string(),
-            "column block is in more than one relation; write it with its relation, as in relation.block",
+            "column block is in more than one relation",
             "{sql}"
         );
     }

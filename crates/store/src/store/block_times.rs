@@ -191,22 +191,26 @@ impl Clock {
             let mut code = None;
             for selection in declared::selections(&selected, 0..=crate::code::state(head).0)? {
                 let (state, held) = selection?;
-                if low <= state {
+                if let Some(code) = code
+                    && low <= state
+                {
                     runs.push(Run { blocks: low..=state, code });
                 }
                 low = from.max(state + 1);
-                let hash = held.code();
-                code = if let Some(hash) = hash {
-                    let row = table
-                        .get(hash)?
-                        .ok_or(StoreError::UnknownCode { hash: sp_core::H256(hash) })?;
-                    let duration = shukuzo_core::scale::decode_all(row.value())?;
-                    Some((sp_core::H256(hash), duration))
-                } else {
-                    None
-                };
+                code = Some(match held.code() {
+                    Some(hash) => {
+                        let row = table
+                            .get(hash)?
+                            .ok_or(StoreError::UnknownCode { hash: sp_core::H256(hash) })?;
+                        let duration = shukuzo_core::scale::decode_all(row.value())?;
+                        Some((sp_core::H256(hash), duration))
+                    }
+                    None => None,
+                });
             }
-            runs.push(Run { blocks: low..=head, code });
+            if let Some(code) = code {
+                runs.push(Run { blocks: low..=head, code });
+            }
         }
         Ok(Self { file: Arc::clone(&store.core.slots.file), from, head, runs })
     }
@@ -222,11 +226,11 @@ impl Clock {
         if start > *blocks.end() {
             return Ok(());
         }
-        if start < self.from {
-            return Err(StoreError::MissingCode { block: start });
-        }
         let at = self.runs.partition_point(|run| *run.blocks.end() < start);
         for run in self.runs.iter().skip(at) {
+            if start < *run.blocks.start() {
+                return Err(self.missing(start));
+            }
             if run.code.is_none() {
                 return Err(StoreError::MissingTimeCode {
                     first: start,
@@ -239,15 +243,14 @@ impl Clock {
             }
             start = *run.blocks.end() + 1;
         }
-        Err(StoreError::MissingCode { block: start })
+        Err(self.missing(start))
     }
 
     /// The slot start in milliseconds of a non-genesis block.
     pub fn at(&self, block: u32) -> Result<i64, StoreError> {
         let mut bytes = [0; BYTES];
         self.read(block, &mut bytes)?;
-        let at = self.runs.partition_point(|item| *item.blocks.end() < block);
-        let run = self.runs.get(at).ok_or(StoreError::MissingCode { block })?;
+        let run = self.run(block)?;
         start(bytes, run.duration(block)?)
     }
 
@@ -338,13 +341,11 @@ impl Clock {
             let (slots, _) = bytes.as_chunks::<BYTES>();
             let (batch, rest) =
                 blocks.split_at_checked(count).expect("the gathered prefix came from these blocks");
-            let mut at = self.runs.partition_point(|run| *run.blocks.end() < low);
-            let mut run = self.runs.get(at).ok_or(StoreError::MissingCode { block: low })?;
+            let mut run = self.run(low)?;
             let mut duration = run.duration(low)?;
             for &block in batch {
                 if !run.blocks.contains(&block) {
-                    at = self.runs.partition_point(|item| *item.blocks.end() < block);
-                    run = self.runs.get(at).ok_or(StoreError::MissingCode { block })?;
+                    run = self.run(block)?;
                     duration = run.duration(block)?;
                 }
                 let index = usize::try_from(block - low).expect("at most 1024 slots");
@@ -360,11 +361,33 @@ impl Clock {
 
     fn read(&self, block: u32, bytes: &mut [u8]) -> Result<(), StoreError> {
         if !self.blocks().contains(&block) {
-            return Err(StoreError::MissingCode { block });
+            return Err(self.missing(block));
         }
         self.file
             .read_exact_at(bytes, u64::from(block - self.from) * WIDTH)
             .map_err(StoreError::Read)
+    }
+
+    fn missing(&self, block: u32) -> StoreError {
+        let first = self.runs.first().map(|run| *run.blocks.start() - 1).unwrap_or(self.head);
+        if block != 0 && block == first {
+            StoreError::MissingTimeCode { first: block, last: block }
+        } else {
+            StoreError::MissingHistory { block }
+        }
+    }
+
+    fn run(&self, block: u32) -> Result<&Run, StoreError> {
+        if block > self.head {
+            return Err(StoreError::MissingHistory { block });
+        }
+        let at = self.runs.partition_point(|run| *run.blocks.end() < block);
+        match self.runs.get(at) {
+            Some(run) if run.blocks.contains(&block) => Ok(run),
+            Some(_) => Err(self.missing(block)),
+            None if self.runs.is_empty() => Err(self.missing(block)),
+            None => Err(StoreError::RecordMismatch),
+        }
     }
 }
 

@@ -803,7 +803,7 @@ async fn metadata_keeps_one_run_across_unrelated_outer_changes() {
             &mut shukuzo_core::memory::Charge::default(),
         )
         .unwrap();
-    assert_eq!(declarations.len(), 2);
+    assert_eq!(declarations.len(), 1);
     let rows = collect(
         &metadata_context(&store, 2),
         r#"SELECT first_block, last_block, "type", value FROM metadata

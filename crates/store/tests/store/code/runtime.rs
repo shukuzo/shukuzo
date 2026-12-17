@@ -452,7 +452,7 @@ fn slot_starts_use_the_executing_codes_duration() {
         code::advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
     }
     assert!(genesis.blocks().is_empty());
-    assert_matches!(genesis.at(1), Err(shukuzo_store::StoreError::MissingCode { block: 1 }));
+    assert_matches!(genesis.at(1), Err(shukuzo_store::StoreError::MissingHistory { block: 1 }));
     let clock = store.read_view().clock().unwrap();
     assert_eq!(clock.blocks(), 1..=3);
     let mut times = Vec::new();
@@ -494,7 +494,7 @@ fn a_window_starts_with_the_imported_states_successor() {
     assert_eq!(clock.blocks(), 9..=9);
     assert_matches!(
         clock.require(&(8..=9)),
-        Err(shukuzo_store::StoreError::MissingCode { block: 8 })
+        Err(shukuzo_store::StoreError::MissingTimeCode { first: 8, last: 8 })
     );
     assert_eq!(clock.at(9).unwrap(), 54000);
 }

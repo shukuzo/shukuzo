@@ -125,10 +125,12 @@ impl fmt::Display for SqlError {
                 session::MAX_STATEMENT_TOKENS
             ),
             Self::InvalidSchema(_) => f.write_str("call inputs do not select a schema"),
-            Self::MalformedTime { written } => write!(
-                f,
-                "TIMESTAMP AS OF {written}: not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z')."
-            ),
+            Self::MalformedTime { written } => {
+                write!(
+                    f,
+                    "TIMESTAMP AS OF {written}: not a timestamp, date, or time with its offset."
+                )
+            }
             Self::BlockNotKept(message) | Self::ColumnBound(message) => f.write_str(message),
             Self::MalformedVersion { written, head } => {
                 write!(f, "VERSION AS OF {written}: a block is a number from 0 to {head}.")
@@ -144,10 +146,10 @@ impl fmt::Display for SqlError {
                 ),
             },
             Self::PinBlock(_) => f.write_str("client refused to pin the block"),
-            Self::Read(source) => fmt::Display::fmt(source, f),
+            Self::Read(source) => source.fmt_fact(f),
             Self::StatementTooLong { bytes } => write!(
                 f,
-                "the statement is {bytes} bytes; a statement has at most {}. Pass long values as parameters.",
+                "the statement is {bytes} bytes; a statement has at most {}.",
                 session::max_statement_bytes()
             ),
             Self::SubqueriesTooDeep => write!(
@@ -236,10 +238,7 @@ impl Refusal {
 
     /// A client that logs in.
     pub(crate) fn login() -> Self {
-        Self::new(
-            Code::Unimplemented,
-            String::from("the node has no users or passwords; connect without them."),
-        )
+        Self::new(Code::Unimplemented, String::from("the node has no users or passwords."))
     }
 
     /// A Flight SQL command the node does not answer, named by its message type `url`.
@@ -265,9 +264,7 @@ impl Refusal {
     fn defect<Reason: fmt::Display>(reason: Reason) -> Self {
         Self::new(
             Code::Internal,
-            format!(
-                "the node failed on this statement: {reason}. This is a defect of the node; report it with the statement."
-            ),
+            format!("the node failed on this statement: {reason}. This is a defect of the node."),
         )
     }
 }
@@ -384,9 +381,7 @@ fn arrow(failure: &ArrowError, depth: Depth) -> Refusal {
         }
         ArrowError::OffsetOverflowError(offset) => Refusal::new(
             Code::ResourceExhausted,
-            format!(
-                "a column of one batch reached offset {offset}, past what its offsets hold. Read fewer blocks or fewer columns."
-            ),
+            format!("a column of one batch reached offset {offset}, past what its offsets hold."),
         ),
         ArrowError::NotYetImplemented(reason) => {
             Refusal::new(Code::Unimplemented, String::from(reason))
@@ -428,36 +423,32 @@ fn located(said: &str) -> Option<(&str, &str, &str)> {
     Some((reason, line, column))
 }
 
-/// What the engine tells the statement's author: the fault, then each note and each help.
+/// What the engine tells the statement's author: the fault, then each factual note.
 fn advice(diagnostic: &Diagnostic) -> String {
     let mut text = positioned(&diagnostic.message);
-    let notes = diagnostic.notes.iter().map(|note| &note.message);
-    for more in notes.chain(diagnostic.helps.iter().map(|help| &help.message)) {
+    for note in &diagnostic.notes {
         text.push_str("; ");
-        text.push_str(more);
+        text.push_str(&note.message);
     }
     text
 }
 
-/// A column the statement names or writes twice, said as what the author changes.
+/// A column the statement names or writes twice.
 fn schema(failure: &common::SchemaError) -> String {
     match failure {
         common::SchemaError::AmbiguousReference { field } => match &field.relation {
             Some(relation) => format!(
-                "the output has the column {relation}.{name} and another column named {name}; give one of them another name with AS",
+                "the output has the column {relation}.{name} and another column named {name}",
                 name = field.name
             ),
-            None => format!(
-                "column {name} is in more than one relation; write it with its relation, as in relation.{name}",
-                name = field.name
-            ),
+            None => format!("column {name} is in more than one relation", name = field.name),
         },
-        common::SchemaError::DuplicateQualifiedField { qualifier, name } => format!(
-            "{qualifier}.{name}: the output has two columns of this name. Give one of them another name with AS."
-        ),
-        common::SchemaError::DuplicateUnqualifiedField { name } => format!(
-            "{name}: the output has two columns of this name. Give one of them another name with AS."
-        ),
+        common::SchemaError::DuplicateQualifiedField { qualifier, name } => {
+            format!("{qualifier}.{name}: the output has two columns of this name.")
+        }
+        common::SchemaError::DuplicateUnqualifiedField { name } => {
+            format!("{name}: the output has two columns of this name.")
+        }
         common::SchemaError::FieldNotFound { field, valid_fields } => {
             if valid_fields.is_empty() {
                 format!("{field}: no such column.")
@@ -467,6 +458,11 @@ fn schema(failure: &common::SchemaError) -> String {
             }
         }
     }
+}
+
+/// A store refusal formatted for statements, without the operator recovery suffix.
+pub(crate) fn store_fact(error: &StoreError) -> String {
+    format!("{}", fmt::from_fn(|output| error.fmt_fact(output)))
 }
 
 /// A failure below the engine and its causes, each once, classed by its first layer: a layer of
@@ -485,18 +481,15 @@ fn causes(failure: &(dyn error::Error + 'static), depth: Depth) -> Refusal {
     let Some(below) = depth.descend() else {
         return Refusal::defect("its failure nests past the depth a walk follows");
     };
-    let class = if let Some(own) = failure.downcast_ref::<SqlError>() {
-        code(own.kind())
+    let (class, head) = if let Some(own) = failure.downcast_ref::<SqlError>() {
+        (code(own.kind()), format!("{own}"))
     } else if let Some(store) = failure.downcast_ref::<StoreError>() {
-        code(store.kind())
+        (code(store.kind()), store_fact(store))
     } else {
-        Code::Internal
+        (Code::Internal, format!("{failure}"))
     };
     let cause = failure.source().map(|cause| causes(cause, below).text);
-    Refusal::new(
-        class,
-        shukuzo_core::error::joined(core::iter::once(format!("{failure}")).chain(cause)),
-    )
+    Refusal::new(class, shukuzo_core::error::joined(core::iter::once(head).chain(cause)))
 }
 
 /// Converts a typed upstream or store error once, naming the operation it ended.

@@ -5,7 +5,8 @@ use datafusion::common::{DataFusionError, Result, TableReference};
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
-use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Runtime, Storage, Unread};
+use shukuzo_core::schema::declaration::{Tree, Wire};
+use shukuzo_store::code::declared::{Definition, Held, Kind, Runtime, Storage, Unread};
 use shukuzo_store::{ReadView, code};
 
 use crate::error;
@@ -28,11 +29,15 @@ impl Declaration {
         definition
     }
 
-    pub(crate) fn storage(&self) -> &Storage {
+    pub(crate) fn wire(&self) -> &Wire<Storage> {
         let Definition::Storage { entry, prefix: _ } = self.definition().as_ref() else {
             unreachable!("a storage name holds an entry")
         };
-        &entry.root
+        entry
+    }
+
+    pub(crate) fn storage(&self) -> &Storage {
+        &self.wire().root
     }
 
     pub(crate) fn hasher_count(&self) -> usize {
@@ -41,31 +46,6 @@ impl Declaration {
 
     pub(crate) fn hashers(&self) -> Vec<StorageHasher> {
         self.storage().hashers().collect()
-    }
-
-    pub(crate) fn resolve(
-        &self,
-        view: &ReadView,
-        block: u32,
-        charge: &mut Charge,
-    ) -> Result<(RangeInclusive<u32>, Resolved)> {
-        let (blocks, held) =
-            self.row.bind(view, block, charge).map_err(error::external("declarations"))?;
-        match held {
-            Held::Typed { declared: Some((resolved, _)), retained: _ } => Ok((blocks, resolved)),
-            Held::Untyped(None) => Err(unknown(&self.name, block)),
-            Held::Untyped(Some(_)) | Held::Unread(_) => Err(error::declared::failed(
-                view,
-                block,
-                &self.name,
-                "a storage entry",
-                held.reason(),
-                charge,
-            )?),
-            Held::Typed { declared: None, retained: _ } => {
-                unreachable!("a storage declaration holds an entry")
-            }
-        }
     }
 }
 
@@ -300,7 +280,7 @@ impl Declared {
         block: u32,
         charge: &mut Charge,
     ) -> Result<Option<Arc<Declaration>>> {
-        readable(&self.view, name, block, charge)?;
+        let _ = readable(&self.view, name, block, charge)?;
         match self.rows.typed(&(block..=block)).next() {
             Some((_, _, Row::Typed { declared, retained: _ })) => Ok(declared.clone()),
             Some((_, _, Row::Unread(reason))) => {
@@ -407,14 +387,35 @@ fn missing_owner(name: &TableReference, first: u32) -> DataFusionError {
     ))
 }
 
+type Outer = Option<Arc<Wire<Tree>>>;
+
+/// Reads only the outer declarations reachable from `trees` at source state `state`.
+pub(crate) fn outers(
+    view: &ReadView,
+    state: u32,
+    trees: &[&Tree],
+    definitions: &[Tree],
+    operation: &'static str,
+    charge: &mut Charge,
+) -> Result<(RangeInclusive<u32>, [Outer; 2])> {
+    let (states, loaded) =
+        view.outers_at(state, trees, definitions, charge).map_err(error::external(operation))?;
+    let count = loaded.iter().flatten().count();
+    if count > 0 {
+        crate::probe::count(crate::probe::Site::OuterRead { store: view.store() }, count);
+    }
+    Ok((states, loaded))
+}
+
 pub(crate) fn readable(
     view: &ReadView,
     name: &TableReference,
     block: u32,
     charge: &mut Charge,
-) -> Result<()> {
-    match view.selection(block).map_err(error::external("declarations"))?.1 {
-        Runtime::Read(_) => Ok(()),
+) -> Result<RangeInclusive<u32>> {
+    let (blocks, runtime) = view.selection(block).map_err(error::external("declarations"))?;
+    match runtime {
+        Runtime::Read(_) => Ok(blocks),
         Runtime::Missing => Err(unknown(name, block)),
         Runtime::Unread(_) => {
             Err(error::declared::failed(view, block, name, "a storage entry", None, charge)?)

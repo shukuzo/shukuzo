@@ -5,12 +5,11 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, TableReference};
-use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Column, FieldMode, Shape};
-use shukuzo_core::schema::declaration::Tree;
+use shukuzo_core::schema::declaration::{Tree, Wire};
 use shukuzo_store::ReadView;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
+use shukuzo_store::code::declared::{Definition, Held, Kind};
 
 use crate::tables::Statement;
 use crate::{error, storage};
@@ -76,7 +75,8 @@ impl Aligned {
         let mut scratch = charge.split(0);
         let change = match boundary {
             Boundary::Unread { span, name } if block <= *span.end() => {
-                return storage::declared::readable(view, name, *span.start(), &mut scratch);
+                let _ = storage::declared::readable(view, name, *span.start(), &mut scratch)?;
+                return Ok(());
             }
             Boundary::Change(change) if block < change.first => change,
             Boundary::Change(_) | Boundary::Unread { span: _, name: _ } => return Ok(()),
@@ -310,7 +310,7 @@ pub(crate) struct Fold<'tree> {
     paths: Vec<Vec<String>>,
     reserved: bool,
     definition: Option<&'tree Arc<Definition>>,
-    runs: Vec<(usize, Binding<'tree>)>,
+    runs: Vec<(usize, &'tree Tree)>,
     shape: Option<Shape>,
 }
 
@@ -327,7 +327,7 @@ impl<'tree> Fold<'tree> {
         &mut self,
         index: usize,
         definition: &'tree Arc<Definition>,
-        binding: &Binding<'tree>,
+        tree: &'tree Tree,
         charge: &mut Charge,
     ) -> Result<Option<Disagreement>, AlignmentError> {
         if self.definition.is_some_and(|previous| Arc::ptr_eq(previous, definition)) {
@@ -335,8 +335,8 @@ impl<'tree> Fold<'tree> {
         }
         self.definition = Some(definition);
         charge.reserve(&mut self.runs, 1)?;
-        self.runs.push((index, *binding));
-        let next = self.projected(binding, charge)?;
+        self.runs.push((index, tree));
+        let next = self.projected(tree, charge)?;
         self.shape = Some(match self.shape.take() {
             Some(shape) => match shape.merge(next) {
                 Ok(merged) => merged,
@@ -381,9 +381,8 @@ impl<'tree> Fold<'tree> {
         tree: &'tree Tree,
         charge: &mut Charge,
     ) -> Result<Option<WindowFailure>> {
-        let binding = Binding::from(tree);
         let change = self
-            .push(index, declared.definition(), &binding, charge)
+            .push(index, declared.definition(), tree, charge)
             .map_err(error::external("storage declaration"))?;
         Ok(change.map(|difference| WindowFailure::Types {
             column: self.name.clone(),
@@ -391,36 +390,32 @@ impl<'tree> Fold<'tree> {
         }))
     }
 
-    fn read(&self, binding: &Binding<'_>, charge: &mut Charge) -> Result<Shape, AlignmentError> {
+    fn read(&self, tree: &Tree, charge: &mut Charge) -> Result<Shape, AlignmentError> {
         if self.reserved {
-            Shape::bound_reserved(&self.name, binding, charge)
+            Shape::bound_reserved(&self.name, tree, charge)
         } else {
-            Shape::bound(&self.name, binding, charge)
+            Shape::bound(&self.name, tree, charge)
         }
     }
 
-    fn projected(
-        &self,
-        binding: &Binding<'_>,
-        charge: &mut Charge,
-    ) -> Result<Shape, AlignmentError> {
-        self.read(binding, charge)?.project(&self.paths)
+    fn projected(&self, tree: &Tree, charge: &mut Charge) -> Result<Shape, AlignmentError> {
+        self.read(tree, charge)?.project(&self.paths)
     }
 
     /// Only the oldest declaration can disagree with a member of the compatible suffix.
     fn disagreement(&self, charge: &mut Charge) -> Result<Disagreement, AlignmentError> {
         let mut runs = self.runs.iter().rev();
         let &(before, first) = runs.next().expect("a failed merge has two declarations");
-        let mut shape = self.projected(&first, charge)?;
+        let mut shape = self.projected(first, charge)?;
         for &(after, next) in runs {
-            let projected = self.projected(&next, charge)?;
+            let projected = self.projected(next, charge)?;
             match shape.merge(projected) {
                 Ok(merged) => shape = merged,
                 Err(error) if error.is_incompatible() => {
                     let member = member_path(error, &self.paths);
                     let (left, right) = Shape::describe_pair(
-                        &self.read(&first, charge)?,
-                        &self.read(&next, charge)?,
+                        &self.read(first, charge)?,
+                        &self.read(next, charge)?,
                         &member,
                         charge,
                     )?;
@@ -462,7 +457,7 @@ pub(crate) fn runtime(
     charge: &mut Charge,
 ) -> Result<shukuzo_store::code::declared::Run> {
     view.runtime_runs(&(block..=block), charge)
-        .and_then(|mut runs| runs.pop().ok_or(shukuzo_store::StoreError::MissingMetadata { block }))
+        .and_then(|mut runs| runs.pop().ok_or(shukuzo_store::StoreError::RecordMismatch))
         .map_err(error::external("runtime"))
 }
 
@@ -490,13 +485,13 @@ impl BodySource {
         } else {
             None
         };
-        let resolved =
+        let definition =
             BodyDeclaration::resolve(&self.view, block, &self.name, self.columns, &mut allocation)?;
         let blocks = match call {
             Some(run) => run.blocks,
             None => self.view.selection(block).map_err(error::external("runtime"))?.0,
         };
-        let mut declared = BodyDeclaration { blocks, resolved, charge: allocation };
+        let mut declared = BodyDeclaration { blocks, definition, charge: allocation };
         declared
             .charge
             .grow(size_of::<BodyDeclaration>() + 2 * size_of::<usize>())
@@ -507,18 +502,25 @@ impl BodySource {
 
 pub(crate) struct BodyDeclaration {
     pub blocks: RangeInclusive<u32>,
-    pub resolved: Resolved,
+    pub definition: Arc<Definition>,
     pub charge: Charge,
 }
 
 impl BodyDeclaration {
+    pub(crate) fn envelope(&self) -> &Wire<shukuzo_core::extrinsic::Envelope<Tree>> {
+        let Definition::Extension(envelope) = self.definition.as_ref() else {
+            unreachable!("an extension name declares an envelope")
+        };
+        envelope
+    }
+
     fn resolve(
         view: &ReadView,
         first: u32,
         name: &dyn core::fmt::Display,
         columns: Option<&str>,
         charge: &mut Charge,
-    ) -> Result<Resolved> {
+    ) -> Result<Arc<Definition>> {
         crate::probe::count(crate::probe::Site::BodyRead { store: view.store() }, 1);
         let mut rows =
             view.extensions(&(first..=first), charge).map_err(error::external("declarations"))?;
@@ -528,8 +530,8 @@ impl BodyDeclaration {
         {
             return Err(error::declared::envelope(view, first, written, &held, charge)?);
         }
-        let resolved = match held {
-            Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
+        let definition = match held {
+            Held::Typed { declared: Some((definition, _)), retained: _ } => definition,
             Held::Typed { declared: None, retained: _ } => {
                 return Err(DataFusionError::Plan(format!(
                     "the runtime has no portable extrinsics declaration at block {first}"
@@ -551,7 +553,7 @@ impl BodyDeclaration {
                 )));
             }
         };
-        Ok(resolved)
+        Ok(definition)
     }
 }
 
@@ -649,9 +651,8 @@ fn align_bodies(
                 btree_map::Entry::Occupied(slot) if selected => slot.into_mut(),
                 btree_map::Entry::Occupied(_) => continue,
             };
-            let binding = Binding::from(tree.as_ref());
             let change = fold
-                .push(index, envelope.definition, &binding, charge)
+                .push(index, envelope.definition, tree.as_ref(), charge)
                 .map_err(error::external("extrinsics alignment"))?;
             if let Some(difference) = change {
                 let (_, name) = scan.expect("only scans align several declarations");
@@ -810,7 +811,6 @@ mod tests {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use parity_scale_codec::{Compact, Encode as _};
     use scale_info::TypeDefPrimitive;
-    use shukuzo_core::schema::declaration::Wire;
     use shukuzo_test_support::runtime;
 
     use super::*;
@@ -828,7 +828,7 @@ mod tests {
         for (index, slot) in [0, 0, 1, 2, 2].into_iter().enumerate().rev() {
             let definition = &declarations[slot];
             let Definition::Outer(wire) = definition.as_ref() else { unreachable!() };
-            let change = fold.push(index, definition, &wire.as_ref().into(), &mut charge).unwrap();
+            let change = fold.push(index, definition, &wire.root, &mut charge).unwrap();
             assert!(change.is_none());
         }
         assert_eq!(fold.runs.len(), declarations.len());
@@ -857,13 +857,15 @@ mod tests {
         let name = TableReference::partial("Ledger", "Value");
         let history = statement.storage_declarations(&name, 0).unwrap();
         let (_, own) = history.point(&name, 0, &mut Charge::default()).unwrap();
-        let binding = Binding::from(&own.storage().value);
         let before = pool.reserved();
-        let column =
-            Shape::bound_reserved("value", &binding, &mut column_charge(Some(&statement)).unwrap())
-                .unwrap()
-                .column()
-                .unwrap();
+        let column = Shape::bound_reserved(
+            "value",
+            &own.storage().value,
+            &mut column_charge(Some(&statement)).unwrap(),
+        )
+        .unwrap()
+        .column()
+        .unwrap();
         let held = pool.reserved() - before;
         drop(column);
         let chain = vec![own; 32];
@@ -876,7 +878,7 @@ mod tests {
     fn shape_encodes_native_literals() {
         let tree = Tree::Compact(Box::new(Tree::Primitive(TypeDefPrimitive::U32)));
         let mut charge = Charge::default();
-        let shape = Shape::bound("key", &(&tree).into(), &mut charge).unwrap();
+        let shape = Shape::bound("key", &tree, &mut charge).unwrap();
         let values = UInt32Array::from(vec![64]);
         assert_eq!(
             shape.native_literal(&values, 0, None, &mut charge).unwrap(),

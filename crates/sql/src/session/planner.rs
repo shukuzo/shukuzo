@@ -200,7 +200,7 @@ impl Read {
         self,
         plan: LogicalPlan,
         parameters: Option<&ParamValues>,
-        discover: Option<&SessionState>,
+        discover: Option<(&SessionState, Option<&Arc<crate::call::Listing>>)>,
     ) -> Result<LogicalPlan> {
         if let LogicalPlan::Explain(mut explain) = plan {
             let query = self.query(Arc::unwrap_or_clone(explain.plan), parameters, discover)?;
@@ -223,7 +223,7 @@ impl Read {
         &self,
         mut plan: LogicalPlan,
         parameters: Option<&ParamValues>,
-        discover: Option<&SessionState>,
+        discover: Option<(&SessionState, Option<&Arc<crate::call::Listing>>)>,
     ) -> Result<LogicalPlan> {
         if self.prepared {
             let LogicalPlan::Statement(datafusion::logical_expr::Statement::Prepare(prepare)) =

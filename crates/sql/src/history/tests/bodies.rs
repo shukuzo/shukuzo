@@ -230,7 +230,7 @@ async fn calls_limit_stops_inside_a_body() {
             let wording = crate::error::wording(&error);
             assert_eq!(
                 wording.to_string(),
-                "The calls index has no rows for block 4094, which this store keeps. Lookups over ranges without that block answer."
+                "The calls index has no rows for block 4094, which this store keeps."
             );
             assert_eq!(tonic::Status::from(wording).code(), tonic::Code::NotFound);
         }
@@ -350,7 +350,7 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
         assert_eq!(
             crate::error::wording(&error).to_string(),
             format!(
-                "{name} over blocks 4093 to 4094: the runtime of these blocks (spec 1) declares metadata this node does not read (metadata version 13). Read blocks from 4095 on."
+                "{name} over blocks 4093 to 4094: the runtime of these blocks (spec 1) declares metadata this node does not read (metadata version 13). The next readable runtime starts at block 4095."
             )
         );
     }
@@ -364,8 +364,7 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
         "extensions",
         "4093..=4094",
         "metadata version 13",
-        "WHERE block >= 4095",
-        "without address and extensions",
+        "The next readable envelope starts at block 4095.",
     ] {
         assert!(words.contains(expected), "{words}");
     }
@@ -546,7 +545,7 @@ async fn events_and_extrinsics_preserve_values() {
     let error = tests::first_error(&opened, "SELECT count(*) FROM extrinsics").await;
     assert_eq!(
         crate::error::wording(&error).to_string(),
-        "extrinsics: no history is kept at block 1; `shukuzo status` names the history this store keeps"
+        "extrinsics: no history is kept at block 1"
     );
     // reason: the body's four extrinsics cross a batch of two. The whole-value scan emits
     // one row for the events list, including when a literal projects no columns.

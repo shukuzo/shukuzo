@@ -290,73 +290,72 @@ impl DeclaredBody {
         admit: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
         let definitions = envelope.definitions.as_slice();
-        let address_field = selected_field(&selected, "address");
-        let signature_field = selected_field(&selected, "signature");
-        let extensions_field = selected_field(&selected, "extensions");
-        let call_field = selected_field(&selected, "call");
-
-        let call = match call_field {
-            Some(field) => {
-                let DataType::Struct(members) = field.data_type() else {
-                    return Err(crate::schema::alignment::AlignmentError::Incompatible);
-                };
-                if members.is_empty() {
-                    None
-                } else {
-                    Some(Program::declared(
-                        &Binding { tree: &envelope.root.components[2], definitions, outer },
-                        &Selection::new(Arc::clone(field)).with_ss58(ss58),
-                        admit,
-                    )?)
-                }
-            }
+        if selected_field(&selected, "call")
+            .is_some_and(|field| !matches!(field.data_type(), DataType::Struct(_)))
+        {
+            return Err(crate::schema::alignment::AlignmentError::Incompatible);
+        }
+        let (call_target, targets, need_extensions) = Self::root_needs(&envelope.root, &selected);
+        let call = match call_target {
+            Some(field) => Some(Program::declared(
+                &Binding { tree: &envelope.root.components[2], definitions, outer },
+                &Selection::new(Arc::clone(field)).with_ss58(ss58),
+                admit,
+            )?),
             None => None,
         };
-        let need_call = call.is_some();
-
         let mut extensions = Vec::with_capacity(envelope.root.versions.len());
-        let mut need_extensions = need_call;
-        for (version, declared) in &envelope.root.versions {
-            let label = format!("{version}");
-            let target = if let Some(field) = extensions_field
-                && let DataType::Struct(fields) = field.data_type()
-            {
-                fields.find(&label).map(|(_, member)| member)
-            } else {
-                None
-            };
+        // reason: targets has one entry per envelope version.
+        for ((version, declared), target) in envelope.root.versions.iter().zip(targets) {
             let record = extension_record(declared);
             let source = Binding { tree: &record, definitions, outer };
-            let root = if let Some(target) = target {
-                need_extensions = true;
-                Some(RootProgram::compile(&source, target, ss58, admit)?)
-            } else if need_call {
-                Some(RootProgram::skip(&source, admit)?)
-            } else {
-                None
+            let root = match target {
+                Some(field) => Some(RootProgram::compile(&source, field, ss58, admit)?),
+                None if call.is_some() => Some(RootProgram::skip(&source, admit)?),
+                None => None,
             };
             extensions.push((*version, root));
         }
-        let need_signature = signature_field.is_some() || need_extensions;
         let signature_source = Binding { tree: &envelope.root.components[1], definitions, outer };
-        let signature = if let Some(target) = signature_field {
-            Some(RootProgram::compile(&signature_source, target, ss58, admit)?)
-        } else if need_extensions {
-            Some(RootProgram::skip(&signature_source, admit)?)
-        } else {
-            None
+        let signature = match selected_field(&selected, "signature") {
+            Some(field) => Some(RootProgram::compile(&signature_source, field, ss58, admit)?),
+            None if need_extensions => Some(RootProgram::skip(&signature_source, admit)?),
+            None => None,
         };
         let address_source = Binding { tree: &envelope.root.components[0], definitions, outer };
-        let address = if let Some(target) = address_field {
-            Some(RootProgram::compile(&address_source, target, ss58, admit)?)
-        } else if need_signature {
-            Some(RootProgram::skip(&address_source, admit)?)
-        } else {
-            None
+        let address = match selected_field(&selected, "address") {
+            Some(field) => Some(RootProgram::compile(&address_source, field, ss58, admit)?),
+            None if signature.is_some() => Some(RootProgram::skip(&address_source, admit)?),
+            None => None,
         };
         let field = Arc::new(Field::new("value", DataType::Struct(selected.clone()), true));
         let general = envelope.root.general;
         Ok(Self { general, field, selected, address, signature, extensions, call })
+    }
+
+    /// Appends the wire roots of `envelope` that compiling `selected` reads.
+    pub fn needed<'tree>(
+        envelope: &'tree Envelope<Tree>,
+        selected: &Fields,
+        trees: &mut Vec<&'tree Tree>,
+    ) {
+        let (call, targets, need_extensions) = Self::root_needs(envelope, selected);
+        if call.is_some() {
+            trees.push(&envelope.components[2]);
+        }
+        // reason: targets has one entry per envelope version.
+        for ((_, declared), target) in envelope.versions.iter().zip(targets) {
+            if call.is_some() || target.is_some() {
+                trees.extend(declared.iter().map(|(_, ty)| ty));
+            }
+        }
+        let need_signature = selected_field(selected, "signature").is_some() || need_extensions;
+        if need_signature {
+            trees.push(&envelope.components[1]);
+        }
+        if selected_field(selected, "address").is_some() || need_signature {
+            trees.push(&envelope.components[0]);
+        }
     }
 
     /// The decoded `value` struct field.
@@ -411,6 +410,31 @@ impl DeclaredBody {
         }
 
         self.finish_batch(decoders, &headers, &versions, encoded.len(), admit)
+    }
+
+    fn root_needs<'selected>(
+        envelope: &Envelope<Tree>,
+        selected: &'selected Fields,
+    ) -> (Option<&'selected FieldRef>, Vec<Option<&'selected FieldRef>>, bool) {
+        let call = selected_field(selected, "call").filter(
+            |field| matches!(field.data_type(), DataType::Struct(members) if !members.is_empty()),
+        );
+        let extensions = if let Some(field) = selected_field(selected, "extensions")
+            && let DataType::Struct(fields) = field.data_type()
+        {
+            Some(fields)
+        } else {
+            None
+        };
+        let mut targets = Vec::with_capacity(envelope.versions.len());
+        let mut need_extensions = call.is_some();
+        for (version, _) in &envelope.versions {
+            let target = extensions
+                .and_then(|fields| fields.find(&format!("{version}")).map(|(_, member)| member));
+            need_extensions |= target.is_some();
+            targets.push(target);
+        }
+        (call, targets, need_extensions)
     }
 
     fn open_decoders<'input>(

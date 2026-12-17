@@ -183,9 +183,9 @@ fn retained(
             .iter()
             .rev()
             .find(|(_, row)| match row {
-                Held::Typed { declared: Some((bound, _)), retained: _ } => {
+                Held::Typed { declared: Some((definition, _)), retained: _ } => {
                     matches!(
-                        bound.definition.as_ref(),
+                        definition.as_ref(),
                         Definition::Storage { prefix: owned, entry: _ } if *owned == prefix
                     )
                 }
@@ -230,35 +230,6 @@ impl Row {
             Ok(None) => (None, None),
             Err(_) => unreachable!("a missing or unreadable runtime clears its sources"),
         }
-    }
-
-    /// Binds this change's symbolic references inside the runtime executing `block`.
-    pub fn bind(
-        &self,
-        view: &ReadView,
-        block: u32,
-        charge: &mut Charge,
-    ) -> Result<(RangeInclusive<u32>, Held), StoreError> {
-        let read = &view.committed().read;
-        let (head, _) = view.head().ok_or(StoreError::MissingHead)?;
-        let mut selected = None;
-        visit(read, &(block..=block), head, |blocks, runtime| {
-            selected = Some((blocks, runtime));
-            Ok(false)
-        })?;
-        let (blocks, runtime) = selected.ok_or(StoreError::MissingHistory { block })?;
-        let Runtime::Read(code) = runtime else {
-            return Ok((blocks, Held::Untyped(runtime.code())));
-        };
-        let table = read.open_table(code::declared::DECLARATIONS)?;
-        let mut input = Input::Recorded { table: &table, state: code::state(block).0 };
-        let mut scratch = charge.split(0);
-        let resolved = input.resolve(self, &mut OuterCache::default(), &mut scratch)?;
-        charge.absorb(scratch);
-        Ok((
-            blocks,
-            Held::Typed { declared: resolved.map(|bound| (bound, code)), retained: Vec::new() },
-        ))
     }
 
     /// Earlier physical prefixes which still hold rows for the name.
@@ -413,42 +384,6 @@ fn layout(row: Option<&Row>) -> (Outer, References) {
     (outer, row.references)
 }
 
-fn resolve(
-    row: &Row,
-    state: u32,
-    calls: &[Row],
-    events: &[Row],
-    code: &[u8; code::HASH_BYTES],
-    rows: &[(u32, Held)],
-    charge: &mut Charge,
-) -> Result<Option<Held>, StoreError> {
-    let resolved = match &row.definition {
-        Err(reason) => return Ok(Some(Held::Unread(Arc::clone(reason)))),
-        Ok(None) => None,
-        Ok(Some(held)) => {
-            let definition = Arc::clone(held);
-            let outer = dependencies(row.references, |kind| {
-                let layouts = match kind {
-                    OuterEnum::Call => calls,
-                    OuterEnum::Event => events,
-                };
-                Ok(layout(at(layouts, state)))
-            })
-            .expect("in-memory lookup is infallible");
-            Some(Resolved { definition, outer })
-        }
-    };
-    if row.references == References::default()
-        && row.state < state
-        && matches!(rows.last(), Some((_, Held::Typed { declared: _, retained: _ })))
-    {
-        return Ok(None);
-    }
-    let declared = resolved.map(|bound| (bound, *code));
-    let retained = retained(&row.retained, rows, charge)?;
-    Ok(Some(Held::Typed { declared, retained }))
-}
-
 /// Every change of the name along the selections in one captured publication.
 pub(crate) fn read(
     table: &DeclarationsTable,
@@ -470,18 +405,6 @@ pub(crate) fn read(
     } else {
         Vec::new()
     };
-    let mut calls = Vec::new();
-    let mut events = Vec::new();
-    let direct = names.iter().any(|row| row.references.calls);
-    if direct {
-        calls = steps(table, Kind::OuterCall, "", "", readable.as_ref(), charge, &mut scratch)?;
-    }
-    if names.iter().chain(&calls).any(|row| row.references.events) {
-        events = steps(table, Kind::OuterEvent, "", "", readable.as_ref(), charge, &mut scratch)?;
-    }
-    if !direct && events.iter().any(|row| row.references.calls) {
-        calls = steps(table, Kind::OuterCall, "", "", readable.as_ref(), charge, &mut scratch)?;
-    }
     let mut rows = Vec::new();
     // Name, family and retained-prefix steps are all written at selection boundaries.
     let mut selected = code::declared::selections(table, states.clone())?.peekable();
@@ -490,23 +413,8 @@ pub(crate) fn read(
     }
     for selection in selected {
         let (state, runtime) = selection?;
-        let held = match runtime {
-            Runtime::Read(code) => {
-                if let Some(Row { definition: Err(reason), state: _, references: _, retained: _ }) =
-                    at(&family, state)
-                {
-                    Held::Unread(Arc::clone(reason))
-                } else if let Some(row) = at(&names, state) {
-                    match resolve(row, state, &calls, &events, &code, &rows, charge)? {
-                        Some(held) => held,
-                        None => continue,
-                    }
-                } else {
-                    Held::UNDECLARED
-                }
-            }
-            Runtime::Unread(code) => Held::Untyped(Some(code)),
-            Runtime::Missing => Held::Untyped(None),
+        let Some(held) = step_held(state, &runtime, &names, &family, &rows, charge)? else {
+            continue;
         };
         if matches!(held, Held::Unread(_) | Held::Untyped(Some(_)))
             || rows.last().is_none_or(|(_, last)| last != &held)
@@ -520,6 +428,116 @@ pub(crate) fn read(
     }
     output.absorb(kept);
     Ok(rows)
+}
+
+fn step_held(
+    state: u32,
+    runtime: &Runtime,
+    names: &[Row],
+    family: &[Row],
+    rows: &[(u32, Held)],
+    charge: &mut Charge,
+) -> Result<Option<Held>, StoreError> {
+    let &Runtime::Read(code) = runtime else {
+        return Ok(Some(match runtime {
+            Runtime::Unread(code) => Held::Untyped(Some(*code)),
+            Runtime::Missing => Held::Untyped(None),
+            Runtime::Read(_) => unreachable!("handled above"),
+        }));
+    };
+    if let Some(Row { definition: Err(reason), state: _, references: _, retained: _ }) =
+        at(family, state)
+    {
+        return Ok(Some(Held::Unread(Arc::clone(reason))));
+    }
+    let Some(row) = at(names, state) else { return Ok(Some(Held::UNDECLARED)) };
+    match &row.definition {
+        Err(reason) => Ok(Some(Held::Unread(Arc::clone(reason)))),
+        Ok(_)
+            if row.state < state
+                && matches!(rows.last(), Some((_, Held::Typed { declared: _, retained: _ }))) =>
+        {
+            Ok(None)
+        }
+        Ok(definition) => Ok(Some(Held::Typed {
+            declared: definition.as_ref().map(|def| (Arc::clone(def), code)),
+            retained: retained(&row.retained, rows, charge)?,
+        })),
+    }
+}
+
+/// Resolves only the outer declarations reachable from `trees` at source state `state`, together
+/// with the source-state interval over which those outer declarations remain unchanged.
+pub(crate) fn outers_at(
+    read: &redb::ReadTransaction,
+    state: u32,
+    trees: &[&Tree],
+    definitions: &[Tree],
+    charge: &mut Charge,
+) -> Result<(RangeInclusive<u32>, [Layout; 2]), StoreError> {
+    let mut needed = References::default();
+    for tree in trees {
+        let each = References::reachable(tree, definitions);
+        needed.calls |= each.calls;
+        needed.events |= each.events;
+    }
+    if !needed.calls && !needed.events {
+        return Ok((0..=u32::MAX, [None, None]));
+    }
+    let table = read.open_table(code::declared::DECLARATIONS)?;
+    let mut kept = charge.split(0);
+    let (span, layouts) = load_outers_in(&table, state, u32::MAX, needed, &mut kept)?;
+    let outers = require_outers(layouts)?;
+    charge.absorb(kept);
+    Ok((span, outers))
+}
+
+fn load_outers_in(
+    table: &DeclarationsTable,
+    state: u32,
+    end: u32,
+    needed: References,
+    charge: &mut Charge,
+) -> Result<(RangeInclusive<u32>, [Option<Outer>; 2]), StoreError> {
+    let (mut start, mut bound) = (0_u32, end);
+    let mut input = Input::Recorded { table, state };
+    let layouts = dependencies(needed, |kind| {
+        let name = match kind {
+            OuterEnum::Call => Kind::OuterCall,
+            OuterEnum::Event => Kind::OuterEvent,
+        };
+        let row = input.load(name, "", "", charge)?;
+        if let Some(row) = &row {
+            start = start.max(row.state);
+        }
+        bound = bound.min(outer_end(table, name, state, bound)?);
+        let (outer, references) = layout(row.as_ref());
+        Ok((Some(outer), references))
+    })?;
+    Ok((start..=bound, layouts))
+}
+
+fn require_outers(layouts: [Option<Outer>; 2]) -> Result<[Layout; 2], StoreError> {
+    let [call, event] = layouts;
+    let call = call.map(|outer| required(&outer, OuterEnum::Call).cloned()).transpose()?;
+    let event = event.map(|outer| required(&outer, OuterEnum::Event).cloned()).transpose()?;
+    Ok([call, event])
+}
+
+fn outer_end(
+    table: &DeclarationsTable,
+    name: Kind,
+    state: u32,
+    end: u32,
+) -> Result<u32, StoreError> {
+    if state < end {
+        let key = (name.tag(), "");
+        let mut changes = table.range((key, ("", state + 1))..=(key, ("", end)))?;
+        if let Some((next, _)) = changes.next().transpose()? {
+            return Ok(next.value().1.1 - 1);
+        }
+    }
+    Ok(end)
 }
 
 type Layout = Option<Arc<Wire<Tree>>>;
@@ -564,34 +582,22 @@ impl Definitions {
         charge: &mut Charge,
     ) -> Result<Option<(u32, [Layout; 2])>, StoreError> {
         let needed = References::reachable(tree, definitions);
-        let state = *states.start();
-        let mut end = *states.end();
+        let (state, end) = (*states.start(), *states.end());
         if !needed.calls && !needed.events {
             return Ok((usage == ValueUse::Always).then_some((end, [None, None])));
         }
         // Either outer can reach the other, but unchanged keys need no decoding.
-        let calls = self.outer_end(Kind::OuterCall, state, end)?;
-        let events = self.outer_end(Kind::OuterEvent, state, end)?;
-        if usage == ValueUse::OnChange && calls == end && events == end {
+        if usage == ValueUse::OnChange
+            && outer_end(&self.table, Kind::OuterCall, state, end)? == end
+            && outer_end(&self.table, Kind::OuterEvent, state, end)? == end
+        {
             return Ok(None);
         }
-        let mut input = Input::Recorded { table: &self.table, state };
-        let layouts = dependencies(needed, |kind| {
-            let (name, last) = match kind {
-                OuterEnum::Call => (Kind::OuterCall, calls),
-                OuterEnum::Event => (Kind::OuterEvent, events),
-            };
-            end = end.min(last);
-            let row = input.load(name, "", "", charge)?;
-            let (outer, references) = layout(row.as_ref());
-            Ok((Some((outer, kind)), references))
-        })?;
-        if usage == ValueUse::OnChange && end == *states.end() {
+        let (span, layouts) = load_outers_in(&self.table, state, end, needed, charge)?;
+        if usage == ValueUse::OnChange && *span.end() == end {
             return Ok(None);
         }
-        let [call, event] = layouts
-            .map(|item| item.map(|(outer, kind)| required(&outer, kind).cloned()).transpose());
-        Ok(Some((end, [call?, event?])))
+        Ok(Some((*span.end(), require_outers(layouts)?)))
     }
 
     /// Reads the next present step. Keep its charge until the step is dropped.
@@ -627,17 +633,6 @@ impl Definitions {
             }
             return Ok(Some(DefinitionRun { key, step, states: state..=end }));
         }
-    }
-
-    fn outer_end(&self, name: Kind, state: u32, end: u32) -> Result<u32, StoreError> {
-        if state < end {
-            let key = (name.tag(), "");
-            let mut changes = self.table.range((key, ("", state + 1))..=(key, ("", end)))?;
-            if let Some((next, _)) = changes.next().transpose()? {
-                return Ok(next.value().1.1 - 1);
-            }
-        }
-        Ok(end)
     }
 }
 
@@ -1042,7 +1037,7 @@ fn selected(
     })
 }
 
-/// Every complete execution interval meeting the request, including a leading gap.
+/// Every complete execution interval meeting the request, from the first recorded selection.
 pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, StoreError>>(
     read: &redb::ReadTransaction,
     blocks: &RangeInclusive<u32>,
@@ -1053,14 +1048,17 @@ pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, Store
         return Ok(());
     }
     let table = read.open_table(code::declared::DECLARATIONS)?;
-    let mut current = Runtime::Missing;
+    let mut current: Option<Runtime> = None;
     let mut first = 0;
     for selection in
         code::declared::selections(&table, code::state(*blocks.start()).0..=code::state(head).0)?
     {
         let (state, runtime) = selection?;
         if state != 0 {
-            if state >= *blocks.start() && !emit(first..=state, current)? {
+            if let Some(previous) = current
+                && state >= *blocks.start()
+                && !emit(first..=state, previous)?
+            {
                 return Ok(());
             }
             if state >= *blocks.end() {
@@ -1068,9 +1066,11 @@ pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, Store
             }
             first = state + 1;
         }
-        current = runtime;
+        current = Some(runtime);
     }
-    let _ = emit(first..=head, current)?;
+    if let Some(previous) = current {
+        let _ = emit(first..=head, previous)?;
+    }
     Ok(())
 }
 
@@ -1164,22 +1164,23 @@ pub(crate) fn require(
 ) -> Result<(), StoreError> {
     let states = code::parents(blocks);
     let held = history::kept(chain, current, &states, charge)?;
-    let missing = crate::availability::unkept_in(&held, &states);
+    let missing = crate::availability::unkept_in(&held, &states)
+        .map(|state| if state == *states.start() { *blocks.start() } else { state + 1 });
     // State s types block s + 1, and state zero also types genesis.
-    let end = match missing {
-        Some(0) => return Err(StoreError::MissingCode { block: 0 }),
-        Some(state) => state,
-        None => *blocks.end(),
-    };
-    visit(&current.read, blocks, end, |interval, runtime| match runtime {
-        Runtime::Read(_) => Ok(true),
-        Runtime::Unread(_) | Runtime::Missing => {
-            let block = (*interval.start()).max(*blocks.start());
-            Err(unavailable(&current.read, runtime.code().as_ref(), block, charge))
-        }
-    })?;
+    if let Some(end) = match missing {
+        Some(block) => block.checked_sub(1),
+        None => Some(*blocks.end()),
+    } {
+        visit(&current.read, blocks, end, |interval, runtime| match runtime {
+            Runtime::Read(_) => Ok(true),
+            Runtime::Unread(_) | Runtime::Missing => {
+                let block = (*interval.start()).max(*blocks.start());
+                Err(unavailable(&current.read, runtime.code().as_ref(), block, charge))
+            }
+        })?;
+    }
     if let Some(block) = missing {
-        return Err(StoreError::MissingCode { block });
+        return Err(StoreError::MissingHistory { block });
     }
     Ok(())
 }

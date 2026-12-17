@@ -33,21 +33,17 @@ pub struct Shape {
 
 impl Shape {
     /// Reads the logical root without compiling its wire decoder.
-    pub fn bound(
-        name: &str,
-        source: &Binding<'_>,
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        Self::read(name, source.tree, Place::Root, charge)
+    pub fn bound(name: &str, tree: &Tree, charge: &mut Charge) -> Result<Self, AlignmentError> {
+        Self::read(name, tree, Place::Root, charge)
     }
 
     /// Reads a root that reserves NULL for absence, such as a storage value.
     pub fn bound_reserved(
         name: &str,
-        source: &Binding<'_>,
+        tree: &Tree,
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        Self::read(name, source.tree, Place::Member, charge)
+        Self::read(name, tree, Place::Member, charge)
     }
 
     /// Describes the incompatible members of two logical shapes at `path`.
@@ -159,7 +155,7 @@ impl Declaration {
         source: &Binding<'_>,
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        Self::compile(Shape::bound(name, source, charge)?, source, charge)
+        Self::compile(Shape::bound(name, source.tree, charge)?, source, charge)
     }
 
     /// The unprojected shape that describes the local wire encoding.

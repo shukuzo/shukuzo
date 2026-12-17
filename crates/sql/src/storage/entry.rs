@@ -10,7 +10,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::{ReadView, StoreError, file, schema};
+use shukuzo_store::{ReadView, StoreError, code, file, schema};
 
 use crate::session::control::StatementControl;
 use crate::storage::{Aligned, Declaration, Declared, KeyPart, KeyUse};
@@ -76,19 +76,15 @@ impl Reader<'_> {
         while let Some(first) = pending.first() {
             let declared = &first.declared;
             let mut scratch = work.split(0);
-            let (span, resolved) = declared.resolve(self.view, first.block, &mut scratch)?;
+            let span =
+                crate::storage::readable(self.view, &declared.name, first.block, &mut scratch)?;
             let count = pending.partition_point(|request| {
                 request.declared.first == declared.first && request.block <= *span.end()
             });
             let (group, rest) =
                 pending.split_at_checked(count).expect("the group is a prefix of the requests");
             pending = rest;
-            let storage = resolved.storage();
-            let binding = resolved
-                .bind(&storage.root.value, &storage.definitions)
-                .map_err(error::external("declarations"))?;
-            let program = Program::declared(&binding, &selection, &mut work)
-                .map_err(error::external("entry value"))?;
+            let program = self.compile_value(declared, first.block, &selection, &mut work)?;
             self.read(keys, group, declared, runs.len(), &mut values, &mut work)?;
             work.reserve(&mut runs, 1).map_err(lookup::memory)?;
             runs.push((program, declared.storage().default_value()));
@@ -234,6 +230,31 @@ impl Reader<'_> {
             *slot = key.map(|_| Slot { run, block, stored });
         }
         Ok(())
+    }
+
+    fn compile_value(
+        &self,
+        declared: &Declaration,
+        block: u32,
+        selection: &shukuzo_core::decode::program::declared::Selection,
+        charge: &mut Charge,
+    ) -> Result<Program> {
+        let storage = declared.wire();
+        let mut scratch = charge.split(0);
+        let (_, loaded) = crate::storage::outers(
+            self.view,
+            code::state(block).0,
+            &[&storage.root.value],
+            &storage.definitions,
+            "declarations",
+            &mut scratch,
+        )?;
+        let binding = shukuzo_core::decode::program::declared::Binding {
+            tree: &storage.root.value,
+            definitions: &storage.definitions,
+            outer: loaded.each_ref().map(Option::as_ref),
+        };
+        Program::declared(&binding, selection, charge).map_err(error::external("entry value"))
     }
 }
 

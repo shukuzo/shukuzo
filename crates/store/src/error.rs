@@ -1170,13 +1170,12 @@ impl StoreError {
             Self::TimeInversion { block } => write!(output, "slot start at block {block} precedes block {}", block - 1),
             Self::MissingSlot { block } => write!(output, "no consensus slot at block {block}"),
             Self::MissingHeader { block } => write!(output, "no header is kept at block {block}"),
-            Self::MissingHistory { block } => write!(
-                output,
-                "no history is kept at block {block}; `shukuzo status` names the history this store keeps"
-            ),
+            Self::MissingHistory { block } => {
+                write!(output, "no history is kept at block {block}")
+            }
             Self::MissingIndexRows { index, block } => write!(
                 output,
-                "The {} index has no rows for block {block}, which this store keeps. Lookups over ranges without that block answer.",
+                "The {} index has no rows for block {block}, which this store keeps.",
                 index.name()
             ),
             Self::MissingJustification { block } => {
@@ -1296,7 +1295,7 @@ impl StoreError {
             Self::UnknownEntry { block } => {
                 write!(output, "storage entry is not declared at block {block}")
             }
-            Self::KeysPending { block } => write!(output, "Key membership changed at block {block} and the keys index from that block is still being written. Lookups below that block answer now."),
+            Self::KeysPending { block } => write!(output, "Key membership changed at block {block} and the keys index from that block is still being written."),
             Self::UnknownIndex { block } => write!(output, "index is not a candidate at block {block}"),
             Self::UnknownJustification { block } => {
                 write!(output, "no justification of block {block} is kept")

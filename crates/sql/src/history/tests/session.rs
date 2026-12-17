@@ -271,3 +271,17 @@ async fn the_catalogue_lists_its_declared_relations() {
     let names: Vec<_> = whole.schema().fields().iter().map(|field| field.name().clone()).collect();
     assert_eq!(names, ["table_catalog", "table_schema", "table_name", "table_type"]);
 }
+
+#[tokio::test]
+async fn one_pass_builds_a_hash_join_for_a_filtered_cte() {
+    let (_directory, store) = tests::demand::closed_history(
+        &scale_info::meta_type::<u32>(),
+        [7_u32.to_le_bytes().to_vec()],
+    );
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "WITH f AS (SELECT r.routine_name, r.specific_name AS rs, p.parameter_name, p.specific_name AS ps FROM information_schema.routines r, information_schema.parameters p) SELECT routine_name, parameter_name FROM f WHERE rs = ps";
+    let (plan, _) = tests::executed(&session, sql).await;
+    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(display.contains("HashJoinExec"), "{display}");
+    assert!(!display.contains("NestedLoopJoinExec"), "{display}");
+}

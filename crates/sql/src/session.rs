@@ -440,6 +440,9 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
         .with_information_schema(false)
         .with_create_default_catalog_and_schema(false);
     config.options_mut().optimizer.prefer_existing_sort = true;
+    // reason: one pass suffices because materialize has already pushed filters into joins and
+    // scans for every statement before the main pass runs.
+    config.options_mut().optimizer.max_passes = 1;
     // reason: in-place sorting keeps the complete sort kernel within the statement's execution slot.
     config.options_mut().execution.sort_in_place_threshold_bytes = usize::MAX;
     // reason: a sort above a union sorts once after the gather, not once per input.
@@ -885,38 +888,36 @@ impl Session {
         &mut self,
         statement: &mut Statement,
         prepared: &tables::Statement,
-        references: &[TableReference],
-    ) -> Result<(), DataFusionError> {
+    ) -> Result<Option<Arc<crate::call::Listing>>, DataFusionError> {
         let mut query = statement;
         // Bound: unwraps one Explain wrapper per pass until reaching the inner statement.
         while let Statement::Explain(explain) = query {
             query = &mut explain.statement;
         }
-        let Statement::Statement(ast) = query else { return Ok(()) };
-        // DataFusion synthesizes references to every information schema table for any SHOW.
-        let discovery = if self.information_schema
-            && !prepared.declarations_only
-            && matches!(
-                ast.as_ref(),
-                ast::Statement::Query(_) | ast::Statement::ShowFunctions { filter: _ }
-            ) {
-            references
-        } else {
-            &[]
-        };
-        let mut bindings = crate::call::Bindings::try_new(
+        let Statement::Statement(ast) = query else { return Ok(None) };
+        let mut bindings = crate::call::Bindings::new(
             &self.declared.functions,
             &mut self.state,
             prepared,
             &self.control,
             self.executor.as_ref(),
             self.reuse.as_mut().map(state::Reuse::names),
-            discovery,
-        )?;
-        if let Some((owner, member)) = ss58::expressions(ast, &mut bindings)? {
+        );
+        let listing = if self.information_schema
+            && !prepared.declarations_only
+            && matches!(
+                ast.as_ref(),
+                ast::Statement::Query(_) | ast::Statement::ShowFunctions { filter: _ }
+            ) {
+            Some(bindings.listing())
+        } else {
+            None
+        };
+        let missing = ss58::expressions(ast, &mut bindings)?;
+        if let Some((owner, member)) = missing {
             return Err(missing_call(prepared, &owner, &member)?);
         }
-        Ok(())
+        Ok(listing)
     }
 
     async fn prepare_inner(
@@ -954,7 +955,7 @@ impl Session {
             &self.state,
             mode,
         ));
-        self.bind_calls(&mut statement, &prepared, &references)?;
+        let listing = self.bind_calls(&mut statement, &prepared)?;
         let original_config = self.state.config().clone();
         let mut planning_config = original_config.clone().with_extension(Arc::clone(&prepared));
         if planning_config.information_schema() != self.information_schema {
@@ -970,7 +971,8 @@ impl Session {
         let planned = planner::plan(&self.state, statement, count).await;
         drop(bound);
         *self.state.config_mut() = original_config;
-        let discover = if self.information_schema { Some(&self.state) } else { None };
+        let discover =
+            if self.information_schema { Some((&self.state, listing.as_ref())) } else { None };
         let (plan, read) = planned?;
         if let Some(fields) = fields {
             let _ = plan.visit(fields)?;

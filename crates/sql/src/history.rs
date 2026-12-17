@@ -890,7 +890,7 @@ fn narrow_by_time(
             relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
             && !selected.is_empty()
         {
-            selected = block::time::narrowed(clock, selected, &times, filter, "block")?;
+            selected = block::time::narrowed(clock, selected, &times, filter)?;
         }
     }
     Ok(selected)

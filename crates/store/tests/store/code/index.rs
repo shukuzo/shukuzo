@@ -1099,12 +1099,11 @@ fn index_sources_survive_pruning() {
             selected.push((states, selection.is_some()));
         }
         // reason: state 29 runs the added code and 30 and 31 the code that removes it; under the
-        // window no `:code` snapshot at or below them is kept, so neither run reads its code and
-        // the two absent runs coalesce.
+        // window no `:code` snapshot at or below them is kept, so no run is emitted.
         let (first, last) = (headers[1].number, headers[3].number);
         let expected = match window {
             None => vec![(first..=first, true), (first + 1..=last, true)],
-            Some(_) => vec![(first..=last, false)],
+            Some(_) => Vec::new(),
         };
         assert_eq!(selected, expected, "{window:?}");
         if window.is_some() && blocks.is_none() {

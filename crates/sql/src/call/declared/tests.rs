@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use arrow::array::AsArray as _;
 use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Expr, LogicalPlan, ScalarUDF};
 use frame_metadata::v15;
+use futures::TryStreamExt as _;
 use parity_scale_codec::Encode as _;
 use scale_info::build::Fields;
 use scale_info::{Path, Registry, Type, TypeInfo};
@@ -50,10 +52,14 @@ async fn null_arguments_follow_the_method_declaration() {
         }],
         docs: Vec::new(),
     });
-    let code = runtime::metadata_code(1, 1, metadata.into());
-    let state = BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code)]);
-    let (_directory, store, _, _, _) =
-        runtimes::setup(&[state], serde_json::json!({}), serde_json::json!({}), 0);
+    let state = |spec| {
+        let code = runtime::metadata_code(spec, 1, metadata.clone().into());
+        BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code)])
+    };
+    let states = [state(1), state(2)];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let session = crate::session::Head::new(store).session(None, 64 << 20).unwrap().unwrap();
     let function = method(&session, "SELECT Api.page(NULL, 50, NULL)").await;
     let binding = function.inner().downcast_ref::<Callable>().unwrap();
@@ -64,11 +70,16 @@ async fn null_arguments_follow_the_method_declaration() {
     let mut input =
         |args: &[ColumnarValue]| methods.input(&binding.0.scope, args, 0, 0, &mut charge).unwrap();
     assert!(input(&[limit.clone(), null.clone(), limit.clone()]).is_none());
-    let (_, bytes) = input(&[null.clone(), limit, null]).expect("optional NULL calls the method");
+    let (_, bytes) =
+        input(&[null.clone(), limit, null.clone()]).expect("optional NULL calls the method");
     assert_eq!(bytes, (None::<u32>, 50_u32, None::<u32>).encode());
+    let bad = ColumnarValue::Scalar(ScalarValue::Utf8(Some(String::from("bad"))));
+    let error =
+        methods.input(&binding.0.scope, &[null.clone(), bad, null], 0, 1, &mut charge).unwrap_err();
+    assert!(crate::wording(&error).to_string().starts_with("block 1 (spec 2):"), "{error}");
 
     let hash = Tree::Option(Box::new(Tree::Bytes(Some(32))));
-    let domain = Shape::bound("hash", &(&hash).into(), &mut charge).unwrap().column().unwrap();
+    let domain = Shape::bound("hash", &hash, &mut charge).unwrap().column().unwrap();
     let text = ScalarValue::Utf8(None);
     let encoded = declared::encode_argument(&domain, &text, None, &mut charge).unwrap();
     assert_eq!(encoded, None::<[u8; 32]>.encode());
@@ -97,10 +108,9 @@ fn only_the_sdk_account_takes_ss58_text() {
     let sdk_tree = runtime.tree(sdk_id).unwrap();
     let foreign_tree = runtime.tree(foreign_id).unwrap();
     let mut charge = Charge::default();
-    let sdk_domain =
-        Shape::bound("sdk", &(&sdk_tree).into(), &mut charge).unwrap().column().unwrap();
+    let sdk_domain = Shape::bound("sdk", &sdk_tree.root, &mut charge).unwrap().column().unwrap();
     let foreign_domain =
-        Shape::bound("foreign", &(&foreign_tree).into(), &mut charge).unwrap().column().unwrap();
+        Shape::bound("foreign", &foreign_tree.root, &mut charge).unwrap().column().unwrap();
     let account = AccountId32::new([7; 32]);
     let format = Format::bind(42).unwrap();
     let address = account.to_ss58check_with_version(42_u16.into());
@@ -187,4 +197,100 @@ async fn absent_method_names_the_requested_block_and_every_declaration() {
         crate::wording(&error).to_string(),
         "runtime API Api.foo is not declared at block 2: the runtime's metadata there declares no runtime API. It is declared over blocks 0 to 0, 3 to 3."
     );
+}
+
+fn listing(size: usize) -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {
+    let mut metadata = bodies::metadata(scale_info::meta_type::<u32>(), Vec::new());
+    let method = |name: &str, docs| v15::RuntimeApiMethodMetadata {
+        name: name.to_owned(),
+        inputs: vec![v15::RuntimeApiMethodParamMetadata {
+            name: "key".into(),
+            ty: metadata.extrinsic.address_ty,
+        }],
+        output: metadata.outer_enums.event_enum_ty,
+        docs,
+    };
+    metadata.apis.push(v15::RuntimeApiMetadata {
+        name: "Api".into(),
+        methods: vec![method("one", Vec::new()), method("two", vec!["x".repeat(size)])],
+        docs: Vec::new(),
+    });
+    let code = runtime::metadata_code(1, 1, metadata.into());
+    let state = BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code)]);
+    let (directory, store, _, _, _) =
+        runtimes::setup(&[state], serde_json::json!({}), serde_json::json!({}), 0);
+    (directory, store)
+}
+
+#[tokio::test]
+async fn typed_planning_reads_only_the_method() {
+    let (_directory, store) = listing(0);
+    let reads = crate::probe::tests::Watch::outers(&store);
+    let head = crate::session::Head::new(store);
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let control = Arc::clone(session.control());
+    let _schema = session.schema("SELECT Api.one(1)", Vec::new()).await.unwrap();
+    assert_eq!(reads.passes(), 0);
+    assert_eq!((control.blocks_read(), control.bytes_fetched()), (0, 0));
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let stream = session.stream("SELECT Ledger.Events(block => 0)", Vec::new()).await.unwrap();
+    assert_eq!(reads.passes(), 0);
+    let rows = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(rows[0].num_rows(), 1);
+    assert_eq!(reads.passes(), 1);
+}
+
+#[tokio::test]
+async fn routines_resolve_matching_names() {
+    let (_directory, store) = listing(0);
+    let head = crate::session::Head::new(Arc::clone(&store));
+    for (table, column, expected) in
+        [("routines", "routine_name", 1), ("parameters", "specific_name", 2)]
+    {
+        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let reads = crate::probe::tests::Watch::functions(&store);
+        let sql = format!(
+            "SELECT {column} FROM information_schema.{table} WHERE {column} LIKE 'Api.on%'"
+        );
+        let stream = session.stream(&sql, Vec::new()).await.unwrap();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(
+            batches.iter().map(arrow::array::RecordBatch::num_rows).sum::<usize>(),
+            expected
+        );
+        assert_eq!(reads.passes(), 1);
+    }
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let stream = session
+        .stream("SELECT routine_name FROM information_schema.routines", Vec::new())
+        .await
+        .unwrap();
+    let names: Vec<String> = stream
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            let column = batch.column(0).as_string::<i32>();
+            (0..batch.num_rows()).map(|row| column.value(row).to_owned()).collect::<Vec<_>>()
+        })
+        .collect();
+    for expected in ["abs", "count", "row_number", "Api.one", "Api.two"] {
+        assert!(names.iter().any(|name| name == expected), "missing {expected}");
+    }
+}
+
+#[tokio::test]
+async fn routine_memory_refusal_keeps_the_account_error() {
+    let limit = 1 << 20;
+    let (_directory, store) = listing(limit * 2);
+    let head = crate::session::Head::new(store);
+    let session = head.session(None, limit).unwrap().unwrap();
+    let sql = "SELECT data_type FROM information_schema.routines WHERE routine_name = 'Api.two'";
+    let stream = session.stream(sql, Vec::new()).await.unwrap();
+    let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+    let status = tonic::Status::from(crate::error::wording(&error));
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert!(status.message().contains("Api.two"), "{status}");
+    assert!(status.message().contains("when declared call asked for"), "{status}");
 }

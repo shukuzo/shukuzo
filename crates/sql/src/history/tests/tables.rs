@@ -1962,7 +1962,7 @@ async fn refusals_say_what_was_written_and_what_to_write() {
                 "SELECT value FROM Measure.Map TIMESTAMP AS OF '2024-03-01 12:00' WHERE key_0 = 1",
             ),
             String::from(
-                "TIMESTAMP AS OF '2024-03-01 12:00': not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z').",
+                "TIMESTAMP AS OF '2024-03-01 12:00': not a timestamp, date, or time with its offset.",
             ),
         ),
         (
@@ -1998,9 +1998,7 @@ async fn refusals_say_what_was_written_and_what_to_write() {
         ),
         (
             format!("SELECT length('{}')", "x".repeat(70_000)),
-            String::from(
-                "the statement is 70017 bytes; a statement has at most 65536. Pass long values as parameters.",
-            ),
+            String::from("the statement is 70017 bytes; a statement has at most 65536."),
         ),
     ] {
         let error =
@@ -2024,9 +2022,7 @@ async fn unsupported_versions_fail_before_table_resolution() {
         let error =
             session.prepare(&sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
         let expected = if version.starts_with("TIMESTAMP AS OF") {
-            format!(
-                "{version}: not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z')."
-            )
+            format!("{version}: not a timestamp, date, or time with its offset.")
         } else {
             String::from("unsupported table version on Measure.Map")
         };
@@ -2166,7 +2162,7 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
         let error = tests::first_error(&session, "SELECT count(*) FROM extrinsics").await;
         assert_eq!(
             crate::error::wording(&error).to_string(),
-            "extrinsics: no history is kept at block 1; `shukuzo status` names the history this store keeps"
+            "extrinsics: no history is kept at block 1"
         );
         if typed {
             let rows =
@@ -2441,9 +2437,7 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
         let error = result.unwrap().try_next().await.unwrap_err();
         assert_eq!(
             crate::error::wording(&error).to_string(),
-            format!(
-                "{refused}: no history is kept at block 1; `shukuzo status` names the history this store keeps"
-            ),
+            format!("{refused}: no history is kept at block 1"),
             "{sql}"
         );
     }
