@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, Datum, Scalar};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::common::types::NativeType;
 use datafusion::common::{
     self, Column, DFSchema, DataFusionError, ExprSchema, Result, ScalarValue, SchemaError,
@@ -24,6 +24,109 @@ use datafusion::sql::sqlparser::ast::BinaryOperator;
 
 #[derive(Debug)]
 pub(crate) struct Checked;
+
+/// Keeps mixed floating-point and decimal comparisons, `CASE`, and union functions in `Float64`
+/// instead of letting `DataFusion` downcast floats to `Decimal128(30, 15)`.
+#[derive(Debug)]
+pub(crate) struct FloatCoercion;
+
+impl FloatCoercion {
+    pub(crate) fn needed(expression: &Expr) -> bool {
+        matches!(expression, Expr::Between(_) | Expr::InList(_) | Expr::Case(_))
+            || matches!(expression, Expr::BinaryExpr(binary) if is_comparison(binary.op))
+            || matches!(
+                expression,
+                Expr::ScalarFunction(function) if is_union_function(function.func.name())
+            )
+    }
+}
+
+fn is_union_function(name: &str) -> bool {
+    matches!(name, "nullif" | "coalesce" | "nvl2" | "greatest" | "least")
+}
+
+fn is_comparison(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+    )
+}
+
+fn promote(operands: &mut [&mut Expr], schema: &DFSchema) -> bool {
+    let mut has_float = false;
+    let mut decimals = Vec::new();
+    for operand in operands {
+        if let Ok(kind) = operand_type(operand, schema) {
+            has_float |= kind.is_floating();
+            if kind.is_decimal() {
+                decimals.push(operand);
+            }
+        }
+    }
+    if !has_float || decimals.is_empty() {
+        return false;
+    }
+    for operand in decimals {
+        let value = core::mem::replace(*operand, Expr::Literal(ScalarValue::Null, None));
+        **operand = datafusion::logical_expr::expr_fn::cast(value, DataType::Float64);
+    }
+    true
+}
+
+fn promote_expression(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
+    let changed = if let Expr::BinaryExpr(binary) = &mut expr
+        && is_comparison(binary.op)
+    {
+        promote(&mut [&mut binary.left, &mut binary.right], schema)
+    } else if let Expr::Between(range) = &mut expr {
+        promote(&mut [&mut range.expr, &mut range.low, &mut range.high], schema)
+    } else if let Expr::InList(in_list) = &mut expr {
+        let mut operands = vec![in_list.expr.as_mut()];
+        operands.extend(in_list.list.iter_mut());
+        promote(&mut operands, schema)
+    } else if let Expr::Case(case) = &mut expr {
+        let mut updated = false;
+        if let Some(base) = &mut case.expr {
+            let mut whens = vec![base.as_mut()];
+            whens.extend(case.when_then_expr.iter_mut().map(|(when, _)| when.as_mut()));
+            updated |= promote(&mut whens, schema);
+        }
+        let mut values: Vec<_> =
+            case.when_then_expr.iter_mut().map(|(_, then)| then.as_mut()).collect();
+        values.extend(case.else_expr.iter_mut().map(Box::as_mut));
+        updated | promote(&mut values, schema)
+    } else if let Expr::ScalarFunction(function) = &mut expr
+        && is_union_function(function.func.name())
+    {
+        let mut operands: Vec<_> = function.args.iter_mut().collect();
+        promote(&mut operands, schema)
+    } else {
+        false
+    };
+    if changed { Transformed::yes(expr) } else { Transformed::no(expr) }
+}
+
+impl FunctionRewrite for FloatCoercion {
+    fn name(&self) -> &str {
+        "float_decimal_coercion"
+    }
+
+    fn rewrite(
+        &self,
+        expr: Expr,
+        schema: &DFSchema,
+        _: &ConfigOptions,
+    ) -> Result<Transformed<Expr>> {
+        Ok(promote_expression(expr, schema))
+    }
+}
 
 impl Checked {
     pub(crate) fn needed(expression: &Expr) -> bool {
@@ -154,9 +257,9 @@ impl ExprPlanner for Quotient {
         if !matches!(expr.op, BinaryOperator::Minus | BinaryOperator::Divide) {
             return Ok(PlannerResult::Original(expr));
         }
-        let left = operand_type(&expr.left, schema)?;
-        let right = operand_type(&expr.right, schema)?;
         if expr.op == BinaryOperator::Minus {
+            let left = operand_type(&expr.left, schema)?;
+            let right = operand_type(&expr.right, schema)?;
             if !left.is_unsigned_integer() || !right.is_unsigned_integer() {
                 return Ok(PlannerResult::Original(expr));
             }
@@ -172,6 +275,8 @@ impl ExprPlanner for Quotient {
                 difference, wide,
             )));
         }
+        let left = promoted_type(&expr.left, schema)?;
+        let right = promoted_type(&expr.right, schema)?;
         // An untyped NULL takes the other operand's type under native coercion.
         if left.is_null() || right.is_null() {
             return Ok(PlannerResult::Original(expr));
@@ -192,6 +297,14 @@ impl ExprPlanner for Quotient {
             vec![expr.left, expr.right],
         ))))
     }
+}
+
+fn promoted_type(operand: &Expr, schema: &DFSchema) -> Result<DataType> {
+    if !operand.exists(|node| Ok(FloatCoercion::needed(node)))? {
+        return operand_type(operand, schema);
+    }
+    let rewritten = operand.clone().transform_up(|node| Ok(promote_expression(node, schema)))?.data;
+    operand_type(&rewritten, schema)
 }
 
 /// The operand types for `max(16, s1 + 4, s2)` quotient digits: the dividend widened in the

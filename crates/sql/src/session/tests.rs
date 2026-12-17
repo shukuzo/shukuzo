@@ -664,3 +664,59 @@ async fn deferred_prepare_returns_session_state() {
     assert!(second_reused);
     assert!(second.schemas("SELECT * FROM blocks VERSION AS OF $1", None).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn floating_and_decimal_operands_coerce_to_float64() {
+    let (_directory, store) = crate::history::tests::genesis_store(1);
+    let head = Head::new(store);
+    let scalar = async |sql: &str| {
+        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let stream = session.stream(sql, Vec::new()).await.unwrap();
+        let batches: Vec<arrow::array::RecordBatch> = stream.try_collect().await.unwrap();
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap()
+    };
+    let big = "11839599058664509";
+    for sql in [
+        format!("SELECT NULLIF(CAST({big} AS DOUBLE), 0.0)"),
+        format!(
+            "SELECT CAST(1000000000000000 AS DOUBLE) * 100.0 / NULLIF(CAST({big} AS DOUBLE), 0.0)"
+        ),
+        format!("SELECT 1.0 / NULLIF(CAST({big} AS DOUBLE), 0.0)"),
+        format!("SELECT 1 / NULLIF(CAST({big} AS DOUBLE), 0.0)"),
+        format!("SELECT 1.0 / CASE WHEN false THEN 0.0 ELSE CAST({big} AS DOUBLE) END"),
+        format!(
+            "SELECT SUM(v) / NULLIF(t, 0.0) FROM (SELECT 1.0 AS v, CAST({big} AS DOUBLE) AS t) GROUP BY NULLIF(t, 0.0)"
+        ),
+        format!("SELECT COALESCE(CAST({big} AS DOUBLE), 0.0)"),
+        format!("SELECT CASE WHEN true THEN CAST({big} AS DOUBLE) ELSE 0.0 END"),
+        format!("SELECT GREATEST(CAST({big} AS DOUBLE), 0.0)"),
+        format!("SELECT LEAST(CAST({big} AS DOUBLE), 0.0)"),
+        format!("SELECT NVL2(1, CAST({big} AS DOUBLE), 0.0)"),
+        format!("SELECT NVL2(CAST({big} AS DOUBLE), 1.0, 2.0)"),
+    ] {
+        let value = scalar(&sql).await;
+        assert!(matches!(value, ScalarValue::Float64(Some(_))), "{sql}: {value:?}");
+    }
+    for (sql, expected) in [
+        (format!("SELECT CAST({big} AS DOUBLE) > 0.0"), true),
+        (format!("SELECT CAST({big} AS DOUBLE) BETWEEN 0.0 AND 1e20"), true),
+        (format!("SELECT CAST({big} AS DOUBLE) IN (0.0, 1.0)"), false),
+        (format!("SELECT CASE CAST({big} AS DOUBLE) WHEN 0.0 THEN false ELSE true END"), true),
+        (String::from("SELECT 1.5 > 1.0"), true),
+    ] {
+        assert_eq!(scalar(&sql).await, ScalarValue::Boolean(Some(expected)), "{sql}");
+    }
+    for sql in [
+        "SELECT 1 / 1e9",
+        "SELECT CAST(1 AS DECIMAL(10, 2)) + 0.0",
+        "SELECT COALESCE(CAST(1 AS DECIMAL(10, 2)), 0.0)",
+        "SELECT NVL2(1, 1.0, 2.0)",
+    ] {
+        let value = scalar(sql).await;
+        assert!(
+            matches!(value.data_type(), arrow::datatypes::DataType::Decimal128(..)),
+            "{sql}: {:?}",
+            value.data_type()
+        );
+    }
+}

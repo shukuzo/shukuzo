@@ -500,13 +500,17 @@ fn install_physical_rules(state: &mut SessionStateBuilder) {
 fn install_analyzer_rules(state: &mut SessionStateBuilder, comparisons: Arc<ss58::Comparisons>) {
     let analyzer = state.analyzer().get_or_insert_default();
     let mut rules: Vec<Arc<dyn datafusion::optimizer::analyzer::AnalyzerRule + Send + Sync>> =
-        Vec::with_capacity(analyzer.rules.len() + 3);
+        Vec::with_capacity(analyzer.rules.len() + 4);
     // Account IN operands must be comparable before native coercion. Checked operators use its
     // resulting types and must reach the optimizer before it simplifies their expressions.
     rules.push(Arc::new(planner::Rewrite::new(comparisons, ss58::Comparisons::needed)));
     rules.push(Arc::new(planner::Rewrite::new(
         Arc::new(crate::block::time::Precision),
         crate::block::time::Precision::needed,
+    )));
+    rules.push(Arc::new(planner::Rewrite::new(
+        Arc::new(arithmetic::FloatCoercion),
+        arithmetic::FloatCoercion::needed,
     )));
     rules.append(&mut analyzer.rules);
     rules.push(Arc::new(planner::Rewrite::new(
