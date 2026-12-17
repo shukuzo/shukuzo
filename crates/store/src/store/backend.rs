@@ -134,14 +134,6 @@ impl FinalizedReimport<'_> {
                 *version,
                 body,
             )?);
-            let number = self.header.number;
-            crate::close::occurrences::bodies(
-                store,
-                staging.path(),
-                number..=number,
-                core::iter::once((number, crate::import::index::Body::Encoded(body))),
-                &mut written,
-            )?;
         }
         self.preparation = Some((staging, written, appended));
         Ok(())

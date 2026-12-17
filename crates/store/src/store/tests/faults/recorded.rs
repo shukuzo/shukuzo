@@ -1286,8 +1286,8 @@ fn drain_publications_are_atomic() {
         paths
     });
     assert_eq!(paths.len(), 2, "drain synchronization census: {sites:?}");
-    // Changes and Merkle per generation, two Index files for the batch and one directory.
-    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(2 * u64::from(GENERATIONS) + 3)));
+    // Changes and Merkle per generation, one Index file for the batch and one directory.
+    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(2 * u64::from(GENERATIONS) + 2)));
     let database_calls =
         paths.get("crates/store/src/store.rs").copied().expect("drain database synchronization");
     assert!(database_calls >= 2, "two-phase database synchronization per record: {sites:?}");

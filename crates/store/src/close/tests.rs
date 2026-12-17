@@ -2661,7 +2661,7 @@ fn kept_index_store(directory: &std::path::Path, window: Option<u32>) -> (Arc<St
 }
 
 #[test]
-fn floors_retire_whole_index_files() {
+fn the_state_window_retires_whole_index_files() {
     let chain = Signed::bootstrapped(vec![(
         None,
         vec![(well_known_keys::CODE.to_vec(), Some(kept_event_runtime("Events")))],
@@ -2697,15 +2697,31 @@ fn floors_retire_whole_index_files() {
         let last = 4 * per_file - 1;
         let state = file_at(&keys, last).unwrap();
         assert_eq!(file_at(&events, last), Some(state));
-        assert_ne!(file_at(&signers, last).unwrap(), state);
+        assert_eq!(file_at(&signers, last), Some(state));
         let earlier = per_file;
         assert_eq!(file_at(&keys, earlier).is_some(), states.is_none());
         assert_eq!(file_at(&events, earlier), file_at(&keys, earlier));
-        assert_eq!(file_at(&signers, earlier).is_some(), blocks.is_none());
+        assert_eq!(file_at(&signers, earlier), file_at(&keys, earlier));
         let published = store.core().published.load_full();
         let public = published.public_catalogue();
-        assert_eq!(public.row(&(signers.clone(), earlier)).is_ok(), blocks.is_none());
+        assert_eq!(public.row(&(signers.clone(), earlier)).is_ok(), states.is_none());
         assert_eq!(public.row(&(events.clone(), earlier)).is_ok(), states.is_none());
+        if states.is_some() {
+            assert_eq!(file_at(&keys, last - 1), Some(state));
+            drop((published, facts, store));
+            let pruning = crate::pruning::Pruning { states: core::num::NonZeroU32::new(2), blocks };
+            let store = chain.reopen_pruned(directory.path(), pruning);
+            assert_eq!(store.prune().unwrap(), Some(last));
+            assert_eq!(store.core().facts().first_kept, last);
+            let proof = crate::proof::produce::interval(
+                &store,
+                last..=last,
+                &BTreeSet::from([index.clone()]),
+                None,
+            )
+            .unwrap();
+            let _ = proof.verify(store.chain(), &crate::store::tests::budget()).unwrap();
+        }
     }
 }
 

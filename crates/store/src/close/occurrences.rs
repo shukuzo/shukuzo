@@ -1,10 +1,8 @@
 use core::ops::RangeInclusive;
-use std::path::Path;
 
 use crate::close::{self, Encoded, Replacement, Writing, Written};
 use crate::file::packed::{self, RegionRole};
 use crate::file::{Kind, Range, Storage, raw};
-use crate::import::index::identity::Floor;
 use crate::import::index::{self, Batch};
 use crate::state::Lineage;
 use crate::{Store, StoreError};
@@ -21,40 +19,19 @@ pub(crate) fn write(
         .flat_map(|source| source.overlays())
         .map(|block| (block.number(), block.occurrences()))
         .collect();
-    for floor in [Floor::State, Floor::Bodies] {
-        join(
-            store,
-            &published.published,
-            &writing,
-            floor,
-            &blocks,
-            |number, entry| {
-                let changes = sources
-                    .iter()
-                    .flat_map(|source| source.changes())
-                    .find(|changes| changes.number() == number)
-                    .expect("each boundary belongs to a block in the batch");
-                index::boundary_rows(store, published, changes, entry)
-            },
-            written,
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn bodies<'body, I: Iterator<Item = (u32, index::Body<'body>)>>(
-    store: &Store,
-    directory: &Path,
-    range: RangeInclusive<u32>,
-    bodies: I,
-    written: &mut Vec<Replacement>,
-) -> Result<(), StoreError> {
-    let blocks = index::bodies(&store.core().published.load().read, &range, bodies)?;
-    replace(
+    join(
         store,
-        directory,
-        blocks.iter().map(|(number, block)| (*number, block)),
-        Floor::Bodies,
+        &published.published,
+        &writing,
+        &blocks,
+        |number, entry| {
+            let changes = sources
+                .iter()
+                .flat_map(|source| source.changes())
+                .find(|changes| changes.number() == number)
+                .expect("each boundary belongs to a block in the batch");
+            index::boundary_rows(store, published, changes, entry)
+        },
         written,
     )
 }
@@ -66,13 +43,30 @@ pub(crate) fn imported(
     number: u32,
     block: &index::Block,
 ) -> Result<(), StoreError> {
-    let mut written = Vec::new();
-    let directory = &store.core().directory;
-    for floor in [Floor::State, Floor::Bodies] {
-        replace(store, directory, core::iter::once((number, block)), floor, &mut written)?;
+    let published = store.core().published.load_full();
+    let writing = Writing::try_new(store)?;
+    let mut output = Vec::new();
+    join(
+        store,
+        &published.published,
+        &writing,
+        &[(number, block)],
+        |_, _| Err(StoreError::InvalidSource),
+        &mut output,
+    )?;
+    let mut written = Vec::with_capacity(output.len());
+    for Written { kind, record, blocks: _, points: _ } in output {
+        let removed = close::removed_after(
+            store.core(),
+            &published,
+            &kind,
+            record.range.blocks(),
+            core::iter::empty(),
+        )?;
+        written.push(Replacement { kind, record, removed });
     }
     if !written.is_empty() {
-        close::synced(directory, &store.core().writes);
+        close::synced(writing.directory, &store.core().writes);
     }
     close::gap::install(
         store,
@@ -83,37 +77,7 @@ pub(crate) fn imported(
     )
 }
 
-fn replace<'block, I: Iterator<Item = (u32, &'block index::Block)>>(
-    store: &Store,
-    directory: &Path,
-    input: I,
-    floor: Floor,
-    written: &mut Vec<Replacement>,
-) -> Result<(), StoreError> {
-    let published = store.core().published.load_full();
-    let blocks: Vec<_> = input.collect();
-    let mut writing = Writing::try_new(store)?;
-    writing.directory = directory;
-    let mut output = Vec::new();
-    join(
-        store,
-        &published.published,
-        &writing,
-        floor,
-        &blocks,
-        |_, _| Err(StoreError::InvalidSource),
-        &mut output,
-    )?;
-    for Written { kind, record, blocks: _, points: _ } in output {
-        let earlier = written.iter().map(|file| (&file.removed, &file.record));
-        let removed =
-            close::removed_after(store.core(), &published, &kind, record.range.blocks(), earlier)?;
-        written.push(Replacement { kind, record, removed });
-    }
-    Ok(())
-}
-
-/// The largest aligned span held at this floor around each incoming block.
+/// The largest aligned span of kept writes around each incoming block.
 /// Only the two ends of a run can occupy less than a segment.
 fn join<
     F: FnMut(
@@ -124,60 +88,24 @@ fn join<
     store: &Store,
     published: &crate::store::Published,
     writing: &Writing<'_>,
-    floor: Floor,
     blocks: &[(u32, &index::Block)],
     mut boundary: F,
     written: &mut Vec<Written>,
 ) -> Result<(), StoreError> {
-    let mut held = Vec::new();
-    let first = match floor {
-        Floor::State => {
-            held.extend(published.writes(published.drained()));
-            crate::prune::leased_floor(store, published.window(store).start)
-        }
-        Floor::Bodies => {
-            if let (Some((from, _)), Some((to, _))) = (blocks.first(), blocks.last()) {
-                let mask = packed::TOP - 1;
-                let limits = from & !mask..=to | mask;
-                let files = &published.catalogue;
-                held.extend(crate::availability::filed_bodies(files, &limits));
-                // A drain publishes occurrences before closing writes the bodies.
-                for kind in files
-                    .kinds()
-                    .filter(|kind| kind.is_derived() && crate::prune::holds_bodies(kind))
-                {
-                    held.extend(
-                        files
-                            .overlapping(kind, &limits)
-                            .map(|(_, kept)| kept.record().range.blocks()),
-                    );
-                }
-            }
-            crate::prune::first_body(store, published)
-        }
-    };
-    let skip = blocks.partition_point(|(number, _)| *number < first);
+    let Some(&(end, _)) = blocks.last() else { return Ok(()) };
+    let first = crate::prune::leased_floor(store, published.window(store).start);
+    let start = first.max(published.first_write());
+    let skip = blocks.partition_point(|(number, _)| *number < start);
     let mut pending = blocks.get(skip..).expect("the partition lies in the batch");
-    for group in pending.chunk_by(|left, right| left.0.checked_add(1) == Some(right.0)) {
-        let start = group.first().expect("a run is nonempty").0;
-        let end = group.last().expect("a run is nonempty").0;
-        held.push(start..=end);
-    }
-    held.sort_unstable_by_key(|range| *range.start());
-    held.dedup_by(|next, prior| crate::availability::merge_adjacent(next, prior));
-    for range in held {
-        let start = first.max(*range.start());
-        let end = *range.end();
-        // Bound: consume all incoming blocks of one disjoint span at each step.
-        while let Some(&(number, _)) = pending.first().filter(|(number, _)| *number <= end) {
-            let span = span(number, start, end);
-            let count = pending.partition_point(|(at, _)| at <= span.end());
-            let (input, rest) =
-                pending.split_at_checked(count).expect("the partition lies in the batch");
-            pending = rest;
-            let batch = Batch::try_new(input.iter().copied(), floor, &mut boundary)?;
-            emit(writing, &published.catalogue, floor, &Range::Changes(span), &batch, written)?;
-        }
+    // Bound: each step consumes all incoming blocks of one disjoint span.
+    while let Some(&(number, _)) = pending.first() {
+        let span = span(number, start, end);
+        let count = pending.partition_point(|(at, _)| at <= span.end());
+        let (input, rest) =
+            pending.split_at_checked(count).expect("the partition lies in the batch");
+        pending = rest;
+        let batch = Batch::try_new(input.iter().copied(), &mut boundary)?;
+        emit(writing, &published.catalogue, &Range::Changes(span), &batch, written)?;
     }
     Ok(())
 }
@@ -218,18 +146,14 @@ impl Piece<'_> {
 
 fn inputs<'input>(
     catalogue: &'input crate::store::Catalogue,
-    floor: Floor,
     span: &Range,
     incoming: &'input Batch,
-) -> Result<Vec<Piece<'input>>, StoreError> {
+) -> Vec<Piece<'input>> {
     let mut pieces = Vec::new();
     for kind in catalogue.kinds().filter(|kind| kind.is_derived()) {
         let Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry)) = kind else {
             unreachable!("a derived kind names an Index entry")
         };
-        if index::identity::decode(entry)?.0.floor() != floor {
-            continue;
-        }
         for (_, kept) in catalogue.range(kind, span.blocks()) {
             let source = &kept.record().range;
             if source.blocks().end() > span.blocks().end() {
@@ -260,20 +184,19 @@ fn inputs<'input>(
         input: Input::Batch(rows),
     }));
     pieces.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-    Ok(pieces)
+    pieces
 }
 
 fn emit(
     writing: &Writing<'_>,
     catalogue: &crate::store::Catalogue,
-    floor: Floor,
     span: &Range,
     incoming: &Batch,
     written: &mut Vec<Written>,
 ) -> Result<(), StoreError> {
     let binding =
         packed::Binding { chain: writing.chain, kind: packed::Kind::Index, range: span.clone() };
-    let pieces = inputs(catalogue, floor, span, incoming)?;
+    let pieces = inputs(catalogue, span, incoming);
     if pieces.is_empty() {
         return Ok(());
     }
@@ -327,109 +250,41 @@ mod tests {
     use core::ops::RangeInclusive;
 
     use parity_scale_codec::Encode as _;
-    use shukuzo_core::merkle::Entry;
 
     use crate::close::occurrences::{emit, join};
     use crate::file::Range;
-    use crate::import::index::identity::{Floor, Occurrence};
+    use crate::import::index::identity::Occurrence;
     use crate::import::index::{Batch, Block, Rows};
     use crate::store::Catalogue;
-
-    fn fill<I: Iterator<Item = RangeInclusive<u32>>>(ranges: I) -> Vec<(Range, crate::File)> {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open_with_blocks_per_file(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-            96,
-        );
-        let entries = [
-            (
-                Occurrence::Signers.entry(&crate::close::tests::kept_account_index()).unwrap(),
-                vec![1_u8; 32].encode(),
-            ),
-            (
-                Occurrence::Hashes.entry(&Entry::Extrinsics).unwrap(),
-                Occurrence::hash_prefix(&[2; 32]).as_slice().encode(),
-            ),
-            (Occurrence::Calls.entry(&Entry::Extrinsics).unwrap(), vec![3_u8, 4].encode()),
-        ];
-        let root = &store.core().directory;
-        let body = shukuzo_test_support::history::empty_body();
-        for blocks in ranges {
-            let mut written = Vec::new();
-            let mut incoming = Vec::new();
-            for number in blocks.clone() {
-                let rows = entries.each_ref().map(|(entry, member)| {
-                    let items = vec![u8::try_from(number % 32).unwrap(), 0];
-                    (entry.clone(), Rows::Ready([(member.clone(), items)].into()))
-                });
-                incoming.push((number, Block(rows.into())));
-                written.push(
-                    crate::close::gap::prepare_body(
-                        &store,
-                        root,
-                        number,
-                        sp_storage::StateVersion::V1,
-                        &body,
-                    )
-                    .unwrap(),
-                );
-            }
-            crate::close::occurrences::replace(
-                &store,
-                root,
-                incoming.iter().map(|(number, block)| (*number, block)),
-                Floor::Bodies,
-                &mut written,
-            )
-            .unwrap();
-            assert!(
-                crate::close::gap::record(&store, written, None, |_, _, _, _, _| Ok(())).unwrap()
-            );
-        }
-        let facts = store.core().facts();
-        let [signers, hashes, calls] = entries.map(|(entry, _)| {
-            let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
-            facts
-                .catalogue
-                .range(&kind, ..)
-                .map(|(_, kept)| (kept.record().range.clone(), kept.record().file))
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(hashes, signers);
-        assert_eq!(calls, signers);
-        signers
-    }
-
-    #[test]
-    fn descending_bodies_write_the_same_occurrence_files() {
-        let blocks = 128..=191;
-        let direct = fill(core::iter::once(blocks.clone()));
-        assert_eq!(direct.len(), 1);
-        assert_eq!(direct.first().unwrap().0, Range::Changes(blocks.clone()));
-        let one = |block| block..=block;
-        assert_eq!(fill(blocks.clone().rev().map(one)), direct);
-        assert_eq!(fill(blocks.map(one)), direct);
-    }
 
     #[test]
     fn occurrence_spans_split_inside_a_unit() {
         let top = crate::file::packed::TOP;
         let first = top / 96 * 96;
         let last = first + 95;
-        let files = fill(core::iter::once(first..=last));
-        let spans: Vec<_> = files.into_iter().map(|(range, _)| range.blocks()).collect();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open_with_blocks_per_file(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+            96,
+        );
+        let writing = crate::close::Writing::try_new(&store).unwrap();
+        let entry = Occurrence::Signers.entry(&crate::close::tests::kept_account_index()).unwrap();
+        let block = Block([(entry, Rows::Ready(Default::default()))].into());
+        let blocks: Vec<_> = (first..=last).map(|number| (number, &block)).collect();
+        let mut written = Vec::new();
+        join(&store, &store.core().facts(), &writing, &blocks, |_, _| unreachable!(), &mut written)
+            .unwrap();
+        let spans: Vec<_> = written.iter().map(|file| file.record.range.blocks()).collect();
         assert_eq!(spans, [first..=top - 1, top..=last]);
     }
 
     #[test]
     fn unaligned_occurrences_match_a_direct_write() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open_pruned(
+        let store = crate::store::tests::open(
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
-            4096,
-            crate::pruning::Pruning { states: None, blocks: core::num::NonZeroU32::new(150) },
         );
         let writing = crate::close::Writing::try_new(&store).unwrap();
         let entry = Occurrence::Signers.entry(&crate::close::tests::kept_account_index()).unwrap();
@@ -450,13 +305,11 @@ mod tests {
             let blocks_in = incoming(rows);
             let batch = Batch::try_new(
                 blocks_in.iter().map(|(number, block)| (*number, block)),
-                Floor::Bodies,
                 |_, _| unreachable!(),
             )
             .unwrap();
             let mut written = Vec::new();
-            emit(&writing, files, Floor::Bodies, &Range::Changes(blocks), &batch, &mut written)
-                .unwrap();
+            emit(&writing, files, &Range::Changes(blocks), &batch, &mut written).unwrap();
             written.pop().unwrap()
         };
         let install = |files: &mut Catalogue, input: crate::close::Written| {
@@ -476,38 +329,6 @@ mod tests {
             let joined = write(5..=119, &files, incoming.clone());
             assert_eq!(joined.record.file, direct.record.file);
         }
-
-        // The state archive spans the hole. The body floor rises between two repairs.
-        let mut published = store.core().facts();
-        published.complete = Some(0);
-        for range in [401..=415, 416..=447, 448..=479, 480..=500] {
-            install(&mut published.catalogue, write(range.clone(), &Catalogue::default(), range));
-        }
-        for (head, range) in [(500, 390..=400), (535, 386..=389)] {
-            published.committed =
-                Some(crate::store::CommittedHead::new(head, &sp_core::H256::zero()));
-            published.held = crate::state::held::tests::over(head);
-            let next = range.end() + 1;
-            let blocks = incoming(range);
-            let rows: Vec<_> = blocks.iter().map(|(at, block)| (*at, block)).collect();
-            let mut written = Vec::new();
-            join(
-                &store,
-                &published,
-                &writing,
-                Floor::Bodies,
-                &rows,
-                |_, _| unreachable!(),
-                &mut written,
-            )
-            .unwrap();
-            let merged = written.pop().unwrap();
-            assert!(published.catalogue.remove_mut(&(merged.kind.clone(), next)));
-            install(&mut published.catalogue, merged);
-        }
-        let direct = write(386..=415, &Catalogue::default(), 386..=415);
-        let kept = published.catalogue.get(&(direct.kind, 386)).unwrap();
-        assert_eq!(kept.record().file, direct.record.file);
 
         let mut files = Catalogue::default();
         install(&mut files, write(6000..=6500, &Catalogue::default(), 6000..=6500));

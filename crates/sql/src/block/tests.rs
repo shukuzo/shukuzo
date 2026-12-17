@@ -194,38 +194,24 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
             "{filter}"
         );
     }
-    for (filter, expected) in [
-        (
-            logical_expr::col("block").between(logical_expr::lit(1_u32), logical_expr::lit(3_u32)),
-            TableProviderFilterPushDown::Exact,
-        ),
-        (
-            logical_expr::col("block").not_eq(logical_expr::lit(2_u32)),
-            TableProviderFilterPushDown::Unsupported,
-        ),
-        (
-            logical_expr::col("block")
-                .eq(logical_expr::lit(1_u32))
-                .or(logical_expr::col("block").eq(logical_expr::lit(3_u32))),
-            TableProviderFilterPushDown::Inexact,
-        ),
-        (in_hull, TableProviderFilterPushDown::Inexact),
-        (
-            logical_expr::col("block").gt(logical_expr::lit(0.5_f64)),
-            TableProviderFilterPushDown::Unsupported,
-        ),
-        (logical_expr::col("timestamp"), TableProviderFilterPushDown::Unsupported),
-        (
-            logical_expr::col("timestamp")
-                .gt_eq(logical_expr::lit(ScalarValue::TimestampMillisecond(Some(5), None))),
-            TableProviderFilterPushDown::Exact,
-        ),
-        (
-            logical_expr::col("timestamp").gt_eq(logical_expr::lit(5_i64)),
-            TableProviderFilterPushDown::Unsupported,
-        ),
+    for filter in [
+        logical_expr::col("block").between(logical_expr::lit(1_u32), logical_expr::lit(3_u32)),
+        logical_expr::col("block").not_eq(logical_expr::lit(2_u32)),
+        logical_expr::col("block")
+            .eq(logical_expr::lit(1_u32))
+            .or(logical_expr::col("block").eq(logical_expr::lit(3_u32))),
+        in_hull,
+        logical_expr::col("block").gt(logical_expr::lit(0.5_f64)),
+        logical_expr::col("timestamp"),
+        logical_expr::col("timestamp")
+            .gt_eq(logical_expr::lit(ScalarValue::TimestampMillisecond(Some(5), None))),
+        logical_expr::col("timestamp").gt_eq(logical_expr::lit(5_i64)),
     ] {
-        assert_eq!(source.supports_filters_pushdown(&[&filter]).unwrap(), [expected], "{filter}");
+        assert_eq!(
+            source.supports_filters_pushdown(&[&filter]).unwrap(),
+            [TableProviderFilterPushDown::Exact],
+            "{filter}"
+        );
     }
 }
 

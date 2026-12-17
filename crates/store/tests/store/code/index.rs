@@ -874,13 +874,15 @@ fn index_sources_survive_pruning() {
     for at in [8, 10, 12] {
         let _ = states[at].insert(well_known_keys::CODE.to_vec(), toggled.clone());
     }
+    let _ = states.last_mut().unwrap().remove(&key("First", &alice));
     let bodies = vec![(StateVersion::V1, Vec::new()); states.len()];
     let mut lost = Vec::new();
-    for window in [None, Some(NonZeroU32::new(2).unwrap())] {
+    let recent = NonZeroU32::new(2);
+    for (window, blocks) in [(None, None), (recent, recent), (recent, None)] {
         let (directory, store, headers, finalized, document) =
             crate::code::signed_history(&states, 28, json!({}), &bodies, |_| Pruning {
                 states: window,
-                blocks: window,
+                blocks,
             });
         drop(store);
         let reopen = || crate::code::open(directory.path(), &document, None);
@@ -1105,6 +1107,22 @@ fn index_sources_survive_pruning() {
             Some(_) => vec![(first..=last, false)],
         };
         assert_eq!(selected, expected, "{window:?}");
+        if window.is_some() && blocks.is_none() {
+            drop((history, store));
+            let pruning = Pruning { states: NonZeroU32::new(1), blocks };
+            let store = crate::code::open(directory.path(), &document, Some(pruning));
+            let head = finalized.last().unwrap();
+            let at = head.header().number;
+            assert_eq!(store.prune().unwrap(), Some(at));
+            let changes = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
+            assert!(store.capture().unwrap().records().any(|row| {
+                row.kind == &changes && row.record.range == Range::Changes(at - 1..=at)
+            }));
+            let rows = lookup_rows(&store, head, at..=at, &alice.as_slice().encode());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].block, at);
+            assert_matches!(prepare(&store, head, at - 1..=at), Err(StoreError::MissingHistory { block }) if block == at - 1);
+        }
     }
     assert!(lost.is_empty(), "pruning deleted required source snapshots: {lost:?}");
 }

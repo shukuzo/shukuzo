@@ -9,7 +9,6 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 
 use crate::file::packed::RegionKey;
 use crate::file::{self, Domain, Kind, Range, Storage};
-use crate::import::index::identity::{self, Floor};
 use crate::import::index::items::Members;
 use crate::{StoreError, limits};
 
@@ -60,16 +59,12 @@ impl Batch {
         F: FnMut(u32, &Entry) -> Result<Option<(Members, Members)>, StoreError>,
     >(
         blocks: I,
-        floor: Floor,
         mut boundary: F,
     ) -> Result<Self, StoreError> {
         let mut entries = BTreeMap::new();
         let mut regions = BTreeMap::new();
         for (block, rows) in blocks {
             for (entry, group) in &rows.0 {
-                if identity::decode(entry)?.0.floor() != floor {
-                    continue;
-                }
                 let Some(members) = collect(group, entry, block, &mut boundary, &mut regions)?
                 else {
                     continue;

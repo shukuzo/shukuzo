@@ -1,6 +1,5 @@
 //! The execution declarations and last event value advance with the committed head.
 
-use core::ops::RangeInclusive;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,7 +9,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use sp_state_machine::Backend as _;
 
-use crate::code::declared::reader::{self, Point};
+use crate::code::declared::reader::Point;
 use crate::code::declared::{self, Runtime};
 use crate::import::index::domain::TypeDomain;
 use crate::import::index::identity::Occurrence;
@@ -62,20 +61,12 @@ impl Envelope {
         Ok(Self { signer, calls })
     }
 
-    fn body(&self, body: &Body<'_>, number: u32, output: &mut Block) -> Result<(), StoreError> {
+    fn body(&self, body: &[u8], number: u32, output: &mut Block) -> Result<(), StoreError> {
         let mut hashes = items::Ordinals::default();
         let mut signers = self.signer.as_ref().map(|_| items::Ordinals::default());
         let mut calls = self.calls.as_ref().map(|_| items::Ordinals::default());
         let mut charge = Charge::default();
-        let extrinsics = match body {
-            Body::Encoded(raw) => either::Either::Left(
-                block::extrinsics(raw, block::damaged)?
-                    .map(|item| item.map(|(encoded, bytes)| (encoded, Some(bytes)))),
-            ),
-            Body::Items(items) => {
-                either::Either::Right(items.iter().map(|item| Ok((item.as_slice(), None))))
-            }
-        };
+        let extrinsics = block::extrinsics(body, block::damaged)?;
         for (at, item) in extrinsics.enumerate() {
             let (encoded, bytes) = item?;
             let position = u32::try_from(at).ok().ok_or(StoreError::CountOverflow)?;
@@ -85,10 +76,7 @@ impl Envelope {
             if signers.is_none() && calls.is_none() {
                 continue;
             }
-            let read = match bytes {
-                Some(payload) => Payload::read(payload),
-                None => Payload::encoded(encoded),
-            };
+            let read = Payload::read(bytes);
             let Some(mut payload) = supported(read.map_err(StoreError::from))? else {
                 signers = None;
                 calls = None;
@@ -311,41 +299,10 @@ fn keys(
     items::pack(rows, before.as_deref().unwrap_or(&slots), &slots)
 }
 
-pub(crate) enum Body<'body> {
-    Encoded(&'body [u8]),
-    Items(&'body [Vec<u8>]),
-}
-
-/// Only the incoming bodies are new. Adjoining bodies in a replacement already have their rows.
-pub(crate) fn bodies<'body, I: Iterator<Item = (u32, Body<'body>)>>(
-    read: &redb::ReadTransaction,
-    range: &RangeInclusive<u32>,
-    bodies: I,
-) -> Result<Vec<(u32, Block)>, StoreError> {
-    let table = read.open_table(declared::DECLARATIONS)?;
-    let prepared = read.open_table(crate::runtime::PREPARED)?;
-    let mut bodies = bodies.peekable();
-    let mut rows = Vec::new();
-    reader::visit(read, range, *range.end(), |interval, runtime| {
-        let mut schema = Schema::default();
-        if let Runtime::Read(hash) = runtime {
-            let parent = crate::code::state(*interval.start()).0;
-            let mut point = Point::recorded(&table, &prepared, parent, &hash, Charge::default())?;
-            schema.envelope = Envelope::read(&mut point, &mut Charge::default())?;
-        }
-        // Bound: consume the incoming bodies through the last block of this runtime.
-        while let Some((number, body)) = bodies.next_if(|(at, _)| interval.contains(at)) {
-            rows.push((number, derive(&schema, number, &body, |_| Ok(()))?));
-        }
-        Ok(true)
-    })?;
-    Ok(rows)
-}
-
 fn derive<F: FnOnce(&mut Block) -> Result<(), StoreError>>(
     schema: &Schema,
     number: u32,
-    body: &Body<'_>,
+    body: &[u8],
     state: F,
 ) -> Result<Block, StoreError> {
     let mut output = Block::default();
@@ -362,11 +319,11 @@ pub(crate) fn imported<F: FnOnce(&[u8]) -> Result<Option<Vec<u8>>, StoreError>>(
 ) -> Result<Option<Block>, StoreError> {
     // Only genesis supplies the code that executed the imported block.
     let (schema, body) = match (number, body) {
-        (0, _) => (Schema::at(write, 0)?.1, Body::Items(&[])),
-        (_, Some(bytes)) => (Schema::default(), Body::Encoded(bytes)),
+        (0, _) => (Schema::at(write, 0)?.1, [0].as_slice()),
+        (_, Some(bytes)) => (Schema::default(), bytes),
         (_, None) => return Ok(None),
     };
-    derive(&schema, number, &body, |output| {
+    derive(&schema, number, body, |output| {
         if let Some(Entry::Main(key)) = schema.events.as_ref().map(|source| &source.entry) {
             schema.event_rows(number, value(key.bytes())?.as_deref(), output)?;
         }
@@ -400,7 +357,7 @@ pub(crate) fn finalized<F: FnOnce() -> Result<BlockTrie, StoreError>>(
     let previous = head.schema.as_ref();
     let mut state = None;
     let mut parent = Some(parent);
-    let output = derive(&schema, number, &Body::Encoded(body), |output| {
+    let output = derive(&schema, number, body, |output| {
         if let Some(Entry::Main(key)) = schema.events.as_ref().map(|item| &item.entry) {
             let entry = key.bytes();
             if let Some(at) = generation::written(&block.changes, None, entry) {

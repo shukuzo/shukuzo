@@ -88,19 +88,22 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                     };
                     scanned = true;
                     let schema = scan.schema();
-                    let value = schema
+                    let members: arrow::datatypes::Fields = schema
                         .fields()
-                        .find("value")
-                        .map_or(&DataType::Null, |(_, field)| field.data_type());
-                    let has_extensions =
-                        matches!(value, DataType::Struct(fields) if fields.find("extensions").is_some());
+                        .iter()
+                        .filter(|field| matches!(field.name().as_str(), "address" | "extensions"))
+                        .cloned()
+                        .collect();
+                    let has_extensions = members.find("extensions").is_some();
+                    let value = &DataType::Struct(members);
                     assert_eq!(has_extensions, extensions, "{sql}");
                     if scan.source.inputs.iter().all(|input| input.typed.is_none()) {
                         assert_eq!(columns, "extrinsic, block");
                         assert!(scan.source.selection.is_none());
                     } else {
                         let recipe = tests::recipe(scan, &mut None, 4094);
-                        let crate::history::decode::Recipe::Body { projection, blocks: _ } = recipe.as_ref()
+                        let crate::history::decode::Recipe::Body { projection, blocks: _ } =
+                            recipe.as_ref()
                         else {
                             panic!("an extrinsic scan compiles body projections");
                         };
@@ -109,7 +112,10 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                             let decoded = body.decode(&encoded_refs, &mut charge).unwrap();
                             assert_eq!(names(decoded.data_type()), names(value), "{sql}");
                         } else {
-                            assert_eq!(value, &DataType::Null, "{sql}");
+                            assert!(
+                                matches!(value, DataType::Struct(fields) if fields.is_empty()),
+                                "{sql}"
+                            );
                         }
                     }
                     Ok(TreeNodeRecursion::Continue)

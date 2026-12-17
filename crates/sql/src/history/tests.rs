@@ -83,9 +83,11 @@ fn typed_views_share_payload_buffers() {
             bytes.each_ref().map(|bytes| BinaryArray::from_iter_values([bytes.as_slice()]));
         let [left, right] = values.map(|values| -> arrow::array::ArrayRef { Arc::new(values) });
         let raw = RecordBatch::try_from_iter([("left", left), ("right", right)]).unwrap();
-        let view = crate::table::view(&raw, &crate::table::views(&raw.schema())).unwrap();
+        let schema = crate::table::views(&raw.schema());
         for (column, expected) in bytes.iter().enumerate() {
-            assert_eq!(view.column(column).as_binary_view().value(0), expected);
+            let view =
+                arrow::compute::cast(raw.column(column), schema.field(column).data_type()).unwrap();
+            assert_eq!(view.as_binary_view().value(0), expected);
         }
     }
 }
@@ -2034,7 +2036,6 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
             fields: &fields,
             decoded: crate::table::charge(memory).unwrap(),
             batch_size: core::num::NonZeroUsize::MIN,
-            empty: history::decode::Emptiness::Kept,
             ss58: None,
             errors: None,
             point_block: None,
@@ -2111,7 +2112,6 @@ async fn typed_output_releases_finished_decoder_workspace() {
                     fields: &fields,
                     decoded: crate::table::charge(Arc::clone(output))?,
                     batch_size: core::num::NonZeroUsize::new(1).unwrap(),
-                    empty: history::decode::Emptiness::Kept,
                     ss58: None,
                     errors: None,
                     point_block: Some(4093),
@@ -2272,11 +2272,10 @@ fn recipe(
     let mut decoding = history::decode::Decoding {
         scan: Some(scan),
         active,
-        paths: source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
+        paths: source.selection.as_ref().and_then(|(_, paths, _)| paths.as_deref()),
         fields: &source.schema,
         decoded: crate::table::charge(Arc::new(scan.projection_memory.new_empty())).unwrap(),
         batch_size: core::num::NonZeroUsize::MIN,
-        empty: history::decode::Emptiness::Kept,
         ss58: source.ss58,
         errors: None,
         point_block: None,

@@ -99,7 +99,7 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
     let source = Arc::new(HistoryTable {
         inputs: Vec::new(),
         schema: fields(),
-        selection: Some((Arc::new(selected), Arc::from([]))),
+        selection: Some((Arc::new(selected), None, fields())),
         pool: Arc::clone(&pool),
         ss58: None,
         view: None,
@@ -113,6 +113,7 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
         name: None,
         metrics: ExecutionPlanMetricsSet::new(),
         fetch: None,
+        predicate: None,
         exclude_empty: false,
         reverse: Direction::Forward,
         pruning: Vec::new(),

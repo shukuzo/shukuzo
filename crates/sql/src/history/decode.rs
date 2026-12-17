@@ -17,19 +17,10 @@ use shukuzo_core::storage::KeyBatch;
 use shukuzo_store::file::Version;
 use shukuzo_store::{ReadView, StoreError, schema};
 
-use crate::history::{Declared, Typed, native};
+use crate::history::{Declared, Typed};
 use crate::{calls, error, table};
 
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
-
-/// Whether the vectors that hold no value are decoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Emptiness {
-    /// Every vector is decoded.
-    Kept,
-    /// Only the vectors that hold a value are decoded.
-    Excluded,
-}
 
 /// What the decoders of one input's rows share: the relation they fill and the memory they charge.
 pub(crate) struct Decoding<'shape> {
@@ -42,8 +33,6 @@ pub(crate) struct Decoding<'shape> {
     pub decoded: Charge,
     /// The most rows in one batch.
     pub batch_size: NonZeroUsize,
-    /// Whether the vectors that hold no value are decoded.
-    pub empty: Emptiness,
     /// The chain's SS58 prefix when formatting declared accounts as text.
     pub ss58: Option<shukuzo_core::ss58::Format>,
     /// Block-bound resolver for selected `sp_runtime::ModuleError` values.
@@ -61,6 +50,7 @@ pub(crate) enum Recipe {
         declaration: Arc<crate::storage::Declaration>,
         removed: bool,
         projection: DeclaredStorage,
+        condition: Option<Box<DeclaredStorage>>,
     },
     Body {
         blocks: core::ops::RangeInclusive<u32>,
@@ -72,7 +62,7 @@ impl Recipe {
     fn covers(&self, typed: &Typed, block: u32) -> bool {
         match (self, &typed.declared) {
             (
-                Self::Storage { blocks, declaration, removed, projection: _ },
+                Self::Storage { blocks, declaration, removed, projection: _, condition: _ },
                 Declared::Storage(source),
             ) => {
                 blocks.contains(&block)
@@ -83,7 +73,13 @@ impl Recipe {
                 blocks.contains(&block)
             }
             (
-                Self::Storage { blocks: _, declaration: _, removed: _, projection: _ },
+                Self::Storage {
+                    blocks: _,
+                    declaration: _,
+                    removed: _,
+                    projection: _,
+                    condition: _,
+                },
                 Declared::Bodies { source: _, calls: _ },
             )
             | (Self::Body { blocks: _, projection: _ }, Declared::Storage(_)) => false,
@@ -100,6 +96,24 @@ impl Recipe {
                 let mut scratch = charge.split(0);
                 let (span, resolved) = storage.resolve(view, at, &mut scratch)?;
                 let blocks = if removed { 0..=u32::MAX } else { span };
+                let condition = if let Some(predicate) =
+                    decoding.scan.and_then(|scan| scan.predicate.as_ref())
+                {
+                    Some(Box::new(compile_storage(
+                        &resolved,
+                        &predicate.schema,
+                        &StorageOptions {
+                            aligned: typed.aligned.as_deref(),
+                            value_paths: predicate.paths.as_deref(),
+                            removed,
+                            ss58: decoding.ss58,
+                            value_literal: None,
+                        },
+                        charge.split(0),
+                    )?))
+                } else {
+                    None
+                };
                 let projection = compile_storage(
                     &resolved,
                     decoding.fields,
@@ -112,7 +126,13 @@ impl Recipe {
                     },
                     charge,
                 )?;
-                Ok(Self::Storage { blocks, declaration: Arc::clone(storage), removed, projection })
+                Ok(Self::Storage {
+                    blocks,
+                    declaration: Arc::clone(storage),
+                    removed,
+                    projection,
+                    condition,
+                })
             }
             Declared::Bodies { source, calls } => {
                 let body = source.open(block, &mut charge)?;
@@ -166,6 +186,7 @@ pub(crate) struct DeclaredStorage {
 #[derive(Default)]
 pub(crate) struct DeclaredBodyProjection {
     body: Option<DeclaredBody>,
+    condition: Option<DeclaredBody>,
     calls: Option<Box<calls::Source>>,
     #[expect(dead_code, reason = "holds the body programs against the query budget")]
     charge: Charge,
@@ -343,44 +364,68 @@ fn compile_body(
     mut charge: Charge,
 ) -> Result<DeclaredBodyProjection> {
     let target = decoding.fields.fields();
-    let (fields, calls) = if let Some(read) = read {
-        let source = calls::Source::open(
+    let predicate = decoding.scan.and_then(|scan| scan.predicate.as_ref());
+    let calls = if let Some(read) = read {
+        Some(Box::new(calls::Source::open(
             read,
             decoding.scan.and_then(|scan| scan.name.as_ref()),
             Arc::clone(declared),
             block,
-            decoding.paths,
-            target,
+            &(target, decoding.paths),
+            predicate,
             &mut charge,
-        )?;
-        (calls::Source::wire(target), Some(Box::new(source)))
+        )?))
     } else {
-        let Some((_, value)) = target.find("value") else {
-            return Ok(DeclaredBodyProjection::default());
-        };
-        if value.data_type() == &DataType::Null {
-            return Ok(DeclaredBodyProjection::default());
-        }
-        let DataType::Struct(fields) = value.data_type() else {
-            return Err(DataFusionError::Internal(String::from(
-                "extrinsic value column is not a struct",
-            )));
-        };
-        (fields.clone(), None)
+        None
     };
+    let filtered = predicate.map(|filter| filter.schema.fields());
+    let (output, condition) = if calls.is_some() {
+        let wire = calls::Source::wire(filtered.unwrap_or(target));
+        (wire, filtered.map(|_| envelope_fields(target, read)))
+    } else {
+        (envelope_fields(target, read), filtered.map(|fields| envelope_fields(fields, read)))
+    };
+    let body = compile_envelope(declared, output, decoding, &mut charge)?;
+    let condition = match condition {
+        Some(fields) => compile_envelope(declared, fields, decoding, &mut charge)?,
+        None => None,
+    };
+    Ok(DeclaredBodyProjection { body, condition, calls, charge })
+}
+
+fn envelope_fields(
+    fields: &arrow::datatypes::Fields,
+    calls: Option<&calls::Read>,
+) -> arrow::datatypes::Fields {
+    if calls.is_none()
+        && let Some((_, field)) = fields.find("value")
+        && let DataType::Struct(members) = field.data_type()
+    {
+        return members.clone();
+    }
+    fields
+        .iter()
+        .filter(|field| matches!(field.name().as_str(), "address" | "extensions"))
+        .cloned()
+        .collect()
+}
+
+fn compile_envelope(
+    declared: &crate::storage::BodyDeclaration,
+    selected: arrow::datatypes::Fields,
+    decoding: &Decoding<'_>,
+    charge: &mut Charge,
+) -> Result<Option<DeclaredBody>> {
+    if selected.is_empty() {
+        return Ok(None);
+    }
     let outer = [
         declared.resolved.outer(shukuzo_core::schema::OuterEnum::Call).ok(),
         declared.resolved.outer(shukuzo_core::schema::OuterEnum::Event).ok(),
     ];
-    let body = DeclaredBody::compile(
-        declared.resolved.envelope(),
-        outer,
-        fields,
-        decoding.ss58,
-        &mut charge,
-    )
-    .map_err(body_error)?;
-    Ok(DeclaredBodyProjection { body: Some(body), calls, charge })
+    DeclaredBody::compile(declared.resolved.envelope(), outer, selected, decoding.ss58, charge)
+        .map(Some)
+        .map_err(body_error)
 }
 
 fn body_error(failure: shukuzo_core::schema::alignment::AlignmentError) -> DataFusionError {
@@ -437,6 +482,7 @@ impl DeclaredStorage {
         &self,
         rows: &[Version<'_>],
         entry: &Entry,
+        condition: Option<&Self>,
         decoding: &mut Decoding<'_>,
         output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
@@ -444,34 +490,14 @@ impl DeclaredStorage {
         if rows.iter().any(|row| !row.key.starts_with(prefix)) {
             return Err(error::external("history")(StoreError::UnexpectedKey));
         }
-        let step = self.limit.min(decoding.batch_size.get());
+        let step = self
+            .limit
+            .min(decoding.batch_size.get())
+            .min(condition.map(|filter| filter.limit).unwrap_or(usize::MAX));
         let mut admit = decoding.decoded.split(0);
         let mut matched = Vec::new();
         let mut filter_charge = admit.split(0);
-        // The runtime's encoder is the only writer and gives one encoding per value of a type;
-        // `value_equals` is built under the declared type the rows decode with, or absent.
-        let rows = match self.value_equals.as_deref() {
-            Some(expected) => {
-                let count = rows
-                    .iter()
-                    .filter(|row| row.value.is_some_and(|value| value.bytes == expected))
-                    .count();
-                if count == 0 {
-                    return Ok(());
-                }
-                filter_charge
-                    .reserve(&mut matched, count)
-                    .map_err(StoreError::from)
-                    .map_err(error::external("history"))?;
-                matched.extend(
-                    rows.iter()
-                        .copied()
-                        .filter(|row| row.value.is_some_and(|value| value.bytes == expected)),
-                );
-                matched.as_slice()
-            }
-            None => rows,
-        };
+        let rows = self.matching(rows, &mut matched, &mut filter_charge)?;
         let mut at = 0;
         // Bound: each pass advances `at` by at least one row until `at == rows.len()`.
         while at < rows.len() {
@@ -482,18 +508,74 @@ impl DeclaredStorage {
                 })
             });
             let slice = rows.get(at..end).expect("chunk bounds lie within storage versions");
-            let batch = self.decode_chunk(
-                slice,
-                prefix,
-                decoding.errors.as_deref_mut(),
-                decoding.point_block,
-                decoding.view,
-                &mut admit,
-            )?;
-            output.push(batch);
+            let mut scratch = admit.split(0);
+            let mut filtered = Vec::new();
+            let slice = if let Some(condition) = condition {
+                let predicate = decoding
+                    .scan
+                    .and_then(|scan| scan.predicate.as_ref())
+                    .expect("a condition has a predicate");
+                let batch = condition.decode_chunk(
+                    slice,
+                    prefix,
+                    decoding.errors.as_deref_mut(),
+                    decoding.point_block,
+                    decoding.view,
+                    &mut scratch,
+                )?;
+                scratch.reserve(&mut filtered, slice.len()).map_err(error::external("history"))?;
+                filtered.extend_from_slice(slice);
+                predicate.retain(&batch, &mut filtered, &mut scratch)?;
+                filtered.as_slice()
+            } else {
+                slice
+            };
             at = end;
+            if !slice.is_empty() {
+                let batch = self.decode_chunk(
+                    slice,
+                    prefix,
+                    decoding.errors.as_deref_mut(),
+                    decoding.point_block,
+                    decoding.view,
+                    &mut admit,
+                )?;
+                output.push(batch);
+            }
         }
         Ok(())
+    }
+
+    fn matching<'rows, 'data>(
+        &self,
+        rows: &'rows [Version<'data>],
+        matched: &'rows mut Vec<Version<'data>>,
+        filter_charge: &mut Charge,
+    ) -> Result<&'rows [Version<'data>]> {
+        // The runtime's encoder is the only writer and gives one encoding per value of a type;
+        // `value_equals` is built under the declared type the rows decode with, or absent.
+        Ok(match self.value_equals.as_deref() {
+            Some(expected) => {
+                let count = rows
+                    .iter()
+                    .filter(|row| row.value.is_some_and(|value| value.bytes == expected))
+                    .count();
+                if count == 0 {
+                    return Ok(&[]);
+                }
+                filter_charge
+                    .reserve(matched, count)
+                    .map_err(StoreError::from)
+                    .map_err(error::external("history"))?;
+                matched.extend(
+                    rows.iter()
+                        .copied()
+                        .filter(|row| row.value.is_some_and(|value| value.bytes == expected)),
+                );
+                matched.as_slice()
+            }
+            None => rows,
+        })
     }
 
     fn decode_chunk(
@@ -650,6 +732,7 @@ impl DeclaredStorage {
     }
 }
 
+#[derive(Clone, Copy)]
 struct BodyRow<'input> {
     index: Option<u32>,
     block: u32,
@@ -681,7 +764,7 @@ impl DeclaredBodyProjection {
         let mut parts = Vec::new();
         let mut held = decoding.decoded.split(0);
         let step = self.input_limit(decoding);
-        let skip_empty = self.calls.is_some() || decoding.empty == Emptiness::Excluded;
+        let skip_empty = decoding.scan.is_some_and(|scan| scan.exclude_empty);
         for version in versions {
             let extrinsics = version.extrinsics().map_err(error::external("history"))?;
             // Bound: each step consumes one entry of the block's body.
@@ -760,37 +843,59 @@ impl DeclaredBodyProjection {
             });
             let slice = parts.get(at..end).expect("chunk bounds lie within body rows");
             let mut window = decoding.decoded.split(0);
-            let batch = self.batch(slice, decoding, *remaining, &mut window)?;
-            *remaining -= batch.num_rows();
-            let batch = schema::output::owned(batch, window).map_err(error::external("history"))?;
-            push_sliced(&batch, decoding.batch_size, output);
+            let mut selected = Vec::new();
+            let mut scratch = window.split(0);
+            let slice = if self.calls.is_none()
+                && let Some(predicate) = decoding.scan.and_then(|scan| scan.predicate.as_ref())
+            {
+                let batch = Self::batch(
+                    slice,
+                    decoding,
+                    &predicate.schema,
+                    self.condition.as_ref(),
+                    None,
+                    *remaining,
+                    &mut scratch,
+                )?;
+                scratch.reserve(&mut selected, slice.len()).map_err(error::external("history"))?;
+                selected.extend_from_slice(slice);
+                predicate.retain(&batch, &mut selected, &mut scratch)?;
+                selected.as_slice()
+            } else {
+                slice
+            };
             at = end;
+            if !slice.is_empty() {
+                let batch = Self::batch(
+                    slice,
+                    decoding,
+                    decoding.fields,
+                    self.body.as_ref(),
+                    self.calls.as_deref_mut().map(|calls| (calls, self.condition.as_ref())),
+                    *remaining,
+                    &mut window,
+                )?;
+                *remaining -= batch.num_rows();
+                let batch =
+                    schema::output::owned(batch, window).map_err(error::external("history"))?;
+                push_sliced(&batch, decoding.batch_size, output);
+            }
         }
         Ok(())
     }
 
     fn envelope(
-        &mut self,
+        body: &DeclaredBody,
         slice: &[BodyRow<'_>],
         blocks: &[u32],
         decoding: &mut Decoding<'_>,
-        remaining: usize,
         window: &mut Charge,
-    ) -> Result<(Option<ArrayRef>, Option<calls::Expanded>)> {
-        let Some(body) = &self.body else { return Ok((None, None)) };
+    ) -> Result<ArrayRef> {
         let encoded: Vec<_> = slice.iter().map(|row| row.bytes).collect();
         let errors = decoding.errors.as_deref_mut().map(|errors| (blocks, errors.as_resolver()));
-        let decoded = body
-            .decode_with(&encoded, errors, window)
+        body.decode_with(&encoded, errors, window)
             .map_err(StoreError::from)
-            .map_err(error::external("history"))?;
-        let expanded = match &mut self.calls {
-            Some(calls) => {
-                Some(calls.expand(blocks, &decoded, decoding.fields.fields(), remaining, window)?)
-            }
-            None => None,
-        };
-        Ok((Some(decoded), expanded))
+            .map_err(error::external("history"))
     }
 
     fn physical(
@@ -837,20 +942,81 @@ impl DeclaredBodyProjection {
     }
 
     fn batch(
-        &mut self,
         slice: &[BodyRow<'_>],
         decoding: &mut Decoding<'_>,
+        fields: &SchemaRef,
+        body: Option<&DeclaredBody>,
+        calls: Option<(&mut calls::Source, Option<&DeclaredBody>)>,
         remaining: usize,
         window: &mut Charge,
     ) -> Result<RecordBatch> {
-        let hash = decoding.scan.and_then(|scan| scan.hash.as_ref());
-        let timed = decoding.fields.fields().find("timestamp").is_some();
-        let blocks: Vec<_> = if timed || self.calls.is_some() || decoding.errors.is_some() {
+        let blocks: Vec<_> = if fields.fields().find("timestamp").is_some()
+            || calls.is_some()
+            || decoding.errors.is_some()
+        {
             slice.iter().map(|row| row.block).collect()
         } else {
             Vec::new()
         };
-        let (value, mut expanded) = self.envelope(slice, &blocks, decoding, remaining, window)?;
+        let mut value =
+            body.map(|body| Self::envelope(body, slice, &blocks, decoding, window)).transpose()?;
+        let expanded = if let Some((calls, address)) = calls {
+            let decoded = value.as_ref().expect("a call has an envelope");
+            let expanded = calls.expand(
+                &blocks,
+                decoded,
+                fields.fields(),
+                remaining,
+                window,
+                |predicate, expanded, scratch| {
+                    Self::columns(
+                        slice,
+                        &blocks,
+                        decoding,
+                        &predicate.schema,
+                        Some(decoded),
+                        Some(expanded),
+                        scratch,
+                    )
+                },
+            )?;
+            if expanded.is_empty() {
+                return Ok(RecordBatch::new_empty(Arc::clone(fields)));
+            }
+            if let Some(address) = address {
+                let parents = expanded.parents();
+                window
+                    .grow(parents.len() * (size_of::<BodyRow<'_>>() + size_of::<u32>()))
+                    .map_err(error::external("calls"))?;
+                let selected: Vec<_> = parents
+                    .iter()
+                    .map(|&parent| {
+                        *slice
+                            .get(usize::try_from(parent).expect("a parent index fits usize"))
+                            .expect("each parent belongs to the batch")
+                    })
+                    .collect();
+                let selected_blocks: Vec<_> = selected.iter().map(|row| row.block).collect();
+                value =
+                    Some(Self::envelope(address, &selected, &selected_blocks, decoding, window)?);
+            }
+            Some(expanded)
+        } else {
+            None
+        };
+        Self::columns(slice, &blocks, decoding, fields, value.as_ref(), expanded, window)
+    }
+
+    fn columns(
+        slice: &[BodyRow<'_>],
+        blocks: &[u32],
+        decoding: &Decoding<'_>,
+        fields: &SchemaRef,
+        value: Option<&ArrayRef>,
+        mut expanded: Option<calls::Expanded>,
+        window: &mut Charge,
+    ) -> Result<RecordBatch> {
+        let hash = decoding.scan.and_then(|scan| scan.hash.as_ref());
         let (count, parents) =
             expanded.as_mut().map(calls::Expanded::rows).unwrap_or((slice.len(), None));
         let rows = match &parents {
@@ -861,8 +1027,8 @@ impl DeclaredBodyProjection {
             })),
             None => either::Either::Right(slice.iter()),
         };
-        let mut columns = Vec::with_capacity(decoding.fields.fields().len());
-        for field in decoding.fields.fields() {
+        let mut columns = Vec::with_capacity(fields.fields().len());
+        for field in fields.fields() {
             let column: ArrayRef = match field.name().as_str() {
                 "index" | "extrinsic" => {
                     Arc::new(UInt32Array::from_iter(rows.clone().map(|row| row.index)))
@@ -871,29 +1037,29 @@ impl DeclaredBodyProjection {
                     Arc::new(UInt32Array::from_iter_values(rows.clone().map(|row| row.block)))
                 }
                 "timestamp" => {
-                    let time = timestamp_column(decoding.view, &blocks, window)?;
+                    let time = timestamp_column(decoding.view, blocks, window)?;
                     match &parents {
                         Some(parents) => arrow::compute::take(&time, parents, None)?,
                         None => time,
                     }
                 }
                 "hashed" => Arc::new(BooleanArray::from_iter(rows.clone().map(|row| row.hashed))),
-                "address" => {
-                    let address = value
-                        .as_ref()
-                        .expect("a call decodes its envelope")
-                        .as_struct()
-                        .column_by_name("address")
-                        .expect("the envelope projects address");
-                    let parents = parents.as_ref().expect("a call has a parent");
-                    arrow::compute::take(address, parents, None)?
+                name @ ("address" | "extensions") => {
+                    let envelope = value.expect("the envelope projects this field").as_struct();
+                    let member = envelope.column_by_name(name).expect("a selected envelope field");
+                    match &parents {
+                        Some(parents) if envelope.column_by_name("call").is_some() => {
+                            arrow::compute::take(member, parents, None)?
+                        }
+                        _ => Arc::clone(member),
+                    }
                 }
                 "call" | "pallet" | "name" | "encoded" | "value"
                     if let Some(calls) = &mut expanded =>
                 {
                     calls.column(field, window)?
                 }
-                "value" if let Some(value) = &value => Arc::clone(value),
+                "value" if let Some(value) = value => Arc::clone(value),
                 other => Self::physical(other, field.data_type(), slice, hash, window)?,
             };
             let column = if column.data_type() == field.data_type() {
@@ -907,7 +1073,7 @@ impl DeclaredBodyProjection {
             columns.push(column);
         }
         Ok(RecordBatch::try_new_with_options(
-            Arc::clone(decoding.fields),
+            Arc::clone(fields),
             columns,
             &RecordBatchOptions::new().with_row_count(Some(count)),
         )?)
@@ -941,7 +1107,7 @@ pub(crate) fn versions(
 ) -> Result<Batches> {
     let mut batches = Vec::new();
     decode(rows, entry, typed, &mut decoding, &mut batches)?;
-    Ok(Box::new(batches.into_iter().map(Ok)))
+    Ok(delivery(batches, decoding.fields))
 }
 
 fn decode(
@@ -954,6 +1120,7 @@ fn decode(
     let mut remaining = decoding.scan.and_then(|scan| scan.fetch).unwrap_or(usize::MAX);
     if matches!(entry, Entry::Extrinsics) {
         if decoding.fields.fields().is_empty()
+            && decoding.scan.is_none_or(|scan| scan.predicate.is_none())
             && !typed.is_some_and(|typed| {
                 matches!(typed.declared, Declared::Bodies { source: _, calls: Some(_) })
             })
@@ -970,7 +1137,10 @@ fn decode(
         }
     }
     let Some(typed) = typed else { return imported(rows, entry, decoding, output) };
-    if decoding.fields.fields().is_empty() && matches!(typed.declared, Declared::Storage(_)) {
+    if decoding.fields.fields().is_empty()
+        && decoding.scan.is_none_or(|scan| scan.predicate.is_none())
+        && matches!(typed.declared, Declared::Storage(_))
+    {
         return push_counted(rows.len(), decoding, output);
     }
     let mut rest = rows;
@@ -981,16 +1151,17 @@ fn decode(
         let mut recipe = decoding.recipe(typed, first.block)?;
         let count = match recipe.as_ref() {
             Recipe::Body { blocks, projection: _ }
-            | Recipe::Storage { blocks, declaration: _, removed: _, projection: _ } => rest
-                .iter()
-                .take_while(|row| blocks.contains(&decoding.point_block.unwrap_or(row.block)))
-                .count(),
+            | Recipe::Storage { blocks, declaration: _, removed: _, projection: _, condition: _ } => {
+                rest.iter()
+                    .take_while(|row| blocks.contains(&decoding.point_block.unwrap_or(row.block)))
+                    .count()
+            }
         };
         let (group, after) =
             rest.split_at_checked(count).expect("the run lies within the versions");
         match recipe.as_mut() {
-            Recipe::Storage { blocks: _, declaration: _, removed: _, projection } => {
-                projection.decode_versions(group, entry, decoding, output)?
+            Recipe::Storage { blocks: _, declaration: _, removed: _, projection, condition } => {
+                projection.decode_versions(group, entry, condition.as_deref(), decoding, output)?
             }
             Recipe::Body { blocks: _, projection } => {
                 projection.decode_versions(group, decoding, &mut remaining, output)?
@@ -1047,7 +1218,15 @@ pub(crate) fn bodies(
             &mut batches,
         )?;
     }
-    Ok(Box::new(batches.into_iter().map(Ok)))
+    Ok(delivery(batches, decoding.fields))
+}
+
+/// Even when all candidates were rejected, return control to the stream between deliveries.
+fn delivery(mut batches: Vec<RecordBatch>, fields: &SchemaRef) -> Batches {
+    if batches.is_empty() {
+        batches.push(RecordBatch::new_empty(Arc::clone(fields)));
+    }
+    Box::new(batches.into_iter().map(Ok))
 }
 
 fn imported(
@@ -1056,72 +1235,88 @@ fn imported(
     decoding: &mut Decoding<'_>,
     output: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    let mode = if decoding.empty == Emptiness::Excluded {
+    let mode = if decoding.scan.is_some_and(|scan| scan.exclude_empty) {
         shukuzo_store::import::Empty::Exclude
     } else {
         shukuzo_store::import::Empty::Include
     };
-    if decoding.fields.fields().is_empty() {
+    let predicate = decoding.scan.and_then(|scan| scan.predicate.as_ref());
+    if decoding.fields.fields().is_empty() && predicate.is_none() {
         let count =
             shukuzo_store::import::count(entry, rows, mode).map_err(error::external("history"))?;
         return push_counted(count, decoding, output);
     }
-    let mut raw = decoding.decoded.split(0);
-    let bytes =
-        shukuzo_store::import::batch_bytes(entry, rows).map_err(error::external("history"))?;
-    raw.grow(bytes).map_err(StoreError::from).map_err(error::external("history"))?;
-    let keys = if decoding.fields.index_of("suffix").is_ok() {
-        shukuzo_store::import::Keys::Suffix
+    let prefix = entry_prefix(entry);
+    if rows.iter().any(|row| !row.key.starts_with(prefix)) {
+        return Err(error::external("history")(StoreError::UnexpectedKey));
+    }
+    let mut scratch = decoding.decoded.split(0);
+    let mut selected = Vec::new();
+    let rows = if let Some(predicate) = predicate {
+        let batch = raw_batch(rows, prefix, &predicate.schema, decoding.view, &mut scratch)?;
+        scratch.reserve(&mut selected, rows.len()).map_err(error::external("history"))?;
+        selected.extend_from_slice(rows);
+        predicate.retain(&batch, &mut selected, &mut scratch)?;
+        selected.as_slice()
     } else {
-        shukuzo_store::import::Keys::Complete
+        rows
     };
-    let batch = shukuzo_store::import::batch(entry, rows, keys, mode)
-        .map_err(error::external("history"))?;
-    raw_batch(batch, raw, decoding, output)
-}
-
-fn raw_batch(
-    batch: RecordBatch,
-    mut raw: Charge,
-    decoding: &Decoding<'_>,
-    output: &mut Vec<RecordBatch>,
-) -> Result<()> {
-    let batch = attach_raw_timestamp(batch, decoding.fields, decoding.view, &mut raw)?;
-    push_sliced(&view(batch, decoding.fields, &mut raw)?, decoding.batch_size, output);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut window = decoding.decoded.split(0);
+    let batch = raw_batch(rows, prefix, decoding.fields, decoding.view, &mut window)?;
+    let batch = schema::output::owned(batch, window).map_err(error::external("history"))?;
+    push_sliced(&batch, decoding.batch_size, output);
     Ok(())
 }
 
-fn attach_raw_timestamp(
-    batch: RecordBatch,
+fn raw_batch(
+    rows: &[Version<'_>],
+    prefix: &[u8],
     fields: &SchemaRef,
     view: Option<&ReadView>,
     charge: &mut Charge,
 ) -> Result<RecordBatch> {
-    let Ok(time_index) = fields.index_of("timestamp") else { return Ok(batch) };
-    if batch.schema().index_of("timestamp").is_ok() {
-        return Ok(batch);
+    let mut columns = Vec::with_capacity(fields.fields().len());
+    for field in fields.fields() {
+        charge.grow(rows.len() * size_of::<u128>()).map_err(error::external("history"))?;
+        let column: ArrayRef = match field.name().as_str() {
+            "block" => Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.block))),
+            "timestamp" => {
+                if let Some(view) = view {
+                    let blocks: Vec<_> = rows.iter().map(|row| row.block).collect();
+                    timestamp_column(Some(view), &blocks, charge)?
+                } else {
+                    arrow::array::new_null_array(field.data_type(), rows.len())
+                }
+            }
+            "hashed" => Arc::new(BooleanArray::from_iter(
+                rows.iter().map(|row| row.value.map(|value| value.hashed)),
+            )),
+            name @ ("key" | "suffix" | "value") => {
+                let values = rows.iter().map(|row| match name {
+                    "key" => Some(row.key),
+                    "suffix" => row.key.get(prefix.len()..),
+                    _ => row.value.map(|value| value.bytes),
+                });
+                charge
+                    .grow(values.clone().flatten().map(<[u8]>::len).sum())
+                    .map_err(error::external("history"))?;
+                if field.data_type() == &DataType::Binary {
+                    Arc::new(arrow::array::BinaryArray::from_iter(values))
+                } else {
+                    Arc::new(BinaryViewArray::from_iter(values))
+                }
+            }
+            name => return Err(DataFusionError::Internal(format!("unexpected raw field {name}"))),
+        };
+        columns.push(column);
     }
-    let block_index = batch.schema().index_of("block")?;
-    let blocks = batch.column(block_index).as_primitive::<UInt32Type>();
-    let timestamp = match view {
-        Some(view) => timestamp_column(Some(view), blocks.values(), charge)?,
-        None => {
-            arrow::array::new_null_array(fields.field(time_index).data_type(), batch.num_rows())
-        }
-    };
-    let (schema, mut columns, rows) = batch.into_parts();
-    let mut new_fields = Vec::from(schema.fields().as_ref());
-    #[expect(clippy::disallowed_methods, reason = "time_index comes from the target schema")]
-    new_fields.insert(time_index, Arc::new(fields.field(time_index).clone()));
-    #[expect(clippy::disallowed_methods, reason = "time_index comes from the target schema")]
-    columns.insert(time_index, timestamp);
     Ok(RecordBatch::try_new_with_options(
-        Arc::new(arrow::datatypes::Schema::new_with_metadata(
-            new_fields,
-            schema.metadata().clone(),
-        )),
+        Arc::clone(fields),
         columns,
-        &RecordBatchOptions::new().with_row_count(Some(rows)),
+        &RecordBatchOptions::new().with_row_count(Some(rows.len())),
     )?)
 }
 
@@ -1161,24 +1356,15 @@ fn counted_batch(count: usize, fields: &SchemaRef) -> Result<RecordBatch> {
     .map_err(DataFusionError::from)
 }
 
-fn view(batch: RecordBatch, fields: &SchemaRef, charge: &mut Charge) -> Result<RecordBatch> {
-    let mut converted: usize = 0;
-    for column in batch.columns() {
-        let bytes = schema::view_bytes(column.as_ref()).map_err(error::external("history"))?;
-        let total = converted.checked_add(bytes);
-        let Some(total) = total else { return Err(native::exhausted("history view overflow")) };
-        converted = total;
-    }
-    charge.grow(converted).map_err(StoreError::from).map_err(error::external("history"))?;
-    let view = table::view(&batch, fields)?;
-    drop(batch);
-    let held = charge.bytes();
-    schema::output::owned(view, charge.split(held)).map_err(error::external("history"))
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn programs(
+        projection: &DeclaredBodyProjection,
+    ) -> impl Iterator<Item = &DeclaredBody> {
+        projection.condition.iter().chain(&projection.body)
+    }
 
     pub(crate) const fn body(projection: &DeclaredBodyProjection) -> Option<&DeclaredBody> {
         projection.body.as_ref()

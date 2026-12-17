@@ -831,10 +831,17 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
         };
         let reads = plan.column(1).as_string::<i32>();
         assert!(reads.iter().flatten().any(|read| read.contains(predicate)), "{reads:?}");
-        let filter = reads.iter().flatten().find(|read| read.starts_with("filter above events"));
-        assert_eq!(filter.is_some(), withheld, "{reads:?}");
-        if let Some(condition) = filter {
-            assert!(condition.contains("random()"), "{reads:?}");
+        assert!(!reads.iter().flatten().any(|read| read.contains("random()")), "{reads:?}");
+        if withheld {
+            let (plan, _) = tests::executed(&session, sql.trim_start_matches("EXPLAIN ")).await;
+            let display =
+                datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+            assert!(
+                display
+                    .lines()
+                    .any(|line| line.contains("FilterExec") && line.contains("random()")),
+                "{display}"
+            );
         }
     }
 

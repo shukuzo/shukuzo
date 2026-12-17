@@ -1,19 +1,15 @@
 use core::pin::Pin;
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, RecordBatch, RecordBatchOptions, StringArray, UInt8Array, UInt16Array,
-};
+use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt8Array, UInt16Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::MemTable;
-use datafusion::catalog::view::ViewTable;
 use datafusion::common::Result;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::prelude;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 
 use crate::tables::Tables;
@@ -225,20 +221,6 @@ pub(crate) fn views(schema: &SchemaRef) -> SchemaRef {
     ))
 }
 
-/// `batch` with each column cast to its field in the view `schema`.
-pub(crate) fn view(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    let mut columns = Vec::with_capacity(batch.num_columns());
-    // reason: `schema` is the view of the batch's own schema, one field for each of its columns.
-    for (column, field) in batch.columns().iter().zip(schema.fields()) {
-        columns.push(arrow::compute::cast(column, field.data_type())?);
-    }
-    Ok(RecordBatch::try_new_with_options(
-        Arc::clone(schema),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-    )?)
-}
-
 pub(crate) fn empty(schema: SchemaRef) -> Result<LogicalPlan> {
     LogicalPlanBuilder::scan(
         "empty",
@@ -268,36 +250,24 @@ pub(crate) fn chains(tables: &Tables) -> Result<MemTable> {
 }
 
 pub(crate) fn body_fields(schema: &SchemaRef) -> SchemaRef {
-    let mut fields = Vec::from(views(schema).fields().as_ref());
+    let mut fields = vec![
+        Arc::new(crate::block::BlocksColumn::Block.field()),
+        Arc::new(Field::new("extrinsic", DataType::UInt32, true)),
+    ];
+    if let Some((_, value)) = schema.fields().find("value")
+        && let DataType::Struct(members) = value.data_type()
+    {
+        fields.extend(
+            members
+                .iter()
+                .filter(|member| member.name() != "call")
+                .map(|field| Arc::new(shukuzo_core::schema::view(field))),
+        );
+    }
     fields.push(Arc::new(crate::block::BlocksColumn::Hash.field()));
     fields.push(Arc::new(Field::new("size", DataType::UInt32, false)));
     fields.push(Arc::new(Field::new("encoded", DataType::BinaryView, false)));
     Arc::new(Schema::new(fields))
-}
-
-pub(crate) fn extrinsics(plan: LogicalPlan) -> Result<ViewTable> {
-    let mut columns = vec![prelude::col("block")];
-    if plan.schema().has_column_with_unqualified_name("timestamp") {
-        columns.push(prelude::col("timestamp"));
-    }
-    columns.push(prelude::col("index").alias("extrinsic"));
-    let field = plan.schema().field_with_unqualified_name("value")?;
-    if let DataType::Struct(fields) = field.data_type() {
-        columns.extend(fields.iter().filter(|member| member.name() != "call").map(|member| {
-            datafusion::functions::core::expr_fn::get_field(prelude::col("value"), member.name())
-                .alias(member.name())
-        }));
-    }
-    for name in ["hash", "size", "encoded"] {
-        if plan.schema().has_column_with_unqualified_name(name) {
-            columns.push(prelude::col(name));
-        }
-    }
-    let plan = LogicalPlanBuilder::from(plan)
-        .filter(prelude::col("index").is_not_null())?
-        .project(columns)?
-        .build()?;
-    Ok(ViewTable::new(plan, None))
 }
 
 #[cfg(test)]

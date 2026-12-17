@@ -11,11 +11,9 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use shukuzo_kernel::limits::Depth;
 
 use crate::history::HistoryTable;
-use crate::{error, session, table};
+use crate::{error, session};
 
-/// Narrows a typed history scan's `value` to the paths the projection directly above it reads,
-/// before physical planning, so the source decodes only those paths and no plan node carries
-/// the whole declared value type.
+/// Records the output paths the physical scan needs, preserving the declared types for filters.
 #[derive(Debug)]
 pub(crate) struct ValuePaths;
 
@@ -179,50 +177,48 @@ impl ValuePaths {
     }
 }
 
-/// `raw` declaring and decoding only the paths of `value` that `expressions` and the scan's
-/// filters read, none when they read it whole or not at all.
+/// The output paths are independent of the columns decoded for a filter.
 fn narrow(
     raw: &HistoryTable,
     scan: &TableScan,
     expressions: &[Expr],
 ) -> Result<Option<HistoryTable>> {
-    let Ok(value) = raw.schema.index_of("value") else { return Ok(None) };
-    if raw.selection.is_some()
-        || scan.projection.as_ref().is_some_and(|columns| !columns.contains(&value))
-        || raw.inputs.iter().any(|input| input.typed.is_none())
-    {
+    if raw.selection.is_some() || raw.inputs.iter().any(|input| input.typed.is_none()) {
         return Ok(None);
     }
-    let selection = selected(
-        expressions.iter().chain(&scan.filters),
-        scan,
-        value,
-        raw.schema.field(value).data_type(),
-    )?;
-    let Some(paths) = selection else { return Ok(None) };
-    let memory = Arc::new(MemoryConsumer::new("history value paths").register(&raw.pool));
-    memory.try_grow(
-        paths.iter().map(|path| size_of::<Vec<usize>>() + size_of_val(path.as_slice())).sum(),
-    )?;
-    let borrowed: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
     let mut fields = Vec::from(&**raw.schema.fields());
-    let field = fields.get_mut(value).expect("the index names the value in these fields");
-    *field = shukuzo_core::decode::select(field, &borrowed)
-        .map_err(error::external("history projection"))?;
-    let fields = table::views(&Arc::new(arrow::datatypes::Schema::new(fields)));
+    let mut paths: Option<crate::history::Paths> = None;
+    for (index, field) in fields.iter_mut().enumerate() {
+        if !matches!(field.name().as_str(), "value" | "address" | "extensions")
+            || scan.projection.as_ref().is_some_and(|columns| !columns.contains(&index))
+        {
+            continue;
+        }
+        let Some(selected) = selected(expressions, scan, index, field.data_type())? else {
+            continue;
+        };
+        let borrowed: Vec<_> = selected.iter().map(Vec::as_slice).collect();
+        *field = shukuzo_core::decode::select(field, &borrowed)
+            .map_err(error::external("history projection"))?;
+        if field.name() == "value" {
+            paths = Some(Arc::from(selected));
+        }
+    }
+    if fields.as_slice() == raw.schema.fields().as_ref() {
+        return Ok(None);
+    }
+    let fields = Arc::new(arrow::datatypes::Schema::new(fields));
+    let memory = Arc::new(MemoryConsumer::new("history value paths").register(&raw.pool));
+    if let Some(paths) = &paths {
+        memory.try_grow(
+            paths.iter().map(|path| size_of::<Vec<usize>>() + size_of_val(path.as_slice())).sum(),
+        )?;
+    }
     let Some(bytes) = schema_bytes(&fields)?.checked_mul(4) else { return Err(overflow()) };
     memory.try_grow(bytes)?;
-    if fields == raw.schema {
-        return Ok(None);
-    }
-    Ok(Some(HistoryTable {
-        inputs: raw.inputs.clone(),
-        schema: fields,
-        selection: Some((memory, Arc::from(paths))),
-        pool: Arc::clone(&raw.pool),
-        ss58: raw.ss58,
-        view: raw.view.clone(),
-    }))
+    let mut narrowed = raw.clone();
+    narrowed.selection = Some((memory, paths, fields));
+    Ok(Some(narrowed))
 }
 
 fn overflow() -> DataFusionError {

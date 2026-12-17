@@ -878,7 +878,7 @@ pub(crate) fn bodies(
     Ok(rows)
 }
 
-pub(crate) fn filed_bodies<'map>(
+fn filed_bodies<'map>(
     catalogue: &'map crate::store::Catalogue,
     blocks: &RangeInclusive<u32>,
 ) -> impl Iterator<Item = RangeInclusive<u32>> + use<'map> {

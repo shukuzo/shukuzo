@@ -12,9 +12,8 @@ use shukuzo_store::file::{Row, Storage, Version};
 use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::calls::Selected;
-use crate::history::decode::{self, Emptiness};
 use crate::history::native::{self, Counters};
-use crate::history::{self, HistoryTable, Read, Scan};
+use crate::history::{self, HistoryTable, Read, Scan, decode};
 
 enum Prepared {
     Bodies(history::Input),
@@ -41,11 +40,8 @@ struct Projection {
 }
 
 impl Projection {
-    fn limited(&mut self, batch: RecordBatch) -> Option<RecordBatch> {
+    fn limited(&mut self, batch: RecordBatch) -> RecordBatch {
         let rows = batch.num_rows();
-        if rows == 0 {
-            return None;
-        }
         let count = match self.scan.as_mut().and_then(|scan| scan.fetch.as_mut()) {
             Some(remaining) => {
                 let count = (*remaining).min(rows);
@@ -54,7 +50,7 @@ impl Projection {
             }
             None => rows,
         };
-        Some(if count == rows { batch } else { batch.slice(0, count) })
+        if count == rows { batch } else { batch.slice(0, count) }
     }
 
     fn decoded(
@@ -67,16 +63,13 @@ impl Projection {
         let Some(input) = source.inputs.get(index) else {
             unreachable!("native rows are tagged with an input of the source")
         };
-        let (entry, empty, point_block) = match &input.read {
+        let (entry, point_block) = match &input.read {
             Read::File {
                 kind: Storage::Changes(entry) | Storage::Snapshot(entry),
                 view: _,
                 blocks: _,
                 allocation: _,
-            } => {
-                let excluded = self.scan.as_ref().is_some_and(|scan| scan.exclude_empty);
-                (entry, if excluded { Emptiness::Excluded } else { Emptiness::Kept }, None)
-            }
+            } => (entry, None),
             Read::Point {
                 entry,
                 view: _,
@@ -88,34 +81,23 @@ impl Projection {
                 exact: _,
                 provenance: _,
                 inputs: _,
-            } => (entry, Emptiness::Kept, Some(*block)),
+            } => (entry, Some(*block)),
             Read::Bodies { view: _, head: _, blocks: _, pool: _ }
             | Read::Indexed { postings: _, blocks: _ } => {
                 unreachable!("body scans do not deliver owned rows")
             }
         };
-        decode::versions(
-            versions,
-            entry,
-            input.typed.as_deref(),
-            self.decoding(bound, empty, point_block),
-        )
+        decode::versions(versions, entry, input.typed.as_deref(), self.decoding(bound, point_block))
     }
 
-    fn decoding(
-        &mut self,
-        bound: NonZeroUsize,
-        empty: Emptiness,
-        point_block: Option<u32>,
-    ) -> decode::Decoding<'_> {
+    fn decoding(&mut self, bound: NonZeroUsize, point_block: Option<u32>) -> decode::Decoding<'_> {
         decode::Decoding {
             scan: self.scan.as_ref(),
             active: &mut self.active,
-            paths: self.source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
+            paths: self.source.selection.as_ref().and_then(|(_, paths, _)| paths.as_deref()),
             fields: &self.source.schema,
             decoded: self.output.split(0),
             batch_size: bound,
-            empty,
             ss58: self.source.ss58,
             errors: self.errors.as_mut(),
             point_block,
@@ -234,7 +216,7 @@ impl Projection {
         if passed.is_none()
             && let Some(typed) = input.typed.as_deref()
         {
-            self.active = Some(self.decoding(bound, Emptiness::Kept, None).recipe(typed, block)?);
+            self.active = Some(self.decoding(bound, None).recipe(typed, block)?);
         }
         if opening {
             self.prepare_inputs(source, index, fetch)?;
@@ -265,7 +247,7 @@ impl Projection {
             };
             let input = source.inputs.get(index).expect("the index is below the input count");
             let admitting = match &self.scan {
-                Some(scan) => history::admitting(&scan.pruning)?,
+                Some(scan) => scan.admitting()?,
                 None => Vec::new(),
             };
             let admitted = history::selected(input, &admitting)?;
@@ -355,8 +337,6 @@ impl Projection {
                 unreachable!("file rows read files")
             }
         };
-        let excluded = scan.is_some_and(|scan| scan.exclude_empty);
-        let empty = if excluded { Emptiness::Excluded } else { Emptiness::Kept };
         let limit = shukuzo_store::schema::batch_rows(&source.schema);
         let limit = NonZeroUsize::new(limit).expect("a file decodes a nonempty window");
         rows.visit(bound.min(limit), |versions| {
@@ -367,11 +347,10 @@ impl Projection {
                 decode::Decoding {
                     scan,
                     active,
-                    paths: source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
+                    paths: source.selection.as_ref().and_then(|(_, paths, _)| paths.as_deref()),
                     fields: &source.schema,
                     decoded: admit.split(0),
                     batch_size: bound,
-                    empty,
                     ss58: source.ss58,
                     errors: errors.as_deref_mut(),
                     point_block: None,
@@ -400,7 +379,7 @@ impl Projection {
         if typed.is_some_and(|typed| {
             matches!(typed.declared, history::Declared::Bodies { source: _, calls: None })
         }) && source.schema.fields().is_empty()
-            && scan.is_none_or(|scan| scan.hash.is_none())
+            && scan.is_none_or(|scan| scan.hash.is_none() && scan.predicate.is_none())
         {
             let count = rows.count(bound)?;
             return Ok(count.map(|count| decode::counted(count, Arc::clone(&source.schema), bound)));
@@ -410,11 +389,10 @@ impl Projection {
         let mut decoding = decode::Decoding {
             scan,
             active,
-            paths: source.selection.as_ref().map(|(_, paths)| paths.as_ref()),
+            paths: source.selection.as_ref().and_then(|(_, paths, _)| paths.as_deref()),
             fields: &source.schema,
             decoded: admit.split(0),
             batch_size: bound,
-            empty: Emptiness::Kept,
             ss58: source.ss58,
             errors,
             point_block: None,
@@ -446,10 +424,7 @@ impl Projection {
                 None => self.batch_size,
             };
             if let Some(batch) = self.decoder.as_mut().and_then(Iterator::next) {
-                if let Some(batch) = self.limited(batch?) {
-                    return Ok(Some(batch));
-                }
-                continue;
+                return Ok(Some(self.limited(batch?)));
             }
             self.decoder = None;
             if self.owned(bound)? {
@@ -457,7 +432,9 @@ impl Projection {
             }
             match &mut self.rows {
                 Some(native::Source::File(rows))
-                    if rows.countable() && self.source.schema.fields().is_empty() =>
+                    if rows.countable()
+                        && self.source.schema.fields().is_empty()
+                        && self.scan.as_ref().is_none_or(|scan| scan.predicate.is_none()) =>
                 {
                     if let Some(count) = rows.count_versions(bound)? {
                         self.decoder =

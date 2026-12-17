@@ -85,6 +85,7 @@ mod index;
 mod lookup;
 mod metadata;
 mod order;
+mod predicate;
 mod preparation;
 mod probe;
 mod relation;

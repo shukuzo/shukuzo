@@ -23,12 +23,6 @@ pub enum Occurrence {
     EventNames,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Floor {
-    State,
-    Bodies,
-}
-
 impl Occurrence {
     pub(crate) const TYPED: [Self; 3] = [Self::Events, Self::Keys, Self::Signers];
 
@@ -37,13 +31,6 @@ impl Occurrence {
         digest: &[u8; crate::runtime::DIGEST_BYTES],
     ) -> &[u8; HASH_PREFIX_BYTES] {
         digest.first_chunk().expect("a digest has 32 bytes")
-    }
-
-    pub(crate) const fn floor(self) -> Floor {
-        match self {
-            Self::Events | Self::Keys | Self::EventNames => Floor::State,
-            Self::Signers | Self::Calls | Self::Hashes => Floor::Bodies,
-        }
     }
 
     pub(crate) fn path(self, logical: &Entry) -> Result<&[String], StoreError> {

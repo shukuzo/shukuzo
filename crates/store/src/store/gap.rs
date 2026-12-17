@@ -864,7 +864,7 @@ impl Store {
         let committed = crate::store::resume(&read)?.committed.map(|head| head.number());
         let table = read.open_table(crate::block::BLOCKS)?;
         let files = read.open_table(crate::store::FILES)?;
-        let mut written = self.body_occurrences(&ordered)?;
+        let mut written = Vec::new();
         let mut last = origin.number.saturating_sub(1);
         for group in ordered.chunk_by(|left, right| {
             left.header.number / blocks_per_file == right.header.number / blocks_per_file
@@ -935,8 +935,7 @@ impl Store {
         let ceiling = (first.header.number / per_file * per_file).saturating_add(per_file - 1);
         let read = self.core.db.begin_read()?;
         let files = read.open_table(crate::store::FILES)?;
-        let mut written = self.body_occurrences(&ordered)?;
-        written.extend(self.write_body_rows(&files, &ordered, ceiling)?);
+        let written = self.write_body_rows(&files, &ordered, ceiling)?;
         drop((files, read));
         if !crate::close::gap::record(self, written, None, |_, _, _, _, _| Ok(()))? {
             return Err(StoreError::AncestryMismatch);
@@ -1004,29 +1003,6 @@ impl Store {
                 ))
             })?;
         Ok((end, written))
-    }
-
-    fn body_occurrences(
-        &self,
-        ordered: &[&Ancestor],
-    ) -> Result<Vec<crate::close::Replacement>, StoreError> {
-        let bodies = ordered.iter().filter_map(|ancestor| {
-            ancestor.body.as_ref().map(|(_, items)| {
-                (ancestor.header.number, crate::import::index::Body::Items(items))
-            })
-        });
-        let mut written = Vec::new();
-        if let Some((first, _)) = bodies.clone().next() {
-            let last = ordered.last().expect("the range holds a body").header.number;
-            crate::close::occurrences::bodies(
-                self,
-                &self.core.directory,
-                first..=last,
-                bodies,
-                &mut written,
-            )?;
-        }
-        Ok(written)
     }
 
     /// Writes the body rows of one file's ancestors, one write per run of consecutive blocks.
@@ -1829,7 +1805,7 @@ mod tests {
             .map(|file| std::fs::metadata(store.core.directory.join(file.name())).unwrap().len())
             .sum();
         let (syncs, _, growths) = *syncs.lock();
-        assert_eq!((syncs, files.len(), reported), ([1, 2 + growths, 3], 3, written));
+        assert_eq!((syncs, files.len(), reported), ([1, 2 + growths, 2], 2, written));
         let read = store.core.db.begin_read().unwrap();
         let rows = read.open_table(crate::block::BLOCKS).unwrap();
         let committed = crate::store::resume(&read).unwrap().committed.map(|head| head.number());

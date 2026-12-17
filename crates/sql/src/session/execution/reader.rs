@@ -8,13 +8,11 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{Expr, TableType};
-use datafusion::physical_expr::projection::ProjectionExprs;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::SchedulingType;
 use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SortOrderPushdownResult, coop,
@@ -87,12 +85,18 @@ impl Reader {
         }
     }
 
-    pub(crate) fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> Result<String> {
         let mut description = format!("{} {}", self.name(), execution::blocks(&self.blocks));
-        if matches!(self.source, Source::Keys { input: _, direction: _ }) {
+        if let Source::Keys { input, direction } = &self.source {
             description.push_str(", index key given");
+            crate::predicate::describe(
+                &mut description,
+                *direction,
+                self.fetch,
+                input.predicate(),
+            )?;
         }
-        description
+        Ok(description)
     }
 }
 
@@ -106,20 +110,38 @@ impl TableProvider for Reader {
         TableType::View
     }
 
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
+    }
+
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut reader = self.clone();
+        let Source::Keys { input, direction: _ } = &self.source else {
+            unreachable!("only keys is bound through the reader as a provider")
+        };
+        let mut blocks = self.blocks.clone();
+        for filter in filters {
+            if let Some(selected) = crate::block::narrowed_bounds(filter, "block", blocks.clone()) {
+                blocks = selected;
+            }
+        }
+        let input = input.project(state, projection, filters)?;
+        if blocks.is_empty() {
+            return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::clone(
+                input.schema(),
+            ))));
+        }
+        let mut reader = Self::keys(input, blocks);
         reader.fetch = order::fetch(self.fetch, limit);
-        reader.metrics = ExecutionPlanMetricsSet::new();
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(reader);
-        let Some(columns) = projection else { return Ok(plan) };
-        let fields = ProjectionExprs::from_indices(columns, &plan.schema());
-        Ok(Arc::new(ProjectionExec::try_new(fields.iter().cloned(), plan)?))
+        Ok(Arc::new(reader))
     }
 }
 
@@ -161,8 +183,13 @@ impl ExecutionPlan for Reader {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
+        if let Source::Keys { input, direction: _ } = &self.source
+            && let Some(predicate) = input.predicate()
+        {
+            return f(&predicate.expression);
+        }
         Ok(TreeNodeRecursion::Continue)
     }
 

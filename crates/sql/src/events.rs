@@ -1,4 +1,3 @@
-use core::fmt::Write as _;
 use core::num::NonZeroUsize;
 use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::{BTreeSet, VecDeque};
@@ -6,19 +5,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryViewArray, RecordBatch, RecordBatchOptions,
-    UInt32Array,
+    ArrayRef, AsArray as _, BinaryViewArray, RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue, TableReference};
+use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::datasource;
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{
-    self, Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
-};
+use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::{
@@ -40,10 +36,10 @@ use shukuzo_store::{ErrorKind, ReadView, StoreError, schema};
 
 use crate::calls::{self, Selected};
 use crate::lookup::{self, Request};
-use crate::relation::{self, Exact};
+use crate::predicate::{self, Predicate};
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{block, error, history, session, status, storage, table};
+use crate::{block, error, history, relation, session, status, storage, table};
 
 /// Maximum pallet tag values tracked in an event runtime's direct-event table.
 const PALLET_TAGS_LEN: usize = 256;
@@ -801,12 +797,6 @@ impl fmt::Debug for EventsTable {
     }
 }
 
-struct Predicate {
-    columns: Projection,
-    expression: Arc<dyn PhysicalExpr>,
-    written: Expr,
-}
-
 impl EventsTable {
     pub(crate) fn narrow(&self, expressions: &[Expr]) -> Result<Option<Self>> {
         if self.output.is_some() {
@@ -837,52 +827,6 @@ impl EventsTable {
             return Ok(None);
         }
         Ok(Some(Arc::new(selected)))
-    }
-
-    fn predicate(
-        &self,
-        state: &dyn Session,
-        filters: &[Expr],
-        name: Option<&calls::Name>,
-    ) -> Result<Option<Arc<Predicate>>> {
-        let residual = filters.iter().filter(|filter| {
-            !name.is_some_and(|arm| arm.answers(filter))
-                && !matches!(
-                    relation::block_span(filter, "block", session::STATEMENT),
-                    Some((_, Exact::Yes))
-                )
-                && !matches!(
-                    relation::span(filter, "timestamp", block::time::literal, session::STATEMENT),
-                    Some((_, Exact::Yes))
-                )
-        });
-        let Some(written) = logical_expr::utils::conjunction(residual.cloned()) else {
-            return Ok(None);
-        };
-        let value = self.value_selection(core::slice::from_ref(&written))?;
-        let mut fields = Vec::new();
-        let names = written.column_refs();
-        for field in self.schema.fields() {
-            if !names.iter().any(|column| &column.name == field.name()) {
-                continue;
-            }
-            let field = if field.name() == "value"
-                && let Some(runs) = &self.input.typed
-            {
-                match &value {
-                    Some(selection) => selection.field(),
-                    None => runs.aligned().field(),
-                }
-            } else {
-                field
-            };
-            fields.push(Arc::clone(field));
-        }
-        let schema = Arc::new(Schema::new(fields));
-        let expression = state
-            .create_physical_expr(written.clone(), &DFSchema::try_from(Arc::clone(&schema))?)?;
-        let columns = Projection { schema, value };
-        Ok(Some(Arc::new(Predicate { columns, expression, written })))
     }
 }
 
@@ -946,7 +890,14 @@ impl TableProvider for EventsTable {
             input: Arc::clone(&self.input),
             mode,
             output: Arc::new(Projection { schema: projected_schema, value: self.output.clone() }),
-            predicate: self.predicate(state, filters, name.as_ref())?,
+            predicate: Predicate::compile(
+                state,
+                &self.schema,
+                filters.iter().filter(|filter| {
+                    !predicate::ranged(filter)
+                        && !name.as_ref().is_some_and(|arm| arm.answers(filter))
+                }),
+            )?,
             name,
             blocks: selected,
             direction: Direction::Forward,
@@ -1095,10 +1046,8 @@ impl EventsScan {
         if matches!(self.mode, ScanMode::Indexed(_)) {
             detail.push_str(", index key given");
         }
-        if let Some(predicate) = &self.predicate {
-            let written = history::ValuePaths::describe(predicate.written.clone())?;
-            write!(detail, ", WHERE {written}").expect("writing to a string succeeds");
-        } else if self.output.schema.fields().is_empty() {
+        predicate::describe(&mut detail, self.direction, self.limit, self.predicate.as_deref())?;
+        if self.predicate.is_none() && self.output.schema.fields().is_empty() {
             detail.push_str(", no column decoded");
         }
         Ok(detail)
@@ -1212,7 +1161,16 @@ impl EventsScan {
         }
         let output = self.output.compile(&self.input, &run, &mut records)?;
         let predicate = if let Some(predicate) = &self.predicate {
-            let programs = predicate.columns.compile(&self.input, &run, &mut records)?;
+            let value = if let (Some(paths), Some(runs)) = (&predicate.paths, &self.input.typed) {
+                let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+                Some(Arc::new(
+                    runs.aligned().project(&borrowed).map_err(error::external("events"))?,
+                ))
+            } else {
+                None
+            };
+            let columns = Projection { schema: Arc::clone(&predicate.schema), value };
+            let programs = columns.compile(&self.input, &run, &mut records)?;
             Some((Arc::clone(predicate), programs))
         } else {
             None
@@ -1761,15 +1719,12 @@ impl Decoding {
             let mut scratch = admit.split(0);
             let batch = programs.decode(
                 &scan.input.reader.view,
-                &predicate.columns,
+                &predicate.schema,
                 &candidates.rows,
                 &mut self.errors,
                 &mut scratch,
             )?;
-            let mask = predicate.expression.evaluate(&batch)?.into_array(batch.num_rows())?;
-            scratch.grow(mask.get_buffer_memory_size()).map_err(memory)?;
-            let mut keep = mask.as_boolean().iter();
-            candidates.rows.retain(|_| keep.next() == Some(Some(true)));
+            predicate.retain(&batch, &mut candidates.rows, &mut scratch)?;
             if candidates.rows.is_empty() {
                 return Ok(None);
             }
@@ -1780,7 +1735,7 @@ impl Decoding {
         }
         let batch = self.output.decode(
             &scan.input.reader.view,
-            &scan.output,
+            &scan.output.schema,
             &candidates.rows,
             &mut self.errors,
             &mut window,
@@ -1817,7 +1772,7 @@ impl Programs {
     fn decode(
         &self,
         view: &ReadView,
-        projection: &Projection,
+        schema: &SchemaRef,
         rows: &[(u32, Record<'_>)],
         errors: &mut crate::errors::Errors,
         window: &mut Charge,
@@ -1871,7 +1826,7 @@ impl Programs {
             columns.push(column);
         }
         Ok(RecordBatch::try_new_with_options(
-            Arc::clone(&projection.schema),
+            Arc::clone(schema),
             columns,
             &RecordBatchOptions::new().with_row_count(Some(rows.len())),
         )?)

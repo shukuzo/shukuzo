@@ -20,6 +20,7 @@ use shukuzo_store::ReadView;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Unread};
 
 use crate::errors::{Errors, ResolutionPoint};
+use crate::predicate::Predicate;
 use crate::tables::Statement;
 use crate::{error, storage};
 
@@ -583,8 +584,14 @@ impl Read {
 pub(crate) struct Source {
     body: Arc<storage::BodyDeclaration>,
     walk: CallWalk,
+    programs: Programs,
+}
+
+struct Programs {
     selected: Selected,
     payload: Option<(Payload, Errors)>,
+    predicate: Option<Arc<Predicate>>,
+    condition: Option<(Payload, Errors)>,
 }
 
 impl Source {
@@ -593,36 +600,23 @@ impl Source {
         name: Option<&Name>,
         body: Arc<storage::BodyDeclaration>,
         block: u32,
-        paths: Option<&[Vec<usize>]>,
-        fields: &Fields,
+        output: &(&Fields, Option<&[Vec<usize>]>),
+        predicate: Option<&Arc<Predicate>>,
         charge: &mut Charge,
     ) -> Result<Self> {
+        let mut condition = None;
         let mut selected = Selected::All;
         let mut payload = None;
         if let Some(runs) = &read.typed {
-            if fields.find("value").is_some() {
-                let projected;
-                let selection = if let Some(paths) = paths {
-                    let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-                    projected = runs.aligned.project(&paths).map_err(error::external("calls"))?;
-                    &projected
-                } else {
-                    &runs.aligned
-                };
-                let value = runs
-                    .payload(block, selection, charge)?
-                    .expect("each input selects a declared call");
-                selected = Selected::Arm(value.indices);
-                let errors = Errors::new(
-                    runs.view.clone(),
-                    crate::ss58::format(runs.view.store().chain().ss58_format()),
-                    ResolutionPoint::Execution,
-                    charge.split(0),
-                );
-                payload = Some((value, errors));
-            } else {
-                selected =
-                    Selected::Arm(runs.indices(block).expect("each input selects a declared call"));
+            selected =
+                Selected::Arm(runs.indices(block).expect("each input selects a declared call"));
+            if let Some(predicate) = predicate
+                && predicate.schema.fields().find("value").is_some()
+            {
+                condition = Some(Self::compile(runs, block, predicate.paths.as_deref(), charge)?);
+            }
+            if output.0.find("value").is_some() {
+                payload = Some(Self::compile(runs, block, output.1, charge)?);
             }
         } else if let Some(name) = name {
             let wire = body.resolved.outer(OuterEnum::Call).map_err(error::external("calls"))?;
@@ -630,7 +624,8 @@ impl Source {
         }
         let source = body.resolved.bind(&Tree::OuterCall, &[]).map_err(error::external("calls"))?;
         let walk = CallWalk::try_new(&source, charge).map_err(error::external("calls"))?;
-        Ok(Self { body, walk, selected, payload })
+        let programs = Programs { selected, payload, predicate: predicate.cloned(), condition };
+        Ok(Self { body, walk, programs })
     }
 
     pub(crate) fn wire(fields: &Fields) -> Fields {
@@ -644,16 +639,19 @@ impl Source {
     }
 
     pub(crate) const fn selection(&self) -> &Selected {
-        &self.selected
+        &self.programs.selected
     }
 
-    pub(crate) fn expand(
+    pub(crate) fn expand<
+        F: FnMut(&Predicate, Expanded, &mut Charge) -> Result<arrow::array::RecordBatch>,
+    >(
         &mut self,
         blocks: &[u32],
         array: &ArrayRef,
         fields: &Fields,
         limit: usize,
         charge: &mut Charge,
+        mut columns: F,
     ) -> Result<Expanded> {
         let call = array.as_struct().column_by_name("call").expect("the envelope projects calls");
         let calls = call
@@ -665,7 +663,11 @@ impl Source {
         for indices in [&mut result.parents, &mut result.positions].into_iter().flatten() {
             charge.reserve(indices, calls.len()).map_err(error::external("calls"))?;
         }
-        let wire = if result.pallets.is_some() || result.names.is_some() {
+        let named = self.programs.predicate.as_ref().is_some_and(|predicate| {
+            predicate.schema.fields().find("pallet").is_some()
+                || predicate.schema.fields().find("name").is_some()
+        });
+        let wire = if result.pallets.is_some() || result.names.is_some() || named {
             Some(
                 self.body
                     .resolved
@@ -690,17 +692,8 @@ impl Source {
                             "call at block {block} leaves {trailing} undecoded bytes"
                         )));
                     }
-                    let taken = (limit - start).min(members.len());
-                    if let Some(positions) = &mut result.positions {
-                        charge.reserve(positions, taken).map_err(error::external("calls"))?;
-                    }
-                    if let Some((payload, errors)) = &mut self.payload {
-                        result.typed(payload, errors, block, &(bytes, members), taken, charge)
-                    } else {
-                        let view =
-                            ByteView::from(*calls.views().get(row).expect("one view per call"));
-                        result.general(wire, view, self.selected, &(bytes, members), taken, charge)
-                    }
+                    let input = Members { calls, row, block, wire, reports: (bytes, members) };
+                    self.programs.emit(&input, &mut result, limit - start, charge, &mut columns)
                 })
                 .map_err(|failure| {
                     error::external("calls")(failure).context(format!("block {block}"))
@@ -711,6 +704,97 @@ impl Source {
             }
         }
         Ok(result)
+    }
+
+    fn compile(
+        runs: &Runs,
+        block: u32,
+        paths: Option<&[Vec<usize>]>,
+        charge: &mut Charge,
+    ) -> Result<(Payload, Errors)> {
+        let projected;
+        let selection = if let Some(paths) = paths {
+            let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+            projected = runs.aligned.project(&paths).map_err(error::external("calls"))?;
+            &projected
+        } else {
+            &runs.aligned
+        };
+        let value =
+            runs.payload(block, selection, charge)?.expect("each input selects a declared call");
+        let errors = Errors::new(
+            runs.view.clone(),
+            crate::ss58::format(runs.view.store().chain().ss58_format()),
+            ResolutionPoint::Execution,
+            charge.split(0),
+        );
+        Ok((value, errors))
+    }
+}
+
+struct Members<'input> {
+    calls: &'input BinaryViewArray,
+    row: usize,
+    block: u32,
+    wire: Option<&'input Wire<Tree>>,
+    reports: (&'input [u8], &'input [ScannedMember]),
+}
+
+impl Members<'_> {
+    fn value(&self, position: usize) -> (usize, &[u8]) {
+        let range = self.reports.1.get(position).expect("a position in this call").range();
+        let value = self.reports.0.get(range.clone()).expect("a report lies inside its call");
+        (range.start, value)
+    }
+}
+
+impl Programs {
+    fn emit<F: FnMut(&Predicate, Expanded, &mut Charge) -> Result<arrow::array::RecordBatch>>(
+        &mut self,
+        input: &Members<'_>,
+        result: &mut Expanded,
+        remaining: usize,
+        charge: &mut Charge,
+        columns: &mut F,
+    ) -> Result<()> {
+        let all = self.predicate.is_none() && matches!(self.selected, Selected::All);
+        if all && result.encoded.is_none() && input.wire.is_none() {
+            let taken = remaining.min(input.reports.1.len());
+            result.count += taken;
+            if let Some(positions) = &mut result.positions {
+                charge.reserve(positions, taken).map_err(error::external("calls"))?;
+                positions.extend(0..u32::try_from(taken).expect("each call has two discriminants"));
+            }
+            return Ok(());
+        }
+        let matching = (0..input.reports.1.len())
+            .filter(|&position| self.selected.matches(input.value(position).1));
+        let mut scratch = charge.split(0);
+        let mut positions = Vec::new();
+        let selected = if let Some(predicate) = &self.predicate {
+            scratch
+                .reserve(&mut positions, input.reports.1.len())
+                .map_err(error::external("calls"))?;
+            positions.extend(matching);
+            if positions.is_empty() {
+                return Ok(());
+            }
+            let mut projected = Expanded::new(predicate.schema.fields(), input.calls);
+            projected.fill(input, positions.iter().copied(), &mut self.condition, &mut scratch)?;
+            if let Some(parents) = &mut projected.parents {
+                scratch.reserve(parents, positions.len()).map_err(error::external("calls"))?;
+                parents.resize(
+                    positions.len(),
+                    u32::try_from(input.row).expect("a batch fits in u32"),
+                );
+            }
+            let batch = columns(predicate, projected, &mut scratch)?;
+            predicate.retain(&batch, &mut positions, &mut scratch)?;
+            either::Either::Left(positions.into_iter())
+        } else {
+            either::Either::Right(matching)
+        };
+        result.fill(input, selected.take(remaining), &mut self.payload, charge)
     }
 }
 
@@ -725,6 +809,14 @@ pub(crate) struct Expanded {
 }
 
 impl Expanded {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub(crate) fn parents(&self) -> &[u32] {
+        self.parents.as_deref().expect("a projected address has parents")
+    }
+
     pub(crate) fn rows(&mut self) -> (usize, Option<UInt32Array>) {
         (self.count, self.parents.take().map(UInt32Array::from))
     }
@@ -768,89 +860,51 @@ impl Expanded {
         }
     }
 
-    fn typed(
+    fn fill<I: Iterator<Item = usize>>(
         &mut self,
-        payload: &Payload,
-        errors: &mut Errors,
-        block: u32,
-        calls: &(&[u8], &[ScannedMember]),
-        taken: usize,
+        input: &Members<'_>,
+        positions: I,
+        payload: &mut Option<(Payload, Errors)>,
         charge: &mut Charge,
     ) -> Result<()> {
-        let (bytes, members) = calls;
-        let selected = members
-            .iter()
-            .enumerate()
-            .filter_map(|(position, member)| {
-                self.matching(payload.indices, block, bytes, position, member)
-            })
-            .take(taken);
-        let mut selected = selected.peekable();
-        if selected.peek().is_none() {
+        let mut positions = positions.peekable();
+        if positions.peek().is_none() {
             return Ok(());
         }
-        let part = payload.values(selected, Some(calls), errors, charge)?;
-        if self.parts.len() == self.parts.capacity() {
-            let additional = self.parts.len().max(1);
-            charge.reserve(&mut self.parts, additional).map_err(error::external("calls"))?;
+        let count = positions.size_hint().1.expect("positions are bounded by the call walk");
+        if let Some(output) = &mut self.positions {
+            charge.reserve(output, count).map_err(error::external("calls"))?;
         }
-        self.parts.push(part);
-        Ok(())
-    }
-
-    fn matching<'input>(
-        &mut self,
-        indices: [u8; 2],
-        block: u32,
-        bytes: &'input [u8],
-        position: usize,
-        member: &ScannedMember,
-    ) -> Option<(u32, &'input [u8])> {
-        let value = bytes.get(member.range().clone()).expect("a report lies inside its call");
-        if !value.starts_with(&indices) {
-            return None;
-        }
-        self.position(position);
-        Some((block, value))
-    }
-
-    fn general(
-        &mut self,
-        wire: Option<&Wire<Tree>>,
-        view: ByteView,
-        selected: Selected,
-        calls: &(&[u8], &[ScannedMember]),
-        mut remaining: usize,
-        charge: &mut Charge,
-    ) -> Result<()> {
-        if matches!(selected, Selected::All) && self.encoded.is_none() && wire.is_none() {
-            self.count += remaining;
-            if let Some(positions) = &mut self.positions {
-                positions
-                    .extend(0..u32::try_from(remaining).expect("each call has two discriminants"));
+        if let Some((payload, errors)) = payload {
+            let selected = positions.map(|position| self.member(input, position));
+            let part = payload.values(selected, Some(&input.reports), errors, charge)?;
+            if self.parts.len() == self.parts.capacity() {
+                let additional = self.parts.len().max(1);
+                charge.reserve(&mut self.parts, additional).map_err(error::external("calls"))?;
             }
-            return Ok(());
-        }
-        if self.encoded.is_some() && matches!(selected, Selected::All) {
-            charge.grow(remaining * size_of::<u128>()).map_err(error::external("calls"))?;
-        }
-        let (bytes, members) = calls;
-        for (position, member) in members.iter().enumerate() {
-            let range = member.range();
-            let value = bytes.get(range.clone()).expect("a report lies inside its call");
-            if selected.matches(value) {
-                if self.encoded.is_some() && !matches!(selected, Selected::All) {
-                    charge.grow(size_of::<u128>()).map_err(error::external("calls"))?;
-                }
+            self.parts.push(part);
+        } else {
+            if self.encoded.is_some() {
+                charge.grow(count * size_of::<u128>()).map_err(error::external("calls"))?;
+            }
+            let view =
+                ByteView::from(*input.calls.views().get(input.row).expect("one view per call"));
+            for position in positions {
+                let (offset, value) = input.value(position);
                 self.position(position);
-                self.append(wire, view, range.start, value, charge)?;
-                remaining -= 1;
-                if remaining == 0 {
-                    break;
-                }
+                self.append(input.wire, view, offset, value, charge)?;
             }
         }
         Ok(())
+    }
+
+    fn member<'input>(
+        &mut self,
+        input: &'input Members<'_>,
+        position: usize,
+    ) -> (u32, &'input [u8]) {
+        self.position(position);
+        (input.block, input.value(position).1)
     }
 
     fn position(&mut self, position: usize) {

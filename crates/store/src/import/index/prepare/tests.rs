@@ -454,7 +454,6 @@ fn native_prepared(
     }
     let batch = crate::import::index::Batch::try_new(
         input.iter().map(|(number, block)| (*number, block)),
-        Occurrence::Keys.floor(),
         |_, _| unreachable!(),
     )
     .unwrap();

@@ -61,10 +61,7 @@ pub fn indexed_from(
     let last = head.header().number;
     let latest = view.committed();
     let facts = &latest.published;
-    let mut first = match occurrence.floor() {
-        index::identity::Floor::Bodies => start,
-        index::identity::Floor::State => start.max(facts.first_kept),
-    };
+    let mut first = start.max(facts.first_kept);
     if occurrence == Occurrence::Keys {
         first = first.max(keys_after(view.first_history_point()?));
     }
@@ -752,9 +749,6 @@ impl History {
                 sources.keys.as_slice()
             }
         };
-        if self.states.as_ref().is_none_or(|states| !states.contains(&block)) {
-            return Err(StoreError::MissingHistory { block });
-        }
         let requested = availability::entries(inputs, &mut charge)?;
         let rows = self.project(&requested, &(block..=block), Some(budget))?;
         availability::require(&rows, &requested)
@@ -818,7 +812,7 @@ impl History {
         if blocks.start() < self.blocks.start() || blocks.end() > self.blocks.end() || !selected {
             return Err(StoreError::MissingHistory { block: *blocks.start() });
         }
-        Ok(())
+        self.sources.published.kept_from(*blocks.start())
     }
 
     /// Refuses a lookup of `blocks` the capture cannot type: one whose code it does not keep,

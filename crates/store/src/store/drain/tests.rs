@@ -735,9 +735,8 @@ fn drain_merges_only_final_spans() {
         };
         // Keys begin after the imported state's first history point.
         let state = file(&keys, 65);
-        let bodies = file(&signers, 64);
+        assert_eq!(file(&signers, 64), state);
         assert_eq!(file(&events, 64), state);
-        assert_ne!(state, bodies);
         drop(published);
         if let Some(pin) = held {
             let path = store.core.directory.join(pin.file().name());
@@ -748,7 +747,7 @@ fn drain_merges_only_final_spans() {
             let _ = store.prune().unwrap();
             assert!(!path.exists());
         }
-        (state, bodies)
+        state
     };
     assert_eq!(run(true), run(false));
 }

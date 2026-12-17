@@ -231,7 +231,9 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let point = format!(
         "SELECT key_0 FROM SubtensorModule.Keys VERSION AS OF {first} WHERE key_0 = 1 AND key_1 = 2"
     );
-    let detail = format!("SubtensorModule.Keys block {first} (1 block), key given");
+    let detail = format!(
+        "SubtensorModule.Keys block {first} (1 block), key given, where key_0 = UInt16(1) AND key_1 = UInt16(2)"
+    );
     explain(&server, &point, &[("reads", &detail), ("holds", "nothing")]).await;
     let events = format!("SELECT block FROM events(X'{}') WHERE block = {first}", "03".repeat(32));
     let detail = format!("events block {first} (1 block), index key given");
@@ -264,7 +266,9 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let low = first + 4;
     let high = first + 94;
     let sql = format!("SELECT block FROM {changes} WHERE block = {low} OR block = {high}");
-    let sparse = format!("SubtensorModule.Keys blocks {low}, {high} (2 blocks)");
+    let sparse = format!(
+        "SubtensorModule.Keys blocks {low}, {high} (2 blocks), where block = UInt32({low}) OR block = UInt32({high})"
+    );
     explain(&server, &sql, &[("reads", &sparse), ("holds", "nothing")]).await;
 
     let sql = format!(
@@ -272,7 +276,9 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
            AND (block = {low} OR block = {high})
            AND address."Id" = '5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT'"#
     );
-    let indexed = format!("extrinsics blocks {low} to {high} (91 blocks), index key given");
+    let indexed = format!(
+        r#"extrinsics blocks {low} to {high} (91 blocks), index key given, where (block = UInt32({low}) OR block = UInt32({high})) AND address."Id" = Utf8View("5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT")"#
+    );
     explain(&server, &sql, &[("reads", &indexed), ("holds", "nothing")]).await;
 
     // The join builds on the left and pushes its keys into the scan on the right.

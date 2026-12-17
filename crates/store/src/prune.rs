@@ -1,19 +1,17 @@
-use core::ops::{Bound, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::FileTypeExt as _;
 use std::sync::Arc;
 
 use redb::{ReadableDatabase as _, ReadableTable as _};
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use sp_storage::well_known_keys;
 
-use crate::code::declared::{self, Runtime, reader};
+use crate::code::{self, declared};
 use crate::file::{self, Kind};
-use crate::import::Occurrence;
 use crate::pruning::Pruning;
-use crate::{Store, StoreError, code};
+use crate::{Store, StoreError};
 
 const PRUNE_SELECTIONS: usize = 2;
 
@@ -79,9 +77,9 @@ pub(crate) fn first(
     shukuzo_kernel::blocks::floor(head.number(), count, first_kept)
 }
 
-/// Holds closing for at most two catalogue selections, each with one preparation per distinct
-/// typed interval and one read of the files it removes, followed by one commit/unlink pass, and
-/// returns the window's first block. A second revision change returns `None`, pruning nothing, so
+/// Holds closing for at most two catalogue selections, reading each file to remove
+/// once per selection, then commits and unlinks the files and returns the first kept block.
+/// A second revision change returns `None`, pruning nothing, so
 /// finality cannot keep the closing slot indefinitely; the next closing prunes again.
 ///
 /// Every removal commits under the removal claim over the leases of the blocks whose history it
@@ -105,9 +103,6 @@ pub(crate) fn coalesce(ranges: &mut Vec<RangeInclusive<u32>>) {
     ranges.dedup_by(|next, previous| crate::availability::merge_adjacent(next, previous));
 }
 
-/// The block ranges of each index entry.
-type Ranges = BTreeMap<Entry, Vec<RangeInclusive<u32>>>;
-
 /// A file the selection removes from the catalogue.
 struct Removal {
     kind: Kind,
@@ -117,123 +112,9 @@ struct Removal {
     previously_private: bool,
 }
 
-/// Adds to `required` the ranges of each index's source entries that typing `range` reads, for the
-/// index ranges in `indices`.
-fn require_declared(
-    published: &crate::store::Committed,
-    indices: &BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
-    range: &RangeInclusive<u32>,
-    required: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
-) -> Result<(), StoreError> {
-    let table = published.read.open_table(declared::DECLARATIONS)?;
-    let prepared = published.read.open_table(crate::runtime::PREPARED)?;
-    reader::visit(&published.read, range, *range.end(), |interval, runtime| {
-        // reason: a post-state whose code this store does not hold, as a mid-chain start's
-        // first, is raw and derives no index.
-        let Runtime::Read(code) = runtime else { return Ok(true) };
-        let selected =
-            (*interval.start()).max(*range.start())..=(*interval.end()).min(*range.end());
-        let state = code::state(*selected.start()).0;
-        let mut point =
-            reader::Point::recorded(&table, &prepared, state, &code, Charge::default())?;
-        let mut scratch = Charge::default();
-        let event = point
-            .event_storage(&mut scratch)?
-            .map(|(source, _)| Entry::Main(shukuzo_core::merkle::Key::Prefix(source.prefix)));
-        for index in point.indices(&mut scratch)? {
-            let Entry::Index(path) = &index else { continue };
-            let Some(resolved) = point.index(path, &mut scratch)? else { continue };
-            let mut sources: BTreeMap<Entry, Vec<usize>> = resolved
-                .domain()
-                .sources
-                .iter()
-                .map(|(source, positions)| {
-                    (
-                        Entry::Main(shukuzo_core::merkle::Key::Prefix(source.prefix)),
-                        positions
-                            .iter()
-                            .map(|&key| usize::try_from(key).expect("key position fits usize"))
-                            .collect(),
-                    )
-                })
-                .collect();
-            let _ = sources.insert(Entry::Extrinsics, Vec::new());
-            if let Some(event) = &event {
-                let _ = sources.entry(event.clone()).or_insert(Vec::new());
-            }
-            require_index(&index, &sources, indices, &selected, required)?;
-        }
-        Ok(true)
-    })
-}
-
-/// Adds the physical occurrences' source requirements for one logical index.
-fn require_index(
-    index: &Entry,
-    sources: &BTreeMap<Entry, Vec<usize>>,
-    indices: &Ranges,
-    selected: &RangeInclusive<u32>,
-    required: &mut Ranges,
-) -> Result<(), StoreError> {
-    for occurrence in Occurrence::TYPED {
-        let physical = occurrence.entry(index)?;
-        let Some(ranges) = indices.get(&physical) else { continue };
-        require_sources(ranges, sources, selected, required, occurrence);
-    }
-    Ok(())
-}
-
-/// Adds to `required` the ranges of `sources` that typing `selected` reads for an index holding
-/// `ranges`, with the code and the child roots every index needs.
-fn require_sources(
-    ranges: &[RangeInclusive<u32>],
-    sources: &BTreeMap<Entry, Vec<usize>>,
-    selected: &RangeInclusive<u32>,
-    required: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
-    occurrence: Occurrence,
-) {
-    let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
-    let children =
-        Entry::Main(Entry::of(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned());
-    let child_roots = sources.keys().any(|entry| matches!(entry, Entry::Child(_)))
-        && !sources.contains_key(&children);
-    for range in ranges {
-        if range.start() > selected.end() || range.end() < selected.start() {
-            continue;
-        }
-        // Only the blocks this code types derive the index from these sources; the
-        // range's first point is its snapshot, which reads no body.
-        let end = (*range.end()).min(*selected.end());
-        let matching = sources
-            .iter()
-            .filter(|(entry, positions)| occurrence_of(entry, positions) == occurrence)
-            .map(|(entry, _)| entry);
-        for entry in
-            matching.chain(Some(&code)).chain(if child_roots { Some(&children) } else { None })
-        {
-            let start = if selected.start() > range.start() {
-                Some(*selected.start())
-            } else {
-                range.start().checked_add(u32::from(matches!(entry, Entry::Extrinsics)))
-            };
-            let Some(start) = start else { continue };
-            if start <= end {
-                required.entry(entry.clone()).or_insert(Vec::new()).push(start..=end);
-            }
-        }
-    }
-}
-
 /// Whether pruning leaves the file of `kind` at `from` with the blocks `range`, given the first
 /// block `start` its kind keeps, each entry's snapshot floor, the runtime code entries and the
 /// closing parent.
-fn occurrence_of(entry: &Entry, positions: &[usize]) -> Occurrence {
-    if matches!(entry, Entry::Extrinsics) {
-        return Occurrence::Signers;
-    }
-    if positions.is_empty() { Occurrence::Events } else { Occurrence::Keys }
-}
-
 fn retains(
     kind: &Kind,
     from: u32,
@@ -304,12 +185,12 @@ fn settled(store: &Store, revision: u64, start: u32) -> Result<Option<u32>, Stor
 
 /// Whether files of `kind` follow the body window.
 pub(crate) fn holds_bodies(kind: &Kind) -> bool {
-    let Kind::Storage(file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) = kind else {
-        return false;
-    };
-    matches!(entry, Entry::Extrinsics)
-        || crate::import::index::identity::decode(entry)
-            .is_ok_and(|(role, _)| role.floor() == crate::import::index::identity::Floor::Bodies)
+    matches!(
+        kind,
+        Kind::Storage(
+            file::Storage::Changes(Entry::Extrinsics) | file::Storage::Snapshot(Entry::Extrinsics)
+        )
+    )
 }
 
 /// The floor of the entries first kept at block `first`: that block, or the block after the
@@ -321,12 +202,9 @@ fn floor(first: u32, closing: Option<u32>) -> u32 {
     }
 }
 
-/// Widens `range` down to the first block of `entry`'s latest snapshot at or below its start.
-fn from_snapshot(files: &crate::store::Catalogue, entry: &Entry, range: &mut RangeInclusive<u32>) {
-    let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
-    if let Some(((_, from), _)) = files.range(&kind, ..=*range.start()).next_back() {
-        *range = *from..=*range.end();
-    }
+/// Execution needs the window's parent and the next close needs its parent's parent.
+fn code_start(start: u32, closing: Option<u32>) -> u32 {
+    closing.unwrap_or(start).min(start).saturating_sub(1)
 }
 
 /// The latest raw anchors for kept state and the sources of the next close.
@@ -337,6 +215,7 @@ fn snapshot_floors(
     bodies: u32,
     closing: Option<u32>,
     head: u32,
+    runtime_code: &[Entry],
 ) -> Result<BTreeMap<Entry, u32>, StoreError> {
     let states = floor(start, closing);
     let bodies = (bodies, floor(bodies, closing));
@@ -347,6 +226,7 @@ fn snapshot_floors(
         let Kind::Storage(file::Storage::Snapshot(entry)) = kind else { continue };
         let last = match entry {
             Entry::Extrinsics if bodies.0 < head => bodies.1,
+            Entry::Main(_) if runtime_code.contains(entry) => code_start(start, closing),
             Entry::Main(_) | Entry::Child(_) => states,
             Entry::Extrinsics | Entry::Index(_) => continue,
         };
@@ -420,9 +300,6 @@ fn replay_floors(
     Ok(floors)
 }
 
-/// The files the catalogue holds that pruning does not retain, and the block ranges the kept
-/// files of each index entry cover. `start` is the first block whose state is kept and `bodies`
-/// the first whose body is.
 fn removals(
     files: &crate::store::Catalogue,
     start: u32,
@@ -430,24 +307,21 @@ fn removals(
     floors: &BTreeMap<Entry, u32>,
     runtime_code: &[Entry],
     closing: Option<u32>,
-) -> (Vec<Removal>, BTreeMap<Entry, Vec<RangeInclusive<u32>>>) {
+) -> Vec<Removal> {
     let mut remove = Vec::new();
-    let mut indices: BTreeMap<Entry, Vec<RangeInclusive<u32>>> = BTreeMap::new();
     for kind in files.kinds() {
-        if matches!(kind, Kind::Chain(file::Chain::Block)) {
-            continue;
-        }
-        let index = matches!(
-            kind,
-            Kind::Storage(
-                file::Storage::Changes(Entry::Index(_)) | file::Storage::Snapshot(Entry::Index(_))
-            )
-        );
-        let start = if holds_bodies(kind) { bodies } else { start };
-        let upper = if index { Bound::Included(u32::MAX) } else { Bound::Excluded(start) };
-        for ((_, from), record) in files.range(kind, (Bound::Included(0), upper)) {
+        let start = match kind {
+            Kind::Chain(file::Chain::Block) => continue,
+            Kind::Storage(file::Storage::Snapshot(entry) | file::Storage::Changes(entry))
+                if runtime_code.contains(entry) =>
+            {
+                code_start(start, closing)
+            }
+            Kind::Storage(_) if holds_bodies(kind) => bodies,
+            Kind::Storage(_) | Kind::Chain(file::Chain::Merkle) => start,
+        };
+        for ((_, from), record) in files.range(kind, ..start) {
             let file::Record { file, range, crc: _, writes: _ } = record.record();
-            let file::Domain { first: _, last: to } = file::domain(kind, range);
             if !retains(kind, *from, range, start, floors, runtime_code, closing) {
                 remove.push(Removal {
                     kind: kind.clone(),
@@ -456,70 +330,10 @@ fn removals(
                     file: *file,
                     previously_private: false,
                 });
-                continue;
-            }
-            if let Kind::Storage(file::Storage::Snapshot(entry) | file::Storage::Changes(entry)) =
-                kind
-                && index
-            {
-                indices.entry(entry.clone()).or_insert(Vec::new()).push(
-                    from.saturating_sub(u32::from(matches!(
-                        kind,
-                        Kind::Storage(file::Storage::Changes(_))
-                    )))..=to,
-                );
             }
         }
     }
-    (remove, indices)
-}
-
-/// Prepares the typing of the merged index ranges, and returns what typing them reads of the
-/// source entries with the merged ranges.
-fn typed_requirements(
-    published: &crate::store::Committed,
-    indices: &Ranges,
-) -> Result<(Ranges, Vec<RangeInclusive<u32>>), StoreError> {
-    let mut required: BTreeMap<Entry, Vec<RangeInclusive<u32>>> = BTreeMap::new();
-    let mut merged: Vec<RangeInclusive<u32>> = indices.values().flatten().cloned().collect();
-    coalesce(&mut merged);
-    for range in &merged {
-        require_declared(published, indices, range, &mut required)?;
-    }
-    // Body indexes need the declaration and the body, but no state commitment.
-    merged.clear();
-    for (entry, ranges) in indices {
-        if crate::import::index::identity::decode(entry)?.0.floor()
-            == crate::import::index::identity::Floor::State
-        {
-            merged.extend_from_slice(ranges);
-        }
-    }
-    coalesce(&mut merged);
-    Ok((required, merged))
-}
-
-/// Extends `merkle` with the required ranges of each entry but the extrinsics and the runtime
-/// code, each widened down to the snapshot it starts from, and returns it.
-fn merkle_ranges(
-    files: &crate::store::Catalogue,
-    required: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
-    mut merkle: Vec<RangeInclusive<u32>>,
-    runtime_code: &[Entry],
-) -> Vec<RangeInclusive<u32>> {
-    for (entry, ranges) in required {
-        if matches!(entry, Entry::Extrinsics) {
-            continue;
-        }
-
-        for range in ranges {
-            from_snapshot(files, entry, range);
-            if !runtime_code.contains(entry) {
-                merkle.push(range.clone());
-            }
-        }
-    }
-    merkle
+    remove
 }
 
 pub(crate) fn leased_floor(store: &Store, start: u32) -> u32 {
@@ -563,30 +377,13 @@ fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
     // solely for themselves.
     let runtime_code = [well_known_keys::CODE, well_known_keys::HEAP_PAGES]
         .map(|key| Entry::Main(Entry::of(key).into_owned()));
-    let floors = snapshot_floors(store, &published, start, bodies, closing, head)?;
-    let (mut remove, indices) = removals(&files, start, bodies, &floors, &runtime_code, closing);
+    let floors = snapshot_floors(store, &published, start, bodies, closing, head, &runtime_code)?;
+    let mut remove = removals(&files, start, bodies, &floors, &runtime_code, closing);
     crate::probe::reach(crate::probe::Site::PruneSelected);
     // Dependencies are prepared before excluding file readers; the revision is checked below.
     if remove.is_empty() {
         return settled(store, revision, start);
     }
-    let (mut required, merged) = typed_requirements(&published, &indices)?;
-    // reason: kept history typed below the window keeps the code ranges its typing added above,
-    // and execution reads the `RuntimeCode` pair at the window's parent state; the next close
-    // types its range from its parent and executes it from the parent's parent, which a window
-    // risen past finalized ranges still open leaves below its own parent.
-    let code = match closing {
-        Some(parent) => start.min(parent).saturating_sub(1),
-        None => start.saturating_sub(1),
-    };
-    for entry in &runtime_code {
-        let ranges = required.entry(entry.clone()).or_insert(Vec::new());
-        ranges.push(code..=head);
-        coalesce(ranges);
-    }
-    let merkle = merkle_ranges(&files, &mut required, merged, &runtime_code);
-
-    remove.retain(|removal| unrequired(removal, &required, &merkle));
     // reason: only records outside every public window and prerequisite can become replay-only.
     let replay = separate_replay(store, &published, &mut remove, start, closing, &runtime_code)?;
     drop(published);
@@ -900,31 +697,6 @@ fn prune_code_history(
         removed,
     )?;
     Ok(())
-}
-
-/// Whether no kept history reads `removal`: neither the `required` ranges of its entry nor the
-/// `merkle` ranges overlap it.
-fn unrequired(
-    removal: &Removal,
-    required: &BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
-    merkle: &[RangeInclusive<u32>],
-) -> bool {
-    let Removal { kind, from, range: held, file: _, previously_private: _ } = removal;
-    let file::Domain { first: _, last: to } = file::domain(kind, held);
-    let keep = match kind {
-        Kind::Storage(file::Storage::Snapshot(entry)) => required
-            .get(entry)
-            .is_some_and(|ranges| ranges.iter().any(|range| range.contains(from))),
-        Kind::Storage(file::Storage::Changes(entry)) => required.get(entry).is_some_and(|ranges| {
-            ranges.iter().any(|range| *from <= *range.end() && to > *range.start())
-        }),
-        Kind::Chain(file::Chain::Merkle) => {
-            let own = held.blocks();
-            merkle.iter().any(|range| own.start() <= range.end() && own.end() >= range.start())
-        }
-        Kind::Chain(file::Chain::Block) => false,
-    };
-    !keep
 }
 
 /// Whether the private predecessor needs a file that the public window can discard.

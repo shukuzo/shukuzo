@@ -1609,21 +1609,21 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
                     panic!("an extrinsic scan compiles body projections");
                 };
                 assert_eq!(blocks.end(), &block);
-                let body = crate::history::decode::tests::body(projection)
-                    .expect("an extrinsic decodes to a struct");
-                let arrow::datatypes::DataType::Struct(members) = body.field().data_type() else {
-                    panic!("an extrinsic decodes to a struct")
-                };
-                components
-                    .push(members.iter().map(|member| member.name().clone()).collect::<Vec<_>>());
+                for body in crate::history::decode::tests::programs(projection) {
+                    let arrow::datatypes::DataType::Struct(members) = body.field().data_type()
+                    else {
+                        panic!("an extrinsic decodes to a struct")
+                    };
+                    components.push(
+                        members.iter().map(|member| member.name().clone()).collect::<Vec<_>>(),
+                    );
+                }
             }
         }
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     })
     .unwrap();
-    // reason: the signer filter above the scan reads `address` too.
-    let read = ["address", "extensions"].map(String::from);
-    assert_eq!(components, vec![read; 3]);
+    assert_eq!(components, [["address"], ["extensions"]].repeat(3));
 }
 
 #[derive(Encode, TypeInfo)]
@@ -1736,7 +1736,12 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
             .unwrap();
         assert!(plan[0].column(0).as_string::<i32>().iter().eq([Some("reads"), Some("holds")]));
         let details = plan[0].column(1).as_string::<i32>();
-        assert_eq!(details.value(0), format!("extrinsics {range}, index key given"));
+        assert_eq!(
+            details.value(0),
+            format!(
+                "extrinsics {range}, index key given, where address.\"Id\" = Utf8View(\"{addr}\")"
+            )
+        );
         assert_eq!(details.value(1), "nothing");
     }
 }
@@ -2194,5 +2199,101 @@ async fn lookup_refusals_name_the_first_uncovered_block() {
         let refused = tests::first_error(&session, &sql).await;
         let text = crate::error::wording(&refused).to_string();
         assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn newest_filtered_rows_stop_at_the_matching_block() {
+    let (_directory, store, _) = store();
+    let address = AccountId32::new([5; 32]).to_ss58check_with_version(42_u16.into());
+    let keys =
+        format!("keys('{}')", AccountId32::new([3; 32]).to_ss58check_with_version(42_u16.into()));
+    let signer = format!("address.\"Id\" = '{address}'");
+    let (_typed, typed) = bodies::variant::upgraded_ledger();
+    for (table, filter) in [
+        ("calls.Ledger.Store", "value._0 = 2"),
+        ("extrinsics", signer.as_str()),
+        ("extrinsics", "extrinsic = 0"),
+        ("calls", "pallet = 'Ledger'"),
+        ("calls", "name = 'Empty'"),
+        ("changes.Renamed.Second", "value = 3"),
+        (keys.as_str(), "block >= 4094"),
+        (
+            "blocks",
+            "parent_hash <> X'0000000000000000000000000000000000000000000000000000000000000000'",
+        ),
+    ] {
+        let input = if table == "calls.Ledger.Store" { &typed } else { &store };
+        let session = tests::session(input, 64 << 20).await;
+        let sql = format!(
+            "SELECT block FROM {table} WHERE block BETWEEN 4094 AND 4095 AND {filter} ORDER BY block DESC LIMIT 1"
+        );
+        let (plan, stream) = tests::executed(&session, &sql).await;
+        let display =
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let result = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+        assert_eq!(result.column(0).as_primitive::<UInt32Type>().values(), &[4095], "{sql}");
+        assert_eq!(session.control().blocks_read(), u64::from(table != keys), "{sql}: {display}");
+        let mut explanation = session.stream(&format!("EXPLAIN {sql}"), Vec::new()).await.unwrap();
+        let batch = explanation.try_next().await.unwrap().unwrap();
+        let details = batch.column(1).as_string::<i32>();
+        assert!(details.value(0).contains(", newest first, until 1 rows"), "{sql}: {details:?}");
+        assert_eq!(details.value(1), "nothing", "{sql}");
+        if table != keys {
+            assert!(details.value(0).contains(", where "), "{sql}: {details:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_scan_explains_its_address_filter_and_leaves_random_above() {
+    let (_directory, store, _) = store();
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT block FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IS NOT NULL AND random() < 0.5";
+    let (logical, _) = session.prepare(&format!("EXPLAIN {sql}"), Vec::new(), false).await.unwrap();
+    let crate::session::execution::Plan::Explain(plan) =
+        crate::session::execution::physical_plan(session.state(), &logical).await.unwrap()
+    else {
+        panic!("expected an explanation");
+    };
+    let reads = plan.column(1).as_string::<i32>();
+    assert!(
+        reads.iter().flatten().any(|read| read.contains(", where address.\"Id\" IS NOT NULL")),
+        "{reads:?}"
+    );
+    let (plan, _) = tests::executed(&session, sql).await;
+    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    let filter = display.lines().find(|line| line.contains("FilterExec")).unwrap();
+    assert!(filter.contains("random()") && !filter.contains("address"), "{display}");
+}
+
+#[tokio::test]
+async fn filtered_counts_visit_only_matching_rows() {
+    let (_directory, store, _) = store();
+    let scan = tests::session(&store, 64 << 20).await;
+    let (_, mut stream) =
+        tests::executed(&scan, "SELECT block FROM extrinsics WHERE block = 4095 AND extrinsic > 0")
+            .await;
+    assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 0);
+    assert!(stream.try_next().await.unwrap().is_none());
+    for (table, filter, expected) in [
+        ("blocks", "block % 2 = 0", 1),
+        ("extrinsics", "extrinsic > 0", 0),
+        ("changes.Renamed.Second", "value IS NULL", 0),
+    ] {
+        let session = tests::session(&store, 64 << 20).await;
+        let sql =
+            format!("SELECT count(*) FROM {table} WHERE block BETWEEN 4094 AND 4095 AND {filter}");
+        let (plan, stream) = tests::executed(&session, &sql).await;
+        let display =
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+        let rows: Vec<_> = stream.try_collect().await.unwrap();
+        assert_eq!(
+            rows[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+            expected,
+            "{sql}"
+        );
+        assert!(!display.contains("FilterExec"), "{sql}: {display}");
     }
 }

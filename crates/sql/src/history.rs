@@ -27,7 +27,6 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -42,10 +41,10 @@ use shukuzo_store::import::{Direction, History, Occurrence};
 use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::error::{self, SqlError};
-use crate::relation::{self, Exact};
+use crate::predicate::{self, Predicate};
 use crate::session::control::{BlockSet, StatementControl};
 use crate::tables::Statement;
-use crate::{block, session, status, table};
+use crate::{block, relation, session, status, table};
 
 mod batches;
 mod decode;
@@ -619,9 +618,8 @@ type Paths = Arc<[Vec<usize>]>;
 struct HistoryTable {
     inputs: Vec<Input>,
     schema: SchemaRef,
-    /// The `value` paths the statement reads, which `schema` declares; none decodes the whole value.
-    /// The first member reserves memory for those paths while the selection lives.
-    selection: Option<(Arc<MemoryReservation>, Paths)>,
+    /// The reservation, value paths and schema of a narrowed output projection.
+    selection: Option<(Arc<MemoryReservation>, Option<Paths>, SchemaRef)>,
     /// The statement's pool, which admits the narrowed schema of a selection.
     pool: Arc<dyn MemoryPool>,
     ss58: Option<shukuzo_core::ss58::Format>,
@@ -717,8 +715,7 @@ impl TableProvider for HistoryTable {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        let name = self.call_name(filters.iter().copied());
-        Ok(filters.iter().map(|filter| self.pushdown(filter, name.as_ref())).collect())
+        Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
     }
 
     async fn scan(
@@ -728,28 +725,28 @@ impl TableProvider for HistoryTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.plan(&state.runtime_env().memory_pool, projection, filters, limit)
+        self.plan(state, projection, filters, limit)
     }
 }
 
 impl HistoryTable {
-    /// The plan of this table's inputs under `projection` and `filters`, its memory held in
-    /// `pool`.
     fn plan(
         &self,
-        pool: &Arc<dyn MemoryPool>,
+        state: &dyn datafusion::catalog::Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let decoded = self.inputs.iter().all(|input| input.typed.is_some()) || self.extrinsics();
-        let projection_memory = projection::memory(projection, pool)?;
-        let include_timestamp = self.needs_timestamp(projection);
-        let mut inputs = self.prepared(projection, filters)?;
-        let schema = match projection.filter(|_| decoded || inputs.is_empty()) {
-            Some(columns) => Arc::new(self.schema.project(columns)?),
-            None => Arc::clone(&self.schema),
+        let projection_memory = projection::memory(projection, &state.runtime_env().memory_pool)?;
+        let output = self.selection.as_ref().map(|(_, _, fields)| fields).unwrap_or(&self.schema);
+        let schema = match projection {
+            Some(columns) => Arc::new(output.project(columns)?),
+            None => Arc::clone(output),
         };
+        let name = self.call_name(filters.iter());
+        let predicate = self.predicate(state, filters, name.as_ref())?;
+        let time = Self::time(&schema, predicate.as_deref());
+        let mut inputs = self.prepared(&schema, predicate.as_deref(), time, filters)?;
         if inputs.is_empty() {
             return Ok(Arc::new(EmptyExec::new(schema)));
         }
@@ -772,7 +769,6 @@ impl HistoryTable {
                 hash = Some(expected);
             }
         }
-        let name = self.call_name(filters.iter());
         for input in &mut inputs {
             if hash.is_some() {
                 input.seek(Occurrence::Hashes);
@@ -781,7 +777,7 @@ impl HistoryTable {
             }
         }
         let typed = inputs.iter().any(|input| input.typed.is_some());
-        let view = if include_timestamp || typed { self.view.clone() } else { None };
+        let view = if time == TimeCheck::Needed || typed { self.view.clone() } else { None };
         let source = Arc::new(Self {
             inputs,
             schema,
@@ -800,44 +796,74 @@ impl HistoryTable {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: limit,
-            exclude_empty: filters.iter().any(present_index) && self.drops_absent(),
+            predicate,
+            exclude_empty: self.schema.fields().find("extrinsic").is_some(),
             reverse: Direction::Forward,
             pruning: Vec::new(),
         });
-        match projection.filter(|_| !decoded) {
-            Some(columns) => self.select(plan, columns),
-            None => Ok(plan),
+        Ok(plan)
+    }
+
+    fn time(schema: &SchemaRef, predicate: Option<&Predicate>) -> TimeCheck {
+        if schema.index_of("timestamp").is_ok()
+            || predicate.is_some_and(|filter| filter.schema.index_of("timestamp").is_ok())
+        {
+            TimeCheck::Needed
+        } else {
+            TimeCheck::Unused
         }
     }
 
-    /// Projects the undecoded rows of `plan` onto the selected `columns` of this table.
-    fn select(
+    fn predicate(
         &self,
-        plan: Arc<dyn ExecutionPlan>,
-        columns: &[usize],
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut expressions = Vec::with_capacity(columns.len());
-        for &column in columns {
-            let name = self.schema.field(column).name();
-            let expression: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, column));
-            expressions.push((expression, name.clone()));
-        }
-        Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
+        state: &dyn datafusion::catalog::Session,
+        filters: &[Expr],
+        name: Option<&crate::calls::Name>,
+    ) -> Result<Option<Arc<Predicate>>> {
+        let ranged = self.inputs.iter().all(|input| input.blocks().is_some());
+        let bodies = self.extrinsics();
+        Predicate::compile(
+            state,
+            &self.schema,
+            filters
+                .iter()
+                .filter(|filter| !ranged || !predicate::ranged(filter))
+                .filter(|filter| !bodies || !predicate::hashed(filter))
+                .filter(|filter| {
+                    !name.is_some_and(|arm| arm.answers(filter)) && !self.sought_key(filter)
+                }),
+        )
     }
 
     /// The inputs that remain after narrowing the statement's block and time bounds.
-    fn prepared(&self, projection: Option<&Vec<usize>>, filters: &[Expr]) -> Result<Vec<Input>> {
+    fn prepared(
+        &self,
+        schema: &SchemaRef,
+        predicate: Option<&Predicate>,
+        time: TimeCheck,
+        filters: &[Expr],
+    ) -> Result<Vec<Input>> {
+        let provenance = if time == TimeCheck::Needed
+            || schema.index_of("block").is_ok()
+            || predicate.is_some_and(|filter| filter.schema.index_of("block").is_ok())
+        {
+            shukuzo_store::availability::Provenance::Reported
+        } else {
+            shukuzo_store::availability::Provenance::Applied
+        };
+        let time_check = if time == TimeCheck::Needed
+            || filters.iter().any(|filter| {
+                relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
+                    .is_some()
+            }) {
+            TimeCheck::Needed
+        } else {
+            TimeCheck::Unused
+        };
         let mut inputs = Vec::with_capacity(self.inputs.len());
-        let needs_time = self.needs_timestamp(projection);
-        let has_time_filter = filters.iter().any(|filter| {
-            relation::span(filter, "timestamp", block::time::literal, session::STATEMENT).is_some()
-        });
         for original in &self.inputs {
             let mut input = original.clone();
-            self.provenance(&mut input, projection);
-            let time_check =
-                if needs_time || has_time_filter { TimeCheck::Needed } else { TimeCheck::Unused };
-            if self.narrow_input(&mut input, filters, time_check)? {
+            if self.narrow_input(&mut input, filters, time_check, provenance)? {
                 continue;
             }
             if let Some(runs) = input.calls() {
@@ -849,14 +875,6 @@ impl HistoryTable {
         Ok(inputs)
     }
 
-    fn needs_timestamp(&self, projection: Option<&Vec<usize>>) -> bool {
-        let Ok(index) = self.schema.index_of("timestamp") else { return false };
-        match projection {
-            Some(columns) => columns.contains(&index),
-            None => true,
-        }
-    }
-
     /// Narrows `input` by `block` and `timestamp` filters, checking clock coverage whenever
     /// `timestamp` is projected or filtered; returns true when no blocks remain.
     fn narrow_input(
@@ -864,6 +882,7 @@ impl HistoryTable {
         input: &mut Input,
         filters: &[Expr],
         check_time: TimeCheck,
+        provenance: shukuzo_store::availability::Provenance,
     ) -> Result<bool> {
         match &mut input.read {
             Read::Bodies { blocks, view: _, head: _, pool: _ }
@@ -892,9 +911,10 @@ impl HistoryTable {
                 block: _,
                 prefix: _,
                 exact: _,
-                provenance: _,
+                provenance: current,
                 inputs: _,
             } => {
+                *current = provenance;
                 let mut selected = narrowed(blocks.clone(), filters);
                 if selected.is_empty() {
                     return Ok(true);
@@ -923,42 +943,6 @@ impl HistoryTable {
         }
     }
 
-    /// Sets the provenance a point read reports: a statement reading `block` or `timestamp` needs
-    /// a flat row's write, which the held files' version metadata name.
-    fn provenance(&self, input: &mut Input, projection: Option<&Vec<usize>>) {
-        if let Read::Point {
-            provenance,
-            view: _,
-            head: _,
-            sources: _,
-            entry: _,
-            block: _,
-            blocks: _,
-            prefix: _,
-            exact: _,
-            inputs: _,
-        } = &mut input.read
-        {
-            let needs_block = match projection {
-                Some(columns) => {
-                    let block_column = self.schema.index_of("block").ok();
-                    let time = self.schema.index_of("timestamp").ok();
-                    block_column.is_some_and(|index| columns.contains(&index))
-                        || time.is_some_and(|index| columns.contains(&index))
-                }
-                None => {
-                    self.schema.index_of("block").is_ok()
-                        || self.schema.index_of("timestamp").is_ok()
-                }
-            };
-            *provenance = if needs_block {
-                shukuzo_store::availability::Provenance::Reported
-            } else {
-                shukuzo_store::availability::Provenance::Applied
-            };
-        }
-    }
-
     fn call_name<'filter, I: Iterator<Item = &'filter Expr> + Clone>(
         &self,
         filters: I,
@@ -967,35 +951,6 @@ impl HistoryTable {
             return None;
         }
         crate::calls::Name::parse(filters)
-    }
-
-    /// Whether the source answers `filter` exactly: a block or timestamp bound over inputs read
-    /// over block ranges, or the presence of an element index where absent rows are dropped.
-    fn pushdown(
-        &self,
-        filter: &Expr,
-        name: Option<&crate::calls::Name>,
-    ) -> TableProviderFilterPushDown {
-        let ranged = self.inputs.iter().all(|input| input.blocks().is_some());
-        let by_block = ranged && block::exact_number_filter(filter, "block");
-        let by_time = ranged
-            && matches!(
-                relation::span(filter, "timestamp", block::time::literal, session::STATEMENT),
-                Some((_, Exact::Yes))
-            );
-        let by_body = self.drops_absent()
-            && (present_index(filter)
-                || matches!(
-                    relation::hash_equality(filter, "hash", session::STATEMENT),
-                    Some((_, Exact::Yes))
-                ));
-        let constrained =
-            by_body || name.is_some_and(|arm| arm.answers(filter)) || self.sought_key(filter);
-        if by_block || by_time || constrained {
-            TableProviderFilterPushDown::Exact
-        } else {
-            TableProviderFilterPushDown::Inexact
-        }
     }
 
     fn sought_key(&self, filter: &Expr) -> bool {
@@ -1047,10 +1002,6 @@ impl HistoryTable {
                     | Read::Indexed { postings: _, blocks: _ }
             )
         })
-    }
-
-    fn drops_absent(&self) -> bool {
-        self.extrinsics()
     }
 
     fn ordered(&self) -> Option<RangeInclusive<u32>> {
@@ -1154,6 +1105,7 @@ pub(crate) struct Scan {
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     fetch: Option<usize>,
+    predicate: Option<Arc<Predicate>>,
     exclude_empty: bool,
     reverse: Direction,
     pruning: Vec<Arc<dyn PhysicalExpr>>,
@@ -1197,6 +1149,7 @@ impl Scan {
         } else if first.typed.as_ref().is_some_and(|typed| !typed.prefix.is_empty()) {
             detail.push_str(", key prefix given");
         }
+        predicate::describe(&mut detail, self.reverse, self.fetch, self.predicate.as_deref())?;
         Ok(Some(detail))
     }
 
@@ -1222,13 +1175,39 @@ impl Scan {
         Ok(count)
     }
 
+    fn admitting(&self) -> Result<Vec<Arc<dyn PhysicalExpr>>> {
+        let schema = blocks();
+        let mut admitting = Vec::new();
+        for filter in self.pruning.iter().chain(
+            self.predicate
+                .iter()
+                .filter(|filter| filter.schema.index_of("block").is_ok())
+                .map(|filter| &filter.expression),
+        ) {
+            let filter = Arc::clone(filter)
+                .transform_up(|expr| {
+                    Ok(match expr.snapshot()? {
+                        Some(snapshot) => Transformed::yes(snapshot),
+                        None => Transformed::no(expr),
+                    })
+                })?
+                .data;
+            if let Some(implied) = implied(&filter, &schema, session::STATEMENT)? {
+                admitting.extend(
+                    datafusion::physical_expr::split_conjunction(&implied).into_iter().cloned(),
+                );
+            }
+        }
+        Ok(admitting)
+    }
+
     fn planned_blocks(&self, point: Option<u32>) -> Result<BlockSet> {
         let mut spans = BlockSet::default();
         if let Some(block) = point {
             spans.insert_range(block..=block);
             return Ok(spans);
         }
-        let filters = admitting(&self.pruning)?;
+        let filters = self.admitting()?;
         let mut files = BlockSet::default();
         for input in &self.source.inputs {
             let Some(range) = input.blocks() else { continue };
@@ -1345,7 +1324,9 @@ impl ExecutionPlan for Scan {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        for filter in &self.pruning {
+        for filter in
+            self.pruning.iter().chain(self.predicate.iter().map(|predicate| &predicate.expression))
+        {
             match f(filter)? {
                 TreeNodeRecursion::Continue => {}
                 recursion @ (TreeNodeRecursion::Jump | TreeNodeRecursion::Stop) => {
@@ -1412,6 +1393,7 @@ impl ExecutionPlan for Scan {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: self.fetch,
+            predicate: self.predicate.clone(),
             exclude_empty: self.exclude_empty,
             reverse: self.reverse,
             pruning: Vec::new(),
@@ -1466,30 +1448,6 @@ impl ExecutionPlan for Scan {
             }),
         )))
     }
-}
-
-/// The conjuncts the scan evaluates on `block` alone, over [`blocks`], that `filters` at their
-/// current values imply: a row the filters keep has a block every conjunct admits. The parent
-/// applies `filters` themselves.
-fn admitting(filters: &[Arc<dyn PhysicalExpr>]) -> Result<Vec<Arc<dyn PhysicalExpr>>> {
-    let schema = blocks();
-    let mut admitting = Vec::new();
-    for filter in filters {
-        let filter = Arc::clone(filter)
-            .transform_up(|expr| {
-                Ok(match expr.snapshot()? {
-                    Some(snapshot) => Transformed::yes(snapshot),
-                    None => Transformed::no(expr),
-                })
-            })?
-            .data;
-        if let Some(implied) = implied(&filter, &schema, session::STATEMENT)? {
-            admitting.extend(
-                datafusion::physical_expr::split_conjunction(&implied).into_iter().cloned(),
-            );
-        }
-    }
-    Ok(admitting)
 }
 
 /// An expression over [`blocks`] true for the block of every row `expr` keeps; none when `expr`
@@ -1659,10 +1617,6 @@ fn admits(block: u32, previous: &mut u32, at: &mut usize, admitted: &BooleanArra
     }
     // reason: a block a conjunct maps to NULL fails it, as in a WHERE clause.
     arrow::array::Array::is_valid(admitted, *at) && admitted.value(*at)
-}
-
-fn present_index(filter: &Expr) -> bool {
-    matches!(filter, Expr::IsNotNull(expr) if matches!(expr.as_ref(), Expr::Column(column) if column.name == "index"))
 }
 
 fn value_literal(filters: &[Expr]) -> Result<Option<ArrayRef>> {

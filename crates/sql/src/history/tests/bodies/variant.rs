@@ -230,7 +230,7 @@ mod upgraded;
 /// A store whose block 4094 holds `Ledger.Store(1)` under a runtime whose `Ledger.Store` has one
 /// field and whose block 4095, the head, holds `Ledger.Store(2, true)` under the head's runtime,
 /// which added a second.
-fn upgraded_ledger() -> (impl Sized, Arc<shukuzo_store::Store>) {
+pub(crate) fn upgraded_ledger() -> (impl Sized, Arc<shukuzo_store::Store>) {
     let address = || scale_info::meta_type::<MultiAddress<AccountId32, u32>>();
     let state = |spec, metadata: frame_metadata::v15::RuntimeMetadataV15| {
         BTreeMap::from([(

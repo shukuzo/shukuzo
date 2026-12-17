@@ -499,11 +499,7 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
                 .any(|(kind, _)| matches!(kind, Kind::Storage(Storage::Snapshot(Entry::Index(_))))),
             "no Index snapshot is written within the range"
         );
-        assert!(
-            kinds.iter().all(|(kind, files)| files.len()
-                == if *kind == file::packed::Kind::Index { 2 } else { 1 }),
-            "one Index file per floor and one of each other kind: {kinds:?}"
-        );
+        assert!(kinds.values().all(|files| files.len() == 1), "one file of each kind: {kinds:?}");
         for record in actual.values() {
             assert_eq!(
                 std::fs::read(replayed.core().directory.join(record.file.name())).unwrap(),

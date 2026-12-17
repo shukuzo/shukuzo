@@ -397,8 +397,7 @@ fn reserve(names: &mut BTreeSet<TableReference>, name: &TableReference) -> Resul
 
 fn extrinsics_schema(view: &ReadView, block: u32, charge: &mut Charge) -> Result<SchemaRef> {
     let fields = storage::body_fields(view, block, charge)?;
-    let body = table::extrinsics(table::empty(table::body_fields(&fields))?)?;
-    Ok(block::time::fields(&body.schema()))
+    Ok(block::time::fields(&table::body_fields(&fields)))
 }
 
 fn fixed_schema(tables: &Tables, view: &ReadView) -> Result<MemorySchemaProvider> {
@@ -1869,15 +1868,6 @@ fn build_extrinsics(
         None => Vec::new(),
     };
     let plan = history::read(statement, blocks.clone(), relation, postings)?;
-    let plan = if matches!(
-        relation,
-        history::Relation::Calls { schema: _, name: _ }
-            | history::Relation::AlignedBodies { calls: Some(_), aligned: _, source: _ }
-    ) {
-        plan
-    } else {
-        table::extrinsics(plan)?.logical_plan().clone()
-    };
     status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
 }
 

@@ -6,7 +6,7 @@ pub(crate) mod items;
 pub(crate) use batch::{Batch, Block, Rows, anchor, bounds};
 pub(crate) const OCCURRENCES: redb::TableDefinition<'_, u32, &'static [u8]> =
     redb::TableDefinition::new("occurrences");
-pub(crate) use derive::{Body, Head, bodies, finalized, imported};
+pub(crate) use derive::{Head, finalized, imported};
 pub(crate) mod boundary;
 pub(crate) mod domain;
 mod encoding;

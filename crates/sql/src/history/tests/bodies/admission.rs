@@ -339,8 +339,18 @@ async fn held_value_programs_are_charged_to_the_selection() {
             panic!("one history scan, not {}", selections.len());
         };
         let source = &scan.source;
-        let selection_refs = source.selection.as_ref().map(|(memory, paths)| {
-            assert!(!paths.is_empty());
+        let selection_refs = source.selection.as_ref().map(|(memory, paths, fields)| {
+            if table == "extrinsics" {
+                let arrow::datatypes::DataType::Struct(members) =
+                    fields.field_with_name("address").unwrap().data_type()
+                else {
+                    panic!("the address has variants");
+                };
+                assert_eq!(members.len(), 1);
+                assert!(members.find("Id").is_some());
+            } else {
+                assert!(!paths.as_ref().unwrap().is_empty());
+            }
             let metrics: Vec<_> = tracked
                 .metrics()
                 .into_iter()
@@ -354,7 +364,7 @@ async fn held_value_programs_are_charged_to_the_selection() {
                 metric.peak, metric.reserved,
                 "the selection retains all charges made while narrowing its paths"
             );
-            (Arc::downgrade(memory), Arc::downgrade(paths))
+            (Arc::downgrade(memory), Arc::downgrade(fields))
         });
         if table == "extrinsics" {
             assert!(selection_refs.is_some());

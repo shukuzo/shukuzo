@@ -913,7 +913,6 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
             r#"SELECT key_0 FROM "Measure"."Map" VERSION AS OF 4095 WHERE {filter} ORDER BY key_0"#
         )
     };
-    let narrowed = tests::point_read::operators(&mut session, &read("key_0 = 5")).await;
     for (filter, keys, bound) in [
         ("key_0 = 2 + 3", &[5_u32][..], true),
         ("2 + 3 = key_0", &[5], true),
@@ -924,8 +923,18 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
         let sql = read(filter);
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), keys, "{sql}");
-        let operators = tests::point_read::operators(&mut session, &sql).await;
-        assert_eq!(operators == narrowed, bound, "{sql}: {operators:?}");
+        let mut plan = tests::session(&store, 64 << 20)
+            .await
+            .stream(&format!("EXPLAIN {sql}"), Vec::new())
+            .await
+            .unwrap();
+        let batch = plan.try_next().await.unwrap().unwrap();
+        let details = batch.column(1).as_string::<i32>();
+        assert_eq!(
+            details.iter().flatten().any(|line| line.contains(", key given")),
+            bound,
+            "{sql}: {details:?}"
+        );
     }
     let with_block = |filter: &str| {
         format!(

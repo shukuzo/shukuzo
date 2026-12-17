@@ -256,7 +256,7 @@ async fn block_columns_are_lazy() {
         let column = rows.column(0).as_fixed_size_binary();
         let found = (0..rows.num_rows()).map(|row| H256::from_slice(column.value(row)));
         assert_eq!(found.collect::<BTreeSet<_>>(), hashes, "{sql}");
-        assert_eq!(scanned(&context, sql).await, 2.0, "{sql}");
+        assert_eq!(scanned(&context, sql).await, hashes.len() as f64, "{sql}");
     }
     let sql = "SELECT block FROM blocks WHERE hash IS NOT NULL ORDER BY block";
     let rows = runtimes::collect(&context, sql).await;

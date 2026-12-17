@@ -32,6 +32,7 @@ use datafusion::physical_plan::{
 use either::Either;
 use shukuzo_store::{ReadView, import};
 
+use crate::predicate::{self, Predicate};
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
 use crate::{session, table};
@@ -89,6 +90,12 @@ impl BlocksColumn {
                 true,
             ),
         }
+    }
+
+    fn filtered(predicate: Option<&Predicate>) -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(move |column| {
+            predicate.is_some_and(|filter| filter.schema.index_of(column.field().name()).is_ok())
+        })
     }
 
     const fn needs_header(self) -> bool {
@@ -181,30 +188,12 @@ impl TableProvider for BlocksTable {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        let mut pushdown = Vec::with_capacity(filters.len());
-        for filter in filters {
-            let exact = match relation::block_span(filter, "block", session::STATEMENT) {
-                Some((_, exact)) => Some(exact),
-                None => {
-                    match relation::span(filter, "timestamp", time::literal, session::STATEMENT) {
-                        Some((_, exact)) => Some(exact),
-                        None => relation::hash_equality(filter, "hash", session::STATEMENT)
-                            .map(|(_, exact)| exact),
-                    }
-                }
-            };
-            pushdown.push(match exact {
-                Some(Exact::Yes) => TableProviderFilterPushDown::Exact,
-                Some(Exact::Hull) => TableProviderFilterPushDown::Inexact,
-                None => TableProviderFilterPushDown::Unsupported,
-            });
-        }
-        Ok(pushdown)
+        Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
     }
 
     async fn scan(
         &self,
-        _state: &dyn datafusion::catalog::Session,
+        state: &dyn datafusion::catalog::Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -223,7 +212,18 @@ impl TableProvider for BlocksTable {
         let schema =
             Arc::new(Schema::new(columns.iter().map(|column| column.field()).collect::<Vec<_>>()));
         let range = self.narrow_range(filters)?;
-        if columns.contains(&BlocksColumn::Timestamp) {
+        let predicate = Predicate::compile(
+            state,
+            &self.schema,
+            filters
+                .iter()
+                .filter(|filter| !predicate::ranged(filter) && !predicate::hashed(filter)),
+        )?;
+        if columns.contains(&BlocksColumn::Timestamp)
+            || predicate
+                .as_ref()
+                .is_some_and(|predicate| predicate.schema.index_of("timestamp").is_ok())
+        {
             time::require(
                 self.view.clock().map_err(crate::error::external("timestamp"))?.as_ref(),
                 &range,
@@ -247,6 +247,7 @@ impl TableProvider for BlocksTable {
                 reverse: self.reverse,
                 limit,
             },
+            predicate,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }))
@@ -256,6 +257,7 @@ impl TableProvider for BlocksTable {
 #[derive(Debug, Clone)]
 pub(crate) struct Scan {
     source: BlocksTable,
+    predicate: Option<Arc<Predicate>>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -267,12 +269,25 @@ impl DisplayAs for Scan {
 }
 
 impl Scan {
-    pub(crate) fn describe(&self) -> Option<String> {
-        if !self.source.columns.iter().copied().any(BlocksColumn::needs_header) {
-            return None;
+    pub(crate) fn describe(&self) -> Result<Option<String>> {
+        if !self
+            .source
+            .columns
+            .iter()
+            .copied()
+            .chain(BlocksColumn::filtered(self.predicate.as_deref()))
+            .any(BlocksColumn::needs_header)
+        {
+            return Ok(None);
         }
-        let range = self.source.selected(self.source.limit)?;
-        Some(session::execution::blocks(&range))
+        let mut detail = session::execution::blocks(&self.source.range);
+        predicate::describe(
+            &mut detail,
+            self.source.direction(),
+            self.source.limit,
+            self.predicate.as_deref(),
+        )?;
+        Ok(Some(detail))
     }
 }
 
@@ -298,8 +313,11 @@ impl ExecutionPlan for Scan {
     }
     fn apply_expressions(
         &self,
-        _function: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
+        if let Some(predicate) = &self.predicate {
+            return f(&predicate.expression);
+        }
         Ok(TreeNodeRecursion::Continue)
     }
     fn metrics(&self) -> Option<MetricsSet> {
@@ -314,7 +332,11 @@ impl ExecutionPlan for Scan {
         // literal that cannot be null, where the statement's declared schema says it can.
         let rows = self.source.selected(self.source.limit).as_ref().map(count).unwrap_or(0);
         Ok(Arc::new(Statistics {
-            num_rows: Precision::Exact(rows),
+            num_rows: if self.predicate.is_none() {
+                Precision::Exact(rows)
+            } else {
+                Precision::Absent
+            },
             total_byte_size: Precision::Absent,
             column_statistics: self.source.columns.iter().copied().map(nulls).collect(),
         }))
@@ -346,9 +368,36 @@ impl ExecutionPlan for Scan {
         if partition != 0 {
             return Err(DataFusionError::Internal(String::from("Blocks has one partition")));
         }
-        Ok(datafusion::physical_plan::coop::make_cooperative(
-            self.source.execute(context, Some(&self.metrics)),
-        ))
+        Ok(datafusion::physical_plan::coop::make_cooperative(self.source.execute(
+            context,
+            Some(&self.metrics),
+            self.predicate.clone(),
+        )))
+    }
+}
+
+struct Headers<'batch> {
+    memory: &'batch MemoryReservation,
+    counters: Option<&'batch [Count; COUNTERS]>,
+    control: Option<&'batch StatementControl>,
+    held: Option<Vec<shukuzo_store::finality::Row>>,
+}
+
+impl Headers<'_> {
+    fn record(&self, reads: &shukuzo_store::file::Reads) {
+        if let Some(control) = self.control {
+            control.add_bytes_fetched(reads.requested_bytes);
+        }
+        if let Some(counters) = self.counters {
+            // reason: both arrays carry the three header counters in the same order.
+            for (counter, amount) in counters.iter().zip([
+                reads.requested_bytes,
+                reads.unit_decodes,
+                reads.logical_decodes,
+            ]) {
+                counter.add(usize::try_from(amount).expect("a byte count fits the address space"));
+            }
+        }
     }
 }
 
@@ -403,6 +452,7 @@ impl BlocksTable {
         &self,
         context: Arc<TaskContext>,
         metrics: Option<&ExecutionPlanMetricsSet>,
+        predicate: Option<Arc<Predicate>>,
     ) -> SendableRecordBatchStream {
         let counters = metrics.map(|metrics| {
             ["header_bytes_fetched", "header_payloads_read", "header_logical_decodes"]
@@ -413,14 +463,67 @@ impl BlocksTable {
         let control = context.session_config().get_extension::<StatementControl>();
         table::stream("block", Arc::clone(&self.schema), context, move |pending| {
             let memory = Arc::clone(pending);
-            let width = source.columns.iter().map(|column| column.width()).sum::<usize>();
+            let filter_columns: Vec<_> = BlocksColumn::filtered(predicate.as_deref()).collect();
+            let width = source
+                .columns
+                .iter()
+                .chain(&filter_columns)
+                .map(|column| column.width())
+                .sum::<usize>();
             let step = batch_size.min(table::BATCH_BYTES / width.max(1));
-            let mut remaining = source.selected(source.limit);
+            let mut remaining = source.selected(None);
+            let mut left = source.limit.unwrap_or(usize::MAX);
+            let retain = filter_columns.iter().copied().any(BlocksColumn::needs_header)
+                && source.columns.iter().copied().any(BlocksColumn::needs_header);
+            let mut condition = match predicate {
+                Some(predicate) => Some((predicate, table::charge(Arc::new(memory.new_empty()))?)),
+                None => None,
+            };
             Ok(core::iter::from_fn(move || {
-                let batch = source.next_batch(&mut remaining, step)?;
-                Some(source.batch(batch, &memory, counters.as_ref(), control.as_deref()))
+                if left == 0 {
+                    return None;
+                }
+                let range = source.next_batch(&mut remaining, step.min(left))?;
+                let _ = memory.free();
+                let mut input = Headers {
+                    memory: &memory,
+                    counters: counters.as_ref(),
+                    control: control.as_deref(),
+                    held: if retain { Some(Vec::new()) } else { None },
+                };
+                let batch = source.filtered(&range, &filter_columns, &mut condition, &mut input);
+                if let Ok(batch) = &batch {
+                    left -= batch.num_rows();
+                }
+                Some(batch)
             }))
         })
+    }
+
+    fn filtered(
+        &self,
+        range: &RangeInclusive<u32>,
+        columns: &[BlocksColumn],
+        condition: &mut Option<(Arc<Predicate>, shukuzo_core::memory::Charge)>,
+        input: &mut Headers<'_>,
+    ) -> Result<RecordBatch> {
+        let mut rows = Vec::new();
+        let mut window;
+        let selected = if let Some((predicate, scratch)) = condition {
+            window = scratch.split(0);
+            window.reserve(&mut rows, count(range)).map_err(crate::error::external("blocks"))?;
+            rows.extend(self.numbers(range.clone()));
+            let batch = self.batch(range, columns, &predicate.schema, None, input)?;
+            predicate.retain(&batch, &mut rows, &mut window)?;
+            Some(rows.as_slice())
+        } else {
+            None
+        };
+        self.batch(range, &self.columns, &self.schema, selected, input)
+    }
+
+    const fn direction(&self) -> import::Direction {
+        if self.reverse { import::Direction::Reverse } else { import::Direction::Forward }
     }
 
     /// The numbers the scan emits: the range cut to `limit` in reading order; none at limit 0.
@@ -468,16 +571,24 @@ impl BlocksTable {
 
     fn batch(
         &self,
-        range: RangeInclusive<u32>,
-        memory: &MemoryReservation,
-        counters: Option<&[Count; COUNTERS]>,
-        control: Option<&StatementControl>,
+        range: &RangeInclusive<u32>,
+        fields: &[BlocksColumn],
+        schema: &SchemaRef,
+        selected: Option<&[u32]>,
+        input: &mut Headers<'_>,
     ) -> Result<RecordBatch> {
-        let rows = count(&range);
-        let _ = memory.free();
+        let memory = input.memory;
+        let numbers = match selected {
+            Some(values) => Either::Left(values.iter().copied()),
+            None => Either::Right(self.numbers(range.clone())),
+        };
+        let rows = match selected {
+            Some(values) => values.len(),
+            None => count(range),
+        };
         let mut hashes = Vec::new();
         let mut headers = None;
-        for &column in &self.columns {
+        for &column in fields {
             memory.try_grow(column.bytes(rows))?;
             if column == BlocksColumn::Header {
                 headers = Some(BinaryViewBuilder::with_capacity(rows));
@@ -487,38 +598,29 @@ impl BlocksTable {
         }
         if !hashes.is_empty() || headers.is_some() {
             let mut reads = shukuzo_store::file::Reads::default();
-            let scanned = self.headers(&range, memory, &mut hashes, headers.as_mut(), &mut reads);
-            if let Some(control) = control {
-                control.record_range(range.clone());
-                control.add_bytes_fetched(reads.requested_bytes);
-            }
-            if let Some(counters) = counters {
-                // reason: both arrays carry the three header counters in the same order.
-                for (counter, amount) in counters.iter().zip([
-                    reads.requested_bytes,
-                    reads.unit_decodes,
-                    reads.logical_decodes,
-                ]) {
-                    counter
-                        .add(usize::try_from(amount).expect("a byte count fits the address space"));
-                }
-            }
+            let scanned = self.read_headers(
+                range,
+                selected,
+                input,
+                &mut hashes,
+                headers.as_mut(),
+                &mut reads,
+            );
+            input.record(&reads);
             scanned?;
         }
         let mut hashes = hashes.into_iter();
-        let mut columns = Vec::with_capacity(self.columns.len());
-        for column in &self.columns {
+        let mut columns = Vec::with_capacity(fields.len());
+        for column in fields {
             let array: ArrayRef = match column {
                 BlocksColumn::Header => {
                     Arc::new(headers.as_mut().expect("a projected header has a builder").finish())
                 }
-                BlocksColumn::Block => {
-                    Arc::new(UInt32Array::from_iter_values(self.numbers(range.clone())))
-                }
+                BlocksColumn::Block => Arc::new(UInt32Array::from_iter_values(numbers.clone())),
                 BlocksColumn::Timestamp => time::array(
                     self.view.clock().map_err(crate::error::external("timestamp"))?.as_ref(),
                     rows,
-                    self.numbers(range.clone()).map(Some),
+                    numbers.clone().map(Some),
                 )
                 .map_err(crate::error::external("timestamp"))?,
                 BlocksColumn::Hash
@@ -533,46 +635,102 @@ impl BlocksTable {
             columns.push(array);
         }
         Ok(RecordBatch::try_new_with_options(
-            Arc::clone(&self.schema),
+            Arc::clone(schema),
             columns,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?)
     }
 
-    fn headers(
+    fn read_headers(
         &self,
         range: &RangeInclusive<u32>,
-        memory: &MemoryReservation,
+        selected: Option<&[u32]>,
+        input: &mut Headers<'_>,
         hashes: &mut [(BlocksColumn, FixedSizeBinaryBuilder)],
         mut headers: Option<&mut BinaryViewBuilder>,
         reads: &mut shukuzo_store::file::Reads,
     ) -> Result<()> {
-        let direction =
-            if self.reverse { import::Direction::Reverse } else { import::Direction::Forward };
-        let mut steps =
-            self.source.headers(range.clone(), direction, import::HeaderProof::Omit, Some(reads));
+        let Some(rows) = selected else {
+            return self.headers(range, range, input, hashes, headers, reads);
+        };
+        for group in rows.chunk_by(|left, right| left.abs_diff(*right) == 1) {
+            let first = *group.first().expect("a group is nonempty");
+            let last = *group.last().expect("a group is nonempty");
+            let span = first.min(last)..=first.max(last);
+            self.headers(&span, range, input, hashes, headers.as_deref_mut(), reads)?;
+        }
+        Ok(())
+    }
+
+    fn headers(
+        &self,
+        range: &RangeInclusive<u32>,
+        entire: &RangeInclusive<u32>,
+        input: &mut Headers<'_>,
+        hashes: &mut [(BlocksColumn, FixedSizeBinaryBuilder)],
+        mut headers: Option<&mut BinaryViewBuilder>,
+        reads: &mut shukuzo_store::file::Reads,
+    ) -> Result<()> {
+        let memory = input.memory;
+        let mut steps = if input.held.as_ref().is_some_and(|rows| !rows.is_empty()) {
+            None
+        } else {
+            if let Some(control) = input.control {
+                control.record_range(range.clone());
+            }
+            if let Some(held) = &mut input.held {
+                memory.try_grow(count(range) * size_of::<shukuzo_store::finality::Row>())?;
+                held.reserve(count(range));
+            }
+            Some(self.source.headers(
+                range.clone(),
+                self.direction(),
+                import::HeaderProof::Omit,
+                Some(reads),
+            ))
+        };
         let mut previous = None;
         let mut largest = 0;
         for required in self.numbers(range.clone()) {
-            let (row, held) = match steps.next() {
-                Some(Ok(pair)) if pair.0.header.number == required => pair,
-                Some(Ok(_)) | None => {
-                    return Err(crate::error::external("block")(
-                        shukuzo_store::StoreError::MissingHeader { block: required },
-                    ));
+            let fresh;
+            let row = if let Some(steps) = &mut steps {
+                let (row, held) = match steps.next() {
+                    Some(Ok(pair)) if pair.0.header.number == required => pair,
+                    Some(Ok(_)) | None => {
+                        return Err(crate::error::external("block")(
+                            shukuzo_store::StoreError::MissingHeader { block: required },
+                        ));
+                    }
+                    Some(Err(error)) => return Err(crate::error::external("block")(error)),
+                };
+                if input.held.is_none() && held.bytes() > largest {
+                    memory.try_grow(held.bytes() - largest)?;
+                    largest = held.bytes();
                 }
-                Some(Err(error)) => return Err(crate::error::external("block")(error)),
+                if let Some(saved) = &mut input.held {
+                    memory.try_grow(held.bytes())?;
+                    saved.push(row);
+                    saved.last().expect("the row just pushed")
+                } else {
+                    fresh = row;
+                    &fresh
+                }
+            } else {
+                let offset =
+                    if self.reverse { entire.end() - required } else { required - entire.start() };
+                input
+                    .held
+                    .as_ref()
+                    .expect("the predicate saved its headers")
+                    .get(usize::try_from(offset).expect("a batch fits usize"))
+                    .expect("the predicate read every header")
             };
-            if held.bytes() > largest {
-                memory.try_grow(held.bytes() - largest)?;
-                largest = held.bytes();
-            }
             if let Some(builder) = &mut headers {
                 memory.try_grow(row.encoded.len())?;
                 builder.append_value(&row.encoded);
             }
             for (column, builder) in &mut *hashes {
-                self.append_hash(*column, builder, &row, range, previous.as_ref())?;
+                self.append_hash(*column, builder, row, range, previous.as_ref())?;
             }
             previous = Some(row.header.parent_hash);
         }

@@ -23,9 +23,9 @@ use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys;
 
+use crate::calls;
 use crate::history::{self, tests};
 use crate::session::Session;
-use crate::{calls, table};
 
 mod admission;
 mod arguments;
@@ -376,7 +376,14 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
         shukuzo_store::schema::extrinsics(&Field::new("value", DataType::Binary, true)),
     )
     .unwrap();
-    let view = table::extrinsics(source.logical_plan().clone()).unwrap();
+    let plan = history::read(
+        &tests::statement(&session, [Entry::Extrinsics]),
+        4093..=4094,
+        &history::Relation::BodyPositions,
+        Vec::new(),
+    )
+    .unwrap();
+    let view = datafusion::catalog::view::ViewTable::new(plan, None);
     let context = tests::context(&session);
     let _ = context.register_table("items", Arc::new(view)).unwrap();
     let _ = context.register_table("stored", Arc::new(source)).unwrap();
@@ -718,14 +725,11 @@ async fn events_and_extrinsics_preserve_values() {
             ),
         ]
     );
-    let (_, history) = tests::table(
-        &tests::statement(&session, [Entry::Extrinsics]),
-        Entry::Extrinsics,
-        4094..=4095,
-        tests::fields(session.tables(), Entry::Extrinsics, 4094..=4095),
-    )
-    .unwrap();
-    let view = table::extrinsics(history.logical_plan().clone()).unwrap();
+    let (plan, _) = session
+        .prepare("SELECT * FROM extrinsics WHERE block BETWEEN 4094 AND 4095", Vec::new(), false)
+        .await
+        .unwrap();
+    let view = datafusion::catalog::view::ViewTable::new(plan, None);
     let _ = context.register_table("items", Arc::new(view)).unwrap();
     let addr_03 = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
         &AccountId32::new([3; 32]),
@@ -1469,17 +1473,20 @@ async fn address_query(
         extrinsics.iter().map(|extrinsic| Some(extrinsic.as_slice())).collect();
     let count = u32::try_from(extrinsics.len()).unwrap();
     let blocks: ArrayRef = Arc::new(UInt32Array::from(vec![block; extrinsics.len()]));
-    let batch = RecordBatch::try_from_iter([
-        ("block", blocks),
-        ("index", Arc::new(UInt32Array::from_iter_values(0..count))),
-        ("value", types.rows(&encoded, &mut shukuzo_core::memory::Charge::default())),
-    ])
-    .unwrap();
+    let values = types.rows(&encoded, &mut shukuzo_core::memory::Charge::default());
+    let mut columns: Vec<(&str, ArrayRef)> =
+        vec![("block", blocks), ("extrinsic", Arc::new(UInt32Array::from_iter_values(0..count)))];
+    columns.extend(
+        values
+            .as_struct()
+            .fields()
+            .iter()
+            .zip(values.as_struct().columns())
+            .map(|(field, column)| (field.name().as_str(), Arc::clone(column))),
+    );
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
     let context = datafusion::prelude::SessionContext::new();
-    let _ = context.register_batch("bodies", batch).unwrap();
-    let plan = context.table("bodies").await.unwrap().logical_plan().clone();
-    let view = table::extrinsics(plan).unwrap();
-    let _ = context.register_table("items", Arc::new(view)).unwrap();
+    let _ = context.register_batch("items", batch).unwrap();
     tests::runtimes::collect(&context, sql).await
 }
 

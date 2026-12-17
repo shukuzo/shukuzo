@@ -832,6 +832,7 @@ fn check_pruned_tail_lookups(store: &Arc<Store>, head: &crate::finality::Finaliz
         (Occurrence::Keys, 32..=34),
         (Occurrence::Keys, 30..=34),
         (Occurrence::Events, 30..=34),
+        (Occurrence::Signers, 30..=34),
     ];
     assert_eq!(
         crate::import::index::tests::lookup_outcomes(store, head, index, &lookups),
@@ -840,8 +841,9 @@ fn check_pruned_tail_lookups(store: &Arc<Store>, head: &crate::finality::Finaliz
             "Events 31..=34: Request UnknownIndex { block: 31 }",
             "Signers 31..=34: 0 rows",
             "Keys 32..=34: 1 rows",
-            "Keys 30..=34: Unavailable MissingParentState { block: 30 }",
-            "Events 30..=34: Unavailable MissingCode { block: 29 }",
+            "Keys 30..=34: Unavailable MissingHistory { block: 30 }",
+            "Events 30..=34: Unavailable MissingHistory { block: 30 }",
+            "Signers 30..=34: Unavailable MissingHistory { block: 30 }",
         ]
     );
 }
