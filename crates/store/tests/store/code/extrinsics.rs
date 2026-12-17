@@ -191,13 +191,10 @@ fn typed_body_reads_follow_execution_metadata() {
     );
     let at = headers[3].number;
     let budget = crate::budget();
-    let history = target
-        .read_view()
-        .lookup_history(&finalized[3], &Entry::Extrinsics, Occurrence::Hashes, at..=at, &budget)
-        .unwrap();
     let (index, _) = target
+        .read_view()
         .prepare_lookup(
-            history.into(),
+            &finalized[3],
             Entry::Extrinsics,
             Occurrence::Hashes,
             at..=at,

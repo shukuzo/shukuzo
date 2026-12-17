@@ -253,17 +253,9 @@ fn prepared_rows(
     assert_eq!(head.header().number, 3);
     let blocks = 3..=3;
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let history = Arc::new(store.history(
-        &head,
-        &[crate::import::Requested {
-            entries: BTreeSet::from([entry.clone()]),
-            blocks: blocks.clone(),
-        }],
-        Some(&budget),
-    )?);
     let expected = occurrence.entry(entry)?;
-    let pinned = store.prepare_lookup(
-        history,
+    let pinned = store.read_view().prepare_lookup(
+        &head,
         entry.clone(),
         occurrence,
         blocks,
@@ -287,12 +279,7 @@ fn prepared_rows(
         let value =
             arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::once(member)).unwrap();
         assert_eq!(
-            pinned.history().lookup_encoding(entry, occurrence, 3, &mut charge)?.prefixes(
-                &value,
-                0,
-                None,
-                &mut charge
-            )?,
+            pinned.encoding(3, &mut charge)?.prefixes(&value, 0, None, &mut charge)?,
             [None, Some(member.encode())]
         );
     }
@@ -645,22 +632,6 @@ fn listing(directory: &Path) -> BTreeSet<std::path::PathBuf> {
     found
 }
 
-fn chunk_history(store: &Arc<crate::Store>, entry: &Entry) -> Arc<crate::import::History> {
-    let head = store.finalized(None).unwrap().unwrap();
-    Arc::new(
-        store
-            .history(
-                &head,
-                &[crate::import::Requested {
-                    entries: BTreeSet::from([entry.clone()]),
-                    blocks: 31..=35,
-                }],
-                None,
-            )
-            .unwrap(),
-    )
-}
-
 fn ready_chunks(store: &crate::Store, logical: &Entry) -> Vec<(u32, u32)> {
     let physical = Occurrence::Events.entry(logical).unwrap();
     let kind = Kind::Storage(Storage::Changes(physical));
@@ -675,19 +646,14 @@ fn ready_chunks(store: &crate::Store, logical: &Entry) -> Vec<(u32, u32)> {
 
 fn lookup(
     store: &Arc<crate::Store>,
-    history: &Arc<crate::import::History>,
     index: &Entry,
     occurrence: Occurrence,
     budget: &Arc<Budget>,
 ) -> Result<crate::import::Index, StoreError> {
-    let (index, refusal) = store.prepare_lookup(
-        Arc::clone(history),
-        index.clone(),
-        occurrence,
-        31..=35,
-        Direction::Forward,
-        budget,
-    )?;
+    let view = store.read_view();
+    let head = view.finalized(None)?.unwrap();
+    let (index, refusal) =
+        view.prepare_lookup(&head, index.clone(), occurrence, 31..=35, Direction::Forward, budget)?;
     refusal.map(Err).unwrap_or(Ok(index))
 }
 
@@ -700,16 +666,15 @@ fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_closed_range() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), Some(35), true);
     let before = store.revision();
-    let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let error = lookup(&store, &history, &index, Occurrence::Events, &budget).unwrap_err();
+    let error = lookup(&store, &index, Occurrence::Events, &budget).unwrap_err();
     assert!(
         matches!(error, StoreError::MissingIndexRows { index: Occurrence::Events, block: 35 }),
         "{error}"
     );
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), before);
-    let signers = lookup(&store, &history, &index, Occurrence::Signers, &budget).unwrap();
+    let signers = lookup(&store, &index, Occurrence::Signers, &budget).unwrap();
     assert_eq!(prepare::tests::collect(&signers, &[], 0, &mut tests::admission()).unwrap(), []);
 }
 
@@ -742,12 +707,11 @@ fn missing_interval_refuses_lookup() {
         &store,
         &closed_keys(&store, &index, &[Occurrence::Events, Occurrence::Signers]),
     );
-    let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let (files, revision, held) =
         (listing(directory.path()), store.revision(), index_files(&store, &index));
     for occurrence in [Occurrence::Events, Occurrence::Signers] {
-        let error = lookup(&store, &history, &index, occurrence, &budget).unwrap_err();
+        let error = lookup(&store, &index, occurrence, &budget).unwrap_err();
         assert!(
             matches!(error, StoreError::MissingIndexRows { index, block: 31 } if index == occurrence),
             "{occurrence:?}: {error}"
@@ -767,22 +731,11 @@ fn a_gap_refuses_its_block_and_keeps_the_next_interval() {
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let refused = |store: &Arc<crate::Store>| {
         let head = store.finalized(None).unwrap().unwrap();
-        let history = Arc::new(
-            store
-                .history(
-                    &head,
-                    &[crate::import::Requested {
-                        entries: BTreeSet::from([index.clone()]),
-                        blocks: 19..=35,
-                    }],
-                    None,
-                )
-                .unwrap(),
-        );
+        let view = store.read_view();
         for (direction, blocks) in [(Direction::Forward, 19..=19), (Direction::Reverse, 21..=21)] {
-            let (covered, refusal) = store
+            let (covered, refusal) = view
                 .prepare_lookup(
-                    Arc::clone(&history),
+                    &head,
                     index.clone(),
                     Occurrence::Events,
                     19..=21,
@@ -800,9 +753,9 @@ fn a_gap_refuses_its_block_and_keeps_the_next_interval() {
                 "{error}"
             );
         }
-        let (after, refusal) = store
+        let (after, refusal) = view
             .prepare_lookup(
-                history,
+                &head,
                 index.clone(),
                 Occurrence::Events,
                 21..=31,
@@ -839,21 +792,12 @@ fn open_lookup_uses_committed_rows() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), None, true);
     let head = store.finalized(None).unwrap().unwrap();
-    let before = store
-        .history(
-            &head,
-            &[crate::import::Requested {
-                entries: BTreeSet::from([index.clone()]),
-                blocks: 0..=35,
-            }],
-            None,
-        )
-        .unwrap();
     let waiting = store.revision();
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let error = store
+        .read_view()
         .prepare_lookup(
-            Arc::new(before),
+            &head,
             index.clone(),
             Occurrence::Events,
             0..=35,
@@ -864,7 +808,6 @@ fn open_lookup_uses_committed_rows() {
     assert_eq!(error.kind(), crate::ErrorKind::Unavailable, "{error}");
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), waiting);
-    let history = chunk_history(&store, &index);
     let publication = store.core().published.load_full();
     let held = publication.read.open_table(crate::import::index::OCCURRENCES).unwrap();
     assert!(held.get(31).unwrap().is_none());
@@ -875,7 +818,7 @@ fn open_lookup_uses_committed_rows() {
         matches!(&batch.0[&events],crate::import::index::Rows::Ready(rows) if rows.contains_key(&vec![35_u8; 32].encode()))
     );
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
-    let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget).unwrap();
+    let pinned = lookup(&store, &index, Occurrence::Events, &budget).unwrap();
     assert_eq!(all_rows(&pinned), 5);
 }
 
@@ -1009,19 +952,11 @@ fn events_at(
     blocks: RangeInclusive<u32>,
 ) -> Result<crate::import::Index, StoreError> {
     let index = Entry::Index(tests::path(AccountId32::type_info()));
-    let head = store.finalized(None).unwrap().unwrap();
-    let requested = crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks };
-    let blocks = requested.blocks.clone();
-    let history = store.history(&head, &[requested], None)?;
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let (index, refusal) = store.prepare_lookup(
-        Arc::new(history),
-        index,
-        Occurrence::Events,
-        blocks,
-        Direction::Forward,
-        &budget,
-    )?;
+    let (index, refusal) =
+        view.prepare_lookup(&head, index, Occurrence::Events, blocks, Direction::Forward, &budget)?;
     refusal.map(Err).unwrap_or(Ok(index))
 }
 
@@ -1062,11 +997,10 @@ fn a_reader_leaves_the_store_byte_identical() {
     let store =
         crate::store::tests::reader(directory.path(), crate::chain::Request::from(chain)).unwrap();
     let _ = store.read_view().clock().unwrap();
-    let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget).unwrap();
+    let pinned = lookup(&store, &index, Occurrence::Events, &budget).unwrap();
     assert_eq!(all_rows(&pinned), 5);
-    drop((pinned, history, store));
+    drop((pinned, store));
     assert!(crate::store::tests::tree(directory.path()) == before, "the reader changed the store");
 }
 
@@ -1077,9 +1011,8 @@ const READY: &str = "INDEX_ROWS_READY";
 fn reopen_before_drain_keeps_occurrences() {
     if let Some(root) = shukuzo_test_utils::process::handed_directory() {
         let (store, index) = open_chunk_source(&root.join("store"), None, true);
-        let history = chunk_history(&store, &index);
         let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-        let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget).unwrap();
+        let pinned = lookup(&store, &index, Occurrence::Events, &budget).unwrap();
         assert_eq!(all_rows(&pinned), 5);
         let held = store
             .core()
@@ -1122,9 +1055,8 @@ fn reopen_before_drain_keeps_occurrences() {
         std::fs::read(root.path().join("batch")).unwrap()
     );
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
-    let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget).unwrap();
+    let pinned = lookup(&store, &index, Occurrence::Events, &budget).unwrap();
     assert_eq!(all_rows(&pinned), 5);
 }
 
@@ -1154,22 +1086,9 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
         })
         .unwrap(),
     );
-    let head = store.finalized(None).unwrap().unwrap();
-    let history = Arc::new(
-        store
-            .history(
-                &head,
-                &[crate::import::Requested {
-                    entries: BTreeSet::from([index.clone()]),
-                    blocks: 31..=35,
-                }],
-                Some(&budget),
-            )
-            .unwrap(),
-    );
     let admitted = budget.remaining();
     decline.store(true, Ordering::Relaxed);
-    let error = lookup(&store, &history, &index, Occurrence::Events, &budget).unwrap_err();
+    let error = lookup(&store, &index, Occurrence::Events, &budget).unwrap_err();
     let StoreError::MemoryAdmission(cause) = error else {
         panic!("the lookup must preserve the reservation refusal: {error}");
     };
@@ -1181,7 +1100,7 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
 
     decline.store(false, Ordering::Relaxed);
     assert_eq!(budget.remaining(), admitted);
-    let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget).unwrap();
+    let pinned = lookup(&store, &index, Occurrence::Events, &budget).unwrap();
     let mut charge = budget.charge(0).unwrap();
     assert_eq!(prepare::tests::collect(&pinned, &[], 5, &mut charge).unwrap().len(), 5);
     let mut cursor = pinned.cursor_in(33..=34, &[], Direction::Forward, 2, &charge).unwrap();
@@ -1193,8 +1112,6 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), before);
     drop((charge, pinned));
-    assert_eq!(budget.remaining(), admitted);
-    drop(history);
     assert_eq!(budget.remaining(), budget.limit());
 }
 
@@ -1247,14 +1164,12 @@ fn genesis_open(directory: &Path, document: &[u8]) -> Arc<crate::Store> {
 
 /// The rows a Keys lookup of `index` at `block` returns.
 fn keys_at(store: &Arc<crate::Store>, index: &Entry, block: u32) -> usize {
-    let head = store.finalized(None).unwrap().unwrap();
-    let blocks = block..=block;
-    let requested = crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks };
-    let history = Arc::new(store.history(&head, &[requested], None).unwrap());
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let (pinned, refusal) = store
+    let (pinned, refusal) = view
         .prepare_lookup(
-            history,
+            &head,
             index.clone(),
             Occurrence::Keys,
             block..=block,

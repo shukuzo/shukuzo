@@ -212,7 +212,7 @@ pub(crate) fn footer<Fields: Encode>(fields: Fields) -> Vec<u8> {
 
 /// Reads the logical occurrences from one native row of a captured Index region.
 pub fn occurrences(
-    history: &crate::import::History,
+    view: &crate::ReadView,
     logical: &Entry,
     family: crate::import::Occurrence,
     blocks: RangeInclusive<u32>,
@@ -228,7 +228,7 @@ pub fn occurrences(
         crate::generation::Direction::Forward,
         &mut charge,
     )?;
-    while let Some(item) = cursor.next(history, logical, &mut names, &mut charge)? {
+    while let Some(item) = cursor.next(view.committed(), logical, &mut names, &mut charge)? {
         rows.push(item);
     }
     Ok(rows)

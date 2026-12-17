@@ -242,7 +242,9 @@ fn undeclared(versions: &[Version<'_>], removed: Option<&str>) -> Result<()> {
 /// The extrinsics a run's postings name, in the order its scan reads blocks.
 pub(crate) struct IndexedRows {
     index: usize,
-    bodies: Arc<Blocks>,
+    view: ReadView,
+    head: Finalized,
+    bodies: Option<Blocks>,
     cursor: lookup::GroupedCursor<u32>,
     counters: Option<Counters>,
     control: Option<Arc<StatementControl>>,
@@ -281,8 +283,16 @@ impl IndexedRows {
         let mut body_reads = shukuzo_store::file::Reads::default();
         for group in postings.chunk_by(|left, right| left.0 == right.0) {
             let block = group.first().expect("chunk_by yields nonempty chunks").0;
+            if self.bodies.as_ref().is_none_or(|bodies| !bodies.blocks().contains(&block)) {
+                self.bodies = Some(
+                    self.view
+                        .blocks(&self.head, block..=block, charge.budget())
+                        .map_err(error::external("indexed body"))?,
+                );
+            }
+            let bodies = self.bodies.as_ref().expect("body source opened for matched block");
             let metrics = self.control.as_ref().map(|_| &mut body_reads);
-            read_indexed_group(&self.bodies, block, group, metrics, &mut taken, &mut values)?;
+            read_indexed_group(bodies, block, group, metrics, &mut taken, &mut values)?;
         }
         if let Some(control) = &self.control {
             control.record_blocks(postings.iter().map(|posting| posting.0));
@@ -624,11 +634,15 @@ pub(crate) fn indexed_rows(
 ) -> Result<Source> {
     let Reading { context, scan: _, counters, batch_size: _ } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
+    let view = postings.view().clone();
+    let head = postings.head().clone();
     let cursor =
         postings.enter(blocks.clone(), Some(Entry::Extrinsics), member, control.clone())?;
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
-        bodies: cursor.history().blocks(),
+        view,
+        head,
+        bodies: None,
         cursor: cursor.grouped(),
         counters,
         control,

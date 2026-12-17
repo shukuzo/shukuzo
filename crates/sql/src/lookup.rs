@@ -1,6 +1,5 @@
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, ArrayRef};
@@ -9,9 +8,9 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::code::declared::{Held, Kind, Resolved};
+use shukuzo_store::code::declared::{Definition, Held, Kind};
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{self, Direction, History, Index, Occurrence};
+use shukuzo_store::import::{self, Direction, Index, Occurrence};
 use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::session::control::StatementControl;
@@ -78,8 +77,27 @@ impl Request {
 }
 
 impl Prepared {
+    pub(crate) fn view(&self) -> &ReadView {
+        &self.request.view
+    }
+
+    pub(crate) fn head(&self) -> &Finalized {
+        &self.request.head
+    }
+
     pub(crate) fn charge(&self) -> Result<Charge> {
         self.query.charge(0).map_err(memory)
+    }
+
+    pub(crate) fn step_span(&self, block: u32) -> Result<RangeInclusive<u32>> {
+        let remaining = self.remaining.as_ref().expect("the lookup has another block");
+        let Some((entry, _)) = &self.request.typed else { return Ok(remaining.clone()) };
+        let file = self
+            .request
+            .view
+            .index_span(entry, self.request.occurrence, block)
+            .map_err(error::external("lookup"))?;
+        Ok(crate::preparation::overlap(file, remaining).expect("the file holds the next block"))
     }
 
     pub(crate) fn block(&mut self) -> Result<Option<u32>> {
@@ -91,9 +109,9 @@ impl Prepared {
         &mut self,
         control: Option<Arc<StatementControl>>,
     ) -> Result<Option<PostingCursor>> {
-        let Some(block) = self.block()? else { return Ok(None) };
-        let (run, _) = self.request.view.selection(block).map_err(error::external("lookup"))?;
-        self.enter(run, None, None, control).map(Some)
+        let Some(_) = self.block()? else { return Ok(None) };
+        let remaining = self.remaining.clone().expect("the lookup has another block");
+        self.enter(remaining, None, None, control).map(Some)
     }
 
     pub(crate) fn skip(&mut self, run: RangeInclusive<u32>, source: Entry) -> Result<()> {
@@ -103,26 +121,28 @@ impl Prepared {
 
     pub(crate) fn enter(
         &mut self,
-        run: RangeInclusive<u32>,
+        mut run: RangeInclusive<u32>,
         source: Option<Entry>,
         member: Option<&[u8]>,
         control: Option<Arc<StatementControl>>,
     ) -> Result<PostingCursor> {
+        if self.request.typed.is_some()
+            && let Some(remaining) = &self.remaining
+        {
+            let at = history::first(remaining, self.direction);
+            let encoding = self.encoding_run(at)?;
+            run = crate::preparation::overlap(run, &encoding)
+                .expect("the encoding run meets this scan");
+        }
         let index = self.advance(run, source)?;
         let blocks = index.blocks();
         let mut scan = self.query.charge(size_of::<PostingCursor>()).map_err(memory)?;
         let first = *blocks.start();
         let request = &self.request;
         let prefix = match &request.typed {
-            Some((entry, value)) => encode(
-                &index.history(),
-                entry,
-                request.occurrence,
-                value,
-                request.view.store().chain().ss58_format(),
-                first,
-                &mut scan,
-            )?,
+            Some((_, value)) => {
+                encode(&index, value, request.view.store().chain().ss58_format(), first, &mut scan)?
+            }
             None => {
                 let member = member.expect("a direct lookup enters with its member");
                 scan.grow(member.encoded_size()).map_err(memory)?;
@@ -144,6 +164,25 @@ impl Prepared {
             scan,
             control,
         })
+    }
+
+    fn encoding_run(&self, block: u32) -> Result<RangeInclusive<u32>> {
+        match &self.request.typed {
+            Some((entry, _)) => {
+                let mut charge = self.charge()?;
+                self.request
+                    .view
+                    .lookup_encoding_run(
+                        &self.request.head,
+                        entry,
+                        self.request.occurrence,
+                        block,
+                        &mut charge,
+                    )
+                    .map_err(error::external("lookup"))
+            }
+            None => Ok(0..=self.request.head.header().number),
+        }
     }
 
     fn advance(&mut self, run: RangeInclusive<u32>, source: Option<Entry>) -> Result<Arc<Index>> {
@@ -183,51 +222,40 @@ impl Prepared {
             request.view.index_span(&entry, occurrence, at).map_err(error::external("lookup"))?;
         blocks = crate::preparation::overlap(file, &blocks).expect("the file holds the next block");
         let query = &self.query;
-        let history = Arc::new(
-            request
-                .view
-                .lookup_history(&request.head, &entry, occurrence, blocks.clone(), query)
-                .map_err(error::external("lookup"))?,
-        );
         if let Some(source) = source {
             let name = request.source_name();
-            let span = history::extent(&history, &source, blocks.clone(), direction)
+            let (span, refusal) = request
+                .view
+                .kept_extent(&request.head, &source, blocks, direction)
                 .map_err(error::external(name))?;
-            history
-                .require(&BTreeSet::from([source]), span.clone(), Some(query))
-                .map_err(error::external(name))?;
-            if let Some(rest) = history::after(&blocks, &span, direction) {
-                let block = history::first(&rest, direction);
-                self.refusal = Some(StoreError::MissingHistory { block });
+            if let Some(error) = refusal {
+                self.refusal = Some(error);
             }
             blocks = span;
         }
-        if occurrence == Occurrence::Keys
-            && direction == Direction::Reverse
-            && let Some(parent) = history.first()
-            && parent != 0
-            && blocks.contains(&parent)
-            && parent < *blocks.end()
-        {
-            self.refusal = Some(StoreError::MissingParentState { block: parent });
-            blocks = import::keys_after(parent)..=*blocks.end();
-        }
-        for (span, indexed) in history.lookup_runs(&entry, blocks.clone()) {
-            if !indexed {
-                if direction == Direction::Forward || span.end() == blocks.end() {
-                    return Err(unindexed(request, query, history::first(&span, direction))?);
+        if occurrence == Occurrence::Keys && direction == Direction::Reverse {
+            match request.view.first_history_point() {
+                Ok(parent) if parent != 0 && blocks.contains(&parent) && parent < *blocks.end() => {
+                    self.refusal = Some(StoreError::MissingParentState { block: parent });
+                    blocks = import::keys_after(parent)..=*blocks.end();
                 }
-                self.refusal = Some(StoreError::UnknownIndex { block: *span.end() });
-                blocks = *span.end() + 1..=*blocks.end();
+                Ok(_) | Err(StoreError::MissingHead) => {}
+                Err(error) => return Err(error::external("lookup")(error)),
             }
         }
-        let (index, refusal) = match request
-            .view
-            .store()
-            .prepare_lookup(history, entry, occurrence, blocks, direction, query)
-        {
+        let (index, refusal) = match request.view.prepare_lookup(
+            &request.head,
+            entry,
+            occurrence,
+            blocks,
+            direction,
+            query,
+        ) {
             Ok(prepared) => prepared,
             Err(StoreError::MissingParentState { block }) if occurrence == Occurrence::Keys => {
+                return Err(unindexed(request, query, block)?);
+            }
+            Err(StoreError::UnknownIndex { block }) if request.typed.is_some() => {
                 return Err(unindexed(request, query, block)?);
             }
             Err(error) => return Err(failure(error)),
@@ -262,17 +290,13 @@ pub(crate) struct PostingCursor {
     prefix: Vec<u8>,
     cursor: import::Candidates,
     counted: u64,
-    names: Option<(RangeInclusive<u32>, Resolved, Charge)>,
-    previous: Option<(Resolved, Charge)>,
+    names: Option<(RangeInclusive<u32>, Arc<Definition>, Charge)>,
+    previous: Option<(Arc<Definition>, Charge)>,
     scan: Charge,
     control: Option<Arc<StatementControl>>,
 }
 
 impl PostingCursor {
-    pub(crate) fn history(&self) -> Arc<History> {
-        self.index.history()
-    }
-
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.prefix
     }
@@ -290,18 +314,20 @@ impl PostingCursor {
         {
             let mut charge = self.scan.split(0);
             let (range, index) = self.index.source_names(block, &mut charge)?;
-            if range.contains(&first) {
-                self.names = Some((range, index, charge));
-            } else {
+            if previous {
                 self.previous = Some((index, charge));
+            } else {
+                self.names = Some((range, index, charge));
             }
         }
         let index = match &self.previous {
             Some((index, _)) if previous => index,
             _ => &self.names.as_ref().expect("the posting run is open").1,
         };
-        Ok(index
-            .domain()
+        let Definition::Index(domain) = index.as_ref() else {
+            unreachable!("an index name declares a domain");
+        };
+        Ok(domain
             .sources
             .iter()
             .find(|(name, _)| name.prefix.as_slice() == prefix)
@@ -410,18 +436,14 @@ fn invalid_source() -> DataFusionError {
 }
 
 fn encode(
-    history: &History,
-    entry: &Entry,
-    occurrence: Occurrence,
+    index: &Index,
     value: &ScalarValue,
     format: Option<sp_core::crypto::Ss58AddressFormat>,
     block: u32,
     charge: &mut Charge,
 ) -> Result<Vec<u8>> {
     let mut scratch = charge.split(0);
-    let encoding = history
-        .lookup_encoding(entry, occurrence, block, &mut scratch)
-        .map_err(error::external("lookup"))?;
+    let encoding = index.encoding(block, &mut scratch).map_err(error::external("lookup"))?;
     let typed = literal(value, encoding.field(), &mut scratch)
         .map_err(|error| error.context(format!("invalid lookup value at block {block}")))?;
     let ss58 = crate::ss58::format(format);

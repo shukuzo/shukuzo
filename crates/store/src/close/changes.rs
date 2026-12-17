@@ -29,22 +29,6 @@ fn push<T>(rows: &mut Vec<T>, row: T, charge: &mut Charge) -> Result<(), StoreEr
     Ok(())
 }
 
-pub(crate) fn slot<'map, T>(
-    map: &'map mut BTreeMap<Entry, Vec<T>>,
-    entry: &Entry,
-    charge: &mut Charge,
-) -> Result<&'map mut Vec<T>, StoreError> {
-    if !map.contains_key(entry) {
-        let tree = crate::availability::tree_bytes::<(Entry, Vec<T>)>(1)?;
-        let named = crate::availability::entry_bytes(entry)?;
-        let Some(bytes) = tree.checked_add(named) else { return Err(StoreError::SizeOverflow) };
-        charge.grow(bytes)?;
-        let _ = map.insert(entry.clone(), Vec::new());
-    }
-    // reason: the vacant branch inserts this entry before lookup.
-    Ok(map.get_mut(entry).expect("the schema entry was inserted"))
-}
-
 /// The schemas typing `blocks`: genesis by its own code, and each block by the code that executed
 /// it. Missing metadata is derived on the instance that executed the
 /// run's last block in `blocks`, under the `:heappages` that `heap_pages` reads at its parent.

@@ -361,6 +361,24 @@ impl Run {
             .map_err(|failure| run_error(*self.blocks.start(), *self.blocks.end(), failure))
     }
 
+    fn cursor(
+        &self,
+        prepared: &mut lookup::Prepared,
+        control: Option<Arc<StatementControl>>,
+    ) -> Result<Option<lookup::GroupedCursor<Witness>>> {
+        let blocks = self.blocks.clone();
+        let member = match &self.selected {
+            Selected::Absent => {
+                prepared.skip(blocks, self.source())?;
+                return Ok(None);
+            }
+            Selected::Arm(tags) => Some(tags.as_slice()),
+            Selected::All => None,
+        };
+        let cursor = prepared.enter(blocks, Some(self.source()), member, control)?;
+        Ok(Some(cursor.grouped()))
+    }
+
     fn new(blocks: RangeInclusive<u32>, outcomes: Outcomes) -> Self {
         let name = outcomes
             .events
@@ -1093,8 +1111,8 @@ impl EventsScan {
                     Direction::Forward => *scan.blocks.start(),
                     Direction::Reverse => *scan.blocks.end(),
                 };
-                let active = scan.indexed_run(first, &mut admit)?;
                 let mut prepared = indexed.prepare(scan.blocks.clone(), scan.direction, &pool)?;
+                let active = scan.indexed_run(first, &prepared, &mut admit)?;
                 let cursor = active.cursor(&mut prepared, control.clone())?;
                 let mut state = IndexedCursor {
                     prepared,
@@ -1102,6 +1120,7 @@ impl EventsScan {
                     queue: VecDeque::new(),
                     admit,
                     active,
+                    compiled: None,
                     done: false,
                 };
                 Ok(core::iter::from_fn(move || {
@@ -1111,14 +1130,80 @@ impl EventsScan {
         )
     }
 
-    fn indexed_run(&self, block: u32, admit: &mut Charge) -> Result<Compiled> {
-        let rule = if self.name.is_some() || self.input.typed.is_some() {
+    fn indexed_rule(&self) -> error::declared::Rule {
+        if self.name.is_some() || self.input.typed.is_some() {
             error::declared::Rule::Events
         } else {
             error::declared::Rule::Account
+        }
+    }
+
+    fn indexed_run(
+        &self,
+        block: u32,
+        prepared: &lookup::Prepared,
+        admit: &mut Charge,
+    ) -> Result<Run> {
+        let mut scratch = admit.split(0);
+        let mut run = self.input.enter(block, self.indexed_rule(), &mut scratch)?;
+        if let Some(name) = &self.name {
+            let storage = run.storage(&self.input.reader.view, &mut scratch)?;
+            let outer = storage.outer(OuterEnum::Event).map_err(at_block(block))?;
+            if !outer.has_pallets() {
+                return Err(run_error(
+                    *run.blocks.start(),
+                    *run.blocks.end(),
+                    StoreError::UnsupportedMetadata,
+                ));
+            }
+            run.selected = name.select(outer);
+        } else if self.input.typed.is_none()
+            && let Some((span, _)) =
+                self.input.reader.sources().find(|(range, _)| range.contains(&block))
+        {
+            let start = match self.input.first {
+                Some(boundary) => (*span.start()).max(boundary),
+                None => *span.start(),
+            };
+            let step = prepared.step_span(block)?;
+            if let Some(limit) = crate::preparation::overlap(start..=*span.end(), &step) {
+                run.blocks = self.extend_account_run(run.blocks, &limit, &mut scratch);
+            }
+        }
+        Ok(run)
+    }
+
+    fn extend_account_run(
+        &self,
+        mut blocks: RangeInclusive<u32>,
+        limit: &RangeInclusive<u32>,
+        scratch: &mut Charge,
+    ) -> RangeInclusive<u32> {
+        let mut cursor = match self.direction {
+            Direction::Forward => blocks.end().checked_add(1),
+            Direction::Reverse => blocks.start().checked_sub(1),
         };
-        let run = self.input.enter(block, rule, &mut admit.split(0))?;
-        self.compile(run, admit)
+        // Bound: each step advances by at least one block toward the end of `limit`.
+        while let Some(next) = cursor.filter(|next| limit.contains(next)) {
+            let Ok(more) = self.input.reader.enter(
+                next,
+                error::declared::Rule::Account,
+                &mut scratch.split(0),
+            ) else {
+                break;
+            };
+            blocks = match self.direction {
+                Direction::Forward => {
+                    cursor = more.blocks.end().checked_add(1);
+                    *blocks.start()..=(*more.blocks.end()).min(*limit.end())
+                }
+                Direction::Reverse => {
+                    cursor = more.blocks.start().checked_sub(1);
+                    (*more.blocks.start()).max(*limit.start())..=*blocks.end()
+                }
+            };
+        }
+        blocks
     }
 
     fn repeat(&self, block: u32, batch: &RecordBatch, admit: &mut Charge) -> Result<RecordBatch> {
@@ -1850,29 +1935,12 @@ struct IndexedCursor {
     cursor: Option<lookup::GroupedCursor<Witness>>,
     queue: VecDeque<IndexedItem>,
     admit: Charge,
-    active: Compiled,
+    active: Run,
+    compiled: Option<Compiled>,
     done: bool,
 }
 
 impl Compiled {
-    fn cursor(
-        &self,
-        prepared: &mut lookup::Prepared,
-        control: Option<Arc<StatementControl>>,
-    ) -> Result<Option<lookup::GroupedCursor<Witness>>> {
-        let blocks = self.run.blocks.clone();
-        let member = match &self.records.selected {
-            Selected::Absent => {
-                prepared.skip(blocks, self.run.source())?;
-                return Ok(None);
-            }
-            Selected::Arm(tags) => Some(tags.as_slice()),
-            Selected::All => None,
-        };
-        let cursor = prepared.enter(blocks, Some(self.run.source()), member, control)?;
-        Ok(Some(cursor.grouped()))
-    }
-
     fn single(
         &mut self,
         scan: &EventsScan,
@@ -1913,7 +1981,7 @@ fn refill_indexed_queue(
     let groups = if scan.limit.is_some() { 1 } else { INDEXED_PAIR_BATCH_LEN };
     // Bound: collects at most `INDEXED_PAIR_BATCH_LEN` groups of one run from the finite cursor.
     while pending.len() < groups {
-        let source = state.active.run.source();
+        let source = state.active.source();
         let Some(lookup::Group { block, rows }) =
             cursor.next_group(|row, prefix| witness(&source, row, prefix))?
         else {
@@ -1923,15 +1991,13 @@ fn refill_indexed_queue(
     }
     let Some(first) = pending.first() else { return Ok(()) };
     let current = &state.active;
-    let pairs: Vec<_> = pending
-        .iter()
-        .map(|group| (Some(current.run.name.prefix.as_slice()), group.block))
-        .collect();
+    let pairs: Vec<_> =
+        pending.iter().map(|group| (Some(current.name.prefix.as_slice()), group.block)).collect();
     let mut scratch = state.admit.split(0);
     let rows = history::as_of_pairs(
         &input.reader.view,
         &input.reader.head,
-        &current.run.source(),
+        &current.source(),
         &pairs,
         Provenance::Reported,
         &mut scratch,
@@ -1956,12 +2022,21 @@ fn next_indexed_batch(
             refill_indexed_queue(state, scan, control.map(AsRef::as_ref))?;
         }
         let Some(item) = state.queue.pop_front() else {
+            state.cursor = None;
             let Some(block) = state.prepared.block()? else { return Ok(None) };
-            state.active = scan.indexed_run(block, &mut state.admit)?;
+            state.active = scan.indexed_run(block, &state.prepared, &mut state.admit)?;
             state.cursor = state.active.cursor(&mut state.prepared, control.cloned())?;
             continue;
         };
-        if let Some(batch) = state.active.batch_from_row(&item, scan, &mut state.admit)? {
+        if state.compiled.as_ref().is_none_or(|compiled| !compiled.run.blocks.contains(&item.block))
+        {
+            state.compiled = None;
+            let run =
+                scan.input.enter(item.block, scan.indexed_rule(), &mut state.admit.split(0))?;
+            state.compiled = Some(scan.compile(run, &mut state.admit)?);
+        }
+        let compiled = state.compiled.as_mut().expect("compiled for matched block");
+        if let Some(batch) = compiled.batch_from_row(&item, scan, &mut state.admit)? {
             return Ok(Some(batch));
         }
     }

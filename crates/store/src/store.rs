@@ -1,7 +1,7 @@
 pub(crate) mod admission;
 mod block_times;
 mod catalogue;
-mod read_view;
+pub(crate) mod read_view;
 pub(crate) mod unsupported;
 pub use admission::Admission;
 pub use block_times::Clock;
@@ -4188,21 +4188,6 @@ impl Store {
             import::held(self, kind, from)?
         };
         Changes::open(held)
-    }
-
-    /// Pins the covered blocks of one occurrence from the first in scan order.
-    /// A gap at that first block refuses the read. A later gap ends the returned index
-    /// and supplies the refusal to raise if the read reaches it.
-    pub fn prepare_lookup(
-        self: &Arc<Self>,
-        history: Arc<import::History>,
-        entry: Entry,
-        occurrence: import::Occurrence,
-        blocks: RangeInclusive<u32>,
-        direction: import::Direction,
-        budget: &Arc<shukuzo_core::memory::Budget>,
-    ) -> Result<(import::Index, Option<StoreError>), StoreError> {
-        import::index::prepare::prepare(self, history, entry, occurrence, blocks, direction, budget)
     }
 
     /// Removes unpinned files outside pruning, committing each reference before unlinking, and

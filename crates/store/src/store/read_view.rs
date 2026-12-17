@@ -237,18 +237,7 @@ impl ReadView {
         &self,
         block: u32,
     ) -> Result<(RangeInclusive<u32>, crate::code::declared::Runtime), StoreError> {
-        let (head, _) = self.head().ok_or(StoreError::MissingHead)?;
-        let mut selected = None;
-        crate::code::declared::reader::visit(
-            &self.published.read,
-            &(block..=block),
-            head,
-            |blocks, runtime| {
-                selected = Some((blocks, runtime));
-                Ok(false)
-            },
-        )?;
-        selected.ok_or(StoreError::MissingHistory { block })
+        selected_runtime(&self.published, block)
     }
 
     /// Resolves the storage entry typing `block` and only its required outer declarations.
@@ -388,24 +377,109 @@ impl ReadView {
         inputs: &[import::Requested],
         query: Option<&Arc<Budget>>,
     ) -> Result<import::History, StoreError> {
-        import::history::capture(self, head, inputs, None, query)
+        import::history::capture(self, head, inputs, query)
     }
 
-    /// Pins a lookup's source and occurrence rows in the same publication.
-    pub fn lookup_history(
+    /// Pins the covered blocks of one occurrence from the first in scan order.
+    /// A gap at that first block refuses the read. A later gap ends the returned index
+    /// and supplies the refusal to raise if the read reaches it.
+    pub fn prepare_lookup(
+        &self,
+        head: &Finalized,
+        entry: Entry,
+        occurrence: import::Occurrence,
+        blocks: RangeInclusive<u32>,
+        direction: import::Direction,
+        budget: &Arc<Budget>,
+    ) -> Result<(import::Index, Option<StoreError>), StoreError> {
+        import::index::prepare::prepare(self, head, entry, occurrence, blocks, direction, budget)
+    }
+
+    /// The encoder of the run in force at `block`, with its predecessor on a key boundary.
+    pub fn lookup_encoding(
+        &self,
+        entry: &Entry,
+        occurrence: import::Occurrence,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<import::LookupEncoding, StoreError> {
+        import::index::prepare::lookup_encoding(&self.published, entry, occurrence, block, charge)
+    }
+
+    /// The maximal block range containing `block` through `head` over which `occurrence` of
+    /// `entry` shares one lookup encoding.
+    pub fn lookup_encoding_run(
         &self,
         head: &Finalized,
         entry: &Entry,
         occurrence: import::Occurrence,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<RangeInclusive<u32>, StoreError> {
+        import::index::prepare::encoding_run(
+            &self.published,
+            head,
+            entry,
+            occurrence,
+            block,
+            charge,
+        )
+    }
+
+    /// The contiguous kept prefix of `blocks` in `direction` for `entry`, plus any later gap's
+    /// refusal.
+    pub fn kept_extent(
+        &self,
+        head: &Finalized,
+        entry: &Entry,
         blocks: RangeInclusive<u32>,
-        query: &Arc<Budget>,
-    ) -> Result<import::History, StoreError> {
-        let region = match entry {
-            Entry::Index(_) => None,
-            Entry::Extrinsics | Entry::Main(_) | Entry::Child(_) => Some(occurrence.entry(entry)?),
+        direction: import::Direction,
+    ) -> Result<(RangeInclusive<u32>, Option<StoreError>), StoreError> {
+        availability::requested(&blocks, head)?;
+        let first = match direction {
+            import::Direction::Forward => *blocks.start(),
+            import::Direction::Reverse => *blocks.end(),
         };
-        let input = import::Requested { entries: BTreeSet::from([entry.clone()]), blocks };
-        import::history::capture(self, head, &[input], region.as_ref(), Some(query))
+        let span = if matches!(entry, Entry::Extrinsics) {
+            let facts = &self.published.published;
+            let floor =
+                facts.first_kept.max(facts.first_body(self.store.pruning(), self.pin_floor));
+            let allowed = (*blocks.start()).max(floor)..=*blocks.end();
+            if !allowed.contains(&first) || !self.holds_body_at(first, head.header().number)? {
+                return Err(StoreError::MissingHistory { block: first });
+            }
+            allowed
+        } else {
+            let states = self.published.published.states(head.header().number);
+            let origin = self.published.history_start(self.store.chain().blocks_per_file())?;
+            let mut found = None;
+            for part in availability::selection::held(
+                self.store.chain(),
+                &self.published.published,
+                states.as_slice(),
+                origin,
+                entry,
+                &blocks,
+                availability::Provenance::Applied,
+            ) {
+                let part = part?;
+                if part.blocks.contains(&first) {
+                    found = Some(part.blocks);
+                    break;
+                }
+            }
+            found.ok_or(StoreError::MissingHistory { block: first })?
+        };
+        let refusal = if span != blocks {
+            let block = match direction {
+                import::Direction::Forward => *span.end() + 1,
+                import::Direction::Reverse => *span.start() - 1,
+            };
+            Some(StoreError::MissingHistory { block })
+        } else {
+            None
+        };
+        Ok((span, refusal))
     }
 
     /// The index file or open tail containing `block`. A gap is checked at that block alone.
@@ -556,6 +630,43 @@ impl ReadView {
             admit,
         )
     }
+
+    fn holds_body_at(&self, block: u32, head: u32) -> Result<bool, StoreError> {
+        let catalogue = &self.published.published.catalogue;
+        let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Extrinsics));
+        if import::index::prepare::covered(catalogue, &changes, block).is_some() {
+            return Ok(true);
+        }
+        let snapshot =
+            crate::file::Kind::Storage(crate::file::Storage::Snapshot(Entry::Extrinsics));
+        if import::index::prepare::covered(catalogue, &snapshot, block).is_some() {
+            return Ok(true);
+        }
+        let rows = self.published.block_rows()?;
+        Ok(crate::block::rows_in(rows, block..=block, head)?
+            .next()
+            .transpose()?
+            .is_some_and(|(_, row)| row.value().body.is_some()))
+    }
+}
+
+pub(crate) fn selected_runtime(
+    published: &Committed,
+    block: u32,
+) -> Result<(RangeInclusive<u32>, crate::code::declared::Runtime), StoreError> {
+    let head =
+        published.published.finalized().map(|head| head.number()).ok_or(StoreError::MissingHead)?;
+    let mut selected = None;
+    crate::code::declared::reader::visit(
+        &published.read,
+        &(block..=block),
+        head,
+        |blocks, runtime| {
+            selected = Some((blocks, runtime));
+            Ok(false)
+        },
+    )?;
+    selected.ok_or(StoreError::MissingHistory { block })
 }
 
 pub(crate) fn retained_writes(published: &Committed, head: &Finalized) -> Vec<RangeInclusive<u32>> {

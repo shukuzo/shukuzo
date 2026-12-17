@@ -444,16 +444,12 @@ async fn layout<R: TypeInfo + Encode + 'static>(
     );
 
     let entry = Entry::Index(path(AccountId32::type_info()));
-    let head = store.finalized(None).unwrap().unwrap();
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let request = shukuzo_store::import::Requested {
-        entries: BTreeSet::from([entry.clone()]),
-        blocks: 4094..=4094,
-    };
-    let history = store.history(&head, &[request], Some(&budget)).unwrap();
-    let (prepared, refusal) = store
+    let (prepared, refusal) = view
         .prepare_lookup(
-            Arc::new(history),
+            &head,
             entry,
             Occurrence::Events,
             4094..=4094,
@@ -1017,11 +1013,11 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
                 )
                 .unwrap()
         };
+        let view = store.read_view();
         for blocks in prepared {
-            let history = Arc::new(capture(blocks.clone()));
-            let (_, refusal) = store
+            let (_, refusal) = view
                 .prepare_lookup(
-                    history,
+                    &head,
                     entry.clone(),
                     Occurrence::Keys,
                     blocks,
@@ -2349,6 +2345,175 @@ async fn below_the_floor_every_relation_refuses_missing_history() {
             crate::error::wording(&error).to_string(),
             format!("{expected}: no history is kept at block 4092"),
             "{sql}"
+        );
+    }
+}
+
+struct NarrowKey;
+struct WideKey;
+
+impl TypeInfo for NarrowKey {
+    type Identity = Self;
+    fn type_info() -> scale_info::Type {
+        scale_info::Type::builder()
+            .path(Path::new("Key", "example"))
+            .composite(scale_info::build::Fields::unnamed().field(|field| field.ty::<u32>()))
+    }
+}
+
+impl TypeInfo for WideKey {
+    type Identity = Self;
+    fn type_info() -> scale_info::Type {
+        scale_info::Type::builder()
+            .path(Path::new("Key", "example"))
+            .composite(scale_info::build::Fields::unnamed().field(|field| field.ty::<u64>()))
+    }
+}
+
+#[tokio::test]
+async fn prepared_keys_splits_across_encoding_change_boundary() {
+    let runtime = |key| {
+        let entries = ["First", "Second"]
+            .into_iter()
+            .map(|name| v15::StorageEntryMetadata {
+                name,
+                modifier: v15::StorageEntryModifier::Optional,
+                ty: v15::StorageEntryType::Map {
+                    hashers: vec![v15::StorageHasher::Identity],
+                    key,
+                    value: scale_info::meta_type::<u32>(),
+                },
+                default: Vec::new(),
+                docs: Vec::new(),
+            })
+            .collect();
+        let metadata =
+            bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), entries);
+        shukuzo_test_support::runtime::metadata_code(1, 1, metadata.into())
+    };
+    let old_code = runtime(scale_info::meta_type::<NarrowKey>());
+    let new_code = runtime(scale_info::meta_type::<WideKey>());
+    let first_state = BTreeMap::from([(well_known_keys::CODE.to_vec(), old_code)]);
+    let next_state = BTreeMap::from([(well_known_keys::CODE.to_vec(), new_code)]);
+    let states = vec![first_state, next_state.clone(), next_state.clone(), next_state];
+    let (_dir, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4092);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    store.close_all().unwrap();
+    let session = tests::session(&store, 64 << 20).await;
+    let (_, statement) = session.prepare("SELECT 1", Vec::new(), false).await.unwrap();
+    let entry = Entry::Index(Path { segments: vec!["example".into(), "Key".into()] });
+    let request = Arc::new(crate::lookup::Request::new(
+        &statement,
+        &entry,
+        Occurrence::Keys,
+        &datafusion::common::ScalarValue::UInt64(Some(7)),
+    ));
+    let pool = session.state().runtime_env().memory_pool.clone();
+    let mut prepared =
+        request.prepare(4093..=4095, shukuzo_store::import::Direction::Forward, &pool).unwrap();
+    let first = prepared.keys(None).unwrap().unwrap();
+    assert_eq!(first.prefix(), 7_u32.encode().encode().as_slice());
+    let boundary = prepared.keys(None).unwrap().unwrap();
+    let mut framed = vec![1_u8];
+    framed.extend_from_slice(&7_u64.encode());
+    assert_eq!(boundary.prefix(), framed.encode().as_slice());
+    let after = prepared.keys(None).unwrap().unwrap();
+    assert_eq!(after.prefix(), 7_u64.encode().encode().as_slice());
+    assert!(prepared.keys(None).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn account_events_refuses_ineligible_middle_runtime_across_single_index_file() {
+    let event_source =
+        frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let ok_code = events_code();
+    let mut entries = vec![v15::StorageEntryMetadata {
+        name: "Events",
+        modifier: v15::StorageEntryModifier::Default,
+        ty: v15::StorageEntryType::Plain(scale_info::meta_type::<Vec<AccountRecord>>()),
+        default: Vec::<AccountRecord>::new().encode(),
+        docs: Vec::new(),
+    }];
+    for name in ["First", "Second"] {
+        entries.push(v15::StorageEntryMetadata {
+            name,
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<AccountId32>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        });
+    }
+    let mut bad_metadata = v15::RuntimeMetadataV15::new(
+        vec![v15::PalletMetadata {
+            name: "Balances",
+            storage: Some(v15::PalletStorageMetadata { prefix: "System", entries }),
+            calls: None,
+            event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<Transfers>() }),
+            constants: Vec::new(),
+            error: None,
+            index: 9,
+            docs: Vec::new(),
+        }],
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            extra_ty: scale_info::meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        scale_info::meta_type::<()>(),
+        Vec::new(),
+        v15::OuterEnums {
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<RuntimeEvent>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    );
+    let mut duplicate = bad_metadata
+        .types
+        .types
+        .iter()
+        .find(|item| item.ty.path.ident().as_deref() == Some("AccountId32"))
+        .unwrap()
+        .clone();
+    duplicate.id = u32::try_from(bad_metadata.types.types.len()).unwrap();
+    bad_metadata.types.types.push(duplicate);
+    let bad_code = shukuzo_test_support::runtime::metadata_code(2, 1, bad_metadata.into());
+    let ok_state = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), ok_code),
+        (event_source.clone(), Vec::<AccountRecord>::new().encode()),
+    ]);
+    let bad_state = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), bad_code),
+        (event_source, Vec::<AccountRecord>::new().encode()),
+    ]);
+    let states = vec![ok_state.clone(), bad_state, ok_state.clone(), ok_state];
+    let (_dir, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4092);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    store.close_all().unwrap();
+    let session = tests::session(&store, 64 << 20).await;
+    let account = AccountId32::new([3; 32]).to_ss58check_with_version(42_u16.into());
+    for order in ["ASC", "DESC"] {
+        let sql = format!(
+            "SELECT block FROM events('{account}') WHERE block BETWEEN 4093 AND 4095 ORDER BY block {order}"
+        );
+        let (plan, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();
+        let error = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
+            .collect()
+            .await
+            .unwrap_err();
+        let report = shukuzo_core::error::report(&error);
+        assert!(
+            report.contains("4094"),
+            "expected refusal naming ineligible middle runtime at block 4094 ({order}), got: {report}"
         );
     }
 }

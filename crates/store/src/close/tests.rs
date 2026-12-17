@@ -2731,17 +2731,13 @@ fn keys_rows(
     index: &Entry,
     blocks: RangeInclusive<u32>,
 ) -> Vec<file::raw::Row> {
-    let finalized = store.finalized(None).unwrap().unwrap();
-    let requested = crate::import::Requested {
-        entries: BTreeSet::from([index.clone()]),
-        blocks: blocks.clone(),
-    };
-    let history = Arc::new(store.history(&finalized, &[requested], None).unwrap());
+    let view = store.read_view();
+    let finalized = view.finalized(None).unwrap().unwrap();
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let occurrence = crate::import::Occurrence::Keys;
-    let (prepared, refusal) = store
+    let (prepared, refusal) = view
         .prepare_lookup(
-            history,
+            &finalized,
             index.clone(),
             occurrence,
             blocks,
@@ -2937,20 +2933,11 @@ fn one_state_window_keeps_no_index_file_below_it() {
         assert!(reopened.core().facts().catalogue.contains_key(&key));
     }
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
-    let history = reopened
-        .history(
-            &head,
-            &[crate::import::Requested {
-                entries: BTreeSet::from([index.clone()]),
-                blocks: at..=at,
-            }],
-            Some(&budget),
-        )
-        .unwrap();
     let before = reopened.revision();
     let (prepared, refusal) = reopened
+        .read_view()
         .prepare_lookup(
-            Arc::new(history),
+            &head,
             index,
             occurrence,
             at..=at,

@@ -5,11 +5,15 @@ use std::sync::Arc;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 
+use crate::code::{self, declared};
 use crate::file::{self, Storage};
-use crate::import::index::Rows;
+use crate::finality::Finalized;
+use crate::import::Direction;
+use crate::import::index::domain::TypeDomain;
 use crate::import::index::identity::Occurrence;
-use crate::import::{Direction, History};
-use crate::{Store, StoreError, availability};
+use crate::import::index::{LookupEncoding, Rows};
+use crate::store::{Committed, Core};
+use crate::{ReadView, Store, StoreError, availability};
 
 // The single-row batch's Vec reserves four slots for this row type.
 const ROW_SLOTS: usize = 4;
@@ -17,10 +21,10 @@ const ROW_SLOTS: usize = 4;
 /// Complete canonical Index sources for one relation at one captured chain point: the files of
 /// the closed ranges and the open blocks' committed rows.
 pub struct Index {
-    history: Arc<History>,
+    core: Arc<Core>,
+    published: Arc<Committed>,
     entry: Entry,
     blocks: RangeInclusive<u32>,
-    catalogue: crate::store::Catalogue,
     coverage: Coverage,
     charge: Charge,
 }
@@ -75,8 +79,9 @@ impl CoverageCursor {
         let from = self.from?;
         let coverage = &index.coverage;
         let (piece, blocks) = if coverage.filed(from) {
-            let ((kind, _), kept) = covered(&index.catalogue, coverage.at(from), from)
-                .expect("preparation validated this immutable cover");
+            let ((kind, _), kept) =
+                covered(&index.published.published.catalogue, coverage.at(from), from)
+                    .expect("preparation validated this immutable cover");
             let range = kept.record().range.blocks();
             let first = (*range.start()).max(*self.blocks.start());
             let mut last = (*range.end()).min(*self.blocks.end());
@@ -106,11 +111,6 @@ impl fmt::Debug for Index {
 }
 
 impl Index {
-    /// The captured history the sources were read from.
-    pub fn history(&self) -> Arc<History> {
-        Arc::clone(&self.history)
-    }
-
     /// The blocks the index spans.
     pub fn blocks(&self) -> RangeInclusive<u32> {
         self.blocks.clone()
@@ -121,8 +121,13 @@ impl Index {
         &self,
         block: u32,
         charge: &mut Charge,
-    ) -> Result<(RangeInclusive<u32>, crate::code::declared::Resolved), StoreError> {
-        self.history.lookup_names(&self.entry, block, charge)
+    ) -> Result<(RangeInclusive<u32>, Arc<declared::Definition>), StoreError> {
+        index_definition(&self.published, &self.entry, block, charge)
+    }
+
+    /// The encoder of the run in force at `block`, with its predecessor on a key boundary.
+    pub fn encoding(&self, block: u32, charge: &mut Charge) -> Result<LookupEncoding, StoreError> {
+        lookup_encoding(&self.published, &self.entry, self.coverage.occurrence, block, charge)
     }
 
     /// Opens an owned cursor over one occurrence kind and covered interval, borrowing the index
@@ -346,7 +351,7 @@ impl Candidates {
             }
             Some(Piece::File { kind, kept, blocks }) => {
                 let previous = self.previous.take();
-                let pin = kept.held(&index.history.core().chain.genesis_hash(), kind).owned();
+                let pin = kept.held(&index.core.chain.genesis_hash(), kind).owned();
                 let finding = crate::pin::finding_bytes(kind, &kept.record().range)?;
                 let _finding_guard = index.workspace(admission, finding)?;
                 let domain = file::domain(kind, &kept.record().range);
@@ -416,7 +421,7 @@ impl Candidates {
             if let Some((cursor, _held)) = &mut self.items {
                 let mut output = index.workspace(admission, 0)?;
                 let decoded = cursor.next(
-                    &index.history,
+                    &index.published,
                     &index.entry,
                     &mut self.names,
                     &mut output.output,
@@ -456,22 +461,25 @@ impl Candidates {
 }
 
 pub(crate) fn prepare(
-    store: &Arc<Store>,
-    history: Arc<History>,
+    view: &ReadView,
+    head: &Finalized,
     entry: Entry,
     occurrence: Occurrence,
     mut blocks: RangeInclusive<u32>,
     direction: Direction,
     budget: &Arc<Budget>,
 ) -> Result<(Index, Option<StoreError>), StoreError> {
-    if !Arc::ptr_eq(history.core(), store.core()) || occurrence.path(&entry).is_err() {
+    if occurrence.path(&entry).is_err() {
         return Err(StoreError::InvalidSource);
     }
-    history.lookup_bounds(&entry, &blocks)?;
+    availability::requested(&blocks, head)?;
+    let published = view.committed();
+    published.published.kept_from(*blocks.start())?;
     let mut charge = budget
         .charge(availability::entry_bytes(&entry)? + size_of::<Index>() + 2 * size_of::<usize>())?;
-    let latest = history.sources();
-    let open = latest
+    let mut refusal =
+        lookup_typed(view, published, &entry, occurrence, &mut blocks, direction, budget)?;
+    let open = published
         .published
         .drained()
         .checked_add(1)
@@ -492,12 +500,18 @@ pub(crate) fn prepare(
         open,
         tail: Vec::new(),
     };
-    history.lookup_typed(store, &entry, occurrence, &blocks, Some(budget))?;
-    let stop = cover(latest, &mut coverage, &blocks, direction, &mut charge)?;
-    let refusal = if let Some((block, mut error)) = stop {
+    let stop = cover(published, &mut coverage, &blocks, direction, &mut charge)?;
+    if let Some((block, mut error)) = stop {
         if matches!(error, StoreError::MissingIndexRows { index: _, block: _ })
-            && let Err(cause) =
-                history.require_lookup_input(store, &entry, occurrence, block, budget)
+            && let Err(cause) = require_lookup_input(
+                view.store(),
+                published,
+                head,
+                &entry,
+                occurrence,
+                block,
+                budget,
+            )
         {
             error = cause;
         }
@@ -506,16 +520,521 @@ pub(crate) fn prepare(
             Direction::Reverse if block < *blocks.end() => block + 1..=*blocks.end(),
             Direction::Forward | Direction::Reverse => return Err(error),
         };
-        Some(error)
+        refusal = Some(error);
+    }
+    Ok((
+        Index {
+            core: Arc::clone(view.store().core()),
+            published: Arc::clone(published),
+            entry,
+            blocks,
+            coverage,
+            charge,
+        },
+        refusal,
+    ))
+}
+
+pub(crate) fn key_entries(domain: &declared::Domain) -> impl Iterator<Item = Entry> {
+    domain
+        .sources
+        .iter()
+        .map(|(name, _)| Entry::Main(shukuzo_core::merkle::Key::Prefix(name.prefix)))
+}
+
+fn with_point<
+    T,
+    F: FnOnce(&mut declared::reader::Point<'_>, &mut Charge) -> Result<T, StoreError>,
+>(
+    published: &Committed,
+    state: u32,
+    hash: &[u8; code::HASH_BYTES],
+    charge: &mut Charge,
+    read: F,
+) -> Result<T, StoreError> {
+    let table = published.read.open_table(declared::DECLARATIONS)?;
+    let prepared = published.read.open_table(crate::runtime::PREPARED)?;
+    let mut point =
+        declared::reader::Point::recorded(&table, &prepared, state, hash, charge.split(0))?;
+    read(&mut point, charge)
+}
+
+fn index_definition(
+    published: &Committed,
+    entry: &Entry,
+    block: u32,
+    charge: &mut Charge,
+) -> Result<(RangeInclusive<u32>, Arc<declared::Definition>), StoreError> {
+    let Entry::Index(path) = entry else { return Err(StoreError::InvalidSource) };
+    let (range, runtime) = crate::store::read_view::selected_runtime(published, block)?;
+    if !matches!(runtime, declared::Runtime::Read(_)) {
+        return Err(StoreError::MissingMetadata { block });
+    }
+    let table = published.read.open_table(declared::DECLARATIONS)?;
+    let state = code::state(*range.start()).0;
+    let rows = declared::reader::read(
+        &table,
+        declared::Kind::Index,
+        "",
+        &format!("{path}"),
+        &(state..=state),
+        charge,
+    )?;
+    match rows.last() {
+        Some((_, declared::Held::Typed { declared: Some((definition, _)), retained: _ })) => {
+            Ok((range, Arc::clone(definition)))
+        }
+        Some((_, declared::Held::Unread(reason))) => {
+            Err(StoreError::UnreadDeclaration(Box::new((**reason).clone())).index_sources(&range))
+        }
+        Some((
+            _,
+            declared::Held::Typed { declared: None, retained: _ } | declared::Held::Untyped(_),
+        ))
+        | None => Err(StoreError::MissingMetadata { block }),
+    }
+}
+
+pub(crate) fn lookup_items(
+    published: &Committed,
+    entry: &Entry,
+    block: u32,
+    mut charge: Charge,
+) -> Result<crate::import::index::items::Sources, StoreError> {
+    let (range, definition) = index_definition(published, entry, block, &mut charge)?;
+    let declared::Definition::Index(domain) = definition.as_ref() else {
+        unreachable!("an index row declares a domain");
+    };
+    let table = published.read.open_table(declared::DECLARATIONS)?;
+    let state = code::state(*range.start()).0;
+    let mut scratch = charge.split(0);
+    let source_rows = declared::reader::read(
+        &table,
+        declared::Kind::Sources,
+        "",
+        "",
+        &(state..=state),
+        &mut scratch,
+    )?;
+    let event = match source_rows.last() {
+        Some((_, declared::Held::Typed { declared: Some((sources, _)), retained: _ })) => {
+            let declared::Definition::Sources { event, signer: _ } = sources.as_ref() else {
+                unreachable!("a sources row declares the event entry and signer path");
+            };
+            event
+                .as_ref()
+                .map(|name| Entry::Main(shukuzo_core::merkle::Key::Prefix(name.prefix)))
+                .filter(|source| !key_entries(domain).any(|key| key == *source))
+        }
+        Some((
+            _,
+            declared::Held::Typed { declared: None, retained: _ }
+            | declared::Held::Untyped(_)
+            | declared::Held::Unread(_),
+        ))
+        | None => None,
+    };
+    let mut keys = Vec::new();
+    charge.reserve(&mut keys, domain.sources.len())?;
+    keys.extend(key_entries(domain));
+    keys.sort_unstable();
+    Ok(crate::import::index::items::Sources { blocks: range, keys, event, charge })
+}
+
+pub(crate) fn lookup_encoding(
+    published: &Committed,
+    entry: &Entry,
+    occurrence: Occurrence,
+    block: u32,
+    charge: &mut Charge,
+) -> Result<LookupEncoding, StoreError> {
+    let Entry::Index(path) = entry else { return Err(StoreError::InvalidSource) };
+    let mut scratch = charge.split(0);
+    let table = published.read.open_table(declared::DECLARATIONS)?;
+    let (state, _) = code::state(block);
+    let Some((run_state, declared::Runtime::Read(hash))) =
+        declared::selections(&table, 0..=state)?.next_back().transpose()?
+    else {
+        return Err(StoreError::MissingMetadata { block });
+    };
+    if occurrence == Occurrence::Signers {
+        let has = with_point(published, state, &hash, &mut scratch, |point, working| {
+            Ok(point.signer(working)?.is_some())
+        })?;
+        if !has {
+            return Err(StoreError::MissingMetadata { block });
+        }
+        return LookupEncoding::try_new(&TypeDomain::account(charge)?, None, charge);
+    }
+    let declared = with_point(published, state, &hash, &mut scratch, |point, working| {
+        let index = point.index(path, working)?.ok_or(StoreError::MissingMetadata { block })?;
+        if occurrence == Occurrence::Events && point.event_source()?.is_none() {
+            return Err(StoreError::UnsupportedMetadata);
+        }
+        Ok(index)
+    })?;
+    let current = TypeDomain::try_new(&declared, charge)?;
+    let predecessor = if occurrence == Occurrence::Keys
+        && block > 0
+        && run_state == state
+        && let Some(prev_state) = run_state.checked_sub(1)
+        && let Some((_, declared::Runtime::Read(prev_hash))) =
+            declared::selections(&table, 0..=prev_state)?.next_back().transpose()?
+    {
+        let older =
+            with_point(published, prev_state, &prev_hash, &mut scratch, |point, working| {
+                point.index(path, working)
+            })?;
+        match older {
+            Some(older) => TypeDomain::available(&older, charge)?,
+            None => None,
+        }
     } else {
         None
     };
-    let catalogue = latest.published.catalogue.clone();
-    Ok((Index { history, entry, blocks, catalogue, coverage, charge }, refusal))
+    LookupEncoding::try_new(&current, predecessor.as_ref(), charge)
+}
+
+pub(crate) fn span_in(
+    rows: &[(u32, declared::Held)],
+    index: usize,
+    bounds: &RangeInclusive<u32>,
+) -> Option<RangeInclusive<u32>> {
+    let state = rows.get(index)?.0;
+    let first = if state == 0 { 0 } else { state.saturating_add(1) };
+    let last = match rows.get(index + 1) {
+        Some((next, _)) => (*next).min(*bounds.end()),
+        None => *bounds.end(),
+    };
+    let start = first.max(*bounds.start());
+    if start <= last { Some(start..=last) } else { None }
+}
+
+fn source_present(held: &declared::Held, occurrence: Occurrence) -> bool {
+    let declared::Held::Typed { declared: Some((definition, _)), retained: _ } = held else {
+        return false;
+    };
+    let declared::Definition::Sources { event, signer } = definition.as_ref() else {
+        unreachable!("a sources row declares the event entry and signer path");
+    };
+    match occurrence {
+        Occurrence::Events => event.is_some(),
+        Occurrence::Signers => signer.is_some(),
+        Occurrence::Keys | Occurrence::Hashes | Occurrence::Calls | Occurrence::EventNames => true,
+    }
+}
+
+fn check_sources(
+    published: &Committed,
+    source_rows: &[(u32, declared::Held)],
+    span: &RangeInclusive<u32>,
+    occurrence: Occurrence,
+    direction: Direction,
+    unindexed: &mut Option<RangeInclusive<u32>>,
+    scratch: &mut Charge,
+) -> Result<(), StoreError> {
+    for (position, (_, held)) in source_rows.iter().enumerate() {
+        let Some(part) = span_in(source_rows, position, span) else { continue };
+        if source_present(held, occurrence) {
+            continue;
+        }
+        if occurrence == Occurrence::Events {
+            let (_, runtime) = crate::store::read_view::selected_runtime(published, *part.start())?;
+            let declared::Runtime::Read(hash) = runtime else {
+                return Err(StoreError::MissingMetadata { block: *part.start() });
+            };
+            with_point(published, code::state(*part.start()).0, &hash, scratch, |point, _| {
+                point.event_source().map(|_| ())
+            })
+            .map_err(|cause| cause.index_sources(&part))?;
+        }
+        if direction == Direction::Reverse || unindexed.is_none() {
+            *unindexed = Some(part);
+        }
+    }
+    Ok(())
+}
+
+fn find_unindexed(
+    published: &Committed,
+    index_rows: &[(u32, declared::Held)],
+    source_rows: &[(u32, declared::Held)],
+    bounds: [&RangeInclusive<u32>; 2],
+    occurrence: Occurrence,
+    direction: Direction,
+    scratch: &mut Charge,
+) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+    let [blocks, error_bounds] = bounds;
+    let mut unindexed: Option<RangeInclusive<u32>> = None;
+    for (position, (_, held)) in index_rows.iter().enumerate() {
+        if let declared::Held::Unread(reason) = held
+            && let Some(span) = span_in(index_rows, position, error_bounds)
+        {
+            return Err(
+                StoreError::UnreadDeclaration(Box::new((**reason).clone())).index_sources(&span)
+            );
+        }
+        let Some(span) = span_in(index_rows, position, blocks) else { continue };
+        match held {
+            declared::Held::Unread(_) => unreachable!("handled above"),
+            declared::Held::Typed { declared: None, retained: _ } | declared::Held::Untyped(_) => {
+                if direction == Direction::Reverse || unindexed.is_none() {
+                    unindexed = Some(span);
+                }
+            }
+            declared::Held::Typed { declared: Some(_), retained: _ } => {
+                check_sources(
+                    published,
+                    source_rows,
+                    &span,
+                    occurrence,
+                    direction,
+                    &mut unindexed,
+                    scratch,
+                )?;
+            }
+        }
+    }
+    Ok(unindexed)
+}
+
+fn lookup_typed(
+    view: &ReadView,
+    published: &Committed,
+    entry: &Entry,
+    occurrence: Occurrence,
+    blocks: &mut RangeInclusive<u32>,
+    direction: Direction,
+    budget: &Arc<Budget>,
+) -> Result<Option<StoreError>, StoreError> {
+    if occurrence == Occurrence::Hashes {
+        return Ok(None);
+    }
+    let (start, end) = (*blocks.start(), *blocks.end());
+    if occurrence == Occurrence::Keys && start != 0 {
+        let first = crate::store::metadata_row(published.metadata()?, crate::store::FIRST)?;
+        if first.map(crate::import::keys_after).is_none_or(|from| start < from) {
+            return Err(StoreError::MissingParentState { block: start });
+        }
+    }
+    let mut scratch = crate::import::charge(Some(budget), 0)?;
+    declared::reader::require(view.store().chain(), published, blocks, &mut scratch)?;
+    let Entry::Index(path) = entry else { return Ok(None) };
+    let table = published.read.open_table(declared::DECLARATIONS)?;
+    let member = format!("{path}");
+    let parent_start = if occurrence == Occurrence::Keys && start > 0 { start - 1 } else { start };
+    let states = code::state(parent_start).0..=code::state(end).0;
+    let index_rows =
+        declared::reader::read(&table, declared::Kind::Index, "", &member, &states, &mut scratch)?;
+    if occurrence == Occurrence::Keys
+        && start > 0
+        && !index_rows.first().is_some_and(|(_, held)| {
+            matches!(held, declared::Held::Typed { declared: Some(_), retained: _ })
+        })
+    {
+        declared::reader::require(
+            view.store().chain(),
+            published,
+            &(start - 1..=start - 1),
+            &mut scratch,
+        )?;
+    }
+    let source_rows = if matches!(occurrence, Occurrence::Events | Occurrence::Signers) {
+        declared::reader::read(&table, declared::Kind::Sources, "", "", &states, &mut scratch)?
+    } else {
+        Vec::new()
+    };
+    let error_bounds = parent_start..=end;
+    let Some(gap) = find_unindexed(
+        published,
+        &index_rows,
+        &source_rows,
+        [blocks, &error_bounds],
+        occurrence,
+        direction,
+        &mut scratch,
+    )?
+    else {
+        return Ok(None);
+    };
+    match direction {
+        Direction::Forward => Err(StoreError::UnknownIndex { block: *gap.start() }),
+        Direction::Reverse if *gap.end() == end => Err(StoreError::UnknownIndex { block: end }),
+        Direction::Reverse => {
+            *blocks = *gap.end() + 1..=end;
+            Ok(Some(StoreError::UnknownIndex { block: *gap.end() }))
+        }
+    }
+}
+
+fn same_row_encoding(
+    published: &Committed,
+    path: &scale_info::Path<scale_info::form::PortableForm>,
+    left: &(u32, declared::Held),
+    right: &(u32, declared::Held),
+    scratch: &mut Charge,
+) -> Result<bool, StoreError> {
+    let (
+        declared::Held::Typed { declared: Some((left_def, left_code)), retained: _ },
+        declared::Held::Typed { declared: Some((right_def, right_code)), retained: _ },
+    ) = (&left.1, &right.1)
+    else {
+        return Ok(false);
+    };
+    let (declared::Definition::Index(older), declared::Definition::Index(newer)) =
+        (left_def.as_ref(), right_def.as_ref())
+    else {
+        unreachable!("an index row declares a domain");
+    };
+    let left_refs = left_def.references();
+    let right_refs = right_def.references();
+    let left_outer = left_refs.calls || left_refs.events;
+    let right_outer = right_refs.calls || right_refs.events;
+    if !left_outer && !right_outer && older.candidates == newer.candidates {
+        return Ok(true);
+    }
+    let older_resolved = with_point(published, left.0, left_code, scratch, |point, working| {
+        point.index(path, working)
+    })?;
+    let newer_resolved = with_point(published, right.0, right_code, scratch, |point, working| {
+        point.index(path, working)
+    })?;
+    let (Some(older_resolved), Some(newer_resolved)) = (older_resolved, newer_resolved) else {
+        return Ok(false);
+    };
+    let older_domain = TypeDomain::available(&older_resolved, scratch)?;
+    let newer_domain = TypeDomain::available(&newer_resolved, scratch)?;
+    Ok(
+        matches!((older_domain, newer_domain), (Some(older_type), Some(newer_type)) if older_type.same_encoding(&newer_type)),
+    )
+}
+
+/// The maximal block range containing `block` through `head` over which `occurrence` of `entry`
+/// shares one lookup encoding (splitting a `Keys` encoding-changing upgrade into `{b}` and
+/// `b+1..`).
+pub(crate) fn encoding_run(
+    published: &Committed,
+    head: &Finalized,
+    entry: &Entry,
+    occurrence: Occurrence,
+    block: u32,
+    charge: &mut Charge,
+) -> Result<RangeInclusive<u32>, StoreError> {
+    let head_num = head.header().number;
+    let Entry::Index(path) = entry else { return Ok(0..=head_num) };
+    if occurrence == Occurrence::Signers {
+        return Ok(0..=head_num);
+    }
+    let table = published.read.open_table(declared::DECLARATIONS)?;
+    let mut scratch = charge.split(0);
+    let rows = declared::reader::read(
+        &table,
+        declared::Kind::Index,
+        "",
+        &format!("{path}"),
+        &(0..=code::state(head_num).0),
+        &mut scratch,
+    )?;
+    let bounds = 0..=head_num;
+    let at = rows.partition_point(|(state, _)| *state <= code::state(block).0).checked_sub(1);
+    let Some(at) = at else { return Ok(block..=block) };
+    let Some(current_span) = span_in(&rows, at, &bounds) else { return Ok(block..=block) };
+    let Some(current_row) = rows.get(at) else { return Ok(block..=block) };
+    if !matches!(current_row.1, declared::Held::Typed { declared: Some(_), retained: _ }) {
+        return Ok(current_span);
+    }
+    let mut lower = at;
+    // Bound: walks backward at most `at` rows in `rows`.
+    while let Some(before) = lower.checked_sub(1)
+        && let (Some(left), Some(right)) = (rows.get(before), rows.get(lower))
+        && same_row_encoding(published, path, left, right, &mut scratch)?
+    {
+        lower = before;
+    }
+    let mut start = *span_in(&rows, lower, &bounds).expect("lower lies in rows").start();
+    if occurrence == Occurrence::Keys
+        && let Some(before) = lower.checked_sub(1)
+        && let Some((_, declared::Held::Typed { declared: Some(_), retained: _ })) =
+            rows.get(before)
+    {
+        if block == start {
+            return Ok(start..=start);
+        }
+        start += 1;
+    }
+    let mut upper = at;
+    // Bound: walks forward at most `rows.len() - at` rows in `rows`.
+    while let (Some(left), Some(right)) = (rows.get(upper), rows.get(upper + 1))
+        && same_row_encoding(published, path, left, right, &mut scratch)?
+    {
+        upper += 1;
+    }
+    let end = *span_in(&rows, upper, &bounds).expect("upper lies in rows").end();
+    Ok(start..=end)
+}
+
+fn require_lookup_input(
+    store: &Store,
+    published: &Arc<Committed>,
+    head: &Finalized,
+    entry: &Entry,
+    occurrence: Occurrence,
+    block: u32,
+    budget: &Arc<Budget>,
+) -> Result<(), StoreError> {
+    let mut charge = crate::import::charge(Some(budget), 0)?;
+    if matches!(entry, Entry::Extrinsics) || occurrence == Occurrence::Signers {
+        if !availability::holds_body(store, &published.published, block)
+            || published.holding(block).body_start(store.chain().blocks_per_file())?.is_none()
+        {
+            return Err(StoreError::MissingHistory { block });
+        }
+        if matches!(entry, Entry::Extrinsics) {
+            return Ok(());
+        }
+        let (_, runtime) = crate::store::read_view::selected_runtime(published, block)?;
+        let declared::Runtime::Read(hash) = runtime else {
+            return Err(StoreError::MissingMetadata { block });
+        };
+        if !with_point(published, code::state(block).0, &hash, &mut charge, |point, working| {
+            Ok(point.signer(working)?.is_some())
+        })? {
+            return Err(crate::import::index::extract::at_input(
+                block,
+                crate::IndexInput::Signer(0),
+                StoreError::UnsupportedMetadata,
+            ));
+        }
+        return Ok(());
+    }
+    let sources;
+    let inputs = if matches!(entry, Entry::Main(_)) {
+        core::slice::from_ref(entry)
+    } else {
+        sources = lookup_items(published, entry, block, charge.split(0))?;
+        if occurrence == Occurrence::Events {
+            sources.event.as_slice()
+        } else {
+            sources.keys.as_slice()
+        }
+    };
+    let requested = availability::entries(inputs, &mut charge)?;
+    let states = published.published.states(head.header().number);
+    let origin = published.history_start(store.chain().blocks_per_file())?;
+    let rows = availability::selection::project(
+        store.core(),
+        published,
+        &(block..=block),
+        states.as_slice(),
+        &requested,
+        (head.header().number, origin),
+        Some(budget),
+    )?;
+    availability::require(&rows, &requested)
 }
 
 fn cover(
-    latest: &crate::store::Committed,
+    latest: &Committed,
     coverage: &mut Coverage,
     blocks: &RangeInclusive<u32>,
     direction: Direction,
@@ -562,7 +1081,7 @@ fn cover(
 }
 
 fn capture_open(
-    latest: &crate::store::Committed,
+    latest: &Committed,
     coverage: &mut Coverage,
     open: u32,
     end: u32,

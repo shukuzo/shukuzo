@@ -217,19 +217,9 @@ fn decoded_rows(
             Range::Snapshot(point) => point..=point,
             Range::Changes(range) | Range::Segment(range) => range,
         };
-        let head = store.finalized(None).unwrap().unwrap();
-        let history = store
-            .history(
-                &head,
-                &[shukuzo_store::import::Requested {
-                    entries: BTreeSet::from([index()]),
-                    blocks: blocks.clone(),
-                }],
-                None,
-            )
-            .unwrap();
+        let view = store.read_view();
         for row in native.into_iter().flat_map(|row| {
-            shukuzo_store::testing::occurrences(&history, &index(), occurrence, blocks.clone(), row)
+            shukuzo_store::testing::occurrences(&view, &index(), occurrence, blocks.clone(), row)
                 .unwrap()
         }) {
             let block = u64::from(row.block);
@@ -1642,20 +1632,11 @@ fn lookup_rows(
     blocks: RangeInclusive<u32>,
     prefix: &[u8],
 ) -> Vec<shukuzo_store::file::Row> {
-    let history = store
-        .history(
-            head,
-            &[shukuzo_store::import::Requested {
-                entries: BTreeSet::from([index()]),
-                blocks: blocks.clone(),
-            }],
-            None,
-        )
-        .unwrap();
     let budget = crate::budget();
     let (prepared, refusal) = store
+        .read_view()
         .prepare_lookup(
-            Arc::new(history),
+            head,
             index(),
             Occurrence::Keys,
             blocks,
@@ -1709,16 +1690,8 @@ fn prepare_kind(
     occurrence: Occurrence,
     blocks: RangeInclusive<u32>,
 ) -> Result<(), StoreError> {
-    let history = store.history(
+    let (_, refusal) = store.read_view().prepare_lookup(
         head,
-        &[shukuzo_store::import::Requested {
-            entries: BTreeSet::from([index()]),
-            blocks: blocks.clone(),
-        }],
-        None,
-    )?;
-    let (_, refusal) = store.prepare_lookup(
-        Arc::new(history),
         index(),
         occurrence,
         blocks,
@@ -1960,8 +1933,9 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
         );
         let expected = membership_changes(alice, bob, first + 2);
         let small = Arc::new(shukuzo_core::memory::Budget::try_new(1).unwrap());
-        let error = match store.prepare_lookup(
-            Arc::clone(&history),
+        let view = store.read_view();
+        let error = match view.prepare_lookup(
+            &head,
             index(),
             Occurrence::Keys,
             blocks.clone(),
@@ -1979,9 +1953,9 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
         let lookup = Arc::new(
             shukuzo_core::memory::Budget::try_new(shukuzo_store::import::BATCH_BYTES / 2).unwrap(),
         );
-        let (complete, refusal) = store
+        let (complete, refusal) = view
             .prepare_lookup(
-                Arc::clone(&history),
+                &head,
                 index(),
                 Occurrence::Keys,
                 blocks.clone(),
@@ -2005,7 +1979,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
             Err(ref error) if error.kind() == ErrorKind::Unavailable
         );
         assert_eq!(store.finalized(None).unwrap().unwrap(), head);
-        drop((history, store));
+        drop((view, history, store));
         let reopened = crate::code::open(directory.path(), &document, None);
         assert_eq!(lookup_rows(&reopened, &head, blocks.clone(), &[]), expected);
         assert_matches!(
@@ -2101,26 +2075,13 @@ fn overlapping_event_index_preparations_survive_reopen() {
         crate::code::advance_through(&store, &mut authority, &headers, &states);
         (directory, store, document)
     };
-    let capture = |store: &Arc<Store>| {
-        let head = store.finalized(None).unwrap().unwrap();
-        Arc::new(
-            store
-                .history(
-                    &head,
-                    &[shukuzo_store::import::Requested {
-                        entries: BTreeSet::from([index()]),
-                        blocks: 12..=15,
-                    }],
-                    None,
-                )
-                .unwrap(),
-        )
-    };
     let budget = crate::budget();
-    let prepare = |store: &Arc<Store>, captured, blocks| {
-        let (index, refusal) = store
+    let prepare = |store: &Arc<Store>, blocks| {
+        let view = store.read_view();
+        let head = view.finalized(None).unwrap().unwrap();
+        let (index, refusal) = view
             .prepare_lookup(
-                captured,
+                &head,
                 index(),
                 Occurrence::Events,
                 blocks,
@@ -2132,7 +2093,7 @@ fn overlapping_event_index_preparations_survive_reopen() {
         index
     };
     let read = |store: &Arc<Store>| {
-        let complete = prepare(store, capture(store), 12..=15);
+        let complete = prepare(store, 12..=15);
         let prefix = account.as_slice().encode();
         let mut charge = budget.charge(0).unwrap();
         lookup_candidates(&complete, 12..=15, &prefix, 32, &mut charge).0
@@ -2154,9 +2115,8 @@ fn overlapping_event_index_preparations_survive_reopen() {
             .collect::<Vec<_>>()
     };
     let (directory, store, document) = import();
-    let captured = capture(&store);
-    drop(prepare(&store, Arc::clone(&captured), 12..=14));
-    drop(prepare(&store, captured, 13..=15));
+    drop(prepare(&store, 12..=14));
+    drop(prepare(&store, 13..=15));
     let before = read(&store);
     drop(store);
     let store = crate::code::open(directory.path(), &document, None);

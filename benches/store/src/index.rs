@@ -3,7 +3,7 @@
 //! The account is the one the newest closed range of `places` rewrites most often.
 
 use core::ops::RangeInclusive;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
@@ -21,21 +21,10 @@ fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> us
         segments: ["sp_core", "crypto", "AccountId32"].map(str::to_owned).to_vec(),
     });
     let budget = Arc::new(Budget::try_new(256 << 20).unwrap());
-    let head = store.finalized(None).unwrap().unwrap();
-    let inputs = [shukuzo_store::import::Requested {
-        entries: BTreeSet::from([entry.clone()]),
-        blocks: blocks.clone(),
-    }];
-    let history = store.history(&head, &inputs, Some(&budget)).unwrap();
-    let (index, refusal) = store
-        .prepare_lookup(
-            Arc::new(history),
-            entry,
-            Occurrence::Keys,
-            blocks.clone(),
-            Direction::Forward,
-            &budget,
-        )
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
+    let (index, refusal) = view
+        .prepare_lookup(&head, entry, Occurrence::Keys, blocks.clone(), Direction::Forward, &budget)
         .unwrap();
     assert!(refusal.is_none(), "{refusal:?}");
     let admit = budget.charge(0).unwrap();

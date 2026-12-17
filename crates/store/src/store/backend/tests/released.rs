@@ -897,9 +897,11 @@ fn check_typed_lookup(
         history.lookup_metadata(store, outside..=outside),
         Err(crate::StoreError::MissingHistory { block }) if block == last + 1
     ));
-    let (prepared, refusal) = store
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
+    let (prepared, refusal) = view
         .prepare_lookup(
-            Arc::clone(history),
+            &head,
             index.clone(),
             Occurrence::Keys,
             blocks.clone(),

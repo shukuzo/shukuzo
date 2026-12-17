@@ -910,10 +910,6 @@ impl<'read> Point<'read> {
         Ok(entries)
     }
 
-    pub(crate) fn declares_signer(&self) -> bool {
-        self.outcomes.signer().is_some()
-    }
-
     pub(crate) fn event_source(&self) -> Result<Option<&StorageName>, StoreError> {
         let events = match &self.outcomes.events {
             Ok(events) => events,

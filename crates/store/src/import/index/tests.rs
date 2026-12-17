@@ -189,22 +189,16 @@ pub(crate) fn lookup_outcomes(
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let refusal = |error: StoreError| format!("{:?} {error:?}", error.kind());
     let mut outcomes = Vec::new();
+    let view = store.read_view();
     for (occurrence, blocks) in lookups {
-        let requested = crate::import::Requested {
-            entries: BTreeSet::from([index.clone()]),
-            blocks: blocks.clone(),
-        };
-        let prepared = store.history(head, &[requested], Some(&budget)).and_then(|history| {
-            let history = Arc::new(history);
-            store.prepare_lookup(
-                history,
-                index.clone(),
-                *occurrence,
-                blocks.clone(),
-                crate::import::Direction::Forward,
-                &budget,
-            )
-        });
+        let prepared = view.prepare_lookup(
+            head,
+            index.clone(),
+            *occurrence,
+            blocks.clone(),
+            crate::import::Direction::Forward,
+            &budget,
+        );
         let mut admission = Charge::default();
         let outcome = match prepared {
             Ok((prepared, None)) => {
@@ -1063,19 +1057,10 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
     let block = head.header().number;
     let index = Entry::Index(path(TrailingUnit::type_info()));
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let history = store
-        .history(
-            &head,
-            &[crate::import::Requested {
-                entries: BTreeSet::from([index.clone()]),
-                blocks: block..=block,
-            }],
-            Some(&budget),
-        )
-        .unwrap();
     let (prepared, refusal) = store
+        .read_view()
         .prepare_lookup(
-            Arc::new(history),
+            &head,
             index,
             Occurrence::Events,
             block..=block,

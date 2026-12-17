@@ -932,20 +932,11 @@ fn prepared_index(
     blocks: &core::ops::RangeInclusive<u32>,
 ) -> Vec<file::Row> {
     let head = store.finalized(None).unwrap().unwrap();
-    let captured = store
-        .history(
-            &head,
-            &[crate::import::Requested {
-                entries: BTreeSet::from([index.clone()]),
-                blocks: blocks.clone(),
-            }],
-            None,
-        )
-        .unwrap();
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 26).unwrap());
     let (prepared, refusal) = store
+        .read_view()
         .prepare_lookup(
-            Arc::new(captured),
+            &head,
             index.clone(),
             crate::import::Occurrence::Keys,
             blocks.clone(),

@@ -223,7 +223,7 @@ impl Cursor {
 
     pub(crate) fn next(
         &mut self,
-        history: &crate::import::History,
+        published: &crate::store::Committed,
         logical: &Entry,
         names: &mut Option<Sources>,
         charge: &mut shukuzo_core::memory::Charge,
@@ -261,7 +261,7 @@ impl Cursor {
                 continue;
             }
             let state = blocks::source_block(block, presence).ok_or(StoreError::MalformedRecord)?;
-            let source = source(history, logical, self.family, state, slot, names, charge)?;
+            let source = source(published, logical, self.family, state, slot, names, charge)?;
             let length = suffix.iter().map(|part| part.len()).sum::<usize>();
             let len = Compact(u32::try_from(length).ok().ok_or(StoreError::SizeOverflow)?);
             let size = self.row.key().len()
@@ -303,7 +303,7 @@ fn decode_key<'row>(
 }
 
 fn source<'names>(
-    history: &crate::import::History,
+    published: &crate::store::Committed,
     logical: &'names Entry,
     family: Occurrence,
     state: u32,
@@ -318,7 +318,8 @@ fn source<'names>(
         return Ok(&Entry::Extrinsics);
     }
     if names.as_ref().is_none_or(|current| !current.blocks.contains(&state)) {
-        *names = Some(history.lookup_items(
+        *names = Some(crate::import::index::prepare::lookup_items(
+            published,
             logical,
             state,
             crate::import::charge(charge.budget(), 0)?,

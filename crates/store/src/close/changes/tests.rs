@@ -34,8 +34,7 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     let selected = BTreeSet::from([index.clone()]);
     let capture = || -> Result<_, crate::StoreError> {
         let mut charge = crate::import::charge(Some(&budget), 0)?;
-        let mut indices = crate::close::changes::Indices::new();
-        let _ = crate::close::changes::slot(&mut indices, &index, &mut charge)?;
+        let mut indices = crate::close::changes::Indices::from([(index.clone(), Vec::new())]);
         for range in [1..=2, 3..=4] {
             crate::close::changes::record_run(
                 &(1..=4),

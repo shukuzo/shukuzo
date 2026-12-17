@@ -16,62 +16,30 @@ use crate::import::{Direction, Occurrence};
 use crate::store::tests::finalization;
 
 #[test]
-fn index_preparation_refuses_foreign_history_and_non_index_entries_without_writes() {
+fn index_preparation_refuses_non_index_entries_without_writes() {
     let chain = crate::store::tests::Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
-    let foreign_directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
-    let foreign = chain.open(foreign_directory.path(), None);
-    let head = store.finalized(None).unwrap().unwrap();
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
     let blocks = head.header().number..=head.header().number;
-    let index =
-        Entry::Index(scale_info::Path { segments: vec!["example".into(), "AccountId".into()] });
-    let history = Arc::new(
-        store
-            .history(
-                &head,
-                &[crate::import::Requested {
-                    entries: BTreeSet::from([index.clone()]),
-                    blocks: blocks.clone(),
-                }],
-                None,
-            )
-            .unwrap(),
-    );
-    let foreign_history = Arc::new(
-        foreign
-            .history(
-                &head,
-                &[crate::import::Requested {
-                    entries: BTreeSet::from([index.clone()]),
-                    blocks: blocks.clone(),
-                }],
-                None,
-            )
-            .unwrap(),
-    );
     let budget = Arc::new(Budget::try_new(1 << 20).unwrap());
-    let before = (finalization::snapshot(&store), finalization::snapshot(&foreign));
-    let published = (store.core().published.load_full(), foreign.core().published.load_full());
-    for (capture, entry) in
-        [(foreign_history, index.clone()), (Arc::clone(&history), Entry::Extrinsics)]
-    {
-        let error = store
-            .prepare_lookup(
-                capture,
-                entry,
-                Occurrence::Keys,
-                blocks.clone(),
-                Direction::Forward,
-                &budget,
-            )
-            .unwrap_err();
-        assert!(matches!(error, crate::StoreError::InvalidSource), "{error}");
-        assert_eq!((finalization::snapshot(&store), finalization::snapshot(&foreign)), before);
-        assert!(Arc::ptr_eq(&store.core().published.load_full(), &published.0));
-        assert!(Arc::ptr_eq(&foreign.core().published.load_full(), &published.1));
-        assert_eq!(budget.remaining(), budget.limit());
-    }
+    let before = finalization::snapshot(&store);
+    let published = store.core().published.load_full();
+    let error = view
+        .prepare_lookup(
+            &head,
+            Entry::Extrinsics,
+            Occurrence::Keys,
+            blocks,
+            Direction::Forward,
+            &budget,
+        )
+        .unwrap_err();
+    assert!(matches!(error, crate::StoreError::InvalidSource), "{error}");
+    assert_eq!(finalization::snapshot(&store), before);
+    assert!(Arc::ptr_eq(&store.core().published.load_full(), &published));
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 pub(crate) fn files(
@@ -115,7 +83,7 @@ fn account(number: u32) -> Vec<u8> {
 struct Captured {
     directory: shukuzo_test_utils::directory::Scratch,
     store: Arc<crate::Store>,
-    history: Arc<crate::import::History>,
+    head: crate::finality::Finalized,
     entry: Entry,
     blocks: core::ops::RangeInclusive<u32>,
     budget: Arc<Budget>,
@@ -167,19 +135,7 @@ fn captured(first: u32, count: u32, per_file: u32) -> Captured {
     let blocks = first..=first + count - 1;
     let entry = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let history = Arc::new(
-        store
-            .history(
-                &head,
-                &[crate::import::Requested {
-                    entries: BTreeSet::from([entry.clone()]),
-                    blocks: blocks.clone(),
-                }],
-                Some(&budget),
-            )
-            .unwrap(),
-    );
-    Captured { directory, store, history, entry, blocks, budget }
+    Captured { directory, store, head, entry, blocks, budget }
 }
 
 fn prepared(
@@ -191,9 +147,10 @@ fn prepared(
     crate::import::index::prepare::Index,
     Arc<Budget>,
 ) {
-    let Captured { directory, store, history, entry, blocks, budget } = captured(first, count, 32);
+    let Captured { directory, store, head, entry, blocks, budget } = captured(first, count, 32);
     let (index, refusal) = store
-        .prepare_lookup(history, entry, Occurrence::Keys, blocks, Direction::Forward, &budget)
+        .read_view()
+        .prepare_lookup(&head, entry, Occurrence::Keys, blocks, Direction::Forward, &budget)
         .unwrap();
     assert!(refusal.is_none(), "{refusal:?}");
     (directory, store, index, budget)
@@ -201,12 +158,13 @@ fn prepared(
 
 #[test]
 fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
-    let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
+    let Captured { directory: _directory, store, head, entry, blocks: _, budget } =
         captured(33, 256, 32);
+    let view = store.read_view();
     let descriptors = store.core().open_files.get();
-    let (closed, refusal) = store
+    let (closed, refusal) = view
         .prepare_lookup(
-            Arc::clone(&history),
+            &head,
             entry.clone(),
             Occurrence::Keys,
             33..=287,
@@ -218,12 +176,16 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let closed_hashes = files(&closed, 33..=287)
         .map(|(kind, range)| {
             let kind = crate::file::Kind::Storage(kind.clone());
-            crate::import::index::prepare::covered(&closed.catalogue, &kind, *range.start())
-                .unwrap()
-                .1
-                .record()
-                .file
-                .hash()
+            crate::import::index::prepare::covered(
+                &closed.published.published.catalogue,
+                &kind,
+                *range.start(),
+            )
+            .unwrap()
+            .1
+            .record()
+            .file
+            .hash()
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(closed_hashes.len(), 4);
@@ -233,9 +195,9 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let admit = Charge::default();
     // Four spans end at 63, 127, 255 and 287. Block 288 is still open.
     for (count, expected_files) in [(1, 1), (16, 1), (256, 4)] {
-        let (index, refusal) = store
+        let (index, refusal) = view
             .prepare_lookup(
-                Arc::clone(&history),
+                &head,
                 entry.clone(),
                 Occurrence::Keys,
                 33..=33 + count - 1,
@@ -273,7 +235,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
                 assert_eq!(row.payload(), [1, 0, 0, 0, 0]);
             }
         }
-        assert!(Arc::ptr_eq(&index.history, &history));
+        assert!(Arc::ptr_eq(&index.published, view.committed()));
     }
 }
 
@@ -343,9 +305,11 @@ fn prepared_prefix_rows_release_partial_reservations_on_external_refusal() {
         })
         .unwrap(),
     );
-    let (index, refusal) = store
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
+    let (index, refusal) = view
         .prepare_lookup(
-            Arc::clone(&captured.history),
+            &head,
             captured.entry.clone(),
             Occurrence::Keys,
             captured.blocks(),
@@ -395,10 +359,13 @@ fn prepared_prefix_rows_keep_their_selected_files_after_catalogue_removal() {
     let mut published = store.core().facts();
     for (kind, range) in files(&index, index.blocks.clone()) {
         let kind = crate::file::Kind::Storage(kind.clone());
-        let source =
-            crate::import::index::prepare::covered(&index.catalogue, &kind, *range.start())
-                .unwrap()
-                .1;
+        let source = crate::import::index::prepare::covered(
+            &index.published.published.catalogue,
+            &kind,
+            *range.start(),
+        )
+        .unwrap()
+        .1;
         let key = (kind, *source.record().range.blocks().start());
         let _ = write.open_table(crate::store::FILES).unwrap().remove(&key).unwrap();
         published.remove(&key);
@@ -428,16 +395,24 @@ fn native_prepared(
     blocks: core::ops::RangeInclusive<u32>,
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, crate::import::Index, Arc<Budget>)
 {
-    let Captured { directory, store, history, entry, blocks: span, budget } =
+    let Captured { directory, store, head, entry, blocks: span, budget } =
         captured(3, blocks.end().saturating_sub(2).max(4), 4096);
     let (mut index, refusal) = store
-        .prepare_lookup(history, entry, Occurrence::Keys, span, Direction::Forward, &budget)
+        .read_view()
+        .prepare_lookup(&head, entry, Occurrence::Keys, span, Direction::Forward, &budget)
         .unwrap();
     assert!(refusal.is_none(), "{refusal:?}");
     let physical = Occurrence::Keys.entry(&index.entry).unwrap();
     let file_kind = crate::file::Kind::Storage(crate::file::Storage::Changes(physical.clone()));
     let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
-    let sources = index.history.lookup_items(&index.entry, 3, Charge::default()).unwrap().keys;
+    let sources = crate::import::index::prepare::lookup_items(
+        &index.published,
+        &index.entry,
+        3,
+        Charge::default(),
+    )
+    .unwrap()
+    .keys;
     let slots = sources.iter().collect::<Vec<_>>();
     let last = rows.iter().map(|row| row.block).max().unwrap().max(5);
     let mut by_block = std::collections::BTreeMap::new();
@@ -474,8 +449,12 @@ fn native_prepared(
         let _files = store.core().files.read();
         crate::pin::Kept::try_new(store.core(), &(file_kind.clone(), 2), record).unwrap()
     };
-    index.catalogue = crate::store::Catalogue::new_sync();
-    index.catalogue.insert((file_kind, 2), kept);
+    let write = store.core().db.begin_write().unwrap();
+    let mut facts = store.core().facts();
+    facts.catalogue = crate::store::Catalogue::new_sync();
+    facts.catalogue.insert((file_kind, 2), kept);
+    store.commit_flushed(write, facts).unwrap();
+    index.published = store.core().published.load_full();
     index.coverage.open = None;
     index.coverage.tail = Vec::new();
     index.blocks = blocks;
@@ -619,9 +598,12 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     let (_directory, store, index, budget) = native_prepared(&[source], 2..=2);
     let (kind, _) = files(&index, index.blocks.clone()).next().unwrap();
     let kind = crate::file::Kind::Storage(kind.clone());
-    let (_, source) =
-        crate::import::index::prepare::covered(&index.catalogue, &kind, *index.blocks.start())
-            .unwrap();
+    let (_, source) = crate::import::index::prepare::covered(
+        &index.published.published.catalogue,
+        &kind,
+        *index.blocks.start(),
+    )
+    .unwrap();
     let pin = source.held(&store.chain().genesis_hash(), &kind);
     let (region, opening) = pin.region().unwrap();
     let workspace = pin.region_bytes(&region).unwrap();
@@ -647,7 +629,13 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     assert_eq!(budget.remaining(), allowance);
     drop(held);
     let remaining = budget.remaining();
-    let names = index.history.lookup_items(&index.entry, 2, budget.charge(0).unwrap()).unwrap();
+    let names = crate::import::index::prepare::lookup_items(
+        &index.published,
+        &index.entry,
+        2,
+        budget.charge(0).unwrap(),
+    )
+    .unwrap();
     let returned = key_bytes + crate::file::raw::PRESENCE_BYTES + size_of::<crate::file::Row>();
     let exact = allowance + 1 + (remaining - budget.remaining()) + returned;
     drop(names);
@@ -705,10 +693,11 @@ fn lookups_before_the_start_refuse_as_unavailable() {
 
 #[test]
 fn owned_cursor_steps_across_closed_and_open_pieces_and_releases_on_drop() {
-    let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
+    let Captured { directory: _directory, store, head, entry, blocks: _, budget } =
         captured(33, 256, 32);
     let (index, refusal) = store
-        .prepare_lookup(history, entry, Occurrence::Keys, 33..=288, Direction::Forward, &budget)
+        .read_view()
+        .prepare_lookup(&head, entry, Occurrence::Keys, 33..=288, Direction::Forward, &budget)
         .unwrap();
     assert!(refusal.is_none(), "{refusal:?}");
     let before = budget.remaining();
@@ -734,4 +723,245 @@ fn owned_cursor_steps_across_closed_and_open_pieces_and_releases_on_drop() {
     drop(cursor);
     assert_eq!(admit.bytes(), 0);
     assert_eq!(budget.remaining(), before);
+}
+
+struct NarrowKey;
+struct WideKey;
+
+impl scale_info::TypeInfo for NarrowKey {
+    type Identity = Self;
+    fn type_info() -> scale_info::Type {
+        scale_info::Type::builder()
+            .path(scale_info::Path::new("Key", "example"))
+            .composite(scale_info::build::Fields::unnamed().field(|field| field.ty::<u32>()))
+    }
+}
+
+impl scale_info::TypeInfo for WideKey {
+    type Identity = Self;
+    fn type_info() -> scale_info::Type {
+        scale_info::Type::builder()
+            .path(scale_info::Path::new("Key", "example"))
+            .composite(scale_info::build::Fields::unnamed().field(|field| field.ty::<u64>()))
+    }
+}
+
+#[test]
+fn encoding_run_splits_keys_at_encoding_change_boundary() {
+    let old_code = crate::import::tests::kept::runtime_for(
+        false,
+        &[
+            ("Written", scale_info::meta_type::<NarrowKey>()),
+            ("Second", scale_info::meta_type::<NarrowKey>()),
+        ],
+    );
+    let new_code = crate::import::tests::kept::runtime_for(
+        false,
+        &[
+            ("Written", scale_info::meta_type::<WideKey>()),
+            ("Second", scale_info::meta_type::<WideKey>()),
+        ],
+    );
+    let (_dir, store, _) = crate::import::tests::kept::history([
+        old_code,
+        new_code.clone(),
+        new_code.clone(),
+        new_code,
+    ]);
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
+    let entry = Entry::Index(scale_info::Path { segments: vec!["example".into(), "Key".into()] });
+    let mut charge = Charge::default();
+    let before =
+        view.lookup_encoding_run(&head, &entry, Occurrence::Keys, 4093, &mut charge).unwrap();
+    assert_eq!(*before.end(), 4093);
+    assert_eq!(
+        view.lookup_encoding_run(&head, &entry, Occurrence::Keys, 4094, &mut charge).unwrap(),
+        4094..=4094
+    );
+    assert_eq!(
+        view.lookup_encoding_run(&head, &entry, Occurrence::Keys, 4095, &mut charge).unwrap(),
+        4095..=4095
+    );
+    let value = arrow::array::UInt64Array::from(vec![7_u64]);
+    let boundary = view.lookup_encoding(&entry, Occurrence::Keys, 4094, &mut charge).unwrap();
+    let [older, newer] = boundary.prefixes(&value, 0, None, &mut charge).unwrap();
+    assert!(older.is_some() && newer.is_some(), "boundary block is side-framed");
+    let unframed = view.lookup_encoding(&entry, Occurrence::Keys, 4095, &mut charge).unwrap();
+    let [older, newer] = unframed.prefixes(&value, 0, None, &mut charge).unwrap();
+    assert!(older.is_none() && newer.is_some(), "post-boundary blocks are unframed");
+
+    // Same-encoding source changes coalesce into one encoding run.
+    let two = crate::import::tests::kept::runtime(false);
+    let three = crate::import::tests::kept::runtime_for(
+        false,
+        &[
+            ("Written", scale_info::meta_type::<AccountId32>()),
+            ("Second", scale_info::meta_type::<AccountId32>()),
+            ("Third", scale_info::meta_type::<AccountId32>()),
+        ],
+    );
+    let (_dir2, store2, _) =
+        crate::import::tests::kept::history([two, three.clone(), three.clone(), three]);
+    let view2 = store2.read_view();
+    let head2 = view2.finalized(None).unwrap().unwrap();
+    let account_entry = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
+    let run = view2
+        .lookup_encoding_run(&head2, &account_entry, Occurrence::Keys, 4093, &mut charge)
+        .unwrap();
+    assert!(run.contains(&4093) && run.contains(&4094) && run.contains(&4095), "{run:?}");
+}
+
+#[test]
+fn prepare_lookup_defers_unknown_index_gap_in_reverse() {
+    let without = crate::import::tests::kept::runtime_for(false, &[]);
+    let with = crate::import::tests::kept::runtime(false);
+    let (_dir, store, _) =
+        crate::import::tests::kept::history([without, with.clone(), with.clone(), with]);
+    store.close_all().unwrap();
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
+    let entry = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
+
+    let forward = view
+        .prepare_lookup(
+            &head,
+            entry.clone(),
+            Occurrence::Keys,
+            4093..=4095,
+            Direction::Forward,
+            &budget,
+        )
+        .unwrap_err();
+    assert!(matches!(forward, crate::StoreError::UnknownIndex { block: 4093 }), "{forward}");
+
+    let (reverse, refusal) = view
+        .prepare_lookup(
+            &head,
+            entry.clone(),
+            Occurrence::Keys,
+            4093..=4095,
+            Direction::Reverse,
+            &budget,
+        )
+        .unwrap();
+    assert_eq!(reverse.blocks(), 4094..=4095);
+    assert!(
+        matches!(refusal, Some(crate::StoreError::UnknownIndex { block: 4093 })),
+        "{refusal:?}"
+    );
+
+    let at_gap = view
+        .prepare_lookup(&head, entry, Occurrence::Keys, 4093..=4093, Direction::Reverse, &budget)
+        .unwrap_err();
+    assert!(matches!(at_gap, crate::StoreError::UnknownIndex { block: 4093 }), "{at_gap}");
+}
+
+#[test]
+fn suffix_store_refuses_below_floor_and_missing_parent_state() {
+    let code = crate::import::tests::kept::runtime(false);
+    let (_dir, store, _) =
+        crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
+    let entry = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
+
+    let at_first = view
+        .prepare_lookup(
+            &head,
+            entry.clone(),
+            Occurrence::Keys,
+            4092..=4095,
+            Direction::Forward,
+            &budget,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(at_first, crate::StoreError::MissingParentState { block: 4092 }),
+        "{at_first}"
+    );
+
+    let below = view
+        .prepare_lookup(&head, entry, Occurrence::Events, 4091..=4095, Direction::Forward, &budget)
+        .unwrap_err();
+    assert!(matches!(below, crate::StoreError::MissingHistory { block: 4091 }), "{below}");
+
+    let source =
+        Entry::Main(Entry::of(&storage::encode_storage_key_prefix("Kept", "Written")).into_owned());
+    let forward = view.kept_extent(&head, &source, 4090..=4095, Direction::Forward).unwrap_err();
+    assert!(matches!(forward, crate::StoreError::MissingHistory { block: 4090 }), "{forward}");
+    let (span, refusal) =
+        view.kept_extent(&head, &source, 4090..=4095, Direction::Reverse).unwrap();
+    assert_eq!(span, 4091..=4095);
+    assert!(
+        matches!(refusal, Some(crate::StoreError::MissingHistory { block: 4090 })),
+        "{refusal:?}"
+    );
+}
+
+#[test]
+fn open_tail_missing_index_rows_falls_back_to_source_check() {
+    let Captured { directory: _dir, store, head, entry, blocks: _, budget } = captured(33, 256, 32);
+    let physical = Occurrence::Keys.entry(&entry).unwrap();
+    let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(physical));
+    let key = (kind, 256);
+    crate::store::tests::forget(&store, &[key]);
+
+    let view = store.read_view();
+    let (forward, refusal) = view
+        .prepare_lookup(
+            &head,
+            entry.clone(),
+            Occurrence::Keys,
+            33..=288,
+            Direction::Forward,
+            &budget,
+        )
+        .unwrap();
+    assert_eq!(forward.blocks(), 33..=255);
+    assert!(
+        matches!(
+            refusal,
+            Some(crate::StoreError::MissingIndexRows { index: Occurrence::Keys, block: 256 })
+        ),
+        "{refusal:?}"
+    );
+
+    let (reverse, refusal) = view
+        .prepare_lookup(
+            &head,
+            entry.clone(),
+            Occurrence::Keys,
+            256..=288,
+            Direction::Reverse,
+            &budget,
+        )
+        .unwrap();
+    assert_eq!(reverse.blocks(), 288..=288);
+    assert!(
+        matches!(
+            refusal,
+            Some(crate::StoreError::MissingIndexRows { index: Occurrence::Keys, block: 287 })
+        ),
+        "{refusal:?}"
+    );
+
+    // When an underlying source file is also missing, require_lookup_input replaces MissingIndexRows.
+    let source =
+        Entry::Main(Entry::of(&storage::encode_storage_key_prefix("Kept", "Written")).into_owned());
+    let source_kind = crate::file::Kind::Storage(crate::file::Storage::Changes(source));
+    let source_key =
+        store.core().facts().catalogue.range(&source_kind, ..=256).next_back().unwrap().0.clone();
+    crate::store::tests::forget(&store, &[source_key]);
+    let view = store.read_view();
+    let (forward, refusal) = view
+        .prepare_lookup(&head, entry, Occurrence::Keys, 33..=288, Direction::Forward, &budget)
+        .unwrap();
+    assert_eq!(forward.blocks(), 33..=255);
+    assert!(
+        matches!(refusal, Some(crate::StoreError::MissingHistory { block: 256 })),
+        "{refusal:?}"
+    );
 }
