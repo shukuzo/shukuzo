@@ -73,6 +73,11 @@ impl ReadView {
         self.published.published.revision
     }
 
+    /// The lowest authenticated header in this publication.
+    pub fn lowest_number(&self) -> Option<u32> {
+        self.published.published.lowest
+    }
+
     /// The first point where this publication holds state.
     pub fn first_history_point(&self) -> Result<u32, StoreError> {
         store::metadata_row(self.published.metadata()?, store::FIRST)?
@@ -379,6 +384,32 @@ impl ReadView {
         };
         let input = import::Requested { entries: BTreeSet::from([entry.clone()]), blocks };
         import::history::capture(self, head, &[input], region.as_ref(), Some(query))
+    }
+
+    /// The index file or open tail containing `block`. A gap is checked at that block alone.
+    pub fn index_span(
+        &self,
+        entry: &Entry,
+        occurrence: import::Occurrence,
+        block: u32,
+    ) -> Result<RangeInclusive<u32>, StoreError> {
+        let published = &self.published.published;
+        let drained = published.drained();
+        if block > drained {
+            let (head, _) = self.head().ok_or(StoreError::MissingHead)?;
+            return Ok(drained + 1..=head);
+        }
+        let physical = occurrence.entry(entry)?;
+        let storage = if block == 0 && occurrence == import::Occurrence::Keys {
+            crate::file::Storage::Snapshot(physical)
+        } else {
+            crate::file::Storage::Changes(physical)
+        };
+        let kind = crate::file::Kind::Storage(storage);
+        Ok(match import::index::prepare::covered(&published.catalogue, &kind, block) {
+            Some((_, held)) => held.record().range.blocks(),
+            None => block..=block,
+        })
     }
 
     /// The connected intervals of writes in this publication.

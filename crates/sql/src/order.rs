@@ -1,4 +1,4 @@
-//! A block scan can reverse the blocks, never the positions within one block.
+//! A backward scan reverses every key of each ordering it provides.
 
 use std::sync::Arc;
 
@@ -44,20 +44,24 @@ pub(crate) fn pushdown<F: FnOnce(Direction, Arc<PlanProperties>) -> Arc<dyn Exec
     order: &[PhysicalSortExpr],
     read: F,
 ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-    let Some(current) = scan.properties().output_ordering() else {
+    let Some(first) = order.first() else { return Ok(SortOrderPushdownResult::Unsupported) };
+    let current = &scan.properties().eq_properties;
+    let orders = current.oeq_class();
+    let Some(leading) = orders.iter().find(|keys| keys.first().expr.eq(&first.expr)) else {
         return Ok(SortOrderPushdownResult::Unsupported);
     };
-    let Some(first) = order.first() else { return Ok(SortOrderPushdownResult::Unsupported) };
-    if !first.expr.eq(&current.first().expr) {
-        return Ok(SortOrderPushdownResult::Unsupported);
-    }
     let descending = first.options.descending;
-    if scan.fetch().is_some() && descending != current.first().options.descending {
+    let reverse = descending != leading.first().options.descending;
+    if reverse && scan.fetch().is_some() {
         return Ok(SortOrderPushdownResult::Unsupported);
     }
-    let keys = core::iter::once(first.clone()).chain(current.iter().skip(1).cloned());
-    let equivalence = EquivalenceProperties::new_with_orderings(scan.schema(), [keys]);
-    let exact = order.len() == 1 || equivalence.ordering_satisfy(order.iter().cloned())?;
+    let equivalence = if reverse {
+        let keys = orders.iter().map(|keys| keys.iter().map(PhysicalSortExpr::reverse));
+        EquivalenceProperties::new_with_orderings(scan.schema(), keys)
+    } else {
+        current.clone()
+    };
+    let exact = equivalence.ordering_satisfy(order.iter().cloned())?;
     let properties = scan.properties().as_ref().clone().with_eq_properties(equivalence);
     let direction = if descending { Direction::Reverse } else { Direction::Forward };
     let inner = read(direction, Arc::new(properties));

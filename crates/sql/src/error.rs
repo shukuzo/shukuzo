@@ -45,8 +45,6 @@ pub(crate) enum SqlError {
     PinBlock(Box<sc_client_api::blockchain::Error>),
     /// The store failed; the inner error says why.
     Read(StoreError),
-    /// A size does not fit its type.
-    SizeOverflow,
     /// The statement holds more bytes than a statement may.
     StatementTooLong {
         /// The statement's bytes.
@@ -95,7 +93,6 @@ impl SqlError {
             }
             Self::BlockNotKept(_) => ErrorKind::Unavailable,
             Self::ExpandedTooLarge
-            | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
             | Self::SubqueriesTooDeep
             | Self::TooManyTokens { tokens: _ } => ErrorKind::Exhausted,
@@ -148,7 +145,6 @@ impl fmt::Display for SqlError {
             },
             Self::PinBlock(_) => f.write_str("client refused to pin the block"),
             Self::Read(source) => fmt::Display::fmt(source, f),
-            Self::SizeOverflow => f.write_str("size overflows"),
             Self::StatementTooLong { bytes } => write!(
                 f,
                 "the statement is {bytes} bytes; a statement has at most {}. Pass long values as parameters.",
@@ -189,7 +185,6 @@ impl error::Error for SqlError {
             | Self::ExpandedTooLarge
             | Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
-            | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
             | Self::SubqueriesTooDeep
             | Self::TooManyTokens { tokens: _ }

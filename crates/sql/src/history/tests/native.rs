@@ -54,11 +54,10 @@ async fn reader_preserves_pool_and_logical_lease() {
     let source = history::HistoryTable {
         inputs: vec![history::Input {
             typed: None,
-            read: history::Read::File {
-                view: Arc::new(captured),
+            read: history::Read::Range {
+                source: history::Source::Captured(Arc::new(captured)),
                 kind: files.remove(0).0,
                 blocks: 4093..=4093,
-                allocation: None,
             },
         }],
         schema: Arc::clone(&schema),

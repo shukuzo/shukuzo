@@ -156,21 +156,6 @@ impl Reader {
         &self.head
     }
 
-    pub(crate) fn require_sources(
-        &self,
-        history: &History,
-        blocks: &RangeInclusive<u32>,
-        charge: &mut Charge,
-    ) -> Result<()> {
-        self.view.require_state_range(&self.head, blocks).map_err(error::external("events"))?;
-        for (source, name) in self.sources() {
-            if let Some(span) = crate::preparation::overlap(source, blocks) {
-                require(history, Entry::Main(Key::Prefix(name.prefix)), span, charge)?;
-            }
-        }
-        Ok(())
-    }
-
     fn sources(&self) -> impl Iterator<Item = (RangeInclusive<u32>, &StorageName)> {
         self.sources
             .typed(&self.blocks)
@@ -179,17 +164,6 @@ impl Reader {
 
     fn entries(&self) -> BTreeSet<Entry> {
         self.sources().map(|(_, name)| Entry::Main(Key::Prefix(name.prefix))).collect()
-    }
-
-    fn capture(&self, blocks: &RangeInclusive<u32>, charge: &mut Charge) -> Result<History> {
-        let request =
-            shukuzo_store::import::Requested { entries: self.entries(), blocks: blocks.clone() };
-        let history = self
-            .view
-            .history(&self.head, &[request], charge.budget())
-            .map_err(error::external("tables"))?;
-        self.require_sources(&history, blocks, charge)?;
-        Ok(history)
     }
 
     fn admit(&self) -> Result<Charge> {
@@ -866,16 +840,12 @@ impl TableProvider for EventsTable {
                 Arc::clone(selection.field());
             projected_schema = Arc::new(Schema::new(fields));
         }
-        let selected = narrow_event_blocks(
-            &self.input.reader.view,
-            self.blocks.clone(),
-            &projected_schema,
-            filters,
-        )?;
+        let selected = narrow_event_blocks(&self.input.reader.view, self.blocks.clone(), filters)?;
         if selected.is_empty() {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
-        let properties = Arc::new(crate::order::properties(&projected_schema, &["block", "event"]));
+        let order = crate::order::properties(&projected_schema, &["block", "event"]);
+        let properties = Arc::new(block::time::ordered(order, &self.input.reader.view, &selected)?);
         let name = match self.mode {
             ScanMode::Ordinary => calls::Name::parse(filters.iter()),
             ScanMode::Indexed(_) => None,
@@ -910,7 +880,6 @@ impl TableProvider for EventsTable {
 fn narrow_event_blocks(
     view: &ReadView,
     mut selected: RangeInclusive<u32>,
-    projection: &SchemaRef,
     filters: &[Expr],
 ) -> Result<RangeInclusive<u32>> {
     for filter in filters {
@@ -918,21 +887,14 @@ fn narrow_event_blocks(
             selected = bounded;
         }
     }
-    let has_time_filter = filters
-        .iter()
-        .any(|filter| filter.column_refs().iter().any(|column| column.name == "timestamp"));
-    if projection.fields().find("timestamp").is_some() || has_time_filter {
-        let clock = view.clock().map_err(error::external("timestamp"))?;
-        for filter in filters {
-            if let Some((times, _)) =
-                relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
-                && !selected.is_empty()
-            {
-                selected =
-                    block::time::narrowed(clock.as_ref(), selected, &times, filter, "block")?;
-            }
+    for filter in filters {
+        if let Some((times, _)) =
+            relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
+            && !selected.is_empty()
+        {
+            let clock = view.clock().map_err(error::external("timestamp"))?;
+            selected = block::time::narrowed(&clock, selected, &times, filter, "block")?;
         }
-        block::time::require(clock.as_ref(), &selected, "block")?;
     }
     Ok(selected)
 }
@@ -1087,13 +1049,7 @@ impl EventsScan {
                     Direction::Reverse => *scan.blocks.end(),
                 };
                 let active = scan.indexed_run(first, &mut admit)?;
-                let mut prepared = indexed.prepare(
-                    scan.blocks.clone(),
-                    scan.direction,
-                    scan.limit,
-                    &pool,
-                    Some(&scan.input.reader),
-                )?;
+                let mut prepared = indexed.prepare(scan.blocks.clone(), scan.direction, &pool)?;
                 let cursor = active.cursor(&mut prepared, control.clone())?;
                 let mut state = IndexedCursor {
                     prepared,
@@ -1212,11 +1168,6 @@ fn poll_indexed_batch(
     Some(Ok(batch))
 }
 
-enum Repeated {
-    Decoded(RecordBatch),
-    Stored { bytes: Vec<u8>, hold: Charge },
-}
-
 /// One run of consecutive blocks sharing the same stored `System.Events` value.
 struct ValueSpan {
     span: RangeInclusive<u32>,
@@ -1226,7 +1177,9 @@ struct ValueSpan {
 
 /// One stored value covers the remaining blocks of the span.
 struct PendingRepeat {
-    value: Repeated,
+    bytes: Vec<u8>,
+    hold: Charge,
+    decoded: Option<RecordBatch>,
     blocks: RangeInclusive<u32>,
 }
 
@@ -1250,7 +1203,6 @@ struct EventsStream {
     batch_rows: NonZeroUsize,
     admit: Charge,
     remaining: Option<RangeInclusive<u32>>,
-    captured: Option<Arc<History>>,
     compiled: Option<Compiled>,
     active_run: Option<ActiveRun>,
     singles: Vec<(u32, Vec<u8>)>,
@@ -1281,7 +1233,6 @@ impl EventsStream {
             batch_rows,
             admit,
             remaining,
-            captured: None,
             compiled: None,
             active_run: None,
             singles: Vec::new(),
@@ -1319,7 +1270,7 @@ impl EventsStream {
     fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
         // Bound: each pass emits one pending batch/repeat or advances across finite runs and writes.
         loop {
-            if self.repeat.is_some() {
+            if self.repeat.as_ref().is_some_and(|repeat| !repeat.blocks.is_empty()) {
                 if let Some(batch) = self.emit_repeat()? {
                     return Ok(Some(batch));
                 }
@@ -1346,11 +1297,9 @@ impl EventsStream {
             }
             let batch = self.flush_singles()?;
             self.active_run = None;
-            let current = self.compiled.as_ref().expect("the run is bound");
-            if self.remaining.as_ref().is_none_or(|range| {
-                crate::preparation::overlap(current.run.blocks.clone(), range).is_none()
-            }) {
+            if !self.continues_run() {
                 self.compiled = None;
+                self.repeat = None;
             }
             if batch.is_some() {
                 return Ok(batch);
@@ -1358,10 +1307,17 @@ impl EventsStream {
         }
     }
 
+    fn continues_run(&self) -> bool {
+        let current = self.compiled.as_ref().expect("the run is bound");
+        self.remaining.as_ref().is_some_and(|range| {
+            current.run.blocks.contains(&history::first(range, self.scan.direction))
+        })
+    }
+
     fn singles_ready(&self) -> bool {
-        !self.singles.is_empty()
-            && (self.singles_bytes >= table::BATCH_BYTES
-                || self.singles_events >= self.batch_rows.get())
+        let full = self.singles_bytes >= table::BATCH_BYTES
+            || self.singles_events >= self.batch_rows.get();
+        !self.singles.is_empty() && (self.scan.limit.is_some() || full)
     }
 
     fn emit_repeat(&mut self) -> Result<Option<RecordBatch>> {
@@ -1370,44 +1326,47 @@ impl EventsStream {
             Direction::Forward => repeat.blocks.next(),
             Direction::Reverse => repeat.blocks.next_back(),
         };
-        let Some(block) = block else {
-            self.repeat = None;
-            return Ok(None);
-        };
-        match &mut repeat.value {
-            Repeated::Decoded(batch) => {
-                if let Some(left) = self.scan.limit
-                    && left < batch.num_rows()
-                {
-                    *batch = batch.slice(0, left);
-                }
-                self.scan.repeat(block, batch, &mut self.admit).map(Some)
+        let block = block.expect("the span has a block to emit");
+        if let Some(batch) = &mut repeat.decoded {
+            if let Some(left) = self.scan.limit
+                && left < batch.num_rows()
+            {
+                *batch = batch.slice(0, left);
             }
-            Repeated::Stored { bytes, hold } => {
-                let compiled = self.compiled.as_mut().expect("the pending span has an active run");
-                let batch = compiled.single(&self.scan, block, bytes, hold)?;
-                // Only a predicate can distinguish blocks covered by the same value.
-                if self.scan.predicate.is_none() {
-                    if let Some(decoded) = &batch {
-                        repeat.value = Repeated::Decoded(decoded.clone());
-                    } else {
-                        self.repeat = None;
-                    }
-                }
-                Ok(batch)
+            return self.scan.repeat(block, batch, &mut self.admit).map(Some);
+        }
+        let compiled = self.compiled.as_mut().expect("the pending span has an active run");
+        let batch = compiled.single(&self.scan, block, &repeat.bytes, &mut repeat.hold)?;
+        // Only a predicate can distinguish blocks covered by the same value.
+        if self.scan.predicate.is_none() {
+            if let Some(decoded) = &batch {
+                repeat.decoded = Some(decoded.clone());
+            } else {
+                self.repeat = None;
             }
         }
+        Ok(batch)
     }
 
     fn consume_value_span(&mut self, value_span: ValueSpan) -> Result<Option<RecordBatch>> {
         let ValueSpan { span, value, hold } = value_span;
+        let previous = self.repeat.take();
         let Some(bytes) = value else {
             drop(hold);
             return Ok(None);
         };
         let first = *span.start();
         let last = *span.end();
-        if first == last {
+        // The same write can still be in force when the next file starts.
+        if let Some(mut repeat) = previous
+            && repeat.bytes == bytes
+        {
+            repeat.blocks = span;
+            self.repeat = Some(repeat);
+            return Ok(None);
+        }
+        let file = self.active_run.as_ref().expect("the span belongs to the current file");
+        if first == last && !(file.finished && self.continues_run()) {
             let count = peek_event_count(first, &bytes)?;
             drop(hold);
             self.singles_charge.grow(size_of::<(u32, Vec<u8>)>() + bytes.len()).map_err(memory)?;
@@ -1418,7 +1377,7 @@ impl EventsStream {
             return Ok(None);
         }
         let flushed = self.flush_singles()?;
-        self.repeat = Some(PendingRepeat { value: Repeated::Stored { bytes, hold }, blocks: span });
+        self.repeat = Some(PendingRepeat { bytes, hold, decoded: None, blocks: span });
         Ok(flushed)
     }
 
@@ -1439,7 +1398,7 @@ impl EventsStream {
                 Some(bytes),
                 None,
                 &mut self.admit,
-                |records, _| rows.append(records),
+                |records, _| rows.append(records, self.scan.direction),
             )?;
         }
         let batch = compiled.decoding.batch(&self.scan, rows, &mut self.admit)?;
@@ -1449,7 +1408,7 @@ impl EventsStream {
     }
 
     fn next_value_span(&mut self) -> Result<Option<ValueSpan>> {
-        let writes = KEY_WRITE_BATCH_LEN.min(self.scan.limit.unwrap_or(KEY_WRITE_BATCH_LEN));
+        let writes = if self.scan.limit.is_some() { 1 } else { KEY_WRITE_BATCH_LEN };
         let write_bound = NonZeroUsize::new(writes).expect("the scan still needs rows");
         // Bound: each pass consumes one write or reaches the end of this run.
         loop {
@@ -1537,49 +1496,30 @@ impl EventsStream {
         Ok(None)
     }
 
-    fn enter(&mut self, range: &RangeInclusive<u32>) -> Result<Compiled> {
-        let block = match self.scan.direction {
-            Direction::Forward => *range.start(),
-            Direction::Reverse => *range.end(),
-        };
-        let mut scratch = self.admit.split(0);
-        let run = self.scan.input.enter(block, error::declared::Rule::Events, &mut scratch)?;
-        self.scan.compile(run, &mut self.admit)
-    }
-
     fn open_run(&mut self) -> Result<ActiveRun> {
         let range = self.remaining.take().expect("the scan has another block");
+        let block = history::first(&range, self.scan.direction);
         if self.compiled.is_none() {
-            self.compiled = Some(self.enter(&range)?);
+            let mut scratch = self.admit.split(0);
+            let run = self.scan.input.enter(block, error::declared::Rule::Events, &mut scratch)?;
+            self.compiled = Some(self.scan.compile(run, &mut self.admit)?);
         }
         let reader = &self.scan.input.reader;
-        if self.scan.limit.is_none() && self.captured.is_none() {
-            let history = reader.capture(&self.scan.blocks, &mut self.admit)?;
-            self.captured = Some(Arc::new(history));
-        }
         let current = self.compiled.as_ref().expect("the run is bound");
         let entry = current.run.source();
         let blocks = crate::preparation::overlap(current.run.blocks.clone(), &range)
             .expect("the run meets this scan");
-        let (captured, span) = match &self.captured {
-            Some(history) => (Arc::clone(history), blocks),
-            None => {
-                let (history, span) = history::capture(
-                    &reader.view,
-                    &reader.head,
-                    &entry,
-                    &blocks,
-                    Some(self.scan.direction),
-                    self.admit.budget(),
-                )?;
-                reader
-                    .view
-                    .require_state_range(&reader.head, &span)
-                    .map_err(error::external("events"))?;
-                require(&history, entry.clone(), span.clone(), &mut self.admit)?;
-                (Arc::new(history), span)
-            }
-        };
+        let (captured, span) = history::capture(
+            &reader.view,
+            &reader.head,
+            &entry,
+            &blocks,
+            self.scan.direction,
+            self.admit.budget(),
+            "events",
+        )?;
+        reader.view.require_state_range(&reader.head, &span).map_err(error::external("events"))?;
+        require(&captured, entry.clone(), span.clone(), &mut self.admit)?;
         self.remaining = history::after(&range, &span, self.scan.direction);
         let first = *span.start();
         let last = *span.end();
@@ -1587,7 +1527,7 @@ impl EventsStream {
         let writes = history::key_writes(
             &reader.view,
             &reader.head,
-            captured,
+            Arc::new(captured),
             history::KeyWriteSpec {
                 entry,
                 key: &current.run.name.prefix,
@@ -1686,11 +1626,16 @@ impl<'input> Candidates<'input> {
         Self { rows: Vec::new(), charge: admit.split(0) }
     }
 
-    fn append(&mut self, records: Records<'input>) -> Result<()> {
+    fn append(&mut self, records: Records<'input>, direction: Direction) -> Result<()> {
+        let start = self.rows.len();
         let block = records.block;
         records.walk(|record| {
             keep(&mut self.rows, (block, record), &mut self.charge).map_err(at_block(block))
-        })
+        })?;
+        if direction == Direction::Reverse {
+            self.rows.get_mut(start..).expect("the appended block is the suffix").reverse();
+        }
+        Ok(())
     }
 }
 
@@ -1702,7 +1647,7 @@ impl Decoding {
         window: &mut Charge,
     ) -> Result<Option<RecordBatch>> {
         let mut rows = Candidates::new(window);
-        rows.append(records)?;
+        rows.append(records, scan.direction)?;
         self.batch(scan, rows, window)
     }
 
@@ -1914,7 +1859,7 @@ fn refill_indexed_queue(
     let Some(cursor) = &mut state.cursor else { return Ok(()) };
     let input = &scan.input;
     let mut pending: Vec<PendingGroup> = Vec::new();
-    let groups = scan.limit.unwrap_or(INDEXED_PAIR_BATCH_LEN).min(INDEXED_PAIR_BATCH_LEN);
+    let groups = if scan.limit.is_some() { 1 } else { INDEXED_PAIR_BATCH_LEN };
     // Bound: collects at most `INDEXED_PAIR_BATCH_LEN` groups of one run from the finite cursor.
     while pending.len() < groups {
         let source = state.active.run.source();

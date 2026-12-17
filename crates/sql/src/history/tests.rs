@@ -210,20 +210,20 @@ fn prepared(
     )
 }
 
-/// A statement capturing `entries` through the session head, so a provider called directly
-/// reads what a planned statement would.
-fn statement<Entries: IntoIterator<Item = Entry>>(
-    session: &Session,
-    entries: Entries,
-) -> crate::tables::Statement {
-    crate::tables::Statement::capture(
-        session.tables(),
-        &session.state().runtime_env().memory_pool,
-        &[shukuzo_store::import::Requested {
-            entries: entries.into_iter().collect(),
-            blocks: 0..=session.tables().head.header().number,
-        }],
-    )
+fn statement(session: &Session) -> crate::tables::Statement {
+    crate::tables::Statement::capture(session.tables(), &session.state().runtime_env().memory_pool)
+}
+
+fn captured(
+    statement: &crate::tables::Statement,
+    entry: &Entry,
+) -> Arc<shukuzo_store::import::History> {
+    let input = shukuzo_store::import::Requested {
+        entries: BTreeSet::from([entry.clone()]),
+        blocks: 0..=statement.tables.head.header().number,
+    };
+    let query = history::query(&statement.pool).unwrap();
+    Arc::new(statement.view.history(&statement.tables.head, &[input], Some(&query)).unwrap())
 }
 
 /// Preparation and opening the stream succeed, then its first poll refuses the read.
@@ -776,7 +776,7 @@ async fn uncovered_range_is_refused() {
     let session = session(&store, 64 << 20).await;
     // reason: the bootstrap block 4092 keeps its state; the block before it is not kept.
     let error = table(
-        &statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]),
+        &statement(&session),
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
         4091..=4095,
         shukuzo_store::schema::raw("suffix", "value"),
@@ -788,7 +788,7 @@ async fn uncovered_range_is_refused() {
         "{error}"
     );
     let error = table(
-        &statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]),
+        &statement(&session),
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
         4093..=4096,
         shukuzo_store::schema::raw("suffix", "value"),
@@ -846,17 +846,16 @@ async fn dropped_stream_stops_producer() {
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
     let context = context(&session);
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let history = statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]).captured();
+    let history = captured(&statement(&session), &Entry::Main(Entry::of(&[7; 32]).into_owned()));
     let owner = Arc::downgrade(&history);
     let schema = shukuzo_store::schema::raw("key", "value");
     let source = history::HistoryTable {
         inputs: vec![history::Input {
             typed: None,
-            read: history::Read::File {
-                view: history,
+            read: history::Read::Range {
+                source: history::Source::Captured(history),
                 kind: file::Storage::Changes(Entry::Main(Entry::of(&[7; 32]).into_owned())),
                 blocks: 4093..=4095,
-                allocation: None,
             },
         }],
         schema,
@@ -1028,7 +1027,7 @@ async fn storage_points_apply_writes_and_tombstones() {
         (4095, vec![(1, 21, 4092), (2, 33, 4095), (3, 41, 4092)]),
     ] {
         let plan = history::point(
-            &statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]),
+            &statement(&session),
             Entry::Main(Entry::of(&[7; 32]).into_owned()),
             block,
             None,
@@ -1092,15 +1091,8 @@ async fn an_entry_before_its_first_file_reads_absent() {
     let expected = 4093..=4095;
     assert_eq!(captured.kept(&entry, 4093..=4095).unwrap(), [expected]);
     for (block, expected) in [(4093, 0), (4094, 0), (4095, 1)] {
-        let plan = history::point(
-            &statement(&session, [entry.clone()]),
-            entry.clone(),
-            block,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let plan =
+            history::point(&statement(&session), entry.clone(), block, None, None, None).unwrap();
         let _ = context.deregister_table("point").unwrap();
         let _ = context.register_table("point", Arc::new(ViewTable::new(plan, None))).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM point").await, expected, "{block}");
@@ -1278,7 +1270,7 @@ async fn history_keeps_writes_at_snapshot_point() {
         closed(write_states(), [const { Vec::new() }; 3], None, &[(entry.clone(), 4095)]);
     let session = session(&store, 64 << 20).await;
     let (_, table) = table(
-        &statement(&session, [entry.clone()]),
+        &statement(&session),
         entry.clone(),
         4095..=4095,
         fields(session.tables(), entry, 4095..=4095),
@@ -1912,14 +1904,7 @@ async fn typed_point(
         }
     }
     let storage = found.expect("declared storage entry");
-    let plan = history::point(
-        &statement(session, [entry.clone()]),
-        entry,
-        block,
-        Some(storage),
-        None,
-        None,
-    )?;
+    let plan = history::point(&statement(session), entry, block, Some(storage), None, None)?;
     let view = ViewTable::new(plan, None);
     Ok((block..=block, view))
 }
@@ -2223,11 +2208,10 @@ fn snapshot(
     last: u32,
     schema: arrow::datatypes::SchemaRef,
 ) -> ViewTable {
-    let statement = statement(session, [entry.clone()]);
+    let statement = statement(session);
     let blocks = 4093..=last;
     let typed = test_typed(&statement, &entry, &blocks, &schema).unwrap();
-    let source =
-        history::Source { kind: file::Storage::Snapshot(entry.clone()), blocks: 4093..=4093 };
+    let source = (file::Storage::Snapshot(entry.clone()), 4093..=4093);
     let (blocks, plan) = fixture_read(
         &statement,
         &entry,
@@ -2235,7 +2219,7 @@ fn snapshot(
         4094,
         crate::table::views(&schema),
         typed,
-        vec![(vec![source], 4093)],
+        vec![source],
     )
     .unwrap();
     crate::status::table(&statement, plan, Some(BTreeSet::from([entry])), blocks).unwrap()
@@ -2248,17 +2232,40 @@ fn fixture_read(
     from: u32,
     schema: arrow::datatypes::SchemaRef,
     typed: Option<Arc<history::Typed>>,
-    mut initial: Vec<(Vec<history::Source>, u32)>,
+    mut initial: Vec<(file::Storage, core::ops::RangeInclusive<u32>)>,
 ) -> datafusion::common::Result<(
     core::ops::RangeInclusive<u32>,
     datafusion::logical_expr::LogicalPlan,
 )> {
-    let captured = statement.captured();
-    let history::Inputs { files, open, allocation } =
-        history::capture_sources(&captured, entry, blocks.clone(), from)?;
-    initial.extend(files);
-    let inputs =
-        history::inputs(&captured, entry, &blocks, typed.as_ref(), initial, open, &allocation);
+    let captured = captured(statement, entry);
+    captured
+        .scan_sources(entry, blocks.clone(), |kind, span| {
+            if matches!(kind, file::Storage::Changes(_)) || *span.start() == 0 {
+                let first = from.max(*span.start());
+                let last = (*span.end()).min(*blocks.end());
+                if first <= last {
+                    initial.push((kind.clone(), first..=last));
+                }
+            }
+            Ok(())
+        })
+        .map_err(crate::error::external("history"))?;
+    if let Some(open) = captured.open_blocks()
+        && let Some(part) = crate::preparation::overlap(open, &(from..=*blocks.end()))
+    {
+        initial.push((file::Storage::Changes(entry.clone()), part));
+    }
+    let inputs = initial
+        .into_iter()
+        .map(|(kind, blocks)| history::Input {
+            typed: typed.clone(),
+            read: history::Read::Range {
+                source: history::Source::Captured(Arc::clone(&captured)),
+                kind,
+                blocks,
+            },
+        })
+        .collect();
     Ok((blocks, history::scan(statement, &schema, inputs)?))
 }
 
@@ -2602,4 +2609,12 @@ fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
         Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
     };
     assert!(error.contains("SUM(DISTINCT) over sliding window frames"), "{error}");
+}
+
+async fn ordered_rows(session: &Session, sql: &str) -> RecordBatch {
+    let (plan, stream) = executed(session, sql).await;
+    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(!display.contains("SortExec"), "{sql}: {display}");
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    arrow::compute::concat_batches(&plan.schema(), &batches).unwrap()
 }

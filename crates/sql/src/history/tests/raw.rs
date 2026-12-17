@@ -128,14 +128,7 @@ async fn open_index_batches_refuse_and_release_query_memory() {
     let index = Entry::Index(scale_info::Path {
         segments: AccountId32::type_info().path.segments.into_iter().map(str::to_owned).collect(),
     });
-    let mut planning = crate::tables::Statement::capture(
-        session.tables(),
-        &session.state().runtime_env().memory_pool,
-        &[shukuzo_store::import::Requested {
-            entries: BTreeSet::from([index.clone()]),
-            blocks: 4094..=4094,
-        }],
-    );
+    let mut planning = tests::statement(&session);
     let planning_pool = Arc::new(GreedyMemoryPool::new(64 << 20));
     let value = ScalarValue::Binary(Some(vec![0; 32]));
     for pool in [planning_pool.clone(), Arc::new(GreedyMemoryPool::new(1024))] {
@@ -259,20 +252,11 @@ async fn bounded_open_history_survives_append_and_closing() {
         })
         .unwrap();
     assert_eq!(files.len(), 1);
-    let (_, raw) =
-        tests::raw_read(&tests::statement(&session, [entry.clone()]), &entry, 4094..=4094, 4094)
-            .unwrap();
+    let (_, raw) = tests::raw_read(&tests::statement(&session), &entry, 4094..=4094, 4094).unwrap();
     let index = scale_info::Path {
         segments: AccountId32::type_info().path.segments.into_iter().map(str::to_owned).collect(),
     };
-    let selected = crate::tables::Statement::capture(
-        session.tables(),
-        &session.state().runtime_env().memory_pool,
-        &[shukuzo_store::import::Requested {
-            entries: BTreeSet::from([Entry::Index(index.clone())]),
-            blocks: 4094..=4094,
-        }],
-    );
+    let selected = tests::statement(&session);
     let indexed = crate::index::table(
         &selected,
         Entry::Index(index),
@@ -353,8 +337,7 @@ async fn bounded_open_history_survives_append_and_closing() {
         .collect();
     assert_eq!(reopened_values, [21, 31]);
     let (_, changes) =
-        tests::raw_read(&tests::statement(&session, [entry.clone()]), &entry, 4096..=4096, 4096)
-            .unwrap();
+        tests::raw_read(&tests::statement(&session), &entry, 4096..=4096, 4096).unwrap();
     let change_rows = DataFrame::new(session.state().clone(), changes).collect().await.unwrap();
     assert_eq!(change_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let change_values: Vec<_> = change_rows
@@ -531,15 +514,9 @@ async fn native_reads_partition_and_order() {
     for (block, expected) in [(4093, before), (4095, after)] {
         let mut actual = BTreeMap::new();
         for entry in &entries {
-            let rows = history::point(
-                &tests::statement(&session, [entry.clone()]),
-                entry.clone(),
-                block,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+            let rows =
+                history::point(&tests::statement(&session), entry.clone(), block, None, None, None)
+                    .unwrap();
             let rows = collect(DataFrame::new(session.state().clone(), rows), &executions).await;
             for batch in rows {
                 for row in 0..batch.num_rows() {
@@ -558,14 +535,7 @@ async fn native_reads_partition_and_order() {
         Session::try_new(&Head::new(Arc::clone(&store)), proven.blocks()[1].clone(), 64 << 20)
             .unwrap();
     let (_, plan) = tests::raw_read(
-        &crate::tables::Statement::capture(
-            initial.tables(),
-            &initial.state().runtime_env().memory_pool,
-            &[shukuzo_store::import::Requested {
-                entries: BTreeSet::from([Entry::Main(Entry::of(b"created").into_owned())]),
-                blocks: 4093..=4093,
-            }],
-        ),
+        &tests::statement(&initial),
         &Entry::Main(Entry::of(b"created").into_owned()),
         4093..=4093,
         0,
@@ -665,11 +635,10 @@ async fn native_reads_partition_and_order() {
                 Arc::new(history::HistoryTable {
                     inputs: vec![history::Input {
                         typed: None,
-                        read: history::Read::File {
-                            view: Arc::clone(&captured),
+                        read: history::Read::Range {
+                            source: history::Source::Captured(Arc::clone(&captured)),
                             kind,
                             blocks,
-                            allocation: None,
                         },
                     }],
                     schema: Arc::clone(&schema),
@@ -776,7 +745,7 @@ async fn history_preserves_authenticated_absence() {
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
     for end in [4094, 4095] {
         let (_, rows) = tests::table(
-            &tests::statement(&session, [Entry::Main(Entry::of(&key("Trees")).into_owned())]),
+            &tests::statement(&session),
             Entry::Main(Entry::of(&key("Trees")).into_owned()),
             4094..=end,
             tests::fields(
@@ -805,7 +774,7 @@ async fn history_preserves_authenticated_absence() {
         }
     }
     let (_, rows) = tests::typed_read(
-        &tests::statement(&session, [Entry::Main(Entry::of(&key("Trees")).into_owned())]),
+        &tests::statement(&session),
         &Entry::Main(Entry::of(&key("Trees")).into_owned()),
         4094..=4095,
         4094,
@@ -909,7 +878,7 @@ async fn relations_match_sdk_trie_reads() {
             let mut actual = BTreeMap::new();
             for entry in &entries {
                 let rows = history::point(
-                    &tests::statement(&session, [entry.clone()]),
+                    &tests::statement(&session),
                     entry.clone(),
                     block,
                     None,
@@ -935,7 +904,7 @@ async fn relations_match_sdk_trie_reads() {
             for key in &keys {
                 let entry = Entry::Main(Entry::of(key).into_owned());
                 let rows = history::point(
-                    &tests::statement(&session, [entry.clone()]),
+                    &tests::statement(&session),
                     entry,
                     block,
                     None,

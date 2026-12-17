@@ -646,7 +646,7 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
     assert_eq!(keyed.num_rows(), 58 + 10_000);
     assert_eq!(arrow::compute::filter_record_batch(&walked, &mask).unwrap(), keyed);
 
-    let statement = events_statement(&session);
+    let statement = tests::statement(&session);
     let reader = crate::events::Reader::open(&statement, 4093..=4095, &"events").unwrap();
     let budget = Arc::new(Budget::try_new(256 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
@@ -720,7 +720,7 @@ async fn a_posted_event_needs_a_stored_value() {
             .to_vec();
         let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
         let session = tests::session(&store, 64 << 20).await;
-        let statement = events_statement(&session);
+        let statement = tests::statement(&session);
         let reader = crate::events::Reader::open(&statement, 4093..=4095, &"events").unwrap();
         let mut charge = Arc::new(Budget::try_new(64 << 20).unwrap()).charge(0).unwrap();
         let mut walk = Vec::new();
@@ -766,7 +766,7 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
     let (_directory, store, _, _) =
         tests::imported(vec![valid, junk.clone(), junk], Default::default(), None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
-    let statement = events_statement(&session);
+    let statement = tests::statement(&session);
     let reader = crate::events::Reader::open(&statement, 4093..=4094, &"events").unwrap();
     let mut charge = Arc::new(Budget::try_new(64 << 20).unwrap()).charge(0).unwrap();
     let mut walk = Vec::new();
@@ -1808,13 +1808,6 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
     }
 }
 
-/// A statement capturing the events entry, which an events reader reads.
-fn events_statement(session: &Session) -> crate::tables::Statement {
-    let key = frame_decode::storage::encode_storage_key_prefix("System", "Events");
-    let events = Entry::Main(Entry::of(&key).into_owned());
-    tests::statement(session, [events])
-}
-
 #[tokio::test]
 async fn lookup_streams_pause_and_release_all_memory_when_dropped_early() {
     let (_directory, store, _document) = store();
@@ -2104,7 +2097,7 @@ async fn indexed_events_keep_position_order() {
         let (plan, stream) = tests::executed(&session, &sql).await;
         let display =
             datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
-        assert!(!display.contains("SortExec"), "{display}");
+        assert_eq!(display.contains("SortExec"), order == "DESC", "{display}");
         let batches: Vec<_> = stream.try_collect().await.unwrap();
         let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
         if order == "DESC" {
@@ -2140,6 +2133,20 @@ async fn statement_control_counts_events_blocks_read_across_equal_runs() {
         let rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
         assert_eq!(rows, expected_rows, "{sql}");
         assert_eq!(control.blocks_read(), expected_blocks, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn reversed_event_ordinals() {
+    let (_directory, store, _, alice) = equal_events_fixture(8);
+    let session = tests::session(&store, 64 << 20).await;
+    let account = hex::encode(<[u8; 32]>::from(alice));
+    for source in [String::from("events"), format!("events(X'{account}')")] {
+        let sql = format!(
+            "SELECT block, event FROM {source} WHERE block BETWEEN 4093 AND 4096 ORDER BY block DESC, event DESC LIMIT 3"
+        );
+        let rows = tests::ordered_rows(&session, &sql).await;
+        assert_eq!(event_block_indices(&rows), [(4096, 1), (4096, 0), (4095, 1)]);
     }
 }
 

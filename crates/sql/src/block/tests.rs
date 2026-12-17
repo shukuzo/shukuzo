@@ -170,10 +170,10 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
     let (_directory, store, proven, _) = crate::history::tests::store(1, None);
     let head = proven.blocks().last().unwrap();
     let view = store.read_view();
-    let blocks = Arc::new(view.blocks(head, 0..=head.header().number, None).unwrap());
     let source = BlocksTable {
         view,
-        source: blocks,
+        head: head.clone(),
+        name: "blocks".into(),
         range: 4093..=4093,
         columns: BlocksColumn::ALL.to_vec(),
         schema: crate::block::fields(),
@@ -220,10 +220,10 @@ fn selected_numbers_follow_the_reading_order_and_the_limit() {
     let (_directory, store, proven, _) = crate::history::tests::store(1, None);
     let head = proven.blocks().last().unwrap();
     let view = store.read_view();
-    let blocks = Arc::new(view.blocks(head, 0..=head.header().number, None).unwrap());
     let scan = |range, reverse| BlocksTable {
         view: view.clone(),
-        source: Arc::clone(&blocks),
+        head: head.clone(),
+        name: "blocks".into(),
         range,
         columns: vec![BlocksColumn::Block],
         schema: Arc::new(Schema::new(vec![BlocksColumn::Block.field()])),

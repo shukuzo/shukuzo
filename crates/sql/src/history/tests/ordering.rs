@@ -33,11 +33,10 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
     );
     let input = |blocks| history::Input {
         typed: None,
-        read: history::Read::File {
-            view: Arc::clone(&captured),
+        read: history::Read::Range {
+            source: history::Source::Captured(Arc::clone(&captured)),
             kind: Storage::Changes(entry.clone()),
             blocks,
-            allocation: None,
         },
     };
     let schema = shukuzo_store::schema::raw("key", "value");

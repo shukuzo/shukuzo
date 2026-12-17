@@ -97,16 +97,8 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
             .unwrap();
         let session =
             Session::try_new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
-        let error = session
-            .prepare(latest, Vec::new(), false)
-            .await
-            .expect_err("the slice has no headers between genesis and its first block");
-        assert_eq!(
-            crate::error::wording(&error).to_string(),
-            format!(
-                "blocks: this node keeps blocks {first} to {number}. Bound block at or after {first}."
-            )
-        );
+        let (rows, _) = answer(&session, latest).await;
+        assert_eq!(rows, [serde_json::json!({"block":number}).to_string()]);
         let (tables, _) = answer(&session, discovery).await;
         let prepared = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan);
         if number == first {
@@ -456,7 +448,7 @@ async fn ordered_body_projections(session: &Session, body: &str) {
         assert!(plan.contains(&(String::from("History"), 1)));
         let sorts =
             plan.iter().any(|(node, _)| matches!(node.as_str(), "SortExec" | "PartialSortExec"));
-        assert_eq!(sorts, by_index, "{sql}: {plan:?}");
+        assert_eq!(sorts, by_block != by_index, "{sql}: {plan:?}");
         assert_ordered(&rows, &[("height", by_block), ("ordinal", by_index)]);
     }
 }

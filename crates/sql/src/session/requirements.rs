@@ -101,7 +101,7 @@ fn direct(
         if let Some(expr) = input_column(plan.as_ref(), column) {
             *key = Some(PhysicalSortExpr::new(Arc::new(expr), first.options));
         } else if plan.children().is_empty()
-            && column.name() == "block"
+            && matches!(column.name(), "block" | "timestamp")
             && first.options.descending
             && let SortOrderPushdownResult::Exact { inner } = plan.try_pushdown_sort(&[first])?
         {

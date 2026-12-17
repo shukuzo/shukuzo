@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use datafusion::dataframe::DataFrame;
+use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use futures::TryStreamExt as _;
 use parity_scale_codec::Encode as _;
@@ -172,14 +172,25 @@ async fn prepared_tables_end_with_statement() {
         )
         .await
         .unwrap();
-    let captured = Arc::downgrade(statement.captured.get().unwrap());
     drop(statement);
+    let physical = session.state().create_physical_plan(&plan).await.unwrap();
+    drop(plan);
+    let mut captured = std::sync::Weak::new();
+    let _ = physical
+        .apply(|node| {
+            if let Some(scan) = node.downcast_ref::<crate::history::Scan>() {
+                captured = Arc::downgrade(&scan.source);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
     tests::runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     assert_eq!(tests::close(&store), Some(4095..=4095));
     let _ = store.prune().unwrap();
     assert!(path.exists(), "a running statement keeps its input");
-    assert!(captured.upgrade().is_some(), "the prepared tables hold the history capture");
-    let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
+    assert!(captured.upgrade().is_some(), "the prepared scan holds its publication");
+    let batches =
+        datafusion::physical_plan::collect(physical, session.state().task_ctx()).await.unwrap();
     let rows: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
@@ -193,7 +204,7 @@ async fn prepared_tables_end_with_statement() {
         .collect();
     let expected: [(u32, u32); 0] = [];
     assert_eq!(rows, expected);
-    assert!(captured.upgrade().is_none(), "a completed statement releases its history capture");
+    assert!(captured.upgrade().is_none(), "a completed scan releases its publication");
     assert_eq!(store.prune().unwrap(), Some(4095));
     assert_matches!(
         store.changes(&older, 4094),
@@ -262,15 +273,16 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
 }
 
 #[tokio::test]
-async fn temporal_changes_require_their_whole_window_before_reading() {
+async fn temporal_changes_require_history_when_read() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
     let states = tests::raw_states(&tests::ledger_map(), &prefix, 3, 2);
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT count(*) FROM changes.Ledger.Map WHERE block BETWEEN 4091 AND 4095 LIMIT 0";
-    let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
+    let error = tests::first_error(&session, sql.strip_suffix(" LIMIT 0").unwrap()).await;
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("no history is kept at block 4091"), "{report}");
+    assert!(session.stream(sql, Vec::new()).await.unwrap().try_next().await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -280,4 +292,39 @@ async fn runtimes_start_after_the_bootstrap_state() {
     let rows = tests::rows(&mut session, "SELECT first_block, last_block FROM runtimes").await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4093]);
     assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[4095]);
+}
+
+#[tokio::test]
+async fn changes_stop_at_the_first_gap_in_scan_order() {
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
+    let states = tests::raw_states(&tests::ledger_map(), &prefix, 3, 2);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    for (start, end, direction, expected, gap) in
+        [(4091, 4095, "DESC", [4095, 4094], 4092), (4093, 4097, "ASC", [4094, 4095], 4096)]
+    {
+        let sql = format!(
+            "SELECT block FROM changes.Ledger.Map WHERE key_0 = 1 AND block BETWEEN {start} AND {end} ORDER BY block {direction}"
+        );
+        let one = tests::rows(&mut session, &format!("{sql} LIMIT 1")).await;
+        assert_eq!(one.column(0).as_primitive::<UInt32Type>().values(), &expected[..1]);
+        let (_, mut stream) = tests::executed(&session, &sql).await;
+        let mut blocks = Vec::new();
+        let error = loop {
+            match stream.try_next().await {
+                Ok(Some(rows)) => {
+                    blocks.extend_from_slice(rows.column(0).as_primitive::<UInt32Type>().values())
+                }
+                Ok(None) => panic!("the change scan reached a gap"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(blocks, expected);
+        assert_eq!(
+            crate::error::wording(&error).to_string(),
+            format!(
+                "changes: no history is kept at block {gap}; `shukuzo status` names the history this store keeps"
+            )
+        );
+    }
 }

@@ -4,6 +4,7 @@ use core::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray as _, TimestampMillisecondBuilder};
+use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
@@ -13,6 +14,9 @@ use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::datasource;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::{self, ColumnarValue, Expr, LogicalPlanBuilder, Volatility};
+use datafusion::physical_expr::PhysicalSortExpr;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::PlanProperties;
 use shukuzo_store::{Clock, ReadView, StoreError};
 
 use crate::error::{self, SqlError};
@@ -76,17 +80,25 @@ fn below(
     )
 }
 
+/// Refuse only the time the scan reached. The remedy names the whole requested interval.
 pub(crate) fn require(
-    clock: &Clock,
-    blocks: &RangeInclusive<u32>,
-    column: &'static str,
+    view: &ReadView,
+    reached: &RangeInclusive<u32>,
+    requested: &RangeInclusive<u32>,
 ) -> Result<()> {
-    let first = (*blocks.start()).max(1);
+    let clock = view.clock().map_err(error::external("timestamp"))?;
+    let first = (*reached.start()).max(1);
     let from = *clock.blocks().start();
-    if first < from && first <= *blocks.end() {
-        return Err(below(&"timestamp", column, from, first, *blocks.end()));
+    if first < from && first <= *reached.end() {
+        return Err(below(
+            &"timestamp",
+            "block",
+            from,
+            (*requested.start()).max(1),
+            *requested.end(),
+        ));
     }
-    clock.require(blocks).map_err(error::external("timestamp"))
+    clock.require(reached).map_err(error::external("timestamp"))
 }
 
 fn at(clock: &Clock, block: u32) -> Result<String> {
@@ -184,6 +196,35 @@ fn format_filter(expr: &Expr) -> String {
 
 fn cut<F: Fn(i128) -> bool>(clock: &Clock, range: RangeInclusive<u32>, test: F) -> Result<u32> {
     clock.first(range, |ms| test(i128::from(ms) * MILLIS)).map_err(error::external("timestamp"))
+}
+
+/// Only genesis has no time. A shorter duration can invert adjacent slot starts.
+pub(crate) fn ordered(
+    properties: PlanProperties,
+    view: &ReadView,
+    blocks: &RangeInclusive<u32>,
+) -> Result<PlanProperties> {
+    let schema = properties.eq_properties.schema();
+    let Some((index, _)) = schema.fields().find("timestamp") else { return Ok(properties) };
+    let clock = view.clock().map_err(error::external("timestamp"))?;
+    let mut shorter = false;
+    let durations = clock.shorter_durations(blocks, |_| {
+        shorter = true;
+        Ok(())
+    });
+    if shorter || durations.is_err() {
+        return Ok(properties);
+    }
+    let mut orders = properties.eq_properties.clone();
+    let time = PhysicalSortExpr::new(
+        Arc::new(Column::new("timestamp", index)),
+        SortOptions::new(false, true),
+    );
+    if !blocks.contains(&0) {
+        orders.add_ordering([time.clone().nulls_last()]);
+    }
+    orders.add_ordering([time]);
+    Ok(properties.with_eq_properties(orders))
 }
 
 pub(crate) fn narrowed(

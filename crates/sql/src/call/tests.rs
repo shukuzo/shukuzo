@@ -1,12 +1,12 @@
 use core::num::NonZeroU32;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::common::DataFusionError;
 use frame_metadata::v15;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::blockchain::Error;
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::ErrorKind;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::{generated, history, runtime, spec};
@@ -151,11 +151,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let tables = Arc::new(crate::tables::Tables::new(&view, head));
     let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(16 << 20));
-    let inputs = [shukuzo_store::import::Requested {
-        entries: BTreeSet::from([Entry::Main(Entry::of(well_known_keys::CODE).into_owned())]),
-        blocks: 2..=2,
-    }];
-    let before = crate::tables::Statement::capture(&tables, &pool, &inputs);
+    let before = crate::tables::Statement::capture(&tables, &pool);
     assert_eq!(before.view.revision(), revision);
     let next = history::child(&headers[2], root);
     let mut operation = store.begin_operation().unwrap();
@@ -180,7 +176,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let view = store.read_view();
     let tables =
         Arc::new(crate::tables::Tables::new(&view, view.finalized(None).unwrap().unwrap()));
-    let after = crate::tables::Statement::capture(&tables, &pool, &inputs);
+    let after = crate::tables::Statement::capture(&tables, &pool);
     assert_eq!(after.view.head(), Some((3, next.hash())));
     assert!(after.view.revision() > revision);
     let pin = Pin::try_new(&after.view, &after.tables.head, 3).unwrap();

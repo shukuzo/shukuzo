@@ -373,18 +373,14 @@ async fn empty_history_preserves_status_inputs() {
     let key = frame_decode::storage::encode_storage_key_prefix("Values", "Count");
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let session = tests::session(&store, 64 << 20).await;
-    let (_, statement) = session
-        .prepare(
-            "SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095",
-            Vec::new(),
-            false,
-        )
-        .await
+    let captured = tests::captured(&tests::statement(&session), &entry);
+    captured
+        .scan_sources(&entry, 4093..=4095, |kind, _| {
+            assert!(matches!(kind, file::Storage::Snapshot(_)));
+            Ok(())
+        })
         .unwrap();
-    let selected =
-        crate::history::capture_sources(&statement.captured(), &entry, 4093..=4095, 4093).unwrap();
-    assert!(selected.files.is_empty());
-    assert!(selected.open.is_none());
+    assert!(captured.open_blocks().is_none());
     let expected = serde_json::json!({
         "from_block": 4094,
         "to_block": 4096,

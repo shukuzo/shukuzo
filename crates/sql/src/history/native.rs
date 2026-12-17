@@ -1,5 +1,6 @@
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{BinaryBuilder, BooleanArray, RecordBatch, UInt32Array};
@@ -454,16 +455,41 @@ pub(crate) struct Reading<'scan> {
 pub(crate) fn rows(
     index: usize,
     input: &Input,
+    remaining: &mut Option<RangeInclusive<u32>>,
     admitting: Vec<Arc<dyn PhysicalExpr>>,
     reading: Reading<'_>,
-) -> Result<Source> {
+) -> Result<Option<Source>> {
     let typed = input.typed.as_deref();
+    let direction = reading.scan.map(|scan| scan.reverse).unwrap_or(Direction::Forward);
     match &input.read {
-        Read::Bodies { view: _, head: _, blocks: _, pool: _ } => {
-            unreachable!("the scan bound the body input to its files")
+        Read::Missing { blocks } => Err(error::external("changes")(StoreError::MissingHistory {
+            block: history::first(blocks, direction),
+        })),
+        #[cfg(test)]
+        Read::Range { source: history::Source::Captured(view), kind, blocks } => {
+            file_rows(&FileInput { index, view, kind, typed }, blocks, admitting, reading).map(Some)
         }
-        Read::File { view, kind, blocks, allocation: _ } => {
-            file_rows(&FileInput { index, view, kind, typed }, blocks, admitting, reading)
+        Read::Range { source: history::Source::Pinned { view, head }, kind, blocks } => {
+            let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
+            let range = remaining.take();
+            let range = range.as_ref().unwrap_or(blocks);
+            let query = history::query(reading.context.memory_pool())?;
+            crate::probe::reach(crate::probe::Site::BeforeHistory {
+                config: reading.context.session_config(),
+            });
+            let relation =
+                if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
+            let (captured, span) =
+                history::capture(view, head, entry, range, direction, Some(&query), relation)?;
+            *remaining = history::after(range, &span, direction);
+            if !has_writes(view, head, typed, &span, &query)? {
+                captured
+                    .require(&BTreeSet::from([entry.clone()]), span, None)
+                    .map_err(error::external("history"))?;
+                return Ok(None);
+            }
+            file_rows(&FileInput { index, view: &captured, kind, typed }, &span, admitting, reading)
+                .map(Some)
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
         Read::Point {
@@ -493,8 +519,28 @@ pub(crate) fn rows(
             },
             reading,
         )
-        .map(Source::Owned),
+        .map(|rows| Some(Source::Owned(rows))),
     }
+}
+
+fn has_writes(
+    view: &ReadView,
+    head: &Finalized,
+    typed: Option<&Typed>,
+    span: &RangeInclusive<u32>,
+    query: &Arc<shukuzo_core::memory::Budget>,
+) -> Result<bool> {
+    let Some(typed) = typed else { return Ok(true) };
+    let history::Declared::Storage(declared) = &typed.declared else { return Ok(true) };
+    if typed.keys.len() < declared.hasher_count() {
+        return Ok(true);
+    }
+    let key = history::slot(&declared.entry, &typed.prefix);
+    let mut charge = query.charge(0).map_err(lookup::memory)?;
+    let ranges = view
+        .key_write_ranges(head, &declared.entry, &key, span, &mut charge)
+        .map_err(error::external("history"))?;
+    Ok(!ranges.is_empty())
 }
 
 struct FileInput<'input> {

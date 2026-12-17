@@ -1,7 +1,7 @@
 //! The points of the SQL engine that its tests observe. Production code reaches them through
 //! [`count`] and [`reach`]; outside the tests their bodies are empty.
 
-use datafusion::execution::SessionState;
+use datafusion::execution::config::SessionConfig;
 
 /// A point of this crate that the tests observe. A variant carries what the hook at that point
 /// inspects.
@@ -10,7 +10,7 @@ pub(crate) enum Site<'at> {
     /// A statement about to capture its history.
     BeforeHistory {
         /// The session that plans the statement.
-        state: &'at SessionState,
+        config: &'at SessionConfig,
     },
     /// An envelope declaration read from this store.
     BodyRead { store: &'at shukuzo_store::Store },
@@ -24,9 +24,9 @@ pub(crate) enum Site<'at> {
 impl core::fmt::Debug for Site<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::BeforeHistory { state } => f
+            Self::BeforeHistory { config } => f
                 .debug_struct("BeforeHistory")
-                .field("state", &core::ptr::from_ref(*state))
+                .field("config", &core::ptr::from_ref(*config))
                 .finish(),
             Self::BodyRead { store } => {
                 f.debug_tuple("BodyRead").field(&core::ptr::from_ref(*store)).finish()

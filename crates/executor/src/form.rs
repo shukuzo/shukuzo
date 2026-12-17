@@ -57,7 +57,7 @@ impl<'engine> Form<'engine> {
     }
 
     pub(crate) fn compile(&self, engine: &Engine, binary: &[u8]) -> Result<Module, WasmError> {
-        tracing::info!(target: "executor", "Compiling runtime {}", self.name);
+        tracing::info!(target: "shukuzo::executor", "Compiling runtime {}", self.name);
         self.directory
             .compile(engine, &self.name, binary)
             .map_err(|error| crate::format_module_error(&error))

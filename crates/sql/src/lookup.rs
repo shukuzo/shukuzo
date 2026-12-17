@@ -23,7 +23,6 @@ pub(crate) struct Prepared {
     query: Arc<Budget>,
     direction: Direction,
     remaining: Option<RangeInclusive<u32>>,
-    whole: Option<Arc<Index>>,
     refusal: Option<StoreError>,
 }
 
@@ -57,33 +56,16 @@ impl Request {
         self: &Arc<Self>,
         blocks: RangeInclusive<u32>,
         direction: Direction,
-        fetch: Option<usize>,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-        events: Option<&crate::events::Reader>,
     ) -> Result<Prepared> {
         let query = history::query_for(pool, "lookup preparation")?;
-        let mut prepared = Prepared {
+        Ok(Prepared {
             request: Arc::clone(self),
             query,
             direction,
-            remaining: Some(blocks.clone()),
-            whole: None,
+            remaining: Some(blocks),
             refusal: None,
-        };
-        if fetch.is_none() && !matches!(self.occurrence, Occurrence::EventNames | Occurrence::Calls)
-        {
-            let source = match self.occurrence {
-                Occurrence::Signers | Occurrence::Hashes => Some(Entry::Extrinsics),
-                Occurrence::Events
-                | Occurrence::Keys
-                | Occurrence::EventNames
-                | Occurrence::Calls => None,
-            };
-            let index = prepared.capture(blocks, None, source, events)?;
-            prepared.require()?;
-            prepared.whole = Some(index);
-        }
-        Ok(prepared)
+        })
     }
 
     fn source_name(&self) -> &'static str {
@@ -102,10 +84,7 @@ impl Prepared {
 
     pub(crate) fn block(&mut self) -> Result<Option<u32>> {
         self.require()?;
-        Ok(self.remaining.as_ref().map(|range| match self.direction {
-            Direction::Forward => *range.start(),
-            Direction::Reverse => *range.end(),
-        }))
+        Ok(self.remaining.as_ref().map(|range| history::first(range, self.direction)))
     }
 
     pub(crate) fn keys(
@@ -117,6 +96,11 @@ impl Prepared {
         self.enter(run, None, None, control).map(Some)
     }
 
+    pub(crate) fn skip(&mut self, run: RangeInclusive<u32>, source: Entry) -> Result<()> {
+        let _ = self.advance(run, Some(source))?;
+        self.require()
+    }
+
     pub(crate) fn enter(
         &mut self,
         run: RangeInclusive<u32>,
@@ -124,7 +108,8 @@ impl Prepared {
         member: Option<&[u8]>,
         control: Option<Arc<StatementControl>>,
     ) -> Result<PostingCursor> {
-        let (index, blocks) = self.advance(run, source)?;
+        let index = self.advance(run, source)?;
+        let blocks = index.blocks();
         let mut scan = self.query.charge(size_of::<PostingCursor>()).map_err(memory)?;
         let first = *blocks.start();
         let request = &self.request;
@@ -148,6 +133,7 @@ impl Prepared {
             .cursor_in(blocks, &prefix, self.direction, usize::MAX, &scan)
             .map_err(error::external("lookup"))?;
         Ok(PostingCursor {
+            direction: self.direction,
             index,
             first,
             prefix,
@@ -160,28 +146,12 @@ impl Prepared {
         })
     }
 
-    pub(crate) fn skip(&mut self, run: RangeInclusive<u32>, source: Entry) -> Result<()> {
-        let _ = self.advance(run, Some(source))?;
-        self.require()
-    }
-
-    fn advance(
-        &mut self,
-        run: RangeInclusive<u32>,
-        source: Option<Entry>,
-    ) -> Result<(Arc<Index>, RangeInclusive<u32>)> {
+    fn advance(&mut self, run: RangeInclusive<u32>, source: Option<Entry>) -> Result<Arc<Index>> {
         let remaining = self.remaining.take().expect("the lookup has another block");
         let span = crate::preparation::overlap(run, &remaining).expect("the run meets this scan");
-        let (index, blocks) = match &self.whole {
-            Some(index) => (Arc::clone(index), span),
-            None => {
-                let index = self.capture(span, Some(self.direction), source, None)?;
-                let blocks = index.blocks();
-                (index, blocks)
-            }
-        };
-        self.remaining = history::after(&remaining, &blocks, self.direction);
-        Ok((index, blocks))
+        let index = self.capture(span, source)?;
+        self.remaining = history::after(&remaining, &index.blocks(), self.direction);
+        Ok(index)
     }
 
     fn require(&mut self) -> Result<()> {
@@ -196,43 +166,22 @@ impl Prepared {
         Err(failure(error))
     }
 
-    fn coverage(
-        &self,
-        history: &History,
-        source: Entry,
-        blocks: RangeInclusive<u32>,
-        fetch: Option<Direction>,
-    ) -> Result<(RangeInclusive<u32>, Option<StoreError>)> {
-        let name = self.request.source_name();
-        let span = history::extent(history, &source, blocks.clone(), fetch)
-            .map_err(error::external(name))?;
-        history
-            .require(&BTreeSet::from([source]), span.clone(), Some(&self.query))
-            .map_err(error::external(name))?;
-        let refusal =
-            history::after(&blocks, &span, self.direction).map(|rest| StoreError::MissingHistory {
-                block: match self.direction {
-                    Direction::Forward => *rest.start(),
-                    Direction::Reverse => *rest.end(),
-                },
-            });
-        Ok((span, refusal))
-    }
-
     fn capture(
         &mut self,
         mut blocks: RangeInclusive<u32>,
-        fetch: Option<Direction>,
         source: Option<Entry>,
-        events: Option<&crate::events::Reader>,
     ) -> Result<Arc<Index>> {
-        let direction = fetch.unwrap_or(Direction::Forward);
+        let direction = self.direction;
         let request = &self.request;
         let entry = match &request.typed {
             Some((entry, _)) => entry.clone(),
             None => source.clone().expect("direct occurrence has a source"),
         };
         let occurrence = request.occurrence;
+        let at = history::first(&blocks, direction);
+        let file =
+            request.view.index_span(&entry, occurrence, at).map_err(error::external("lookup"))?;
+        blocks = crate::preparation::overlap(file, &blocks).expect("the file holds the next block");
         let query = &self.query;
         let history = Arc::new(
             request
@@ -241,7 +190,17 @@ impl Prepared {
                 .map_err(error::external("lookup"))?,
         );
         if let Some(source) = source {
-            (blocks, self.refusal) = self.coverage(&history, source, blocks, fetch)?;
+            let name = request.source_name();
+            let span = history::extent(&history, &source, blocks.clone(), direction)
+                .map_err(error::external(name))?;
+            history
+                .require(&BTreeSet::from([source]), span.clone(), Some(query))
+                .map_err(error::external(name))?;
+            if let Some(rest) = history::after(&blocks, &span, direction) {
+                let block = history::first(&rest, direction);
+                self.refusal = Some(StoreError::MissingHistory { block });
+            }
+            blocks = span;
         }
         if occurrence == Occurrence::Keys
             && direction == Direction::Reverse
@@ -254,25 +213,13 @@ impl Prepared {
             blocks = import::keys_after(parent)..=*blocks.end();
         }
         for (span, indexed) in history.lookup_runs(&entry, blocks.clone()) {
-            if indexed {
-                continue;
-            }
-            if direction == Direction::Reverse && span.end() != blocks.end() {
+            if !indexed {
+                if direction == Direction::Forward || span.end() == blocks.end() {
+                    return Err(unindexed(request, query, history::first(&span, direction))?);
+                }
                 self.refusal = Some(StoreError::UnknownIndex { block: *span.end() });
                 blocks = *span.end() + 1..=*blocks.end();
-                continue;
             }
-            let block = match direction {
-                Direction::Forward => *span.start(),
-                Direction::Reverse => *span.end(),
-            };
-            if let Some(reader) = events {
-                let _ = reader.enter(block, error::declared::Rule::Account, &mut self.charge()?)?;
-            }
-            return Err(unindexed(request, query, block)?);
-        }
-        if let Some(reader) = events {
-            reader.require_sources(&history, &blocks, &mut self.charge()?)?;
         }
         let (index, refusal) = match request
             .view
@@ -309,6 +256,7 @@ pub(crate) struct MatchedRow {
 
 /// One seek in the runtime the scan has entered.
 pub(crate) struct PostingCursor {
+    direction: Direction,
     index: Arc<Index>,
     first: u32,
     prefix: Vec<u8>,
@@ -417,6 +365,7 @@ impl<T> GroupedCursor<T> {
         mut locate: F,
     ) -> Result<Option<&[(u32, T)]>> {
         self.rows.clear();
+        let mut start = 0;
         // Bound: one block's occurrences or the requested number of rows.
         while let Some(found) = self.cursor.next_row() {
             let matched = found?;
@@ -426,11 +375,18 @@ impl<T> GroupedCursor<T> {
                 self.charge.reserve(&mut self.rows, additional).map_err(memory)?;
             }
             self.rows.push(row);
-            let full = match bound {
-                Some(limit) => self.rows.len() == limit.get(),
-                None => !self.cursor.cursor.continues(),
-            };
-            if full {
+            let more = self.cursor.cursor.continues();
+            if let Some(limit) = bound {
+                if self.cursor.direction == Direction::Reverse && !more {
+                    self.rows.get_mut(start..).expect("the current posting group").reverse();
+                    start = self.rows.len();
+                }
+                if self.rows.len() >= limit.get()
+                    && (self.cursor.direction == Direction::Forward || !more)
+                {
+                    break;
+                }
+            } else if !more {
                 break;
             }
         }

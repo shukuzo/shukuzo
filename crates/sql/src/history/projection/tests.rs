@@ -105,7 +105,7 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
         view: None,
     });
     let plan = Arc::new(Scan {
-        properties: source.properties(),
+        properties: source.properties().unwrap(),
         source,
         projection_memory: reservation,
         value_literal: None,

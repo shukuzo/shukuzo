@@ -20,10 +20,18 @@ pub(crate) fn count(site: Site<'_>, amount: usize) {
     reach(site);
 }
 
+/// Counts `BeforeHistory` captures recorded on the session carrying this extension.
+pub(crate) struct HistoryCaptures(pub AtomicUsize);
+
 /// Runs the hook a test set for `site`.
 pub(crate) fn reach(site: Site<'_>) {
     match site {
-        Site::BeforeHistory { state } => crate::tables::tests::before_history(state),
+        Site::BeforeHistory { config } => {
+            if let Some(captures) = config.get_extension::<HistoryCaptures>() {
+                let _ = captures.0.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::tables::tests::before_history(config);
+        }
         Site::EventsPassed { value: _ } | Site::BodyRead { store: _ } => {}
     }
 }

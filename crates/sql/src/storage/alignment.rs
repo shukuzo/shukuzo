@@ -853,8 +853,7 @@ mod tests {
         let head = store.authority_set().head().unwrap().clone();
         let tables = Arc::new(crate::tables::Tables::new(&store.read_view(), head));
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let input = shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 };
-        let statement = Statement::capture(&tables, &pool, &[input]);
+        let statement = Statement::capture(&tables, &pool);
         let name = TableReference::partial("Ledger", "Value");
         let history = statement.storage_declarations(&name, 0).unwrap();
         let (_, own) = history.point(&name, 0, &mut Charge::default()).unwrap();

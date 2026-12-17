@@ -9,6 +9,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, TableReference};
 use datafusion::logical_expr::{Expr, Operator};
+use either::Either;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::extrinsic::table::CallWalk;
@@ -18,6 +19,7 @@ use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
 use shukuzo_core::schema::declaration::{Tree, Wire};
 use shukuzo_store::ReadView;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Unread};
+use shukuzo_store::import::Direction;
 
 use crate::errors::{Errors, ResolutionPoint};
 use crate::predicate::Predicate;
@@ -366,14 +368,9 @@ impl Runs {
 
     pub(crate) fn skip(
         &self,
-        range: &RangeInclusive<u32>,
-        direction: shukuzo_store::import::Direction,
+        block: u32,
         charge: &mut Charge,
     ) -> Result<Option<RangeInclusive<u32>>> {
-        let block = match direction {
-            shukuzo_store::import::Direction::Forward => *range.start(),
-            shukuzo_store::import::Direction::Reverse => *range.end(),
-        };
         self.check(block, charge)?;
         if self.indices(block).is_some() {
             return Ok(None);
@@ -384,7 +381,7 @@ impl Runs {
             &self.arm.name,
             &mut charge.split(0),
         )?;
-        Ok(crate::preparation::overlap(run.blocks, range))
+        Ok(Some(run.blocks))
     }
 
     pub(crate) fn check(&self, block: u32, charge: &mut Charge) -> Result<()> {
@@ -649,10 +646,11 @@ impl Source {
         blocks: &[u32],
         array: &ArrayRef,
         fields: &Fields,
-        limit: usize,
+        fetch: (usize, Direction),
         charge: &mut Charge,
         mut columns: F,
     ) -> Result<Expanded> {
+        let (limit, direction) = fetch;
         let call = array.as_struct().column_by_name("call").expect("the envelope projects calls");
         let calls = call
             .as_struct()
@@ -692,7 +690,8 @@ impl Source {
                             "call at block {block} leaves {trailing} undecoded bytes"
                         )));
                     }
-                    let input = Members { calls, row, block, wire, reports: (bytes, members) };
+                    let input =
+                        Members { calls, row, block, wire, direction, reports: (bytes, members) };
                     self.programs.emit(&input, &mut result, limit - start, charge, &mut columns)
                 })
                 .map_err(|failure| {
@@ -737,6 +736,7 @@ struct Members<'input> {
     row: usize,
     block: u32,
     wire: Option<&'input Wire<Tree>>,
+    direction: Direction,
     reports: (&'input [u8], &'input [ScannedMember]),
 }
 
@@ -757,18 +757,26 @@ impl Programs {
         charge: &mut Charge,
         columns: &mut F,
     ) -> Result<()> {
+        let order = 0..input.reports.1.len();
+        let order = match input.direction {
+            Direction::Forward => Either::Left(order),
+            Direction::Reverse => Either::Right(order.rev()),
+        };
         let all = self.predicate.is_none() && matches!(self.selected, Selected::All);
         if all && result.encoded.is_none() && input.wire.is_none() {
             let taken = remaining.min(input.reports.1.len());
             result.count += taken;
             if let Some(positions) = &mut result.positions {
                 charge.reserve(positions, taken).map_err(error::external("calls"))?;
-                positions.extend(0..u32::try_from(taken).expect("each call has two discriminants"));
+                positions.extend(
+                    order.take(taken).map(|index| {
+                        u32::try_from(index).expect("each call has two discriminants")
+                    }),
+                );
             }
             return Ok(());
         }
-        let matching = (0..input.reports.1.len())
-            .filter(|&position| self.selected.matches(input.value(position).1));
+        let matching = order.filter(|&position| self.selected.matches(input.value(position).1));
         let mut scratch = charge.split(0);
         let mut positions = Vec::new();
         let selected = if let Some(predicate) = &self.predicate {
@@ -790,9 +798,9 @@ impl Programs {
             }
             let batch = columns(predicate, projected, &mut scratch)?;
             predicate.retain(&batch, &mut positions, &mut scratch)?;
-            either::Either::Left(positions.into_iter())
+            Either::Left(positions.into_iter())
         } else {
-            either::Either::Right(matching)
+            Either::Right(matching)
         };
         result.fill(input, selected.take(remaining), &mut self.payload, charge)
     }

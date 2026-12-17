@@ -36,7 +36,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::limits::Depth;
 use shukuzo_store::code::declared::Kind;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{History, Occurrence, Requested};
+use shukuzo_store::import::Occurrence;
 use shukuzo_store::{ReadView, Store, availability, code};
 use sp_core::storage::well_known_keys;
 
@@ -49,6 +49,9 @@ use crate::{
 
 /// The length of a runtime code hash, in bytes.
 const CODE_HASH_BYTES: usize = 32;
+
+/// Genesis supplies initial storage. The first block to execute is its successor.
+const FIRST_EXECUTED_BLOCK: u32 = 1;
 
 /// Table functions registered on every session.
 pub(crate) const FUNCTIONS: [&str; 2] = ["events", crate::index::NAME];
@@ -81,11 +84,6 @@ pub(crate) struct Statement {
         reason = "the first provider that needs the preparation builds it, and later providers of the statement read it"
     )]
     pub preparation: OnceLock<Arc<Preparation>>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the statement captures its imported history once during materialization"
-    )]
-    pub captured: OnceLock<Arc<History>>,
     /// The publication that owns the inputs while planning and result status choose them.
     pub view: ReadView,
     pub declarations_only: bool,
@@ -284,16 +282,15 @@ impl TableFunctionImpl for TableFunction {
         let [Expr::Literal(value, _)] = args.exprs() else {
             return Err(DataFusionError::Plan(format!("{} takes one account", self.name)));
         };
-        let schema = if self.name == "events" {
+        let (first, fields) = if self.name == "events" {
             let mut charge = statement.declaration_charge()?;
-            let fields = events::fields(&statement.view, last, None, &mut charge)?;
-            block::time::fields(&fields)
+            (FIRST_EXECUTED_BLOCK, events::fields(&statement.view, last, None, &mut charge)?)
         } else {
-            block::time::fields(&crate::index::fields())
+            (0, crate::index::fields())
         };
         Ok(Arc::new(CatalogScan::new(
-            ScanKind::Lookup { function: self.name, value: value.clone(), blocks: 0..=last },
-            schema,
+            ScanKind::Lookup { function: self.name, value: value.clone(), blocks: first..=last },
+            block::time::fields(&fields),
         )))
     }
 }
@@ -650,7 +647,6 @@ impl Statement {
             inputs: parking_lot::Mutex::new(Vec::new()),
             fields: FieldOwners::default(),
             preparation: OnceLock::new(),
-            captured: OnceLock::new(),
             view,
             declarations_only: relations == Relations::Declared,
         }
@@ -759,49 +755,21 @@ impl Statement {
         if let Some(preparation) = self.preparation.get() {
             return Ok(Arc::clone(preparation));
         }
-        let query = match self.captured.get() {
-            Some(history) => history.blocks().budget().cloned(),
-            None => Some(history::query(&self.pool)?),
-        };
+        let query = history::query(&self.pool)?;
         let prepared = Arc::new(
             Preparation::within(
                 self.view.clone(),
                 &self.tables.head,
                 0..=self.tables.head.header().number,
-                query.as_ref(),
+                Some(&query),
             )
             .map_err(error::external("tables"))?,
         );
         Ok(Arc::clone(self.preparation.get_or_init(|| prepared)))
     }
-
-    /// The imported history the statement captured for its inputs.
-    pub(crate) fn captured(&self) -> Arc<History> {
-        Arc::clone(
-            self.captured
-                .get()
-                .expect("the statement captured its history before any provider reads it"),
-        )
-    }
-
-    fn capture_history(&self, state: &SessionState, inputs: &[Requested]) -> Result<()> {
-        if inputs.is_empty() || self.captured.get().is_some() {
-            return Ok(());
-        }
-        crate::probe::reach(crate::probe::Site::BeforeHistory { state });
-        let budget = history::query(&self.pool)?;
-        let capture = self
-            .view
-            .history(&self.tables.head, inputs, Some(&budget))
-            .map_err(error::external("tables"))?;
-        let _ = self.captured.get_or_init(|| Arc::new(capture));
-        Ok(())
-    }
 }
 
-/// Pushes `DataFusion`'s standard filters and projections into `CatalogScan` nodes (without
-/// eliminating `LIMIT 0`), validates coverage, captures imported history once, and materializes
-/// each scan into its executable logical plan.
+/// Pushes filters and projections into catalog scans and resolves their declarations.
 pub(crate) fn materialize(
     state: &SessionState,
     statement: &Statement,
@@ -811,20 +779,11 @@ pub(crate) fn materialize(
         return Ok(plan);
     }
     let pushed = push_filters_and_projections(state, plan, session::STATEMENT)?;
-    let mut collected = Collected::default();
+    let mut collected = Vec::new();
     collect_scans(state, statement, &pushed, None, &[], &mut collected, session::STATEMENT)?;
-    if !statement.declarations_only {
-        statement.capture_history(state, &collected.inputs)?;
-    }
-    let mut cursor = collected.planned.into_iter();
+    let mut cursor = collected.into_iter();
     let materialized = replace_scans(statement, pushed, &mut cursor, session::STATEMENT)?;
     Ok(materialized)
-}
-
-#[derive(Default)]
-struct Collected {
-    planned: Vec<PlannedScan>,
-    inputs: Vec<Requested>,
 }
 
 fn has_catalog_scan(mut plan: &LogicalPlan) -> Result<bool> {
@@ -1062,6 +1021,7 @@ struct PlannedChanges {
     name: TableReference,
     chain: Vec<Arc<storage::Declaration>>,
     runs: Vec<storage::Run>,
+    kept: Vec<RangeInclusive<u32>>,
     from_range: RangeInclusive<u32>,
     blocks: RangeInclusive<u32>,
     keys: Vec<(usize, ScalarValue)>,
@@ -1138,7 +1098,7 @@ fn collect_scans(
     plan: &LogicalPlan,
     parent_uses: Option<&ColumnUses>,
     parent_filters: &[Expr],
-    collected: &mut Collected,
+    collected: &mut Vec<PlannedScan>,
     depth: Depth,
 ) -> Result<()> {
     let Some(below) = depth.descend() else {
@@ -1149,16 +1109,9 @@ fn collect_scans(
             && let Some(catalog_scan) = provider.downcast_ref::<CatalogScan>()
         {
             let projection = scan_projection(scan, parent_uses);
-            let prepared = plan_scan(
-                state,
-                statement,
-                catalog_scan,
-                scan,
-                parent_filters,
-                projection,
-                collected,
-            )?;
-            collected.planned.push(prepared);
+            let prepared =
+                plan_scan(state, statement, catalog_scan, scan, parent_filters, projection)?;
+            collected.push(prepared);
         }
         return Ok(());
     }
@@ -1175,7 +1128,7 @@ fn collect_child_scans(
     plan: &LogicalPlan,
     parent_uses: Option<&ColumnUses>,
     parent_filters: &[Expr],
-    collected: &mut Collected,
+    collected: &mut Vec<PlannedScan>,
     below: Depth,
 ) -> Result<()> {
     #[expect(
@@ -1313,15 +1266,11 @@ fn select_blocks(
     statement: &Statement,
     mut blocks: RangeInclusive<u32>,
     times: Option<&block::time::Filter>,
-    projected_time: TimeProjection,
     column: &'static str,
 ) -> Result<RangeInclusive<u32>> {
-    if projected_time == TimeProjection::Included || times.is_some() {
+    if let Some(times) = times {
         let clock = statement.view.clock().map_err(error::external("timestamp"))?;
-        if let Some(times) = times {
-            blocks = block::time::narrowed(&clock, blocks, &times.span, &times.written, column)?;
-        }
-        block::time::require(&clock, &blocks, column)?;
+        blocks = block::time::narrowed(&clock, blocks, &times.span, &times.written, column)?;
     }
     Ok(blocks)
 }
@@ -1378,7 +1327,6 @@ fn plan_scan(
     scan: &TableScan,
     parent_filters: &[Expr],
     projection: storage::Projection,
-    collected: &mut Collected,
 ) -> Result<PlannedScan> {
     let name = &scan.table_name;
     let last = statement.tables.head.header().number;
@@ -1411,7 +1359,7 @@ fn plan_scan(
     }
     match &catalog_scan.kind {
         ScanKind::Fixed(fixed) => Ok(PlannedScan::Fixed(*fixed)),
-        ScanKind::Blocks { upper } => plan_blocks_scan(statement, *upper, &filters, collected),
+        ScanKind::Blocks { upper } => plan_blocks_scan(statement, *upper, &filters),
         ScanKind::Events { upper } => {
             plan_events_scan(statement, &catalog_scan.schema, name, *upper, &filters, &projection)
         }
@@ -1422,7 +1370,7 @@ fn plan_scan(
             plan_point_scan(statement, name, source.as_ref(), &filters)
         }
         ScanKind::Changes { upper } => {
-            plan_changes_scan(statement, name, *upper, &filters, projection, collected)
+            plan_changes_scan(statement, name, *upper, &filters, projection)
         }
         ScanKind::Lookup { function: _, value: _, blocks: _ } => {
             plan_lookup_scan(statement, &catalog_scan.kind, &filters)
@@ -1438,9 +1386,13 @@ fn plan_events_scan(
     filters: &ScanFilters<'_>,
     projection: &storage::Projection,
 ) -> Result<PlannedScan> {
-    let (cap, blocks) =
-        history_bounds(filters.filters, 0, statement.tables.head.header().number, upper);
-    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
+    let (cap, blocks) = history_bounds(
+        filters.filters,
+        FIRST_EXECUTED_BLOCK,
+        statement.tables.head.header().number,
+        upper,
+    );
+    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
     if !blocks.is_empty() {
         availability::requested(&blocks, &statement.tables.head)
             .map_err(error::external("events"))?;
@@ -1477,7 +1429,7 @@ fn plan_lookup_scan(
     let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
     let blocks =
         relation::block_bounds(filters.filters, "block", blocks.clone(), UpperBound::Clamp);
-    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
+    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
     Ok(PlannedScan::Lookup(Box::new(PlannedLookup { events, entry, value: value.clone(), blocks })))
 }
 
@@ -1485,19 +1437,13 @@ fn plan_blocks_scan(
     statement: &Statement,
     upper: Option<u32>,
     filters: &ScanFilters<'_>,
-    collected: &mut Collected,
 ) -> Result<PlannedScan> {
     let cap = match upper {
         Some(block) => block,
         None => statement.tables.head.header().number,
     };
     let blocks = relation::block_bounds(filters.filters, "block", 0..=cap, UpperBound::Clamp);
-    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
-    if !blocks.is_empty() {
-        availability::requested(&blocks, &statement.tables.head)
-            .map_err(error::external("blocks"))?;
-        collected.inputs.push(Requested { entries: BTreeSet::new(), blocks: blocks.clone() });
-    }
+    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
     Ok(PlannedScan::Blocks { blocks })
 }
 
@@ -1533,8 +1479,8 @@ fn plan_extrinsics_scan(
     mut projection: storage::Projection,
 ) -> Result<PlannedScan> {
     let last = statement.tables.head.header().number;
-    let (cap, blocks) = history_bounds(filters.filters, 1, last, upper);
-    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
+    let (cap, blocks) = history_bounds(filters.filters, FIRST_EXECUTED_BLOCK, last, upper);
+    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
     if blocks.is_empty() {
         let schema = catalog_scan.empty_body(statement, cap, &projection)?;
         return Ok(PlannedScan::Empty { schema });
@@ -1625,13 +1571,8 @@ fn plan_point_scan(
         let state_start = *clock.blocks().start() - 1;
         let narrowed_blocks =
             relation::block_bounds(filters.filters, "block", state_start..=at, UpperBound::Clamp);
-        let narrowed_blocks = select_blocks(
-            statement,
-            narrowed_blocks,
-            filters.times,
-            filters.projected_time,
-            "block",
-        )?;
+        let narrowed_blocks = select_blocks(statement, narrowed_blocks, filters.times, "block")?;
+        block::time::require(&statement.view, &narrowed_blocks, &narrowed_blocks)?;
         if filters.times.is_some() || narrowed_blocks != (state_start..=at) {
             Some(narrowed_blocks)
         } else {
@@ -1649,28 +1590,29 @@ fn plan_changes_scan(
     upper: Option<u32>,
     filters: &ScanFilters<'_>,
     projection: storage::Projection,
-    collected: &mut Collected,
 ) -> Result<PlannedScan> {
     let (last, blocks) =
         history_bounds(filters.filters, 0, statement.tables.head.header().number, upper);
     let declared = statement.storage_declarations(name, last)?;
     let mut charge = statement.declaration_charge()?;
     let (chain, _) = declared.point(name, last, &mut charge)?;
-    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
-    let held = statement.view.write_ranges(&statement.tables.head);
-    availability::require_kept(&held, &blocks).map_err(error::external("changes"))?;
-    let runs = declared.runs(name, &blocks, &mut charge)?;
-    if !blocks.is_empty() {
-        collected.inputs.push(Requested {
-            entries: runs.iter().map(|run| run.declared.entry.clone()).collect(),
-            blocks: blocks.clone(),
-        });
+    let blocks = select_blocks(statement, blocks, filters.times, "block")?;
+    let kept: Vec<_> = statement
+        .view
+        .write_ranges(&statement.tables.head)
+        .into_iter()
+        .filter_map(|held| crate::preparation::overlap(held, &blocks))
+        .collect();
+    let mut runs = Vec::new();
+    for part in &kept {
+        runs.extend(declared.runs(name, part, &mut charge)?);
     }
     let keys = relation::key_equalities(filters.filters);
     Ok(PlannedScan::Changes(Box::new(PlannedChanges {
         name: name.clone(),
         chain,
         runs,
+        kept,
         from_range: *blocks.start()..=last,
         blocks,
         keys,
@@ -1793,36 +1735,18 @@ fn build_blocks(
     if blocks.is_empty() {
         return Ok(Arc::new(EmptyTable::new(block::fields())));
     }
-    let table = block::table(statement.view.clone(), statement.captured().blocks(), blocks.clone())
-        .map_err(|failure| blocks_not_kept(statement, name, failure))?;
+    let table = block::table(
+        statement.view.clone(),
+        statement.tables.head.clone(),
+        name.clone(),
+        blocks.clone(),
+    )?;
     Ok(Arc::new(status::table(
         statement,
         table.logical_plan().clone(),
         Some(BTreeSet::new()),
         blocks,
     )?))
-}
-
-fn blocks_not_kept(
-    statement: &Statement,
-    name: &TableReference,
-    failure: DataFusionError,
-) -> DataFusionError {
-    let head = statement.tables.head.header().number;
-    if let DataFusionError::External(source) = failure.find_root()
-        && let Some(shukuzo_store::StoreError::MissingHeader { block: missing }) =
-            source.downcast_ref::<shukuzo_store::StoreError>()
-        && let Some(from) =
-            shukuzo_store::metrics::Status::capture(&statement.tables.store).lowest_block
-        && *missing < from
-        && from <= head
-    {
-        let message = format!(
-            "{name}: this node keeps blocks {from} to {head}. Bound block at or after {from}."
-        );
-        return error::converted(error::SqlError::BlockNotKept(message.into_boxed_str()));
-    }
-    failure
 }
 
 fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewTable> {
@@ -1836,8 +1760,6 @@ fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewT
         .fields();
         return Ok(ViewTable::new(table::empty(table::views(&fields))?, None));
     }
-    availability::require_kept(statement.captured().writes(), &changes.blocks)
-        .map_err(error::external("changes"))?;
     let aligned = storage::align(
         statement,
         &changes.name,
@@ -1849,6 +1771,7 @@ fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewT
     history::changes(
         statement,
         changes.runs,
+        changes.kept,
         changes.blocks,
         &changes.keys,
         &aligned,
@@ -1959,8 +1882,8 @@ pub(crate) mod tests {
 
     pub(crate) struct BeforeHistory(pub parking_lot::Mutex<Option<Backfill>>);
 
-    pub(crate) fn before_history(state: &SessionState) {
-        if let Some(hook) = state.config().get_extension::<BeforeHistory>()
+    pub(crate) fn before_history(config: &datafusion::execution::config::SessionConfig) {
+        if let Some(hook) = config.get_extension::<BeforeHistory>()
             && let Some(backfill) = hook.0.lock().take()
         {
             backfill();
@@ -1979,7 +1902,7 @@ pub(crate) mod tests {
     }
 
     impl Statement {
-        /// A statement capturing `inputs` directly, for unit tests.
+        /// A statement pinned directly for unit tests.
         #[expect(
             clippy::disallowed_types,
             reason = "the statement holds empty once cells populated by the fixture"
@@ -1987,13 +1910,8 @@ pub(crate) mod tests {
         pub(crate) fn capture(
             tables: &Arc<Tables>,
             pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-            inputs: &[Requested],
         ) -> Self {
             let view = tables.store.read_view();
-            let captured = OnceLock::new();
-            let _ = captured.set(Arc::new(
-                view.history(&tables.head, inputs, Some(&history::query(pool).unwrap())).unwrap(),
-            ));
             Self {
                 tables: Arc::clone(tables),
                 pool: Arc::clone(pool),
@@ -2001,7 +1919,6 @@ pub(crate) mod tests {
                 inputs: parking_lot::Mutex::new(Vec::new()),
                 fields: FieldOwners::default(),
                 preparation: OnceLock::new(),
-                captured,
                 view,
                 declarations_only: false,
             }

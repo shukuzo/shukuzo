@@ -154,7 +154,16 @@ fn binary_commands() {
         assert!(shukuzo_store::testing::close_gap_blocks(&store, 29..=31).unwrap());
     }
     let (process, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
-    let [_, flight] = announced(&lines);
+    let [compiling, _, flight] = announcements(
+        &lines,
+        [
+            " INFO shukuzo::executor: Compiling runtime ",
+            " INFO shukuzo::serve: RPC addresses=\"",
+            " INFO shukuzo::serve: Flight SQL addresses=\"",
+        ],
+    );
+    assert_ne!(compiling, "");
+    let flight = format!("http://{flight}");
     let query_args = [
         "query",
         "--connect",

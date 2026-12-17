@@ -370,14 +370,14 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
         assert!(words.contains(expected), "{words}");
     }
     let (_, source) = tests::table(
-        &tests::statement(&session, [Entry::Extrinsics]),
+        &tests::statement(&session),
         Entry::Extrinsics,
         4093..=4094,
         shukuzo_store::schema::extrinsics(&Field::new("value", DataType::Binary, true)),
     )
     .unwrap();
     let plan = history::read(
-        &tests::statement(&session, [Entry::Extrinsics]),
+        &tests::statement(&session),
         4093..=4094,
         &history::Relation::BodyPositions,
         Vec::new(),
@@ -673,7 +673,7 @@ async fn events_and_extrinsics_preserve_values() {
     drop(files);
     let events = Entry::Main(Entry::of(&key).into_owned());
     let (_, source) = tests::table(
-        &tests::statement(&session, [events.clone()]),
+        &tests::statement(&session),
         events.clone(),
         4094..=4095,
         tests::fields(session.tables(), events, 4094..=4095),
@@ -1832,5 +1832,51 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
                 assert_eq!(actual.columns(), ordered.slice(start, length).columns(), "{sql}");
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn reversed_body_ordinals() {
+    let runtime = runtime::metadata_code(
+        1,
+        1,
+        calling::<wire::InnerV1, wire::OuterV1>(
+            scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            Vec::new(),
+        )
+        .into(),
+    );
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]);
+    let leaves = [7, 13].map(|value| wire::OuterV1::Ledger(wire::InnerV1::Store(value)));
+    let mut bytes = Preamble::<(), (), ()>::Bare(4).encode();
+    wire::OuterV1::Ledger(wire::InnerV1::Batch(Vec::from(leaves))).encode_to(&mut bytes);
+    let body = OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap();
+    let hash = hex::encode(sp_core::hashing::blake2_256(&body.encode()));
+    let (_directory, store, _, _) = tests::closed(
+        vec![state; 3],
+        [Vec::new(), vec![body.clone(); 3], vec![body; 3]],
+        None,
+        &[],
+    );
+    let session = tests::session(&store, 64 << 20).await;
+    for filter in [String::new(), format!("AND hash = X'{hash}'")] {
+        let sql = format!(
+            "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095 {filter} ORDER BY block DESC, extrinsic DESC LIMIT 2"
+        );
+        let rows = tests::ordered_rows(&session, &sql).await;
+        assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[2, 1]);
+    }
+    for (source, extrinsics, calls) in [
+        ("calls", [2, 2, 2, 1, 1], [2, 1, 0, 2, 1]),
+        ("calls.Ledger.Store", [2, 2, 1, 1, 0], [2, 1, 2, 1, 2]),
+    ] {
+        let session = tests::session(&store, 64 << 20).await;
+        let sql = format!(
+            "SELECT block, extrinsic, call FROM {source} WHERE block BETWEEN 4094 AND 4095 ORDER BY block DESC, extrinsic DESC, call DESC LIMIT 5"
+        );
+        let rows = tests::ordered_rows(&session, &sql).await;
+        assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &extrinsics);
+        assert_eq!(rows.column(2).as_primitive::<UInt32Type>().values(), &calls);
+        assert_eq!(session.control().blocks_read(), 1, "{sql}");
     }
 }

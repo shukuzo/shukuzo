@@ -2427,11 +2427,7 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
     ] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
         let result = session.stream(sql, Vec::new()).await;
-        let error = if refused == "extrinsics" {
-            result.unwrap().try_next().await.unwrap_err()
-        } else {
-            result.err().unwrap()
-        };
+        let error = result.unwrap().try_next().await.unwrap_err();
         assert_eq!(
             crate::error::wording(&error).to_string(),
             format!(

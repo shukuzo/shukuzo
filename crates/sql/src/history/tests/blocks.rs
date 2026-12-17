@@ -45,10 +45,7 @@ pub(crate) fn table(
     blocks: RangeInclusive<u32>,
 ) -> datafusion::common::Result<datafusion::catalog::view::ViewTable> {
     let view = session.tables().store.read_view();
-    let source = view
-        .blocks(&session.tables().head, blocks.clone(), None)
-        .map_err(crate::error::external("blocks"))?;
-    block::table(view, Arc::new(source), blocks)
+    block::table(view, session.tables().head.clone(), "blocks".into(), blocks)
 }
 
 /// `result` failed with the store error of `kind` that `expected` accepts.
@@ -529,9 +526,13 @@ async fn preserve_closed_bodies() {
             runtimes::collect(&context, "SELECT block, hash FROM blocks ORDER BY block").await,
             rows
         );
-        refused(table(&session, 1..=4091), ErrorKind::Unavailable, |error| {
-            matches!(error, shukuzo_store::StoreError::MissingHeader { block: 1 })
-        });
+        let error =
+            tests::first_error(&session, "SELECT hash FROM blocks WHERE block BETWEEN 1 AND 4091")
+                .await;
+        assert_eq!(
+            crate::error::wording(&error).to_string(),
+            "blocks: this node keeps blocks 4092 to 4095. Bound block at or after 4092."
+        );
     }
 }
 
@@ -1035,20 +1036,22 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     );
     assert_eq!(store.read_view().clock().unwrap().blocks(), 4093..=4099);
     let mut session = tests::session(&store, 64 << 20).await;
-    for sql in [
-        "SELECT * FROM blocks",
-        "SELECT timestamp FROM blocks ORDER BY block DESC LIMIT 1",
-        "SELECT timestamp FROM blocks LIMIT 0",
-    ] {
-        let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
-        let text = crate::wording(&error).to_string();
-        assert!(
-            text.contains("runtime from block 4093")
-                && text.contains("WHERE block >= 4093")
-                && text.contains("without timestamp"),
-            "{text}"
-        );
-    }
+    let (_, stream) = tests::executed(&session, "SELECT * FROM blocks").await;
+    let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+    let text = crate::wording(&error).to_string();
+    assert!(
+        text.contains("runtime from block 4093")
+            && text.contains("WHERE block >= 4093")
+            && text.contains("without timestamp"),
+        "{text}"
+    );
+    let latest =
+        tests::rows(&mut session, "SELECT timestamp FROM blocks ORDER BY block DESC LIMIT 1").await;
+    assert_eq!(latest.column(0).as_primitive::<TimestampMillisecondType>().values(), &[4_099_000]);
+    assert_eq!(
+        tests::rows(&mut session, "SELECT timestamp FROM blocks LIMIT 0").await.num_rows(),
+        0
+    );
     for sql in [
         "SELECT * FROM blocks WHERE block >= 4093",
         "SELECT block, hash FROM blocks WHERE block >= 4093",
@@ -1139,7 +1142,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
 }
 
 fn proof_at(statement: &crate::tables::Statement, block: u32) -> Option<Vec<u8>> {
-    let rows = statement.captured().blocks();
+    let rows = statement.view.blocks(&statement.tables.head, block..=block, None).unwrap();
     let mut headers = rows.headers(
         block..=block,
         Direction::Forward,
@@ -1803,7 +1806,8 @@ async fn temporal_block_coverage_follows_the_authored_number() {
     let mut session = tests::session(&store, 64 << 20).await;
     for name in ["blocks", "public.blocks"] {
         let sql = format!("SELECT count(*) FROM {name} LIMIT 0");
-        let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
+        assert_eq!(tests::rows(&mut session, &sql).await.num_rows(), 0);
+        let error = tests::first_error(&session, &format!("SELECT count(*) FROM {name}")).await;
         let wording = crate::error::wording(&error);
         assert_eq!(
             wording.to_string(),
@@ -1906,7 +1910,7 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
 }
 
 #[tokio::test]
-async fn temporal_timestamp_coverage_is_checked_before_limit_zero() {
+async fn temporal_timestamp_coverage_is_checked_when_read() {
     let (runtime, key) = timestamp_code(0);
     let state =
         BTreeMap::from([(Vec::from(well_known_keys::CODE), runtime), (key, 542_u64.encode())]);
@@ -1917,11 +1921,92 @@ async fn temporal_timestamp_coverage_is_checked_before_limit_zero() {
     let rows = tests::rows(&mut session, "SELECT block FROM blocks WHERE block = 1").await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[1]);
     let sql = "SELECT timestamp FROM blocks WHERE block = 1 LIMIT 0";
-    let error = session
-        .stream(sql, Vec::new())
-        .await
-        .err()
-        .expect("the timestamp declaration is invalid before output admission");
+    assert_eq!(tests::rows(&mut session, sql).await.num_rows(), 0);
+    let error = tests::first_error(&session, "SELECT timestamp FROM blocks WHERE block = 1").await;
     let message = shukuzo_core::error::report(&error);
     assert!(message.contains("timestamp") && message.contains("block 1"), "{message}");
+}
+
+#[tokio::test]
+async fn suffix_stream_refuses_at_gap() {
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]);
+    let body = OpaqueExtrinsic::from_bytes(&vec![4_u8, 0, 1].encode()).unwrap();
+    let (_directory, store, _, _) =
+        tests::closed(vec![state; 3], [Vec::new(), vec![body.clone()], vec![body]], None, &[]);
+    let session = tests::session(&store, 64 << 20).await;
+    let (_, mut stream) =
+        tests::executed(&session, "SELECT block FROM extrinsics ORDER BY block DESC").await;
+    let mut blocks = Vec::new();
+    let error = loop {
+        match stream.try_next().await {
+            Ok(Some(rows)) => {
+                blocks.extend_from_slice(rows.column(0).as_primitive::<UInt32Type>().values())
+            }
+            Ok(None) => panic!("missing history must end the stream with an error"),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(blocks, [4095, 4094]);
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "extrinsics: no history is kept at block 4092; `shukuzo status` names the history this store keeps"
+    );
+}
+
+#[tokio::test]
+async fn limit_inside_coverage() {
+    let (code, key) = timestamp_code(10);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (key, 1_u64.encode())]);
+    let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT block, timestamp, hash FROM blocks ORDER BY block DESC LIMIT 1",
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4095]);
+    assert!(!rows.column(1).is_null(0));
+}
+
+#[tokio::test]
+async fn timestamp_order() {
+    let (code, key) = timestamp_code(10);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (key, 1_u64.encode())]);
+    let states = vec![state; 4];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, json!({}), json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    let session = tests::session(&store, 64 << 20).await;
+    for (order, expected) in [
+        ("WHERE block > 0 ORDER BY timestamp DESC", [3, 2]),
+        ("ORDER BY timestamp NULLS FIRST", [0, 1]),
+        ("ORDER BY timestamp DESC NULLS LAST", [3, 2]),
+    ] {
+        let sql = format!("SELECT block FROM blocks {order} LIMIT 2");
+        let rows = tests::ordered_rows(&session, &sql).await;
+        assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &expected);
+    }
+}
+
+#[tokio::test]
+async fn filtered_blocks_capture_once_per_file() {
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]);
+    let states = vec![state; 6];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, json!({}), json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    let mut head = Head::new(Arc::clone(&store));
+    let captures =
+        Arc::new(crate::probe::tests::HistoryCaptures(core::sync::atomic::AtomicUsize::new(0)));
+    let config = head.template_mut().config().take().unwrap();
+    *head.template_mut().config() = Some(config.with_extension(Arc::clone(&captures)));
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let target = hex::encode(headers[1].parent_hash);
+    let sql = format!(
+        "SELECT block FROM blocks WHERE parent_hash = X'{target}' ORDER BY block DESC LIMIT 1"
+    );
+    let rows = tests::ordered_rows(&session, &sql).await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[1]);
+    assert_eq!(session.control().blocks_read(), 5);
+    assert_eq!(captures.0.load(core::sync::atomic::Ordering::Relaxed), 1);
 }

@@ -15,6 +15,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_core::storage::KeyBatch;
 use shukuzo_store::file::Version;
+use shukuzo_store::import::Direction;
 use shukuzo_store::{ReadView, StoreError, schema};
 
 use crate::history::{Declared, Typed};
@@ -765,7 +766,9 @@ impl DeclaredBodyProjection {
         let mut held = decoding.decoded.split(0);
         let step = self.input_limit(decoding);
         let skip_empty = decoding.scan.is_some_and(|scan| scan.exclude_empty);
+        let reverse = decoding.scan.is_some_and(|scan| scan.reverse == Direction::Reverse);
         for version in versions {
+            let start = parts.len();
             let extrinsics = version.extrinsics().map_err(error::external("history"))?;
             // Bound: each step consumes one entry of the block's body.
             for next in extrinsics {
@@ -783,9 +786,20 @@ impl DeclaredBodyProjection {
                     hashed: next.hashed,
                     bytes: next.ordinal.map(|_| next.encoded),
                 });
-                if parts.len() < step.min(*remaining) {
+                if reverse || parts.len() < step.min(*remaining) {
                     continue;
                 }
+                self.emit_parts(&parts, step, decoding, remaining, output)?;
+                parts.clear();
+                if *remaining == 0 {
+                    return Ok(());
+                }
+            }
+            if !reverse {
+                continue;
+            }
+            parts.get_mut(start..).expect("the appended body is the suffix").reverse();
+            if parts.len() >= step.min(*remaining) {
                 self.emit_parts(&parts, step, decoding, remaining, output)?;
                 parts.clear();
                 if *remaining == 0 {
@@ -966,7 +980,7 @@ impl DeclaredBodyProjection {
                 &blocks,
                 decoded,
                 fields.fields(),
-                remaining,
+                (remaining, decoding.scan.map(|scan| scan.reverse).unwrap_or(Direction::Forward)),
                 window,
                 |predicate, expanded, scratch| {
                     Self::columns(

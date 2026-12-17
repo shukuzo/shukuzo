@@ -35,7 +35,7 @@ use shukuzo_store::{ReadView, import};
 use crate::predicate::{self, Predicate};
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
-use crate::{session, table};
+use crate::{history, session, table};
 
 pub(crate) mod time;
 
@@ -141,13 +141,16 @@ pub(crate) fn fields() -> SchemaRef {
 
 pub(crate) fn table(
     view: ReadView,
-    source: Arc<import::Blocks>,
+    head: shukuzo_store::finality::Finalized,
+    name: datafusion::common::TableReference,
     blocks: RangeInclusive<u32>,
 ) -> Result<ViewTable> {
-    source.require_headers(&blocks).map_err(crate::error::external("blocks"))?;
+    shukuzo_store::availability::requested(&blocks, &head)
+        .map_err(crate::error::external("blocks"))?;
     let source = BlocksTable {
         view,
-        source,
+        head,
+        name,
         range: blocks,
         columns: Vec::from(BlocksColumn::ALL),
         schema: fields(),
@@ -165,8 +168,9 @@ pub(crate) fn table(
 #[derive(Debug, Clone)]
 pub(crate) struct BlocksTable {
     view: ReadView,
-    source: Arc<import::Blocks>,
-    /// The captured blocks the pushed block and timestamp filters select, each with a header.
+    head: shukuzo_store::finality::Finalized,
+    name: datafusion::common::TableReference,
+    /// The blocks selected by the pushed filters.
     range: RangeInclusive<u32>,
     columns: Vec<BlocksColumn>,
     schema: SchemaRef,
@@ -219,28 +223,18 @@ impl TableProvider for BlocksTable {
                 .iter()
                 .filter(|filter| !predicate::ranged(filter) && !predicate::hashed(filter)),
         )?;
-        if columns.contains(&BlocksColumn::Timestamp)
-            || predicate
-                .as_ref()
-                .is_some_and(|predicate| predicate.schema.index_of("timestamp").is_ok())
-        {
-            time::require(
-                self.view.clock().map_err(crate::error::external("timestamp"))?.as_ref(),
-                &range,
-                "block",
-            )?;
-        }
         if range.is_empty() {
             return Ok(Arc::new(EmptyExec::new(schema)));
         }
         let properties = Arc::new(
-            crate::order::properties(&schema, &["block"])
+            time::ordered(crate::order::properties(&schema, &["block"]), &self.view, &range)?
                 .with_scheduling_type(SchedulingType::Cooperative),
         );
         Ok(Arc::new(Scan {
             source: Self {
                 view: self.view.clone(),
-                source: Arc::clone(&self.source),
+                head: self.head.clone(),
+                name: self.name.clone(),
                 range,
                 columns,
                 schema,
@@ -332,10 +326,12 @@ impl ExecutionPlan for Scan {
         // literal that cannot be null, where the statement's declared schema says it can.
         let rows = self.source.selected(self.source.limit).as_ref().map(count).unwrap_or(0);
         Ok(Arc::new(Statistics {
-            num_rows: if self.predicate.is_none() {
+            num_rows: if self.predicate.is_some() {
+                Precision::Absent
+            } else if self.source.kept(&self.source.range) {
                 Precision::Exact(rows)
             } else {
-                Precision::Absent
+                Precision::Inexact(rows)
             },
             total_byte_size: Precision::Absent,
             column_statistics: self.source.columns.iter().copied().map(nulls).collect(),
@@ -377,6 +373,9 @@ impl ExecutionPlan for Scan {
 }
 
 struct Headers<'batch> {
+    context: &'batch TaskContext,
+    file: &'batch RangeInclusive<u32>,
+    source: &'batch mut Option<(RangeInclusive<u32>, Arc<import::Blocks>)>,
     memory: &'batch MemoryReservation,
     counters: Option<&'batch [Count; COUNTERS]>,
     control: Option<&'batch StatementControl>,
@@ -461,7 +460,7 @@ impl BlocksTable {
         let source = self.clone();
         let batch_size = context.session_config().batch_size();
         let control = context.session_config().get_extension::<StatementControl>();
-        table::stream("block", Arc::clone(&self.schema), context, move |pending| {
+        table::stream("block", Arc::clone(&self.schema), Arc::clone(&context), move |pending| {
             let memory = Arc::clone(pending);
             let filter_columns: Vec<_> = BlocksColumn::filtered(predicate.as_deref()).collect();
             let width = source
@@ -471,6 +470,13 @@ impl BlocksTable {
                 .map(|column| column.width())
                 .sum::<usize>();
             let step = batch_size.min(table::BATCH_BYTES / width.max(1));
+            let mut from = source.view.lowest_number().unwrap_or(1);
+            if source.columns.contains(&BlocksColumn::Timestamp)
+                || filter_columns.contains(&BlocksColumn::Timestamp)
+            {
+                let clock = source.view.clock().map_err(crate::error::external("timestamp"))?;
+                from = from.max(*clock.blocks().start());
+            }
             let mut remaining = source.selected(None);
             let mut left = source.limit.unwrap_or(usize::MAX);
             let retain = filter_columns.iter().copied().any(BlocksColumn::needs_header)
@@ -479,13 +485,17 @@ impl BlocksTable {
                 Some(predicate) => Some((predicate, table::charge(Arc::new(memory.new_empty()))?)),
                 None => None,
             };
+            let mut captured = None;
             Ok(core::iter::from_fn(move || {
                 if left == 0 {
                     return None;
                 }
-                let range = source.next_batch(&mut remaining, step.min(left))?;
+                let (file, range) = source.next_batch(&mut remaining, step.min(left), from)?;
                 let _ = memory.free();
                 let mut input = Headers {
+                    context: &context,
+                    file: &file,
+                    source: &mut captured,
                     memory: &memory,
                     counters: counters.as_ref(),
                     control: control.as_deref(),
@@ -507,6 +517,12 @@ impl BlocksTable {
         condition: &mut Option<(Arc<Predicate>, shukuzo_core::memory::Charge)>,
         input: &mut Headers<'_>,
     ) -> Result<RecordBatch> {
+        if self.columns.contains(&BlocksColumn::Timestamp)
+            || columns.contains(&BlocksColumn::Timestamp)
+        {
+            time::require(&self.view, range, &self.range)?;
+        }
+        self.require(range)?;
         let mut rows = Vec::new();
         let mut window;
         let selected = if let Some((predicate, scratch)) = condition {
@@ -540,26 +556,35 @@ impl BlocksTable {
         Some(if self.reverse { end - span..=end } else { start..=start + span })
     }
 
+    fn kept(&self, range: &RangeInclusive<u32>) -> bool {
+        *range.end() == 0
+            || self.view.lowest_number().is_some_and(|from| (*range.start()).max(1) >= from)
+    }
+
     fn next_batch(
         &self,
         remaining: &mut Option<RangeInclusive<u32>>,
         step: usize,
-    ) -> Option<RangeInclusive<u32>> {
-        let (start, end) = remaining.take()?.into_inner();
-        let span = u32::try_from(step - 1).expect("one batch fits u32").min(end - start);
-        if self.reverse {
-            let first = end - span;
-            if first > start {
-                *remaining = Some(start..=first - 1);
+        from: u32,
+    ) -> Option<(RangeInclusive<u32>, RangeInclusive<u32>)> {
+        let range = remaining.take()?;
+        let direction = self.direction();
+        let mut file = history::coverage(&self.view, &range, direction);
+        let at = history::first(&file, direction);
+        let span = u32::try_from(step - 1).expect("one batch fits u32");
+        let batch = if self.reverse {
+            if from <= at && from > 1 {
+                file = (*file.start()).max(from)..=at;
             }
-            Some(first..=end)
+            (*file.start()).max(at.saturating_sub(span))..=at
+        } else if at == 0 && from > 1 {
+            file = 0..=0;
+            0..=0
         } else {
-            let last = start + span;
-            if last < end {
-                *remaining = Some(last + 1..=end);
-            }
-            Some(start..=last)
-        }
+            at..=(*file.end()).min(at.saturating_add(span))
+        };
+        *remaining = history::after(&range, &batch, direction);
+        Some((file, batch))
     }
 
     fn numbers(
@@ -567,6 +592,29 @@ impl BlocksTable {
         range: RangeInclusive<u32>,
     ) -> Either<core::iter::Rev<RangeInclusive<u32>>, RangeInclusive<u32>> {
         if self.reverse { Either::Left(range.rev()) } else { Either::Right(range) }
+    }
+
+    fn require(&self, range: &RangeInclusive<u32>) -> Result<()> {
+        if !self.kept(range) {
+            let name = &self.name;
+            let head = self.head.header().number;
+            if let Some(from) = self.view.lowest_number()
+                && from <= head
+            {
+                let message = format!(
+                    "{name}: this node keeps blocks {from} to {head}. Bound block at or after {from}."
+                );
+                return Err(crate::error::converted(crate::error::SqlError::BlockNotKept(
+                    message.into_boxed_str(),
+                )));
+            }
+            return Err(crate::error::external("blocks")(
+                shukuzo_store::StoreError::MissingHeader {
+                    block: if self.reverse { *range.end() } else { *range.start() },
+                },
+            ));
+        }
+        Ok(())
     }
 
     fn batch(
@@ -650,6 +698,25 @@ impl BlocksTable {
         mut headers: Option<&mut BinaryViewBuilder>,
         reads: &mut shukuzo_store::file::Reads,
     ) -> Result<()> {
+        if selected.is_none_or(|rows| !rows.is_empty())
+            && !input.source.as_ref().is_some_and(|(covered, _)| {
+                covered.contains(range.start()) && covered.contains(range.end())
+            })
+        {
+            let request = import::Requested {
+                entries: std::collections::BTreeSet::new(),
+                blocks: input.file.clone(),
+            };
+            crate::probe::reach(crate::probe::Site::BeforeHistory {
+                config: input.context.session_config(),
+            });
+            let query = history::query(input.context.memory_pool())?;
+            let history = self
+                .view
+                .history(&self.head, &[request], Some(&query))
+                .map_err(crate::error::external("tables"))?;
+            *input.source = Some((input.file.clone(), history.blocks()));
+        }
         let Some(rows) = selected else {
             return self.headers(range, range, input, hashes, headers, reads);
         };
@@ -682,7 +749,8 @@ impl BlocksTable {
                 memory.try_grow(count(range) * size_of::<shukuzo_store::finality::Row>())?;
                 held.reserve(count(range));
             }
-            Some(self.source.headers(
+            let (_, source) = input.source.as_ref().expect("the batch has captured its headers");
+            Some(source.headers(
                 range.clone(),
                 self.direction(),
                 import::HeaderProof::Omit,

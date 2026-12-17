@@ -1545,7 +1545,7 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
     *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
     let server = Arc::new(Server::new(Arc::new(head), 64 << 20, 1 << 30, None));
     let connection = Arc::new(Connection::new(16 << 20));
-    let sql = "SELECT max(block) AS head, $1 AS marker FROM blocks";
+    let sql = "SELECT max(block) AS head, $1 AS marker FROM blocks WHERE header <> X''";
     let id = connection.prepare(&server.sequence, String::from(sql)).unwrap();
     let command = CommandPreparedStatementQuery { prepared_statement_handle: id.into() };
     let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
@@ -1580,10 +1580,10 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
         for source in [&other, &connection] {
             let reader =
                 server.do_get(connected(ticket.clone(), source)).await.unwrap().into_inner();
-            assert!(hook.0.lock().is_none());
             let mut batches =
                 FlightRecordBatchStream::new_from_flight_data(statement_data(reader).map(Ok));
             let row = batches.try_next().await.unwrap().unwrap();
+            assert!(hook.0.lock().is_none());
             assert_eq!(row.schema().fields(), schema.fields());
             assert_eq!(status(&row.schema())["head"]["number"], expected);
             assert_eq!(

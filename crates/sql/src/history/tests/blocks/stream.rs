@@ -199,8 +199,6 @@ async fn header_scans_grow_per_batch_and_file() {
     let shared: Arc<dyn MemoryPool> = Arc::new(Pool::new(64 << 20));
     let head = &session.tables().head;
     let view = store.read_view();
-    let budget = crate::history::query(&shared).unwrap();
-    let source = view.blocks(head, scanned.clone(), Some(&budget)).unwrap();
     let context = SessionContext::new_with_state(
         SessionStateBuilder::new_from_existing(tests::context(&session).state())
             .with_config(session.state().config().clone().with_batch_size(32))
@@ -209,7 +207,7 @@ async fn header_scans_grow_per_batch_and_file() {
             )
             .build(),
     );
-    let blocks = block::table(view, Arc::new(source), scanned).unwrap();
+    let blocks = block::table(view, head.clone(), "blocks".into(), scanned).unwrap();
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
     let batches =
         context.sql("SELECT block, hash FROM blocks").await.unwrap().collect().await.unwrap();

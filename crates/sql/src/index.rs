@@ -113,7 +113,7 @@ impl Relation {
         let batch_rows = context.session_config().batch_size().max(1);
         let control = context.session_config().get_extension::<StatementControl>();
         crate::table::stream("indexed storage keys", Arc::clone(&schema), context, move |_output| {
-            let prepared = request.prepare(blocks, direction, fetch, &pool, None)?;
+            let prepared = request.prepare(blocks, direction, &pool)?;
             let admit = prepared.charge()?;
             Ok(KeyBatches {
                 prepared,

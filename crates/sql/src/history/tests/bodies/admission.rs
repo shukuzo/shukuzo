@@ -373,7 +373,13 @@ async fn held_value_programs_are_charged_to_the_selection() {
         let planned = pool.reserved();
         let config = session.state().config().clone().with_batch_size(1);
         // Charge input buffers separately so only the projection changes the statement's figure.
-        let input = datafusion::execution::TaskContext::default().with_session_config(config);
+        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(64 << 20)))
+            .build_arc()
+            .unwrap();
+        let input = datafusion::execution::TaskContext::default()
+            .with_session_config(config)
+            .with_runtime(runtime);
         let output = crate::table::charge(Arc::new(scan.projection_memory.new_empty())).unwrap();
         let mut batches = crate::history::batches::batches(
             Arc::clone(source),

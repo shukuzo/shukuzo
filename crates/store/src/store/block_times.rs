@@ -166,7 +166,7 @@ const _: () = assert!(size_of::<Run>() == 72, "a clock run occupies 72 bytes");
 impl Run {
     fn duration(&self, block: u32) -> Result<u64, StoreError> {
         let Some((hash, duration)) = self.code else {
-            return Err(StoreError::MissingCode { block });
+            return Err(StoreError::MissingTimeCode { first: block, last: block });
         };
         let conflict = match duration {
             Duration::Declared(value) => return Ok(value),
@@ -251,13 +251,12 @@ impl Clock {
         start(bytes, run.duration(block)?)
     }
 
-    /// The first block in `blocks` satisfying a monotone test of its slot start, or the
-    /// successor of the last block if none satisfies it.
-    pub fn first<F: Fn(i64) -> bool>(
+    /// Visits each boundary inside `blocks` where the slot duration decreases.
+    pub fn shorter_durations<F: FnMut(u32) -> Result<(), StoreError>>(
         &self,
-        blocks: RangeInclusive<u32>,
-        test: F,
-    ) -> Result<u32, StoreError> {
+        blocks: &RangeInclusive<u32>,
+        mut visit: F,
+    ) -> Result<(), StoreError> {
         // Slots increase within a run. Only a shorter duration can invert their products.
         let at = self.runs.partition_point(|run| *run.blocks.end() < *blocks.start());
         let mut previous = None;
@@ -267,13 +266,27 @@ impl Clock {
                 break;
             }
             let duration = run.duration(first.max(*blocks.start()))?;
-            if previous.is_some_and(|before| duration < before)
-                && self.at(first - 1)? > self.at(first)?
-            {
-                return Err(StoreError::TimeInversion { block: first });
+            if previous.is_some_and(|before| duration < before) {
+                visit(first)?;
             }
             previous = Some(duration);
         }
+        Ok(())
+    }
+
+    /// The first block in `blocks` satisfying a monotone test of its slot start, or the
+    /// successor of the last block if none satisfies it.
+    pub fn first<F: Fn(i64) -> bool>(
+        &self,
+        blocks: RangeInclusive<u32>,
+        test: F,
+    ) -> Result<u32, StoreError> {
+        self.shorter_durations(&blocks, |block| {
+            if self.at(block - 1)? > self.at(block)? {
+                return Err(StoreError::TimeInversion { block });
+            }
+            Ok(())
+        })?;
         let mut lower = *blocks.start();
         let mut upper = blocks.end().checked_add(1).ok_or(StoreError::InvalidRange)?;
         // Bound: each probe halves the remaining block range.

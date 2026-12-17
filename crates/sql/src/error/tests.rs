@@ -51,7 +51,7 @@ async fn no_refusal_carries_engine_rust_or_arrow_spelling() {
     let plan = || DataFusionError::Plan(String::from("table 'missing_table' not found"));
     let mut failures: Vec<_> = [
         ArrowError::NotYetImplemented(String::from("the kernel for this type")),
-        ArrowError::ExternalError(Box::new(SqlError::SizeOverflow)),
+        ArrowError::ExternalError(Box::new(SqlError::ExpandedTooLarge)),
         ArrowError::CastError(String::from("Cannot cast string 'a' to value of Int64 type")),
         ArrowError::MemoryError(String::from("could not allocate 64 bytes")),
         ArrowError::ParseError(String::from("'a' is not a number")),
@@ -101,7 +101,7 @@ async fn no_refusal_carries_engine_rust_or_arrow_spelling() {
         DataFusionError::ExecutionJoin(Box::new(cancelled)),
         DataFusionError::ResourcesExhausted(String::from("the statement held 7 of 8 bytes")),
         DataFusionError::External(Box::new(tonic::Status::cancelled("SQL statement cancelled"))),
-        DataFusionError::External(Box::new(SqlError::SizeOverflow)),
+        DataFusionError::External(Box::new(SqlError::ExpandedTooLarge)),
         DataFusionError::External(Box::new(StoreError::MissingHistory { block: 1 })),
         DataFusionError::Context(String::from("history"), Box::new(plan())),
         DataFusionError::Substrait(String::from("the plan does not decode")),
