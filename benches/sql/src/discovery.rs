@@ -89,9 +89,15 @@ pub(crate) fn run() {
     let (_directory, store) = small::store();
     let head = store.finalized(None).unwrap().unwrap();
     let owner = Arc::new(Head::new(store));
-    let server = Server::new(Arc::clone(&owner), memory::QUERY_BYTES, 1 << 30, None);
-    let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
     let runtime = query::runtime();
+    let server = Server::new(
+        Arc::clone(&owner),
+        memory::QUERY_BYTES,
+        1 << 30,
+        None,
+        runtime.handle().clone(),
+    );
+    let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
     let names = query::answer(
         &runtime,
         &owner,

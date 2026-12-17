@@ -1188,7 +1188,13 @@ async fn point_schema_follows_the_history_through_the_requested_head() {
     let command = CommandStatementQuery { query: sql.into(), transaction_id: None };
     for order in [[4097, 4094], [4094, 4097]] {
         let head = Arc::new(Head::new(Arc::clone(&store)));
-        let server = crate::flight::Server::new(Arc::clone(&head), 64 << 20, 1 << 30, None);
+        let server = crate::flight::Server::new(
+            Arc::clone(&head),
+            64 << 20,
+            1 << 30,
+            None,
+            tokio::runtime::Handle::current(),
+        );
         let _first = head.declared(Some(&BlockId::Number(order[0]))).unwrap().unwrap();
         for block in order {
             let mut request = attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
@@ -1512,8 +1518,13 @@ async fn table_columns_do_not_read_history() {
                 .collect::<Vec<_>>()
         );
         let before_server = Arc::strong_count(&store);
-        let server =
-            crate::flight::Server::new(Arc::new(Head::new(Arc::clone(&store))), 1, 1 << 30, None);
+        let server = crate::flight::Server::new(
+            Arc::new(Head::new(Arc::clone(&store))),
+            1,
+            1 << 30,
+            None,
+            tokio::runtime::Handle::current(),
+        );
         let warm = CommandGetTables { include_schema: true, ..Default::default() };
         let _ = server
             .get_schema(attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(

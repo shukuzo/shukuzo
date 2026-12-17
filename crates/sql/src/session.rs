@@ -81,7 +81,7 @@ const JOIN_INLIST_MAX_VALUES: usize = 8192;
 /// Maximum byte budget for build-side IN-list dynamic filters pushed into probe scans.
 const JOIN_INLIST_MAX_BYTES: usize = 512 * 1024;
 
-/// Tasks spawned by a statement run only while its reader asks for a message.
+/// Tasks spawned by a statement run only while its driver advances it.
 #[clippy::has_significant_drop]
 pub(crate) struct Driver<S> {
     stream: S,

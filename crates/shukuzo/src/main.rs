@@ -616,18 +616,18 @@ fn output<
     }
 }
 
-/// The Flight SQL server over `store`, which calls runtime APIs through the client's executor and
-/// reports to the node's metrics registry when it has one.
-fn flight_server(
+/// The Flight SQL head and metrics over `store`, which calls runtime APIs through the client's
+/// executor and reports to the node's metrics registry when it has one.
+fn flight_head(
     config: &Configuration,
     store: &Arc<Store>,
     partial: &service::Service,
-) -> Result<Server, CommandError> {
+) -> Result<(Arc<Head>, Option<shukuzo_sql::flight::Metrics>), CommandError> {
     let metrics =
         config.prometheus_registry().map(shukuzo_sql::flight::Metrics::register).transpose()?;
     let head = Head::new(Arc::clone(store))
         .with_executor(Arc::new(partial.parts.client.executor().clone()));
-    Ok(Server::new(Arc::new(head), QUERY_BYTES, QUERY_MEMORY, metrics))
+    Ok((Arc::new(head), metrics))
 }
 
 /// What the start's blocking work hands back once the store is open and the client assembled.
@@ -707,7 +707,7 @@ async fn serve(
     let prepared = prepared?;
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
-    let server = flight_server(&configured, &store, &partial)?;
+    let flight_sql = flight_head(&configured, &store, &partial)?;
     let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
     let listening = addresses(&flight)?;
     let width = listeners.width();
@@ -720,7 +720,7 @@ async fn serve(
                 return Err(CommandError::from(error));
             }
         };
-    if let Err(error) = spawn_flight(&task_manager, &store, flight, server, width) {
+    if let Err(error) = spawn_flight(&task_manager, &store, flight, flight_sql, width) {
         // reason: a failed start's report precedes the end of the tasks it started.
         *tasks = Some(task_manager);
         return Err(error);
@@ -731,23 +731,27 @@ async fn serve(
     Ok((task_manager, store, shutdown))
 }
 
-/// The runtime SQL serves on: Flight's listeners, its connections and every statement, planned
-/// on its threads' stacks. Its owner's drop ends it without waiting, so a task may own it.
+/// The runtimes SQL serves on: Flight's wire workers and the statement pool. Dropping ends both
+/// without waiting, so a task may own them.
 #[clippy::has_significant_drop]
-struct Sql(Option<tokio::runtime::Runtime>);
+struct Sql {
+    wire: Option<tokio::runtime::Runtime>,
+    statements: Option<tokio::runtime::Runtime>,
+}
 
 impl Drop for Sql {
     fn drop(&mut self) {
-        // reason: only this drop takes the runtime.
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
+        // reason: only this drop takes the runtimes.
+        for runtime in [&mut self.wire, &mut self.statements] {
+            if let Some(runtime) = runtime.take() {
+                runtime.shutdown_background();
+            }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn sql_thread_start() -> impl Fn() {
-    // Blocking threads inherit the worker's nice value, so set one target for both.
     let nice =
         rustix::process::getpriority_process(None).expect("a thread can read its own priority");
     move || {
@@ -761,33 +765,39 @@ fn sql_thread_start() -> impl Fn() {
     || {}
 }
 
-/// Starts listening on Flight SQL's reserved `sockets` and serves them on the SQL runtime, which a
-/// task on `task_manager` owns, so the node's stop ends every statement.
+/// Starts listening on Flight SQL's reserved `sockets` on the wire runtime, with statement work on
+/// the statement pool; a task on `task_manager` owns both, so the node's stop ends every statement.
 fn spawn_flight(
     task_manager: &TaskManager,
     store: &Arc<Store>,
     sockets: Vec<listener::Socket>,
-    server: Server,
+    flight_sql: (Arc<Head>, Option<shukuzo_sql::flight::Metrics>),
     width: core::num::NonZero<usize>,
 ) -> Result<(), CommandError> {
     let mut listening = Vec::with_capacity(sockets.len());
     for socket in sockets {
         listening.push(listener::listen(socket)?);
     }
-    // reason: dropping a runtime in the start's async context panics in Tokio, so nothing
-    // fallible follows its build and only `Sql` drops it.
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    let builder = builder
-        .worker_threads(width.get())
-        .thread_name("shukuzo-sql")
+    // reason: dropping a runtime in the start's async context panics in Tokio, so each runtime
+    // moves into `Sql` as soon as it is built and only `Sql` drops it.
+    let statements = tokio::runtime::Builder::new_current_thread()
+        .thread_name("shukuzo-statement")
         .thread_stack_size(shukuzo_sql::flight::PLANNING_STACK_BYTES)
         .max_blocking_threads(QUERY_MEMORY / shukuzo_sql::flight::PLANNING_STACK_BYTES)
-        .on_thread_start(sql_thread_start());
-    let runtime = builder.enable_all().build()?;
+        .on_thread_start(sql_thread_start())
+        .build()?;
+    let pool = statements.handle().clone();
+    let mut sql = Sql { wire: None, statements: Some(statements) };
+    let wire = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(width.get())
+        .thread_name("shukuzo-sql")
+        .enable_all()
+        .build()?;
+    let server = Server::new(flight_sql.0, QUERY_BYTES, QUERY_MEMORY, flight_sql.1, pool);
     // reason: a Flight SQL failure ends the store, so its task is an ordinary one. The
     // SDK's essential-task wrapper would log its end without the cause first.
     let serving =
-        runtime.spawn(service::supervised(Arc::downgrade(store), "flight-sql", async move {
+        wire.spawn(service::supervised(Arc::downgrade(store), "flight-sql", async move {
             // reason: a listener registers with the reactor of the runtime that polls it.
             let listeners = listening
                 .into_iter()
@@ -806,7 +816,7 @@ fn spawn_flight(
             // reason: its incoming connections never end, so serving that returns has failed.
             Err(CommandError::ServingClosed)
         }));
-    let sql = Sql(Some(runtime));
+    sql.wire = Some(wire);
     task_manager.spawn_handle().spawn("flight-sql", None, async move {
         let _sql_guard = sql;
         serving

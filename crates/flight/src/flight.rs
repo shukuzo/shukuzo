@@ -612,9 +612,12 @@ mod tests {
             64 << 20,
             1 << 30,
             None,
+            tokio::runtime::Handle::current(),
         ));
-        let mut observed =
-            Requests::new(Server::new(head, 64 << 20, 1 << 30, None), sockets::FIRST_REQUEST);
+        let mut observed = Requests::new(
+            Server::new(head, 64 << 20, 1 << 30, None, tokio::runtime::Handle::current()),
+            sockets::FIRST_REQUEST,
+        );
         let methods = &["GetSchema", "DoPut", "Handshake", "DoExchange"][..];
         let message = [Bytes::from_static(&[0, 0, 0, 0, 0])];
         for (methods, chunks, trailers) in [
@@ -807,8 +810,13 @@ mod tests {
     #[tokio::test]
     async fn connection_age_drains_a_query_already_in_flight() {
         let (_directory, store) = store();
-        let server =
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1 << 30, None);
+        let server = Server::new(
+            Arc::new(shukuzo_sql::session::Head::new(store)),
+            64 << 20,
+            1 << 30,
+            None,
+            tokio::runtime::Handle::current(),
+        );
         let age = Duration::from_secs(5);
         assert!(age < sockets::KEEPALIVE);
         let (address, task) = start(server, sockets::FIRST_REQUEST, age).await;
@@ -882,7 +890,8 @@ mod tests {
                 .get_sample_count()
         };
         let head = Arc::new(shukuzo_sql::session::Head::new(store));
-        let server = Server::new(head, 64 << 20, 1 << 30, Some(metrics));
+        let server =
+            Server::new(head, 64 << 20, 1 << 30, Some(metrics), tokio::runtime::Handle::current());
         let listeners = [TcpListener::bind("127.0.0.1:0").await.unwrap()];
         let address = listeners[0].local_addr().unwrap();
         let credit = 16 << 20;
@@ -1018,8 +1027,13 @@ mod tests {
     #[tokio::test]
     async fn partial_bodies_share_input_memory_until_the_deadline() {
         let (_directory, store) = store();
-        let server =
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1 << 30, None);
+        let server = Server::new(
+            Arc::new(shukuzo_sql::session::Head::new(store)),
+            64 << 20,
+            1 << 30,
+            None,
+            tokio::runtime::Handle::current(),
+        );
         let mut service = Requests::new(server, Duration::from_millis(500));
         let stream = crate::flight::STREAM_BYTES;
         let prefix = Bytes::from_static(&[0, 0, 64, 0, 0]);
@@ -1077,8 +1091,13 @@ mod tests {
     async fn first_complete_message_keeps_a_stream_open() {
         let (_directory, store) = store();
         let first_request = Duration::from_millis(500);
-        let server =
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1 << 30, None);
+        let server = Server::new(
+            Arc::new(shukuzo_sql::session::Head::new(store)),
+            64 << 20,
+            1 << 30,
+            None,
+            tokio::runtime::Handle::current(),
+        );
         let descriptor =
             FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
         let mut request = tonic::Request::new(descriptor.clone());
@@ -1149,8 +1168,13 @@ mod tests {
     #[tokio::test]
     async fn answered_streams_keep_the_connection_for_a_later_request() {
         let (_directory, store) = store();
-        let server =
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1 << 30, None);
+        let server = Server::new(
+            Arc::new(shukuzo_sql::session::Head::new(store)),
+            64 << 20,
+            1 << 30,
+            None,
+            tokio::runtime::Handle::current(),
+        );
         let descriptor =
             FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
         let mut request = tonic::Request::new(descriptor.clone());

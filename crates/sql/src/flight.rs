@@ -52,7 +52,7 @@ use shukuzo_kernel::limits::Depth;
 use sp_runtime::generic::BlockId;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Histogram, PrometheusError, Registry};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tonic::metadata::{KeyRef, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -164,6 +164,7 @@ struct Planning {
     ipc_options: IpcWriteOptions,
     bytes: usize,
     queries: Arc<Account>,
+    pool: tokio::runtime::Handle,
 }
 
 impl core::fmt::Debug for Server {
@@ -261,13 +262,14 @@ impl Connection {
 }
 
 impl Server {
-    /// Each statement has a pool of `bytes`. Together the statements share `query_memory`
-    /// bytes for their pools, sessions and encoded output.
+    /// Each statement has a pool of `bytes` and runs on `pool`. Together the statements share
+    /// `query_memory` bytes for their pools, sessions and encoded output.
     pub fn new(
         head: Arc<Head>,
         bytes: usize,
         query_memory: usize,
         metrics: Option<Metrics>,
+        pool: tokio::runtime::Handle,
     ) -> Self {
         Self {
             planning: Arc::new(Planning {
@@ -275,6 +277,7 @@ impl Server {
                 ipc_options: IpcWriteOptions::default(),
                 bytes,
                 queries: Arc::new(Account::new(query_memory)),
+                pool,
             }),
             metrics,
             #[expect(
@@ -304,7 +307,7 @@ impl Server {
         };
         read_only(statement.transaction_id.as_ref())?;
         let planning = Arc::clone(&self.planning);
-        let (sql, dataset_schema, parameter_schema) = job(move || {
+        let (sql, dataset_schema, parameter_schema) = join(job(&self.planning.pool, move || {
             let declared = planning.declared(at.as_ref())?;
             let (session, _charge) = planning.session(&declared, at.as_ref())?;
             let schemas = session::runtime()
@@ -318,7 +321,7 @@ impl Server {
                 None => (Bytes::new(), Bytes::new()),
             };
             Ok((statement.query, dataset, parameters))
-        })
+        }))
         .await?;
         let id = connection.prepare(&self.sequence, sql)?;
         Ok(ActionCreatePreparedStatementResult {
@@ -808,24 +811,51 @@ fn fetch(request: &Ticket) -> Result<(Option<BlockId<Block>>, Query), Status> {
     Ok((at, statement(command, bytes)?))
 }
 
-async fn job<T: Send + 'static, F: FnOnce() -> Result<T, Status> + Send + 'static>(
+fn job<T: Send + 'static, F: FnOnce() -> Result<T, Status> + Send + 'static>(
+    pool: &tokio::runtime::Handle,
     work: F,
-) -> Result<T, Status> {
-    tokio::task::spawn_blocking(work).await.map_err(|error| Status::internal(format!("{error}")))?
+) -> tokio::task::JoinHandle<Result<T, Status>> {
+    pool.spawn_blocking(work)
 }
 
-/// The receiver stays with HTTP/2 even while the job owns the statement.
+async fn join<T>(task: tokio::task::JoinHandle<Result<T, Status>>) -> Result<T, Status> {
+    task.await.map_err(|error| Status::internal(format!("{error}")))?
+}
+
+fn advance<S: Stream<Item = Result<FlightData, Status>> + Unpin>(
+    mut driver: Driver<S>,
+    send: &mpsc::UnboundedSender<FlightData>,
+) -> Result<Option<Driver<S>>, Status> {
+    let mut bytes = 0;
+    // Bound: stops when `bytes` reaches `YIELD_THRESHOLD`, the stream ends or the receiver drops.
+    while bytes < YIELD_THRESHOLD {
+        let Some(item) = driver.next(send.closed()) else { return Ok(None) };
+        let data = item?;
+        bytes = bytes.saturating_add(data.encoded_len() + tonic::codec::HEADER_SIZE);
+        if send.send(data).is_err() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(driver))
+}
+
+/// The receiver stays with HTTP/2 even while a turn owns the statement.
 fn deliver<S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static>(
-    driver: Driver<S>,
+    pool: tokio::runtime::Handle,
+    receive: mpsc::UnboundedReceiver<FlightData>,
+    turn: tokio::task::JoinHandle<Result<Option<Driver<S>>, Status>>,
 ) -> impl Stream<Item = Result<FlightData, Status>> {
-    let (sender, receiver) = oneshot::channel::<()>();
-    stream::try_unfold(((driver, sender), receiver), async |((mut reader, mut send), receive)| {
-        let next = job(move || {
-            let message = reader.next(send.closed()).transpose()?;
-            Ok(message.map(|data| (data, (reader, send))))
-        })
-        .await?;
-        Ok(next.map(|(data, state)| (data, (state, receive))))
+    stream::try_unfold((pool, receive, turn), async |(statements, mut channel, mut running)| {
+        // Bound: delivers one message or starts the next turn until the statement finishes.
+        loop {
+            if let Some(data) = channel.recv().await {
+                return Ok(Some((data, (statements, channel, running))));
+            }
+            let Some(driver) = join(running).await? else { return Ok(None) };
+            let (send, next) = mpsc::unbounded_channel();
+            channel = next;
+            running = job(&statements, move || advance(driver, &send));
+        }
     })
 }
 
@@ -850,12 +880,12 @@ impl FlightService for Server {
         let query = query(&request)?;
         let planning = Arc::clone(&self.planning);
         let descriptor = request.into_inner();
-        let (schema, ticket, descriptor) = job(move || {
+        let (schema, ticket, descriptor) = join(job(&self.planning.pool, move || {
             let declared = planning.declared(at.as_ref())?;
             let ticket = ticket(&declared, &query, &descriptor.cmd)?;
             let schema = session::runtime().block_on(planning.describe(query, &declared))?;
             Ok((schema, ticket, descriptor))
-        })
+        }))
         .await?;
         let mut info = FlightInfo::new();
         info.schema = schema;
@@ -876,10 +906,10 @@ impl FlightService for Server {
         descriptor(request.get_ref())?;
         let query = query(&request)?;
         let planning = Arc::clone(&self.planning);
-        let schema = job(move || {
+        let schema = join(job(&self.planning.pool, move || {
             let declared = planning.declared(at.as_ref())?;
             session::runtime().block_on(planning.describe(query, &declared))
-        })
+        }))
         .await?;
         Ok(Response::new(SchemaResult { schema }))
     }
@@ -893,17 +923,18 @@ impl FlightService for Server {
         let statement =
             if query.is_left() { self.timer(|metrics| &metrics.statement) } else { None };
         let planning = Arc::clone(&self.planning);
-        let reader = job(move || {
-            Driver::plan(async move {
+        let (send, receive) = mpsc::unbounded_channel();
+        let first = job(&self.planning.pool, move || {
+            let driver = Driver::plan::<Status, _>(async move {
                 let declared = planning.declared(at.as_ref())?;
                 let (batches, answer) = Box::pin(planning.execute(query, &declared)).await?;
                 representable(batches.schema().fields(), "", session::STATEMENT)?;
                 let messages = encode(batches, planning.ipc_options.clone());
                 Ok(table::holding(completed(messages, answer), (call, statement)))
-            })
-        })
-        .await?;
-        Ok(Response::new(Box::pin(deliver(reader))))
+            })?;
+            advance(driver, &send)
+        });
+        Ok(Response::new(Box::pin(deliver(self.planning.pool.clone(), receive, first))))
     }
 
     async fn do_put(
@@ -1523,10 +1554,10 @@ fn completed<S: Stream<Item = Result<FlightData, Status>> + Unpin>(
                 let Some((_, charge)) = &answer else { return Poll::Ready(Some(Ok(data))) };
                 let bytes = data.encoded_len() + tonic::codec::HEADER_SIZE;
                 largest = largest.max(bytes);
-                // Tonic 0.14.7 coalesces up to 32 KiB plus the crossing message. Hyper
-                // 1.11.1 can hold one chunk, h2 0.4.20 one across its 400 KiB threshold
-                // and one partly written chunk still backed by its whole allocation.
-                let bound = SEND_BUFFER_BYTES + 3 * (YIELD_THRESHOLD + largest);
+                // Tonic 0.14.7 coalesces up to 32 KiB plus the crossing message; the turn channel,
+                // Hyper 1.11.1, h2 0.4.20 across its 400 KiB send buffer and one partly written
+                // allocation can each hold one chunk.
+                let bound = SEND_BUFFER_BYTES + 4 * (YIELD_THRESHOLD + largest);
                 let Err(error) = charge.encode(bytes, bound) else {
                     return Poll::Ready(Some(Ok(data)));
                 };

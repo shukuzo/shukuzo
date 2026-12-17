@@ -42,7 +42,13 @@ pub(crate) fn run() {
         });
         SchemaResult::try_from(SchemaAsIpc::new(&schema, &IpcWriteOptions::default())).unwrap()
     };
-    let server = Server::new(Arc::clone(&owner), memory::QUERY_BYTES, 1 << 30, None);
+    let server = Server::new(
+        Arc::clone(&owner),
+        memory::QUERY_BYTES,
+        1 << 30,
+        None,
+        runtime.handle().clone(),
+    );
     let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
     for fields in [1, 16, 256] {
         let columns = (0..fields)

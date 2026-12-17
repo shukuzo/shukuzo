@@ -4086,6 +4086,7 @@ async fn every_operation_is_measured() {
         64 << 20,
         1 << 30,
         Some(shukuzo_sql::flight::Metrics::register(&registry).unwrap()),
+        tokio::runtime::Handle::current(),
     );
     let mut serving = tokio::spawn(shukuzo_flight::flight::serve(
         vec![listener],

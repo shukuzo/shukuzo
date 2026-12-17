@@ -1330,7 +1330,13 @@ async fn discovery_uses_the_same_body_schema_as_the_session_block() {
     )
     .await;
     let connection = Arc::new(crate::flight::Connection::new(16 << 20));
-    let server = crate::flight::Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = crate::flight::Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let request = CommandStatementQuery {
         query: String::from("SELECT * FROM extrinsics WHERE block = 4095"),
         transaction_id: None,

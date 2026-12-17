@@ -80,7 +80,8 @@ impl Server {
                 Arc::new(move |_| Err(DataFusionError::Shared(Arc::clone(&failure)))),
             ),
         ));
-        let server = Self::new(Arc::new(head), 64 << 20, 1 << 30, None);
+        let server =
+            Self::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
         let connection = Arc::new(Connection::new(16 << 20));
         let ticket = tickets(&server, &connection, "SELECT pin_block()", 1).await.pop().unwrap();
         let batches = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
@@ -123,7 +124,13 @@ fn create_statement(connection: &Arc<Connection>, sql: &str) -> Request<arrow_fl
 #[tokio::test]
 async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
     let (_scratch, store) = crate::history::tests::genesis_store_at(0, 10);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let block = Field::new("$1", DataType::UInt32, true);
     let typed = Schema::new(vec![block.clone()]);
@@ -193,7 +200,13 @@ async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
         assert!(batches.try_next().await.unwrap().is_none());
     }
     let limit = session::pool::SESSION_BYTES;
-    let tight = Server::new(Arc::clone(&server.planning.head), server.planning.bytes, limit, None);
+    let tight = Server::new(
+        Arc::clone(&server.planning.head),
+        server.planning.bytes,
+        limit,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let sql = "SELECT key_0 FROM changes.Ledger.Map WHERE block BETWEEN 1 AND 2";
     let schema = tight.get_schema(describe(&connection, sql)).await.unwrap_err();
     let prepare = tight.do_action(create_statement(&connection, sql)).await.err().unwrap();
@@ -208,7 +221,13 @@ async fn flight_prepared_schemas_describe_the_query_and_its_parameters() {
 #[tokio::test]
 async fn flight_refused_preparation_leaves_no_handle() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT missing FROM blocks";
     let expected = server.get_schema(describe(&connection, sql)).await.unwrap_err();
@@ -249,7 +268,13 @@ async fn flight_refused_preparation_leaves_no_handle() {
 #[tokio::test]
 async fn flight_names_the_first_unsupported_header_in_name_order() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let mut request = describe(&connection, "SELECT 1");
     let _ = request
@@ -322,7 +347,13 @@ fn statement_data(
 #[tokio::test]
 async fn flight_completed_reader_returns_capacity_and_preserves_rows() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let session = server.planning.head.session(None, server.planning.bytes).unwrap().unwrap();
     let definition = Arc::clone(&session.state().scalar_functions()["to_timestamp"]);
@@ -364,7 +395,13 @@ async fn flight_completed_reader_returns_capacity_and_preserves_rows() {
 #[tokio::test]
 async fn flight_varchar_casts_use_utf8() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT CAST('text' AS VARCHAR) AS value";
     let described = server.get_schema(describe(&connection, sql)).await.unwrap().into_inner();
@@ -412,7 +449,13 @@ fn bind(connection: &Connection, id: u64, batch: &RecordBatch) -> Result<(), Sta
 #[tokio::test]
 async fn flight_refuses_a_list_schema_before_its_row() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let id = connection.prepare(&server.sequence, String::from("SELECT $1")).unwrap();
     let command = CommandPreparedStatementQuery { prepared_statement_handle: id.into() };
@@ -436,7 +479,13 @@ async fn flight_refuses_a_list_schema_before_its_row() {
 #[tokio::test]
 async fn flight_rejects_malformed_tickets_and_unknown_blocks() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let ticket = |bytes: Vec<u8>| {
         let query = arrow_flight::sql::TicketStatementQuery { statement_handle: bytes.into() };
@@ -462,7 +511,8 @@ async fn flight_rejects_malformed_tickets_and_unknown_blocks() {
     let mut unknown = vec![32];
     unknown.extend_from_slice(hash.as_bytes());
     unknown.extend_from_slice(&command);
-    let error = server.do_get(ticket(unknown)).await.err().unwrap();
+    let mut stream = server.do_get(ticket(unknown)).await.unwrap().into_inner();
+    let error = stream.try_next().await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::NotFound);
     assert!(error.message().contains(&format!("block {hash:#x} is unknown")), "{error}");
 }
@@ -652,7 +702,8 @@ async fn flight_compacts_storage_value_views() {
                 Arc::new(move |_| Ok(ColumnarValue::Array(Arc::clone(&source)))),
             ),
         ));
-        let server = Server::new(Arc::new(head), bytes, 1 << 30, None);
+        let server =
+            Server::new(Arc::new(head), bytes, 1 << 30, None, tokio::runtime::Handle::current());
         let (mut batches, _control) = server
             .planning
             .execute(
@@ -865,8 +916,14 @@ async fn flight_server_uses_ipc_options() {
         Some(arrow::ipc::CompressionType::ZSTD),
     ] {
         let options = IpcWriteOptions::default().try_with_compression(codec).unwrap();
-        let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, 1 << 30, None)
-            .with_ipc_options(options);
+        let server = Server::new(
+            Arc::new(Head::new(Arc::clone(&store))),
+            64 << 20,
+            1 << 30,
+            None,
+            tokio::runtime::Handle::current(),
+        )
+        .with_ipc_options(options);
         let info = server
             .get_flight_info(describe(&connection, "SELECT 'Flight result' AS value"))
             .await
@@ -924,7 +981,13 @@ async fn readers(
 #[tokio::test]
 async fn flight_unread_streams_leave_room_for_a_row() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT * FROM generate_series(1, 16384)";
     let stream = tickets(&server, &connection, sql, 1).await.pop().unwrap();
@@ -940,6 +1003,9 @@ async fn flight_unread_streams_leave_room_for_a_row() {
         assert_eq!(row.column(0).as_primitive::<arrow::datatypes::Int64Type>().values(), &[7]);
         assert!(batches.try_next().await.unwrap().is_none());
         drop(active);
+        while server.planning.queries.held() > 0 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(server.planning.queries.held(), 0);
     })
     .await;
@@ -965,11 +1031,14 @@ async fn dropping_an_answer_releases_a_pending_read() {
         }
         core::future::pending().await
     });
-    let reader =
-        flight::job(move || session::Driver::plan(core::future::ready(Ok(Box::pin(messages)))))
-            .await
-            .unwrap();
-    let mut answer = Box::pin(flight::deliver(reader));
+    let pool = tokio::runtime::Handle::current();
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    let turn = flight::job(&pool, move || {
+        let driver =
+            session::Driver::plan(core::future::ready(Ok::<_, Status>(Box::pin(messages))))?;
+        flight::advance(driver, &send)
+    });
+    let mut answer = Box::pin(flight::deliver(pool, receive, turn));
     assert!(futures::poll!(answer.next()).is_pending());
     assert_ne!(polling.recv().await.unwrap(), wire);
     drop(answer);
@@ -984,7 +1053,9 @@ fn flight_statements_share_query_memory() {
     let column = 8192 * size_of::<i64>();
     let held = session::pool::SESSION_BYTES + column;
     let limit = 2 * held;
-    let server = Server::new(Arc::new(Head::new(store)), column * 2, limit, None);
+    let runtime = session::runtime();
+    let server =
+        Server::new(Arc::new(Head::new(store)), column * 2, limit, None, runtime.handle().clone());
     let declared = server.planning.declared(None).unwrap();
     let reserve = || {
         let (session, charge) = server.planning.session(&declared, None).unwrap();
@@ -1045,30 +1116,38 @@ async fn flight_aggregate_evaluates_operators_only_once_read() {
             }),
         ),
     ));
-    let server = Server::new(Arc::new(head), 64 << 20, 1 << 30, None);
+    let server =
+        Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
     let connection = Arc::new(Connection::new(16 << 20));
     for sql in [
         "SELECT observe_operator(1) AS value",
-        "SELECT observe_operator(1) UNION ALL SELECT observe_operator(2)",
+        "SELECT value FROM generate_series(1, 8192) AS t(value) UNION ALL SELECT observe_operator(2) AS value",
         "SELECT sum(value) FROM (SELECT observe_operator(1) AS value UNION ALL SELECT observe_operator(2) AS value)",
     ] {
         calls.store(0, core::sync::atomic::Ordering::SeqCst);
         let info = server.get_flight_info(describe(&connection, sql)).await.unwrap().into_inner();
+        assert_eq!(
+            calls.load(core::sync::atomic::Ordering::SeqCst),
+            0,
+            "an operator evaluated during GetFlightInfo: {sql}"
+        );
         let mut delivery = server
             .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
             .await
             .unwrap()
             .into_inner();
-        let _ = delivery.next().await.unwrap().unwrap();
-        // reason: partition tasks would start independently of the reader's next poll.
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
+        if sql.contains("generate_series") {
+            let _ = delivery.next().await.unwrap().unwrap();
+            // reason: a second turn would start independently of the reader asking past one chunk.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                calls.load(core::sync::atomic::Ordering::SeqCst),
+                0,
+                "an operator beyond the first chunk evaluated before the reader asked: {sql}"
+            );
         }
-        assert_eq!(
-            calls.load(core::sync::atomic::Ordering::SeqCst),
-            0,
-            "an operator evaluated before its reader asked for a batch: {sql}"
-        );
         statement_data(delivery).for_each(|_| core::future::ready(())).await;
         assert!(calls.load(core::sync::atomic::Ordering::SeqCst) > 0, "{sql}");
     }
@@ -1143,7 +1222,8 @@ async fn flight_rejects_a_nested_large_list_before_issuing_a_ticket() {
             Arc::new(move |_| Ok(ColumnarValue::Array(Arc::clone(&value)))),
         ),
     ));
-    let server = Server::new(Arc::new(head), 64 << 20, 1 << 30, None);
+    let server =
+        Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
     let connection = Arc::new(Connection::new(16 << 20));
     let query = "SELECT nested() AS result";
     for error in [
@@ -1429,7 +1509,13 @@ fn flight_statements_at_the_token_bound_complete_on_a_serving_stack() {
             .unwrap();
         let served = runtime.spawn(async {
             let (_scratch, store) = crate::history::tests::genesis_store(4);
-            let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+            let server = Server::new(
+                Arc::new(Head::new(store)),
+                64 << 20,
+                1 << 30,
+                None,
+                tokio::runtime::Handle::current(),
+            );
             let connection = Arc::new(Connection::new(16 << 20));
             let limit = usize::from(session::MAX_STATEMENT_TOKENS);
             let mut statements = deepest(limit);
@@ -1454,7 +1540,13 @@ fn flight_statements_at_the_token_bound_complete_on_a_serving_stack() {
 #[tokio::test]
 async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let limit = usize::from(session::MAX_STATEMENT_TOKENS);
     let unparsable =
@@ -1543,7 +1635,13 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
     ))));
     let config = head.template_mut().config().take().unwrap();
     *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
-    let server = Arc::new(Server::new(Arc::new(head), 64 << 20, 1 << 30, None));
+    let server = Arc::new(Server::new(
+        Arc::new(head),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    ));
     let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT max(block) AS head, $1 AS marker FROM blocks WHERE header <> X''";
     let id = connection.prepare(&server.sequence, String::from(sql)).unwrap();
@@ -1681,7 +1779,8 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     assert_eq!(crate::error::wording(&before).to_string(), expected);
     let initial = receiver.head();
     let revision = receiver.revision();
-    let server = Server::new(Arc::new(head), 64 << 20, 1 << 30, None);
+    let server =
+        Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
     let connection = Arc::new(Connection::new(16 << 20));
     let request = || {
         let mut request = describe(&connection, sql);
@@ -1696,7 +1795,8 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     assert_eq!(server.planning.queries.held(), 0);
     let during = server.get_flight_info(request()).await.unwrap().into_inner();
     let ticket = during.endpoint[0].ticket.clone().unwrap();
-    let reader = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+    let mut reader = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+    let _ = reader.next().await.unwrap().unwrap();
     assert_eq!(receiver.revision(), revision);
     let _ = shukuzo_store::close::testing::copy_test(
         &sender,
@@ -1749,7 +1849,13 @@ async fn read_backfilled_ticket(
 #[tokio::test]
 async fn temporal_flight_names_parser_recursion_limit() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1 << 30, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let sql = format!("SELECT {}0{}", "(".repeat(64), ")".repeat(64));
     let refusal = server.get_schema(describe(&connection, &sql)).await.unwrap_err();
@@ -1837,7 +1943,7 @@ async fn discovery_filters_names_before_building_fields() {
         [Some("block"), Some("timestamp"), Some("value")]
     );
 
-    let server = Server::new(head, 64 << 20, 1 << 30, None);
+    let server = Server::new(head, 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
     let connection = Arc::new(Connection::new(16 << 20));
     for (schema, table, names) in [
         ("Pallet", "G_od", vec![Some("Good")]),
@@ -1886,4 +1992,132 @@ fn flight_parameter_error_names_field_plainly() {
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
     assert!(refused.message().starts_with(r#"parameter "x" has type "#), "{refused}");
     assert!(!refused.message().contains("Some("), "{refused}");
+}
+
+#[tokio::test]
+async fn flight_delivers_schema_while_first_batch_is_blocked() {
+    let (_scratch, store) = crate::history::tests::genesis_store(4);
+    let (entered, blocked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::sync_channel::<()>(1);
+    let mut entered = Some(entered);
+    let mut head = Head::new(store);
+    let hook = Arc::new(crate::tables::tests::BeforeHistory(parking_lot::Mutex::new(Some(
+        Box::new(move || {
+            if let Some(signal) = entered.take() {
+                let _ = signal.send(());
+            }
+            let _ = wait.recv();
+        }),
+    ))));
+    let config = head.template_mut().config().take().unwrap();
+    *head.template_mut().config() = Some(config.with_extension(hook));
+    let server =
+        Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
+    let connection = Arc::new(Connection::new(16 << 20));
+    let ticket =
+        tickets(&server, &connection, "SELECT block, header FROM blocks", 1).await.pop().unwrap();
+    let mut stream = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+    shukuzo_test_utils::wait::completed("first batch blocks before reading history", blocked)
+        .await
+        .unwrap();
+    let first = shukuzo_test_utils::wait::completed(
+        "schema arrives while the first batch is blocked",
+        stream.next(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let header = arrow::ipc::root_as_message(&first.data_header).unwrap();
+    assert_eq!(header.header_type(), arrow::ipc::MessageHeader::Schema);
+    drop(release);
+    let rest = statement_data(stream).collect::<Vec<_>>().await;
+    assert_ne!(rest, []);
+}
+
+#[tokio::test]
+async fn flight_unread_answer_releases_statement_thread_after_one_chunk() {
+    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
+    let pool =
+        tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).build().unwrap();
+    let registry = substrate_prometheus_endpoint::Registry::new();
+    let metrics = flight::Metrics::register(&registry).unwrap();
+    let ended = || {
+        registry
+            .gather()
+            .iter()
+            .find(|family| family.get_name() == "shukuzo_sql_statement_seconds")
+            .unwrap()
+            .get_metric()[0]
+            .get_histogram()
+            .get_sample_count()
+    };
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        Some(metrics),
+        pool.handle().clone(),
+    );
+    let connection = Arc::new(Connection::new(16 << 20));
+    let multi = tickets(&server, &connection, "SELECT * FROM generate_series(1, 65536)", 1)
+        .await
+        .pop()
+        .unwrap();
+    let mut unread = Vec::with_capacity(4);
+    for _ in 0..4 {
+        unread
+            .push(server.do_get(connected(multi.clone(), &connection)).await.unwrap().into_inner());
+    }
+    let point = tickets(&server, &connection, "SELECT 7", 1).await.pop().unwrap();
+    let data = shukuzo_test_utils::wait::completed(
+        "a point statement runs on the one-thread pool beside four unread answers",
+        async {
+            let stream = server.do_get(connected(point, &connection)).await.unwrap().into_inner();
+            let mut batches =
+                FlightRecordBatchStream::new_from_flight_data(statement_data(stream).map(Ok));
+            let row = batches.try_next().await.unwrap().unwrap();
+            assert!(batches.try_next().await.unwrap().is_none());
+            row
+        },
+    )
+    .await;
+    assert_eq!(data.column(0).as_primitive::<arrow::datatypes::Int64Type>().values(), &[7]);
+    assert_eq!(ended(), 1);
+    assert!(server.planning.queries.held() > unread.len() * session::pool::SESSION_BYTES);
+    drop(unread);
+    assert_eq!(server.planning.queries.held(), 0);
+    assert_eq!(ended(), 5);
+    pool.shutdown_background();
+}
+
+#[tokio::test]
+async fn flight_do_get_planning_refusal_arrives_on_stream() {
+    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
+    let server = Server::new(
+        Arc::new(Head::new(store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
+    let connection = Arc::new(Connection::new(16 << 20));
+    let sql = "SELECT missing FROM blocks";
+    let expected = server.get_schema(describe(&connection, sql)).await.unwrap_err();
+    let mut handle = vec![0];
+    handle.extend_from_slice(
+        &CommandStatementQuery { query: String::from(sql), transaction_id: None }
+            .as_any()
+            .encode_length_delimited_to_vec(),
+    );
+    let ticket = arrow_flight::sql::TicketStatementQuery {
+        statement_handle: prost::bytes::Bytes::from(handle),
+    };
+    let mut stream = server
+        .do_get(connected(Ticket::new(ticket.as_any().encode_to_vec()), &connection))
+        .await
+        .unwrap()
+        .into_inner();
+    let status = stream.try_next().await.unwrap_err();
+    assert_eq!(status.code(), expected.code());
+    assert_eq!(status.message(), expected.message());
 }
