@@ -652,7 +652,7 @@ fn an_imported_state_cannot_execute_an_earlier_block() {
         );
         let (_, storage) = service::chain(
             &config,
-            &document,
+            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
             None,
             core::num::NonZeroU32::new(store.chain().blocks_per_file()),
             None,
@@ -1385,9 +1385,14 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         // The SDK buffers logs, so phase markers must use the same writer to keep their order.
         drop(writeln!(std::io::stderr(), "runtime cache state before start: {}", state(&cache)));
         drop(writeln!(std::io::stderr(), "runtime cache phase: start"));
-        let (chain, genesis) =
-            service::chain(&config, &document, Some(&cache), core::num::NonZeroU32::new(32), None)
-                .unwrap();
+        let (chain, genesis) = service::chain(
+            &config,
+            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            Some(&cache),
+            core::num::NonZeroU32::new(32),
+            None,
+        )
+        .unwrap();
         assert_eq!(chain.substitutes().keys().copied().collect::<Vec<_>>(), [2, 3]);
         assert_eq!(chain.substitutes()[&2].0, 1);
         assert_eq!(chain.substitutes()[&3].0, 2);
@@ -1440,9 +1445,14 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         drop(writeln!(std::io::stderr(), "runtime cache state before offline: {}", state(&cache)));
         drop(writeln!(std::io::stderr(), "runtime cache phase: offline"));
         let (config, _) = node::configuration(&document, Path::new(&path), &["--sync=full"], 32);
-        let (chain, _) =
-            service::chain(&config, &document, Some(&cache), core::num::NonZeroU32::new(32), None)
-                .unwrap();
+        let (chain, _) = service::chain(
+            &config,
+            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            Some(&cache),
+            core::num::NonZeroU32::new(32),
+            None,
+        )
+        .unwrap();
         let (store, _) = service::open(
             &config,
             chain,

@@ -251,7 +251,8 @@ pub struct Listeners {
 /// The JSON-RPC listeners and Prometheus endpoint the node serves on.
 pub(crate) struct Serving {
     rpc: server::Bound,
-    prometheus: Option<(crate::listener::Socket, substrate_prometheus_endpoint::Registry)>,
+    prometheus:
+        Option<(crate::listener::Socket, substrate_prometheus_endpoint::Registry, Option<u16>)>,
     clock: fn() -> Instant,
     filter_seed: [u64; 2],
 }
@@ -260,6 +261,11 @@ impl Listeners {
     /// How many workers each server starts.
     pub const fn width(&self) -> NonZero<usize> {
         self.serving.rpc.width()
+    }
+
+    /// Whether the metrics server owns a socket.
+    pub fn serves_metrics(&self) -> bool {
+        self.serving.prometheus.is_some()
     }
 
     /// Closes the P2P sockets as the network is built, so litep2p binds their addresses. Another
@@ -275,14 +281,16 @@ impl Listeners {
 /// states before the store opens, without listening.
 pub fn reserve(
     config: &sc_service::Configuration,
+    prometheus_port: Option<u16>,
     clock: fn() -> Instant,
     filter_seed: [u64; 2],
     cpus: NonZero<usize>,
 ) -> Result<Listeners, BoxError> {
     let rpc = server::bind(&config.rpc, cpus)?;
-    let prometheus = match config.prometheus_config.clone() {
+    let prometheus = match &config.prometheus_config {
         Some(PrometheusConfig { port, registry }) => {
-            Some((server::prometheus::bind(&port)?, registry))
+            crate::listener::available(server::prometheus::bind(port), prometheus_port)?
+                .map(|socket| (socket, registry.clone(), prometheus_port))
         }
         None => None,
     };
@@ -352,23 +360,30 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         )
         .boxed(),
     );
-    if let Some(PrometheusConfig { registry, port: _ }) = &config.prometheus_config {
+    let hasher = *backend.hasher();
+    let serving = Arc::new(tokio::sync::Semaphore::new(listeners.rpc.width().get()));
+    if let Some((socket, registry, requested)) = listeners.prometheus
+        && let Some(listener) = crate::listener::available(
+            crate::listener::listen(socket, "Prometheus (--prometheus-port)"),
+            requested,
+        )
+        .map_err(application)?
+    {
         crate::informant::metrics::register(
-            registry,
+            &registry,
             status.clone(),
             config.role,
             &config.network.node_name,
             &config.impl_version,
         )?;
-    }
-    let hasher = *backend.hasher();
-    let serving = Arc::new(tokio::sync::Semaphore::new(listeners.rpc.width().get()));
-    if let Some((socket, registry)) = listeners.prometheus {
-        let listener = crate::listener::listen(socket).map_err(application)?;
-        crate::cli::logging::event::Serving::Prometheus {
-            addresses: &format!("{}", listener.local_addr().map_err(application)?),
+        let address = listener.local_addr().map_err(application)?;
+        crate::cli::logging::event::Serving::Prometheus { addresses: &format!("{address}") }.emit();
+        if address.ip().is_unspecified() {
+            crate::cli::logging::event::Serving::Public {
+                addresses: &format!("metrics {address}"),
+            }
+            .emit();
         }
-        .emit();
         spawn_handle.spawn(
             "prometheus-endpoint",
             None,
@@ -384,6 +399,8 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
             )
             .boxed(),
         );
+    } else {
+        config.prometheus_config = None;
     }
     let id_provider = config.rpc.id_provider.take();
     // reason: the transaction methods' metrics register once, before the servers start, for both

@@ -68,6 +68,7 @@ fn genesis() -> (H256, u32) {
 pub(crate) fn rpc_listeners(config: &sc_service::Configuration) -> service::Listeners {
     service::reserve(
         config,
+        None,
         || tokio::time::Instant::now().into_std(),
         [7, 19],
         core::num::NonZero::<usize>::MIN,
@@ -114,7 +115,7 @@ fn configured_store(
         (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
     let chain_spec = config.chain_spec.cloned_box();
     let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-        service::start(rpc_listeners(&config), config, partial, started)
+        service::start(rpc_listeners(&config), config, partial, started, None)
             .map_err(|failure| failure.error)
             .unwrap();
     let tasks = Arc::new(parking_lot::Mutex::new(tasks));

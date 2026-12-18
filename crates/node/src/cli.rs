@@ -8,6 +8,7 @@
 //! once at start, or refused with what to do (`options::DECIDED`).
 
 pub mod logging;
+pub mod maintenance;
 pub mod options;
 pub mod output;
 pub mod proof;
@@ -41,22 +42,24 @@ use sc_service::{
 };
 use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
+use shukuzo_store::chain::input::Input;
 use sp_core::crypto::SecretString;
 use sp_core::storage::Storage;
 use sp_runtime::BuildStorage;
 use sp_runtime::generic::BlockId;
 use tracing_subscriber::filter::Directive;
 
-/// Finney's raw chain spec, Subtensor's `chainspecs/raw_spec_finney.json`, zstd-compressed, which
-/// the node follows where `--chain` is absent.
+/// Finney's raw chain spec, Subtensor's `chainspecs/raw_spec_finney.json`, zstd-compressed, the
+/// default without `--chain` or `--dev`.
 #[expect(
     clippy::large_include_file,
     reason = "Finney is the chain a bare command follows, and its raw spec holds its genesis state"
 )]
 const FINNEY: &[u8] = include_bytes!("../../../vectors/chain/finney/source.json.zst");
 
-/// The largest chain spec file read, in bytes.
-pub const MAX_CHAIN_BYTES: usize = 256 << 20;
+/// The standard runtime shared by the pinned development and local specs.
+#[expect(clippy::large_include_file, reason = "the local presets share one embedded runtime")]
+const LOCAL_RUNTIME: &[u8] = include_bytes!("../../../vectors/chain/local/runtime.wasm");
 
 /// The largest keystore password file read, in bytes.
 const MAX_PASSWORD_BYTES: u64 = 64 << 10;
@@ -143,8 +146,10 @@ pub struct Cli {
 /// What a command line asks for.
 #[derive(Debug)]
 pub enum Command {
-    /// Follow the chain and serve it.
+    /// Run the node.
     Run(Box<Run>),
+    /// A spec, key or database operation on the selected chain.
+    Maintain { location: Location, action: maintenance::Action },
     /// Run SQL against the running node or a stopped store.
     Query(query::Query),
     /// Write a state proof.
@@ -173,7 +178,9 @@ pub struct Log {
 pub enum Chain {
     /// Finney, from the spec built into the binary.
     Finney,
-    /// The raw chain spec in this file.
+    Dev,
+    Local,
+    /// The chain spec in this file.
     File(PathBuf),
 }
 
@@ -271,13 +278,21 @@ pub struct Keystore {
     pub password: Password,
 }
 
-/// The ports the node binds.
+/// The block trigger selected instead of Aura.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sealing {
+    Manual,
+    Instant,
+    Interval(core::num::NonZeroU64),
+}
+
+/// An omitted Flight or Prometheus port leaves that service off if its default is occupied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ports {
     pub p2p: u16,
     pub rpc: u16,
-    pub flight: u16,
-    pub prometheus: u16,
+    pub flight: Option<u16>,
+    pub prometheus: Option<u16>,
 }
 
 /// The service command: what the node cannot know about where and how it follows the chain.
@@ -305,6 +320,14 @@ pub struct Run {
     pub keystore: Keystore,
     pub sync: Option<SyncMode>,
     pub private_ip: Option<bool>,
+    pub role: Role,
+    pub dev_key: Option<&'static str>,
+    pub force_authoring: bool,
+    pub sealing: Option<Sealing>,
+    pub name: Option<String>,
+    pub discover_local: bool,
+    pub mdns: bool,
+    pub offchain_worker: Option<bool>,
 }
 
 impl Run {
@@ -323,12 +346,7 @@ impl Run {
         },
         prometheus: Interfaces::Localhost,
         metrics: Metrics::Served,
-        ports: Ports {
-            p2p: P2P_PORT,
-            rpc: RPC_PORT,
-            flight: FLIGHT_PORT,
-            prometheus: PROMETHEUS_PORT,
-        },
+        ports: Ports { p2p: P2P_PORT, rpc: RPC_PORT, flight: None, prometheus: None },
         listen: Vec::new(),
         public: Vec::new(),
         bootnodes: Vec::new(),
@@ -338,7 +356,28 @@ impl Run {
         keystore: Keystore { path: None, password: Password::None },
         sync: None,
         private_ip: None,
+        role: Role::Full,
+        dev_key: None,
+        force_authoring: false,
+        sealing: None,
+        name: None,
+        discover_local: false,
+        mdns: true,
+        offchain_worker: None,
     };
+
+    /// The network configuration and genesis read from the same spec.
+    pub fn load(
+        &self,
+        handle: tokio::runtime::Handle,
+        wasm: Option<&std::ffi::OsStr>,
+    ) -> Result<(Configuration, Input), ConfigurationError> {
+        let document = self.chain.document(wasm)?;
+        let client =
+            document.client().map_err(|error| ConfigurationError::Input(Box::new(error)))?;
+        let config = configuration(self, chain_spec(&client)?, handle)?;
+        Ok((config, document))
+    }
 }
 
 impl Default for Run {
@@ -348,6 +387,19 @@ impl Default for Run {
 }
 
 impl Location {
+    /// Resolves the stopped store without decoding its genesis.
+    pub fn data_path(&self) -> Result<PathBuf, ConfigurationError> {
+        let reader = std::io::BufReader::new(self.chain.source()?);
+        let Identity { id } = serde_json::from_reader(reader).map_err(|error| {
+            ConfigurationError::Input(Box::new(shukuzo_store::StoreError::ParseChainSpec(error)))
+        })?;
+        let base = base_path(self.base.as_ref());
+        let data = base.config_dir(&id);
+        crate::service::data_path(base.path(), &data)
+            .map_err(|source| ConfigurationError::ReadChain { path: data.clone(), source })?;
+        Ok(data)
+    }
+
     /// The service command over this store, serving nothing: the configuration a command that
     /// reads or fills a stopped store opens it with.
     pub fn run(&self) -> Run {
@@ -422,11 +474,8 @@ pub fn version() -> &'static str {
 pub enum ConfigurationError {
     /// The chain spec does not parse.
     ChainSpec(String),
-    /// The chain spec file is longer than `MAX_CHAIN_BYTES`.
-    ChainTooLong {
-        /// The chain file.
-        path: PathBuf,
-    },
+    /// Invalid genesis or client data.
+    Input(Box<shukuzo_store::StoreError>),
     /// `--node-key` is not a 32-byte hex ed25519 secret.
     NodeKey(String),
     /// The chain spec file was not read.
@@ -443,6 +492,8 @@ pub enum ConfigurationError {
         /// What the operating system returned.
         source: std::io::Error,
     },
+    /// The supplied runtime exceeds the code blob bound.
+    RuntimeTooLong(PathBuf),
     /// The temporary base path was not made.
     Temporary(std::io::Error),
 }
@@ -450,17 +501,14 @@ pub enum ConfigurationError {
 impl fmt::Display for ConfigurationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ChainTooLong { path } => {
-                write!(f, "chain {} is longer than {MAX_CHAIN_BYTES} bytes", path.display())
+            Self::RuntimeTooLong(path) => {
+                write!(f, "runtime {} exceeds {MAX_RUNTIME_BYTES} bytes", path.display())
             }
+            Self::Input(error) => fmt::Display::fmt(error, f),
             Self::ChainSpec(reason) => write!(f, "chain spec: {reason}"),
             Self::NodeKey(reason) => write!(f, "--node-key: {reason}"),
             Self::ReadChain { path, source } if source.kind() == std::io::ErrorKind::NotFound => {
-                write!(
-                    f,
-                    "--chain {}: no such file; finney is built in, and any other chain is its raw chain spec file",
-                    path.display()
-                )
+                write!(f, "--chain {}: no such file", path.display())
             }
             Self::ReadChain { path, source: _ } => write!(f, "read chain {}", path.display()),
             Self::ReadPassword { path, source: _ } => write!(f, "read password {}", path.display()),
@@ -475,35 +523,66 @@ impl error::Error for ConfigurationError {
             Self::ReadChain { path: _, source }
             | Self::ReadPassword { path: _, source }
             | Self::Temporary(source) => Some(source),
-            Self::ChainTooLong { path: _ } | Self::ChainSpec(_) | Self::NodeKey(_) => None,
+            Self::Input(error) => error::Error::source(&**error),
+            Self::ChainSpec(_) | Self::NodeKey(_) | Self::RuntimeTooLong(_) => None,
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct Identity {
+    id: String,
 }
 
 impl Chain {
-    /// The chain's raw spec: Finney's, decompressed, or the file's, read once within
-    /// `MAX_CHAIN_BYTES`.
-    pub fn document(&self) -> Result<Vec<u8>, ConfigurationError> {
-        let path = match self {
-            Self::Finney => {
-                return Ok(zstd::decode_all(FINNEY).expect("the built-in Finney spec is zstd"));
-            }
-            Self::File(path) => path,
-        };
-        let mut bytes = Vec::new();
-        let limit = u64::try_from(MAX_CHAIN_BYTES).expect("the chain bound fits in u64") + 1;
-        let _ = std::fs::File::open(path)
-            .and_then(|file| file.take(limit).read_to_end(&mut bytes))
-            .map_err(|source| ConfigurationError::ReadChain { path: path.clone(), source })?;
-        if bytes.len() > MAX_CHAIN_BYTES {
-            return Err(ConfigurationError::ChainTooLong { path: path.clone() });
+    /// Loads the network fields and genesis, reading a file through a bounded buffer.
+    pub fn document(&self, runtime: Option<&std::ffi::OsStr>) -> Result<Input, ConfigurationError> {
+        let source = self.source()?;
+        if matches!(self, Self::File(_) | Self::Finney) {
+            return Input::read(source).map_err(|error| ConfigurationError::Input(Box::new(error)));
         }
-        Ok(bytes)
+        let wasm = match runtime {
+            Some(path) => read_runtime(std::path::Path::new(path))?,
+            None => Vec::from(LOCAL_RUNTIME),
+        };
+        Input::preset(source, wasm).map_err(|error| ConfigurationError::Input(Box::new(error)))
+    }
+
+    fn source(&self) -> Result<Box<dyn std::io::Read>, ConfigurationError> {
+        Ok(match self {
+            Self::Dev => {
+                Box::new(include_bytes!("../../../vectors/chain/local/dev.json").as_slice())
+            }
+            Self::Local => {
+                Box::new(include_bytes!("../../../vectors/chain/local/local.json").as_slice())
+            }
+            Self::Finney => {
+                Box::new(zstd::Decoder::new(FINNEY).expect("the built-in Finney spec is zstd"))
+            }
+            Self::File(path) => {
+                Box::new(std::fs::File::open(path).map_err(|source| {
+                    ConfigurationError::ReadChain { path: path.clone(), source }
+                })?)
+            }
+        })
     }
 }
 
-/// The SDK chain spec of a raw spec `document`, without the genesis, which the store builds from
-/// `document` itself.
+/// The SDK's decompressed code blob bound.
+const MAX_RUNTIME_BYTES: u64 = 50 << 20;
+
+fn read_runtime(path: &std::path::Path) -> Result<Vec<u8>, ConfigurationError> {
+    let mut wasm = Vec::new();
+    let _ = std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_RUNTIME_BYTES + 1).read_to_end(&mut wasm))
+        .map_err(|source| ConfigurationError::ReadChain { path: PathBuf::from(path), source })?;
+    if wasm.len() > usize::try_from(MAX_RUNTIME_BYTES).expect("the code bound fits in usize") {
+        return Err(ConfigurationError::RuntimeTooLong(PathBuf::from(path)));
+    }
+    Ok(wasm)
+}
+
+/// The SDK's client fields. The store builds genesis from the same input.
 pub fn chain_spec(document: &[u8]) -> Result<Box<dyn ChainSpec>, ConfigurationError> {
     let mut spec = GenericChainSpec::<NoExtension>::from_json_bytes(Vec::from(document))
         .map_err(ConfigurationError::ChainSpec)?;
@@ -512,7 +591,7 @@ pub fn chain_spec(document: &[u8]) -> Result<Box<dyn ChainSpec>, ConfigurationEr
 }
 
 /// The chain spec the service reads names, network settings and properties from. The store builds
-/// genesis storage from the raw spec itself, so this spec builds none and writes no JSON: the SDK
+/// genesis storage from the spec itself, so this spec builds none and writes no JSON: the SDK
 /// spec's own builder would link its runtime genesis builder and with it a second Wasm engine.
 #[derive(Clone)]
 struct RawSpec(GenericChainSpec<NoExtension>);
@@ -564,7 +643,7 @@ impl ChainSpec for RawSpec {
 
     // plainstyle-allow(erased-error): `ChainSpec::as_json` fixes the error type as `String`.
     fn as_json(&self, _: bool) -> Result<String, String> {
-        Err(String::from("Shukuzo writes no chain spec"))
+        Err(String::from("the client spec excludes genesis"))
     }
 
     fn as_storage_builder(&self) -> &dyn BuildStorage {
@@ -588,7 +667,7 @@ impl ChainSpec for RawSpec {
 impl BuildStorage for RawSpec {
     // plainstyle-allow(erased-error): `BuildStorage::assimilate_storage` fixes the error type as `String`.
     fn assimilate_storage(&self, _: &mut Storage) -> Result<(), String> {
-        Err(String::from("Shukuzo's store builds genesis storage from the raw chain spec"))
+        Err(String::from("the store builds genesis storage"))
     }
 }
 
@@ -604,7 +683,7 @@ pub fn base_path(base: Option<&PathBuf>) -> BasePath {
 /// The node's configuration of `run` over the chain `spec`.
 ///
 /// Every value the command line does not state is the node's own: the SDK's peer slots and
-/// transport without mDNS, warp sync for a live chain and full sync for a local or development
+/// transport, warp sync for a live chain and full sync for a local or development
 /// one (`service::new_full` follows in full over a store holding finalized state), the JSON-RPC limits of `RPC_MAX_CONNECTIONS` with the
 /// largest answer the shared answer allowance holds, and the SDK's runtime limits.
 pub fn configuration(
@@ -619,19 +698,22 @@ pub fn configuration(
     };
     let data_path = base_path.config_dir(spec.id());
     let network = network(run, &*spec, &data_path)?;
-    let keystore = keystore(&run.keystore, &data_path)?;
+    let keystore = keystore(&run.keystore, || Ok(data_path.join(KEYSTORE_DIRECTORY)))?;
     let rpc = rpc(run);
     let prometheus_config = match run.metrics {
         Metrics::Off => None,
         Metrics::Served => Some(PrometheusConfig::new_with_default_registry(
-            SocketAddr::new(IpAddr::from(address(run.prometheus).0), run.ports.prometheus),
+            SocketAddr::new(
+                IpAddr::from(address(run.prometheus).0),
+                run.ports.prometheus.unwrap_or(PROMETHEUS_PORT),
+            ),
             String::from(spec.id()),
         )),
     };
     Ok(Configuration {
         impl_name: String::from(NAME),
         impl_version: String::from(version()),
-        role: Role::Full,
+        role: run.role,
         tokio_handle: handle,
         transaction_pool: TransactionPoolOptions::default(),
         network,
@@ -658,10 +740,16 @@ pub fn configuration(
         rpc,
         prometheus_config,
         telemetry_endpoints: None,
-        offchain_worker: OffchainWorkerConfig { enabled: false, indexing_enabled: false },
-        force_authoring: false,
-        disable_grandpa: false,
-        dev_key_seed: None,
+        offchain_worker: OffchainWorkerConfig {
+            enabled: match run.offchain_worker {
+                Some(enabled) => enabled,
+                None => run.role.is_authority(),
+            },
+            indexing_enabled: false,
+        },
+        force_authoring: run.force_authoring,
+        disable_grandpa: run.sealing.is_some(),
+        dev_key_seed: run.dev_key.map(|key| format!("//{key}")),
         tracing_targets: None,
         tracing_receiver: TracingReceiver::Log,
         announce_block: true,
@@ -671,13 +759,13 @@ pub fn configuration(
 }
 
 /// The keystore configuration of `keystore`, reading `--password-filename` whole when given.
-fn keystore(
+fn keystore<F: FnOnce() -> Result<PathBuf, ConfigurationError>>(
     keystore: &Keystore,
-    data_path: &std::path::Path,
+    default: F,
 ) -> Result<KeystoreConfig, ConfigurationError> {
     let path = match &keystore.path {
         Some(path) => path.clone(),
-        None => data_path.join(KEYSTORE_DIRECTORY),
+        None => default()?,
     };
     let password = match &keystore.password {
         Password::None => None,
@@ -717,11 +805,7 @@ pub fn address(interfaces: Interfaces) -> (Ipv4Addr, Ipv6Addr) {
     }
 }
 
-/// The SDK's network configuration of a node that is never an authority (`network_params.rs:192-283`),
-/// with mDNS never started: Bittensor's peers are public, found through the chain spec's boot
-/// nodes and the DHT, and litep2p builds no mDNS discovery where it is off
-/// (`litep2p/mod.rs:500-528`). Private addresses and non-global DHT entries are allowed on a
-/// local or development chain, as the SDK allows them.
+/// The SDK's discovery and listen defaults (`network_params.rs:192-283`).
 fn network(
     run: &Run,
     spec: &dyn ChainSpec,
@@ -733,19 +817,17 @@ fn network(
         NodeKey::File(path) => NodeKeyConfig::Ed25519(Secret::File(path.clone())),
         NodeKey::Secret(hex) => NodeKeyConfig::Ed25519(Secret::Input(secret(hex)?)),
     };
-    let listen_addresses = if run.listen.is_empty() {
-        [Protocol::Ip6(Ipv6Addr::UNSPECIFIED), Protocol::Ip4(Ipv4Addr::UNSPECIFIED)]
-            .into_iter()
-            .map(|ip| {
-                Multiaddr::empty()
-                    .with(ip)
-                    .with(Protocol::Tcp(run.ports.p2p))
-                    .with(Protocol::Ws(Cow::Borrowed("/")))
-            })
-            .collect()
-    } else {
-        run.listen.clone()
-    };
+    let mut listen_addresses = run.listen.clone();
+    if listen_addresses.is_empty() {
+        let port = run.ports.p2p;
+        for ip in [Protocol::Ip6(Ipv6Addr::UNSPECIFIED), Protocol::Ip4(Ipv4Addr::UNSPECIFIED)] {
+            let mut address = Multiaddr::empty().with(ip).with(Protocol::Tcp(port));
+            if !run.role.is_authority() {
+                address.push(Protocol::Ws(Cow::Borrowed("/")));
+            }
+            listen_addresses.push(address);
+        }
+    }
     let local = matches!(spec.chain_type(), ChainType::Local | ChainType::Development);
     let mut boot_nodes = Vec::from(spec.boot_nodes());
     boot_nodes.extend(run.bootnodes.iter().cloned());
@@ -765,17 +847,20 @@ fn network(
         listen_addresses,
         public_addresses: run.public.clone(),
         node_key,
-        node_name: String::new(),
+        node_name: match &run.name {
+            Some(name) => name.clone(),
+            None => String::from(run.dev_key.unwrap_or("")),
+        },
         client_version: format!("{NAME}/v{}", version()),
         transport: TransportConfig::Normal {
-            enable_mdns: false,
+            enable_mdns: run.mdns,
             allow_private_ip: run.private_ip.unwrap_or(local),
         },
         max_parallel_downloads: PARALLEL_DOWNLOADS,
         max_blocks_per_request: MAX_BLOCKS_PER_REQUEST,
         min_peers_to_start_warp_sync: None,
         enable_dht_random_walk: run.peers == Peers::Any,
-        allow_non_globals_in_dht: local,
+        allow_non_globals_in_dht: local || run.discover_local,
         kademlia_disjoint_query_paths: false,
         kademlia_replication_factor: KADEMLIA_REPLICATION,
         ipfs_server: false,

@@ -701,7 +701,7 @@ pub enum StoreError {
     UnsupportedEntry,
     /// The event's outer variant does not wrap one pallet event.
     UnsupportedEventShape,
-    /// The genesis holds storage other than raw storage.
+    /// The spec provides neither genesis storage nor a runtime configuration.
     UnsupportedGenesis,
     /// A hard fork declares a last finalized block.
     UnsupportedHardFork,
@@ -1308,7 +1308,7 @@ impl StoreError {
             Self::UnsupportedChange => output.write_str("the SDK's trie cannot write the change"),
             Self::UnsupportedEntry => output.write_str("entry requires another commitment route"),
             Self::UnsupportedGenesis => output.write_str(
-                "the chain spec's genesis is not raw; pass the chain's raw spec (its node's `build-spec --raw`)",
+                "the chain spec provides no genesis storage or runtime configuration",
             ),
             Self::UnsupportedHardFork => output.write_str("hard forks with last_finalized are unsupported"),
             Self::UnsupportedJustification => output.write_str("only GRANDPA justifications are kept"),

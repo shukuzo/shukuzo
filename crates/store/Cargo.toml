@@ -28,6 +28,7 @@ sp-consensus-slots = { workspace = true, features = ["std"] }
 sp-consensus-grandpa = { workspace = true, features = ["std"] }
 subtensor-pq-consensus = { workspace = true, features = ["std"] }
 sp-blockchain = { workspace = true }
+sc-chain-spec = { workspace = true }
 sc-client-api = { workspace = true }
 sc-consensus-grandpa = { workspace = true }
 sp-database = { workspace = true }
@@ -39,7 +40,7 @@ sp-version = { workspace = true }
 sp-crypto-hashing = { workspace = true }
 sp-maybe-compressed-blob = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["std", "raw_value"] }
+serde_json = { workspace = true, features = ["std", "preserve_order", "raw_value"] }
 blake2b_simd = { workspace = true }
 shukuzo-core = { path = "../core" }
 shukuzo-executor.workspace = true
@@ -74,7 +75,6 @@ shukuzo-store = { path = ".", features = ["testing"] }
 crc = { workspace = true }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
-sc-chain-spec = { workspace = true }
 sc-client-db = { workspace = true, features = ["test-helpers"] }
 sp-io = { workspace = true }
 sp-runtime-interface = { workspace = true, features = ["std"] }

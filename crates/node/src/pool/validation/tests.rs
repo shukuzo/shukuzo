@@ -328,7 +328,7 @@ impl Node {
         });
         let (chain, genesis) = service::chain(
             &config,
-            &document,
+            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
             Some(&config.data_path.join("executor")),
             core::num::NonZeroU32::new(32),
             None,

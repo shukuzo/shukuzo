@@ -332,7 +332,7 @@ async fn prepared_starting_state(path: &Path) -> (Service, Header, Header) {
     let (config, mut service) = open(path, &input, &["--sync=warp"]);
     let (_, storage) = service::chain(
         &config,
-        &input,
+        shukuzo_store::chain::input::Input::parse(&input).unwrap(),
         None,
         core::num::NonZeroU32::new(service.parts.backend.chain().blocks_per_file()),
         None,
@@ -1143,6 +1143,52 @@ fn port(address: &Multiaddr) -> u16 {
             }
         })
         .unwrap()
+}
+
+#[test]
+fn six_websocket_nodes_accept_extra_keystore_keys_and_form_a_mesh() {
+    run::<6>(async |directories| {
+        let document = generated::document(&[(generated::genesis().hash(), 0)]);
+        let public = sp_core::sr25519::Pair::from_string("//One", None).unwrap().public();
+        let mut nodes = Vec::new();
+        let mut bootnodes = Vec::new();
+        for (index, directory) in directories.iter().enumerate() {
+            let key = format!("--node-key={:064x}", index + 1);
+            let mut args = vec![
+                "--sync=full",
+                "--listen-addr=/ip4/127.0.0.1/tcp/0/ws",
+                "--discover-local",
+                "--allow-private-ipv4",
+                &key,
+            ];
+            args.extend(bootnodes.iter().map(String::as_str));
+            let (config, command) = node::configuration(&document, directory.path(), &args, 32);
+            let keystore = config.data_path.join("keystore");
+            std::fs::create_dir_all(&keystore).unwrap();
+            for kind in [b"imon", b"audi", b"asgn", b"para", b"beef"] {
+                let file = format!("{}{}", hex::encode(kind), hex::encode(public));
+                std::fs::write(keystore.join(file), r#""//One""#).unwrap();
+            }
+            let (store, genesis) = node::store(&config, &command, &document).unwrap();
+            let service = service::new_partial(&config, store, genesis).unwrap();
+            let (tasks, network, rpc, _) = Running::start(config, service);
+            let peer = &network.listen_addresses()[0];
+            assert!(peer.to_string().contains("/ws/p2p/"));
+            bootnodes.push(format!("--bootnodes={peer}"));
+            nodes.push((tasks, rpc));
+        }
+        for (tasks, rpc) in &mut nodes {
+            node::holds("all five peers are registered", &mut [("ws", tasks)], async || {
+                let peers: Vec<sc_rpc_api::system::PeerInfo<H256, u32>> =
+                    rpc.handle().call("system_peers", Vec::<()>::new()).await.unwrap();
+                peers.len() == 5
+            })
+            .await;
+        }
+        for (tasks, _) in nodes {
+            tasks.stop().await;
+        }
+    });
 }
 
 #[test]
@@ -2320,8 +2366,14 @@ fn sdk_node_warp_syncs_to_first_hard_fork() {
         let target = aura(&second, 3, Vec::new());
         let input = generated::document(&[(target.hash(), target.number)]);
         let (config, mut service) = open(serving.path(), &input, &["--sync=warp"]);
-        let (_, storage) =
-            service::chain(&config, &input, None, core::num::NonZeroU32::new(32), None).unwrap();
+        let (_, storage) = service::chain(
+            &config,
+            shukuzo_store::chain::input::Input::parse(&input).unwrap(),
+            None,
+            core::num::NonZeroU32::new(32),
+            None,
+        )
+        .unwrap();
         warp_through_queue(&mut service, storage, &[(target.clone(), 0)]).await;
         let (mut serving, network, _, _) = Running::start(config, service);
         let mut follower = sdk_follower::<Litep2pNetworkBackend>(
@@ -2624,8 +2676,14 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
     let boot = format!("--bootnodes={}", source.address());
     let (config, command) =
         node::configuration(&input, target_directory.path(), &["--sync=full", &boot], 32);
-    let (chain, storage) =
-        service::chain(&config, &input, None, Some(command.blocks_per_file), None).unwrap();
+    let (chain, storage) = service::chain(
+        &config,
+        shukuzo_store::chain::input::Input::parse(&input).unwrap(),
+        None,
+        Some(command.blocks_per_file),
+        None,
+    )
+    .unwrap();
     std::fs::create_dir_all(
         Path::new(&service::store_directory(&config.data_path)).parent().unwrap(),
     )
@@ -3760,8 +3818,14 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
     let directory = shukuzo_test_utils::directory::scratch();
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, mut service) = open(directory.path(), &input, &["--sync=warp"]);
-    let (_, storage) =
-        service::chain(&config, &input, None, core::num::NonZeroU32::new(32), None).unwrap();
+    let (_, storage) = service::chain(
+        &config,
+        shukuzo_store::chain::input::Input::parse(&input).unwrap(),
+        None,
+        core::num::NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
     warp_through_queue(&mut service, storage, &[(target.clone(), 0)]).await;
     let finalized = service.parts.client.info();
     assert_eq!(
@@ -3897,8 +3961,14 @@ async fn native_babe_ancestors_import_without_babe_built() {
     let directory = shukuzo_test_utils::directory::scratch();
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, service) = open(directory.path(), &input, &["--sync=warp"]);
-    let (_, storage) =
-        service::chain(&config, &input, None, core::num::NonZeroU32::new(32), None).unwrap();
+    let (_, storage) = service::chain(
+        &config,
+        shukuzo_store::chain::input::Input::parse(&input).unwrap(),
+        None,
+        core::num::NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     // reason: the store takes the warp target's state through its backend, as it holds it after a
     // restart, so no import through the queue builds BABE in this process.

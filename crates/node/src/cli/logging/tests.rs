@@ -195,7 +195,7 @@ fn every_event_states_its_fields() {
         event::Opening::Resumed { from: 1023, to: 2047 }.emit();
         event::Opening::WarpSync.emit();
         event::Opening::FullSync { best: 7 }.emit();
-        event::Opening::Decided { options: "--name, --sync" }.emit();
+        event::Opening::Decided { options: "--db-cache, --in-peers" }.emit();
         event::Opening::Archive.emit();
         event::Settling::Loading.emit();
         event::Settling::Finishing { from: 1023, to: 2047 }.emit();
@@ -225,7 +225,7 @@ fn every_event_states_its_fields() {
             " INFO shukuzo::store: Resumed from=1023 to=2047",
             " INFO shukuzo::sync: Sync mode=\"warp\"",
             " INFO shukuzo::sync: Sync mode=\"full\" best=7",
-            " INFO shukuzo::node: Options no_effect=\"--name, --sync\"",
+            " INFO shukuzo::node: Options no_effect=\"--db-cache, --in-peers\"",
             " INFO shukuzo::store: Pruning archive=\"archive-canonical\"",
             " INFO shukuzo::store: Loading",
             " INFO shukuzo::store: Finishing from=1023 to=2047",
@@ -238,7 +238,7 @@ fn every_event_states_its_fields() {
             " WARN shukuzo::serve: Unserved range=2 bytes=4294967296",
             " INFO shukuzo::sync: Warp phase=\"finality proofs verified\" block=9 ms=4800",
             " INFO shukuzo::sync: Warp phase=\"state imported\" bytes=3435973837 ms=343000",
-            " INFO shukuzo::import: Imported block=12 hash=\"0x8c1f\" finalized=10",
+            " INFO shukuzo::import: Imported #12 block=12 hash=\"0x8c1f\" finalized=10",
             " INFO shukuzo::import: Reorg block=13 hash=\"0x44e1\" replaces=\"0x90bd\" ancestor=12",
             " WARN shukuzo::node: Descriptors error=setrlimit refused",
             " WARN shukuzo::sync: Spent peer=\"12D3KooWtest\" from=\"10\" max=128",
@@ -256,7 +256,10 @@ fn every_event_states_its_fields() {
     for line in written.lines() {
         let (level, event) = line.split_once(": ").unwrap();
         let level = level.split_whitespace().next().unwrap().to_ascii_lowercase();
-        let words = event.split(' ').take_while(|word| !word.contains('=')).collect::<Vec<_>>();
+        let words = event
+            .split(' ')
+            .take_while(|word| !word.contains('=') && !word.starts_with('#'))
+            .collect::<Vec<_>>();
         let word = format!("`{}`", words.join(" "));
         let documented = table.lines().filter(|row| row.starts_with("| `")).any(|row| {
             let mut cells = row.split('|').skip(1);

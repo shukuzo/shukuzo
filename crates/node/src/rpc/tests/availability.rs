@@ -77,8 +77,14 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         ],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (chain, genesis) =
-        service::chain(&config, &document, None, core::num::NonZeroU32::new(4096), None).unwrap();
+    let (chain, genesis) = service::chain(
+        &config,
+        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        None,
+        core::num::NonZeroU32::new(4096),
+        None,
+    )
+    .unwrap();
     let pruning = pruning::parse(run.pruning, pruning::Existence::New);
     let (store, _) = service::open(
         &config,

@@ -276,6 +276,7 @@ mod tests {
             announced,
             disconnects: (0, None),
             rate: None,
+            trigger: crate::informant::Trigger::Peers,
         })
     }
 

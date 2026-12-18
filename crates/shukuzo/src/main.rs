@@ -297,20 +297,19 @@ fn main() -> ExitCode {
         clippy::disallowed_methods,
         reason = "main reads the process environment once and passes it down"
     )]
-    let (rust_log, no_color, terminal) =
-        (std::env::var_os("RUST_LOG"), std::env::var_os("NO_COLOR"), io::stdin().is_terminal());
-    let report = match run(
-        &started,
-        clock,
-        &arguments,
-        &Environment { rust_log: rust_log.as_deref(), no_color: no_color.as_deref(), terminal },
-        &mut stdout,
-        &mut stderr,
-        || sc_network::config::ed25519::SecretKey::generate().to_bytes(),
-    ) {
-        Ok(code) => return code,
-        Err(error) => shukuzo_core::error::report(&error),
+    let environment = Environment {
+        rust_log: std::env::var_os("RUST_LOG"),
+        no_color: std::env::var_os("NO_COLOR"),
+        input: io::stdin(),
+        wasm: std::env::var_os("SUBTENSOR_LOCALNET_RUNTIME_WASM"),
     };
+    let report =
+        match run(&started, clock, &arguments, &environment, &mut stdout, &mut stderr, || {
+            sc_network::config::ed25519::SecretKey::generate().to_bytes()
+        }) {
+            Ok(code) => return code,
+            Err(error) => shukuzo_core::error::report(&error),
+        };
     // reason: an error before the logger is installed, such as its own refused directive, has no
     // event stream to reach.
     if tracing::dispatcher::has_been_set() {
@@ -364,14 +363,13 @@ fn store_randomness(entropy: &[u8; ENTROPY_BYTES]) -> Randomness {
 }
 
 /// What `main` reads once from the process environment.
-#[derive(Clone, Copy)]
-struct Environment<'value> {
+struct Environment {
     /// `RUST_LOG`, the directives added to the log filter.
-    rust_log: Option<&'value OsStr>,
+    rust_log: Option<OsString>,
     /// `NO_COLOR`, which turns colour off on a terminal when set and not empty.
-    no_color: Option<&'value OsStr>,
-    /// Whether standard input is a terminal.
-    terminal: bool,
+    no_color: Option<OsString>,
+    input: io::Stdin,
+    wasm: Option<OsString>,
 }
 
 /// Runs the command line: the service command on the process's runtime, which stops it at SIGINT
@@ -383,18 +381,18 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
     started: &service::Moment,
     rpc_clock: fn() -> Instant,
     arguments: &[OsString],
-    environment: &Environment<'_>,
+    environment: &Environment,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
     draw_entropy: F,
 ) -> Result<ExitCode, CommandError> {
-    let Environment { rust_log, no_color, terminal } = *environment;
+    let wasm = environment.wasm.as_deref();
     let cli = match command_line(arguments, stdout, stderr)? {
         Ok(cli) => cli,
         Err(status) => return Ok(status),
     };
     shukuzo_sql::session::control::install_panic_handler(cli::version());
-    cli::logging::init(&cli.log, rust_log, no_color)?;
+    cli::logging::init(&cli.log, environment.rust_log.as_deref(), environment.no_color.as_deref())?;
     if !cli.decided.is_empty() {
         let named: Vec<String> = cli.decided.iter().map(|name| format!("--{name}")).collect();
         event::Opening::Decided { options: &named.join(", ") }.emit();
@@ -405,30 +403,37 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
             if run.pruning.archive() {
                 event::Opening::Archive.emit();
             }
-            service(run, &Startup::new(started, rpc_clock, &draw_entropy()))?
+            service(run, wasm, &Startup::new(started, rpc_clock, &draw_entropy()))?
         }
+        Command::Maintain { location, action } => output(async |handle| {
+            let mut writer = io::BufWriter::new(stdout.lock());
+            action
+                .run(location, handle, wasm, &mut environment.input.lock(), stderr, &mut writer)
+                .map_err(CommandError::Service)?;
+            writer.flush()?;
+            Ok(())
+        })?,
         Command::Query(query) => output(async |_| {
             let channel = connect(query).await?;
-            let prompt = if terminal { Prompt::Shown } else { Prompt::Hidden };
+            let prompt =
+                if environment.input.is_terminal() { Prompt::Shown } else { Prompt::Hidden };
             match &query.sql {
                 Some(sql) => Box::pin(query_run(query, channel, sql, None, stdout, stderr)).await,
                 None => Box::pin(shell_run(query, channel, prompt, stdout, stderr)).await,
             }
         })?,
         Command::Prove(prove) => output(async |handle| {
-            let (config, document) = located(&prove.location, handle)?;
-            let store = open_existing(&config, &document, hasher(&draw_entropy())).await?;
+            let (config, document) = prove.location.run().load(handle, wasm)?;
+            let store = open_existing(&config, document, hasher(&draw_entropy())).await?;
             Ok(prove.run(store, shukuzo_store::proof::VERIFY_BYTES).await?)
         })?,
         Command::Verify(verify) => output(async |handle| {
             let location = cli::Location { chain: verify.chain.clone(), base: None };
-            let (config, document) = located(&location, handle)?;
-            let (chain, _) = service::chain(&config, &document, None, None, None)?;
+            let (config, document) = location.run().load(handle, wasm)?;
+            let (chain, _) = service::chain(&config, document, None, None, None)?;
             Ok(verify.run(&chain, stdout)?)
         })?,
-        Command::CheckStore(location) => {
-            output(async |handle| check_store(location, handle, stdout).await)?
-        }
+        Command::CheckStore(location) => output(async |_| check_store(location, stdout).await)?,
         Command::Status(status) => output(async |_| {
             let text = status.run().await?;
             stdout.write_all(text.as_bytes())?;
@@ -467,11 +472,9 @@ fn command_line(
 /// Report the stopped store's integrity and whether redb repaired it.
 async fn check_store(
     location: &cli::Location,
-    handle: tokio::runtime::Handle,
     stdout: &mut Stdout,
 ) -> Result<ExitCode, CommandError> {
-    let (config, _) = located(location, handle)?;
-    let path = service::store_directory(&config.data_path);
+    let path = service::store_directory(&location.data_path()?);
     let checked = blocking::run(move || {
         Store::check(&path, service::CACHE_BYTES, shukuzo_store::sync::issue)
     })
@@ -482,17 +485,6 @@ async fn check_store(
     Ok(status)
 }
 
-/// The configuration of a command over the stopped store at `location`, and its chain's raw spec.
-fn located(
-    location: &cli::Location,
-    handle: tokio::runtime::Handle,
-) -> Result<(Configuration, Vec<u8>), CommandError> {
-    let run = location.run();
-    let document = run.chain.document()?;
-    let config = cli::configuration(&run, cli::chain_spec(&document)?, handle)?;
-    Ok((config, document))
-}
-
 /// The service command on the process's runtime, as sc-cli's `Runner::run_node_until_exit` runs it.
 /// A failed start and an essential failure report their cause at once and take the same bounded
 /// teardown (`stop::failed`). A running node's stop gives its tasks, the voter acknowledgement
@@ -500,14 +492,16 @@ fn located(
 /// of an opened store then waits for its database close, naming what may hold it past the bound.
 /// An interrupted start instead shuts the runtime down in the background, so store opening cannot
 /// delay the exit.
-fn service(run: &cli::Run, startup: &Startup) -> Result<ExitCode, CommandError> {
+fn service(
+    run: &cli::Run,
+    wasm: Option<&OsStr>,
+    startup: &Startup,
+) -> Result<ExitCode, CommandError> {
     // reason: a stop hands the runtime to `stop::teardown`; task owners declared below drop
     // before the temporary base path is removed.
     let runtime = cli::runtime()?;
     let signals = runtime.block_on(async { stop::Signals::capture() })?;
-    let document = run.chain.document()?;
-    let spec = cli::chain_spec(&document)?;
-    let config = cli::configuration(run, spec, runtime.handle().clone())?;
+    let (config, document) = run.load(runtime.handle().clone(), wasm)?;
     let (mut opened, mut tasks) = (None, None);
     let mut start = Box::pin(serve(config, run, document, &mut opened, &mut tasks, startup));
     let served = runtime.block_on(async {
@@ -639,6 +633,36 @@ struct Opened {
     bytes: Option<u64>,
 }
 
+fn reserve(
+    config: &mut Configuration,
+    run: &cli::Run,
+    startup: &Startup,
+) -> Result<(service::Listeners, Option<Vec<listener::Socket>>), CommandError> {
+    // reason: an address in use fails before the long open; each socket listens only once its
+    // server starts, so connections during the open are refused at once.
+    let flight = listener::available(
+        bind("Flight SQL", "--flight-port", run.rpc, run.ports.flight.unwrap_or(cli::FLIGHT_PORT)),
+        run.ports.flight,
+    )?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the binary owns the choice of workers for the CPUs the process may use"
+    )]
+    let cpus = std::thread::available_parallelism()?;
+    let listeners = service::reserve(
+        config,
+        run.ports.prometheus,
+        startup.rpc_clock,
+        startup.filter_seed,
+        cpus,
+    )
+    .map_err(CommandError::Listen)?;
+    if !listeners.serves_metrics() {
+        config.prometheus_config = None;
+    }
+    Ok((listeners, flight))
+}
+
 /// The service command: Subtensor's service over the store (`service::open`, `new_partial` and
 /// `start`), serving finalized SQL and Flight SQL from the same store, and the store it serves.
 /// Served SQL calls runtime APIs through the client's executor. Each server is an essential task,
@@ -649,22 +673,13 @@ struct Opened {
 async fn serve(
     mut config: Configuration,
     run: &cli::Run,
-    document: Vec<u8>,
+    document: shukuzo_store::chain::input::Input,
     opened: &mut Option<Arc<Store>>,
     tasks: &mut Option<TaskManager>,
     startup: &Startup,
 ) -> Result<(TaskManager, Arc<Store>, service::consensus::Shutdown), CommandError> {
     event::Opening::Shukuzo { version: cli::version(), chain: config.chain_spec.name() }.emit();
-    // reason: an address in use fails before the long open; each socket listens only once its
-    // server starts, so connections during the open are refused at once.
-    let flight = bind("Flight SQL", "--flight-port", run.rpc, run.ports.flight)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the binary owns the choice of workers for the CPUs the process may use"
-    )]
-    let cpus = std::thread::available_parallelism()?;
-    let listeners = service::reserve(&config, startup.rpc_clock, startup.filter_seed, cpus)
-        .map_err(CommandError::Listen)?;
+    let (listeners, flight) = reserve(&mut config, run, startup)?;
     let (retention, store_randomness, hasher) = (run.pruning, startup.randomness, startup.hasher);
     let show_data = tracing::enabled!(target: "shukuzo::store", tracing::Level::INFO);
     let (store, prepared) = blocking::run(move || {
@@ -681,7 +696,7 @@ async fn serve(
         let cache = config.data_path.join("executor");
         service::data_directories(config.base_path.path(), &cache, shukuzo_store::sync::issue)?;
         let (chain, genesis) =
-            service::chain(&config, &document, Some(&cache), None, admission.chain())?;
+            service::chain(&config, document, Some(&cache), None, admission.chain())?;
         event::Opening::Genesis { hash: &format!("{:#x}", chain.genesis().hash()) }.emit();
         let (store, key) = service::open_admitted(
             &config,
@@ -707,12 +722,17 @@ async fn serve(
     let prepared = prepared?;
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
-    let flight_sql = flight_head(&configured, &store, &partial)?;
-    let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
-    let listening = addresses(&flight)?;
+    let flight = if let Some(sockets) = flight
+        && let Some(listening) = listener::available(listen_flight(sockets), run.ports.flight)?
+    {
+        Some((listening, flight_head(&configured, &store, &partial)?))
+    } else {
+        None
+    };
+    let listening = flight.as_ref().map(|(sockets, _)| addresses(sockets)).transpose()?;
     let width = listeners.width();
     let service::Started { task_manager, network, rpc, shutdown } =
-        match service::start(listeners, configured, partial, &startup.started) {
+        match service::start(listeners, configured, partial, &startup.started, run.sealing) {
             Ok(started) => started,
             Err(service::StartFailure { error, task_manager }) => {
                 // reason: a failed start's report precedes the end of the tasks it started.
@@ -720,12 +740,14 @@ async fn serve(
                 return Err(CommandError::from(error));
             }
         };
-    if let Err(error) = spawn_flight(&task_manager, &store, flight, flight_sql, width) {
+    if let Some((flight, flight_sql)) = flight
+        && let Err(error) = spawn_flight(&task_manager, &store, flight, flight_sql, width)
+    {
         // reason: a failed start's report precedes the end of the tasks it started.
         *tasks = Some(task_manager);
         return Err(error);
     }
-    announce_serving(run, &*network, &rpc, &listening, metrics.as_ref());
+    announce_serving(run, &*network, &rpc, listening.as_deref());
     // reason: the started node's stop owns the store.
     *opened = None;
     Ok((task_manager, store, shutdown))
@@ -765,19 +787,15 @@ fn sql_thread_start() -> impl Fn() {
     || {}
 }
 
-/// Starts listening on Flight SQL's reserved `sockets` on the wire runtime, with statement work on
+/// Serves Flight SQL on the wire runtime, with statement work on
 /// the statement pool; a task on `task_manager` owns both, so the node's stop ends every statement.
 fn spawn_flight(
     task_manager: &TaskManager,
     store: &Arc<Store>,
-    sockets: Vec<listener::Socket>,
+    listening: Vec<std::net::TcpListener>,
     flight_sql: (Arc<Head>, Option<shukuzo_sql::flight::Metrics>),
     width: core::num::NonZero<usize>,
 ) -> Result<(), CommandError> {
-    let mut listening = Vec::with_capacity(sockets.len());
-    for socket in sockets {
-        listening.push(listener::listen(socket)?);
-    }
     // reason: dropping a runtime in the start's async context panics in Tokio, so each runtime
     // moves into `Sql` as soon as it is built and only `Sql` drops it.
     let statements = tokio::runtime::Builder::new_current_thread()
@@ -859,8 +877,7 @@ fn announce_serving(
     run: &cli::Run,
     network: &dyn sc_network::service::traits::NetworkService,
     rpc: &RpcHandlers,
-    listening: &str,
-    metrics: Option<&SocketAddr>,
+    listening: Option<&str>,
 ) {
     event::Serving::P2P {
         addresses: &(network
@@ -876,16 +893,14 @@ fn announce_serving(
     if !rpc_addresses.is_empty() {
         event::Serving::Rpc { addresses: &rpc_addresses }.emit();
     }
-    event::Serving::FlightSql { addresses: listening }.emit();
-    let mut public = Vec::new();
+    if let Some(addresses) = listening {
+        event::Serving::FlightSql { addresses }.emit();
+    }
     if run.rpc == Interfaces::All {
-        public.push(format!("JSON-RPC {rpc_addresses}"));
-        public.push(format!("Flight SQL {listening}"));
-    }
-    if let Some(address) = metrics.filter(|_| run.prometheus == Interfaces::All) {
-        public.push(format!("metrics {address}"));
-    }
-    if !public.is_empty() {
+        let mut public = vec![format!("JSON-RPC {rpc_addresses}")];
+        if let Some(address) = listening {
+            public.push(format!("Flight SQL {address}"));
+        }
         event::Serving::Public { addresses: &public.join("  ") }.emit();
     }
 }
@@ -913,7 +928,7 @@ fn bind(
     flag: &str,
     interfaces: Interfaces,
     port: u16,
-) -> Result<Vec<listener::Socket>, CommandError> {
+) -> io::Result<Vec<listener::Socket>> {
     let (ipv4, ipv6) = cli::address(interfaces);
     Ok([
         listener::bind(name, flag, &SocketAddr::from((ipv4, port)), Presence::Required)?,
@@ -924,8 +939,15 @@ fn bind(
     .collect())
 }
 
+fn listen_flight(sockets: Vec<listener::Socket>) -> io::Result<Vec<std::net::TcpListener>> {
+    sockets
+        .into_iter()
+        .map(|socket| listener::listen(socket, "Flight SQL (--flight-port)"))
+        .collect()
+}
+
 /// The addresses `sockets` bound, comma-separated as sc-rpc-server logs its own.
-fn addresses(sockets: &[listener::Socket]) -> Result<String, CommandError> {
+fn addresses(sockets: &[std::net::TcpListener]) -> Result<String, CommandError> {
     let mut bound = Vec::new();
     for socket in sockets {
         bound.push(format!("{}", socket.local_addr()?));
@@ -937,7 +959,7 @@ fn addresses(sockets: &[listener::Socket]) -> Result<String, CommandError> {
 /// recorded, and never create one; its admission precedes the typing that its chain inputs serve.
 async fn open_existing(
     config: &Configuration,
-    document: &[u8],
+    document: shukuzo_store::chain::input::Input,
     hasher: SeedableRandomState,
 ) -> Result<Arc<Store>, CommandError> {
     let path = service::store_directory(&config.data_path);
@@ -1219,7 +1241,7 @@ mod tests {
         let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
             panic!("the service command")
         };
-        let document = run.chain.document().unwrap();
+        let document = run.chain.document(None).unwrap().client().unwrap();
         let config = cli::configuration(
             &run,
             cli::chain_spec(&document).unwrap(),
@@ -1245,7 +1267,15 @@ mod tests {
         ),
         crate::CommandError,
     > {
-        crate::serve(config, run, Vec::from(document), opened, tasks, startup).await
+        crate::serve(
+            config,
+            run,
+            shukuzo_store::chain::input::Input::parse(document).unwrap(),
+            opened,
+            tasks,
+            startup,
+        )
+        .await
     }
 
     fn startup() -> crate::Startup {
@@ -1358,7 +1388,14 @@ mod tests {
         fs::write(&chain_path, &document).unwrap();
         let external_key = directory.path().join("node-key");
         let (run, config) = startup_service(&chain_path, directory.path(), &external_key);
-        let (chain, _) = service::chain(&config, &document, None, None, None).unwrap();
+        let (chain, _) = service::chain(
+            &config,
+            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let data = config.data_path.clone();
         let path = service::store_directory(&data);
         fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
@@ -1511,7 +1548,14 @@ mod tests {
                 let fixture = tempfile::tempdir_in(work.path()).unwrap();
                 let key = fixture.path().join("network-key");
                 let (run, config) = startup_service(&chain_path, fixture.path(), &key);
-                let (chain, _) = service::chain(&config, &document, None, None, None).unwrap();
+                let (chain, _) = service::chain(
+                    &config,
+                    shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
                 let data = config.data_path.clone();
                 let path = service::store_directory(&data);
                 let budgets = shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES };

@@ -57,7 +57,7 @@ fn messages_name_the_payload_and_not_the_cause() {
     );
     assert_eq!(
         format!("{}", StoreError::UnsupportedGenesis),
-        "the chain spec's genesis is not raw; pass the chain's raw spec (its node's `build-spec --raw`)"
+        "the chain spec provides no genesis storage or runtime configuration"
     );
     let access =
         crate::error::access(std::path::Path::new("/x/pending"))(io::Error::other("refused"));

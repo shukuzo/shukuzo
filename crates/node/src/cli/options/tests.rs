@@ -51,8 +51,8 @@ fn a_bare_command_follows_finney_with_the_node_defaults() {
     assert!(!run.rate_limit.trust_proxy_headers);
     assert_eq!(run.metrics, Metrics::Served);
     assert_eq!(run.ports, defaults.ports);
-    assert_eq!((run.ports.p2p, run.ports.rpc, run.ports.prometheus), (30333, 9944, 9615));
-    assert_eq!(run.ports.flight, 8815);
+    assert_eq!((run.ports.p2p, run.ports.rpc, run.ports.prometheus), (30333, 9944, None));
+    assert_eq!(run.ports.flight, None);
     assert_eq!(run.peers, Peers::Any);
     assert_eq!(run.node_key, NodeKey::Default);
     assert!(run.keystore.path.is_none());
@@ -129,7 +129,7 @@ fn every_fact_option_is_read_in_each_spelling() {
     );
     assert_eq!(
         (run.ports.p2p, run.ports.rpc, run.ports.flight, run.ports.prometheus),
-        (1, 2, 3, 4)
+        (1, 2, Some(3), Some(4))
     );
     assert_eq!(run.public.len(), 1);
     assert_eq!((run.bootnodes.len(), run.reserved.len()), (1, 1));
@@ -198,7 +198,7 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
         "my-node",
         "--db-cache=1024",
         "--in-peers=16",
-        "--name=again",
+        "--db-cache=1",
         "--no-telemetry",
         "--port",
         "30334",
@@ -213,15 +213,7 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
     .unwrap();
     assert_eq!(
         cli.decided,
-        [
-            "name",
-            "db-cache",
-            "in-peers",
-            "no-telemetry",
-            "warm-up-trie-cache",
-            "execution",
-            "discover-local"
-        ]
+        ["db-cache", "in-peers", "no-telemetry", "warm-up-trie-cache", "execution",]
     );
     let Command::Run(run) = cli.command else { panic!("the service command") };
     assert_eq!((run.ports.p2p, run.ports.rpc), (30334, 2));
@@ -231,20 +223,6 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
 
 #[test]
 fn a_refused_option_names_the_one_action_on_shukuzo() {
-    for option in ["--validator", "--alice", "--force-authoring"] {
-        let error = parsed(&[option]).unwrap_err();
-        assert_eq!(
-            *error.misuse,
-            Misuse::Refused {
-                option: String::from(option),
-                answer: "Shukuzo authors no blocks; remove it"
-            }
-        );
-        let text = error.to_string();
-        assert!(text.starts_with(&format!("error: {option}: Shukuzo authors no blocks")), "{text}");
-        assert!(text.contains("Usage: shukuzo [OPTIONS]"), "{text}");
-    }
-    assert!(matches!(misuse(&["--dev"]), Misuse::Refused { option: _, answer: _ }));
     assert!(matches!(
         misuse(&["--wasm-runtime-overrides", "/overrides"]),
         Misuse::Refused { option: _, answer: _ }
@@ -328,7 +306,7 @@ fn a_subcommand_comes_first() {
     for word in ["serve", "-x"] {
         assert_eq!(misuse(&[word]), unexpected(word));
     }
-    for option in ["--state-prunning", "--sealing", "--blocks-per-file", "--history-executions"] {
+    for option in ["--state-prunning", "--sealng", "--blocks-per-file", "--history-executions"] {
         assert_eq!(misuse(&[option, "1"]), unexpected(option));
     }
     assert_eq!(misuse(&["--history-executions=1"]), unexpected("--history-executions"));

@@ -10,7 +10,6 @@ use redb::{ReadableTable as _, WriteTransaction};
 use sc_client_api::{BadBlocks, ForkBlocks};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Error as _, IgnoredAny};
-use serde_json::value::RawValue;
 use shukuzo_core::block::Header;
 use shukuzo_executor::Executor;
 use sp_consensus_grandpa::AuthorityList;
@@ -18,9 +17,7 @@ use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 use sp_core::{Bytes, H256};
 use sp_runtime::Digest;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::{
-    ChildInfo, StateVersion, Storage, StorageChild, StorageData, StorageKey, StorageMap,
-};
+use sp_storage::{StateVersion, Storage, StorageMap};
 use sp_trie::TrieConfiguration as _;
 
 use crate::chain::extension::Extension;
@@ -36,12 +33,11 @@ pub(crate) mod tests;
 /// Every field a Subtensor chain spec may hold: sc-chain-spec's `ClientSpec` and its `RawGenesis`
 /// (`chain_spec.rs:204-210,280-313`), the extensions Subtensor declares
 /// (`node/src/chain_spec/mod.rs`) and Shukuzo's own. Any other key refuses, naming it, so a
-/// misspelt `shukuzo` cannot load as a spec that declares no hard forks. The store builds the raw
-/// genesis storage alone; the service's own chain spec load reads the whole document first, and
-/// the node's load reads the values of the client fields the store only requires.
+/// misspelt `shukuzo` cannot load as a spec that declares no hard forks. The network and store
+/// read these fields after the input decoder has separated genesis.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Document<'raw> {
+pub(crate) struct Document {
     name: String,
     id: String,
     #[serde(rename = "chainType")]
@@ -66,47 +62,16 @@ struct Document<'raw> {
     properties: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     code_substitutes: BTreeMap<String, Bytes>,
-    #[serde(borrow)]
-    genesis: &'raw RawValue,
+    #[serde(rename = "genesis")]
+    #[expect(dead_code, reason = "the input decoder has already separated genesis")]
+    genesis: IgnoredAny,
     shukuzo: Option<Declaration>,
     grandpa_warp_sync_checkpoint: Option<GrandpaWarpSyncCheckpoint>,
     fork_blocks: ForkBlocks<shukuzo_core::block::Block>,
     bad_blocks: BadBlocks<shukuzo_core::block::Block>,
 }
 
-/// sc-chain-spec's externally tagged `Genesis` (`chain_spec.rs:263-274`) with the one form the
-/// store builds, which refuses a repeated `raw` key as the SDK's does.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Genesis {
-    Raw(RawGenesis),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawGenesis {
-    top: BTreeMap<StorageKey, StorageData>,
-    children_default: BTreeMap<StorageKey, BTreeMap<StorageKey, StorageData>>,
-}
-
-impl RawGenesis {
-    /// The storage sc-chain-spec's `assimilate_storage` builds from raw genesis
-    /// (`chain_spec.rs:156-167`): each default child trie under its unprefixed key.
-    fn storage(self) -> Storage {
-        let mut storage = Storage {
-            top: self.top.into_iter().map(|(key, value)| (key.0, value.0)).collect(),
-            ..Storage::default()
-        };
-        for (key, data) in self.children_default {
-            let child = StorageChild {
-                data: data.into_iter().map(|(field, value)| (field.0, value.0)).collect(),
-                child_info: ChildInfo::new_default(&key.0),
-            };
-            let _ = storage.children_default.insert(key.0, child);
-        }
-        storage
-    }
-}
+pub mod input;
 
 /// Subtensor's trusted checkpoint: a finalized header that schedules an authority set change, and
 /// the authority set that finalized it, each SCALE-encoded as `0x`-prefixed hex.
@@ -320,7 +285,7 @@ impl Persisted {
     }
 }
 
-fn declared_ss58_format(spec: &Document<'_>) -> Result<Option<Ss58AddressFormat>, StoreError> {
+fn declared_ss58_format(spec: &Document) -> Result<Option<Ss58AddressFormat>, StoreError> {
     let Some(value) = spec.properties.as_ref().and_then(|properties| properties.get("ss58Format"))
     else {
         return Ok(None);
@@ -336,22 +301,13 @@ fn declared_ss58_format(spec: &Document<'_>) -> Result<Option<Ss58AddressFormat>
 }
 
 fn token_property<T: DeserializeOwned>(
-    spec: &mut Document<'_>,
+    spec: &mut Document,
     name: &str,
 ) -> Result<Option<T>, StoreError> {
     let value = spec.properties.as_mut().and_then(|properties| properties.remove(name));
     value.map(serde_json::from_value).transpose().map_err(|error| {
         StoreError::ParseChainSpec(serde_json::Error::custom(format!("properties.{name}: {error}")))
     })
-}
-
-fn genesis_storage(genesis: &RawValue) -> Result<Storage, StoreError> {
-    let forms: BTreeMap<&str, &RawValue> = serde_json::from_str(genesis.get())?;
-    if forms.len() != 1 || !forms.contains_key("raw") {
-        return Err(StoreError::UnsupportedGenesis);
-    }
-    let Genesis::Raw(raw) = serde_json::from_str(genesis.get())?;
-    Ok(raw.storage())
 }
 
 fn code_substitutes(
@@ -455,7 +411,7 @@ fn hard_fork_extension(
         None => Vec::new(),
     };
     // reason: an SDK chain spec without the extension starts GRANDPA at genesis with the set
-    // its genesis state holds, which the SDK client reads through `GrandpaApi` at genesis
+    // its genesis state holds, which the SDK client reads at genesis
     // (`sc_consensus_grandpa::GenesisAuthoritySetProvider` for `Client`); its trusted
     // checkpoint, inserted below, is a later element, from which warp sync starts.
     if undeclared {
@@ -464,12 +420,19 @@ fn hard_fork_extension(
         // (`sc_consensus_grandpa::aux_schema::load_persistent`).
         let authorities = match stored.and_then(|stored| stored.inputs.first()) {
             Some(fork) if fork.block == (*genesis_hash, 0) => fork.authorities.clone(),
-            _ => crate::finality::decode_authorities(&code.call_over(
-                storage.clone(),
-                &crate::runtime::OFFCHAIN,
-                "GrandpaApi_grandpa_authorities",
-                &[],
-            )?)?,
+            _ => {
+                let api = sp_crypto_hashing::blake2_64(b"PqGrandpaConsensusApi");
+                let method = match code.version().api_version(&api) {
+                    Some(3..) => "PqGrandpaConsensusApi_pq_grandpa_authorities",
+                    _ => "GrandpaApi_grandpa_authorities",
+                };
+                crate::finality::decode_authorities(&code.call_over(
+                    storage.clone(),
+                    &crate::runtime::OFFCHAIN,
+                    method,
+                    &[],
+                )?)?
+            }
         };
         hard_forks.push(AuthoritySetHardFork {
             set_id: 0,
@@ -493,7 +456,7 @@ fn hard_fork_extension(
 }
 
 impl Request {
-    /// Parses a raw chain spec document and returns the request with its genesis storage. The
+    /// Parses a chain spec document and returns the request with its genesis storage. The
     /// inputs `stored` that a store of this genesis keeps supply the genesis authorities, which
     /// the genesis code answers otherwise.
     pub fn try_new(
@@ -502,7 +465,17 @@ impl Request {
         blocks_per_file: Option<NonZeroU32>,
         stored: Option<&Persisted>,
     ) -> Result<(Self, Storage), StoreError> {
-        let mut spec: Document<'_> = serde_json::from_slice(document)?;
+        Self::try_from_input(input::Input::parse(document)?, executor, blocks_per_file, stored)
+    }
+
+    /// Types a streamed chain spec with the store's executor and persisted inputs.
+    pub fn try_from_input(
+        input: input::Input,
+        executor: &Executor,
+        blocks_per_file: Option<NonZeroU32>,
+        stored: Option<&Persisted>,
+    ) -> Result<(Self, Storage), StoreError> {
+        let (mut spec, mut storage, hash) = input.resolve(executor)?;
         let blocks_per_file = match blocks_per_file {
             Some(_) => blocks_per_file,
             None => spec.shukuzo.as_ref().and_then(|declared| declared.blocks_per_file),
@@ -518,7 +491,6 @@ impl Request {
             .as_ref()
             .map(GrandpaWarpSyncCheckpoint::hard_fork)
             .transpose()?;
-        let mut storage = genesis_storage(spec.genesis)?;
         let Some(code_bytes) = storage.top.get(sp_storage::well_known_keys::CODE) else {
             return Err(StoreError::MissingCodeEntry { block: 0 });
         };
@@ -543,7 +515,7 @@ impl Request {
         Ok((
             Self {
                 blocks_per_file,
-                hash: BlakeTwo256::hash(document),
+                hash,
                 genesis,
                 ethereum,
                 genesis_hash,
@@ -692,7 +664,7 @@ impl<N> Spec<N> {
         self.ss58_format
     }
 
-    /// The hash of the raw chain spec document.
+    /// The hash of the chain spec document.
     pub fn hash(&self) -> H256 {
         self.hash
     }

@@ -25,7 +25,14 @@ fn opened(
     config: &sc_service::Configuration,
     document: &[u8],
 ) -> (Arc<shukuzo_store::Store>, crate::service::Service) {
-    let (chain, storage) = crate::service::chain(config, document, None, None, None).unwrap();
+    let (chain, storage) = crate::service::chain(
+        config,
+        shukuzo_store::chain::input::Input::parse(document).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     std::fs::create_dir_all(
         std::path::Path::new(&crate::service::store_directory(&config.data_path)).parent().unwrap(),
     )

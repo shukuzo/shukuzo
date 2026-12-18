@@ -110,6 +110,6 @@ async fn wildcard_listeners_share_their_port() {
     let ipv6 = crate::listener::bind("IPv6", "--port", &ipv6, crate::listener::Presence::Required)
         .unwrap()
         .unwrap();
-    let _ipv4 = crate::listener::listen(ipv4).unwrap();
-    let _ipv6 = crate::listener::listen(ipv6).unwrap();
+    let _ipv4 = crate::listener::listen(ipv4, "IPv4").unwrap();
+    let _ipv6 = crate::listener::listen(ipv6, "IPv6").unwrap();
 }

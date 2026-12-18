@@ -126,6 +126,9 @@ impl Settling {
 /// The addresses the node serves.
 #[derive(Debug)]
 pub enum Serving<'text> {
+    Disabled {
+        error: &'text std::io::Error,
+    },
     P2P {
         addresses: &'text str,
         peer_id: &'text str,
@@ -171,8 +174,15 @@ impl Serving<'_> {
                     "P2P"
                 )
             }
+            Self::Disabled { error } => {
+                tracing::warn!(target: "shukuzo::serve", error = %error, "Service disabled")
+            }
             Self::Rpc { addresses } => {
-                tracing::info!(target: "shukuzo::serve", addresses = *addresses, "RPC")
+                tracing::info!(
+                    target: "shukuzo::serve",
+                    addresses = *addresses,
+                    "Running JSON-RPC server: addr={addresses}"
+                )
             }
             Self::FlightSql { addresses } => {
                 tracing::info!(target: "shukuzo::serve", addresses = *addresses, "Flight SQL")
@@ -380,7 +390,7 @@ impl Blocks<'_> {
                     block = *block,
                     hash = *hash,
                     finalized = *finalized,
-                    "Imported"
+                    "Imported #{block}"
                 )
             }
             Self::Catchup { blocks, block, ms } => {

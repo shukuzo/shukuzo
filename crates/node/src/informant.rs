@@ -35,8 +35,7 @@ const TICK: Duration = Duration::from_secs(1);
 /// (`informant/src/lib.rs:55`).
 pub(crate) const STATUS: Duration = Duration::from_secs(5);
 
-/// How long without best-block progress before the node warns that it has stalled: five of
-/// Subtensor's twelve-second slots.
+/// The peer progress deadline during sync and while waiting for announcements.
 const STALL: Duration = Duration::from_secs(60);
 
 /// The interval between backfill lines and the history kept for sync rates.
@@ -143,6 +142,7 @@ impl Moment {
 
 /// Completed owner outputs, containing no store reader or resource lease.
 pub(crate) struct Status {
+    trigger: Trigger,
     at: Moment,
     started: Moment,
     store: shukuzo_store::metrics::Status,
@@ -176,7 +176,7 @@ impl Status {
     fn reason(&self) -> Option<String> {
         if let Some(hold) = &self.store.held {
             Some(format!("{hold}"))
-        } else if self.sync.num_peers == 0 {
+        } else if self.sync.num_peers == 0 && matches!(self.trigger, Trigger::Peers) {
             Some(String::from("no connected sync peers"))
         } else {
             self.waiting.map(|block| format!("waiting for a peer serving block #{block}"))
@@ -219,8 +219,27 @@ impl From<InformantError> for Box<dyn core::error::Error + Send + Sync> {
     }
 }
 
+/// Whether a head needs peers, a clock tick or an explicit request.
+#[derive(Clone, Copy)]
+pub(crate) enum Trigger {
+    Peers,
+    Timed(Duration),
+    OnDemand,
+}
+
+impl Trigger {
+    fn deadline(self) -> Option<Duration> {
+        match self {
+            Self::Peers => Some(STALL),
+            Self::Timed(period) => Some(period.saturating_mul(5).max(STALL)),
+            Self::OnDemand => None,
+        }
+    }
+}
+
 /// The services and channels the informant reads, and the channel it publishes its status on.
 pub(crate) struct Params {
+    pub trigger: Trigger,
     /// The process start moment, which uptime and process start metrics count from.
     pub started: Moment,
     /// The client whose import notifications the informant follows.
@@ -254,6 +273,7 @@ pub(crate) struct Params {
 /// ends it with that error and closes the status publication.
 pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
     let Params {
+        trigger,
         started,
         client,
         network,
@@ -292,6 +312,7 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
                     return Ok(());
                 };
                 let mut status = Status {
+                    trigger,
                     at: Moment::now(),
                     started,
                     store: shukuzo_store::metrics::Status::capture(&store),
@@ -466,12 +487,14 @@ impl Informant {
         }
         self.was_live = live;
         // reason: the status line names the store's hold at every interval.
-        if self.watch_stall(&status.at, best, &stage, status.executing.as_ref())
+        let deadline = if live { status.trigger.deadline() } else { Some(STALL) };
+        if let Some(limit) = deadline
+            && self.watch_stall(&status.at, best, &stage, status.executing.as_ref(), limit)
             && status.store.held.is_none()
         {
             let (external, listen) = addresses();
             let (last_peer_left, last_block_at) = (self.last_peer_left, self.last_block_at);
-            stalled(peers, last_peer_left, best, last_block_at, &external, &listen);
+            stalled(peers, last_peer_left, best, last_block_at, &external, &listen, limit);
         }
         self.waited(at, status.waiting, peers);
         self.counts(at, &status.counts);
@@ -538,13 +561,14 @@ impl Informant {
     }
 
     /// Notes the advance of the `best` block or an in-flight block execution. Whether the node
-    /// has now gone `STALL` without either, once; a warp, history included, does not stall.
+    /// has now gone `limit` without either, once; a warp, history included, does not stall.
     fn watch_stall(
         &mut self,
         clock: &Moment,
         best: u32,
         stage: &Stage,
         executing: Option<&(u32, Instant)>,
+        limit: Duration,
     ) -> bool {
         let Moment { instant: at, wall } = *clock;
         let advanced = self.previous.is_some_and(|previous| best > previous.best);
@@ -560,7 +584,7 @@ impl Informant {
             self.phase = Phase::Warping;
             false
         } else {
-            self.follows(at)
+            self.follows(at, limit)
         }
     }
 
@@ -630,15 +654,15 @@ impl Informant {
     }
 
     /// Moves to the following phase, a new phase starting with its own progress, and whether it
-    /// has gone `STALL` without progress, the first time it has.
-    fn follows(&mut self, at: Instant) -> bool {
+    /// has gone `limit` without progress, the first time it has.
+    fn follows(&mut self, at: Instant, limit: Duration) -> bool {
         match &mut self.phase {
             Phase::Warping => {
                 self.phase = Phase::Following { progress: at, stalled: false };
                 false
             }
             Phase::Following { progress, stalled } => {
-                let stalls = !*stalled && at.saturating_duration_since(*progress) >= STALL;
+                let stalls = !*stalled && at.saturating_duration_since(*progress) >= limit;
                 *stalled |= stalls;
                 stalls
             }
@@ -918,13 +942,14 @@ fn stalled(
     last_block_at: Option<SystemTime>,
     external: &[Multiaddr],
     listen: &[Multiaddr],
+    limit: Duration,
 ) {
     let external = match external {
         [] => String::from("none"),
         discovered => addresses(discovered),
     };
     event::Warning::Stalled {
-        seconds: STALL.as_secs(),
+        seconds: limit.as_secs(),
         peers,
         last_peer_left: (last_peer_left.map(rfc3339)).as_deref(),
         last_block,

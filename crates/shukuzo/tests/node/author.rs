@@ -265,6 +265,7 @@ async fn a_warp_authority_starts_before_genesis_state_and_keeps_its_worker_key()
             config,
             partial,
             &service::Moment::now(),
+            None,
         )
         .map_err(|failure| failure.error)
         .unwrap();

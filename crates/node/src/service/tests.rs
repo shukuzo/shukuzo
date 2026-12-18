@@ -670,7 +670,14 @@ fn started(
     config: &sc_service::Configuration,
     document: &[u8],
 ) -> Result<Arc<shukuzo_store::Store>, String> {
-    let (chain, _) = crate::service::chain(config, document, None, None, None).unwrap();
+    let (chain, _) = crate::service::chain(
+        config,
+        shukuzo_store::chain::input::Input::parse(document).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     crate::service::open(
         config,
         chain,
@@ -785,9 +792,14 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         let root = std::fs::canonicalize(directory.path()).unwrap();
         let base = root.join("base");
         let config = configured_over(&root, &base, &document, SyncMode::Full);
-        let (chain, storage) =
-            crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None)
-                .unwrap();
+        let (chain, storage) = crate::service::chain(
+            &config,
+            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            None,
+            core::num::NonZeroU32::new(32),
+            None,
+        )
+        .unwrap();
         let (store, _) = crate::service::open(
             &config,
             chain,
@@ -827,9 +839,14 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
 
         // Reopen with a fresh executor. Opening prepares the code of the finalized head.
         let config = configured_over(&root, &base, &document, SyncMode::Full);
-        let (chain, storage) =
-            crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None)
-                .unwrap();
+        let (chain, storage) = crate::service::chain(
+            &config,
+            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            None,
+            core::num::NonZeroU32::new(32),
+            None,
+        )
+        .unwrap();
         let (store, _) = crate::service::open(
             &config,
             chain,
@@ -910,7 +927,14 @@ async fn proposal(peer_first: bool) {
         SyncMode::Full,
     );
     let open = || {
-        let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
+        let (chain, storage) = crate::service::chain(
+            &config,
+            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let store = shukuzo_store::testing::open(
             &directory.path().join("store"),
             chain,

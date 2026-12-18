@@ -562,7 +562,7 @@ fn serve_endpoint(
     sockets: crate::sockets::Sockets,
 ) -> Result<(), BoxError> {
     let EndpointListener { endpoint, listener, address } = item;
-    let listener = listener::listen(listener)?;
+    let listener = listener::listen(listener, "JSON-RPC (--rpc-port)")?;
     let cors = match endpoint.cors {
         Some(origins) => Cors::Listed(
             origins.into_iter().map(http::HeaderValue::try_from).collect::<Result<Vec<_>, _>>()?,

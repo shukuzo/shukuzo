@@ -31,7 +31,7 @@ use crate::cli::logging;
 use crate::cli::pruning::{self, Existence};
 use crate::cli::stop::{Ended, Signals};
 use crate::execution::state::Progress;
-use crate::informant::{Informant, Moment, Sample, Status};
+use crate::informant::{Informant, Moment, Sample, Status, Trigger};
 use crate::service;
 use crate::warp::{Climb, Warping};
 
@@ -53,6 +53,7 @@ fn stall_names_what_the_node_knows() {
             Some(at(10, 39, 2)),
             &[],
             &listen,
+            crate::informant::STALL,
         );
     });
     assert_eq!(
@@ -64,7 +65,15 @@ fn stall_names_what_the_node_knows() {
     );
     let external: Vec<Multiaddr> = vec!["/ip4/203.0.113.7/tcp/30333".parse().unwrap()];
     let written = logging::tests::capture(|| {
-        crate::informant::stalled(3, None, 9_285_452, None, &external, &listen);
+        crate::informant::stalled(
+            3,
+            None,
+            9_285_452,
+            None,
+            &external,
+            &listen,
+            crate::informant::STALL,
+        );
     });
     assert_eq!(
         written,
@@ -376,8 +385,14 @@ async fn terminated_network_backend_ends_the_node() {
         ],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (chain, genesis) =
-        service::chain(&config, &document, None, NonZeroU32::new(4096), None).unwrap();
+    let (chain, genesis) = service::chain(
+        &config,
+        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        None,
+        NonZeroU32::new(4096),
+        None,
+    )
+    .unwrap();
     let pruning = pruning::parse(run.pruning, Existence::New);
     let (store, _) = service::open(
         &config,
@@ -499,6 +514,7 @@ async fn terminated_network_backend_ends_the_node() {
         None,
         service::supervised(Arc::downgrade(&store), "shukuzo-informant", async move {
             let mut informing = Box::pin(crate::informant::run(crate::informant::Params {
+                trigger: Trigger::Peers,
                 started: now,
                 client: node.parts.client,
                 network: informing_network,
@@ -803,8 +819,14 @@ fn import_client() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, servi
         ],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (chain, genesis) =
-        service::chain(&config, &document, None, NonZeroU32::new(32), None).unwrap();
+    let (chain, genesis) = service::chain(
+        &config,
+        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        None,
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
     let store = shukuzo_store::testing::open(
         &directory.path().join("store"),
         chain,
@@ -900,6 +922,7 @@ fn observation(
         announced: *target,
         disconnects: (0, None),
         rate: None,
+        trigger: Trigger::Peers,
     }
 }
 
@@ -961,6 +984,7 @@ fn published_status_keeps_completed_owner_outputs() {
         announced: Some(200),
         disconnects: (0, None),
         rate: None,
+        trigger: Trigger::Peers,
     });
     let _ = published.send_replace(Some(Arc::clone(&first)));
     let held = latest.borrow().as_ref().unwrap().clone();
@@ -987,6 +1011,7 @@ fn published_status_keeps_completed_owner_outputs() {
         announced: None,
         disconnects: (0, None),
         rate: None,
+        trigger: Trigger::Peers,
     });
     let _ = published.send_replace(Some(Arc::clone(&second)));
     let current = latest.borrow().as_ref().unwrap().clone();
@@ -1221,6 +1246,7 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
         announced: Some(17),
         disconnects: reports.borrow().clone(),
         rate: None,
+        trigger: Trigger::Peers,
     };
     let mut first = snapshot(0);
     let mut informant = Informant::new(first.at.instant);
@@ -1332,7 +1358,7 @@ async fn ordinary_import_progress_receives_no_catchup_summary() {
             }
             let ordinary = imports.last().unwrap();
             assert!(
-                ordinary.contains(&format!(": Imported block={} hash=\"0x", last + 1)),
+                ordinary.contains(&format!(": Imported #{0} block={0} hash=\"0x", last + 1)),
                 "{events:?}"
             );
         }
@@ -1540,6 +1566,35 @@ fn executing_block_suppresses_stall_and_shows_in_sync_status() {
                     assert!(!line.contains(" executing_ms="), "{events:?}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn peerless_sealing_is_live_and_only_a_timer_can_stall() {
+    let (_directory, store, _) = crate::tests::closing_store();
+    let now = Moment::now();
+    let mut sample = observation(
+        &store,
+        &now,
+        &following(10, None, 0),
+        &Activity { major: false, warp: None, waiting: None },
+    );
+    assert!(matches!(sample.stage(), crate::informant::Stage::Waiting(_)));
+    for (trigger, stall) in [
+        (Trigger::OnDemand, None),
+        (Trigger::Timed(Duration::from_millis(100)), Some(60)),
+        (Trigger::Timed(Duration::from_secs(30)), Some(150)),
+    ] {
+        let mut informant = Informant::new(now.instant);
+        sample.trigger = trigger;
+        assert!(matches!(sample.stage(), crate::informant::Stage::Live));
+        for seconds in [0, 5, 60, 150] {
+            sample.at.instant = now.instant + Duration::from_secs(seconds);
+            let events = logging::tests::capture(|| {
+                informant.observed(&mut sample, || (Vec::new(), Vec::new()))
+            });
+            assert_eq!(events.contains(": Stalled "), Some(seconds) == stall, "{events}");
         }
     }
 }

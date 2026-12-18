@@ -263,7 +263,14 @@ async fn development_roles_install_only_announced_keys_even_with_a_password() {
         &document,
         &["--base-path", directory.path().to_str().unwrap(), "--sync=full", "--no-prometheus"],
     );
-    let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
+    let (chain, storage) = crate::service::chain(
+        &config,
+        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let store = shukuzo_store::testing::open(
         &directory.path().join("store"),
         chain,

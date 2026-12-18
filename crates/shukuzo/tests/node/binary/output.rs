@@ -136,7 +136,7 @@ fn node_starts_and_stops() {
             let [rpc, flight, prometheus] = binary::every_address(
                 &lines,
                 [
-                    " INFO shukuzo::serve: RPC addresses=\"",
+                    " INFO shukuzo::serve: Running JSON-RPC server: addr=",
                     " INFO shukuzo::serve: Flight SQL addresses=\"",
                     " INFO shukuzo::serve: Prometheus addresses=\"",
                 ],
@@ -537,14 +537,16 @@ const _: () = assert!(STOP.as_secs() < BANNER.as_secs());
 #[test]
 fn stop_during_start_is_named() {
     let (_directory, chain, base) = chain();
-    let extra = ["--no-prometheus", "--rpc-max-connections", "5", "--name", "node", "--name", "x"];
+    let extra =
+        ["--no-prometheus", "--rpc-max-connections", "5", "--db-cache", "1", "--db-cache", "2"];
     let (running, lines) = binary::node_with(&chain, Some(&base), &extra, 32);
     let deadline = wait::Deadline::new(BANNER);
     // reason: the logger writes the first byte: no-effect options are its first event, once.
     let decided = binary::line(&lines, &deadline, "the no-effect options", &[]);
     assert!(
-        decided
-            .ends_with(" INFO shukuzo::node: Options no_effect=\"--rpc-max-connections, --name\""),
+        decided.ends_with(
+            " INFO shukuzo::node: Options no_effect=\"--rpc-max-connections, --db-cache\""
+        ),
         "{decided}"
     );
     let seen = vec![decided];
@@ -567,10 +569,41 @@ fn stop_during_start_is_named() {
 }
 
 #[test]
+fn an_occupied_default_leaves_only_its_listener_off() {
+    let (directory, chain, base) = generated_chain();
+    binary::declare(&chain, 32);
+    let start = |path| binary::started(binary::command(&[]), &chain, Some(path), &["--no-mdns"]);
+    let (first, lines) = start(base.as_path());
+    let rpc = " INFO shukuzo::serve: Running JSON-RPC server: addr=";
+    let _ = binary::announcements(&lines, [rpc]);
+    let second_base = directory.path().join("second");
+    let (second, lines) = start(second_base.as_path());
+    let deadline = wait::Deadline::new(wait::START);
+    let mut seen = Vec::new();
+    loop {
+        let line = binary::line(&lines, &deadline, "second RPC server", &seen);
+        if line.contains(rpc) {
+            break;
+        }
+        seen.push(line);
+    }
+    for (port, flag) in [(":8815", "--flight-port"), (":9615", "--prometheus-port")] {
+        let warnings = seen.iter().filter(|line| {
+            line.contains(" WARN shukuzo::serve: Service disabled")
+                && line.contains(port)
+                && line.contains(flag)
+        });
+        assert_eq!(warnings.count(), 1, "{seen:?}");
+    }
+    assert!(second.stop("-INT", wait::STOP).success());
+    assert!(first.stop("-INT", wait::STOP).success());
+}
+
+#[test]
 fn operator_field_filters_keep_server_and_store_announcements() {
     let (_directory, chain, base) = generated_chain();
     for new in [true, false] {
-        let mut process = binary::command(&[]);
+        let mut process = binary::command(&["--flight-port=0"]);
         let _ = process.env_remove("RUST_LOG");
         let (running, lines) = binary::started(
             process,
@@ -593,14 +626,11 @@ fn operator_field_filters_keep_server_and_store_announcements() {
                 break;
             }
         }
-        for event in ["RPC", "Flight SQL"] {
+        for event in ["Running JSON-RPC server: addr=", "Flight SQL addresses=\""] {
             assert!(
                 seen.iter().any(|line| {
-                    binary::announcement(
-                        line,
-                        &format!(" INFO shukuzo::serve: {event} addresses=\""),
-                    )
-                    .is_some()
+                    binary::announcement(line, &format!(" INFO shukuzo::serve: {event}")).is_some()
+                        && line.contains(" addresses=\"")
                 }),
                 "{event}: {seen:?}"
             );
@@ -630,7 +660,7 @@ fn public_listeners_warn_once() {
         let [rpc, flight] = binary::announcements(
             &lines,
             [
-                " INFO shukuzo::serve: RPC addresses=\"",
+                " INFO shukuzo::serve: Running JSON-RPC server: addr=",
                 " INFO shukuzo::serve: Flight SQL addresses=\"",
             ],
         );

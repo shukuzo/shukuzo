@@ -65,6 +65,7 @@ impl Node {
                 config,
                 partial,
                 &service::Moment::now(),
+                None,
             )
             .map_err(|failure| failure.error)
             .unwrap();

@@ -61,10 +61,13 @@ pub(crate) fn configuration(
         chain.into_os_string(),
         OsString::from("--base-path"),
         path.as_os_str().to_os_string(),
-        OsString::from("--listen-addr=/ip4/127.0.0.1/tcp/0"),
         OsString::from("--rpc-port=0"),
         OsString::from("--no-prometheus"),
+        OsString::from("--no-mdns"),
     ];
+    if !args.iter().any(|argument| argument.starts_with("--listen-addr")) {
+        line.push(OsString::from("--listen-addr=/ip4/127.0.0.1/tcp/0"));
+    }
     line.extend(args.iter().map(OsString::from));
     let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
         panic!("service command")
@@ -87,7 +90,7 @@ pub(crate) fn store(
 ) -> Result<(Arc<Store>, Storage), Box<dyn core::error::Error + Send + Sync>> {
     let (chain, genesis) = service::chain(
         config,
-        document,
+        shukuzo_store::chain::input::Input::parse(document).unwrap(),
         Some(&config.data_path.join("executor")),
         Some(command.blocks_per_file),
         None,
@@ -184,6 +187,7 @@ impl Running {
             config,
             service,
             &service::Moment::now(),
+            None,
         )
         .map_err(|failure| failure.error)
         .unwrap();

@@ -307,7 +307,7 @@ fn prepare(document: &[u8], image: Option<&Path>) -> Prepared {
 fn open(mut prepared: Prepared, document: &[u8]) -> Opened {
     let (chain, storage) = service::chain(
         &prepared.config,
-        document,
+        shukuzo_store::chain::input::Input::parse(document).unwrap(),
         Some(&prepared.config.data_path.join("executor")),
         core::num::NonZeroU32::new(64),
         None,
@@ -336,7 +336,7 @@ fn start(prepared: Prepared, document: &[u8], head: u32, active: &Arc<()>) -> Ru
     let _entered = runtime.enter();
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let service::Started { task_manager: tasks, network, rpc, shutdown } =
-        service::start(listeners, config, partial, &service::Moment::now())
+        service::start(listeners, config, partial, &service::Moment::now(), None)
             .map_err(|failure| failure.error)
             .unwrap();
     assert_ne!(rpc.listen_addresses(), []);

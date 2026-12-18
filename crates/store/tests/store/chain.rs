@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_consensus_grandpa::AuthoritySetHardFork;
@@ -412,6 +413,47 @@ fn genesis_includes_children_and_runtime_state_version() {
 }
 
 #[test]
+fn genesis_uses_the_declared_pq_grandpa_api() {
+    let scheme = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44;
+    let public = scheme.public_from_seed(&[9; 32]).unwrap();
+    let authorities: AuthorityList =
+        vec![(sp_consensus_grandpa::AuthorityId::new(scheme, public).unwrap(), 1)];
+    let version = shukuzo_test_support::runtime::version(
+        "generated",
+        1,
+        1,
+        &[("Core", 4), ("PqGrandpaConsensusApi", 3)],
+    );
+    let wasm = shukuzo_test_support::runtime::module(&[
+        ("Core_version", version.encode()),
+        ("GrandpaApi_grandpa_authorities", LegacyAuthorityList::new().encode()),
+        ("PqGrandpaConsensusApi_pq_grandpa_authorities", authorities.encode()),
+    ]);
+    let mut input = document();
+    let _ = input.as_object_mut().unwrap().remove("shukuzo");
+    input["genesis"]["raw"]["top"]["0x3a636f6465"] = json!(format!("0x{}", hex::encode(wasm)));
+    let (chain, _) = new(&serde_json::to_vec(&input).unwrap()).unwrap();
+    assert_eq!(chain.extension().hard_forks()[0].authorities, authorities);
+}
+
+#[test]
+fn a_streamed_raw_spec_can_cross_the_old_file_limit() {
+    let bytes = serde_json::to_vec(&document()).unwrap();
+    let (expected, storage) = new(&bytes).unwrap();
+    // Keep the fixture small while crossing the old 256 MiB bound inside the storage map.
+    let top = bytes.windows(7).position(|key| key == br#""top":{"#).unwrap() + 7;
+    let (head, tail) = bytes.split_at(top);
+    let reader = head.chain(std::io::repeat(b' ').take(256 << 20)).chain(tail);
+    let input = shukuzo_store::chain::input::Input::read(reader).unwrap();
+    let (chain, actual) =
+        Request::try_from_input(input, &shukuzo_test_support::runtime::executor(), None, None)
+            .unwrap();
+    assert_eq!(actual.top, storage.top);
+    assert_eq!(chain.genesis(), expected.genesis());
+    assert_ne!(chain.hash(), expected.hash());
+}
+
+#[test]
 fn extension_identity_is_typed_and_document_identity_is_exact() {
     let input = document();
     let compact = serde_json::to_vec(&input).unwrap();
@@ -542,23 +584,29 @@ fn chain_input_refuses_invalid_boundaries() {
     assert!(
         matches!(new(b"{"), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().contains(" at line ")))
     );
-    for genesis in [
-        json!({"runtime": {}}),
-        json!({"raw": {}, "runtimeGenesis": {}}),
-        json!({"stateRootHash": H256::zero()}),
-    ] {
+    for genesis in [json!({"runtime": {}}), json!({"raw": {}, "runtimeGenesis": {}})] {
         let mut bad = input.clone();
         bad["genesis"] = genesis;
         let error = new(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert!(matches!(error, StoreError::UnsupportedGenesis), "{error:?}");
-        assert_eq!(
-            format!("{error}"),
-            "the chain spec's genesis is not raw; pass the chain's raw spec (its node's `build-spec --raw`)"
-        );
+        assert!(matches!(error, StoreError::ParseChainSpec(_)), "{error:?}");
     }
+    let mut hash_only = input.clone();
+    hash_only["genesis"] = json!({"stateRootHash": H256::zero()});
+    let error = new(&serde_json::to_vec(&hash_only).unwrap()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Source);
+    assert!(matches!(error, StoreError::UnsupportedGenesis), "{error:?}");
+    assert_eq!(
+        format!("{error}"),
+        "the chain spec provides no genesis storage or runtime configuration"
+    );
     {
         // reason: a `Value` keeps one of repeated keys, so the repetition is spelled in the bytes.
+        for field in ["badBlocks", "shukuzo"] {
+            let bytes = format!(r#"{{"{field}":null,"{field}":null}}"#);
+            let error = new(bytes.as_bytes()).unwrap_err();
+            assert!(shukuzo_core::error::report(&error).contains("duplicate field"));
+        }
         let raw = serde_json::to_string(&input["genesis"]["raw"]).unwrap();
         let mut repeated = input.clone();
         repeated["genesis"] = json!({"raw": "repeated"});

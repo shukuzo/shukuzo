@@ -264,13 +264,18 @@ pub const GRANDPA_JUSTIFICATION_PERIOD: u32 = 512;
 /// nothing.
 pub fn chain(
     config: &Configuration,
-    document: &[u8],
+    document: shukuzo_store::chain::input::Input,
     cache_path: Option<&Path>,
     blocks_per_file: Option<NonZeroU32>,
     stored: Option<&Persisted>,
 ) -> Result<(Request, Storage), shukuzo_store::StoreError> {
     let _chain_guard = phase(config, "chain")?;
-    Request::try_new(document, &executor(&config.executor, cache_path)?, blocks_per_file, stored)
+    Request::try_from_input(
+        document,
+        &executor(&config.executor, cache_path)?,
+        blocks_per_file,
+        stored,
+    )
 }
 
 /// One observation of the cold-start phase `phase`, from now to the timer's drop, in `config`'s
@@ -286,7 +291,7 @@ fn phase(config: &Configuration, phase: &str) -> Result<Option<HistogramTimer>, 
 
 /// Shukuzo's executor for sc-cli's runtime settings, with `HEAP_PAGES`: `max_runtime_instances`
 /// calls at once and `runtime_cache_size` runtimes kept.
-fn executor(
+pub(crate) fn executor(
     config: &ExecutorConfiguration,
     cache_path: Option<&Path>,
 ) -> Result<Executor, WasmError> {
@@ -564,8 +569,7 @@ pub fn open_admitted(
     Ok((store, key))
 }
 
-/// Gives `network` its resolved peer `key` and names the node by the key's peer ID, which is
-/// already unique, so no name is chosen or stated for it.
+/// Gives `network` its resolved peer `key` and uses its peer ID for an unnamed node.
 ///
 /// # Errors
 ///
@@ -574,8 +578,10 @@ pub fn identify(
     network: &mut NetworkConfiguration,
     key: NodeKeyConfig,
 ) -> Result<(), std::io::Error> {
-    let peer = key.clone().into_keypair()?.public().to_peer_id();
-    network.node_name = format!("{peer}");
+    if network.node_name.is_empty() {
+        let peer = key.clone().into_keypair()?.public().to_peer_id();
+        network.node_name = format!("{peer}");
+    }
     network.node_key = key;
     Ok(())
 }
@@ -846,7 +852,7 @@ fn build_pool(
     Ok(transaction_pool)
 }
 
-/// Subtensor's `new_full` (`node/src/service.rs:330-760`) with the Shukuzo store and import queue.
+/// Subtensor's `new_full` (`node/src/service.rs:330-760`) with the Shukuzo store and import queue:
 /// `build_network` with GRANDPA's notification protocol, SDK block requests and a warp-sync
 /// provider over the chain input's hard forks; `spawn_tasks` with the SDK's JSON-RPC set,
 /// `rpc` replacing `state_queryStorage` and `state_queryStorageAt`, and
@@ -869,6 +875,7 @@ fn new_full(
     parts: Parts,
     task_manager: &mut TaskManager,
     process_start: &Moment,
+    sealing: Option<crate::cli::Sealing>,
 ) -> Result<(Arc<dyn NetworkService>, RpcHandlers, Shutdown), sc_service::Error> {
     let Parts {
         client,
@@ -1249,6 +1256,36 @@ fn new_full(
             Ok(module)
         })
     };
+    let informant_trigger = match sealing {
+        Some(crate::cli::Sealing::Manual | crate::cli::Sealing::Instant) => {
+            crate::informant::Trigger::OnDemand
+        }
+        Some(crate::cli::Sealing::Interval(period)) => {
+            crate::informant::Trigger::Timed(Duration::from_millis(period.get()))
+        }
+        None if config.force_authoring && role.is_authority() => {
+            let info = client.info();
+            let selected;
+            let code = if info.finalized_state.is_none() {
+                store.chain().code().as_ref()
+            } else {
+                selected = client
+                    .state_at(info.best_hash)?
+                    .execution_code(sp_core::traits::CallContext::Offchain)
+                    .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+                selected.code()
+            };
+            if code.version().api_version(&sp_core::hashing::blake2_64(b"AuraApi")).is_some() {
+                let duration = code
+                    .aura_slot_duration()
+                    .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+                crate::informant::Trigger::Timed(Duration::from_millis(duration.as_millis()))
+            } else {
+                crate::informant::Trigger::Peers
+            }
+        }
+        None => crate::informant::Trigger::Peers,
+    };
     let (published, status) = tokio::sync::watch::channel(None);
     spawn.spawn(
         "shukuzo-informant",
@@ -1257,6 +1294,7 @@ fn new_full(
             Arc::downgrade(&store),
             "shukuzo-informant",
             crate::informant::run(crate::informant::Params {
+                trigger: informant_trigger,
                 started: *process_start,
                 client: Arc::clone(&client),
                 network: Arc::clone(&network),
@@ -1392,9 +1430,10 @@ pub fn start(
     config: Configuration,
     service: Service,
     process_start: &Moment,
+    sealing: Option<crate::cli::Sealing>,
 ) -> Result<Started, StartFailure> {
     let Service { mut task_manager, parts } = service;
-    let started = new_full(listeners, config, parts, &mut task_manager, process_start);
+    let started = new_full(listeners, config, parts, &mut task_manager, process_start, sealing);
     match started {
         Ok((network, rpc, shutdown)) => Ok(Started { task_manager, network, rpc, shutdown }),
         Err(error) => Err(StartFailure { error, task_manager }),

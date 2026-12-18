@@ -268,7 +268,7 @@ fn operating_running_store_remedy_parses() {
 /// and builds no genesis storage itself.
 #[test]
 fn loaded_spec_answers_as_the_sdk_spec() {
-    let document = cli::Chain::Finney.document().unwrap();
+    let document = zstd::decode_all(cli::FINNEY).unwrap();
     let mut loaded = cli::chain_spec(&document).unwrap();
     let sdk =
         sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_bytes(document).unwrap();
@@ -286,8 +286,8 @@ fn loaded_spec_answers_as_the_sdk_spec() {
         let Err(refusal) = spec.as_storage_builder().build_storage() else {
             panic!("the loaded spec built genesis storage");
         };
-        assert_eq!(refusal, "Shukuzo's store builds genesis storage from the raw chain spec");
-        assert_eq!(spec.as_json(true), Err(String::from("Shukuzo writes no chain spec")));
+        assert_eq!(refusal, "the store builds genesis storage");
+        assert_eq!(spec.as_json(true), Err(String::from("the client spec excludes genesis")));
     }
     let added = sdk.boot_nodes()[0].clone();
     loaded.add_boot_node(added.clone());
@@ -309,26 +309,19 @@ fn the_built_in_finney_spec_is_the_recorded_file() {
     let provenance: serde_json::Value =
         serde_json::from_str(include_str!("../../../../vectors/chain/finney/provenance.json"))
             .unwrap();
-    let document = cli::Chain::Finney.document().unwrap();
+    let document = zstd::decode_all(cli::FINNEY).unwrap();
     assert_eq!(provenance["bytes"], document.len());
     assert_eq!(provenance["blake2_256"], hex::encode(sp_crypto_hashing::blake2_256(&document)));
     let spec = cli::chain_spec(&document).unwrap();
     assert_eq!(spec.id(), "bittensor");
 }
 
-/// A chain that is no file says that Finney is built in and any other chain is a raw spec file.
 #[test]
-fn a_chain_that_is_no_file_names_both_answers() {
+fn an_absent_spec_names_its_path() {
     let directory = shukuzo_test_utils::directory::scratch();
     let absent = directory.path().join("local");
-    let refusal = cli::Chain::File(absent.clone()).document().unwrap_err().to_string();
-    assert_eq!(
-        refusal,
-        format!(
-            "--chain {}: no such file; finney is built in, and any other chain is its raw chain spec file",
-            absent.display()
-        )
-    );
+    let refusal = cli::Chain::File(absent.clone()).document(None).err().unwrap().to_string();
+    assert_eq!(refusal, format!("--chain {}: no such file", absent.display()));
 }
 
 /// The configuration of a bare command line: what the node derives rather than reads.
@@ -336,24 +329,33 @@ fn a_chain_that_is_no_file_names_both_answers() {
 /// Warp sync is asked for and `service::new_full` takes it only over a store without finalized
 /// state, so the sync mode follows the store; the node's name is set from its peer ID at start;
 /// the executor uses the SDK's instance limit and the store's runtime bound. The JSON-RPC
-/// limits are the node's own, with the rate limiter off; no development seed, offchain worker or
-/// mDNS runs.
+/// limits are the node's own, with the rate limiter off. Discovery uses mDNS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_command_line_configures_the_derived_values() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().to_str().unwrap();
-    let document = cli::Chain::Finney.document().unwrap();
+    let document = zstd::decode_all(cli::FINNEY).unwrap();
     let cli::Command::Run(run) = parsed(&["shukuzo", "-d", base]).command else {
         panic!("the service command")
     };
     let spec = cli::chain_spec(&document).unwrap();
     let config = cli::configuration(&run, spec, tokio::runtime::Handle::current()).unwrap();
     assert_eq!(config.network.sync_mode, SyncMode::Warp);
+    assert_eq!(config.rpc.port, 9944);
+    assert_eq!(config.prometheus_config.as_ref().unwrap().port.port(), 9615);
+    assert_eq!(cli::FLIGHT_PORT, 8815);
+    assert!(
+        config
+            .network
+            .listen_addresses
+            .iter()
+            .all(|address| address.to_string().ends_with("/tcp/30333/ws"))
+    );
     assert_eq!(config.network.node_name, "");
     assert_eq!(config.network.max_blocks_per_request, cli::MAX_BLOCKS_PER_REQUEST);
     assert!(matches!(
         config.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: false, allow_private_ip: false }
+        sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: false }
     ));
     assert!(!config.network.allow_non_globals_in_dht);
     assert_eq!(config.executor.max_runtime_instances, 64);
@@ -386,7 +388,7 @@ async fn a_bare_command_line_configures_the_derived_values() {
 async fn listeners_follow_the_line() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().to_str().unwrap();
-    let document = cli::Chain::Finney.document().unwrap();
+    let document = zstd::decode_all(cli::FINNEY).unwrap();
     let configured = |arguments: &[&str]| {
         let line = [&["shukuzo", "-d", base][..], arguments].concat();
         let cli::Command::Run(run) = parsed(&line).command else { panic!("the service command") };
@@ -451,7 +453,7 @@ async fn listeners_follow_the_line() {
     assert_eq!(custom.network.sync_mode, SyncMode::Full);
     assert!(matches!(
         custom.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: false, allow_private_ip: true }
+        sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: true }
     ));
     assert!(!custom.network.allow_non_globals_in_dht);
 
@@ -459,7 +461,7 @@ async fn listeners_follow_the_line() {
     assert_eq!(local_all_cors.rpc.cors, None);
     assert!(matches!(
         local_all_cors.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: false, allow_private_ip: false }
+        sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: false }
     ));
 
     let keystore_dir = directory.path().join("custom-keys");
@@ -539,7 +541,7 @@ fn default_base_path_does_not_follow_the_file_name() {
 
 /// The usage text of the service command and of each subcommand, as `--help` prints it.
 fn usages() -> Vec<(&'static str, &'static str)> {
-    ["", "query", "prove", "verify", "status", "check-store"]
+    ["", "query", "prove", "verify", "status", "check-store", "build-spec", "key", "purge-chain"]
         .into_iter()
         .map(|command| {
             let line = ["shukuzo", command, "--help"].into_iter().filter(|word| !word.is_empty());
@@ -561,7 +563,12 @@ fn usage_names_only_options_the_command_reads() {
                 continue;
             };
             let option = format!("--{name}");
-            let line = ["shukuzo", command, option.as_str()]
+            let subcommand = match (command, name) {
+                ("key", "bin" | "file" | "default-base-path") => "generate-node-key",
+                ("key", _) => "insert",
+                _ => "",
+            };
+            let line = ["shukuzo", command, subcommand, option.as_str()]
                 .into_iter()
                 .filter(|word| !word.is_empty())
                 .map(OsString::from)
@@ -583,7 +590,7 @@ fn a_usage_error_names_the_misuse_then_the_usage() {
     for (line, first, usage) in [
         (
             &["shukuzo", "--sealing"][..],
-            "error: unexpected argument '--sealing' found",
+            "error: --sealing takes a value",
             "Usage: shukuzo [OPTIONS]",
         ),
         (&["shukuzo", "prove"], "error: --output is required", "Usage: shukuzo prove"),
@@ -592,16 +599,72 @@ fn a_usage_error_names_the_misuse_then_the_usage() {
             "error: invalid value 'xml' for --format",
             "Usage: shukuzo query",
         ),
-        (
-            &["shukuzo", "--dev"],
-            "error: --dev: Shukuzo authors no development chain",
-            "Usage: shukuzo [OPTIONS]",
-        ),
+        (&["shukuzo", "--dev=x"], "error: --dev takes no value", "Usage: shukuzo [OPTIONS]"),
     ] {
         let arguments = line.iter().map(OsString::from).collect::<Vec<_>>();
         let error = cli::options::parse(&arguments).unwrap_err().to_string();
         assert!(error.lines().next().unwrap().starts_with(first), "{error}");
         assert!(error.contains(usage), "{error}");
         assert!(error.ends_with("For more information, try '--help'."), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn development_flags_select_keys_discovery_and_workers() {
+    let configure = |flags: &[&str]| {
+        crate::tests::configured(&shukuzo_test_support::generated::document(&[]), flags)
+    };
+    for name in ["Alice", "Bob", "Charlie", "Dave", "Eve", "Ferdie", "One", "Two"] {
+        let (run, config) = configure(&["--dev", &format!("--{}", name.to_ascii_lowercase())]);
+        assert_eq!(run.chain, cli::Chain::Dev);
+        assert_eq!(run.base, cli::Directory::Temporary);
+        assert_eq!(config.network.node_name, name);
+        assert_eq!(config.dev_key_seed, Some(format!("//{name}")));
+        assert!(
+            config.role.is_authority() && config.force_authoring && config.offchain_worker.enabled
+        );
+        assert!(
+            config
+                .network
+                .listen_addresses
+                .iter()
+                .all(|address| address.to_string().ends_with("/tcp/30333"))
+        );
+        assert!(matches!(
+            config.network.transport,
+            sc_network::config::TransportConfig::Normal {
+                enable_mdns: false,
+                allow_private_ip: true
+            }
+        ));
+    }
+    let (_, config) = configure(&["--dev", "--name=Custom", "--offchain-worker=never"]);
+    assert_eq!(config.dev_key_seed.as_deref(), Some("//Alice"));
+    assert_eq!(config.network.node_name, "Custom");
+    assert!(!config.offchain_worker.enabled);
+    let (run, config) = configure(&[
+        "--chain=local",
+        "--sealing=250",
+        "--offchain-worker=always",
+        "--discover-local",
+    ]);
+    assert_eq!(run.chain, cli::Chain::Local);
+    assert!(matches!(run.sealing, Some(cli::Sealing::Interval(period)) if period.get() == 250));
+    assert!(config.network.allow_non_globals_in_dht && config.offchain_worker.enabled);
+    assert!(!config.role.is_authority());
+    let (run, config) =
+        configure(&["--validator", "--force-authoring", "--sealing=instant", "--no-mdns"]);
+    assert_eq!(run.sealing, Some(cli::Sealing::Instant));
+    assert!(config.role.is_authority() && config.force_authoring && config.disable_grandpa);
+    assert!(matches!(
+        config.network.transport,
+        sc_network::config::TransportConfig::Normal { enable_mdns: false, .. }
+    ));
+    assert_eq!(configure(&["--sealing=manual"]).0.sealing, Some(cli::Sealing::Manual));
+    for flags in
+        [["--one", "--two"], ["--name", "a.b"], ["--sealing", "0"], ["--offchain-worker", "on"]]
+    {
+        let line = ["shukuzo", flags[0], flags[1]].map(OsString::from);
+        let _ = cli::options::parse(&line).unwrap_err();
     }
 }

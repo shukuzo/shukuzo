@@ -50,9 +50,15 @@ pub(crate) fn run() {
     config.network.boot_nodes = Vec::new();
     let partial = service::new_partial(&config, Arc::clone(&built.store), genesis).unwrap();
     let service::Started { task_manager: tasks, network: _network, rpc, shutdown: _shutdown } =
-        service::start(crate::rpc_listeners(&config), config, partial, &service::Moment::now())
-            .map_err(|failure| failure.error)
-            .unwrap();
+        service::start(
+            crate::rpc_listeners(&config),
+            config,
+            partial,
+            &service::Moment::now(),
+            None,
+        )
+        .map_err(|failure| failure.error)
+        .unwrap();
     let address = rpc.listen_addresses()[0].to_string();
     let parts: Vec<_> = address.split('/').collect();
     let [_, "ip4", ip, "tcp", port] = parts[..] else { panic!("{address}") };

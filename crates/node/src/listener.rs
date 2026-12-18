@@ -76,6 +76,18 @@ pub fn bind(
     }
 }
 
+/// Leaves a service off only when another process owns its unrequested default.
+pub fn available<T>(result: io::Result<T>, requested: Option<u16>) -> io::Result<Option<T>> {
+    match result {
+        Ok(bound) => Ok(Some(bound)),
+        Err(error) if requested.is_none() && error.kind() == io::ErrorKind::AddrInUse => {
+            crate::cli::logging::event::Serving::Disabled { error: &error }.emit();
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Starts listening on a reserved socket, returning a non-blocking standard listener ready to
 /// register with a Tokio runtime (`TcpListener::from_std`).
 ///
@@ -84,13 +96,16 @@ pub fn bind(
 /// # Errors
 ///
 /// Returns the OS error if listening fails.
-pub fn listen(socket: Socket) -> io::Result<std::net::TcpListener> {
+pub fn listen(socket: Socket, service: &str) -> io::Result<std::net::TcpListener> {
     if let Err(error) = rustix::net::listen(&socket.0, i32::MAX) {
         let error = io::Error::from_raw_os_error(error.raw_os_error());
         return match socket.local_addr() {
             Ok(address) => {
                 // plainstyle-allow(io-error-constructor): returning the raw OS error would drop the bound address
-                Err(io::Error::new(error.kind(), format!("listen at {address}: {error}")))
+                Err(io::Error::new(
+                    error.kind(),
+                    format!("listen for {service} at {address}: {error}"),
+                ))
             }
             Err(_) => Err(error),
         };

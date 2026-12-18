@@ -11,9 +11,9 @@ use std::{fs, thread};
 
 use shukuzo_core::block::Header;
 use shukuzo_store::{ErrorKind, file};
-use shukuzo_test_support::spec;
+use shukuzo_test_support::{runtime, spec};
 use shukuzo_test_utils::wait;
-use sp_core::H256;
+use sp_core::{Encode as _, H256, Pair as _};
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
@@ -55,7 +55,7 @@ fn limited(
         "--log",
         "shukuzo_node::listener=debug",
     ]);
-    started(shell, chain, Some(base), &["--no-prometheus"])
+    started(shell, chain, Some(base), &["--no-prometheus", "--flight-port=0"])
 }
 
 /// The first address after an announcement's `prefix`.
@@ -100,6 +100,110 @@ fn cost(line: &str) -> (u64, u64, usize) {
     let (bytes, rest) = rest.split_once(" bytes fetched, ").unwrap();
     let peak = rest.strip_suffix(" bytes held").unwrap();
     (blocks.parse().unwrap(), bytes.parse().unwrap(), peak.parse().unwrap())
+}
+
+/// The v507 image's build-spec output and the selected runtime in both formats.
+#[test]
+fn built_in_specs_match_the_pinned_node() {
+    for (chain, plain, raw) in [
+        (
+            "dev",
+            "0ac06e9740cccda6caa996f958cb5b0fa902d7f6b80fdd7271143c7306ad36a4",
+            "789db4e9040ceeb79dfe38590883614b7d90703091a96821b487b398ad90ddfb",
+        ),
+        (
+            "local",
+            "81b151dd98a36bec6f7e70f08b4d7204ed47c5c5db2272620f5133f757e43d36",
+            "6f49d4079ab3a7f8f42b45ae161a2b6f1f83c5c35ce95a4bd32221d0c3cac296",
+        ),
+    ] {
+        let mut build = command(&["build-spec", "--chain", chain, "--disable-default-bootnode"]);
+        let _ = build.env_remove("SUBTENSOR_LOCALNET_RUNTIME_WASM");
+        for expected in [plain, raw] {
+            let output = collected(&mut build, None, wait::START);
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(hex::encode(sp_crypto_hashing::sha2_256(&output.stdout)), expected);
+            let _ = build.arg("--raw");
+        }
+    }
+    let output = collected(
+        command(&["build-spec", "--chain=dev", "--node-key", &"01".repeat(32)])
+            .env_remove("SUBTENSOR_LOCALNET_RUNTIME_WASM"),
+        None,
+        wait::START,
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        hex::encode(sp_crypto_hashing::sha2_256(&output.stdout)),
+        "f09cbdc1f42a964906e59570f9bd46327ef8e6021247d1438eb34e3ce2aa9817"
+    );
+    let directory = shukuzo_test_utils::directory::scratch();
+    let wasm = directory.path().join("runtime.wasm");
+    let version = runtime::version("generated", 1, 1, &[("Core", 4), ("GenesisBuilder", 1)]);
+    let code = runtime::module(&[
+        ("Core_version", version.encode()),
+        ("GenesisBuilder_get_preset", Some(&b"{}"[..]).encode()),
+        ("GenesisBuilder_build_state", Ok::<(), String>(()).encode()),
+    ]);
+    fs::write(&wasm, &code).unwrap();
+    let mut build = command(&["build-spec", "--chain=dev", "--disable-default-bootnode"]);
+    let _ = build.env("SUBTENSOR_LOCALNET_RUNTIME_WASM", wasm);
+    for pointer in ["/genesis/runtimeGenesis/code", "/genesis/raw/top/0x3a636f6465"] {
+        let output = collected(&mut build, None, wait::START);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let spec: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(spec.pointer(pointer).unwrap(), &format!("0x{}", hex::encode(&code)));
+        let _ = build.arg("--raw");
+    }
+}
+
+#[test]
+fn purge_removes_only_the_stopped_store() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let base = directory.path();
+    let document = shukuzo_test_support::generated::document(&[]);
+    let chain = base.join("spec.json");
+    fs::write(&chain, &document).unwrap();
+    let store = setup::store_directory(base, &document);
+    let data = store.parent().unwrap();
+    let args = ["--chain", chain.to_str().unwrap(), "-d", base.to_str().unwrap()];
+    let invoke =
+        |options: &[&str], answer| collected(command(options).args(args), answer, wait::START);
+    let generate = ["key", "generate-node-key"];
+    let mut generate_key = command(&generate);
+    let _ = generate_key.arg("--chain").arg(base.join("absent.json")).arg("--bin");
+    let stdout = collected(&mut generate_key, None, wait::START);
+    assert!(stdout.status.success());
+    assert_eq!(stdout.stdout.len(), 32);
+    let existing = base.join("key");
+    fs::write(&existing, [0; 65]).unwrap();
+    let output = collected(generate_key.arg("--file").arg(&existing), None, wait::START);
+    assert!(output.status.success() && output.stdout.is_empty());
+    assert_eq!(fs::read(&existing).unwrap().len(), 32);
+    let peer = invoke(&generate, None);
+    assert!(peer.status.success(), "{}", String::from_utf8_lossy(&peer.stderr));
+    let path = data.join("network/secret_ed25519");
+    let secret = fs::read(&path).unwrap();
+    assert_eq!(hex::decode(&secret).unwrap().len(), 32);
+    assert!(!invoke(&generate, None).status.success());
+    let insert = invoke(
+        &["key", "insert", "--scheme", "Sr25519", "--key-type", "aura", "--suri", "//One"],
+        None,
+    );
+    assert!(insert.status.success(), "{}", String::from_utf8_lossy(&insert.stderr));
+    let key = sp_core::sr25519::Pair::from_string("//One", None).unwrap().public();
+    let file = data.join("keystore").join(format!("{}{}", hex::encode(b"aura"), hex::encode(key)));
+    fs::create_dir_all(&store).unwrap();
+    let lock = fs::File::open(&store).unwrap();
+    lock.try_lock().unwrap();
+    assert!(!invoke(&["purge-chain", "-y"], None).status.success());
+    drop(lock);
+    assert!(invoke(&["purge-chain"], Some(b"n\n")).status.success());
+    assert!(store.exists());
+    assert!(invoke(&["purge-chain", "-y"], None).status.success());
+    assert!(!store.exists());
+    assert_eq!(fs::read(path).unwrap(), secret);
+    assert_eq!(fs::read_to_string(file).unwrap(), r#""//One""#);
 }
 
 #[test]
@@ -158,7 +262,7 @@ fn binary_commands() {
         &lines,
         [
             " INFO shukuzo::executor: Compiling runtime ",
-            " INFO shukuzo::serve: RPC addresses=\"",
+            " INFO shukuzo::serve: Running JSON-RPC server: addr=",
             " INFO shukuzo::serve: Flight SQL addresses=\"",
         ],
     );
@@ -383,7 +487,10 @@ fn accept_errors_do_not_end_service() {
     let (mut process, lines) = limited(&chain, &base, descriptors_limit);
     let [rpc, flight_address] = announcements(
         &lines,
-        [" INFO shukuzo::serve: RPC addresses=\"", " INFO shukuzo::serve: Flight SQL addresses=\""],
+        [
+            " INFO shukuzo::serve: Running JSON-RPC server: addr=",
+            " INFO shukuzo::serve: Flight SQL addresses=\"",
+        ],
     );
     let flight = format!("http://{flight_address}");
     let idle = descriptors(process.id());
@@ -797,7 +904,7 @@ pub(crate) fn node_with(
     blocks_per_file: u32,
 ) -> (Running, mpsc::Receiver<std::io::Result<String>>) {
     declare(chain, blocks_per_file);
-    started(command(&[]), chain, base, extra)
+    started(command(&["--flight-port=0"]), chain, base, extra)
 }
 
 /// Declares in the chain file `chain` that a new store keeps files of `blocks_per_file` blocks and
@@ -828,7 +935,7 @@ fn started(
         let _ = program.arg("--listen-addr=/ip4/127.0.0.1/tcp/0");
     }
     let mut child = program
-        .args(["--reserved-only", "--rpc-port", "0", "--flight-port", "0"])
+        .args(["--reserved-only", "--rpc-port", "0"])
         .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -877,7 +984,10 @@ pub(crate) fn line(
 fn announced(lines: &mpsc::Receiver<std::io::Result<String>>) -> [String; 2] {
     let [rpc, flight] = announcements(
         lines,
-        [" INFO shukuzo::serve: RPC addresses=\"", " INFO shukuzo::serve: Flight SQL addresses=\""],
+        [
+            " INFO shukuzo::serve: Running JSON-RPC server: addr=",
+            " INFO shukuzo::serve: Flight SQL addresses=\"",
+        ],
     );
     [rpc, format!("http://{flight}")]
 }
@@ -1087,8 +1197,12 @@ fn a_restart_within_a_second_binds_its_p2p_port() {
     assert!(first.stop("-INT", wait::STOP).success());
     let restart = wait::Deadline::new(Duration::from_secs(1));
     drop(accepted);
-    let (second, lines) =
-        started(command(&[]), &chain, Some(&base), &["--no-prometheus", "--listen-addr", p2p]);
+    let (second, lines) = started(
+        command(&["--flight-port=0"]),
+        &chain,
+        Some(&base),
+        &["--no-prometheus", "--listen-addr", p2p],
+    );
     let [addresses] = every_address_before(&lines, announcement, restart);
     assert_eq!(addresses, [listening]);
     assert!(second.stop("-INT", wait::STOP).success());
@@ -1117,10 +1231,10 @@ fn a_refusal_precedes_effects_and_repeats_no_value() {
     for (option, action) in [
         ("--wasm-runtime-overrides", "Shukuzo runs the chain's own code"),
         ("--experimental-rpc-endpoint", "Shukuzo serves JSON-RPC at --rpc-port"),
-        ("--dev", "give the chain to follow with --chain"),
+        ("--password-interactive", "Shukuzo asks for no password"),
     ] {
         for log in [&[][..], &["--log", "off"]] {
-            let argument = if option == "--dev" {
+            let argument = if option == "--password-interactive" {
                 String::from(option)
             } else {
                 format!("{option}=private-value")

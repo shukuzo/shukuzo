@@ -121,7 +121,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 prometheus: Interfaces::Localhost,
                 states: None,
                 sync: SyncMode::Warp,
-                decided: &["no-mdns", "database", "db-cache", "trie-cache-size"],
+                decided: &["database", "db-cache", "trie-cache-size"],
             },
         ),
         (
@@ -132,7 +132,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 prometheus: Interfaces::Localhost,
                 states: Some(Mode::Archive),
                 sync: SyncMode::Warp,
-                decided: &["no-mdns"],
+                decided: &[],
             },
         ),
         (
@@ -143,7 +143,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 prometheus: Interfaces::Localhost,
                 states: None,
                 sync: SyncMode::Warp,
-                decided: &["database", "db-cache", "trie-cache-size", "no-mdns"],
+                decided: &["database", "db-cache", "trie-cache-size"],
             },
         ),
         (
@@ -154,7 +154,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 prometheus: Interfaces::Localhost,
                 states: Some(Mode::Archive),
                 sync: SyncMode::Warp,
-                decided: &["no-mdns"],
+                decided: &[],
             },
         ),
         (
@@ -171,7 +171,6 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                     "trie-cache-size",
                     "max-runtime-instances",
                     "rpc-max-response-size",
-                    "no-mdns",
                 ],
             },
         ),
@@ -183,7 +182,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 prometheus: Interfaces::All,
                 states: Some(Mode::Archive),
                 sync: SyncMode::Full,
-                decided: &["max-runtime-instances", "rpc-max-response-size", "no-mdns"],
+                decided: &["max-runtime-instances", "rpc-max-response-size"],
             },
         ),
     ];
@@ -195,7 +194,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
         )
         .unwrap()
     };
-    let document = Chain::Finney.document().unwrap();
+    let document = Chain::Finney.document(None).unwrap().client().unwrap();
     for (name, arguments, expected) in cases {
         let line = [&["shukuzo"][..], &arguments].concat();
         let parsed = parse(&line).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -208,6 +207,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
         assert_eq!(run.metrics, Metrics::Served, "{name}");
         assert_eq!(run.bootnodes.len(), 1, "{name}");
         let config = configure(&run, &document);
+        assert!(!run.mdns);
         assert_eq!(config.network.sync_mode, expected.sync, "{name}");
         assert_eq!(config.rpc.cors, None, "{name}");
         assert!(config.network.boot_nodes.iter().any(|node| node.to_string() == BOOTNODE));
@@ -245,11 +245,9 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
     }
 }
 
-/// The SDK's own test line for a protected node, `--sealing` aside, authors blocks: the node
-/// refuses it at its first authoring option and names the one action.
 #[test]
-fn an_authoring_line_is_refused_naming_the_action() {
-    let error = parse(&[
+fn the_protected_node_authors_with_alice() {
+    let parsed = parse(&[
         "shukuzo",
         "--chain",
         "dev",
@@ -267,15 +265,15 @@ fn an_authoring_line_is_refused_naming_the_action() {
         "--no-telemetry",
         "--no-mdns",
         "--unsafe-force-node-key-generation",
+        "--sealing=manual",
     ])
-    .unwrap_err();
-    assert_eq!(
-        *error.misuse,
-        Misuse::Refused {
-            option: String::from("--alice"),
-            answer: "Shukuzo authors no blocks; remove it"
-        }
-    );
+    .unwrap();
+    let Command::Run(run) = parsed.command else { panic!("service command") };
+    assert_eq!(run.chain, Chain::Dev);
+    assert_eq!(run.dev_key, Some("Alice"));
+    assert!(run.role.is_authority());
+    assert_eq!(run.sealing, Some(cli::Sealing::Manual));
+    assert!(!run.mdns);
 }
 
 /// The SDK's options at its pinned revision, as `vectors/sdk/run.txt` records them.
@@ -306,6 +304,8 @@ fn read_sample(name: &str) -> &'static [&'static str] {
         "listen-addr" | "public-addr" => &["/ip4/127.0.0.1/tcp/1", "/ip4/127.0.0.1/tcp/2"],
         "log" => &["info", "sync=debug"],
         "node-key" => &["0x01"],
+        "name" => &["Node"],
+        "offchain-worker" => &["when-authority"],
         "password" => &["secret"],
         "port" | "prometheus-port" | "rpc-port" => &["9944"],
         "rpc-cors" => &["all"],

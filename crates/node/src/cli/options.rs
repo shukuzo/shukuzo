@@ -18,7 +18,7 @@ use tracing_subscriber::filter::Directive;
 
 use crate::cli::{
     Chain, Cli, Command, Cors, Directory, Format, Interfaces, Keystore, Location, Log, Metrics,
-    NodeKey, Password, Peers, RateLimit, Run, pruning, query, status,
+    NodeKey, Password, Peers, RateLimit, Run, Sealing, pruning, query, status,
 };
 
 /// How many values a Substrate node option takes.
@@ -33,9 +33,6 @@ pub enum Takes {
     /// None or one.
     OptionalValue,
 }
-
-/// The answer for authoring options, which a node that authors nothing cannot give.
-const AUTHORS_NOTHING: &str = "Shukuzo authors no blocks; remove it";
 
 /// A Substrate node option whose answer Shukuzo decides itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,23 +63,12 @@ const fn refused(name: &'static str, takes: Takes, answer: &'static str) -> Deci
 /// SDK's own at its pinned revision (`vectors/sdk/run.txt`), so a misspelled option stays an
 /// unknown option.
 pub const DECIDED: &[Decided] = &[
-    refused("alice", Takes::Flag, AUTHORS_NOTHING),
-    refused("bob", Takes::Flag, AUTHORS_NOTHING),
-    refused("charlie", Takes::Flag, AUTHORS_NOTHING),
     accepted("database", Takes::Value),
-    refused("dave", Takes::Flag, AUTHORS_NOTHING),
     accepted("db", Takes::Value),
     accepted("db-cache", Takes::Value),
     accepted("detailed-log-output", Takes::Flag),
-    refused(
-        "dev",
-        Takes::Flag,
-        "Shukuzo authors no development chain; give the chain to follow with --chain",
-    ),
-    accepted("discover-local", Takes::Flag),
     accepted("enable-log-reloading", Takes::Flag),
     accepted("enable-offchain-indexing", Takes::Value),
-    refused("eve", Takes::Flag, AUTHORS_NOTHING),
     accepted("execution", Takes::Value),
     accepted("execution-block-construction", Takes::Value),
     accepted("execution-import-block", Takes::Value),
@@ -94,8 +80,6 @@ pub const DECIDED: &[Decided] = &[
         Takes::Values,
         "Shukuzo serves JSON-RPC at --rpc-port, on every interface with --rpc-external; use those",
     ),
-    refused("ferdie", Takes::Flag, AUTHORS_NOTHING),
-    refused("force-authoring", Takes::Flag, AUTHORS_NOTHING),
     accepted("in-peers", Takes::Value),
     accepted("in-peers-light", Takes::Value),
     accepted("ipfs-server", Takes::Flag),
@@ -104,14 +88,10 @@ pub const DECIDED: &[Decided] = &[
     accepted("max-blocks-per-request", Takes::Value),
     accepted("max-parallel-downloads", Takes::Value),
     accepted("max-runtime-instances", Takes::Value),
-    accepted("name", Takes::Value),
     accepted("network-backend", Takes::Value),
     accepted("no-grandpa", Takes::Flag),
-    accepted("no-mdns", Takes::Flag),
     accepted("no-telemetry", Takes::Flag),
     accepted("node-key-type", Takes::Value),
-    accepted("offchain-worker", Takes::Value),
-    refused("one", Takes::Flag, AUTHORS_NOTHING),
     accepted("out-peers", Takes::Value),
     refused(
         "password-interactive",
@@ -134,10 +114,8 @@ pub const DECIDED: &[Decided] = &[
     accepted("tracing-receiver", Takes::Value),
     accepted("tracing-targets", Takes::Value),
     accepted("trie-cache-size", Takes::Value),
-    refused("two", Takes::Flag, AUTHORS_NOTHING),
     accepted("tx-ban-seconds", Takes::Value),
     accepted("unsafe-force-node-key-generation", Takes::Flag),
-    refused("validator", Takes::Flag, AUTHORS_NOTHING),
     accepted("warm-up-trie-cache", Takes::OptionalValue),
     accepted("wasm-execution", Takes::Value),
     refused(
@@ -149,12 +127,15 @@ pub const DECIDED: &[Decided] = &[
 ];
 
 const ROOT: &str = "\
-Follow a Substrate chain, Finney by default, keep its history and serve it over JSON-RPC and Flight SQL.
+Run a Substrate node, Finney by default, keep its history and serve it over JSON-RPC and Flight SQL.
 
 Usage: shukuzo [OPTIONS]
        shukuzo <COMMAND> [OPTIONS]
 
 Commands:
+  build-spec   Print the chain specification
+  key          Insert an authority key or generate a peer key
+  purge-chain  Remove a stopped chain database
   query        Run SQL against the running node; without SQL, read it at a prompt
   prove        Write a state proof from a stopped store
   verify       Verify a state proof
@@ -163,9 +144,19 @@ Commands:
   help         Print this help or a command's
 
 Options:
-      --chain <CHAIN>             finney, or a raw chain spec file [default: finney]
+      --chain <CHAIN>             finney, dev, local, or a chain spec file [default: finney]
   -d, --base-path <PATH>          The data directory [default: the platform's data directory
                                   for shukuzo]
+      --dev                       Use dev, Alice, forced authoring and a temporary base by default
+      --validator                 Run as an authority
+      --alice --bob --charlie --dave --eve --ferdie --one --two
+                                  Select one development authority
+      --force-authoring           Author while offline
+      --sealing <MODE>            manual, instant or a positive interval in milliseconds
+      --name <NAME>               The node name
+      --discover-local            Discover non-global addresses
+      --no-mdns                   Disable multicast DNS
+      --offchain-worker <MODE>    always, never or when-authority [default: when-authority]
       --tmp                       A temporary data directory, removed when the node stops
       --state-pruning <MODE>      archive-canonical, or the last N finalized states [new store: 256;
                                   an existing store keeps its own]
@@ -210,6 +201,15 @@ Options:
 
 Every other Substrate node option is accepted and named once at start, or refused with what to do.";
 
+const BUILD: &str =
+    "Usage: shukuzo build-spec [--chain <CHAIN>] [--dev] [--raw] [--disable-default-bootnode]
+                         [--base-path <PATH>] [--node-key <KEY> | --node-key-file <FILE>]";
+const KEY: &str = "Usage: shukuzo key insert --scheme <Sr25519|Ed25519|Ecdsa> --suri <URI> --key-type <TYPE>
+                   [--keystore-path <PATH>] [--password <PASSWORD> | --password-filename <FILE>]
+                   [--chain <CHAIN>] [--base-path <PATH>]
+       shukuzo key generate-node-key [--chain <CHAIN>] [--base-path <PATH> | --default-base-path | --file <FILE>] [--bin]";
+const PURGE: &str = "Usage: shukuzo purge-chain [-y] [--chain <CHAIN>] [--base-path <PATH>]";
+
 const QUERY: &str = "\
 Run SQL against the running node; without SQL, read it at a prompt.
 
@@ -240,7 +240,7 @@ Options:
       --to <BLOCK>        The last block whose changes an interval proof covers
       --entry <ENTRY>     A Pallet.Entry, 0x-prefixed child key or type path; repeat for more
   -d, --base-path <PATH>  The stopped store's data directory
-      --chain <CHAIN>     finney, or a raw chain spec file [default: finney]
+      --chain <CHAIN>     finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
                           Log filter directives, as RUST_LOG takes them
   -h, --help              Print help
@@ -252,7 +252,7 @@ Verify a state proof.
 Usage: shukuzo verify [OPTIONS] <PROOF>
 
 Options:
-      --chain <CHAIN>  finney, or a raw chain spec file [default: finney]
+      --chain <CHAIN>  finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
                        Log filter directives, as RUST_LOG takes them
   -h, --help           Print help
@@ -277,7 +277,7 @@ Usage: shukuzo check-store [OPTIONS]
 
 Options:
   -d, --base-path <PATH>  The stopped store's data directory
-      --chain <CHAIN>     finney, or a raw chain spec file [default: finney]
+      --chain <CHAIN>     finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
                           Log filter directives, as RUST_LOG takes them
   -h, --help              Print help
@@ -698,10 +698,25 @@ fn decide<'arguments>(
     Ok(())
 }
 
+enum Worker {
+    Always,
+    Never,
+    Authority,
+}
+
 /// The service command's options as given, each once.
 #[derive(Default)]
 struct Root {
     given: bool,
+    dev: Option<()>,
+    validator: Option<()>,
+    key: Option<&'static str>,
+    force: Option<()>,
+    sealing: Option<Sealing>,
+    name: Option<String>,
+    discover: Option<()>,
+    no_mdns: Option<()>,
+    worker: Option<Worker>,
     chain: Option<Chain>,
     base: Option<PathBuf>,
     tmp: Option<()>,
@@ -734,6 +749,8 @@ struct Root {
     sync: Option<SyncMode>,
 }
 
+/// sc-cli rejects a name of this many characters or more.
+const MAX_NAME_CHARS: usize = 64;
 const PORT: &str = "a port from 0 to 65535";
 const ADDRESS: &str = "a multiaddress";
 const PEER: &str = "a multiaddress ending in /p2p/<peer id>";
@@ -756,6 +773,56 @@ impl Root {
             Token::Short { letter: _, value: _ } | Token::Positional(_) => return Ok(false),
         };
         match name {
+            "dev" | "validator" | "force-authoring" | "discover-local" | "no-mdns" => {
+                reader.flag(&option, inline)?;
+                let slot = match name {
+                    "dev" => &mut self.dev,
+                    "validator" => &mut self.validator,
+                    "force-authoring" => &mut self.force,
+                    "discover-local" => &mut self.discover,
+                    _ => &mut self.no_mdns,
+                };
+                reader.once(slot, &option, ())?;
+            }
+            "sealing" => {
+                let value = reader.value(&option, inline)?;
+                let mode = match reader.text(&option, value)?.to_ascii_lowercase().as_str() {
+                    "manual" => Sealing::Manual,
+                    "instant" => Sealing::Instant,
+                    _ => Sealing::Interval(reader.parsed(
+                        &option,
+                        value,
+                        "manual, instant or a positive interval in milliseconds",
+                    )?),
+                };
+                reader.once(&mut self.sealing, &option, mode)?;
+            }
+            "offchain-worker" => {
+                let value = reader.value(&option, inline)?;
+                let mode = match reader.text(&option, value)?.to_ascii_lowercase().as_str() {
+                    "always" => Worker::Always,
+                    "never" => Worker::Never,
+                    "when-authority" => Worker::Authority,
+                    _ => {
+                        return Err(reader.invalid(
+                            &option,
+                            value,
+                            "always, never or when-authority",
+                        ));
+                    }
+                };
+                reader.once(&mut self.worker, &option, mode)?;
+            }
+            "name" => {
+                let value = reader.string(&option, inline)?;
+                let invalid = value.contains(['\\', '.', '@'])
+                    || value.starts_with("http:")
+                    || value.starts_with("https:");
+                if invalid || value.is_empty() || value.chars().count() >= MAX_NAME_CHARS {
+                    return Err(reader.invalid(&option, value.as_ref(), "a node name of 1 to 63 characters without dots, at signs, backslashes or URLs"));
+                }
+                reader.once(&mut self.name, &option, String::from(value))?;
+            }
             "chain" => {
                 let chain = chain(reader.value(&option, inline)?);
                 reader.once(&mut self.chain, &option, chain)?;
@@ -880,7 +947,27 @@ impl Root {
                 };
                 reader.once(&mut self.sync, &option, sync)?;
             }
-            _ => return Ok(false),
+            _ => {
+                let key = match name {
+                    "alice" => "Alice",
+                    "bob" => "Bob",
+                    "charlie" => "Charlie",
+                    "dave" => "Dave",
+                    "eve" => "Eve",
+                    "ferdie" => "Ferdie",
+                    "one" => "One",
+                    "two" => "Two",
+                    _ => return Ok(false),
+                };
+                reader.flag(&option, inline)?;
+                if self.key.is_some() {
+                    return Err(reader.misuse(Misuse::Refused {
+                        option,
+                        answer: "only one development key can be selected",
+                    }));
+                }
+                self.key = Some(key);
+            }
         }
         Ok(true)
     }
@@ -892,38 +979,16 @@ impl Root {
                 reader.misuse(Misuse::Conflict { first: "--port", second: "--listen-addr" })
             );
         }
-        let defaults = Run::DEFAULT.ports;
         Ok(crate::cli::Ports {
-            p2p: self.port.unwrap_or(defaults.p2p),
-            rpc: self.rpc_port.unwrap_or(defaults.rpc),
-            flight: self.flight_port.unwrap_or(defaults.flight),
-            prometheus: self.prometheus_port.unwrap_or(defaults.prometheus),
+            p2p: self.port.unwrap_or(Run::DEFAULT.ports.p2p),
+            rpc: self.rpc_port.unwrap_or(Run::DEFAULT.ports.rpc),
+            flight: self.flight_port,
+            prometheus: self.prometheus_port,
         })
     }
 
-    /// The service command these options state.
-    fn run(self, reader: &Reader<'_>) -> Result<Run, UsageError> {
-        let ports = self.ports(reader)?;
-        let base = match (self.base, self.tmp) {
-            (Some(_), Some(())) => {
-                return Err(
-                    reader.misuse(Misuse::Conflict { first: "--base-path", second: "--tmp" })
-                );
-            }
-            (Some(path), None) => Directory::Path(path),
-            (None, Some(())) => Directory::Temporary,
-            (None, None) => Directory::Default,
-        };
-        let node_key = match (self.node_key_file, self.node_key) {
-            (Some(_), Some(_)) => {
-                return Err(reader
-                    .misuse(Misuse::Conflict { first: "--node-key-file", second: "--node-key" }));
-            }
-            (Some(path), None) => NodeKey::File(path),
-            (None, Some(key)) => NodeKey::Secret(key),
-            (None, None) => NodeKey::Default,
-        };
-        let private_ip = match (self.allow_private_ip, self.no_private_ip) {
+    fn private_ip(&self, reader: &Reader<'_>) -> Result<Option<bool>, UsageError> {
+        Ok(match (self.allow_private_ip, self.no_private_ip) {
             (Some(()), Some(())) => {
                 return Err(reader.misuse(Misuse::Conflict {
                     first: "--allow-private-ip",
@@ -932,16 +997,43 @@ impl Root {
             }
             (Some(()), None) => Some(true),
             (None, Some(())) => Some(false),
+            (None, None) if self.dev.is_some() => Some(true),
             (None, None) => None,
+        })
+    }
+
+    /// The service command these options state.
+    fn run(self, reader: &Reader<'_>) -> Result<Run, UsageError> {
+        let ports = self.ports(reader)?;
+        let dev = self.dev.is_some();
+        let private_ip = self.private_ip(reader)?;
+        let dev_key = match self.key {
+            None if dev => Some("Alice"),
+            key => key,
         };
+        let base = match (self.base, self.tmp) {
+            (Some(_), Some(())) => {
+                return Err(
+                    reader.misuse(Misuse::Conflict { first: "--base-path", second: "--tmp" })
+                );
+            }
+            (Some(path), None) => Directory::Path(path),
+            (None, Some(())) => Directory::Temporary,
+            (None, None) if dev => Directory::Temporary,
+            (None, None) => Directory::Default,
+        };
+        let node_key = node_key(self.node_key_file, self.node_key, reader)?;
         let password = password(self.password, self.password_filename, reader)?;
         Ok(Run {
-            chain: self.chain.unwrap_or(Run::DEFAULT.chain),
+            chain: self.chain.unwrap_or(if dev { Chain::Dev } else { Chain::Finney }),
             base,
             pruning: pruning::Retention { states: self.states, blocks: self.blocks },
             rpc: exposed(self.rpc_external),
             rpc_methods: self.rpc_methods.unwrap_or(Run::DEFAULT.rpc_methods),
-            cors: self.cors,
+            cors: match self.cors {
+                None if dev => Some(Cors::All),
+                cors => cors,
+            },
             rate_limit: RateLimit {
                 calls_per_minute: self.rate_limit,
                 whitelisted_ips: self.rate_limit_whitelisted_ips,
@@ -965,8 +1057,41 @@ impl Root {
             keystore: Keystore { path: self.keystore_path, password },
             sync: self.sync,
             private_ip,
+            role: if self.validator.is_some() || dev_key.is_some() {
+                sc_service::Role::Authority
+            } else {
+                sc_service::Role::Full
+            },
+            dev_key,
+            force_authoring: dev || self.force.is_some(),
+            sealing: self.sealing,
+            name: self.name,
+            discover_local: dev || self.discover.is_some(),
+            mdns: !dev && self.no_mdns.is_none(),
+            offchain_worker: match self.worker {
+                Some(Worker::Always) => Some(true),
+                Some(Worker::Never) => Some(false),
+                Some(Worker::Authority) | None => None,
+            },
         })
     }
+}
+
+fn node_key(
+    file: Option<PathBuf>,
+    key: Option<String>,
+    reader: &Reader<'_>,
+) -> Result<NodeKey, UsageError> {
+    Ok(match (file, key) {
+        (Some(_), Some(_)) => {
+            return Err(
+                reader.misuse(Misuse::Conflict { first: "--node-key-file", second: "--node-key" })
+            );
+        }
+        (Some(path), None) => NodeKey::File(path),
+        (None, Some(key)) => NodeKey::Secret(key),
+        (None, None) => NodeKey::Default,
+    })
 }
 
 /// The keystore password: `--password` and `--password-filename` exclude each other.
@@ -994,9 +1119,14 @@ const fn exposed(given: Option<()>) -> Interfaces {
     }
 }
 
-/// The chain `--chain` names: `finney`, built in, or a raw chain spec file.
+/// A built-in preset or a chain spec file.
 fn chain(value: &OsStr) -> Chain {
-    if value == "finney" { Chain::Finney } else { Chain::File(PathBuf::from(value)) }
+    match value.to_str() {
+        Some("finney") => Chain::Finney,
+        Some("dev") => Chain::Dev,
+        Some("local") => Chain::Local,
+        _ => Chain::File(PathBuf::from(value)),
+    }
 }
 
 /// A pruning mode: `archive-canonical`, the SDK's `archive`, or a positive number of blocks.
@@ -1057,7 +1187,10 @@ impl Store {
 
 /// The subcommands.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
+    Build,
+    Key,
+    Purge,
     Query,
     Prove,
     Verify,
@@ -1068,6 +1201,9 @@ enum Kind {
 impl Kind {
     fn named(name: &OsStr) -> Option<Self> {
         Some(match name.to_str()? {
+            "build-spec" => Self::Build,
+            "key" => Self::Key,
+            "purge-chain" => Self::Purge,
             "query" => Self::Query,
             "prove" => Self::Prove,
             "verify" => Self::Verify,
@@ -1079,6 +1215,9 @@ impl Kind {
 
     const fn usage(self) -> &'static str {
         match self {
+            Self::Build => BUILD,
+            Self::Key => KEY,
+            Self::Purge => PURGE,
             Self::Query => QUERY,
             Self::Prove => PROVE,
             Self::Verify => VERIFY,
@@ -1128,6 +1267,8 @@ fn subcommand(reader: &mut Reader<'_>, name: &OsStr, mut log: Log) -> Result<Cli
 /// The options of one subcommand as given.
 struct Subcommand {
     kind: Kind,
+    root: Root,
+    maintenance: crate::cli::maintenance::Arguments,
     store: Store,
     positional: Vec<OsString>,
     connect: Option<url::Url>,
@@ -1140,6 +1281,8 @@ impl Subcommand {
     fn new(kind: Kind) -> Self {
         Self {
             kind,
+            root: Root::default(),
+            maintenance: crate::cli::maintenance::Arguments::default(),
             store: Store::default(),
             positional: Vec::new(),
             connect: None,
@@ -1156,6 +1299,25 @@ impl Subcommand {
         token: &Token<'arguments>,
     ) -> Result<bool, UsageError> {
         let kind = self.kind;
+        if matches!(kind, Kind::Build | Kind::Key | Kind::Purge) {
+            let shared = match *token {
+                Token::Long { name: "chain" | "base-path" | "dev", value: _ }
+                | Token::Short { letter: 'd', value: _ } => true,
+                Token::Long { name: "node-key" | "node-key-file", value: _ } => kind == Kind::Build,
+                Token::Long {
+                    name: "keystore-path" | "password" | "password-filename",
+                    value: _,
+                } => self.maintenance.insert(),
+                Token::Long { name: _, value: _ }
+                | Token::Short { letter: _, value: _ }
+                | Token::Positional(_) => false,
+            };
+            return if shared {
+                self.root.read(reader, token)
+            } else {
+                self.maintenance.read(reader, token, kind)
+            };
+        }
         let store = matches!(kind, Kind::Prove | Kind::CheckStore)
             || (kind == Kind::Verify && matches!(token, Token::Long { name: "chain", value: _ }));
         if store && self.store.read(reader, token)? {
@@ -1210,6 +1372,19 @@ impl Subcommand {
             return Err(reader.misuse(Misuse::Unexpected(extra.clone())));
         }
         Ok(match self.kind {
+            Kind::Build | Kind::Key | Kind::Purge => {
+                let base = self.root.base.take();
+                let run = self.root.run(reader)?;
+                let location = Location { chain: run.chain, base };
+                let action = self.maintenance.action(
+                    reader,
+                    self.kind,
+                    location.base.as_deref(),
+                    run.node_key,
+                    run.keystore,
+                )?;
+                Command::Maintain { location, action }
+            }
             Kind::Prove => {
                 let Some(output) = self.output else {
                     return Err(reader.misuse(Misuse::Missing("--output")));

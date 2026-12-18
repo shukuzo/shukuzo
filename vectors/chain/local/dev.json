@@ -1,0 +1,106 @@
+{
+  "name": "Bittensor",
+  "id": "bittensor",
+  "chainType": "Local",
+  "bootNodes": [],
+  "telemetryEndpoints": null,
+  "protocolId": "bittensor",
+  "properties": {
+    "ss58Format": 42,
+    "tokenDecimals": 9,
+    "tokenSymbol": "TAO"
+  },
+  "forkBlocks": null,
+  "badBlocks": [
+    "0xc174d485de4bc3813ac249fe078af605c74ff91d07b0a396cf75fa04f81fa312"
+  ],
+  "grandpaWarpSyncCheckpoint": null,
+  "codeSubstitutes": {},
+  "genesis": {
+    "runtimeGenesis": {
+      "patch": {
+        "adminUtils": {
+          "authorityAccount": [
+            [
+              "0x00ac859f8a216eeb1b320b4c76d118da3d7407fa523484d0a980126d3b4d0d220a",
+              "5Fxune7f71ZbpP2FoY3mhYcmM596Erhv1gRue4nsPwkxMR4n"
+            ]
+          ],
+          "pqAuraFromSlot": null,
+          "pqGrandpaFromSetId": null
+        },
+        "aura": {
+          "authorities": [
+            "0x00ac859f8a216eeb1b320b4c76d118da3d7407fa523484d0a980126d3b4d0d220a"
+          ]
+        },
+        "balances": {
+          "balances": [
+            [
+              "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+              1000000000000000
+            ],
+            [
+              "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+              1000000000000000
+            ],
+            [
+              "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y",
+              1000000000000000
+            ],
+            [
+              "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy",
+              2000000000000
+            ],
+            [
+              "5HGjWAeFDfFCWPsjFQdVV2Msvz2XtMktvgocEZcCj68kUMaw",
+              2000000000000
+            ],
+            [
+              "5CiPPseXPECbkjWCa6MnjNokrgYjMqmKndv2rSnekmSK2DjL",
+              2000000000000
+            ],
+            [
+              "5Fxune7f71ZbpP2FoY3mhYcmM596Erhv1gRue4nsPwkxMR4n",
+              2000000000000
+            ],
+            [
+              "5CUjxa4wVKMj3FqKdqAUf7zcEMr4MYAjXeWmUf44B41neLmJ",
+              2000000000000
+            ],
+            [
+              "5FKiDJ3T1c59m3QwQVgXyk2QmibqBaYSzk2X5eiPjLR438pk",
+              2000000000000
+            ],
+            [
+              "5DWk1sevFhmXFFNDheDe5G5pjkig8JCPQe3aRsE9GEwsqZZx",
+              2000000000000
+            ],
+            [
+              "5Fghzk1AJt88PeFEzuRfXzbPchiBbsVGTTXcdx599VdZzkTA",
+              2000000000000
+            ],
+            [
+              "5GeqNhKWj1KG78VHzbmo3ZjZgUTrCuWeamdgiA114XHGdaEr",
+              2000000000000
+            ]
+          ]
+        },
+        "evmChainId": {
+          "chainId": 42
+        },
+        "grandpa": {
+          "authorities": [
+            [
+              "0x0016f97016bbea8f7b45ae6757b49efc1080accc175d8f018f9ba719b60b0815e4",
+              1
+            ]
+          ]
+        },
+        "sudo": {
+          "key": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+        }
+      }
+    }
+  }
+}

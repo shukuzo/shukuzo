@@ -127,7 +127,7 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
     let chain = directory.path().join("chain.json");
     let document = shukuzo_test_support::generated::document(&[]);
     std::fs::write(&chain, &document).unwrap();
-    let (_, mut config) = crate::tests::configured(
+    let (run, mut config) = crate::tests::configured(
         &document,
         &[
             "--chain",
@@ -143,14 +143,15 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
     config.prometheus_config = Some(PrometheusConfig { port, registry });
     let listeners = crate::rpc::reserve(
         &config,
+        run.ports.prometheus,
         crate::rpc::tests::clock,
         [7, 19],
         core::num::NonZero::<usize>::MIN,
     )
     .unwrap()
     .release();
-    let (socket, registry) = listeners.prometheus.unwrap();
-    let listener = crate::listener::listen(socket).unwrap();
+    let (socket, registry, _) = listeners.prometheus.unwrap();
+    let listener = crate::listener::listen(socket, "Prometheus (--prometheus-port)").unwrap();
     let address = listener.local_addr().unwrap();
     let _ = tasks.spawn(async move {
         crate::rpc::server::prometheus::serve(

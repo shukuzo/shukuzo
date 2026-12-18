@@ -119,8 +119,14 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
             let document = serde_json::to_vec(&document).unwrap();
             let (config, _) =
                 crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
-            let (chain, storage) =
-                service::chain(&config, &document, None, NonZeroU32::new(32), None).unwrap();
+            let (chain, storage) = service::chain(
+                &config,
+                shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+                None,
+                NonZeroU32::new(32),
+                None,
+            )
+            .unwrap();
             assert_eq!(chain.genesis().state_root, sdk.header.state_root);
             assert_eq!(chain.genesis_hash(), sdk.header.hash());
             assert_eq!(chain.genesis(), &sdk.header);
