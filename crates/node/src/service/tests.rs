@@ -324,16 +324,18 @@ fn a_stop_releases_waiting_commits_without_a_closing_failure() {
     runtime.block_on(occupied).unwrap();
 }
 
-/// The binary owns rayon's global pool, on which ark-ec's pairing loop in the BLS12-381 host
-/// calls runs from any thread outside a pool (`rayon-core-1.13.0/src/registry.rs:162,324-334`):
-/// once `global_pool` has built it, a second owner is refused, and a thread outside every pool
-/// sees its width, one thread.
+/// A thread outside any pool sees the width set by the binary, and a second owner is refused.
 #[test]
 fn global_pool_has_an_owner() {
     shukuzo_test_utils::process::alone(|| {
-        crate::service::global_pool().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the isolated test process owns its global pool like the binary"
+        )]
+        let cpus = std::thread::available_parallelism().unwrap();
+        crate::service::global_pool(cpus).unwrap();
         assert!(rayon::ThreadPoolBuilder::new().build_global().is_err());
-        assert_eq!(rayon::current_num_threads(), 1);
+        assert_eq!(rayon::current_num_threads(), cpus.get());
     });
 }
 

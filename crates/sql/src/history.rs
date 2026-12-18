@@ -932,6 +932,18 @@ pub(crate) struct Scan {
 }
 
 impl Scan {
+    pub(crate) fn unfiltered_blocks(&self) -> Option<RangeInclusive<u32>> {
+        if self.predicate.is_some() || !self.pruning.is_empty() {
+            return None;
+        }
+        for input in &self.source.inputs {
+            if input.indexed() || input.typed.as_ref().is_some_and(|typed| !typed.keys.is_empty()) {
+                return None;
+            }
+        }
+        self.source.ordered()
+    }
+
     pub(crate) fn describe(&self) -> Result<Option<String>> {
         let Some(first) = self.source.inputs.first() else { return Ok(None) };
         let storage = first.typed.as_ref().and_then(|typed| match &typed.declared {

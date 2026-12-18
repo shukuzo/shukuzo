@@ -263,6 +263,13 @@ impl DisplayAs for Scan {
 }
 
 impl Scan {
+    pub(crate) fn unfiltered_blocks(&self) -> Option<RangeInclusive<u32>> {
+        if self.predicate.is_some() {
+            return None;
+        }
+        Some(self.source.range.clone())
+    }
+
     pub(crate) fn describe(&self) -> Result<Option<String>> {
         if !self
             .source

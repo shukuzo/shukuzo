@@ -240,15 +240,13 @@ pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 /// The bytes the RPC runtime-call memo may own, as its owner `rpc::memo` sets them.
 pub const CALL_MEMO_BYTES: usize = crate::rpc::memo::CALL_MEMO_BYTES;
 
-/// Builds rayon's global pool once, with one thread.
-///
-/// The binary owns it: the BLS12-381 host calls run ark-ec's chunked pairing loop, whose
-/// `parallel` feature sp-crypto-ec-utils' `std` forces, on it from any thread outside a pool
-/// (`rayon-core-1.13.0/src/registry.rs:162,324-334`), and rayon would otherwise build it lazily
-/// at the machine's width. Drand's pulse verification passes that loop one chunk.
-pub fn global_pool() -> Result<(), std::io::Error> {
-    // plainstyle-allow(io-error-constructor): a pool enum changes the public result type.
-    rayon::ThreadPoolBuilder::new().num_threads(1).build_global().map_err(std::io::Error::other)
+/// Wasmtime compiles on rayon's global pool when called outside a pool. The binary owns its width.
+pub fn global_pool(cpus: core::num::NonZero<usize>) -> Result<(), std::io::Error> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(cpus.get())
+        .build_global()
+        // plainstyle-allow(io-error-constructor): a pool enum changes the public result type.
+        .map_err(std::io::Error::other)
 }
 
 /// GRANDPA imports a block's justification, and its voter persists one, only every this many

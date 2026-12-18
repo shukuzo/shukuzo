@@ -1,10 +1,12 @@
+use core::ops::RangeInclusive;
 use std::sync::Arc;
 
-use datafusion::common::Result;
+use arrow::compute::SortOptions;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult as _, TreeNode as _};
-use datafusion::physical_expr::PhysicalSortExpr;
+use datafusion::common::{JoinType, Result};
 use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{PhysicalExprRef, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::enforce_distribution::{
     DistributionContext, PlanWithKeyRequirements,
@@ -14,6 +16,7 @@ use datafusion::physical_optimizer::enforce_sorting::{
     PlanWithCorrespondingCoalescePartitions, PlanWithCorrespondingSort,
 };
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::unnest::UnnestExec;
@@ -94,6 +97,10 @@ fn direct(
     if let Some(sort) = plan.downcast_ref::<SortExec>() {
         let first = sort.expr().first();
         *key = Some(first.clone());
+    } else if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+        && let Some(merge) = merge_join(join, key.take().as_ref())?
+    {
+        return Ok(Transformed::yes(Arc::new(merge)));
     } else if let Some(first) = key.take()
         && plan.fetch().is_none()
         && let Some(column) = first.expr.downcast_ref::<Column>()
@@ -109,6 +116,79 @@ fn direct(
         }
     }
     Ok(Transformed::no(plan))
+}
+
+/// A selective build can prune the other scan with a dynamic filter. Merge
+/// only unfiltered scans of the same block range in their native order.
+fn merge_join(
+    join: &HashJoinExec,
+    order: Option<&PhysicalSortExpr>,
+) -> Result<Option<SortMergeJoinExec>> {
+    let [(left, right)] = join.on() else { return Ok(None) };
+    if join.join_type != JoinType::Inner || join.contains_projection() || join.fetch().is_some() {
+        return Ok(None);
+    }
+    if !is_block(left) || !is_block(right) {
+        return Ok(None);
+    }
+    let Some(blocks) = merge_range(join.left().as_ref()) else { return Ok(None) };
+    if merge_range(join.right().as_ref()) != Some(blocks) {
+        return Ok(None);
+    }
+    let options = match order {
+        Some(first) if is_block(&first.expr) => first.options,
+        _ => SortOptions::new(false, false),
+    };
+    let Some(left) = ordered(join.left(), left, options)? else { return Ok(None) };
+    let Some(right) = ordered(join.right(), right, options)? else { return Ok(None) };
+    SortMergeJoinExec::try_new(
+        left,
+        right,
+        join.on.clone(),
+        join.filter.clone(),
+        join.join_type,
+        vec![options],
+        join.null_equality(),
+    )
+    .map(Some)
+}
+
+fn merge_range(mut plan: &dyn ExecutionPlan) -> Option<RangeInclusive<u32>> {
+    // Bound: each step removes one projection from the path to the scan.
+    while let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        plan = projection.input().as_ref();
+    }
+    if plan.fetch().is_some() {
+        return None;
+    }
+    let blocks = if let Some(scan) = plan.downcast_ref::<crate::block::Scan>() {
+        scan.unfiltered_blocks()?
+    } else if let Some(scan) = plan.downcast_ref::<crate::history::Scan>() {
+        scan.unfiltered_blocks()?
+    } else {
+        plan.downcast_ref::<crate::events::EventsScan>()?.unfiltered_blocks()?
+    };
+    if blocks.start() >= blocks.end() {
+        return None;
+    }
+    // Genesis has state but no calls, events or extrinsics.
+    Some((*blocks.start()).max(1)..=*blocks.end())
+}
+
+fn is_block(expr: &PhysicalExprRef) -> bool {
+    expr.downcast_ref::<Column>().is_some_and(|column| column.name() == "block")
+}
+
+fn ordered(
+    input: &Arc<dyn ExecutionPlan>,
+    key: &PhysicalExprRef,
+    options: SortOptions,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let order = PhysicalSortExpr::new(Arc::clone(key), options);
+    let SortOrderPushdownResult::Exact { inner } = input.try_pushdown_sort(&[order])? else {
+        return Ok(None);
+    };
+    Ok(Some(inner))
 }
 
 fn input_column(plan: &dyn ExecutionPlan, column: &Column) -> Option<Column> {

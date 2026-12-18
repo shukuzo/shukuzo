@@ -324,6 +324,7 @@ fn main() -> ExitCode {
 /// The clock and values drawn for one service start.
 #[derive(Clone, Copy)]
 struct Startup {
+    cpus: core::num::NonZero<usize>,
     started: service::Moment,
     randomness: Randomness,
     rpc_clock: fn() -> Instant,
@@ -333,6 +334,7 @@ struct Startup {
 
 impl Startup {
     fn new(
+        cpus: core::num::NonZero<usize>,
         started: &service::Moment,
         rpc_clock: fn() -> Instant,
         entropy: &[u8; ENTROPY_BYTES],
@@ -340,6 +342,7 @@ impl Startup {
         let first = entropy.first_chunk::<8>().expect("32 bytes contain a first word");
         let last = entropy.last_chunk::<8>().expect("32 bytes contain a last word");
         Self {
+            cpus,
             started: *started,
             randomness: store_randomness(entropy),
             rpc_clock,
@@ -397,13 +400,18 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
         let named: Vec<String> = cli.decided.iter().map(|name| format!("--{name}")).collect();
         event::Opening::Decided { options: &named.join(", ") }.emit();
     }
-    service::global_pool()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the binary owns the choice of workers for the CPUs the process may use"
+    )]
+    let cpus = std::thread::available_parallelism()?;
+    service::global_pool(cpus)?;
     Ok(match &cli.command {
         Command::Run(run) => {
             if run.pruning.archive() {
                 event::Opening::Archive.emit();
             }
-            service(run, wasm, &Startup::new(started, rpc_clock, &draw_entropy()))?
+            service(run, wasm, &Startup::new(cpus, started, rpc_clock, &draw_entropy()))?
         }
         Command::Maintain { location, action } => output(async |handle| {
             let mut writer = io::BufWriter::new(stdout.lock());
@@ -644,17 +652,12 @@ fn reserve(
         bind("Flight SQL", "--flight-port", run.rpc, run.ports.flight.unwrap_or(cli::FLIGHT_PORT)),
         run.ports.flight,
     )?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the binary owns the choice of workers for the CPUs the process may use"
-    )]
-    let cpus = std::thread::available_parallelism()?;
     let listeners = service::reserve(
         config,
         run.ports.prometheus,
         startup.rpc_clock,
         startup.filter_seed,
-        cpus,
+        startup.cpus,
     )
     .map_err(CommandError::Listen)?;
     if !listeners.serves_metrics() {
@@ -1280,6 +1283,7 @@ mod tests {
 
     fn startup() -> crate::Startup {
         crate::Startup {
+            cpus: core::num::NonZero::<usize>::MIN,
             started: service::Moment::now(),
             randomness: testing::RANDOMNESS,
             rpc_clock: || tokio::time::Instant::now().into_std(),

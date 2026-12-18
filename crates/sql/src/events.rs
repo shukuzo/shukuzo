@@ -1066,6 +1066,13 @@ impl ExecutionPlan for EventsScan {
 }
 
 impl EventsScan {
+    pub(crate) fn unfiltered_blocks(&self) -> Option<RangeInclusive<u32>> {
+        if self.predicate.is_some() || matches!(self.mode, ScanMode::Indexed(_)) {
+            return None;
+        }
+        Some(self.blocks.clone())
+    }
+
     pub(crate) fn describe(&self) -> Result<String> {
         let mut detail = format!("events {}", session::execution::blocks(&self.blocks));
         if matches!(self.mode, ScanMode::Indexed(_)) {

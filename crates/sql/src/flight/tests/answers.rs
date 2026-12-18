@@ -531,7 +531,17 @@ async fn explain_generated_block_join() {
     explain(
         &server,
         "SELECT count(*) FROM blocks a JOIN blocks b ON a.block = b.block",
-        &[("holds", "left input to build the JOIN")],
+        &[("holds", "matching rows from the right JOIN input")],
+    )
+    .await;
+    explain(
+        &server,
+        "SELECT count(*) FROM blocks a JOIN blocks b ON a.hash = b.parent_hash",
+        &[
+            ("reads", "blocks 0 to 2 (3 blocks)"),
+            ("reads", "blocks 0 to 2 (3 blocks)"),
+            ("holds", "left input to build the JOIN"),
+        ],
     )
     .await;
 }
