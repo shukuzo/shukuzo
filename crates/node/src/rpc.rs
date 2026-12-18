@@ -474,6 +474,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
             pool: Arc::clone(&transaction_pool),
             serving: Arc::clone(&serving),
             input: Arc::clone(listeners.rpc.input()),
+            shield: Arc::new(stc_shield::MemoryShieldKeystore::new()),
             timestamp: || {
                 sp_timestamp::InherentDataProvider::from_system_time().timestamp().as_millis()
             },

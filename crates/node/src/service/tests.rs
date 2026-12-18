@@ -4,17 +4,28 @@ use core::task::{Context, Waker};
 use std::sync::{Arc, mpsc};
 
 use futures::{FutureExt as _, StreamExt as _};
+use jsonrpsee::core::server::Subscription;
 use parity_scale_codec::Encode as _;
-use sc_client_api::{CallExecutor as _, ExecutorProvider as _, PreCommitActions as _};
+use sc_client_api::{
+    BlockBackend as _, CallExecutor as _, ExecutorProvider as _, HeaderBackend as _,
+    PreCommitActions as _,
+};
 use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
 };
 use sc_network::config::{NodeKeyConfig, Secret, SyncMode};
+use sc_rpc_spec_v2::chain_head::{ChainHead, ChainHeadApiServer as _};
+use sc_rpc_spec_v2::transaction::{TransactionBroadcast, TransactionBroadcastApiServer as _};
+use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _, TransactionPool as _};
+use serde_json::{Value, json};
+use shukuzo_store::sync::testing;
 use shukuzo_store::{Cause, End};
 use shukuzo_test_support::{generated, history, justification};
 use shukuzo_test_utils::wait;
+use sp_consensus::{BlockOrigin, Environment as _, Proposer as _};
 use sp_core::Pair as _;
 use sp_core::traits::{SpawnEssentialNamed as _, SpawnNamed as _};
+use sp_inherents::InherentDataProvider as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_storage::{StateVersion, well_known_keys};
@@ -850,4 +861,190 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         shukuzo_test_support::service::shutdown(partial.task_manager).await;
         drop(store);
     }
+}
+
+/// The development runtime traps on Core_execute_block. A second trie build would
+/// still succeed, so count root updates across proposal and sealed import together.
+#[tokio::test]
+async fn only_the_matching_signed_proposal_consumes_its_prepared_update() {
+    proposal(false).await;
+}
+
+#[tokio::test]
+async fn a_peer_import_consumes_no_authoring_result() {
+    proposal(true).await;
+}
+
+async fn follow(subscription: &mut Subscription) -> Value {
+    wait::completed("chainHead follow event", subscription.next()).await.unwrap().unwrap().0
+}
+
+async fn proposal(peer_first: bool) {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = generated::development::document();
+    let config = configured_over(
+        directory.path(),
+        &directory.path().join("base"),
+        &document,
+        SyncMode::Full,
+    );
+    let open = || {
+        let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
+        let store = shukuzo_store::testing::open(
+            &directory.path().join("store"),
+            chain,
+            None,
+            shukuzo_store::sync::testing::observed,
+        );
+        crate::service::new_partial(&config, store, storage).unwrap()
+    };
+    let service = open();
+    let parts = &service.parts;
+    let store = &parts.backend;
+    let parent = store.chain().genesis();
+    let pool = &parts.transaction_pool;
+    pool.maintain(ChainEvent::NewBestBlock { hash: parent.hash(), tree_route: None }).await;
+    let value = 37_u32;
+    let call = generated::development::extrinsic(value);
+    let spawn = || Arc::new(service.task_manager.spawn_handle());
+    let mut rpc =
+        ChainHead::new(Arc::clone(&parts.client), Arc::clone(store), spawn(), Default::default())
+            .into_rpc();
+    rpc.merge(
+        TransactionBroadcast::new(Arc::clone(&parts.client), Arc::clone(pool), spawn(), 1)
+            .into_rpc(),
+    )
+    .unwrap();
+    let mut heads = rpc.subscribe_unbounded("chainHead_v1_follow", [false]).await.unwrap();
+    assert_eq!(
+        follow(&mut heads).await,
+        json!({"event": "initialized", "finalizedBlockHashes": [parent.hash()]})
+    );
+    let mut submitted = pool.import_notification_stream();
+    let operation: String =
+        rpc.call("transaction_v1_broadcast", [sp_core::Bytes(call.encode())]).await.unwrap();
+    assert_eq!(
+        wait::completed("broadcast reaches the pool", submitted.next()).await,
+        Some(pool.hash_of(&call))
+    );
+    let (mut builder, import, handoff) = crate::service::authoring::Authoring {
+        config: &config,
+        client: &parts.client,
+        store,
+        pool,
+        consensus: &parts.consensus,
+        spawn: service.task_manager.spawn_handle(),
+    }
+    .builder(Arc::new(stc_shield::MemoryShieldKeystore::new()))
+    .unwrap();
+    let data =
+        sp_timestamp::InherentDataProvider::new(6000.into()).create_inherent_data().await.unwrap();
+    let propose = |builder: &mut crate::service::authoring::Builder| {
+        let proposer = builder.init(parent).now_or_never().unwrap().unwrap();
+        proposer.propose(data.clone(), history::digest(1), wait::START, None)
+    };
+    // On this single-thread runtime the managed waiter cannot start until we yield.
+    let before = testing::counts(store).root_updates;
+    assert!(propose(&mut builder).now_or_never().is_none());
+    assert!(
+        matches!(builder.init(parent).now_or_never(), Some(Err(sp_blockchain::Error::Backend(reason))) if reason.contains("still draining"))
+    );
+    assert!(wait::completed("the abandoned proposal drains", handoff.lock()).await.is_none());
+    assert_eq!(testing::counts(store).root_updates - before, 1);
+    let params = |proposal: sp_consensus::Proposal<shukuzo_core::block::Block, ()>| {
+        let mut block = BlockImportParams::new(BlockOrigin::Own, proposal.block.header);
+        block
+            .post_digests
+            .push(sp_runtime::DigestItem::Seal(sp_consensus_aura::AURA_ENGINE_ID, vec![7; 64]));
+        block.body = Some(proposal.block.extrinsics);
+        block.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+        block.state_action = StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(
+            proposal.storage_changes,
+        ));
+        block
+    };
+    let peer = if peer_first {
+        let mut peer = params(propose(&mut builder).await.unwrap());
+        peer.origin = BlockOrigin::NetworkBroadcast;
+        Some(peer)
+    } else {
+        let abandoned = params(propose(&mut builder).await.unwrap());
+        drop(builder.init(parent).await.unwrap());
+        assert!(
+            matches!(import.import_block(abandoned).await, Err(sp_consensus::Error::ClientImport(message)) if message.contains("no matching proposal"))
+        );
+        let mut wrong = params(propose(&mut builder).await.unwrap());
+        wrong.header.number += 1;
+        assert!(
+            matches!(import.import_block(wrong).await, Err(sp_consensus::Error::ClientImport(message)) if message.contains("no matching proposal"))
+        );
+        assert!(handoff.try_lock().unwrap().is_none());
+        assert_eq!(parts.client.info().best_hash, parent.hash());
+        None
+    };
+    let before = testing::counts(store).root_updates;
+    let block = params(propose(&mut builder).await.unwrap());
+    let hash = block.post_hash();
+    assert_ne!(hash, block.header.hash());
+    assert_eq!(block.body.as_ref().unwrap().last(), Some(&call));
+    if let Some(peer) = peer {
+        assert_eq!(peer.post_hash(), hash);
+        assert!(matches!(
+            parts.consensus.import_block(peer).await.unwrap(),
+            ImportResult::Imported(_)
+        ));
+        assert!(handoff.try_lock().unwrap().is_some());
+        assert_eq!(import.import_block(block).await.unwrap(), ImportResult::AlreadyInChain);
+        assert_eq!(testing::counts(store).root_updates - before, 2);
+    } else {
+        assert!(matches!(import.import_block(block).await.unwrap(), ImportResult::Imported(_)));
+        assert_eq!(testing::counts(store).root_updates - before, 1);
+    }
+    let new_block =
+        |block| json!({"event": "newBlock", "blockHash": block, "parentBlockHash": parent.hash()});
+    assert_eq!(follow(&mut heads).await, new_block(hash));
+    assert_eq!(
+        follow(&mut heads).await,
+        json!({"event": "bestBlockChanged", "bestBlockHash": hash})
+    );
+    if !peer_first {
+        let proposer = builder.init(parent).await.unwrap();
+        let fork = params(
+            proposer
+                .propose(data, history::digest(2), core::time::Duration::from_secs(6), None)
+                .await
+                .unwrap(),
+        );
+        let sibling = fork.post_hash();
+        assert!(matches!(import.import_block(fork).await.unwrap(), ImportResult::Imported(_)));
+        assert_eq!(follow(&mut heads).await, new_block(sibling));
+    }
+    rpc.call::<_, ()>("transaction_v1_stop", [operation]).await.unwrap();
+    drop((heads, rpc));
+    assert_eq!(parts.client.info().best_hash, hash);
+    assert_eq!(parts.client.block_body(hash).unwrap().unwrap().last(), Some(&call));
+    let state = parts.client.state_at(hash).unwrap();
+    assert_eq!(state.storage(generated::development::VALUE).unwrap(), Some(value.encode()));
+    drop(state);
+    assert!(handoff.try_lock().unwrap().is_none());
+    assert_eq!(testing::counts(store).root_results_held, 0);
+    assert_eq!(testing::counts(store).active_preparations, 0);
+    let closed = store.closed();
+    drop((builder, import, handoff, service.parts));
+    shukuzo_test_support::service::shutdown(service.task_manager).await;
+    shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
+    let reopened = open();
+    assert_eq!(reopened.parts.client.info().best_hash, hash);
+    assert_eq!(
+        reopened
+            .parts
+            .client
+            .state_at(hash)
+            .unwrap()
+            .storage(generated::development::VALUE)
+            .unwrap(),
+        Some(value.encode())
+    );
+    drop(reopened.parts);
+    shukuzo_test_support::service::shutdown(reopened.task_manager).await;
 }

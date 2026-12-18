@@ -732,9 +732,8 @@ impl sp_blockchain::Backend<Block> for Store {
     }
 }
 
-/// Auxiliary writes commit with their own operation, as `sc-client-db` commits them, unflushed, so
-/// the next flushed commit flushes them with every block before it, and a crash recovers both to
-/// the same commit.
+/// Auxiliary writes share the next flush with the blocks they describe. A GRANDPA
+/// voter state write flushes its batch before the voter can send the signed vote.
 impl AuxStore for Store {
     fn insert_aux<
         'items,

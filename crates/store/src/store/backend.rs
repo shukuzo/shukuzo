@@ -808,6 +808,13 @@ impl Store {
         )?;
         let (mut next, mut durability) = match next {
             Some(next) => (next, crate::store::Durability::Flushed),
+            // GRANDPA can broadcast a vote as soon as its voter state write returns.
+            None if aux
+                .iter()
+                .any(|(key, _)| key == crate::finality::record::GRANDPA_VOTER_ROUNDS) =>
+            {
+                (self.core.facts(), crate::store::Durability::Flushed)
+            }
             None => (self.core.facts(), crate::store::Durability::Unflushed),
         };
         if let Some(records) = records {

@@ -56,6 +56,7 @@ pub(crate) struct Simulation {
     pub pool: Arc<TransactionPool>,
     pub serving: Arc<tokio::sync::Semaphore>,
     pub input: Arc<Budget>,
+    pub shield: stp_shield::ShieldKeystorePtr,
     pub timestamp: fn() -> u64,
 }
 
@@ -158,7 +159,7 @@ impl Simulation {
             } else {
                 None
             };
-            (Some((ready, (self.timestamp)())), key)
+            (Some((ready, (self.timestamp)(), Arc::clone(&self.shield))), key)
         } else {
             (None, None)
         };
@@ -179,8 +180,8 @@ impl Simulation {
         tokio::task::spawn_blocking(move || {
             let _permits_guard = (slot, weight);
             let mut state = Execution::try_new(&calls, captured)?;
-            if let Some((ready, timestamp)) = ready {
-                prepare_pending(&mut state, &calls, prefix, &ready, timestamp)?;
+            if let Some((ready, timestamp, shield)) = ready {
+                prepare_pending(&mut state, &calls, prefix, &ready, timestamp, shield)?;
             }
             action(&mut state)
         })
@@ -202,6 +203,7 @@ fn prepare_pending(
     prefix: Option<PendingPrefix>,
     ready: &Ready,
     timestamp: u64,
+    shield: stp_shield::ShieldKeystorePtr,
 ) -> Result<(), RpcError> {
     let parent_header = calls
         .client
@@ -224,7 +226,7 @@ fn prepare_pending(
         (None, _) | (_, None) => None,
     };
     calls.memo.count_pending();
-    pending::apply(state, &timing, ready)?;
+    pending::apply(state, &timing, ready, shield)?;
     if let Some((slot, mut target)) = publish {
         *target = Some((slot, state.changes().clone()));
     }

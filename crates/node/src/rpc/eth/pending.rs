@@ -6,7 +6,7 @@ use sc_transaction_pool_api::InPoolTransaction as _;
 use shukuzo_core::block::Header;
 use sp_consensus_babe::digests::{CompatibleDigestItem as _, PreDigest, SecondaryPlainPreDigest};
 use sp_consensus_babe::{BabeConfiguration, BabeConfigurationV1, Slot, SlotDuration};
-use sp_inherents::InherentData;
+use sp_inherents::{InherentData, InherentDataProvider as _};
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::Header as _;
 use sp_runtime::{ApplyExtrinsicResult, Digest, ExtrinsicInclusionMode, OpaqueExtrinsic};
@@ -16,14 +16,16 @@ use crate::pool::Ready;
 use crate::rpc::RpcError;
 use crate::rpc::eth::EthError;
 use crate::rpc::eth::runtime::Execution;
+use crate::service::engines;
 
 const CORE_WITH_INCLUSION_MODE: u32 = 5;
 pub(crate) fn apply(
     state: &mut Execution<'_>,
     timing: &Timing,
     ready: &Ready,
+    shield: stp_shield::ShieldKeystorePtr,
 ) -> Result<(), RpcError> {
-    let (digest, data) = timing.inherents()?;
+    let (digest, data) = timing.inherents(shield)?;
     let (parent_number, parent) = state.selection().at();
     let Some(number) = parent_number.checked_add(1) else {
         return Err(crate::rpc::eth::runtime::error("pending block number overflows"));
@@ -78,28 +80,28 @@ impl Timing {
         if self.reusable { Some(self.slot) } else { None }
     }
 
-    fn inherents(&self) -> Result<(Digest, InherentData), RpcError> {
-        let mut data = InherentData::new();
-        data.put_data(sp_timestamp::INHERENT_IDENTIFIER, &self.timestamp)
-            .map_err(crate::rpc::eth::runtime::error)?;
-        // Shukuzo follows Finney without authoring or holding a shield key.
-        data.put_data(*b"shieldpk", &Option::<()>::None)
-            .map_err(crate::rpc::eth::runtime::error)?;
-        let item = if self.babe {
-            data.put_data(sp_consensus_babe::inherents::INHERENT_IDENTIFIER, &self.slot)
-                .map_err(crate::rpc::eth::runtime::error)?;
-            DigestItem::babe_pre_digest(PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
-                slot: self.slot,
-                authority_index: 0,
-            }))
+    fn inherents(
+        &self,
+        shield: stp_shield::ShieldKeystorePtr,
+    ) -> Result<(Digest, InherentData), RpcError> {
+        let providers =
+            engines::authoring_data(engines::slot_time(self.slot, self.timestamp), shield);
+        let (item, data) = if self.babe {
+            let (_, timestamp, shield) = providers;
+            let slot = sp_consensus_babe::inherents::InherentDataProvider::new(self.slot);
+            let item =
+                DigestItem::babe_pre_digest(PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
+                    slot: self.slot,
+                    authority_index: 0,
+                }));
+            (item, futures::executor::block_on((slot, timestamp, shield).create_inherent_data()))
         } else {
-            data.put_data(sp_consensus_aura::inherents::INHERENT_IDENTIFIER, &self.slot)
-                .map_err(crate::rpc::eth::runtime::error)?;
-            <DigestItem as sp_consensus_aura::digests::CompatibleDigestItem<
+            let item = <DigestItem as sp_consensus_aura::digests::CompatibleDigestItem<
                 sp_consensus_aura::sr25519::AuthoritySignature,
-            >>::aura_pre_digest(self.slot)
+            >>::aura_pre_digest(self.slot);
+            (item, futures::executor::block_on(providers.create_inherent_data()))
         };
-        Ok((Digest { logs: vec![item] }, data))
+        Ok((Digest { logs: vec![item] }, data.map_err(crate::rpc::eth::runtime::error)?))
     }
 }
 
@@ -108,7 +110,7 @@ pub(crate) fn timing(
     parent_header: &Header,
     now: u64,
 ) -> Result<Timing, RpcError> {
-    let babe = crate::service::engines::is_babe_digest(parent_header);
+    let babe = engines::is_babe_digest(parent_header);
     let duration = if babe {
         match state.api(b"BabeApi") {
             Some(1) => {

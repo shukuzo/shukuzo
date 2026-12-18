@@ -1025,6 +1025,20 @@ mod tests {
         let mut requests = None;
         match point.as_str() {
             "creation" | "bootstrap" => {}
+            "vote" => {
+                let _import = store.import_lock().write();
+                let mut operation = store.begin_operation().unwrap();
+                operation
+                    .insert_aux([
+                        (b"round".to_vec(), Some(b"completed".to_vec())),
+                        (
+                            crate::finality::record::GRANDPA_VOTER_ROUNDS.to_vec(),
+                            Some(b"signed".to_vec()),
+                        ),
+                    ])
+                    .unwrap();
+                store.commit_operation(operation).unwrap();
+            }
             "finality" | "following" => {
                 recovery.operate_open(&store, 0).unwrap();
                 if point == "following" {
@@ -1129,7 +1143,7 @@ mod tests {
         } else {
             let expected = match point {
                 "creation" => None,
-                "bootstrap" | "runtime-preparation" | "runtime-call" => Some(61),
+                "bootstrap" | "vote" | "runtime-preparation" | "runtime-call" => Some(61),
                 "finality" | "following" | "justification" => Some(62),
                 "closing" => Some(63),
                 _ => unreachable!(),
@@ -1146,6 +1160,20 @@ mod tests {
                 "completed finality regressed at {point}"
             );
             match point {
+                "vote" => {
+                    let aux = read.open_table(crate::store::blockchain::AUX).unwrap();
+                    assert_eq!(
+                        aux.get(crate::finality::record::GRANDPA_VOTER_ROUNDS)
+                            .unwrap()
+                            .unwrap()
+                            .value(),
+                        b"signed"
+                    );
+                    assert_eq!(
+                        aux.get(b"round".as_slice()).unwrap().unwrap().value(),
+                        b"completed"
+                    );
+                }
                 "justification" => {
                     let blocks = read.open_table(crate::block::BLOCKS).unwrap();
                     let row = blocks
@@ -1289,6 +1317,11 @@ mod tests {
     #[test]
     fn closing_crash_image_opens_without_repair() {
         crash_image("closing");
+    }
+
+    #[test]
+    fn a_signed_vote_survives_a_kill_before_broadcast() {
+        crash_image("vote");
     }
 
     #[test]

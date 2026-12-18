@@ -720,7 +720,7 @@ async fn prepared_genesis_refuses_other_storage() {
     assert_eq!(client.runtime_api().version(hash).unwrap(), *store.chain().code().version());
 }
 
-/// Finney's protected runtime predates both post-quantum APIs.
+/// Finney's protected runtime predates Shield v2 and both post-quantum APIs.
 #[test]
 fn client_apis_exist_in_the_finney_runtime() {
     let (blob, _, _) = support::subtensor();
@@ -741,6 +741,10 @@ fn client_apis_exist_in_the_finney_runtime() {
     let later = ["PqConsensusApi", "PqGrandpaConsensusApi"]
         .map(|api| sp_crypto_hashing::blake2_64(api.as_bytes()));
     for (id, declared) in service::runtime_apis::RUNTIME_API_VERSIONS.iter() {
+        if *id == sp_crypto_hashing::blake2_64(b"ShieldApi") {
+            assert_eq!((*declared, version.api_version(id)), (2, Some(1)));
+            continue;
+        }
         assert_eq!(
             version.api_version(id),
             (!later.contains(id)).then_some(*declared),

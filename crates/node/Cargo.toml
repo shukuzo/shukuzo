@@ -41,16 +41,19 @@ sc-service.workspace = true
 sc-chain-spec.workspace = true
 sc-client-api.workspace = true
 sc-consensus.workspace = true
+sc-basic-authorship.workspace = true
 sc-consensus-aura = { workspace = true, features = ["full_crypto"] }
 sc-consensus-babe.workspace = true
 sc-consensus-epochs.workspace = true
 sc-consensus-grandpa.workspace = true
+sc-consensus-slots.workspace = true
 sc-transaction-pool.workspace = true
 sc-utils.workspace = true
 sc-transaction-pool-api.workspace = true
 sc-network.workspace = true
 sc-network-common.workspace = true
 sc-network-sync.workspace = true
+sc-offchain.workspace = true
 schnellru.workspace = true
 substrate-frame-rpc-system.workspace = true
 sc-rpc.workspace = true
@@ -82,6 +85,9 @@ sp-runtime = { workspace = true, features = ["std"] }
 sp-consensus-grandpa = { workspace = true, features = ["std"] }
 sp-externalities.workspace = true
 sp-api = { workspace = true, features = ["std"] }
+stp-shield = { workspace = true, features = ["std"] }
+stc-shield = { workspace = true, features = ["std"] }
+sp-offchain = { workspace = true, features = ["std"] }
 sp-block-builder = { workspace = true, features = ["std"] }
 sp-inherents = { workspace = true, features = ["std"] }
 sp-transaction-pool = { workspace = true, features = ["std"] }

@@ -209,6 +209,7 @@ fn pending_module(simulation: &Simulation, timestamp: fn() -> u64) -> RpcModule<
         pool: Arc::clone(&simulation.pool),
         serving: Arc::clone(&simulation.serving),
         input: Arc::clone(&simulation.input),
+        shield: Arc::clone(&simulation.shield),
         timestamp,
     });
     let mut module = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
@@ -290,7 +291,9 @@ fn timestamp_offset() -> usize {
     let mut inherent = InherentData::new();
     let slot = sp_consensus_babe::Slot::from(FIRST / SLOT_MILLIS);
     inherent.put_data(sp_consensus_aura::inherents::INHERENT_IDENTIFIER, &slot).unwrap();
-    inherent.put_data(*b"shieldpk", &Option::<()>::None).unwrap();
+    let key =
+        stp_shield::ShieldEncKey::try_from(vec![0; stp_shield::MLKEM768_ENC_KEY_LEN]).unwrap();
+    inherent.put_data(stp_shield::INHERENT_IDENTIFIER, &Some(key)).unwrap();
     inherent.put_data(sp_timestamp::INHERENT_IDENTIFIER, &FIRST).unwrap();
     let ident = sp_timestamp::INHERENT_IDENTIFIER;
     let encoded = inherent.encode();

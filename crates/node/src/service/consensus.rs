@@ -17,7 +17,7 @@ use sp_core::traits::SpawnEssentialNamed;
 use crate::service::GrandpaBlockImport;
 use crate::service::engines::{EngineError, Engines};
 
-/// Transfers task ownership to the voter, which drops itself before stopping the network.
+/// Transfers task ownership to the voter, which drains the proposer before stopping the network.
 ///
 /// Calling this sends the request immediately. Acknowledgement waits for the current voter poll
 /// and the sync engine to drop. Dropping the returned wait does not cancel the request.
@@ -74,6 +74,12 @@ impl Consensus {
     /// The runtime calls the importer executes blocks with.
     pub(crate) fn calls(&self) -> Arc<crate::prepared::RuntimeCalls> {
         self.engines.calls()
+    }
+
+    pub(crate) fn authoring(&self, handoff: crate::prepared::Handoff) -> Self {
+        let mut import = self.clone();
+        import.engines.authoring(handoff);
+        import
     }
 
     /// This importer for the warp target, whose state `target` holds.
@@ -215,6 +221,7 @@ pub const GRANDPA_VOTER: &str = "grandpa-voter";
 // polling its notification service when the network drops the senders.
 pub(crate) fn spawn_voter(
     essential: &dyn SpawnEssentialNamed,
+    mut trigger: Option<crate::service::authoring::Trigger>,
     mut voter: BoxFuture<'static, ()>,
     syncing: tokio::sync::watch::Sender<()>,
 ) -> Shutdown {
@@ -234,7 +241,17 @@ pub(crate) fn spawn_voter(
                 biased;
                 manager = stopping_wait => Some(manager),
                 () = &mut voter => None,
+                () = async {
+                    match &mut trigger {
+                        Some(active) => (&mut active.run).await,
+                        None => core::future::pending().await,
+                    }
+                } => None,
             };
+            if let Some(active) = trigger {
+                drop(active.run);
+                drop(active.handoff.lock().await.take());
+            }
             drop(voter);
             syncing.send_replace(());
             syncing.closed().await;

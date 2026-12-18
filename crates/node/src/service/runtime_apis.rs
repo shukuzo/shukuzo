@@ -70,6 +70,31 @@ sp_api::impl_runtime_apis! {
         }
     }
 
+    #[api_version(2)]
+    impl stp_shield::ShieldApi<Block> for Runtime {
+        fn try_decode_shielded_tx(_: <Block as traits::Block>::Extrinsic) -> Option<stp_shield::ShieldedTransaction> {
+            unreachable!("a runtime API executes on chain")
+        }
+
+        fn is_shielded_using_current_key(_: &[u8; 16]) -> bool {
+            unreachable!("a runtime API executes on chain")
+        }
+
+        fn try_unshield_tx(_: Vec<u8>, _: stp_shield::ShieldedTransaction) -> Option<<Block as traits::Block>::Extrinsic> {
+            unreachable!("a runtime API executes on chain")
+        }
+
+        fn carrier_dispatched(_: <Block as traits::Block>::Extrinsic) -> bool {
+            unreachable!("a runtime API executes on chain")
+        }
+    }
+
+    impl sp_offchain::OffchainWorkerApi<Block> for Runtime {
+        fn offchain_worker(_: &<Block as traits::Block>::Header) {
+            unreachable!("a runtime API executes on chain")
+        }
+    }
+
     impl sp_transaction_pool::runtime_api::TaggedTransactionQueue<Block> for Runtime {
         fn validate_transaction(
             _: TransactionSource,

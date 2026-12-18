@@ -526,6 +526,7 @@ pub(crate) fn simulation(
         pool: Arc::new(transactions),
         serving,
         input,
+        shield: Arc::new(stc_shield::MemoryShieldKeystore::new()),
         timestamp: || {
             sp_timestamp::InherentDataProvider::from_system_time().timestamp().as_millis()
         },

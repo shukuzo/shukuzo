@@ -230,6 +230,10 @@ impl Engines {
         })
     }
 
+    pub(crate) fn authoring(&mut self, handoff: crate::prepared::Handoff) {
+        self.grandpa.authoring(handoff);
+    }
+
     /// Adds `amount` to the count of `site`, which the tests read through the consensus.
     fn count(&self, site: crate::probe::Site, amount: usize) {
         cfg_select! {
@@ -407,11 +411,29 @@ pub(crate) fn inherent_data(
             "the runtime's slot duration is 0 ms",
         ));
     }
-    let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
-    let slot = sp_consensus_aura::inherents::InherentDataProvider::from_timestamp_and_slot_duration(
-        *timestamp, duration,
-    );
-    Ok((slot, timestamp))
+    let timestamp = sp_timestamp::Timestamp::current();
+    Ok(slot_time(sp_consensus_aura::Slot::from_timestamp(timestamp, duration), timestamp))
+}
+
+pub(crate) fn slot_time(
+    slot: sp_consensus_aura::Slot,
+    timestamp: sp_timestamp::Timestamp,
+) -> (sp_consensus_aura::inherents::InherentDataProvider, sp_timestamp::InherentDataProvider) {
+    (
+        sp_consensus_aura::inherents::InherentDataProvider::new(slot),
+        sp_timestamp::InherentDataProvider::new(timestamp),
+    )
+}
+
+pub(crate) fn authoring_data(
+    time: (sp_consensus_aura::inherents::InherentDataProvider, sp_timestamp::InherentDataProvider),
+    shield: stp_shield::ShieldKeystorePtr,
+) -> (
+    sp_consensus_aura::inherents::InherentDataProvider,
+    sp_timestamp::InherentDataProvider,
+    stc_shield::InherentDataProvider,
+) {
+    (time.0, time.1, stc_shield::InherentDataProvider::new(shield))
 }
 
 /// Whether `header` carries a BABE pre-runtime digest, as Subtensor's `is_babe_digest` selects.

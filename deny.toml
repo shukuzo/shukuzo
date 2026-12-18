@@ -123,6 +123,19 @@ version = "=1.84.1"
 expression = "GPL-3.0-only OR Apache-2.0"
 license-files = [{ path = "README.md", hash = 0xc8f788a6 }]
 
+# The shield crates ship under Subtensor's repository license.
+[[licenses.clarify]]
+name = "stc-shield"
+version = "=0.1.0"
+expression = "Apache-2.0"
+license-files = [{ path = "../../../../../LICENSE", hash = 0x1ff0b2a9 }]
+
+[[licenses.clarify]]
+name = "stp-shield"
+version = "=0.1.0"
+expression = "Apache-2.0"
+license-files = [{ path = "../../../../../LICENSE", hash = 0x1ff0b2a9 }]
+
 [bans]
 multiple-versions = "deny"
 # Allowed by the workspace: { crate = "...", reason = "..." } for a version

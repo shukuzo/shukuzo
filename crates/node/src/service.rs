@@ -67,6 +67,7 @@ pub use crate::rpc::{Listeners, reserve};
 use crate::service::consensus::{Consensus, Shutdown};
 use crate::service::proof::WarpProvider;
 
+mod authoring;
 pub mod consensus;
 pub(crate) mod engines;
 mod proof;
@@ -850,8 +851,9 @@ fn build_pool(
 /// `rpc` replacing `state_queryStorage` and `state_queryStorageAt`, and
 /// `substrate-frame-rpc-system` merged, as Subtensor's `create_full` merges it
 /// (`node/src/rpc.rs:143`), under `config.rpc`'s servers, limits and unsafe-method policy; then
-/// GRANDPA's voter without a keystore. The closing, warp, block-backfill and informant
-/// tasks end the store with their errors (`Store::end`). The store's pruning selects the SDK's JSON-RPC set.
+/// GRANDPA's voter, with the authority keystore when authoring. The closing, warp, block-backfill
+/// and informant tasks end the store with their errors (`Store::end`). The store's pruning
+/// selects the SDK's JSON-RPC set.
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own `sc_service::Error`, which Subtensor's `new_full` returns"
@@ -1049,6 +1051,45 @@ fn new_full(
             metrics_registry: registry.as_ref(),
             metrics,
         })?;
+    let keystore: sp_keystore::KeystorePtr = keystore_container.keystore();
+    let trigger = if config.role.is_authority() {
+        let authoring = authoring::Authoring {
+            config: &config,
+            client: &client,
+            store: &store,
+            pool: &transaction_pool,
+            consensus: &engines,
+            spawn: task_manager.spawn_handle(),
+        };
+        if config.offchain_worker.enabled {
+            let key = sp_core::crypto::KeyTypeId(*b"drnd");
+            if keystore.sr25519_public_keys(key).is_empty() {
+                let _ = keystore
+                    .sr25519_generate_new(key, None)
+                    .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+            }
+            let workers = sc_offchain::OffchainWorkers::new(sc_offchain::OffchainWorkerOptions {
+                runtime_api_provider: Arc::clone(&client),
+                keystore: Some(Arc::clone(&keystore)),
+                offchain_db: None::<sc_offchain::NoOffchainStorage>,
+                transaction_pool: Some(OffchainTransactionPoolFactory::new(Arc::clone(
+                    &transaction_pool,
+                ))),
+                network_provider: Arc::new(Arc::clone(&network)),
+                is_validator: true,
+                enable_http_requests: true,
+                custom_extensions: |_| Vec::new(),
+            })?;
+            essential.spawn_essential(
+                "offchain-workers-runner",
+                None,
+                workers.run(Arc::clone(&client), task_manager.spawn_handle()).boxed(),
+            );
+        }
+        Some(authoring.aura(Arc::clone(&sync_service), Arc::clone(&keystore))?)
+    } else {
+        None
+    };
     // reason: a warping store holds no history from genesis when it starts.
     if !warping {
         crate::history::provide(&store, &*network, &history)
@@ -1235,7 +1276,7 @@ fn new_full(
             client,
             backend: Arc::clone(&store),
             task_manager,
-            keystore: keystore_container.keystore(),
+            keystore: Arc::clone(&keystore),
             transaction_pool: Arc::clone(&transaction_pool),
             rpc_builder,
             network: Arc::clone(&network),
@@ -1255,7 +1296,7 @@ fn new_full(
             justification_generation_period: GRANDPA_JUSTIFICATION_PERIOD,
             name: Some(name),
             observer_enabled: false,
-            keystore: None,
+            keystore: role.is_authority().then(|| Arc::clone(&keystore)),
             local_role: role,
             telemetry: None,
             protocol_name,
@@ -1270,7 +1311,7 @@ fn new_full(
         telemetry: None,
         offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool),
     })?;
-    let shutdown = consensus::spawn_voter(essential, voter.boxed(), syncing);
+    let shutdown = consensus::spawn_voter(essential, trigger, voter.boxed(), syncing);
     // reason: a commit ending a file range waits for closing; the listener is registered
     // before closing probes, so neither an import nor a completed drain can lose its wake.
     spawn_closing(task_manager, store);

@@ -217,6 +217,7 @@ async fn voter_stop_drops_the_future_before_acknowledging() {
     let (syncing, mut stopping) = tokio::sync::watch::channel(());
     let stop = crate::service::consensus::spawn_voter(
         &manager.spawn_essential_handle(),
+        None,
         voter.boxed(),
         syncing,
     );
@@ -253,6 +254,7 @@ async fn voter_completion_acknowledges_a_concurrent_stop() {
     };
     let stop = crate::service::consensus::spawn_voter(
         &manager.spawn_essential_handle(),
+        None,
         voter.boxed(),
         tokio::sync::watch::Sender::new(()),
     );
@@ -314,6 +316,7 @@ async fn voter_owns_the_manager_when_the_stop_wait_is_dropped() {
     };
     let stop = crate::service::consensus::spawn_voter(
         &manager.spawn_essential_handle(),
+        None,
         voter.boxed(),
         tokio::sync::watch::Sender::new(()),
     );
@@ -343,6 +346,7 @@ async fn dropping_voter_stop_does_not_stop_the_voter() {
     };
     drop(crate::service::consensus::spawn_voter(
         &manager.spawn_essential_handle(),
+        None,
         voter.boxed(),
         tokio::sync::watch::Sender::new(()),
     ));

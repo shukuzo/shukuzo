@@ -420,6 +420,7 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
             let _entered = runtime.enter();
             crate::service::consensus::spawn_voter(
                 &manager.spawn_essential_handle(),
+                None,
                 voter.boxed(),
                 tokio::sync::watch::Sender::new(()),
             )
