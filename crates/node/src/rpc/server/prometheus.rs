@@ -71,7 +71,7 @@ impl Scrape {
     }
 }
 
-pub(crate) fn bind(address: &SocketAddr) -> io::Result<crate::listener::Socket> {
+pub(crate) fn bind(address: &SocketAddr) -> io::Result<std::net::TcpListener> {
     // reason: a non-optional listener either binds or returns its error.
     Ok(crate::listener::bind(
         "Prometheus",

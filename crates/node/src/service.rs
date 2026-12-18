@@ -1445,8 +1445,7 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
 /// returned future waits for the voter and then the sync engine to drop before cancelling the
 /// network. A failed start returns the manager with its error, so the failure is reported before
 /// its tasks end.
-/// JSON-RPC and Prometheus serve on `listeners`, reserved before the store opened (`reserve`) and
-/// listening once each server starts.
+/// `reserve` starts listening for JSON-RPC and Prometheus before the store opens.
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own `sc_service::Error`, which Subtensor's `new_full` returns"

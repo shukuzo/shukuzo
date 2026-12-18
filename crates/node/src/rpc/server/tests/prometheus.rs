@@ -150,8 +150,7 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
     )
     .unwrap()
     .release();
-    let (socket, registry, _) = listeners.prometheus.unwrap();
-    let listener = crate::listener::listen(socket, "Prometheus (--prometheus-port)").unwrap();
+    let (listener, registry) = listeners.prometheus.unwrap();
     let address = listener.local_addr().unwrap();
     let _ = tasks.spawn(async move {
         crate::rpc::server::prometheus::serve(

@@ -336,17 +336,19 @@ impl Bound {
     }
 }
 
-/// One JSON-RPC endpoint and the reserved socket bound at its address.
+/// One JSON-RPC endpoint and its listener.
 struct EndpointListener {
     endpoint: RpcEndpoint,
-    listener: listener::Socket,
+    listener: std::net::TcpListener,
     address: SocketAddr,
 }
 
 const _: () = assert!(
     size_of::<EndpointListener>()
-        == (size_of::<RpcEndpoint>() + size_of::<listener::Socket>() + size_of::<SocketAddr>())
-            .next_multiple_of(align_of::<EndpointListener>()),
+        == (size_of::<RpcEndpoint>()
+            + size_of::<std::net::TcpListener>()
+            + size_of::<SocketAddr>())
+        .next_multiple_of(align_of::<EndpointListener>()),
     "the endpoint, socket and address fill EndpointListener up to alignment padding"
 );
 
@@ -562,7 +564,6 @@ fn serve_endpoint(
     sockets: crate::sockets::Sockets,
 ) -> Result<(), BoxError> {
     let EndpointListener { endpoint, listener, address } = item;
-    let listener = listener::listen(listener, "JSON-RPC (--rpc-port)")?;
     let cors = match endpoint.cors {
         Some(origins) => Cors::Listed(
             origins.into_iter().map(http::HeaderValue::try_from).collect::<Result<Vec<_>, _>>()?,

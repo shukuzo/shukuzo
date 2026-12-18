@@ -340,6 +340,38 @@ pub(crate) async fn upgraded(socket: &mut TcpStream, received: &mut Vec<u8>) -> 
     .await
 }
 
+#[tokio::test]
+async fn a_request_queued_before_start_gets_its_answer() {
+    let bound = bind(&configuration(), NonZero::<usize>::MIN).unwrap();
+    let address = bound.endpoints[0].address;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    let request = wire::post(&wire::call(&json!(1), "echo", &json!([])));
+    written(&mut client, &wire::hosted(&request, &address)).await;
+
+    let mut module = RpcModule::new(());
+    let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
+    let _server = start(
+        &Weak::new(),
+        bound,
+        None,
+        &tokio::runtime::Handle::current(),
+        module,
+        Vec::new(),
+        None,
+        Arc::new(Semaphore::new(1)),
+        sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    let _ =
+        wait::completed("the queued RPC completes", client.read_to_end(&mut bytes)).await.unwrap();
+    let answer = wire::parse(&bytes, wire::Connection::Closed);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&answer.responses[0].body).unwrap(),
+        json!({"jsonrpc": "2.0", "id": 1, "result": "ok"})
+    );
+}
+
 /// A socket holds one of `--rpc-max-connections` from accept: with two incomplete connections,
 /// a third is closed at once, unread. One that sends nothing, or a head whose body it withholds,
 /// closes at the first-request deadline and
@@ -358,7 +390,6 @@ async fn sockets_hold_the_connection_limit_from_accept() {
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
         let bound = bind(&config, NonZero::<usize>::MIN).unwrap();
         let address = bound.endpoints[0].address;
-        // reason: the listener accepts while its methods are held, and listens only once started.
         let served = start(
             &Weak::new(),
             bound,

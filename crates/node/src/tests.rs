@@ -95,8 +95,8 @@ pub(crate) fn store_mode(directory: &std::path::Path, mode: u32) {
 
 /// The IPv4 and IPv6 wildcard listeners `--rpc-external` and `--flight-external` bind hold one
 /// port together, also on a dual-stack Linux host.
-#[tokio::test]
-async fn wildcard_listeners_share_their_port() {
+#[test]
+fn wildcard_listeners_share_their_port() {
     let ipv4 = crate::listener::bind(
         "IPv4",
         "--port",
@@ -107,9 +107,7 @@ async fn wildcard_listeners_share_their_port() {
     .unwrap();
     let mut ipv6: core::net::SocketAddr = "[::]:0".parse().unwrap();
     ipv6.set_port(ipv4.local_addr().unwrap().port());
-    let ipv6 = crate::listener::bind("IPv6", "--port", &ipv6, crate::listener::Presence::Required)
+    let _ipv6 = crate::listener::bind("IPv6", "--port", &ipv6, crate::listener::Presence::Required)
         .unwrap()
         .unwrap();
-    let _ipv4 = crate::listener::listen(ipv4, "IPv4").unwrap();
-    let _ipv6 = crate::listener::listen(ipv6, "IPv6").unwrap();
 }

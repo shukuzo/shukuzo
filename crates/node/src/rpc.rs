@@ -240,13 +240,10 @@ impl From<Box<Error>> for RpcError {
     }
 }
 
-/// The service command's reserved sockets, bound before its store opens and listening only once
-/// each server starts.
+/// JSON-RPC and Prometheus queue connections while the store opens.
 ///
-/// A busy required address stops the command before the long open. Connections arriving during
-/// the open are refused at once. litep2p binds the P2P listen
-/// addresses itself as the network is built (`sc-network` `litep2p/mod.rs:281-338`), so their
-/// sockets are held only until then ([`Listeners::release`]).
+/// P2P sockets stay bound without listening until [`Listeners::release`], when litep2p binds
+/// the addresses itself (`sc-network` `litep2p/mod.rs:281-338`).
 pub struct Listeners {
     serving: Serving,
     p2p: Option<Vec<crate::listener::Socket>>,
@@ -256,8 +253,7 @@ pub struct Listeners {
 pub(crate) struct Serving {
     rpc: server::Bound,
     warp_sync_checkpoint_rpc: bool,
-    prometheus:
-        Option<(crate::listener::Socket, substrate_prometheus_endpoint::Registry, Option<u16>)>,
+    prometheus: Option<(std::net::TcpListener, substrate_prometheus_endpoint::Registry)>,
     clock: fn() -> Instant,
     filter_seed: [u64; 2],
 }
@@ -287,8 +283,7 @@ impl Listeners {
     }
 }
 
-/// Reserves the JSON-RPC endpoints, the Prometheus endpoint and the P2P listen addresses `config`
-/// states before the store opens, without listening.
+/// Starts listening for JSON-RPC and Prometheus and reserves the P2P addresses before the store opens.
 pub fn reserve(
     config: &sc_service::Configuration,
     run: &crate::cli::Run,
@@ -297,11 +292,10 @@ pub fn reserve(
     cpus: NonZero<usize>,
 ) -> Result<Listeners, BoxError> {
     let rpc = server::bind(&config.rpc, cpus)?;
-    let prometheus_port = run.ports.prometheus;
     let prometheus = match &config.prometheus_config {
         Some(PrometheusConfig { port, registry }) => {
-            crate::listener::available(server::prometheus::bind(port), prometheus_port)?
-                .map(|socket| (socket, registry.clone(), prometheus_port))
+            crate::listener::available(server::prometheus::bind(port), run.ports.prometheus)?
+                .map(|listener| (listener, registry.clone()))
         }
         None => None,
     };
@@ -330,7 +324,7 @@ fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<crate::listener::Socket>>
         } else {
             crate::listener::Presence::Optional
         };
-        bound.extend(crate::listener::bind("P2P", "--port", &address, presence)?);
+        bound.extend(crate::listener::p2p(&address, presence)?);
     }
     Ok(bound)
 }
@@ -382,13 +376,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     );
     let hasher = *backend.hasher();
     let serving = Arc::new(tokio::sync::Semaphore::new(listeners.rpc.width().get()));
-    if let Some((socket, registry, requested)) = listeners.prometheus
-        && let Some(listener) = crate::listener::available(
-            crate::listener::listen(socket, "Prometheus (--prometheus-port)"),
-            requested,
-        )
-        .map_err(application)?
-    {
+    if let Some((listener, registry)) = listeners.prometheus {
         crate::informant::metrics::register(
             &registry,
             status.clone(),

@@ -1,8 +1,8 @@
 # Shukuzo
 
-Shukuzo is a Bittensor node that keeps finalized history. It follows Finney through the SDK's sync, checks each state it builds against the root in the block header, stores flat state and immutable history files, and serves the SDK's JSON-RPC, SQL and Flight SQL.
+Shukuzo is a full Bittensor node. Without authority keys it follows the chain. With the chain's authority keys it authors blocks. It checks each state against the block header and serves JSON-RPC, SQL and Flight SQL from one store.
 
-The specification is [SHUKUZO.md](SHUKUZO.md). [Operating a node](docs/OPERATING.md) covers service setup, paths, backups and metrics. See [JSON-RPC](docs/OPERATING.md#json-rpc) for the served interface and [options](docs/OPERATING.md#options) for every option the node takes.
+The specification is [SHUKUZO.md](SHUKUZO.md). [Operating a node](docs/OPERATING.md) covers service setup, paths, backups and metrics. See [JSON-RPC](docs/OPERATING.md#json-rpc) for the served interface and [options](docs/OPERATING.md#options) for every option the node takes. [Run a local chain](docs/OPERATING.md#run-a-local-chain).
 
 This project follows PlainStyle. See the [Apache-2.0 licence](LICENSE).
 
@@ -58,9 +58,9 @@ The image is the release binary on distroless `cc`, run as user 65532 with its s
 
 ## Chain spec
 
-Every command follows Finney unless `--chain PATH` names another chain's raw chain spec file; `--chain finney` names Finney too. Finney's raw spec is built into the binary: it is `vectors/chain/finney/source.json.zst` decompressed, Subtensor's `chainspecs/raw_spec_finney.json` at commit `14cde6410fe8ec81a940e290c56f94a632a0988d` of `https://github.com/RaoFoundation/subtensor`, 12,144,055 bytes with SHA-256 `f280b687a838ad73bf4e825a03f2807ee4363c3d13a5cb55a1f7f5c876b7f105`, as `provenance.json` beside it records.
+`--chain` takes `finney` (default), `dev`, `local` or a chain spec file. The file can supply raw storage or a `runtimeGenesis` config or patch. Finney's raw spec is built into the binary: it is `vectors/chain/finney/source.json.zst` decompressed, Subtensor's `chainspecs/raw_spec_finney.json` at commit `14cde6410fe8ec81a940e290c56f94a632a0988d` of `https://github.com/RaoFoundation/subtensor`, 12,144,055 bytes with SHA-256 `f280b687a838ad73bf4e825a03f2807ee4363c3d13a5cb55a1f7f5c876b7f105`, as `provenance.json` beside it records.
 
-A plain (non-raw) spec is refused. The store refuses changes to its genesis, code substitutes and hard forks already used through its finalized head. Future hard forks can change. A changed trusted checkpoint at or below that head must agree with the stored canonical chain.
+The store refuses changes to its genesis, code substitutes and hard forks already used through its finalized head. Future hard forks can change. A changed trusted checkpoint at or below that head must agree with the stored canonical chain.
 
 ## Where data goes
 
@@ -74,7 +74,7 @@ shukuzo
 
 The executor has 64 call slots and caches up to 16 runtimes, filled on demand (a node at the head holds one or two; each further runtime adds about 30 MiB resident, 1.1 GiB at 16 against 0.7 GiB idle). Bound the cores with the process's CPU affinity, such as systemd's `CPUAffinity`.
 
-Options of other Substrate nodes are accepted. Those that change nothing on Shukuzo are named once at start, so they can be removed; [options](docs/OPERATING.md#options) lists what Shukuzo does for each.
+See [options](docs/OPERATING.md#options) for the flags Shukuzo uses, ignores or refuses.
 
 To retain and serve every Finney state and body, follow [Serve Finney history from genesis](docs/OPERATING.md#serve-finney-history-from-genesis).
 
@@ -107,7 +107,7 @@ Logs go to standard error and command results to standard output. This example s
 2026-11-13T03:22:23.630402Z  INFO shukuzo::sync: Sync mode="warp"
 2026-11-13T03:22:23.751846Z  INFO shukuzo::status: Status phase="warp" step="waiting for peers" peers=0
 2026-11-13T03:22:23.920231Z  INFO shukuzo::network: P2P addresses="/ip6/::/tcp/30333/ws,/ip4/0.0.0.0/tcp/30333/ws" peer_id="12D3KooW…"
-2026-11-13T03:22:23.920518Z  INFO shukuzo::serve: RPC addresses="127.0.0.1:9944,[::1]:9944"
+2026-11-13T03:22:23.920518Z  INFO shukuzo::serve: Running JSON-RPC server: addr=127.0.0.1:9944,[::1]:9944 addresses="127.0.0.1:9944,[::1]:9944"
 2026-11-13T03:22:23.920740Z  INFO shukuzo::serve: Flight SQL addresses="127.0.0.1:8815,[::1]:8815"
 2026-11-13T03:22:23.920802Z  INFO shukuzo::serve: Prometheus addresses="127.0.0.1:9615"
 ```
@@ -118,7 +118,7 @@ The `P2P` line lists configured addresses. The node reports the Flight SQL addre
 
 When a restarted store holds finalized state, the node reports `mode="full"`. A warp start interrupted before importing finalized state resumes in warp mode. On reopen `Data.bytes` counts the apparent length of `store.redb` and the sizes of distinct referenced immutable files. See [disk use](docs/OPERATING.md#disk-use) for allocated space.
 
-Each line is a UTC time, the level, the target, the event word and its fields as `name=value`. Colour is on when standard error is a terminal and `NO_COLOR` is unset or empty. `--log TARGET=LEVEL` and `RUST_LOG` filter as on the SDK's node: by default Shukuzo's events are shown with the SDK's warnings and errors, and `--log sync=info` restores an SDK target's information. The events and their fields are listed in [SHUKUZO section 10.1](SHUKUZO.md#101-operator-output).
+Each line is a UTC time, the level, the target, a message and any fields as `name=value`. Colour is on when standard error is a terminal and `NO_COLOR` is unset or empty. `--log TARGET=LEVEL` and `RUST_LOG` filter as on the SDK's node: by default Shukuzo's events are shown with the SDK's warnings and errors, and `--log sync=info` restores an SDK target's information. The events and their fields are listed in [SHUKUZO section 10.1](SHUKUZO.md#101-operator-output).
 
 Stop the node with SIGINT (Ctrl-C) or SIGTERM. It prints `Stopping`, waits at most 60 seconds for its tasks, closes the store and prints `Stopped` with the block the store closed at. Store closure has no time bound. A second signal skips the remaining ordinary task and runtime-join waits. The node still waits for the voter acknowledgement until the shutdown deadline and for the store to close, then exits with status 130.
 

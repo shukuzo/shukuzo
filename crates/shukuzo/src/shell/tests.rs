@@ -26,7 +26,7 @@ fn published_guides_have_parsed_commands_and_sql() {
         ("README.md", include_str!("../../../../README.md"), (9, 0)),
         ("docs/CRATES.md", include_str!("../../../../docs/CRATES.md"), (10, 0)),
         ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (12, 28)),
-        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (33, 2)),
+        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (34, 2)),
     ];
     for (path, source, expected) in guides {
         let parts = source.split("```").collect::<Vec<_>>();

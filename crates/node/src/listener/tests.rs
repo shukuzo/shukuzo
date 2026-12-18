@@ -3,7 +3,7 @@ use core::time::Duration;
 use std::io;
 
 use futures::FutureExt as _;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 use crate::listener::{self, Presence};
 
@@ -60,40 +60,24 @@ async fn listener_errors_wait_before_retrying() {
 }
 
 #[tokio::test]
-async fn reserved_socket_refuses_connections_until_listen() {
+async fn a_reserved_p2p_socket_refuses_connections() {
     let socket =
-        listener::bind("test", "--port", &"127.0.0.1:0".parse().unwrap(), Presence::Required)
-            .unwrap()
-            .unwrap();
-    let address = socket.local_addr().unwrap();
+        listener::p2p(&"127.0.0.1:0".parse().unwrap(), Presence::Required).unwrap().unwrap();
+    let address =
+        core::net::SocketAddr::try_from(rustix::net::getsockname(&socket.0).unwrap()).unwrap();
     let refused = TcpStream::connect(address).await.unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
-
-    let listener = TcpListener::from_std(listener::listen(socket, "test").unwrap()).unwrap();
-    let client = TcpStream::connect(address).await.unwrap();
-    let (accepted, peer) = listener::accept(&listener).await;
-    assert_eq!(peer, client.local_addr().unwrap());
-    assert_eq!(accepted.local_addr().unwrap(), address);
 }
 
-/// Linux allows two `SO_REUSEADDR` binds until the first listener starts.
-#[cfg(target_os = "linux")]
 #[test]
-fn an_occupied_port_at_listen_disables_only_a_default() {
-    let bind = |address| {
-        listener::bind("Flight SQL", "--flight-port", &address, Presence::Required)
-            .unwrap()
-            .unwrap()
-    };
-    let first = bind("127.0.0.1:0".parse().unwrap());
+fn an_occupied_port_disables_only_a_default() {
+    let bind =
+        |address| listener::bind("Flight SQL", "--flight-port", &address, Presence::Required);
+    let first = bind("127.0.0.1:0".parse().unwrap()).unwrap().unwrap();
     let address = first.local_addr().unwrap();
-    let default = bind(address);
-    let requested = bind(address);
-    let listen = |socket| listener::listen(socket, "Flight SQL (--flight-port)");
-    let _listening = listen(first).unwrap();
     let log = crate::cli::logging::tests::capture(|| {
-        assert!(listener::available(listen(default), None).unwrap().is_none());
-        let error = listener::available(listen(requested), Some(address.port())).unwrap_err();
+        assert!(listener::available(bind(address), None).unwrap().is_none());
+        let error = listener::available(bind(address), Some(address.port())).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     });
     assert_eq!(log.lines().count(), 1, "{log}");

@@ -15,20 +15,9 @@ use tokio::net::{TcpListener, TcpStream};
 /// exhaustion, as axum's server waits.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
-/// A TCP socket reserved at its address, not yet listening.
+/// A P2P socket held without listening until litep2p takes over.
 #[derive(Debug)]
-pub struct Socket(OwnedFd);
-
-impl Socket {
-    /// The address the socket bound, with a port of 0 resolved.
-    ///
-    /// # Errors
-    ///
-    /// Returns the OS error if the bound address cannot be read.
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(SocketAddr::try_from(rustix::net::getsockname(&self.0)?)?)
-    }
-}
+pub(crate) struct Socket(OwnedFd);
 
 /// Whether a listener may be left out when the host has no interface for its address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +28,8 @@ pub enum Presence {
     Required,
 }
 
-/// Reserves the `name` socket at `address`, which `flag` sets, bound as mio's `TcpListener::bind`
-/// binds one, without listening.
+/// Binds and listens at `address`, ready for `TcpListener::from_std`. The kernel bounds the
+/// accept queue (`net.core.somaxconn` on Linux).
 ///
 /// An IPv6 socket is bound to IPv6 alone: a dual-stack `[::]` holds its port on IPv4 too, so
 /// beside `0.0.0.0` at the same port its bind fails on Linux. An `Optional` address the host has no
@@ -56,8 +45,30 @@ pub fn bind(
     flag: &str,
     address: &SocketAddr,
     presence: Presence,
-) -> io::Result<Option<Socket>> {
-    match reserve(address) {
+) -> io::Result<Option<std::net::TcpListener>> {
+    bound(name, flag, address, presence, server(address))
+}
+
+fn server(address: &SocketAddr) -> io::Result<std::net::TcpListener> {
+    let Socket(socket) = reserve(address)?;
+    rustix::net::listen(&socket, i32::MAX)?;
+    let listener = std::net::TcpListener::from(socket);
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+pub(crate) fn p2p(address: &SocketAddr, presence: Presence) -> io::Result<Option<Socket>> {
+    bound("P2P", "--port", address, presence, reserve(address))
+}
+
+fn bound<T>(
+    name: &str,
+    flag: &str,
+    address: &SocketAddr,
+    presence: Presence,
+    result: io::Result<T>,
+) -> io::Result<Option<T>> {
+    match result {
         Ok(socket) => Ok(Some(socket)),
         Err(error)
             if presence == Presence::Optional
@@ -86,33 +97,6 @@ pub fn available<T>(result: io::Result<T>, requested: Option<u16>) -> io::Result
         }
         Err(error) => Err(error),
     }
-}
-
-/// Starts listening on a reserved socket, returning a non-blocking standard listener ready to
-/// register with a Tokio runtime (`TcpListener::from_std`).
-///
-/// The kernel bounds the accept queue (`net.core.somaxconn` on Linux).
-///
-/// # Errors
-///
-/// Returns the OS error if listening fails.
-pub fn listen(socket: Socket, service: &str) -> io::Result<std::net::TcpListener> {
-    if let Err(error) = rustix::net::listen(&socket.0, i32::MAX) {
-        let error = io::Error::from_raw_os_error(error.raw_os_error());
-        return match socket.local_addr() {
-            Ok(address) => {
-                // plainstyle-allow(io-error-constructor): returning the raw OS error would drop the bound address
-                Err(io::Error::new(
-                    error.kind(),
-                    format!("listen for {service} at {address}: {error}"),
-                ))
-            }
-            Err(_) => Err(error),
-        };
-    }
-    let listener = std::net::TcpListener::from(socket.0);
-    listener.set_nonblocking(true)?;
-    Ok(listener)
 }
 
 fn reserve(address: &SocketAddr) -> io::Result<Socket> {

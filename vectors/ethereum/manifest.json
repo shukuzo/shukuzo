@@ -1136,12 +1136,12 @@
       "served": true,
       "parameters": [],
       "result": "Bool",
-      "answer": "Return false because this node does not author blocks.",
+      "answer": "Return false.",
       "selectors": "none",
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "Always false: the node has no mining or authoring role."
+      "intended_differences": "Aura block production does not use Ethereum proof of work."
     },
     {
       "method": "eth_hashrate",
@@ -1153,7 +1153,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Preserve the defined non-authoring compatibility answer because it requires no historical source."
+      "intended_differences": "None. The result is independent of chain history."
     },
     {
       "method": "eth_getWork",
@@ -1188,7 +1188,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Preserve the defined non-authoring compatibility answer because it requires no historical source."
+      "intended_differences": "None. The result is independent of chain history."
     },
     {
       "method": "eth_submitWork",
@@ -1216,7 +1216,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Preserve the defined non-authoring compatibility answer because it requires no historical source."
+      "intended_differences": "None. The result is independent of chain history."
     },
     {
       "method": "eth_sendTransaction",

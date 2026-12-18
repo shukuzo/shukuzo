@@ -645,9 +645,8 @@ fn reserve(
     config: &mut Configuration,
     run: &cli::Run,
     startup: &Startup,
-) -> Result<(service::Listeners, Option<Vec<listener::Socket>>), CommandError> {
-    // reason: an address in use fails before the long open; each socket listens only once its
-    // server starts, so connections during the open are refused at once.
+) -> Result<(service::Listeners, Option<Vec<std::net::TcpListener>>), CommandError> {
+    // reason: fail on busy addresses before the long open and queue clients until the servers start.
     let flight = listener::available(
         bind("Flight SQL", "--flight-port", run.rpc, run.ports.flight.unwrap_or(cli::FLIGHT_PORT)),
         run.ports.flight,
@@ -720,10 +719,8 @@ async fn serve(
     let prepared = prepared?;
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
-    let flight = if let Some(sockets) = flight
-        && let Some(listening) = listener::available(listen_flight(sockets), run.ports.flight)?
-    {
-        Some((listening, flight_head(&configured, &store, &partial)?))
+    let flight = if let Some(sockets) = flight {
+        Some((sockets, flight_head(&configured, &store, &partial)?))
     } else {
         None
     };
@@ -926,7 +923,7 @@ fn bind(
     flag: &str,
     interfaces: Interfaces,
     port: u16,
-) -> io::Result<Vec<listener::Socket>> {
+) -> io::Result<Vec<std::net::TcpListener>> {
     let (ipv4, ipv6) = cli::address(interfaces);
     Ok([
         listener::bind(name, flag, &SocketAddr::from((ipv4, port)), Presence::Required)?,
@@ -935,13 +932,6 @@ fn bind(
     .into_iter()
     .flatten()
     .collect())
-}
-
-fn listen_flight(sockets: Vec<listener::Socket>) -> io::Result<Vec<std::net::TcpListener>> {
-    sockets
-        .into_iter()
-        .map(|socket| listener::listen(socket, "Flight SQL (--flight-port)"))
-        .collect()
 }
 
 /// The addresses `sockets` bound, comma-separated as sc-rpc-server logs its own.
