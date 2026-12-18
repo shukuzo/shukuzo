@@ -23,6 +23,7 @@ use sp_consensus_babe::{BabeApi, BabeConfiguration};
 use sp_core::H256;
 use sp_runtime::DigestItem;
 use sp_runtime::traits::Header as _;
+use sp_state_machine::Backend as _;
 
 use crate::service::consensus::ConsensusMode;
 use crate::service::{Client, Import, TransactionPool};
@@ -413,6 +414,15 @@ pub(crate) fn inherent_data(
     }
     let timestamp = sp_timestamp::Timestamp::current();
     Ok(slot_time(sp_consensus_aura::Slot::from_timestamp(timestamp, duration), timestamp))
+}
+
+/// `Timestamp.Now` uses `ValueQuery`, with zero before the first timestamp inherent.
+pub(crate) fn timestamp(
+    state: &shukuzo_store::BlockTrie,
+) -> Result<u64, shukuzo_store::StoreError> {
+    let key = [sp_core::hashing::twox_128(b"Timestamp"), sp_core::hashing::twox_128(b"Now")];
+    let Some(bytes) = state.storage(key.as_flattened())? else { return Ok(0) };
+    Ok(u64::decode_all(&mut bytes.as_slice())?)
 }
 
 pub(crate) fn slot_time(

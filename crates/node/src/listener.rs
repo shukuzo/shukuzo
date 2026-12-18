@@ -57,8 +57,12 @@ fn server(address: &SocketAddr) -> io::Result<std::net::TcpListener> {
     Ok(listener)
 }
 
-pub(crate) fn p2p(address: &SocketAddr, presence: Presence) -> io::Result<Option<Socket>> {
-    bound("P2P", "--port", address, presence, reserve(address))
+pub(crate) fn p2p(
+    flag: &str,
+    address: &SocketAddr,
+    presence: Presence,
+) -> io::Result<Option<Socket>> {
+    bound("P2P", flag, address, presence, reserve(address))
 }
 
 fn bound<T>(

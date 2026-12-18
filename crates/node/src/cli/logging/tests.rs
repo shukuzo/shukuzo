@@ -209,6 +209,26 @@ fn events_escape_controls_in_the_gutter_and_message() {
 }
 
 #[test]
+fn bridged_records_cannot_imitate_progress() {
+    let written = capture(|| {
+        for target in ["shukuzo::import", "runtime\n\x1b[31m"] {
+            tracing_log::format_trace(
+                &log::Record::builder()
+                    .target(target)
+                    .level(log::Level::Info)
+                    .args(format_args!("Imported #12"))
+                    .build(),
+            )
+            .unwrap();
+        }
+    });
+    assert_eq!(
+        written,
+        "       Info shukuzo::import: Imported #12\n       Info runtime\\n\\u{1b}[31m: Imported #12\n"
+    );
+}
+
+#[test]
 fn operator_messages_use_the_documented_vocabulary() {
     let error = std::io::Error::other("setrlimit refused");
     let written = capture(|| {

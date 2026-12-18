@@ -271,15 +271,16 @@ fn the_protected_node_authors_with_alice() {
     let Command::Run(run) = parsed.command else { panic!("service command") };
     assert_eq!(run.chain, Chain::Dev);
     assert_eq!(run.dev_key, Some("Alice"));
-    assert!(run.role.is_authority());
+    assert!(run.role().is_authority());
     assert_eq!(run.sealing, Some((cli::Sealing::Manual, String::from("Manual"))));
     assert!(!run.mdns);
 }
 
-/// The SDK's options at its pinned revision, as `vectors/sdk/run.txt` records them.
-fn sdk_options() -> Vec<(&'static str, Takes)> {
+/// RunCmd and the extra options at Subtensor c105acbef, node/src/{cli,ethereum}.rs.
+fn node_options() -> Vec<(&'static str, Takes)> {
     include_str!("../../../../vectors/sdk/run.txt")
         .lines()
+        .chain(include_str!("../../../../vectors/sdk/subtensor.txt").lines())
         .map(|line| {
             let (name, takes) = line.split_once(' ').unwrap();
             let takes = match takes {
@@ -317,16 +318,14 @@ fn read_sample(name: &str) -> &'static [&'static str] {
     }
 }
 
-/// Every option the node decides is one of the SDK's, taking the values the SDK's takes, and every
-/// other SDK option is one the node reads with the exact arity `vectors/sdk/run.txt` states: no
-/// SDK option is unknown, and no other name is accepted.
+/// Every pinned option is read or decided with its original arity.
 #[test]
-fn every_sdk_option_is_decided_or_read() {
-    let sdk = sdk_options();
+fn every_node_option_is_decided_or_read() {
+    let options = node_options();
     for &Decided { name, takes, refusal: _ } in cli::options::DECIDED {
-        assert!(sdk.contains(&(name, takes)), "--{name} {takes:?}");
+        assert!(options.contains(&(name, takes)), "--{name} {takes:?}");
     }
-    for (name, takes) in &sdk {
+    for (name, takes) in &options {
         if cli::options::DECIDED.iter().any(|decided| decided.name == *name) {
             continue;
         }

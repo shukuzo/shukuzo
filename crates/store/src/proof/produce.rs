@@ -394,7 +394,7 @@ fn path(
     let forks = store.chain().extension().hard_forks();
     // reason: the verifier's fold adopts a configured hard fork's block by its hash across a gap,
     // so the path runs from the latest one at or below the first block the proof names, and
-    // below the first from it; `Request::try_new` refused an empty hard-fork list.
+    // below the first from it; `Request::try_from_input` refused an empty hard-fork list.
     let from = forks
         .get(forks.partition_point(|fork| fork.block.1 <= *blocks.start()).max(1) - 1)
         .expect("Chain::new refused an empty hard-fork list")

@@ -60,15 +60,22 @@ const fn refused(name: &'static str, takes: Takes, answer: &'static str) -> Deci
 ///
 /// A name without a refusal is accepted with its values, which are never read, and named once at
 /// start. The guide's option reference states what the node does for each. The names are the
-/// SDK's own at its pinned revision (`vectors/sdk/run.txt`), so a misspelled option stays an
-/// unknown option.
+/// pinned SDK's and Subtensor's own, recorded in `vectors/sdk/`.
 pub const DECIDED: &[Decided] = &[
     accepted("database", Takes::Value),
     accepted("db", Takes::Value),
     accepted("db-cache", Takes::Value),
     accepted("detailed-log-output", Takes::Flag),
+    refused(
+        "enable-dev-signer",
+        Takes::Flag,
+        "Sign transactions locally and submit them with eth_sendRawTransaction",
+    ),
     accepted("enable-log-reloading", Takes::Flag),
     accepted("enable-offchain-indexing", Takes::Value),
+    accepted("eth-log-block-cache", Takes::Value),
+    accepted("eth-statuses-cache", Takes::Value),
+    accepted("execute-gas-limit-multiplier", Takes::Value),
     accepted("execution", Takes::Value),
     accepted("execution-block-construction", Takes::Value),
     accepted("execution-import-block", Takes::Value),
@@ -80,16 +87,24 @@ pub const DECIDED: &[Decided] = &[
         Takes::Values,
         "Shukuzo serves JSON-RPC at --rpc-port, on every interface with --rpc-external; use those",
     ),
+    accepted("fee-history-limit", Takes::Value),
+    accepted("frontier-backend-type", Takes::Value),
+    accepted("frontier-sql-backend-cache-size", Takes::Value),
+    accepted("frontier-sql-backend-num-ops-timeout", Takes::Value),
+    accepted("frontier-sql-backend-pool-size", Takes::Value),
+    accepted("frontier-sql-backend-thread-count", Takes::Value),
+    accepted("history-backfill", Takes::Value),
     accepted("in-peers", Takes::Value),
     accepted("in-peers-light", Takes::Value),
+    accepted("initial-consensus", Takes::Value),
     accepted("ipfs-server", Takes::Flag),
     accepted("kademlia-disjoint-query-paths", Takes::Flag),
     accepted("kademlia-replication-factor", Takes::Value),
     accepted("max-blocks-per-request", Takes::Value),
     accepted("max-parallel-downloads", Takes::Value),
+    accepted("max-past-logs", Takes::Value),
     accepted("max-runtime-instances", Takes::Value),
     accepted("network-backend", Takes::Value),
-    accepted("no-grandpa", Takes::Flag),
     accepted("no-telemetry", Takes::Flag),
     accepted("node-key-type", Takes::Value),
     accepted("out-peers", Takes::Value),
@@ -135,7 +150,7 @@ Usage: shukuzo [OPTIONS]
 Commands:
   build-spec   Print the chain specification
   key          Insert an authority key or generate a peer key
-  purge-chain  Remove a stopped chain database
+  purge-chain  Remove a stopped chain's store and history
   query        Run SQL against the running node; without SQL, read it at a prompt
   prove        Write a state proof from a stopped store
   verify       Verify a state proof
@@ -149,14 +164,17 @@ Options:
                                   for shukuzo]
       --dev                       Use dev, Alice, forced authoring and a temporary base by default
       --validator                 Run as an authority
+      --no-grandpa                Follow finality without voting
       --alice --bob --charlie --dave --eve --ferdie --one --two
                                   Select one development authority
       --force-authoring           Author while offline
-      --sealing <MODE>            manual, instant or a positive interval in milliseconds
+      --sealing <MODE>            Run as an authority and seal manually (manual), on pool
+                                  imports (instant) or at a positive interval in milliseconds
       --name <NAME>               The node name
       --discover-local            Discover non-global addresses
       --no-mdns                   Disable multicast DNS
       --offchain-worker <MODE>    always, never or when-authority [default: when-authority]
+                                  Workers run only on authorities.
       --tmp                       A temporary data directory, removed when the node stops
       --state-pruning <MODE>      archive-canonical, or the last N finalized states [new store: 256;
                                   an existing store keeps its own]
@@ -169,7 +187,7 @@ Options:
       --enable-warp-sync-checkpoint-rpc
                                   Export GRANDPA recovery checkpoints over JSON-RPC
       --rpc-cors <ORIGINS>        Allowed browser origins, comma-separated, or all [default:
-                                  localhost origins locally, any with --rpc-external]
+                                  localhost origins locally, any with --dev or --rpc-external]
       --rpc-rate-limit <COUNT>    JSON-RPC calls per minute per connection
       --rpc-rate-limit-whitelisted-ips <CIDR>...
                                   CIDR ranges exempt from the JSON-RPC rate limit
@@ -203,14 +221,32 @@ Options:
 
 Every other Substrate node option is accepted and named once at start, or refused with what to do.";
 
-const BUILD: &str =
-    "Usage: shukuzo build-spec [--chain <CHAIN>] [--dev] [--raw] [--disable-default-bootnode]
-                         [--base-path <PATH>] [--node-key <KEY> | --node-key-file <FILE>]";
-const KEY: &str = "Usage: shukuzo key insert --scheme <Sr25519|Ed25519|Ecdsa> --suri <URI> --key-type <TYPE>
-                   [--keystore-path <PATH>] [--password <PASSWORD> | --password-filename <FILE>]
-                   [--chain <CHAIN>] [--base-path <PATH>]
-       shukuzo key generate-node-key [--chain <CHAIN>] [--base-path <PATH> | --default-base-path | --file <FILE>] [--bin]";
-const PURGE: &str = "Usage: shukuzo purge-chain [-y] [--chain <CHAIN>] [--base-path <PATH>]";
+const BUILD: &str = "\
+Print the chain specification.
+
+Usage: shukuzo build-spec [--chain <CHAIN>] [--dev] [-d, --base-path <PATH>] [--raw]
+                          [--disable-default-bootnode] [--node-key <KEY> | --node-key-file <FILE>]
+                          [-l, --log <DIRECTIVES>...] [--disable-log-color] [-h, --help] [-V, --version]";
+
+const KEY: &str = "\
+Insert an authority key or generate a peer key.
+
+Usage: shukuzo key insert --scheme <Sr25519|Ed25519|Ecdsa> --suri <URI> --key-type <TYPE>
+                          [--keystore-path <PATH>] [--password <PASSWORD> | --password-filename <FILE>]
+                          [-d, --base-path <PATH>] [OPTIONS]
+       shukuzo key generate-node-key [-d, --base-path <PATH> | --default-base-path | --file <FILE>]
+                                     [--bin] [OPTIONS]
+
+Options: [--chain <CHAIN>] [--dev]
+         [-l, --log <DIRECTIVES>...] [--disable-log-color] [-h, --help] [-V, --version]
+
+Without a base path or file, generate-node-key writes the key to standard output.";
+
+const PURGE: &str = "\
+Remove a stopped chain's store and history. Use -y to skip confirmation.
+
+Usage: shukuzo purge-chain [-y] [--chain <CHAIN>] [--dev] [-d, --base-path <PATH>]
+                           [-l, --log <DIRECTIVES>...] [--disable-log-color] [-h, --help] [-V, --version]";
 
 const QUERY: &str = "\
 Run SQL against the running node; without SQL, read it at a prompt.
@@ -712,6 +748,7 @@ struct Root {
     given: bool,
     dev: Option<()>,
     validator: Option<()>,
+    no_grandpa: Option<()>,
     key: Option<&'static str>,
     force: Option<()>,
     sealing: Option<(Sealing, String)>,
@@ -776,11 +813,13 @@ impl Root {
             Token::Short { letter: _, value: _ } | Token::Positional(_) => return Ok(false),
         };
         match name {
-            "dev" | "validator" | "force-authoring" | "discover-local" | "no-mdns" => {
+            "dev" | "validator" | "no-grandpa" | "force-authoring" | "discover-local"
+            | "no-mdns" => {
                 reader.flag(&option, inline)?;
                 let slot = match name {
                     "dev" => &mut self.dev,
                     "validator" => &mut self.validator,
+                    "no-grandpa" => &mut self.no_grandpa,
                     "force-authoring" => &mut self.force,
                     "discover-local" => &mut self.discover,
                     _ => &mut self.no_mdns,
@@ -1065,12 +1104,9 @@ impl Root {
             keystore: Keystore { path: self.keystore_path, password },
             sync: self.sync,
             private_ip,
-            role: if self.validator.is_some() || dev_key.is_some() {
-                sc_service::Role::Authority
-            } else {
-                sc_service::Role::Full
-            },
+            validator: self.validator,
             dev_key,
+            no_grandpa: self.no_grandpa,
             force_authoring: dev || self.force.is_some(),
             sealing: self.sealing,
             name: self.name,

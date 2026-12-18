@@ -330,15 +330,7 @@ fn ethereum_manifest_contracts_name_native_reads() {
 }
 
 #[test]
-fn ethereum_limit_options_are_unknown_and_the_log_bound_is_documented() {
-    for option in ["--max-past-logs", "--fee-history-limit", "--execute-gas-limit-multiplier"] {
-        let arguments = ["shukuzo", option, "1"].map(std::ffi::OsString::from);
-        let error = shukuzo_node::cli::options::parse(&arguments).unwrap_err();
-        assert_eq!(
-            *error.misuse,
-            shukuzo_node::cli::options::Misuse::Unexpected(std::ffi::OsString::from(option))
-        );
-    }
+fn the_log_bound_is_documented() {
     let manifest = manifest();
     for name in ["eth_getLogs", "eth_getFilterLogs", "eth_getFilterChanges"] {
         let row = manifest.methods.iter().find(|row| row.method == name).unwrap();

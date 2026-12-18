@@ -10,7 +10,6 @@ use sp_inherents::{InherentData, InherentDataProvider as _};
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::Header as _;
 use sp_runtime::{ApplyExtrinsicResult, Digest, ExtrinsicInclusionMode, OpaqueExtrinsic};
-use sp_state_machine::Backend as _;
 
 use crate::pool::Ready;
 use crate::rpc::RpcError;
@@ -169,19 +168,8 @@ fn earliest_timestamp(state: &Execution<'_>) -> Result<u64, RpcError> {
     .map_err(crate::rpc::eth::runtime::error)?;
     let mut constant_bytes = constant.bytes;
     let minimum = u64::decode_all(&mut constant_bytes).map_err(crate::rpc::eth::runtime::error)?;
-    let key = [sp_core::hashing::twox_128(b"Timestamp"), sp_core::hashing::twox_128(b"Now")];
-    let stored = state
-        .captured()
-        .state
-        .storage(key.as_flattened())
-        .map_err(crate::rpc::eth::runtime::error)?;
-    let parent = match stored {
-        Some(bytes) => {
-            u64::decode_all(&mut bytes.as_slice()).map_err(crate::rpc::eth::runtime::error)?
-        }
-        // Timestamp.Now uses ValueQuery, with zero before the first timestamp inherent.
-        None => 0,
-    };
+    let parent =
+        engines::timestamp(&state.captured().state).map_err(crate::rpc::eth::runtime::error)?;
     // reason: the sum is only compared with a slot start, which a saturated sum exceeds as the
     // true sum would.
     Ok(parent.saturating_add(minimum))

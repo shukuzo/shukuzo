@@ -858,9 +858,8 @@ impl Runtime {
         let module = match &form {
             Some((form, hash)) => {
                 tracing::info!(
-                    target: "shukuzo::executor",
-                    "Compiling runtime {hash:#x}, {}",
-                    counted(u64::from(heap_pages), "heap page")
+                    name: "compile_runtime", target: "shukuzo::executor",
+                    { heap_pages }, "Compiling runtime {hash:#x}"
                 );
                 form.compile(engine, &binary)?
             }
@@ -1957,31 +1956,6 @@ fn count(site: Site<'_>, amount: usize) {
         _ => {
             let _ = (site, amount);
         }
-    }
-}
-
-/// `number` with thousands separators, its sign kept.
-pub fn grouped<Number: fmt::Display>(number: Number) -> String {
-    let text = format!("{number}");
-    let (sign, digits) = match text.strip_prefix('-') {
-        Some(digits) => ("-", digits),
-        None => ("", text.as_str()),
-    };
-    let mut grouped = String::from(sign);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
-/// `count` of `noun`, plural but for one.
-pub fn counted(count: u64, noun: &str) -> String {
-    match count {
-        1 => format!("1 {noun}"),
-        _ => format!("{} {noun}s", grouped(count)),
     }
 }
 

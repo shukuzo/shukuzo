@@ -265,7 +265,7 @@ impl Drop for Open {
 
 /// One accepted connection's socket and buffers, and what it answers from.
 ///
-/// Dropping a connection unregisters it from the idle list and returns its place before EOF.
+/// Field order unregisters the idle connection and releases its socket permit before EOF.
 #[clippy::has_significant_drop]
 pub(crate) struct Connection {
     pub read: Buffer,
@@ -940,13 +940,6 @@ impl Connection {
                 Ok(None) | Err(_) => return Next::Close,
             }
         }
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.parking = Parking::default();
-        self.socket.release();
     }
 }
 

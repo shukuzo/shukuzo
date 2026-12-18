@@ -321,8 +321,9 @@ pub struct Run {
     pub keystore: Keystore,
     pub sync: Option<SyncMode>,
     pub private_ip: Option<bool>,
-    pub role: Role,
+    pub validator: Option<()>,
     pub dev_key: Option<&'static str>,
+    pub no_grandpa: Option<()>,
     pub force_authoring: bool,
     pub sealing: Option<(Sealing, String)>,
     pub name: Option<String>,
@@ -358,8 +359,9 @@ impl Run {
         keystore: Keystore { path: None, password: Password::None },
         sync: None,
         private_ip: None,
-        role: Role::Full,
+        validator: None,
         dev_key: None,
+        no_grandpa: None,
         force_authoring: false,
         sealing: None,
         name: None,
@@ -367,6 +369,15 @@ impl Run {
         mdns: true,
         offchain_worker: None,
     };
+
+    /// Sealing and development keys both imply authoring.
+    pub const fn role(&self) -> Role {
+        if self.validator.is_some() || self.dev_key.is_some() || self.sealing.is_some() {
+            Role::Authority
+        } else {
+            Role::Full
+        }
+    }
 
     /// The network configuration and genesis read from the same spec.
     pub fn load(
@@ -715,7 +726,7 @@ pub fn configuration(
     Ok(Configuration {
         impl_name: String::from(NAME),
         impl_version: String::from(version()),
-        role: run.role,
+        role: run.role(),
         tokio_handle: handle,
         transaction_pool: TransactionPoolOptions::default(),
         network,
@@ -745,12 +756,12 @@ pub fn configuration(
         offchain_worker: OffchainWorkerConfig {
             enabled: match run.offchain_worker {
                 Some(enabled) => enabled,
-                None => run.role.is_authority(),
+                None => run.role().is_authority(),
             },
             indexing_enabled: false,
         },
         force_authoring: run.force_authoring,
-        disable_grandpa: run.sealing.is_some(),
+        disable_grandpa: run.no_grandpa.is_some() || run.sealing.is_some(),
         dev_key_seed: run.dev_key.map(|key| format!("//{key}")),
         tracing_targets: None,
         tracing_receiver: TracingReceiver::Log,
@@ -824,7 +835,7 @@ fn network(
         let port = run.ports.p2p.unwrap_or(P2P_PORT);
         for ip in [Protocol::Ip6(Ipv6Addr::UNSPECIFIED), Protocol::Ip4(Ipv4Addr::UNSPECIFIED)] {
             let mut address = Multiaddr::empty().with(ip).with(Protocol::Tcp(port));
-            if !run.role.is_authority() {
+            if !run.role().is_authority() {
                 address.push(Protocol::Ws(Cow::Borrowed("/")));
             }
             listen_addresses.push(address);

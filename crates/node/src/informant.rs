@@ -41,12 +41,7 @@ const STALL: Duration = Duration::from_secs(60);
 /// The interval between live and backfill reports and the history kept for sync rates.
 const PROGRESS: Duration = Duration::from_secs(60);
 
-const RATE_SAMPLES: usize = 61;
-
-const _: () = assert!(
-    PROGRESS.as_secs() / TICK.as_secs() + 1 == 61,
-    "the inclusive sample count over PROGRESS at TICK spacing is 61",
-);
+const RATE_SAMPLES: u64 = PROGRESS.as_secs() / TICK.as_secs() + 1;
 
 /// A sync's sampled progress, with a separate summary for imports during major sync.
 struct Catchup {
@@ -541,7 +536,9 @@ impl Informant {
     fn sampled(&mut self, at: Instant, best: u32) -> Option<f64> {
         let catchup = self.catchup.get_or_insert_with(|| Catchup {
             summary: (at, best),
-            samples: VecDeque::with_capacity(RATE_SAMPLES),
+            samples: VecDeque::with_capacity(
+                usize::try_from(RATE_SAMPLES).expect("one minute of samples fits in usize"),
+            ),
         });
         // Bound: each pass pops the oldest sample while a second sample is at least PROGRESS
         // old, bounded by the samples already queued.
@@ -713,7 +710,7 @@ impl Informant {
         };
         format!(
             "Recording hashes to #{to}, {} left, {}{}",
-            shukuzo_executor::counted(u64::from(next - to + 1), "block"),
+            logging::counted(u64::from(next - to + 1), "block"),
             event::peers(peers),
             event::speed(rate)
         )

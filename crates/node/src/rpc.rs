@@ -246,7 +246,7 @@ impl From<Box<Error>> for RpcError {
 /// the addresses itself (`sc-network` `litep2p/mod.rs:281-338`).
 pub struct Listeners {
     serving: Serving,
-    p2p: Option<Vec<crate::listener::Socket>>,
+    p2p: Option<(&'static str, Vec<crate::listener::Socket>)>,
 }
 
 /// The JSON-RPC listeners and Prometheus endpoint the node serves on.
@@ -264,14 +264,13 @@ impl Listeners {
         self.serving.rpc.width()
     }
 
-    /// Whether the metrics server owns a socket.
-    pub fn serves_metrics(&self) -> bool {
-        self.serving.prometheus.is_some()
+    /// The bound metrics address, including the assigned port when zero was requested.
+    pub fn metrics_address(&self) -> std::io::Result<Option<core::net::SocketAddr>> {
+        self.serving.prometheus.as_ref().map(|(listener, _)| listener.local_addr()).transpose()
     }
 
-    /// Whether the network should bind its listen addresses.
-    pub(crate) const fn listens_for_peers(&self) -> bool {
-        self.p2p.is_some()
+    pub(crate) fn p2p_flag(&self) -> Option<&'static str> {
+        self.p2p.as_ref().map(|(flag, _)| *flag)
     }
 
     /// Closes the P2P sockets as the network is built, so litep2p binds their addresses. Another
@@ -299,12 +298,11 @@ pub fn reserve(
         }
         None => None,
     };
-    let sockets = p2p(&config.network.listen_addresses);
-    let p2p = if run.listen.is_empty() {
-        crate::listener::available(sockets, run.ports.p2p)?
-    } else {
-        Some(sockets?)
-    };
+    let by_port = run.listen.is_empty();
+    let flag = if by_port { "--port" } else { "--listen-addr" };
+    let sockets = p2p(&config.network.listen_addresses, flag).map(|sockets| (flag, sockets));
+    let p2p =
+        if by_port { crate::listener::available(sockets, run.ports.p2p)? } else { Some(sockets?) };
     let warp_sync_checkpoint_rpc = run.warp_sync_checkpoint_rpc.is_some();
     Ok(Listeners {
         serving: Serving { rpc, warp_sync_checkpoint_rpc, prometheus, clock, filter_seed },
@@ -316,7 +314,7 @@ pub fn reserve(
 /// own (`litep2p-0.9.5` `transport/common/listener.rs:266-270`), so a port another node listens on
 /// is detected. An IPv6 address the host has no interface for is left out, as litep2p leaves it out
 /// and as the Flight SQL pair leaves it out.
-fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<crate::listener::Socket>> {
+fn p2p(addresses: &[Multiaddr], flag: &str) -> std::io::Result<Vec<crate::listener::Socket>> {
     let mut bound = Vec::new();
     for address in addresses.iter().filter_map(crate::listener::socket) {
         let presence = if address.is_ipv4() {
@@ -324,7 +322,7 @@ fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<crate::listener::Socket>>
         } else {
             crate::listener::Presence::Optional
         };
-        bound.extend(crate::listener::p2p(&address, presence)?);
+        bound.extend(crate::listener::p2p(flag, &address, presence)?);
     }
     Ok(bound)
 }
@@ -384,14 +382,6 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
             &config.network.node_name,
             &config.impl_version,
         )?;
-        let address = listener.local_addr().map_err(application)?;
-        crate::cli::logging::event::Serving::Prometheus { addresses: &format!("{address}") }.emit();
-        if address.ip().is_unspecified() {
-            crate::cli::logging::event::Serving::Public {
-                addresses: &format!("metrics {address}"),
-            }
-            .emit();
-        }
         spawn_handle.spawn(
             "prometheus-endpoint",
             None,
@@ -407,8 +397,6 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
             )
             .boxed(),
         );
-    } else {
-        config.prometheus_config = None;
     }
     let id_provider = config.rpc.id_provider.take();
     // reason: the transaction methods' metrics register once, before the servers start, for both

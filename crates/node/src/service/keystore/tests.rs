@@ -142,7 +142,6 @@ async fn unsafe_and_password_refusals_leave_the_keystore_empty() {
     let raw = format!("0x{}", hex::encode([1; 32]));
     for (suri, message) in [
         ("", "secret URI cannot be empty; omit suri to generate random keys"),
-        (&format!("{raw}///pass"), "raw hex seed URIs do not support ///password suffixes"),
         (
             &raw,
             "generate Aura key: Validation error: raw hex seed URIs cannot be imported when a keystore password is configured; use a BIP-39 mnemonic phrase or omit the seed to generate password-protected keys",
@@ -150,6 +149,15 @@ async fn unsafe_and_password_refusals_leave_the_keystore_empty() {
     ] {
         let answer = request(&keys, DenyUnsafe::No, json!({"suri":suri,"account":account})).await;
         assert_eq!(answer["error"], json!({"code":-32000,"message":message}));
+    }
+    let keys = Arc::new(Keys(container(directory.path(), None)));
+    for prefix in ["0x", "0X"] {
+        let suri = format!("{prefix}{}///pass", hex::encode([1; 32]));
+        let answer = request(&keys, DenyUnsafe::No, json!({"suri":suri,"account":account})).await;
+        assert_eq!(
+            answer["error"],
+            json!({"code":-32000,"message":"generate Aura key: Validation error: raw hex seed URIs do not support ///password suffixes"})
+        );
     }
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }

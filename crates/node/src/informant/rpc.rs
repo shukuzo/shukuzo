@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sp_core::H256;
 use tokio::sync::watch;
 
+use crate::cli::logging;
 use crate::informant::{Moment, Status, WarpStep};
 use crate::warp::Warping;
 
@@ -56,7 +57,6 @@ pub(crate) struct Response {
     genesis_hash: H256,
     peers: u32,
     target: Option<u32>,
-    remaining: Option<u32>,
     rate: Option<f64>,
     phase: Phase,
     warp: Option<Warp>,
@@ -95,13 +95,13 @@ impl Response {
              Serving   RPC {}\n",
             self.name.escape_debug(),
             self.version.escape_debug(),
-            crate::cli::logging::duration(self.uptime_ms),
-            crate::cli::logging::duration(self.age_ms),
-            shukuzo_executor::grouped(self.best),
-            shukuzo_executor::grouped(self.finalized),
-            shukuzo_executor::counted(u64::from(self.peers), "peer"),
-            shukuzo_executor::grouped(self.drained),
-            shukuzo_executor::grouped(self.applied),
+            logging::duration(self.uptime_ms),
+            logging::duration(self.age_ms),
+            logging::grouped(self.best),
+            logging::grouped(self.finalized),
+            logging::counted(u64::from(self.peers), "peer"),
+            logging::grouped(self.drained),
+            logging::grouped(self.applied),
             self.history(),
             self.progress(),
             self.activity(),
@@ -111,7 +111,6 @@ impl Response {
 
     fn capture(status: &Status, at: Instant) -> Self {
         let info = &status.store.info;
-        let target = status.target();
         let warp = status.warp.as_ref().and_then(warp_progress);
         Self {
             name: String::from(crate::cli::NAME),
@@ -124,8 +123,7 @@ impl Response {
             finalized_hash: info.finalized_hash,
             genesis_hash: info.genesis_hash,
             peers: status.sync.num_peers,
-            target,
-            remaining: target.map(|target| target - info.best_number),
+            target: status.target(),
             rate: status.rate,
             phase: status.stage().phase(),
             warp,
@@ -151,12 +149,12 @@ impl Response {
             write!(
                 lines,
                 "History   states #{} to #{}, ",
-                shukuzo_executor::grouped(from),
-                shukuzo_executor::grouped(to)
+                logging::grouped(from),
+                logging::grouped(to)
             )
             .expect("a String accepts every write");
             match gap {
-                Some(gap) => writeln!(lines, "gap from #{}", shukuzo_executor::grouped(gap)),
+                Some(gap) => writeln!(lines, "gap from #{}", logging::grouped(gap)),
                 None => writeln!(lines, "complete"),
             }
             .expect("a String accepts every write");
@@ -170,8 +168,8 @@ impl Response {
             Some(Executing { block, elapsed_ms }) => {
                 format!(
                     "Active    executing #{} ({})\n",
-                    shukuzo_executor::grouped(block),
-                    crate::cli::logging::duration(elapsed_ms)
+                    logging::grouped(block),
+                    logging::duration(elapsed_ms)
                 )
             }
             None => String::new(),
@@ -192,28 +190,26 @@ impl Response {
         if let Some(warp) = &self.warp {
             write!(progress, "  {}", warp.step.as_str()).expect("a String accepts every write");
             if let Some(target) = warp.target {
-                write!(progress, " #{}", shukuzo_executor::grouped(target))
+                write!(progress, " #{}", logging::grouped(target))
                     .expect("a String accepts every write");
             }
             if let Some(received) = warp.bytes {
-                write!(progress, "  {}", crate::cli::logging::size(received))
+                write!(progress, "  {}", logging::size(received))
                     .expect("a String accepts every write");
             }
         }
         if let Some(target) = self.target {
-            write!(progress, "  target #{}", shukuzo_executor::grouped(target))
-                .expect("a String accepts every write");
-        }
-        if let Some(remaining) = self.remaining {
             write!(
                 progress,
-                "  {} remaining",
-                shukuzo_executor::counted(u64::from(remaining), "block")
+                "  target #{}  {} remaining",
+                logging::grouped(target),
+                logging::counted(u64::from(target.saturating_sub(self.best)), "block")
             )
             .expect("a String accepts every write");
         }
         if let Some(rate) = self.rate {
-            write!(progress, "  {rate:.2} blk/s").expect("a String accepts every write");
+            write!(progress, "  {} blocks/s", logging::event::rate(rate))
+                .expect("a String accepts every write");
         }
         if let Some(reason) = &self.reason {
             write!(progress, "  {}", reason.escape_debug()).expect("a String accepts every write");
@@ -433,7 +429,7 @@ mod tests {
                 committed: 10,
             }));
         let request_at = started.instant + Duration::from_secs(13);
-        let response = Response::capture(&status, request_at);
+        let mut response = Response::capture(&status, request_at);
         let mut value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["uptime_ms"], 13_000);
         assert_eq!(value["age_ms"], 3_000);
@@ -459,12 +455,14 @@ mod tests {
         assert!(
             rendered.lines().any(|line| {
                 line.starts_with("Sync      sync")
-                    && line.contains("0.25 blk/s")
+                    && line.contains("0.25 blocks/s")
                     && line.contains("  #9 branches at #8 below committed #10")
             }),
             "{rendered}"
         );
 
+        response.rate = Some(3172.0);
+        assert!(response.progress().contains("3,172 blocks/s"));
         let _ = value
             .as_object_mut()
             .unwrap()
@@ -570,7 +568,8 @@ mod tests {
                 informant.observed(&mut second, || (Vec::new(), Vec::new()));
             });
             let line = written.trim();
-            let rpc = serde_json::to_value(Response::capture(&second, at)).unwrap();
+            let response = Response::capture(&second, at);
+            let rpc = serde_json::to_value(&response).unwrap();
             let prefix = match expected {
                 "warp" => "Waiting for a peer that proves finality",
                 "sync" => "Syncing #105 of #200",
@@ -582,7 +581,7 @@ mod tests {
             assert_eq!(rpc.get("eta_ms"), None, "{case}: {rpc}");
             if expected == "live" {
                 assert_eq!(rpc["target"], 106);
-                assert_eq!(rpc["remaining"], 1);
+                assert!(response.progress().contains("1 block remaining"));
             }
             if expected == "sync" {
                 assert_eq!(rpc["rate"], 0.5, "{case}: {rpc}");

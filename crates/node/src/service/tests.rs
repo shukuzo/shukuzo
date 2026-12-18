@@ -30,6 +30,17 @@ use sp_state_machine::Backend as _;
 use sp_storage::{StateVersion, well_known_keys};
 use tracing_subscriber::layer::SubscriberExt as _;
 
+#[tokio::test]
+async fn an_authority_can_follow_finality_without_voting() {
+    let keys: sp_keystore::KeystorePtr = Arc::new(sp_keystore::testing::MemoryKeystore::new());
+    for (flags, votes) in [(&["--validator"][..], true), (&["--validator", "--no-grandpa"], false)]
+    {
+        let (_, config) = crate::tests::configured(&generated::document(&[]), flags);
+        assert!(config.role.is_authority());
+        assert_eq!(crate::service::voter_keystore(&config, &keys).is_some(), votes);
+    }
+}
+
 /// The SDK sets Queued before pre-commit actions. The private prepared importer returns that
 /// result without execution while the client still owns its import lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

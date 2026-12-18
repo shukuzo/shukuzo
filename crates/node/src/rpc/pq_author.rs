@@ -7,7 +7,7 @@ use jsonrpsee::{Extensions, RpcModule};
 use parity_scale_codec::Encode as _;
 use serde::Deserialize;
 use sp_core::Bytes;
-use sp_core::crypto::{AccountId32, ExposeSecret as _, SecretString, SecretUri, Ss58Codec as _};
+use sp_core::crypto::{AccountId32, ExposeSecret as _, SecretString, Ss58Codec as _};
 
 use crate::service::keystore::{Keys, Role};
 
@@ -94,10 +94,6 @@ fn generate(
             return Err(Box::new(error(
                 "secret URI cannot be empty; omit suri to generate random keys",
             )));
-        }
-        let parsed = base.parse::<SecretUri>().map_err(|_error| error("invalid secret URI"))?;
-        if parsed.phrase.expose_secret().starts_with("0x") && parsed.password.is_some() {
-            return Err(Box::new(error("raw hex seed URIs do not support ///password suffixes")));
         }
     }
     let aura = keys

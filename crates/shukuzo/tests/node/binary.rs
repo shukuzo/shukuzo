@@ -161,7 +161,7 @@ fn built_in_specs_match_the_pinned_node() {
 }
 
 #[test]
-fn purge_removes_only_the_stopped_store() {
+fn purge_removes_the_stopped_store_and_history_but_keeps_keys() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path();
     let document = shukuzo_test_support::generated::document(&[]);
@@ -199,12 +199,18 @@ fn purge_removes_only_the_stopped_store() {
     fs::create_dir_all(&store).unwrap();
     let lock = fs::File::open(&store).unwrap();
     lock.try_lock().unwrap();
-    assert!(!invoke(&["purge-chain", "-y"], None).status.success());
+    let history = data.join("history");
+    fs::create_dir_all(history.join("received")).unwrap();
+    let busy = invoke(&["purge-chain", "-y"], None);
+    assert!(!busy.status.success());
+    assert!(
+        String::from_utf8_lossy(&busy.stderr).contains("the store is in use by a running node")
+    );
     drop(lock);
     assert!(invoke(&["purge-chain"], Some(b"n\n")).status.success());
-    assert!(store.exists());
+    assert!(store.exists() && history.exists());
     assert!(invoke(&["purge-chain", "-y"], None).status.success());
-    assert!(!store.exists());
+    assert!(!store.exists() && !history.exists());
     assert_eq!(fs::read(path).unwrap(), secret);
     assert_eq!(fs::read_to_string(file).unwrap(), r#""//One""#);
 }
@@ -1136,7 +1142,7 @@ fn bind_errors_name_the_listener() {
         let status = wait::exit(&mut child, wait::START);
         let stderr = fs::read_to_string(stderr).unwrap();
         assert!(!status.success(), "{stderr}");
-        assert!(stderr.contains(&refusal), "{flag} {value}: {stderr}");
+        assert!(stderr.contains(&refusal) && stderr.contains(flag), "{flag} {value}: {stderr}");
         assert!(!directory.path().join("base/chains/generated/store").exists());
     }
 }

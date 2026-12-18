@@ -8,6 +8,7 @@ use futures::channel::mpsc;
 use futures::stream::{self, BoxStream};
 use futures::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
+use sc_client_api::HeaderBackend as _;
 use sc_consensus_manual_seal::consensus::aura::AuraConsensusDataProvider;
 use sc_consensus_manual_seal::{EngineCommand, ManualSealParams};
 use sc_transaction_pool_api::TransactionPool as _;
@@ -59,39 +60,45 @@ pub(crate) fn seal(
     author: &Authoring<'_>,
     mode: Sealing,
     receive: mpsc::Receiver<Command>,
-    start: Timestamp,
+    wall: Timestamp,
 ) -> Result<Trigger, sc_service::Error> {
     let commands_stream: BoxStream<'_, _> = match mode {
         Sealing::Manual => receive.boxed(),
-        Sealing::Instant => author
-            .pool
-            .import_notification_stream()
-            .map(|_| EngineCommand::SealNewBlock {
+        Sealing::Instant => stream::select(
+            receive,
+            author.pool.import_notification_stream().map(|_| EngineCommand::SealNewBlock {
                 create_empty: false,
                 finalize: false,
                 parent_hash: None,
                 sender: None,
-            })
-            .boxed(),
+            }),
+        )
+        .boxed(),
         Sealing::Interval(millis) => {
             let interval = tokio::time::interval(Duration::from_millis(millis.get()));
-            stream::unfold(interval, async |mut timer| {
-                let _ = timer.tick().await;
-                let command = EngineCommand::SealNewBlock {
-                    create_empty: true,
-                    finalize: true,
-                    parent_hash: None,
-                    sender: None,
-                };
-                Some((command, timer))
-            })
+            stream::select(
+                receive,
+                stream::unfold(interval, async |mut timer| {
+                    let _ = timer.tick().await;
+                    let command = EngineCommand::SealNewBlock {
+                        create_empty: true,
+                        finalize: true,
+                        parent_hash: None,
+                        sender: None,
+                    };
+                    Some((command, timer))
+                }),
+            )
             .boxed()
         }
     };
     let shield = dev_shield().map_err(|error| sc_service::Error::Other(format!("{error}")))?;
     let (env, block_import, handoff) = author.builder(Arc::clone(&shield))?;
     let slot = sc_consensus_aura::slot_duration(&**author.client)?;
-    let clock = Mutex::new(start.as_millis());
+    let best = author.client.info().best_hash;
+    let parent = crate::service::engines::timestamp(&author.client.state_at(best)?)
+        .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+    let clock = Mutex::new(wall.as_millis().max(parent));
     let aura = AuraConsensusDataProvider::new(Arc::clone(author.client));
     let run = sc_consensus_manual_seal::run_manual_seal(ManualSealParams {
         block_import,

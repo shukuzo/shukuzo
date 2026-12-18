@@ -61,8 +61,9 @@ async fn listener_errors_wait_before_retrying() {
 
 #[tokio::test]
 async fn a_reserved_p2p_socket_refuses_connections() {
-    let socket =
-        listener::p2p(&"127.0.0.1:0".parse().unwrap(), Presence::Required).unwrap().unwrap();
+    let socket = listener::p2p("--port", &"127.0.0.1:0".parse().unwrap(), Presence::Required)
+        .unwrap()
+        .unwrap();
     let address =
         core::net::SocketAddr::try_from(rustix::net::getsockname(&socket.0).unwrap()).unwrap();
     let refused = TcpStream::connect(address).await.unwrap_err();

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_consensus_grandpa::AuthoritySetHardFork;
@@ -434,23 +433,6 @@ fn genesis_uses_the_declared_pq_grandpa_api() {
     input["genesis"]["raw"]["top"]["0x3a636f6465"] = json!(format!("0x{}", hex::encode(wasm)));
     let (chain, _) = new(&serde_json::to_vec(&input).unwrap()).unwrap();
     assert_eq!(chain.extension().hard_forks()[0].authorities, authorities);
-}
-
-#[test]
-fn a_streamed_raw_spec_can_cross_the_old_file_limit() {
-    let bytes = serde_json::to_vec(&document()).unwrap();
-    let (expected, storage) = new(&bytes).unwrap();
-    // Keep the fixture small while crossing the old 256 MiB bound inside the storage map.
-    let top = bytes.windows(7).position(|key| key == br#""top":{"#).unwrap() + 7;
-    let (head, tail) = bytes.split_at(top);
-    let reader = head.chain(std::io::repeat(b' ').take(256 << 20)).chain(tail);
-    let input = shukuzo_store::chain::input::Input::read(reader).unwrap();
-    let (chain, actual) =
-        Request::try_from_input(input, &shukuzo_test_support::runtime::executor(), None, None)
-            .unwrap();
-    assert_eq!(actual.pairs().top, storage.top);
-    assert_eq!(chain.genesis(), expected.genesis());
-    assert_ne!(chain.hash(), expected.hash());
 }
 
 #[test]

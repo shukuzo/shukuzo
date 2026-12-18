@@ -1053,10 +1053,11 @@ fn sync_heartbeat_rate_includes_blocks_between_ticks() {
             None,
         );
         let samples = &informant.catchup.as_ref().unwrap().samples;
-        assert!(samples.len() <= crate::informant::RATE_SAMPLES);
+        let limit = usize::try_from(crate::informant::RATE_SAMPLES).unwrap();
+        assert!(samples.len() <= limit);
         assert_eq!(samples.capacity(), *capacity.get_or_insert(samples.capacity()));
         if second > 0 && second % 60 == 0 {
-            assert_eq!(samples.len(), crate::informant::RATE_SAMPLES);
+            assert_eq!(samples.len(), limit);
             let line = &informant.progress;
             assert_eq!(best, initial + 70 * (second.min(120) / 60) as u32);
             assert!(line.starts_with("Syncing #"), "{events:?}");

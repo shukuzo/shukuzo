@@ -50,7 +50,7 @@ impl Sockets {
         Some(Socket {
             deadline: Some(Box::pin(tokio::time::sleep(self.timeout))),
             timeout: self.timeout,
-            permit: Some(permit),
+            permit,
         })
     }
 
@@ -66,17 +66,13 @@ pub struct Socket {
     /// Cleared by a complete request, armed when HTTP starts waiting for another one.
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     timeout: Duration,
-    permit: Option<OwnedSemaphorePermit>,
+    #[expect(dead_code, reason = "dropping the permit returns the listener's place")]
+    permit: OwnedSemaphorePermit,
 }
 
 impl Socket {
     pub(crate) fn is_waiting(&self) -> bool {
         self.deadline.is_some()
-    }
-
-    /// Returns the listener's place before the connection closes its stream.
-    pub(crate) fn release(&mut self) {
-        drop(self.permit.take());
     }
 
     /// A complete request ends the socket's input wait.

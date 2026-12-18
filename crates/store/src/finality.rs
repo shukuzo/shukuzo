@@ -1872,18 +1872,16 @@ pub fn verify_recovery(
     if signalled(header, Tracking::Forced, Roster::Classical) != (None, None) {
         return Err(StoreError::InvalidCheckpoint);
     }
-    let mut seen = std::collections::BTreeSet::new();
-    if authorities.is_empty()
-        || authorities.iter().any(|(id, weight)| *weight == 0 || !seen.insert(id))
-    {
+    let voters = voters(authorities)?;
+    // VoterSet combines weights for repeated IDs.
+    if voters.set.len().get() != authorities.len() {
         return Err(StoreError::InvalidAuthorities);
     }
     let proof = GrandpaJustification::<Block>::decode_with_legacy(proof)?;
     if proof.target() != (header.number, header.hash()) {
         return Err(StoreError::InvalidCheckpoint);
     }
-    let activation =
-        if authorities.iter().any(|(id, _)| id.scheme().is_some()) { Some(set_id) } else { None };
+    let activation = if voters.kind != Roster::Classical { Some(set_id) } else { None };
     proof.verify_with_activation(set_id, authorities, activation)?;
     Ok(())
 }

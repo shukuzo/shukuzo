@@ -643,14 +643,18 @@ fn operator_target_filters_keep_server_and_store_announcements() {
     }
 }
 
-/// `--rpc-external` warns once, after the listeners are announced, that JSON-RPC and Flight SQL
-/// serve every interface without authentication or encryption; without it no warning is written.
+/// One warning names all public listeners, including the port assigned to metrics.
 #[test]
 fn public_listeners_warn_once() {
     let (_directory, chain, base) = generated_chain();
-    for (extra, warned) in
-        [(&["--no-prometheus", "--rpc-external"][..], 1), (&["--no-prometheus"][..], 0)]
-    {
+    for extra in [
+        &["--no-prometheus", "--rpc-external"][..],
+        &["--no-prometheus"],
+        &["--prometheus-external", "--prometheus-port=0"],
+        &["--rpc-external", "--prometheus-external", "--prometheus-port=0"],
+    ] {
+        let external = extra.contains(&"--rpc-external");
+        let metrics = extra.contains(&"--prometheus-external");
         let (running, lines) = binary::node_with(&chain, Some(&base), extra, 32);
         let [rpc, flight] = binary::announcements(
             &lines,
@@ -662,8 +666,16 @@ fn public_listeners_warn_once() {
         assert!(!last.iter().any(|line| line.contains("panicked")), "{last:#?}");
         let warnings: Vec<_> =
             last.iter().filter(|line| line.contains(" Warning Public ")).collect();
-        assert_eq!(warnings.len(), warned, "{last:#?}");
-        if warned == 1 {
+        assert_eq!(warnings.len(), usize::from(external || metrics), "{last:#?}");
+        if metrics {
+            let address = last
+                .iter()
+                .find_map(|line| line.split_once(" Running Prometheus server: addr="))
+                .unwrap()
+                .1;
+            assert!(warnings[0].contains(&format!("metrics {address}")), "{last:#?}");
+        }
+        if external {
             assert!(warnings[0].contains(&format!("JSON-RPC {rpc}")), "{last:#?}");
             assert!(warnings[0].contains(&format!("Flight SQL {flight}")), "{last:#?}");
             assert!(warnings[0].contains("Use a proxy"), "{last:#?}");

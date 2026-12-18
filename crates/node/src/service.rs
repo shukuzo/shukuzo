@@ -242,7 +242,7 @@ pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 /// The bytes the RPC runtime-call memo may own, as its owner `rpc::memo` sets them.
 pub const CALL_MEMO_BYTES: usize = crate::rpc::memo::CALL_MEMO_BYTES;
 
-/// Wasmtime compiles on rayon's global pool when called outside a pool. The binary owns its width.
+/// Wasmtime compilation and BLS share one Rayon pool to stay within one CPU budget.
 pub fn global_pool(cpus: core::num::NonZero<usize>) -> Result<(), std::io::Error> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(cpus.get())
@@ -852,13 +852,24 @@ fn build_pool(
     Ok(transaction_pool)
 }
 
+fn voter_keystore(
+    config: &Configuration,
+    keys: &sp_keystore::KeystorePtr,
+) -> Option<sp_keystore::KeystorePtr> {
+    if config.role.is_authority() && !config.disable_grandpa {
+        Some(Arc::clone(keys))
+    } else {
+        None
+    }
+}
+
 /// Subtensor's `new_full` (`node/src/service.rs:330-760`) with the Shukuzo store and import queue:
 /// `build_network` with GRANDPA's notification protocol, SDK block requests and a warp-sync
 /// provider over the chain input's hard forks; `spawn_tasks` with the SDK's JSON-RPC set,
 /// `rpc` replacing `state_queryStorage` and `state_queryStorageAt`, and
 /// `substrate-frame-rpc-system` merged, as Subtensor's `create_full` merges it
 /// (`node/src/rpc.rs:143`), under `config.rpc`'s servers, limits and unsafe-method policy; then
-/// GRANDPA's voter, with the authority keystore when authoring. The closing, warp, block-backfill
+/// GRANDPA's voter, with the authority keystore when voting. The closing, warp, block-backfill
 /// and informant tasks end the store with their errors (`Store::end`). The store's pruning
 /// selects the SDK's JSON-RPC set.
 #[expect(
@@ -895,7 +906,8 @@ fn new_full(
     let registry = config.prometheus_registry().cloned();
     let spawn: &dyn SpawnNamed = &task_manager.spawn_handle();
     let essential: &dyn SpawnEssentialNamed = &task_manager.spawn_essential_handle();
-    if !listeners.listens_for_peers() {
+    let p2p_flag = listeners.p2p_flag();
+    if p2p_flag.is_none() {
         config.network.listen_addresses.clear();
     }
     let mut net_config = FullNetworkConfiguration::<_, _, Litep2pNetworkBackend>::new(
@@ -1149,10 +1161,13 @@ fn new_full(
     // reason: litep2p drops a listen address it cannot bind and starts without it
     // (`litep2p-0.9.5` `transport/common/listener.rs:271`).
     let requested = &config.network.listen_addresses;
-    if !requested.is_empty() && network.listen_addresses().is_empty() {
+    if let Some(flag) = p2p_flag
+        && !requested.is_empty()
+        && network.listen_addresses().is_empty()
+    {
         let addresses: Vec<String> = requested.iter().map(|address| format!("{address}")).collect();
         return Err(sc_service::Error::Other(format!(
-            "bind the P2P listener at {}; free it or set another with --port",
+            "bind the P2P listener at {}; free it or set another with {flag}",
             addresses.join(", ")
         )));
     }
@@ -1335,6 +1350,7 @@ fn new_full(
         )
         .boxed(),
     );
+    let voter_keys = voter_keystore(&config, &keystore);
     let rpc = crate::rpc::spawn_tasks(
         SpawnTasksParams {
             config,
@@ -1364,7 +1380,7 @@ fn new_full(
                 justification_generation_period: GRANDPA_JUSTIFICATION_PERIOD,
                 name: Some(name),
                 observer_enabled: false,
-                keystore: if role.is_authority() { Some(Arc::clone(&keystore)) } else { None },
+                keystore: voter_keys,
                 local_role: role,
                 telemetry: None,
                 protocol_name,

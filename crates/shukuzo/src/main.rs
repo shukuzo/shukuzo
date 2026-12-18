@@ -83,7 +83,7 @@ enum CommandError {
     Io(io::Error),
     /// A blocking task did not complete.
     Join(JoinError),
-    /// The node's JSON-RPC listeners were not bound.
+    /// A node listener could not be bound.
     Listen(Box<dyn error::Error + Send + Sync>),
     /// The event stream was not installed or not narrowed.
     Logging(LoggingError),
@@ -654,8 +654,12 @@ fn reserve(
     let listeners =
         service::reserve(config, run, startup.rpc_clock, startup.filter_seed, startup.cpus)
             .map_err(CommandError::Listen)?;
-    if !listeners.serves_metrics() {
-        config.prometheus_config = None;
+    if let Some(metrics) = &mut config.prometheus_config {
+        let address = listeners.metrics_address()?;
+        match address {
+            Some(address) => metrics.port = address,
+            None => config.prometheus_config = None,
+        }
     }
     Ok((listeners, flight))
 }
@@ -725,6 +729,7 @@ async fn serve(
         None
     };
     let listening = flight.as_ref().map(|(sockets, _)| addresses(sockets)).transpose()?;
+    let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
     let width = listeners.width();
     let sealing = run.sealing.as_ref().map(|(mode, _)| *mode);
     let service::Started { task_manager, network, rpc, shutdown } =
@@ -743,7 +748,7 @@ async fn serve(
         *tasks = Some(task_manager);
         return Err(error);
     }
-    announce_serving(run, &*network, &rpc, listening.as_deref());
+    announce_serving(run, &*network, &rpc, listening.as_deref(), metrics.as_ref());
     // reason: the started node's stop owns the store.
     *opened = None;
     Ok((task_manager, store, shutdown))
@@ -877,13 +882,13 @@ fn announce_open(store: &Store, opened: &Opened) -> Result<(), CommandError> {
 }
 
 /// The start's lines for the addresses the node serves: its peer-to-peer ones, JSON-RPC's and
-/// Flight SQL's, then, where any listens on every interface, one line naming each such listener
-/// with its addresses. The Prometheus server announces its own address as it starts.
+/// Flight SQL's and Prometheus's, then one warning naming every public service.
 fn announce_serving(
     run: &cli::Run,
     network: &dyn sc_network::service::traits::NetworkService,
     rpc: &RpcHandlers,
     listening: Option<&str>,
+    metrics: Option<&SocketAddr>,
 ) {
     for address in network.listen_addresses() {
         event::Serving::P2P { address: &format!("{address}") }.emit();
@@ -895,11 +900,24 @@ fn announce_serving(
     if let Some(addresses) = listening {
         event::Serving::FlightSql { addresses }.emit();
     }
+    if let Some(address) = metrics {
+        event::Serving::Prometheus { addresses: &format!("{address}") }.emit();
+    }
+    let mut public = Vec::new();
     if run.rpc == Interfaces::All {
-        let mut public = vec![format!("JSON-RPC {rpc_addresses}")];
+        if !rpc_addresses.is_empty() {
+            public.push(format!("JSON-RPC {rpc_addresses}"));
+        }
         if let Some(address) = listening {
             public.push(format!("Flight SQL {address}"));
         }
+    }
+    if let Some(address) = metrics
+        && run.prometheus == Interfaces::All
+    {
+        public.push(format!("metrics {address}"));
+    }
+    if !public.is_empty() {
         event::Serving::Public { addresses: &public.join("  ") }.emit();
     }
 }
@@ -920,8 +938,7 @@ fn socket(address: &sc_network::Multiaddr) -> String {
 
 /// Reserves the `name` sockets at `port` on `interfaces`, as sc-cli's `--rpc-external` binds
 /// JSON-RPC (`rpc_params.rs:240-285,315-326`): IPv4, and IPv6 unless the host has no IPv6
-/// interface, as sc-cli's IPv6 endpoint is optional. Either address in use refuses the start,
-/// naming it.
+/// interface. A busy port refuses startup only when explicitly requested.
 fn bind(
     name: &str,
     flag: &str,

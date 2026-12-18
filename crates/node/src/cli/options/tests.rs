@@ -199,6 +199,9 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
         "--db-cache=1024",
         "--in-peers=16",
         "--db-cache=1",
+        "--max-past-logs=500",
+        "--history-backfill",
+        "keep",
         "--no-telemetry",
         "--port",
         "30334",
@@ -213,7 +216,15 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
     .unwrap();
     assert_eq!(
         cli.decided,
-        ["db-cache", "in-peers", "no-telemetry", "warm-up-trie-cache", "execution",]
+        [
+            "db-cache",
+            "in-peers",
+            "max-past-logs",
+            "history-backfill",
+            "no-telemetry",
+            "warm-up-trie-cache",
+            "execution",
+        ]
     );
     let Command::Run(run) = cli.command else { panic!("the service command") };
     assert_eq!((run.ports.p2p, run.ports.rpc), (Some(30334), 2));
@@ -223,6 +234,9 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
 
 #[test]
 fn a_refused_option_names_the_one_action_on_shukuzo() {
+    assert!(
+        matches!(misuse(&["--enable-dev-signer"]), Misuse::Refused { answer, .. } if answer.contains("eth_sendRawTransaction"))
+    );
     assert!(matches!(
         misuse(&["--wasm-runtime-overrides", "/overrides"]),
         Misuse::Refused { option: _, answer: _ }

@@ -18,7 +18,6 @@ use sp_core::{Bytes, H256};
 use sp_runtime::Digest;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Ext, OverlayedChanges, TrieBackendBuilder};
-use sp_storage::Storage;
 
 use crate::chain::extension::Extension;
 use crate::finality::{AuthoritySet, record};
@@ -440,6 +439,7 @@ fn hard_fork_extension(
 }
 
 impl Request {
+    #[cfg(any(test, feature = "testing"))]
     /// Parses a chain spec document and returns the request with its genesis storage. The
     /// inputs `stored` that a store of this genesis keeps supply the genesis authorities, which
     /// the genesis code answers otherwise.
@@ -448,7 +448,7 @@ impl Request {
         executor: &Executor,
         blocks_per_file: Option<NonZeroU32>,
         stored: Option<&Persisted>,
-    ) -> Result<(Self, Storage), StoreError> {
+    ) -> Result<(Self, sp_storage::Storage), StoreError> {
         let (request, state) = Self::try_from_input(
             input::Input::parse(document)?,
             executor,

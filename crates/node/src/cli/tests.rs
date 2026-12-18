@@ -106,7 +106,6 @@ fn status_result() -> serde_json::Value {
         "genesis_hash": sp_core::H256::repeat_byte(3),
         "peers": 0,
         "target": null,
-        "remaining": null,
         "phase": "waiting",
         "warp": null,
         "waiting": null,
@@ -653,7 +652,7 @@ async fn development_flags_select_keys_discovery_and_workers() {
         matches!(run.sealing, Some((cli::Sealing::Interval(period), value)) if period.get() == 250 && value == "0250")
     );
     assert!(config.network.allow_non_globals_in_dht && config.offchain_worker.enabled);
-    assert!(!config.role.is_authority());
+    assert!(config.role.is_authority());
     let (run, config) =
         configure(&["--validator", "--force-authoring", "--sealing=instant", "--no-mdns"]);
     assert_eq!(run.sealing, Some((cli::Sealing::Instant, String::from("instant"))));

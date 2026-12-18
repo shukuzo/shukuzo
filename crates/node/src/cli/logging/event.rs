@@ -1,12 +1,12 @@
 use crate::cli::logging;
 
 pub(crate) fn peers(count: usize) -> String {
-    shukuzo_executor::counted(crate::cast::widen_usize_to_u64(count), "peer")
+    logging::counted(crate::cast::widen_usize_to_u64(count), "peer")
 }
 
 pub(crate) fn rate(blocks: f64) -> String {
     if blocks >= logging::WHOLE_FROM {
-        shukuzo_executor::grouped(format_args!("{blocks:.0}"))
+        logging::grouped(format_args!("{blocks:.0}"))
     } else {
         format!("{blocks:.2}")
     }
@@ -330,7 +330,7 @@ impl Blocks<'_> {
                 tracing::info!(target: "shukuzo::import", "Imported #{block} {hash} on a fork")
             }
             Self::Catchup { blocks, block, ms } => tracing::info!(
-                target: "shukuzo::import", "Imported {} through #{block} in {}", shukuzo_executor::counted(u64::from(*blocks), "block"), logging::duration(*ms)
+                target: "shukuzo::import", "Imported {} through #{block} in {}", logging::counted(u64::from(*blocks), "block"), logging::duration(*ms)
             ),
             Self::Reorg { block, hash, replaces, ancestor } => tracing::info!(
                 target: "shukuzo::import", "Reorg at #{ancestor}, #{block} {hash} replaces {replaces}"
@@ -507,7 +507,7 @@ impl Ending<'_> {
                     Some((from, to)) => format!(" blocks #{from} to #{to}"),
                     None => String::new(),
                 };
-                tracing::info!(target: "shukuzo::node", "Waiting for {tasks}{range}, {} left", shukuzo_executor::counted(*seconds, "second"))
+                tracing::info!(target: "shukuzo::node", "Waiting for {tasks}{range}, {} left", logging::counted(*seconds, "second"))
             }
             Self::Held { holders } => {
                 let held = if holders.is_empty() { String::new() } else { format!(" ({holders})") };

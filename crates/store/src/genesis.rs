@@ -83,6 +83,7 @@ impl Rooted {
         &self.storage
     }
 
+    #[cfg(any(test, feature = "testing"))]
     /// Takes the pairs without retaining their tries.
     pub fn into_storage(self) -> Storage {
         self.storage
@@ -152,7 +153,7 @@ impl head::Rows for Pairs<'_> {
     }
 }
 
-/// Rows from the genesis storage already derived by `Request::try_new`.
+/// Rows from the genesis storage derived by `Request::try_from_input`.
 pub fn rows(storage: Storage, version: StateVersion) -> Rows {
     Rows {
         version,

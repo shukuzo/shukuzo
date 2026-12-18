@@ -246,7 +246,7 @@ impl Action {
             }
             Self::Purge { yes } => {
                 let data = location.data_path().map_err(application)?;
-                purge(&data, if *yes { None } else { Some(input) }, output).map_err(Error::from)?
+                purge(&data, if *yes { None } else { Some(input) }, output)?;
             }
         }
         Ok(())
@@ -323,24 +323,51 @@ fn write_key(
     Ok(())
 }
 
-fn purge(data: &Path, input: Option<&mut dyn io::Read>, output: &mut dyn Write) -> io::Result<()> {
+fn purge(
+    data: &Path,
+    input: Option<&mut dyn io::Read>,
+    output: &mut dyn Write,
+) -> Result<(), Box<Error>> {
     let path = service::store_directory(data);
+    let history = crate::history::directory(data);
     if let Some(input) = input {
-        write!(output, "Remove {}? [y/N] ", path.display())?;
-        output.flush()?;
+        write!(output, "Remove {} and {}? [y/N] ", path.display(), history.display())
+            .map_err(Error::from)?;
+        output.flush().map_err(Error::from)?;
         let mut answer = [0];
-        if input.read(&mut answer)? == 0 || !answer[0].eq_ignore_ascii_case(&b'y') {
-            return writeln!(output, "Aborted");
+        if input.read(&mut answer).map_err(Error::from)? == 0
+            || !answer[0].eq_ignore_ascii_case(&b'y')
+        {
+            writeln!(output, "Aborted").map_err(Error::from)?;
+            return Ok(());
         }
     }
     let lock = match fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return writeln!(output, "{} did not exist.", path.display());
+        Ok(file) => {
+            file.try_lock().map_err(|error| match error {
+                fs::TryLockError::WouldBlock => {
+                    Error::from("the store is in use by a running node")
+                }
+                fs::TryLockError::Error(error) => Error::from(error),
+            })?;
+            Some(file)
         }
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(Box::new(Error::from(error))),
     };
-    lock.try_lock()?;
-    fs::remove_dir_all(&path)?;
-    writeln!(output, "{} removed.", path.display())
+    let removed = match fs::remove_dir_all(&history) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(Box::new(Error::from(error))),
+    };
+    if lock.is_some() {
+        fs::remove_dir_all(&path).map_err(Error::from)?;
+        writeln!(output, "{} removed.", path.display()).map_err(Error::from)?;
+    } else {
+        writeln!(output, "{} did not exist.", path.display()).map_err(Error::from)?;
+    }
+    if removed {
+        writeln!(output, "{} removed.", history.display()).map_err(Error::from)?;
+    }
+    Ok(())
 }

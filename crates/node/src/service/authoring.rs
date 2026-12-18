@@ -201,7 +201,7 @@ impl Trigger {
         essential: &dyn sp_core::traits::SpawnEssentialNamed,
     ) -> tokio::sync::watch::Sender<()> {
         let (stop, mut stopping) = tokio::sync::watch::channel(());
-        // Import can wait on a peer's execution lock. Keep the voter on its own worker.
+        // Import can wait on a peer's execution lock. Keep authoring on its own worker.
         essential.spawn_essential_blocking(
             "block-authoring",
             None,

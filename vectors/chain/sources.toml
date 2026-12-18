@@ -15,3 +15,12 @@ name = "polkadot"
 repository = "https://github.com/paritytech/polkadot-sdk.git"
 revision = "1dce1e4c9029215c6f2c1c082d02cb42f80e39d3"
 path = "polkadot/node/service/chain-specs/polkadot.json"
+
+[runtime]
+path = "local/runtime.wasm"
+repository = "https://github.com/RaoFoundation/subtensor.git"
+revision = "c105acbefb108ef76170fcffeedd01a676ae2b40"
+build = "./scripts/localnet_patch.sh && CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu ./scripts/localnet.sh False --build-only"
+image = "ghcr.io/raofoundation/subtensor-localnet:v507@sha256:17ab4b44804911888247a034f8dfb081ba1472335278ad3310a7e3b711e1a3c6"
+source = "/target/non-fast-runtime/release/node_subtensor_runtime.compact.compressed.wasm"
+sha256 = "247396e3d6211a385a9254ba3b62ed38541ed3e21015a18078881096fc22492c"

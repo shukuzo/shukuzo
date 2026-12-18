@@ -43,6 +43,23 @@ const DIRECTIVES: [&str; 13] = [
     "rustls::conn=off",
 ];
 
+/// The executor reports the runtime and its page count as separate fields.
+#[derive(Default)]
+struct Compilation {
+    message: String,
+    pages: u64,
+}
+
+impl tracing::field::Visit for Compilation {
+    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn fmt::Debug) {
+        self.message = format!("{value:?}");
+    }
+
+    fn record_u64(&mut self, _: &tracing::field::Field, value: u64) {
+        self.pages = value;
+    }
+}
+
 /// The first word names our progress. Diagnostics and library records lead with their level.
 struct Line(fn() -> DateTime<Utc>);
 
@@ -64,9 +81,17 @@ impl<
         };
         let target = metadata.target();
         let level = *metadata.level();
-        let own = (target == "shukuzo" || target.starts_with("shukuzo::")) && level <= Level::INFO;
-        let mut text = String::new();
-        ctx.format_fields(Writer::new(&mut text), event)?;
+        let local = target == "shukuzo" || target.starts_with("shukuzo::");
+        let own = local && normalized.is_none() && level <= Level::INFO;
+        let mut text = if own && metadata.name() == "compile_runtime" {
+            let mut compilation = Compilation::default();
+            event.record(&mut compilation);
+            format!("{}, {}", compilation.message, counted(compilation.pages, "heap page"))
+        } else {
+            let mut fields = String::new();
+            ctx.format_fields(Writer::new(&mut fields), event)?;
+            fields
+        };
         if text.contains(char::is_control) {
             text = text.escape_debug().collect();
         }
@@ -88,7 +113,11 @@ impl<
         let time = now.format("%Y-%m-%d %H:%M:%S%.3fZ");
         write!(writer, "{dim}{time}{reset} {bold}{word:>11}{reset}")?;
         if !own {
-            write!(writer, " {target}:")?;
+            if target.contains(char::is_control) {
+                write!(writer, " {}:", target.escape_debug())?;
+            } else {
+                write!(writer, " {target}:")?;
+            }
         }
         if !body.is_empty() {
             writer.write_char(' ')?;
@@ -141,7 +170,7 @@ impl error::Error for LoggingError {
 /// This is sc-cli's `CliConfiguration::init` (`config.rs:636-688`). sc-tracing's `LoggerBuilder`
 /// builds only its own format, so the subscriber is assembled here from its parts: an `EnvFilter`
 /// of its directives, `tracing-subscriber`'s formatter, coloured on a terminal unless
-/// `--disable-log-color` is given or `NO_COLOR` is set and not empty, as sc-tracing colours it,
+/// `--disable-log-color` is given or `NO_COLOR` is set and not empty,
 /// and `tracing-log`'s `LogTracer` for the SDK's `log` records. The SDK's log reloading, detailed
 /// output and profiling options configure that format only, so the node decides them
 /// (`cli::options::DECIDED`).
@@ -205,6 +234,31 @@ const WHOLE_FROM: f64 = 100.0;
 /// A duration below this many milliseconds is shown in milliseconds.
 const MILLISECONDS_BELOW: u64 = 100;
 
+/// `number` with thousands separators, its sign kept.
+pub(crate) fn grouped<Number: fmt::Display>(number: Number) -> String {
+    let text = format!("{number}");
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", text.as_str()),
+    };
+    let mut grouped = String::from(sign);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// `count` of `noun`, plural but for one.
+pub(crate) fn counted(count: u64, noun: &str) -> String {
+    match count {
+        1 => format!("1 {noun}"),
+        _ => format!("{} {noun}s", grouped(count)),
+    }
+}
+
 /// `bytes` in a binary unit: one decimal below a hundred, none above, and none for bytes.
 pub(crate) fn size(bytes: u64) -> String {
     let mut value = crate::cast::round_u64_to_f64(bytes);
@@ -241,6 +295,6 @@ pub(crate) fn duration(milliseconds: u64) -> impl fmt::Display {
 
 /// A count with the time it took, as in `2 peers in 7.0 s`.
 pub fn timed(count: usize, noun: &str, milliseconds: u64) -> String {
-    let count = shukuzo_executor::counted(crate::cast::widen_usize_to_u64(count), noun);
+    let count = counted(crate::cast::widen_usize_to_u64(count), noun);
     format!("{count} in {}", duration(milliseconds))
 }

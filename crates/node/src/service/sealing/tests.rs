@@ -36,23 +36,23 @@ async fn the_advertised_key_stays_paired_with_the_decryption_key() {
 #[tokio::test]
 async fn sealing_imports_once_and_finalizes_by_command() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let document = zstd::decode_all(
-        &include_bytes!("../../../../../vectors/development/dev-raw.json.zst")[..],
-    )
-    .unwrap();
-    let (_, mut config) = crate::tests::configured(
-        &document,
-        &["--base-path", directory.path().to_str().unwrap(), "--no-prometheus"],
-    );
-    config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (chain, storage) = service::chain(
-        &config,
-        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let args = [
+        "shukuzo",
+        "--chain",
+        "local",
+        "--sealing",
+        "manual",
+        "--base-path",
+        directory.path().to_str().unwrap(),
+        "--no-prometheus",
+    ]
+    .map(std::ffi::OsString::from);
+    let crate::cli::Command::Run(run) = crate::cli::options::parse(&args).unwrap().command else {
+        panic!("run")
+    };
+    let (config, document) = run.load(tokio::runtime::Handle::current(), None).unwrap();
+    assert!(config.role.is_authority());
+    let (chain, storage) = service::chain(&config, document, None, None, None).unwrap();
     let store = shukuzo_store::testing::open(
         &directory.path().join("store"),
         chain,
@@ -71,7 +71,7 @@ async fn sealing_imports_once_and_finalizes_by_command() {
     };
     let start = Timestamp::new(1_790_000_000_000);
     let (manual, commands) = sealing::commands();
-    let trigger = sealing::seal(&author, Sealing::Manual, commands, start).unwrap();
+    let trigger = sealing::seal(&author, run.sealing.unwrap().0, commands, start).unwrap();
     let rpc = ManualSeal::new(manual).into_rpc();
     let worker = tokio::spawn(trigger.run);
     let mut parent = parts.client.info().genesis_hash;
@@ -111,22 +111,29 @@ async fn sealing_imports_once_and_finalizes_by_command() {
 
 async fn automatic(author: &Authoring<'_>, start: Timestamp) {
     let parent = author.client.info().best_hash;
-    let (_, instant) = sealing::commands();
+    let (manual, instant) = sealing::commands();
     let mut trigger = sealing::seal(author, Sealing::Instant, instant, start).unwrap();
     assert!(futures::poll!(&mut trigger.run).is_pending());
-    drop(trigger);
+    let rpc = ManualSeal::new(manual).into_rpc();
+    tokio::select! {
+        () = &mut trigger.run => panic!("instant sealing stopped"),
+        result = wait::completed("instant create", rpc.call::<_, serde_json::Value>("engine_createBlock", [true, false])) => assert!(result.unwrap()["hash"].is_string()),
+    };
+    let hash = author.client.info().best_hash;
+    assert_ne!(hash, parent);
+    tokio::select! {
+        () = trigger.run => panic!("instant sealing stopped"),
+        result = wait::completed("instant finalize", rpc.call::<_, bool>("engine_finalizeBlock", [hash])) => assert!(result.unwrap()),
+    }
+    assert_eq!(author.client.info().finalized_hash, hash);
     let mut finalized = author.client.finality_notification_stream();
     let (_, timed) = sealing::commands();
-    let interval = sealing::seal(
-        author,
-        Sealing::Interval(NonZeroU64::new(1000).unwrap()),
-        timed,
-        Timestamp::new(start.as_millis() + 24_000),
-    )
-    .unwrap();
+    let interval =
+        sealing::seal(author, Sealing::Interval(NonZeroU64::new(1000).unwrap()), timed, start)
+            .unwrap();
     let next = tokio::select! {
         () = interval.run => panic!("interval sealing stopped"),
         next = wait::completed("interval finality", finalized.next()) => next.unwrap(),
     };
-    assert_eq!(next.header.parent_hash, parent);
+    assert_eq!(next.header.parent_hash, hash);
 }

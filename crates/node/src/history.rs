@@ -126,7 +126,7 @@ impl error::Error for Refusal {}
 
 /// The directory under the data path `data` whose existence means history is still to receive:
 /// it holds the hash files and the received changes files.
-fn directory(data: &Path) -> PathBuf {
+pub(crate) fn directory(data: &Path) -> PathBuf {
     data.join("history")
 }
 
