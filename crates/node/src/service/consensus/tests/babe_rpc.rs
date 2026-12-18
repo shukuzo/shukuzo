@@ -19,7 +19,7 @@ use crate::service::Service;
 use crate::service::consensus::Consensus;
 
 pub(crate) fn module(partial: &Service, store: &Arc<Store>) -> RpcModule<()> {
-    let mut module = crate::rpc::keystore::babe::module(
+    let mut module = crate::rpc::babe::module(
         Arc::clone(&partial.parts.client),
         Arc::clone(store),
         partial.parts.keystore_container.keystore(),

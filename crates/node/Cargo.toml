@@ -92,6 +92,7 @@ sp-block-builder = { workspace = true, features = ["std"] }
 sp-inherents = { workspace = true, features = ["std"] }
 sp-transaction-pool = { workspace = true, features = ["std"] }
 sp-session = { workspace = true, features = ["std"] }
+subtensor-pq-consensus = { workspace = true, features = ["std"] }
 sp-keystore.workspace = true
 sp-consensus-aura = { workspace = true, features = ["std"] }
 sp-consensus-babe = { workspace = true, features = ["std"] }
@@ -115,7 +116,6 @@ smallvec.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "std", "time"] }
 
 [dev-dependencies]
-subtensor-pq-consensus = { workspace = true, features = ["std"] }
 nix = { workspace = true, features = ["fs", "signal", "term"] }
 wat.workspace = true
 jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport-no-tls", "macros", "server"] }

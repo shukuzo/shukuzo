@@ -997,7 +997,7 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         let expected = sdk_methods
             .method_names()
             .chain(["rpc_methods"])
-            .chain(["shukuzo_status"])
+            .chain(["shukuzo_status", "author_generatePqConsensusKeys"])
             .chain(["payment_queryInfo", "payment_queryFeeDetails"])
             .chain(SYSTEM)
             .chain(subtensor::method_names())

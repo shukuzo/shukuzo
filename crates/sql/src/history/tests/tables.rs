@@ -419,33 +419,34 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
     }
 }
 
+fn map_code(value: MetaType) -> Vec<u8> {
+    let mut declaration = pallet("Visible", value);
+    declaration.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
+        hashers: vec![v14::StorageHasher::Identity],
+        key: scale_info::meta_type::<u32>(),
+        value,
+    };
+    code(vec![declaration])
+}
+
 #[tokio::test]
 async fn typed_points_keep_unwritten_rows_after_upgrade() {
-    let runtime = |value| {
-        let mut declaration = pallet("Visible", value);
-        declaration.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
-            hashers: vec![v14::StorageHasher::Identity],
-            key: scale_info::meta_type::<u32>(),
-            value,
-        };
-        code(vec![declaration])
-    };
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     let key = |index: u32| [prefix.as_slice(), &index.encode()].concat();
     // reason: each `:code` is written one block before the layout it executes.
     let states = vec![
         BTreeMap::from([
-            (well_known_keys::CODE.to_vec(), runtime(scale_info::meta_type::<bool>())),
+            (well_known_keys::CODE.to_vec(), map_code(scale_info::meta_type::<bool>())),
             (key(0), 37_u32.encode()),
             (key(1), 10_u32.encode()),
         ]),
         BTreeMap::from([
-            (well_known_keys::CODE.to_vec(), runtime(scale_info::meta_type::<u32>())),
+            (well_known_keys::CODE.to_vec(), map_code(scale_info::meta_type::<u32>())),
             (key(0), 37_u32.encode()),
             (key(1), true.encode()),
         ]),
         BTreeMap::from([
-            (well_known_keys::CODE.to_vec(), runtime(scale_info::meta_type::<u32>())),
+            (well_known_keys::CODE.to_vec(), map_code(scale_info::meta_type::<u32>())),
             (key(0), 37_u32.encode()),
             (key(1), 12_u32.encode()),
         ]),
@@ -1058,6 +1059,35 @@ struct WithFrozen {
 #[derive(Encode, TypeInfo)]
 struct WithoutFrozen {
     free: u32,
+}
+
+#[tokio::test]
+async fn head_equality_skips_nonmatching_bytes_after_a_member_is_added() {
+    let before = map_code(scale_info::meta_type::<WithoutFrozen>());
+    let after = map_code(scale_info::meta_type::<WithFrozen>());
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
+    let key = |index: u32| [prefix.as_slice(), &index.encode()].concat();
+    let states = vec![
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), before)]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after.clone()),
+            (key(0), WithoutFrozen { free: 11 }.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after),
+            (key(0), WithFrozen { free: 12, frozen: 3 }.encode()),
+            (key(1), vec![0xFF]),
+        ]),
+    ];
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let row = tests::rows(&mut session, "SELECT value FROM Visible.Value WHERE key_0 = 0").await;
+    let value = ScalarValue::try_from_array(row.column(0), 0).unwrap();
+    let sql = "SELECT key_0 FROM Visible.Value WHERE value = $1";
+    let (plan, _) = session.prepare(sql, vec![value.into()], false).await.unwrap();
+    let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].column(0).as_primitive::<UInt32Type>().values(), &[0]);
 }
 
 /// An entry has one type on the whole chain: a member a later runtime drops stays in it and reads

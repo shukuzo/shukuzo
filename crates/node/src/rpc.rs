@@ -9,13 +9,14 @@
 //! ordinary range workers under the SDK endpoint policy.
 
 pub(crate) mod answer;
+pub(crate) mod babe;
 pub(crate) mod concurrency;
 mod eth;
 pub(crate) mod keys;
-pub(crate) mod keystore;
 pub(crate) mod memo;
 mod payment;
 pub(crate) mod point;
+pub(crate) mod pq_author;
 pub(crate) mod server;
 mod subtensor;
 
@@ -74,7 +75,7 @@ pub(crate) enum RpcError {
     /// permits before the caller writes the busy reply.
     AnswerTimeout,
     /// `babe_epochAuthorship` failed; the inner error says why.
-    Babe(keystore::babe::BabeError),
+    Babe(babe::BabeError),
     /// The serving pool or the connection holds no room for the call.
     Busy,
     /// A memoized runtime call failed.
@@ -175,8 +176,8 @@ impl From<MemoryError> for RpcError {
     }
 }
 
-impl From<keystore::babe::BabeError> for RpcError {
-    fn from(source: keystore::babe::BabeError) -> Self {
+impl From<babe::BabeError> for RpcError {
+    fn from(source: babe::BabeError) -> Self {
         Self::Babe(source)
     }
 }
@@ -311,8 +312,6 @@ fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<crate::listener::Socket>>
 /// started, as no SDK info line is under the node's filter and Shukuzo's informant reads
 /// sc-informant's sources. Telemetry is not started: `new_full` passes no telemetry, so nothing
 /// gathers the host's sysinfo or connects to the endpoints a chain spec lists.
-/// No session keys are generated: the SDK generates them only from a development seed
-/// (`sp-session` `lib.rs:120-122`), which no Shukuzo command line states.
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own `sc_service::Error`, which `spawn_tasks` returns"
@@ -401,7 +400,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     // started without pruning flags selects the SDK's JSON-RPC set by its own.
     let (state_pruning, blocks_pruning) = crate::cli::pruning::sdk(backend.pruning());
     let state_pruning = Some(state_pruning);
-    let babe = keystore::babe::module(
+    let babe = babe::module(
         Arc::clone(&client),
         Arc::clone(&backend),
         Arc::clone(&keystore),

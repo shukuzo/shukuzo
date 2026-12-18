@@ -346,11 +346,17 @@ fn encode_value_literal(
         return Ok(None);
     };
     let mut scratch = charge.split(0);
-    let declaration =
+    let mut declaration =
         shukuzo_core::schema::alignment::Shape::bound_reserved("value", tree, &mut scratch)
             .map_err(error::external("history projection"))?;
     if !aligned_domain.shape().same_encoding(&declaration) {
-        return Ok(None);
+        // An added member changes the aligned key. Its SQL type changes only when an
+        // option needs a tag to distinguish None from an absent member.
+        let (field, _owner) =
+            declaration.argument().map_err(error::external("history projection"))?;
+        if field.data_type() != aligned_domain.field().data_type() {
+            return Ok(None);
+        }
     }
     match declaration.native_literal(literal, 0, ss58, charge) {
         Ok(encoded) => Ok(encoded),

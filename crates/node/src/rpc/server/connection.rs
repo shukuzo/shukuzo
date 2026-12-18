@@ -264,6 +264,9 @@ impl Drop for Open {
 }
 
 /// One accepted connection's socket and buffers, and what it answers from.
+///
+/// Dropping a connection unregisters it from the idle list and returns its place before EOF.
+#[clippy::has_significant_drop]
 pub(crate) struct Connection {
     pub read: Buffer,
     pub output: Output,
@@ -273,11 +276,9 @@ pub(crate) struct Connection {
     pub peer: SocketAddr,
     pub stop: watch::Receiver<bool>,
     pub last: framing::Last,
-    /// Dropped before `socket`, so the connection is no longer idle when its place returns.
     pub parking: Parking,
-    /// The socket's places, taken at accept, and its first-request deadline.
+    /// The socket's place, taken at accept, and its first-request deadline.
     pub socket: crate::sockets::Socket,
-    /// Dropped after `socket`, so its place is free before the peer sees EOF.
     pub stream: TcpStream,
     #[expect(
         dead_code,
@@ -939,6 +940,13 @@ impl Connection {
                 Ok(None) | Err(_) => return Next::Close,
             }
         }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.parking = Parking::default();
+        self.socket.release();
     }
 }
 

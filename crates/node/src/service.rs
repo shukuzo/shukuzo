@@ -70,6 +70,7 @@ use crate::service::proof::WarpProvider;
 mod authoring;
 pub mod consensus;
 pub(crate) mod engines;
+pub(crate) mod keystore;
 mod proof;
 
 pub type ClientOf<B, E> =
@@ -497,7 +498,7 @@ pub struct Inputs {
 /// Returns the first input error from the node key or keystore path.
 pub fn inputs(config: &Configuration) -> Result<Inputs, std::io::Error> {
     let existing_key = existing_node_key(&config.network.node_key)?;
-    let _ = crate::rpc::keystore::location(config)?;
+    let _ = keystore::location(config)?;
     Ok(Inputs { existing_key })
 }
 
@@ -722,7 +723,7 @@ pub fn new_partial(
             .cross()
             .map_err(|error| sc_service::Error::Other(shukuzo_core::error::report(&error)))?;
     }
-    let keystore_container = crate::rpc::keystore::prepare(config)
+    let keystore_container = keystore::prepare(config)
         .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
     let mut task_manager =
         TaskManager::new(config.tokio_handle.clone(), config.prometheus_registry())?;
@@ -880,6 +881,8 @@ fn new_full(
         head_executing,
         start,
     } = parts;
+    let keys = keystore::authorities(&config, &client, keystore_container)?;
+    let keystore: sp_keystore::KeystorePtr = Arc::<keystore::Keys>::clone(&keys);
     let consensus = engines.state();
     let _network_guard = phase(&config, "network")?;
     let registry = config.prometheus_registry().cloned();
@@ -1051,7 +1054,6 @@ fn new_full(
             metrics_registry: registry.as_ref(),
             metrics,
         })?;
-    let keystore: sp_keystore::KeystorePtr = keystore_container.keystore();
     let trigger = if config.role.is_authority() {
         let authoring = authoring::Authoring {
             config: &config,
@@ -1239,10 +1241,12 @@ fn new_full(
     let rpc_builder = {
         let (client, transaction_pool) = (Arc::clone(&client), Arc::clone(&transaction_pool));
         Box::new(move |_| {
-            Ok(SystemApiServer::<H256, AccountId32, u32>::into_rpc(System::new(
+            let mut module = SystemApiServer::<H256, AccountId32, u32>::into_rpc(System::new(
                 Arc::clone(&client),
                 Arc::clone(&transaction_pool),
-            )))
+            ));
+            crate::rpc::pq_author::register(&mut module, Arc::clone(&keys))?;
+            Ok(module)
         })
     };
     let (published, status) = tokio::sync::watch::channel(None);

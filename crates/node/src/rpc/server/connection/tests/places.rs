@@ -425,20 +425,22 @@ impl<F: Send, C: Fn() + Send + Sync> Wake for AtRelease<F, C> {
     }
 }
 
-/// The chosen connection returns its address share before its place, so an arrival from
-/// that address can take the place as soon as it becomes free.
 #[tokio::test]
 async fn a_freed_place_admits_an_arrival_from_the_same_address() {
-    let mut listener = Listener::new(1);
-    let mut client = listener.connect().await;
-    let mut serving = Box::pin(listener.next().await.serve());
-    echo(&mut client, serving.as_mut(), 1).await;
+    for cancel in [false, true] {
+        let mut listener = Listener::new(1);
+        let mut client = listener.connect().await;
+        let mut serving = Box::pin(listener.next().await.serve());
+        echo(&mut client, serving.as_mut(), 1).await;
 
-    let endpoint = Arc::clone(&listener.endpoint);
-    let address = listener.address.ip();
-    assert!(endpoint.idle.close_oldest(&address));
-    {
+        let endpoint = Arc::clone(&listener.endpoint);
+        let address = listener.address.ip();
+        // Probe the kernel directly during the wake, before Tokio can update readiness.
+        let probe = client.into_std().unwrap();
+        let mut client = TcpStream::from_std(probe.try_clone().unwrap()).unwrap();
         let check = move || {
+            assert!(!endpoint.idle.close_oldest(&address));
+            assert_eq!(probe.peek(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
             assert!(
                 endpoint.sockets.admit().is_some(),
                 "the freed place refused an arrival from the same address"
@@ -450,9 +452,14 @@ async fn a_freed_place_admits_an_arrival_from_the_same_address() {
         let waker = Waker::from(Arc::clone(&observed));
         assert!(freed.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
         *observed.waiting.lock() = Some(freed);
-        wait::completed("the connection releases its place", serving).await;
+        if cancel {
+            drop(serving);
+        } else {
+            assert!(listener.endpoint.idle.close_oldest(&address));
+            wait::completed("the connection releases its place", serving).await;
+        }
         assert!(observed.waiting.lock().take().is_none(), "release did not wake the waiter");
+        eof(&mut client).await;
+        listener.stop().await;
     }
-    eof(&mut client).await;
-    listener.stop().await;
 }
