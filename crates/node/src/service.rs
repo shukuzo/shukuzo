@@ -871,7 +871,7 @@ fn build_pool(
 )]
 fn new_full(
     listeners: Listeners,
-    config: Configuration,
+    mut config: Configuration,
     parts: Parts,
     task_manager: &mut TaskManager,
     process_start: &Moment,
@@ -895,6 +895,9 @@ fn new_full(
     let registry = config.prometheus_registry().cloned();
     let spawn: &dyn SpawnNamed = &task_manager.spawn_handle();
     let essential: &dyn SpawnEssentialNamed = &task_manager.spawn_essential_handle();
+    if !listeners.listens_for_peers() {
+        config.network.listen_addresses.clear();
+    }
     let mut net_config = FullNetworkConfiguration::<_, _, Litep2pNetworkBackend>::new(
         &config.network,
         registry.clone(),
@@ -1143,8 +1146,7 @@ fn new_full(
         .boxed(),
     );
     // reason: litep2p drops a listen address it cannot bind and starts without it
-    // (`litep2p-0.9.5` `transport/common/listener.rs:271`), which would leave the node without
-    // peers for ever.
+    // (`litep2p-0.9.5` `transport/common/listener.rs:271`).
     let requested = &config.network.listen_addresses;
     if !requested.is_empty() && network.listen_addresses().is_empty() {
         let addresses: Vec<String> = requested.iter().map(|address| format!("{address}")).collect();

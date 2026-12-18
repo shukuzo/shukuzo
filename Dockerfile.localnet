@@ -1,0 +1,23 @@
+FROM ghcr.io/raofoundation/subtensor-localnet@sha256:17ab4b44804911888247a034f8dfb081ba1472335278ad3310a7e3b711e1a3c6 AS stock
+
+FROM ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /target/non-fast-runtime/release \
+    && ln -s /usr/local/bin/node-subtensor /target/non-fast-runtime/release/node-subtensor
+
+COPY --from=stock /scripts/ /scripts/
+COPY --from=stock /target/fast-runtime/release/node_subtensor_runtime.compact.compressed.wasm /target/fast-runtime/release/
+COPY --chmod=755 <<'EOF' /target/fast-runtime/release/node-subtensor
+#!/bin/sh
+export SUBTENSOR_LOCALNET_RUNTIME_WASM="${SUBTENSOR_LOCALNET_RUNTIME_WASM-/target/fast-runtime/release/node_subtensor_runtime.compact.compressed.wasm}"
+exec /usr/local/bin/node-subtensor "$@"
+EOF
+COPY target/production/shukuzo /usr/local/bin/node-subtensor
+
+ENV BUILD_BINARY=0 RUN_IN_DOCKER=1
+EXPOSE 30334-30336 9944-9946
+HEALTHCHECK --interval=5s --timeout=3s --start-period=90s --retries=6 CMD ["/scripts/localnet_healthcheck.sh"]
+ENTRYPOINT ["/scripts/localnet.sh"]
+CMD ["True"]

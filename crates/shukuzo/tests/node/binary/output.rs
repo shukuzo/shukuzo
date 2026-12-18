@@ -569,7 +569,7 @@ fn stop_during_start_is_named() {
 }
 
 #[test]
-fn an_occupied_default_leaves_only_its_listener_off() {
+fn a_second_node_skips_busy_default_listeners_and_dials_out_only() {
     let (directory, chain, base) = generated_chain();
     binary::declare(&chain, 32);
     let start = |path| binary::started(binary::command(&[]), &chain, Some(path), &["--no-mdns"]);
@@ -580,14 +580,21 @@ fn an_occupied_default_leaves_only_its_listener_off() {
     let (second, lines) = start(second_base.as_path());
     let deadline = wait::Deadline::new(wait::START);
     let mut seen = Vec::new();
-    loop {
+    let address = loop {
         let line = binary::line(&lines, &deadline, "second RPC server", &seen);
-        if line.contains(rpc) {
-            break;
+        if let Some(address) = binary::announcement(&line, rpc) {
+            break address.to_owned();
         }
+        assert!(!line.contains("P2P addresses="), "{line}");
         seen.push(line);
-    }
-    for (port, flag) in [(":8815", "--flight-port"), (":9615", "--prometheus-port")] {
+    };
+    assert_eq!(
+        binary::rpc(&address, "system_localListenAddresses", serde_json::json!([]), wait::ANSWER),
+        serde_json::json!([])
+    );
+    for (port, flag) in
+        [(":30333", "--port"), (":8815", "--flight-port"), (":9615", "--prometheus-port")]
+    {
         let warnings = seen.iter().filter(|line| {
             line.contains(" WARN shukuzo::serve: Service disabled")
                 && line.contains(port)
@@ -603,7 +610,7 @@ fn an_occupied_default_leaves_only_its_listener_off() {
 fn operator_field_filters_keep_server_and_store_announcements() {
     let (_directory, chain, base) = generated_chain();
     for new in [true, false] {
-        let mut process = binary::command(&["--flight-port=0"]);
+        let mut process = binary::command(&["--flight-port=0", binary::LOOPBACK]);
         let _ = process.env_remove("RUST_LOG");
         let (running, lines) = binary::started(
             process,

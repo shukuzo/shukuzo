@@ -877,16 +877,16 @@ fn announce_serving(
     rpc: &RpcHandlers,
     listening: Option<&str>,
 ) {
-    event::Serving::P2P {
-        addresses: &(network
-            .listen_addresses()
-            .iter()
-            .map(|address| format!("{address}"))
-            .collect::<Vec<_>>()
-            .join(",")),
-        peer_id: &format!("{}", network.local_peer_id()),
+    let p2p = network
+        .listen_addresses()
+        .iter()
+        .map(|address| format!("{address}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    if !p2p.is_empty() {
+        event::Serving::P2P { addresses: &p2p, peer_id: &format!("{}", network.local_peer_id()) }
+            .emit();
     }
-    .emit();
     let rpc_addresses = rpc.listen_addresses().iter().map(socket).collect::<Vec<_>>().join(",");
     if !rpc_addresses.is_empty() {
         event::Serving::Rpc { addresses: &rpc_addresses }.emit();

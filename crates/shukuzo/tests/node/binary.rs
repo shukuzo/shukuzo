@@ -21,6 +21,8 @@ use sp_storage::well_known_keys;
 
 use crate::setup;
 
+const LOOPBACK: &str = "--listen-addr=/ip4/127.0.0.1/tcp/0";
+
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shukuzo"));
     let _ = command.env_remove("RUST_LOG").args(args);
@@ -54,6 +56,7 @@ fn limited(
         // (`rpc-servers/src/lib.rs:201`).
         "--log",
         "shukuzo_node::listener=debug",
+        LOOPBACK,
     ]);
     started(shell, chain, Some(base), &["--no-prometheus", "--flight-port=0"])
 }
@@ -634,7 +637,7 @@ fn a_refused_pruning_change_writes_no_executor_cache() {
             "--state-pruning",
             "archive-canonical",
             "--no-prometheus",
-            "--listen-addr=/ip4/127.0.0.1/tcp/0",
+            LOOPBACK,
             "--reserved-only",
             "--rpc-port=0",
             "--flight-port=0",
@@ -904,7 +907,7 @@ pub(crate) fn node_with(
     blocks_per_file: u32,
 ) -> (Running, mpsc::Receiver<std::io::Result<String>>) {
     declare(chain, blocks_per_file);
-    started(command(&["--flight-port=0"]), chain, base, extra)
+    started(command(&["--flight-port=0", LOOPBACK]), chain, base, extra)
 }
 
 /// Declares in the chain file `chain` that a new store keeps files of `blocks_per_file` blocks and
@@ -917,8 +920,7 @@ fn declare(chain: &Path, blocks_per_file: u32) {
     fs::write(chain, serde_json::to_vec(&document).unwrap()).unwrap();
 }
 
-/// The service command `program` runs as `node_with` runs it. Its peers listen on an ephemeral
-/// loopback port, the node runs no mDNS discovery, and only the
+/// The service command `program` runs with its own P2P addresses. Only the
 /// `--reserved-nodes` of `extra` are its peers: tests on one machine run nodes of the same
 /// generated chain at once, and a node that found another would count it as a peer.
 fn started(
@@ -930,9 +932,6 @@ fn started(
     let _ = program.args(["--chain", chain.to_str().unwrap()]);
     if let Some(base) = base {
         let _ = program.arg("--base-path").arg(base);
-    }
-    if !extra.contains(&"--listen-addr") {
-        let _ = program.arg("--listen-addr=/ip4/127.0.0.1/tcp/0");
     }
     let mut child = program
         .args(["--reserved-only", "--rpc-port", "0"])
@@ -1092,9 +1091,8 @@ fn rpc(
         .unwrap()["result"]
         .clone()
 }
-/// A listener whose address is in use, Flight SQL, JSON-RPC or Prometheus, stops the service
-/// command before it opens the store, naming the listener and its address, on IPv4 and IPv6 alike;
-/// no listener retries on another port.
+/// A busy requested address stops startup before the store opens, naming the listener and
+/// address on IPv4 and IPv6 alike.
 #[test]
 fn bind_errors_name_the_listener() {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1107,6 +1105,8 @@ fn bind_errors_name_the_listener() {
         })
         .unwrap();
     let port6 = held6.local_addr().unwrap().port().to_string();
+    let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let p2p_port = wildcard.local_addr().unwrap().port().to_string();
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = directory.path().join("chain.json");
     fs::write(
@@ -1126,13 +1126,13 @@ fn bind_errors_name_the_listener() {
         ("--rpc-port", port.as_str(), named("JSON-RPC")),
         ("--rpc-port", port6.as_str(), named6("JSON-RPC")),
         ("--prometheus-port", port.as_str(), named("Prometheus")),
+        ("--port", p2p_port.as_str(), format!("bind the P2P listener at 0.0.0.0:{p2p_port}")),
         ("--listen-addr", p2p.as_str(), named("P2P")),
         ("--listen-addr", p2p6.as_str(), named6("P2P")),
     ] {
-        // reason: `--listen-addr` takes the place of `--port`.
-        let mut ports = if flag == "--listen-addr" { Vec::new() } else { vec!["--port", "0"] };
-        for other in ["--flight-port", "--rpc-port"] {
-            if flag != other {
+        let mut ports = Vec::new();
+        for other in ["--port", "--flight-port", "--rpc-port"] {
+            if flag != other && !(flag == "--listen-addr" && other == "--port") {
                 ports.extend([other, "0"]);
             }
         }
@@ -1315,7 +1315,7 @@ fn an_invalid_node_key_preserves_the_stored_window_and_its_readable_history() {
         "--node-key-file",
         key.to_str().unwrap(),
         "--no-prometheus",
-        "--listen-addr=/ip4/127.0.0.1/tcp/0",
+        LOOPBACK,
         "--reserved-only",
         "--rpc-port=0",
         "--flight-port=0",
@@ -1425,7 +1425,7 @@ fn check_store_refuses_a_dirty_foreign_request_ledger_without_writing() {
                 "--no-prometheus",
                 "--reserved-only",
                 "--state-pruning=archive-canonical",
-                "--listen-addr=/ip4/127.0.0.1/tcp/0",
+                LOOPBACK,
                 "--rpc-port=0",
                 "--flight-port=0",
                 "--node-key-file",

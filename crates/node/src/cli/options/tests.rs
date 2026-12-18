@@ -51,7 +51,7 @@ fn a_bare_command_follows_finney_with_the_node_defaults() {
     assert!(!run.rate_limit.trust_proxy_headers);
     assert_eq!(run.metrics, Metrics::Served);
     assert_eq!(run.ports, defaults.ports);
-    assert_eq!((run.ports.p2p, run.ports.rpc, run.ports.prometheus), (30333, 9944, None));
+    assert_eq!((run.ports.p2p, run.ports.rpc, run.ports.prometheus), (None, 9944, None));
     assert_eq!(run.ports.flight, None);
     assert_eq!(run.peers, Peers::Any);
     assert_eq!(run.node_key, NodeKey::Default);
@@ -129,7 +129,7 @@ fn every_fact_option_is_read_in_each_spelling() {
     );
     assert_eq!(
         (run.ports.p2p, run.ports.rpc, run.ports.flight, run.ports.prometheus),
-        (1, 2, Some(3), Some(4))
+        (Some(1), 2, Some(3), Some(4))
     );
     assert_eq!(run.public.len(), 1);
     assert_eq!((run.bootnodes.len(), run.reserved.len()), (1, 1));
@@ -216,7 +216,7 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
         ["db-cache", "in-peers", "no-telemetry", "warm-up-trie-cache", "execution",]
     );
     let Command::Run(run) = cli.command else { panic!("the service command") };
-    assert_eq!((run.ports.p2p, run.ports.rpc), (30334, 2));
+    assert_eq!((run.ports.p2p, run.ports.rpc), (Some(30334), 2));
     assert_eq!(misuse(&["--execution"]), Misuse::MissingValue(String::from("--execution")));
     assert_eq!(misuse(&["--no-mdns=yes"]), Misuse::UnexpectedValue(String::from("--no-mdns")));
 }

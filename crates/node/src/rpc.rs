@@ -243,13 +243,13 @@ impl From<Box<Error>> for RpcError {
 /// The service command's reserved sockets, bound before its store opens and listening only once
 /// each server starts.
 ///
-/// An address in use is refused before the long open, naming the listener and its address, while
-/// connections arriving during the open are refused at once. litep2p binds the P2P listen
+/// A busy required address stops the command before the long open. Connections arriving during
+/// the open are refused at once. litep2p binds the P2P listen
 /// addresses itself as the network is built (`sc-network` `litep2p/mod.rs:281-338`), so their
 /// sockets are held only until then ([`Listeners::release`]).
 pub struct Listeners {
     serving: Serving,
-    p2p: Vec<crate::listener::Socket>,
+    p2p: Option<Vec<crate::listener::Socket>>,
 }
 
 /// The JSON-RPC listeners and Prometheus endpoint the node serves on.
@@ -271,6 +271,11 @@ impl Listeners {
     /// Whether the metrics server owns a socket.
     pub fn serves_metrics(&self) -> bool {
         self.serving.prometheus.is_some()
+    }
+
+    /// Whether the network should bind its listen addresses.
+    pub(crate) const fn listens_for_peers(&self) -> bool {
+        self.p2p.is_some()
     }
 
     /// Closes the P2P sockets as the network is built, so litep2p binds their addresses. Another
@@ -300,7 +305,12 @@ pub fn reserve(
         }
         None => None,
     };
-    let p2p = p2p(&config.network.listen_addresses)?;
+    let sockets = p2p(&config.network.listen_addresses);
+    let p2p = if run.listen.is_empty() {
+        crate::listener::available(sockets, run.ports.p2p)?
+    } else {
+        Some(sockets?)
+    };
     let warp_sync_checkpoint_rpc = run.warp_sync_checkpoint_rpc.is_some();
     Ok(Listeners {
         serving: Serving { rpc, warp_sync_checkpoint_rpc, prometheus, clock, filter_seed },
@@ -310,7 +320,7 @@ pub fn reserve(
 
 /// The sockets of the P2P listen addresses, bound without the `SO_REUSEPORT` litep2p sets on its
 /// own (`litep2p-0.9.5` `transport/common/listener.rs:266-270`), so a port another node listens on
-/// is refused. An IPv6 address the host has no interface for is left out, as litep2p leaves it out
+/// is detected. An IPv6 address the host has no interface for is left out, as litep2p leaves it out
 /// and as the Flight SQL pair leaves it out.
 fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<crate::listener::Socket>> {
     let mut bound = Vec::new();

@@ -286,10 +286,10 @@ pub enum Sealing {
     Interval(core::num::NonZeroU64),
 }
 
-/// An omitted Flight or Prometheus port leaves that service off if its default is occupied.
+/// Only JSON-RPC requires its default port to be free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ports {
-    pub p2p: u16,
+    pub p2p: Option<u16>,
     pub rpc: u16,
     pub flight: Option<u16>,
     pub prometheus: Option<u16>,
@@ -348,7 +348,7 @@ impl Run {
         },
         prometheus: Interfaces::Localhost,
         metrics: Metrics::Served,
-        ports: Ports { p2p: P2P_PORT, rpc: RPC_PORT, flight: None, prometheus: None },
+        ports: Ports { p2p: None, rpc: RPC_PORT, flight: None, prometheus: None },
         listen: Vec::new(),
         public: Vec::new(),
         bootnodes: Vec::new(),
@@ -821,7 +821,7 @@ fn network(
     };
     let mut listen_addresses = run.listen.clone();
     if listen_addresses.is_empty() {
-        let port = run.ports.p2p;
+        let port = run.ports.p2p.unwrap_or(P2P_PORT);
         for ip in [Protocol::Ip6(Ipv6Addr::UNSPECIFIED), Protocol::Ip4(Ipv4Addr::UNSPECIFIED)] {
             let mut address = Multiaddr::empty().with(ip).with(Protocol::Tcp(port));
             if !run.role.is_authority() {

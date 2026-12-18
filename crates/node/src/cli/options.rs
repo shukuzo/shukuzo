@@ -987,7 +987,7 @@ impl Root {
             );
         }
         Ok(crate::cli::Ports {
-            p2p: self.port.unwrap_or(Run::DEFAULT.ports.p2p),
+            p2p: self.port,
             rpc: self.rpc_port.unwrap_or(Run::DEFAULT.ports.rpc),
             flight: self.flight_port,
             prometheus: self.prometheus_port,
