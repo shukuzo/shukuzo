@@ -43,6 +43,15 @@ sha256sum target/production/shukuzo
 
 Expect version `0.1.0`. Keep the commit and executable SHA-256 to identify the build. On macOS use `shasum -a 256` for the executable. If you set a custom Cargo target directory, use its production subdirectory in both paths.
 
+## Docker
+
+```sh
+docker run -d --name shukuzo --restart unless-stopped --stop-timeout 300 \
+  --network host -v shukuzo:/data ghcr.io/shukuzo/node
+```
+
+The image is the release binary on distroless `cc`, run as user 65532 with its store in the `/data` volume. To build it from a checkout, build the release binary and run `docker build -t shukuzo .`.
+
 ## Develop
 
 [Build on the crates](docs/CRATES.md) covers public APIs, examples and contributor checks.
