@@ -143,7 +143,7 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
     config.prometheus_config = Some(PrometheusConfig { port, registry });
     let listeners = crate::rpc::reserve(
         &config,
-        run.ports.prometheus,
+        &run,
         crate::rpc::tests::clock,
         [7, 19],
         core::num::NonZero::<usize>::MIN,

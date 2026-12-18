@@ -73,13 +73,13 @@ pub(crate) struct Document {
 
 pub mod input;
 
-/// Subtensor's trusted checkpoint: a finalized header that schedules an authority set change, and
-/// the authority set that finalized it, each SCALE-encoded as `0x`-prefixed hex.
+/// Subtensor's trusted checkpoint, with an ordinary block's proof after a forced change.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GrandpaWarpSyncCheckpoint {
     finalized_block_header: String,
     grandpa_authority_set: String,
+    finalized_justification: Option<String>,
 }
 
 fn decode_checkpoint(hex: &str) -> Result<Vec<u8>, StoreError> {
@@ -94,9 +94,6 @@ impl GrandpaWarpSyncCheckpoint {
     fn hard_fork(&self) -> Result<(AuthoritySetHardFork, H256), StoreError> {
         let header: Header =
             shukuzo_core::scale::decode_all(&decode_checkpoint(&self.finalized_block_header)?)?;
-        if !crate::finality::schedules(&header) {
-            return Err(StoreError::InvalidCheckpoint);
-        }
         // reason: a warp proof request begins at the checkpoint's parent.
         if header.number == 0 {
             return Err(StoreError::InvalidCheckpoint);
@@ -105,6 +102,16 @@ impl GrandpaWarpSyncCheckpoint {
         let mut input = encoded.as_slice();
         let set_id = u64::decode(&mut input)?;
         let authorities = crate::finality::decode_authorities(input)?;
+        if let Some(proof) = &self.finalized_justification {
+            crate::finality::verify_recovery(
+                &header,
+                set_id,
+                &authorities,
+                &decode_checkpoint(proof)?,
+            )?;
+        } else if !crate::finality::schedules(&header) {
+            return Err(StoreError::InvalidCheckpoint);
+        }
         Ok((
             AuthoritySetHardFork {
                 set_id,
@@ -201,6 +208,7 @@ pub struct Spec<N> {
     name: String,
     fork_id: Option<String>,
     checkpoint: Option<(H256, u32)>,
+    recovery: bool,
     warp_begin: H256,
 }
 
@@ -533,6 +541,9 @@ impl Request {
                 name: spec.name,
                 fork_id: spec.fork_id,
                 checkpoint: checkpoint_block,
+                recovery: spec
+                    .grandpa_warp_sync_checkpoint
+                    .is_some_and(|declared| declared.finalized_justification.is_some()),
                 warp_begin,
             },
             storage,
@@ -732,13 +743,13 @@ impl<N> Spec<N> {
         self.checkpoint
     }
 
-    /// Where a warp proof request begins, and the hard fork whose set the proof is verified from
-    /// there: the declared checkpoint's parent and the checkpoint, whose set finalized it, or
-    /// genesis and no hard fork where the chain input declares no checkpoint. Every peer holding
-    /// the parent and declaring no later hard fork answers with the checkpoint's own fragment
-    /// first, whether or not it knows the checkpoint, because the checkpoint ends the set its
-    /// parent is in; the SDK's generator opens at the latest hard fork it declares above the
-    /// start (`warp_proof.rs:146-160`).
+    /// The ordinary block whose recovery justification the chain input verified.
+    pub(crate) fn recovery(&self) -> Option<(H256, u32)> {
+        self.checkpoint.filter(|_| self.recovery)
+    }
+
+    /// Warp starts at genesis or requests the checkpoint from its parent. An ordinary
+    /// checkpoint ends no set, so serving peers must declare it too.
     pub fn warp_start(&self) -> (H256, Option<&AuthoritySetHardFork>) {
         let fork = self.checkpoint.map(|block| {
             self.extension
@@ -777,6 +788,7 @@ impl<N> Spec<N> {
             name: self.name,
             fork_id: self.fork_id,
             checkpoint: self.checkpoint,
+            recovery: self.recovery,
             warp_begin: self.warp_begin,
         }
     }

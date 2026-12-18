@@ -491,6 +491,16 @@ impl Sets {
         let span = self.spans.get(after.checked_sub(1)?)?;
         Some((span.set_id, &span.voters))
     }
+
+    fn required(&self, number: u32, kept: Vec<Proved>, recovery: Option<u32>) -> Derived {
+        // Recovered set ends remain provisional until the derived roster agrees at the checkpoint.
+        let changes = if recovery.is_some_and(|height| number <= height) {
+            Vec::new()
+        } else {
+            self.changes().collect()
+        };
+        Derived::Required { number, kept, changes }
+    }
 }
 
 /// The result of settling received proofs. Required transition proofs are retried separately.
@@ -721,15 +731,16 @@ impl Store {
         tables: crate::finality::HeaderTables<'_>,
         number: u32,
         last: u32,
-    ) -> Result<Option<crate::finality::Row>, StoreError> {
+    ) -> Result<crate::finality::Row, StoreError> {
         if number == 0 {
-            return Ok(Some(crate::finality::Row {
+            return Ok(crate::finality::Row {
                 header: self.chain().genesis().clone(),
                 proof: None,
                 encoded: Vec::new(),
-            }));
+            });
         }
-        crate::finality::header(self, tables, number, Some(last))
+        crate::finality::header(self, tables, number, Some(last))?
+            .ok_or(StoreError::MissingHeader { block: number })
     }
 
     fn derive_sets_from(
@@ -753,11 +764,15 @@ impl Store {
         if let Some(sets) = self.cached_sets(first, signal.as_ref(), fork, last) {
             return Ok(Derived::Complete { sets, kept: Vec::new() });
         }
+        let recovery =
+            self.chain().recovery().filter(|(_, height)| *height <= last).map(|(_, height)| height);
         let mut fold = crate::finality::AuthoritySet::with_checkpoint(
             fork_list,
             self.chain().checkpoint().as_ref(),
         )?;
-        let (events, until) = crate::finality::signal_events(&signals, first, last, fork_list)?;
+        let mut forced = Vec::new();
+        let (events, until) =
+            crate::finality::signal_events(&signals, first, last, fork_list, &mut forced)?;
         drop(signals);
         let mut spans =
             vec![Span { first, set_id: fold.set_id(), voters: fold.voters(), enacted: false }];
@@ -766,26 +781,29 @@ impl Store {
         let tables =
             crate::finality::HeaderTables { blocks: &blocks, published: &published.published };
         for number in events {
-            let row = self.event_header(tables, number, last)?;
-            let Some(crate::finality::Row { header, proof: stored, encoded: _ }) = row else {
-                return Err(StoreError::MissingHeader { block: number });
-            };
+            let crate::finality::Row { header, proof: stored, encoded: _ } =
+                self.event_header(tables, number, last)?;
             let hash = header.hash();
-            let supplied = received
-                .get(&number)
-                .filter(|(expected, _)| *expected == hash)
-                .map(|(_, proof)| *proof);
             let evidence = match stored.as_deref() {
                 Some(proof) => Some(proof),
-                None => supplied,
+                None => received
+                    .get(&number)
+                    .filter(|(expected, _)| *expected == hash)
+                    .map(|(_, proof)| *proof),
             };
             let before = fold.verifying(number);
             let before_voters = fold.verifying_voters(number);
-            let ControlFlow::Continue(verified) = fold.settle(&header, evidence)? else {
+            let anchored = recovery
+                .filter(|height| number < *height)
+                .map(|height| crate::finality::Recovery::at(&forced, number, height));
+            let ControlFlow::Continue(crate::finality::Settled { proof: verified, median }) =
+                fold.settle(&header, evidence, anchored)?
+            else {
                 let sets = Sets { first, signal, fork, until, spans };
-                return Ok(Derived::Required { number, kept, changes: sets.changes().collect() });
+                return Ok(sets.required(number, kept, recovery));
             };
-            let enacted = fold.set_id() != before;
+            let previous_end =
+                if fold.set_id() != before { Some(median.unwrap_or(number)) } else { None };
             if stored.is_none()
                 && let Some(proof) = verified
             {
@@ -793,14 +811,8 @@ impl Store {
             }
             let fork_start =
                 number != first && fork_list.iter().any(|hard_fork| hard_fork.block.1 == number);
-            push_spans(
-                &mut spans,
-                &fold,
-                number,
-                before,
-                before_voters,
-                Starts { fork: fork_start, enacted },
-            )?;
+            let starts = Starts { fork: fork_start, previous_end };
+            push_spans(&mut spans, &fold, number, before, before_voters, starts)?;
         }
         let sets = Arc::new(Sets { first, signal, fork, until, spans });
         Ok(Derived::Complete { sets, kept })
@@ -812,8 +824,8 @@ impl Store {
 struct Starts {
     /// A hard fork starts at the block.
     fork: bool,
-    /// The block enacts a set change, so a span begins after it.
-    enacted: bool,
+    /// The previous set's end, the median for a forced change.
+    previous_end: Option<u32>,
 }
 
 /// Adds the spans that begin at block `number`, which set `set_id` of `voters` verified: one
@@ -826,14 +838,15 @@ fn push_spans(
     voters: Arc<Authorities>,
     starts: Starts,
 ) -> Result<(), StoreError> {
-    let Starts { fork: fork_start, enacted } = starts;
+    let Starts { fork: fork_start, previous_end } = starts;
     if fork_start {
         spans.push(Span { first: number, set_id, voters, enacted: false });
     }
-    if enacted {
-        let Some(next) = number.checked_add(1) else {
-            return Err(StoreError::BlockNumberOverflow);
-        };
+    if let Some(end) = previous_end {
+        let Some(next) = end.checked_add(1) else { return Err(StoreError::BlockNumberOverflow) };
+        if spans.last().is_some_and(|span| next < span.first) {
+            return Err(StoreError::InvalidAuthorityChanges);
+        }
         spans.push(Span {
             first: next,
             set_id: fold.set_id(),
@@ -1655,7 +1668,7 @@ mod tests {
             let id = contiguous.verifying(number);
             let voters = contiguous.verifying_voters(number);
             assert_eq!(sets.at(number, head), Some((id, &*voters)), "block {number}");
-            contiguous.append(finalized).unwrap();
+            let _ = contiguous.append(finalized).unwrap();
         }
 
         let recorded = store.set_changes().unwrap();

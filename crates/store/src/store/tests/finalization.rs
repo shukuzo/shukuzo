@@ -295,7 +295,7 @@ fn commits_in_one_transaction() {
             .insert(0, (header1.number, finalized1.hash().0))
             .unwrap();
         let mut authorities = store.authority_set();
-        authorities.append(&finalized1).unwrap();
+        let _ = authorities.append(&finalized1).unwrap();
         authorities.write(&write, crate::store::Recorder::Client).unwrap();
         store.replace_authorities(authorities);
         let published = store.core.published.load_full();

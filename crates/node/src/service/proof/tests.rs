@@ -57,7 +57,7 @@ fn changing(
         delay: 0,
     };
     let log = if forced {
-        sp_consensus_grandpa::ConsensusLog::<u32>::ForcedChange(0, change)
+        sp_consensus_grandpa::ConsensusLog::<u32>::ForcedChange(3, change)
     } else {
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change)
     };
@@ -334,6 +334,68 @@ fn warp_proof_refuses_gaps_and_unconfigured_forced_changes() {
     assert!(matches!(error, shukuzo_store::StoreError::MissingHardFork { block: 6 }), "{error:?}");
     assert_eq!(store.set_changes().unwrap(), before);
     assert_eq!(store.justified().unwrap(), Some(10));
+
+    let mut headers = headers;
+    headers[5] = changing(&headers[4], 3, false);
+    headers[6] = changing(&headers[5], 2, true);
+    headers[7] = changing(&headers[6], 3, false);
+    for number in 8..=10 {
+        headers[number] = history::child(&headers[number - 1], headers[0].state_root);
+    }
+    let directory = shukuzo_test_utils::directory::scratch();
+    let mut spec: serde_json::Value =
+        serde_json::from_slice(&generated::document(&[(start, 0)])).unwrap();
+    let voters: sp_consensus_grandpa::AuthorityList =
+        vec![(tests::authority(3).public().into(), 1)];
+    spec["grandpaWarpSyncCheckpoint"] = serde_json::json!({
+        "finalizedBlockHeader": format!("0x{}", hex::encode(headers[8].encode())),
+        "grandpaAuthoritySet": format!("0x{}", hex::encode((3_u64, voters).encode())),
+        "finalizedJustification": format!("0x{}", hex::encode(stored(&headers[8], 3))),
+    });
+    let (chain, storage) = shukuzo_store::chain::Request::try_new(
+        &serde_json::to_vec(&spec).unwrap(),
+        &shukuzo_test_support::runtime::executor(),
+        None,
+        None,
+    )
+    .unwrap();
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
+    store
+        .warp(&[8, 10].map(|number| shukuzo_store::finality::WarpSyncFragment {
+            header: headers[number].clone(),
+            justification: tests::justify(&headers[number], 3),
+        }))
+        .unwrap();
+    let rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
+    let _ = store.bootstrap(rows.map(Ok), &headers[10], Some(&[0])).unwrap();
+    ancestors(&store, &headers[1..10]);
+    let proof = sp_runtime::Justifications::from((
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+        stored(&headers[3], 0),
+    ));
+    assert_eq!(
+        store.settle_justifications(1, &[(headers[3].hash(), Some(proof))]).unwrap(),
+        shukuzo_store::Settlement::JustificationRequired(7)
+    );
+    assert_eq!(store.set_changes().unwrap(), []);
+    let rotation = sp_runtime::Justifications::from((
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+        stored(&headers[7], 2),
+    ));
+    assert_eq!(
+        store.settle_justifications(1, &[(headers[7].hash(), Some(rotation))]).unwrap(),
+        shukuzo_store::Settlement::Settled(1)
+    );
+    assert_eq!(store.set_changes().unwrap(), [(0, 3), (1, 3), (2, 7)]);
+    let (fragments, finished) = provider(&store)
+        .proof(&store.authority_set(), store.as_ref(), headers[7].hash(), usize::MAX)
+        .unwrap();
+    assert_eq!((numbers(&fragments), finished), (vec![8, 10], true));
 }
 
 /// A store warp-synced to block 10, in set 2, and backfilled only to block 4 has derived no set

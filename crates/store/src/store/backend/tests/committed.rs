@@ -1,7 +1,7 @@
 //! The committed head above the finalized one: the bound commits held blocks GRANDPA has not
 //! finalized, readers stay at the finalized head, a reopen restores both heads, GRANDPA then
 //! finalizes at or below the committed head, a block branching below it is refused, a forced
-//! change the chain lacks ends the store at the finality that crosses it, and a configured hard
+//! change must match GRANDPA's persisted set, and a configured hard
 //! fork among the committed blocks keeps GRANDPA's changes above it. Held forks bound by depth
 //! alone; reads, proofs, kept bodies and a reopen's inputs and pruning count from the finalized
 //! head; a revert stops at the committed head.
@@ -22,7 +22,7 @@ use sp_runtime::generic::BlockId;
 
 use crate::finality::record::{DelayKind, Node, PendingChange, Record};
 use crate::store::backend::tests::{self, Signed};
-use crate::{BelowCommitted, End, ImportHold, Store, StoreError, limits};
+use crate::{BelowCommitted, ImportHold, Store, StoreError, limits};
 
 /// `store`, opened over `chain`, and its headers from its first: one block past the held bound
 /// imported over it, none finalized, the first imported carrying `digest`.
@@ -209,46 +209,61 @@ fn a_fork_the_bound_commit_cuts_keeps_its_leaf_until_finality() {
     assert_eq!(store.finalized_head(), Some(at(&headers[2])));
 }
 
-/// A forced change in the committed blocks that the chain does not declare ends the store when
-/// GRANDPA finalizes across it, naming the block, and leaves both heads where they were.
 #[test]
-fn an_undeclared_forced_change_ends_the_store_at_finality() {
+fn a_committed_forced_change_requires_grandpas_persisted_successor() {
     let mut chain = Signed::new();
     chain.blocks_per_file = 4096;
-    let directory = shukuzo_test_utils::directory::scratch();
+    let median = chain.headers[0].number;
+    let key = sp_consensus_grandpa::AuthorityId::from(sp_core::Pair::public(&chain.key));
     let forced = sp_consensus_grandpa::ConsensusLog::<u32>::ForcedChange(
-        0,
+        median,
         sp_consensus_grandpa::ScheduledChange {
-            next_authorities: vec![(
-                sp_consensus_grandpa::AuthorityId::from(sp_core::Pair::public(&chain.key)),
-                1,
-            )],
+            next_authorities: vec![(key.clone(), 2)],
             delay: 0,
         },
     );
     let signal = DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, forced.encode());
-    let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[signal]);
-    let heads = (store.head(), store.finalized_head());
-    let error = tests::finalize(
-        &store,
-        &[&headers[1], &headers[2]],
-        chain.justify(&headers[2]),
-        Vec::new(),
-    )
-    .unwrap_err();
-    let missing = StoreError::MissingHardFork { block: headers[1].number };
-    assert!(through_client(&error, &missing), "{error:?}");
-    let Some(End::Failed(ended)) = store.ended() else {
-        panic!("the store ended otherwise: {:?}", store.ended().map(|end| format!("{end:?}")));
-    };
-    assert_eq!(
-        format!("{ended}"),
-        format!(
-            "#{} forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it",
-            headers[1].number
-        )
-    );
-    assert_eq!((store.head(), store.finalized_head()), heads);
+    for (id, weight) in [(0, 2), (1, 1), (1, 2)] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, headers) = past_the_bound(
+            &chain,
+            chain.open(directory.path(), None),
+            core::slice::from_ref(&signal),
+        );
+        let heads = (store.head(), store.finalized_head());
+        let voters = vec![(key.clone(), weight)];
+        let record = crate::finality::record::grandpa(id, voters, vec![(0, median)]);
+        store
+            .insert_aux(&[(crate::finality::record::GRANDPA_AUTHORITY_SET, record.as_slice())], &[])
+            .unwrap();
+        let proof = shukuzo_test_support::justification::justification(
+            &headers[2],
+            core::slice::from_ref(&chain.key),
+            1,
+            1,
+        );
+        let result =
+            tests::finalize(&store, &[&headers[1], &headers[2]], proof.encode(), Vec::new());
+        if (id, weight) != (1, 2) {
+            let error = result.unwrap_err();
+            let mismatch = StoreError::AuthoritySetMismatch { block: headers[1].number };
+            assert!(through_client(&error, &mismatch), "{error:?}");
+            let Some(crate::End::Failed(reason)) = store.ended() else {
+                panic!("the store did not end on the mismatched set");
+            };
+            assert!(matches!(
+                reason.downcast_ref::<StoreError>(),
+                Some(StoreError::AuthoritySetMismatch { block }) if *block == headers[1].number
+            ));
+            assert_eq!((store.head(), store.finalized_head()), heads);
+        } else {
+            result.unwrap();
+            assert!(store.ended().is_none());
+            assert_eq!(store.finalized_head(), Some(at(&headers[2])));
+            assert_eq!(store.authority_set().set_id(), 1);
+            assert_eq!(store.set_changes().unwrap(), [(0, median)]);
+        }
+    }
 }
 
 /// A configured hard fork among the committed blocks whose hash is not the committed block's

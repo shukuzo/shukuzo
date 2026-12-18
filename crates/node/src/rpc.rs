@@ -33,7 +33,8 @@ use jsonrpsee::core::server::{DisconnectError, MethodCallback};
 use jsonrpsee::core::{BoxError, RegisterMethodError};
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned, Params, ParamsSequence};
 use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule, SubscriptionCloseResponse};
-use sc_client_api::{ExecutorProvider as _, HeaderBackend as _};
+use parity_scale_codec::Encode as _;
+use sc_client_api::{AuxStore as _, ExecutorProvider as _, HeaderBackend as _};
 use sc_network::multiaddr::Protocol;
 use sc_rpc::utils::Subscription;
 use sc_rpc_api::state::Error;
@@ -47,8 +48,11 @@ use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::MemoryError;
 use shukuzo_executor::Executor;
 use shukuzo_store::code::Selection;
+use shukuzo_store::finality::{self, record};
 use shukuzo_store::{BlockTrie, Store};
+use sp_api::{ApiExt as _, ProvideRuntimeApi as _};
 use sp_blockchain::{CachedHeaderMetadata, HeaderMetadata as _};
+use sp_consensus_grandpa::{GrandpaApi as _, PqGrandpaConsensusApi};
 use sp_core::H256;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_core::traits::{CallContext, RuntimeCode, SpawnNamed, WrappedRuntimeCode};
@@ -251,6 +255,7 @@ pub struct Listeners {
 /// The JSON-RPC listeners and Prometheus endpoint the node serves on.
 pub(crate) struct Serving {
     rpc: server::Bound,
+    warp_sync_checkpoint_rpc: bool,
     prometheus:
         Option<(crate::listener::Socket, substrate_prometheus_endpoint::Registry, Option<u16>)>,
     clock: fn() -> Instant,
@@ -281,12 +286,13 @@ impl Listeners {
 /// states before the store opens, without listening.
 pub fn reserve(
     config: &sc_service::Configuration,
-    prometheus_port: Option<u16>,
+    run: &crate::cli::Run,
     clock: fn() -> Instant,
     filter_seed: [u64; 2],
     cpus: NonZero<usize>,
 ) -> Result<Listeners, BoxError> {
     let rpc = server::bind(&config.rpc, cpus)?;
+    let prometheus_port = run.ports.prometheus;
     let prometheus = match &config.prometheus_config {
         Some(PrometheusConfig { port, registry }) => {
             crate::listener::available(server::prometheus::bind(port), prometheus_port)?
@@ -295,7 +301,11 @@ pub fn reserve(
         None => None,
     };
     let p2p = p2p(&config.network.listen_addresses)?;
-    Ok(Listeners { serving: Serving { rpc, prometheus, clock, filter_seed }, p2p })
+    let warp_sync_checkpoint_rpc = run.warp_sync_checkpoint_rpc.is_some();
+    Ok(Listeners {
+        serving: Serving { rpc, warp_sync_checkpoint_rpc, prometheus, clock, filter_seed },
+        p2p,
+    })
 }
 
 /// The sockets of the P2P listen addresses, bound without the `SO_REUSEPORT` litep2p sets on its
@@ -452,6 +462,14 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         memo: Arc::clone(&memo),
         store: Arc::clone(&backend),
     };
+    if listeners.warp_sync_checkpoint_rpc {
+        let recovery = calls.clone();
+        let _ = module
+            .register_blocking_method("grandpa_genRecoveryWarpSyncCheckpoint", move |args, _, _| {
+                recovery.checkpoint(&args.one().map_err(Box::new)?)
+            })
+            .map_err(application)?;
+    }
     module
         .merge(
             eth::submit::module(calls.clone(), Arc::clone(&transaction_pool))
@@ -878,7 +896,96 @@ struct Captured {
     state: Arc<BlockTrie>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Recovery {
+    chain_spec_id: String,
+    genesis_hash: H256,
+    grandpa_warp_sync_checkpoint: Checkpoint,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Checkpoint {
+    finalized_block_header: Hex<Vec<u8>>,
+    grandpa_authority_set: Hex<Vec<u8>>,
+    finalized_justification: Hex<Vec<u8>>,
+}
+
+fn checkpoint_error<E: core::fmt::Display>(error: E) -> RpcError {
+    RpcError::Refuse(Box::new(ErrorObjectOwned::owned(-32603, format!("{error}"), None::<()>)))
+}
+
 impl RuntimeCalls {
+    fn checkpoint(&self, hash: &H256) -> Result<Recovery, RpcError> {
+        let Some(header) = self.client.header(*hash).map_err(checkpoint_error)? else {
+            return Err(checkpoint_error("unknown recovery checkpoint header"));
+        };
+        let number = header.number;
+        let info = self.client.info();
+        if number > info.finalized_number
+            || self.client.hash(number).map_err(checkpoint_error)? != Some(*hash)
+        {
+            return Err(checkpoint_error(
+                "recovery checkpoint is outside the finalized canonical chain",
+            ));
+        }
+        let proofs = sc_client_api::BlockBackend::justifications(&*self.client, *hash)
+            .map_err(checkpoint_error)?;
+        let Some(proof) =
+            proofs.and_then(|all| all.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID))
+        else {
+            return Err(checkpoint_error(
+                "select a finalized block with a retained GRANDPA justification",
+            ));
+        };
+        let Some(bytes) =
+            self.store.get_aux(record::GRANDPA_AUTHORITY_SET).map_err(checkpoint_error)?
+        else {
+            return Err(checkpoint_error(shukuzo_store::StoreError::MissingRecord));
+        };
+        let record = record::Record::read(&bytes).map_err(checkpoint_error)?;
+        let (id, voters) = match record.authority_set_changes.iter().find(|(_, end)| *end >= number)
+        {
+            Some(&(id, _)) if id != record.set_id => {
+                let voters = self.historical_voters(hash).map_err(|error| {
+                    checkpoint_error(format!(
+                        "archive state at #{number} is required for GRANDPA set {id}: {error}"
+                    ))
+                })?;
+                (id, voters)
+            }
+            _ => (record.set_id, record.current_authorities),
+        };
+        finality::verify_recovery(&header, id, &voters, &proof).map_err(checkpoint_error)?;
+        Ok(Recovery {
+            chain_spec_id: String::from(self.store.chain().id()),
+            genesis_hash: info.genesis_hash,
+            grandpa_warp_sync_checkpoint: Checkpoint {
+                finalized_block_header: Hex(header.encode()),
+                grandpa_authority_set: Hex((id, voters).encode()),
+                finalized_justification: Hex(proof),
+            },
+        })
+    }
+
+    fn historical_voters(
+        &self,
+        hash: &H256,
+    ) -> Result<sp_consensus_grandpa::AuthorityList, Box<sp_api::ApiError>> {
+        let api = self.client.runtime_api();
+        if api.has_api_with::<dyn PqGrandpaConsensusApi<Block>, _>(*hash, |version| {
+            version >= crate::service::keystore::ROSTER_VERSION
+        })? {
+            return Ok(api.pq_grandpa_authorities(*hash)?);
+        }
+        let legacy = api.grandpa_authorities(*hash)?;
+        Ok(legacy
+            .into_iter()
+            .map(|(id, weight)| (sp_consensus_grandpa::AuthorityId::from(id), weight))
+            .collect())
+    }
+
     async fn archive_call(
         &self,
         mut ext: Extensions,

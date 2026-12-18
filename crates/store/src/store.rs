@@ -82,6 +82,8 @@ pub(crate) struct WarpHistory {
     pub blocks: Vec<Finalized>,
     /// Each set id and the last block that set finalizes.
     pub changes: Vec<(u64, u32)>,
+    /// Forced intervals from the authenticated header descent, before replay begins.
+    pub forced: Vec<(u32, u32)>,
 }
 /// `metadata` key of the first file range whose open-row tables readers see. The transaction
 /// recording a closing advances it past the closed file range.
@@ -3500,12 +3502,12 @@ impl Store {
         drop(warp);
         let mut enacted = Vec::new();
         for block in &kept {
-            let ((), change) = finality::enacted(&mut authorities, block.header().number, |set| {
+            let (_, change) = finality::enacted(&mut authorities, block.header().number, |set| {
                 set.append(block)
             })?;
             enacted.extend(change);
         }
-        let ((), change) =
+        let (_, change) =
             finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
         enacted.extend(change);
         let mut unread = None;
@@ -4034,6 +4036,13 @@ impl Store {
     /// The GRANDPA authority set at the current finalized head.
     pub fn authority_set(&self) -> AuthoritySet {
         (*self.core.published.load().published.authorities).clone()
+    }
+
+    /// Records the forced intervals seen while descending the verified warp target's ancestry.
+    pub fn recovery_history(&self, forced: Vec<(u32, u32)>) {
+        if let Some(warp) = self.warp.lock().as_mut() {
+            warp.history.forced = forced;
+        }
     }
 
     /// Folds the encoded fragments the SDK verified, retaining their justification bytes.
@@ -4727,6 +4736,14 @@ impl Store {
         Ok((written, authorities, recorder))
     }
 
+    fn recovery_anchor(&self, number: u32) -> Option<(Finalized, finality::Recovery)> {
+        let (hash, at) = self.chain().recovery().filter(|(_, at)| number <= *at)?;
+        let warp = self.warp.lock();
+        let history = &warp.as_ref()?.history;
+        let first = history.blocks.first().filter(|first| first.hash() == hash)?;
+        Some((first.clone(), finality::Recovery::at(&history.forced, number, at)))
+    }
+
     /// The finality of `block`, the committed head's child, with its encoded `body`: its body
     /// verified against its header, and the fold advanced over it, verifying the `justification`
     /// that came with it under the set the fold holds there.
@@ -4741,19 +4758,31 @@ impl Store {
         if head.number().checked_add(1) != Some(number) || head.hash() != block.header.parent_hash {
             return Err(StoreError::ParentMismatch { block: number });
         }
-        let finalized = Finalized::retained(&block.header, &block.hash, None, None)?;
+        let anchor = self.recovery_anchor(number);
+        let at_checkpoint = self.chain().recovery().is_some_and(|(_, at)| number == at);
+        let retained = match (at_checkpoint, justification, &anchor) {
+            (true, None, Some((first, _))) => first.justification(),
+            (true, proof, _) => proof,
+            (false, _, _) => None,
+        };
+        let finalized = Finalized::retained(&block.header, &block.hash, retained, None)?;
         let (_, runtime) = self.state()?.execution_version()?;
         let layout = crate::verify::body(&body, &finalized, runtime)?;
         let mut authorities = self.authority_set();
-        let (finalized, change) = finality::enacted(&mut authorities, number, |set| {
-            if let Some(proof) = justification {
-                return set
-                    .advance(slice::from_ref(&block.header), Some(proof))?
-                    .ok_or(StoreError::InvalidHeaderPath);
-            }
-            set.append(&finalized)?;
-            Ok(finalized)
-        })?;
+        let (finalized, change) = if at_checkpoint {
+            (authorities.append(&finalized)?, None)
+        } else if let Some((_, recovery)) = anchor {
+            authorities.replay(finalized, justification, recovery)?
+        } else {
+            finality::enacted(&mut authorities, number, |set| {
+                if let Some(proof) = justification {
+                    return set
+                        .advance(slice::from_ref(&block.header), Some(proof))?
+                        .ok_or(StoreError::InvalidHeaderPath);
+                }
+                set.append(&finalized)
+            })?
+        };
         let blocks = Finalization {
             disposition: FinalityDisposition::Head,
             last: Finalizing {
@@ -4793,7 +4822,7 @@ impl Store {
         let declared_id = authorities.verifying(number);
         let (target, change) = finality::enacted(&mut authorities, number, |authorities| {
             for header in &committed {
-                if authorities.settle(header, None)?.is_break() {
+                if authorities.settle(header, None, None)?.is_break() {
                     return Ok(ControlFlow::Break(header.number));
                 }
             }
@@ -4806,8 +4835,8 @@ impl Store {
             ControlFlow::Break(at) => return Ok(Some(ControlFlow::Break(at))),
             ControlFlow::Continue(finalized) => finalized,
         };
-        let (id, voters) = self.grandpa_set()?;
-        if declared_id == id && declared.set() == &voters {
+        let signing = self.grandpa_set()?;
+        if declared_id == signing.id && declared.set() == &signing.voters {
             return Ok(None);
         }
         let blocks = match (path.split_last(), finalized) {
@@ -4824,12 +4853,7 @@ impl Store {
         })))
     }
 
-    fn grandpa_set(
-        &self,
-    ) -> Result<
-        (u64, finality_grandpa::voter_set::VoterSet<sp_consensus_grandpa::AuthorityId>),
-        StoreError,
-    > {
+    fn grandpa_set(&self) -> Result<finality::Signing, StoreError> {
         let Some(bytes) = sc_client_api::backend::AuxStore::get_aux(
             self,
             finality::record::GRANDPA_AUTHORITY_SET,
@@ -4837,11 +4861,16 @@ impl Store {
         else {
             return Err(StoreError::InvalidAuthorities);
         };
-        let (set_id, authorities) = finality::record::grandpa_set(&bytes)?;
-        let Some(voters) = finality_grandpa::voter_set::VoterSet::new(authorities) else {
+        let record = finality::record::Record::read(&bytes)?;
+        let Some(voters) = finality_grandpa::voter_set::VoterSet::new(record.current_authorities)
+        else {
             return Err(StoreError::InvalidAuthorities);
         };
-        Ok((set_id, voters))
+        Ok(finality::Signing {
+            id: record.set_id,
+            voters,
+            previous: record.authority_set_changes.last().copied(),
+        })
     }
 
     /// Records finality from the store's own commit or a hard fork, without SDK operation writes.
@@ -5615,7 +5644,12 @@ impl Store {
                 held.history.changes.append(&mut changes);
                 held.authorities = authorities;
             }
-            None => *warp = Some(Warped { authorities, history: WarpHistory { blocks, changes } }),
+            None => {
+                *warp = Some(Warped {
+                    authorities,
+                    history: WarpHistory { blocks, changes, forced: Vec::new() },
+                })
+            }
         }
         Ok(())
     }

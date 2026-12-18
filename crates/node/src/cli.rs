@@ -304,6 +304,7 @@ pub struct Run {
     /// Who may read the chain from this node: JSON-RPC and Flight SQL.
     pub rpc: Interfaces,
     pub rpc_methods: RpcMethods,
+    pub warp_sync_checkpoint_rpc: Option<()>,
     pub cors: Option<Cors>,
     pub rate_limit: RateLimit,
     /// Who may read the node's metrics.
@@ -338,6 +339,7 @@ impl Run {
         pruning: pruning::Retention { states: None, blocks: None },
         rpc: Interfaces::Localhost,
         rpc_methods: RpcMethods::Auto,
+        warp_sync_checkpoint_rpc: None,
         cors: None,
         rate_limit: RateLimit {
             calls_per_minute: None,

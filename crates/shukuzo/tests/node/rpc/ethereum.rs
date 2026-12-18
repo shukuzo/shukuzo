@@ -230,7 +230,7 @@ async fn hashes_outside_the_kept_history_answer_from_the_pool_or_null() {
 async fn simulation_serves_the_finney_vectors() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _files_guard) = crate::committed::build(32).into_store();
-    let (config, _) = crate::node::configuration(
+    let (config, command) = crate::node::configuration(
         &shukuzo_test_support::slice::document(),
         directory.path(),
         &["--sync=full", "--reserved-only"],
@@ -238,6 +238,7 @@ async fn simulation_serves_the_finney_vectors() {
     );
     let node = crate::rpc::configured_store(
         config,
+        command.run(),
         store,
         crate::committed::chain(32).1.clone(),
         &shukuzo_node::service::Moment::now(),

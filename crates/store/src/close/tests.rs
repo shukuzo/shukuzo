@@ -1927,9 +1927,8 @@ fn head_closing_packs_entries_by_kind() {
             .collect()
     });
     let mut authorities = store.authority_set();
-    let _ = authorities
-        .follow(headers.last().unwrap(), None, authorities.set_id(), authorities.voters().set())
-        .unwrap();
+    let signing = crate::finality::tests::signing_set(&authorities);
+    let _ = authorities.follow(headers.last().unwrap(), None, &signing).unwrap();
     let write = store.core().db.begin_write().unwrap();
     authorities.write(&write, crate::store::Recorder::Client).unwrap();
     store.commit_flushed(write, store.core().facts()).unwrap();
@@ -2986,9 +2985,8 @@ fn kept_inputs() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, u32, Ve
     // reason: the segments cover the range, so the headers' advance adds none.
     let headers = advance(&store, end, &[], false);
     let mut authorities = store.authority_set();
-    let _ = authorities
-        .follow(headers.last().unwrap(), None, authorities.set_id(), authorities.voters().set())
-        .unwrap();
+    let signing = crate::finality::tests::signing_set(&authorities);
+    let _ = authorities.follow(headers.last().unwrap(), None, &signing).unwrap();
     let write = store.core().db.begin_write().unwrap();
     authorities.write(&write, crate::store::Recorder::Client).unwrap();
     store.commit_flushed(write, store.core().facts()).unwrap();

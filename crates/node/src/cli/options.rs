@@ -166,6 +166,8 @@ Options:
       --rpc-external              Serve JSON-RPC and Flight SQL on every interface, not localhost
                                   alone; put a proxy in front
       --rpc-methods <METHOD SET>  JSON-RPC methods to expose: auto, safe or unsafe [default: auto]
+      --enable-warp-sync-checkpoint-rpc
+                                  Export GRANDPA recovery checkpoints over JSON-RPC
       --rpc-cors <ORIGINS>        Allowed browser origins, comma-separated, or all [default:
                                   localhost origins locally, any with --rpc-external]
       --rpc-rate-limit <COUNT>    JSON-RPC calls per minute per connection
@@ -724,6 +726,7 @@ struct Root {
     blocks: Option<pruning::Mode>,
     rpc_external: Option<()>,
     rpc_methods: Option<RpcMethods>,
+    warp_sync_checkpoint_rpc: Option<()>,
     cors: Option<Cors>,
     rate_limit: Option<NonZeroU32>,
     rate_limit_whitelisted_ips: Vec<IpNetwork>,
@@ -846,6 +849,10 @@ impl Root {
             "rpc-external" | "unsafe-rpc-external" => {
                 reader.flag(&option, inline)?;
                 reader.once(&mut self.rpc_external, &option, ())?;
+            }
+            "enable-warp-sync-checkpoint-rpc" => {
+                reader.flag(&option, inline)?;
+                reader.once(&mut self.warp_sync_checkpoint_rpc, &option, ())?;
             }
             "rpc-methods" => {
                 let value = reader.value(&option, inline)?;
@@ -1004,9 +1011,8 @@ impl Root {
 
     /// The service command these options state.
     fn run(self, reader: &Reader<'_>) -> Result<Run, UsageError> {
-        let ports = self.ports(reader)?;
+        let (ports, private_ip) = (self.ports(reader)?, self.private_ip(reader)?);
         let dev = self.dev.is_some();
-        let private_ip = self.private_ip(reader)?;
         let dev_key = match self.key {
             None if dev => Some("Alice"),
             key => key,
@@ -1030,6 +1036,7 @@ impl Root {
             pruning: pruning::Retention { states: self.states, blocks: self.blocks },
             rpc: exposed(self.rpc_external),
             rpc_methods: self.rpc_methods.unwrap_or(Run::DEFAULT.rpc_methods),
+            warp_sync_checkpoint_rpc: self.warp_sync_checkpoint_rpc,
             cors: match self.cors {
                 None if dev => Some(Cors::All),
                 cors => cors,

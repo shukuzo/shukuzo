@@ -65,10 +65,13 @@ fn genesis() -> (H256, u32) {
     (generated::genesis().hash(), 0)
 }
 
-pub(crate) fn rpc_listeners(config: &sc_service::Configuration) -> service::Listeners {
+pub(crate) fn rpc_listeners(
+    config: &sc_service::Configuration,
+    run: &cli::Run,
+) -> service::Listeners {
     service::reserve(
         config,
-        None,
+        run,
         || tokio::time::Instant::now().into_std(),
         [7, 19],
         core::num::NonZero::<usize>::MIN,
@@ -100,11 +103,12 @@ fn start(path: &Path, first: (H256, u32), args: &[&str], registry: Option<Regist
 
 fn configured(config: sc_service::Configuration, command: node::Command, document: &[u8]) -> Node {
     let (store, genesis) = node::store(&config, &command, document).unwrap();
-    configured_store(config, store, genesis, &service::Moment::now())
+    configured_store(config, command.run(), store, genesis, &service::Moment::now())
 }
 
 fn configured_store(
     config: sc_service::Configuration,
+    run: &cli::Run,
     store: Arc<Store>,
     genesis: sp_storage::Storage,
     started: &service::Moment,
@@ -115,7 +119,7 @@ fn configured_store(
         (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
     let chain_spec = config.chain_spec.cloned_box();
     let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-        service::start(rpc_listeners(&config), config, partial, started, None)
+        service::start(rpc_listeners(&config, run), config, partial, started, None)
             .map_err(|failure| failure.error)
             .unwrap();
     let tasks = Arc::new(parking_lot::Mutex::new(tasks));
@@ -515,6 +519,27 @@ async fn read_only_key_membership_opens_sdk_records_after_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_checkpoint_rpc_is_opt_in_on_safe_endpoints() {
+    let method = "grandpa_genRecoveryWarpSyncCheckpoint";
+    for enabled in [false, true] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let mut flags = vec!["--sync=full", "--rpc-methods=safe"];
+        if enabled {
+            flags.push("--enable-warp-sync-checkpoint-rpc");
+        }
+        let node = start(directory.path(), genesis(), &flags, None);
+        let methods = node.call("rpc_methods", json!([])).await;
+        assert_eq!(
+            methods["result"]["methods"].as_array().unwrap().contains(&json!(method)),
+            enabled
+        );
+        let answer = node.call(method, json!([H256::repeat_byte(1)])).await;
+        assert_eq!(answer["error"]["code"], if enabled { -32603 } else { -32601 });
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn babe_authorship_is_absent_in_aura() {
     let expected = serde_json::to_value(ErrorObjectOwned::from(ErrorCode::MethodNotFound)).unwrap();
     for policy in ["--rpc-methods=safe", "--rpc-methods=unsafe"] {
@@ -665,7 +690,7 @@ fn executing_head_block_appears_in_status_cli_and_metrics_while_running() {
                 registry: registry.clone(),
             });
             let (store, storage) = node::store(&config, &command, &document).unwrap();
-            let node = configured_store(config, store, storage, &started);
+            let node = configured_store(config, command.run(), store, storage, &started);
 
             let idle = poll_status(&node, |result| result["executing"].is_null()).await;
             assert_eq!(idle["best"], 0, "{idle}");

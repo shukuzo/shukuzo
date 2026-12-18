@@ -152,7 +152,18 @@ async fn a_descent_records_every_hash_and_a_restart_tops_it_up() {
     let scratch = shukuzo_test_utils::directory::scratch();
     let directory = scratch.path().join("history");
     fs::create_dir_all(&directory).unwrap();
-    let headers = headers();
+    let mut headers = headers();
+    let forced = sp_consensus_grandpa::ConsensusLog::<u32>::ForcedChange(
+        225,
+        sp_consensus_grandpa::ScheduledChange { next_authorities: Vec::new(), delay: 1 },
+    );
+    headers[250].digest.push(sp_runtime::DigestItem::Consensus(
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+        forced.encode(),
+    ));
+    for number in 251..headers.len() {
+        headers[number].parent_hash = headers[number - 1].hash();
+    }
     let reports = with_peers(&scratch.path().join("store"), &headers, async |peers| {
         let mut hashes = Hashes::open(&directory).unwrap();
         hashes.descend(peers, &headers[200], 0, None).await.unwrap();
@@ -169,8 +180,11 @@ async fn a_descent_records_every_hash_and_a_restart_tops_it_up() {
         let below = hashes.record(200).unwrap();
         hashes.descend(peers, &headers[TOP as usize], 201, Some(&below)).await.unwrap();
         let second_run = fs::read(directory.join(format!("hashes-{TOP}"))).unwrap();
-        assert_eq!(second_run.len(), 100 * 32 + 8);
-        assert_eq!(&second_run[100 * 32..], crate::history::hashes::TRAILER);
+        assert_eq!(second_run.len(), 100 * 32 + 8 + 16);
+        assert_eq!(&second_run[100 * 32..100 * 32 + 8], crate::history::hashes::TRAILER);
+        assert_eq!(hashes.forced, [(225, 251)]);
+        let hashes = Hashes::open(&directory).unwrap();
+        assert_eq!(hashes.forced, [(225, 251)]);
         for header in &headers {
             assert_eq!(hashes.record(header.number).unwrap(), header.hash());
         }

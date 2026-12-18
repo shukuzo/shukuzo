@@ -652,14 +652,9 @@ fn reserve(
         bind("Flight SQL", "--flight-port", run.rpc, run.ports.flight.unwrap_or(cli::FLIGHT_PORT)),
         run.ports.flight,
     )?;
-    let listeners = service::reserve(
-        config,
-        run.ports.prometheus,
-        startup.rpc_clock,
-        startup.filter_seed,
-        startup.cpus,
-    )
-    .map_err(CommandError::Listen)?;
+    let listeners =
+        service::reserve(config, run, startup.rpc_clock, startup.filter_seed, startup.cpus)
+            .map_err(CommandError::Listen)?;
     if !listeners.serves_metrics() {
         config.prometheus_config = None;
     }

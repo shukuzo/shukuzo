@@ -61,7 +61,7 @@ impl Node {
         let import = partial.parts.consensus.clone();
         let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
             service::start(
-                crate::rpc::rpc_listeners(&config),
+                crate::rpc::rpc_listeners(&config, command.run()),
                 config,
                 partial,
                 &service::Moment::now(),

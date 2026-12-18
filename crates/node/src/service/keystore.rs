@@ -84,7 +84,7 @@ fn copy_aura(container: &KeystoreContainer) -> Result<(), io::Error> {
 
 pub(crate) struct Keys(KeystoreContainer);
 
-const ROSTER_VERSION: u32 = 3;
+pub(crate) const ROSTER_VERSION: u32 = 3;
 const ML_AURA: KeyTypeId = KeyTypeId(*b"mlsa");
 const ML_GRANDPA: KeyTypeId = KeyTypeId(*b"mlsg");
 

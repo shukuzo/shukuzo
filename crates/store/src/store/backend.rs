@@ -579,13 +579,11 @@ struct MarkedFold {
     blocks: Option<crate::store::Finalization>,
 }
 
-/// `input` folded onto `authorities` as the client's GRANDPA finalized it under set `set_id` of
-/// `voters`, with the set change that enacted recorded in `changes`; a block imported without
-/// state or body is refused.
+/// Folds a held block under GRANDPA's signing set and records any change it enacted.
+/// A block imported without state or body is refused.
 fn fold_input(
     authorities: &mut AuthoritySet,
-    set_id: u64,
-    voters: &finality_grandpa::voter_set::VoterSet<sp_consensus_grandpa::AuthorityId>,
+    signing: &crate::finality::Signing,
     changes: &mut Vec<(u64, u32)>,
     input: FinalizingInput,
 ) -> Result<Finalizing, StoreError> {
@@ -598,11 +596,8 @@ fn fold_input(
         (None, Some(body)) => (Arc::clone(body), None),
         (None, None) => return Err(StoreError::InvalidBlock { hash: block.hash }),
     };
-    let previous = authorities.set_id();
-    let finalized = authorities.follow(&block.header, input.proof.as_deref(), set_id, voters)?;
-    if authorities.set_id() != previous {
-        changes.push((previous, block.header.number));
-    }
+    let (finalized, change) = authorities.follow(&block.header, input.proof.as_deref(), signing)?;
+    changes.extend(change);
     Ok(Finalizing { held: Arc::clone(held), body, blob: input.blob, finalized })
 }
 
@@ -1348,7 +1343,7 @@ impl Store {
         let mut authorities = self.authority_set();
         // reason: a forced change is already persisted at import, whereas this operation's
         // standard-change writes describe the set after its finalizing set.
-        let (set_id, voters) = self.grandpa_set()?;
+        let signing = self.grandpa_set()?;
         let mut changes = Vec::new();
         let committed = match committed {
             Some((target, proof)) => {
@@ -1358,12 +1353,9 @@ impl Store {
                 drop(published);
                 let mut last = None;
                 for header in events {
-                    let previous = authorities.set_id();
                     let given = proof.as_deref().filter(|_| header.number == target);
-                    let _ = authorities.follow(&header, given, set_id, &voters)?;
-                    if authorities.set_id() != previous {
-                        changes.push((previous, header.number));
-                    }
+                    let (_, change) = authorities.follow(&header, given, &signing)?;
+                    changes.extend(change);
                     last = Some(header);
                 }
                 last.map(|header| (header, proof))
@@ -1372,7 +1364,7 @@ impl Store {
         };
         let mut blocks = Vec::with_capacity(held.len());
         for input in held {
-            blocks.push(fold_input(&mut authorities, set_id, &voters, &mut changes, input)?);
+            blocks.push(fold_input(&mut authorities, &signing, &mut changes, input)?);
         }
         Ok(FinalizingFold { authorities, blocks, changes, committed })
     }
@@ -1459,11 +1451,13 @@ impl Store {
             return Ok(None);
         }
         let folded = self.finalizing(committed, held);
-        // reason: GRANDPA drops a failed justification of a block that enacts nothing, and every
-        // later finality crosses the same change, so only an upgrade lets the node on.
-        if let Err(StoreError::MissingHardFork { block: forced }) = folded {
-            let _ = self
-                .end(crate::End::Failed(Arc::new(StoreError::MissingHardFork { block: forced })));
+        // The importer ends a declared fork with Crossed so restart can adopt its set.
+        // Elsewhere GRANDPA could retry the same inconsistent set indefinitely.
+        if let Err(StoreError::AuthoritySetMismatch { block }) = folded
+            && !self.authority_set().adopts(block)
+        {
+            let _ =
+                self.end(crate::End::Failed(Arc::new(StoreError::AuthoritySetMismatch { block })));
         }
         let FinalizingFold { authorities, mut blocks, changes, committed: proven } = folded?;
         if let Some((header, Some(proof))) = proven {

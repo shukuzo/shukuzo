@@ -195,8 +195,10 @@ pub(crate) fn committed_events(
     };
     let read = &published.read;
     let forks = store.chain().extension().hard_forks();
-    let (mut events, _) = signal_events(&read.open_table(SIGNALS)?, first, target, forks)?;
-    events.extend(authorities.enacting());
+    let (mut events, _) =
+        signal_events(&read.open_table(SIGNALS)?, first, target, forks, &mut Vec::new())?;
+    events.extend(authorities.pending.as_ref().map(|(at, ..)| *at));
+    events.extend(authorities.forced.as_ref().map(|(at, _)| *at));
     let _ = events.insert(target);
     let blocks = read.open_table(crate::block::BLOCKS)?;
     let committed = published.published.committed.map(|head| head.number());
@@ -732,6 +734,27 @@ struct Fork {
     voters: Arc<Authorities>,
 }
 
+/// The proof retained at an event and the median where a forced change ended the old set.
+pub(crate) struct Settled {
+    pub proof: Option<Vec<u8>>,
+    pub median: Option<u32>,
+}
+
+/// GRANDPA's signing set and the last transition in the same auxiliary record.
+pub(crate) struct Signing {
+    pub id: u64,
+    pub voters: Voters,
+    pub previous: Option<(u64, u32)>,
+}
+
+/// What authenticates a forced successor in the absence of an outgoing signature.
+#[derive(Clone, Copy)]
+enum Witness<'set> {
+    Grandpa(&'set Signing),
+    Recovery(Recovery),
+    Unanchored,
+}
+
 /// The GRANDPA authority set that verifies justifications, with the hard forks it adopts later.
 #[derive(Clone)]
 pub struct AuthoritySet {
@@ -818,11 +841,6 @@ impl AuthoritySet {
 
     pub(crate) fn hasher(&self) -> &crate::SeedableRandomState {
         &self.hasher
-    }
-
-    /// The block where the standard change the fold awaits enacts.
-    pub(crate) fn enacting(&self) -> Option<u32> {
-        self.pending.as_ref().map(|(at, ..)| *at)
     }
 
     /// The last header this set finalized, `None` while it stands at a hard fork.
@@ -941,21 +959,24 @@ impl AuthoritySet {
     /// block the fold already passed changes nothing. Records
     /// the authority changes its digest signals, adopting a configured hard fork at its block, and
     /// enacts the change due at it; a forced change due at or before it refuses it.
-    pub(crate) fn append(&mut self, finalized: &Finalized) -> Result<(), StoreError> {
-        if self.head().is_some_and(|head| finalized.header().number <= head.header().number) {
-            return Ok(());
+    pub(crate) fn append(&mut self, finalized: &Finalized) -> Result<Finalized, StoreError> {
+        let header = finalized.header();
+        if self.head().is_some_and(|head| header.number <= head.header().number) {
+            return Ok(finalized.clone());
         }
-        if self.checkpoint != Some((finalized.hash(), finalized.header().number)) {
-            return self.append_unverified(finalized);
+        if self.checkpoint != Some((finalized.hash(), header.number)) {
+            let _ = self.append_unverified(finalized, Witness::Unanchored)?;
+            return Ok(finalized.clone());
         }
         let mut next = self.clone();
-        next.append_unverified(finalized)?;
+        let _ = next.append_unverified(finalized, Witness::Unanchored)?;
         let Some(proof) = finalized.justification() else {
-            return Err(StoreError::MissingJustification { block: finalized.header().number });
+            return Err(StoreError::MissingJustification { block: header.number });
         };
-        let _ = self.verify(proof, &(finalized.hash(), finalized.header().number))?;
+        let proof = self.verify(proof, &(finalized.hash(), header.number))?;
+        let checked = next.retain_proof(finalized, &proof)?;
         *self = next;
-        Ok(())
+        Ok(checked)
     }
 
     /// Steps between authenticated change headers; the caller includes every signal,
@@ -964,7 +985,8 @@ impl AuthoritySet {
         &mut self,
         header: &Header,
         proof: Option<&[u8]>,
-    ) -> Result<ControlFlow<u32, Option<Vec<u8>>>, StoreError> {
+        recovery: Option<Recovery>,
+    ) -> Result<ControlFlow<u32, Settled>, StoreError> {
         let mut verifier = self.clone();
         if let Some(fork) = self.adopting(header.number) {
             verifier.set_id = fork.set_id;
@@ -972,9 +994,13 @@ impl AuthoritySet {
         }
         let finalized = Finalized::retained(header, &header.hash(), None, None)?;
         let mut next = self.clone();
-        next.append_unverified(&finalized)?;
+        let witness = match recovery {
+            Some(recovery) => Witness::Recovery(recovery),
+            None => Witness::Unanchored,
+        };
+        let median = next.append_unverified(&finalized, witness)?;
         let required = self.checkpoint == Some((finalized.hash(), header.number))
-            || next.set_id != verifier.set_id;
+            || (median.is_none() && next.set_id != verifier.set_id);
         let stored = if required {
             let Some(proof) = proof else { return Ok(ControlFlow::Break(header.number)) };
             let Ok(bytes) = verifier.verify(proof, &(finalized.hash(), header.number)) else {
@@ -985,7 +1011,30 @@ impl AuthoritySet {
             None
         };
         *self = next;
-        Ok(ControlFlow::Continue(stored))
+        Ok(ControlFlow::Continue(Settled { proof: stored, median }))
+    }
+
+    /// History's hash descent authenticated this block below the recovery checkpoint.
+    pub(crate) fn replay(
+        &mut self,
+        block: Finalized,
+        proof: Option<&[u8]>,
+        recovery: Recovery,
+    ) -> Result<(Finalized, Option<(u64, u32)>), StoreError> {
+        let number = block.header().number;
+        let before = self.verifying(number);
+        let verifier = self.verifying_voters(number);
+        let median = self.append_unverified(&block, Witness::Recovery(recovery))?;
+        let change =
+            if self.set_id == before { None } else { Some((before, median.unwrap_or(number))) };
+        let Some(proof) = proof else { return Ok((block, change)) };
+        let target = (block.hash(), number);
+        let stored = if median.is_some() {
+            self.verify(proof, &target)?
+        } else {
+            finalizes(proof, &target, before, &verifier)?
+        };
+        Ok((self.retain_proof(&block, &stored)?, change))
     }
 
     /// This chain's fold at `head`, the finalized head, from its finalized authority set `input`:
@@ -1037,9 +1086,9 @@ impl AuthoritySet {
         Ok(())
     }
 
-    /// The client's finalized `header`, folded by `append` with the justification GRANDPA
+    /// The client's finalized `header` with the justification GRANDPA
     /// persisted, if any, kept as received: SDK GRANDPA verified it before the client finalized,
-    /// as `sc-client-db` trusts it. `current` is GRANDPA's persisted set before this operation's
+    /// as `sc-client-db` trusts it. `signing` is GRANDPA's persisted set before this operation's
     /// auxiliary writes. GRANDPA finalized it under that set, which a configured hard fork at
     /// `header`, the checkpoint included, must declare: GRANDPA's own hard-fork list states the
     /// change signalled at a block and enacted once the set before it finalizes that block
@@ -1048,17 +1097,27 @@ impl AuthoritySet {
         &mut self,
         header: &Header,
         justification: Option<&[u8]>,
-        set_id: u64,
-        voters: &VoterSet<AuthorityId>,
-    ) -> Result<Finalized, StoreError> {
+        signing: &Signing,
+    ) -> Result<(Finalized, Option<(u64, u32)>), StoreError> {
         if let Some(fork) = self.adopting(header.number)
-            && (set_id != fork.set_id || *voters != fork.voters.set)
+            && (signing.id != fork.set_id || signing.voters != fork.voters.set)
         {
             return Err(StoreError::AuthoritySetMismatch { block: fork.block.1 });
         }
         let finalized = Finalized::retained(header, &header.hash(), justification, None)?;
-        self.append(&finalized)?;
-        Ok(finalized)
+        let previous = self.set_id;
+        // An ordinary checkpoint already carries its proof in the spec. GRANDPA can
+        // finalize past it without supplying a second copy at that height.
+        let (finalized, end) = if self.checkpoint == Some((finalized.hash(), header.number))
+            && (justification.is_some() || schedules(header))
+        {
+            (self.append(&finalized)?, header.number)
+        } else {
+            let median = self.append_unverified(&finalized, Witness::Grandpa(signing))?;
+            (finalized, median.unwrap_or(header.number))
+        };
+        let change = if previous == self.set_id { None } else { Some((previous, end)) };
+        Ok((finalized, change))
     }
 
     /// Folds a header path onto the head. A path finalizes at a justification or at the configured
@@ -1118,13 +1177,24 @@ impl AuthoritySet {
         self
     }
 
-    fn append_unverified(&mut self, finalized: &Finalized) -> Result<(), StoreError> {
+    fn retain_proof(&mut self, block: &Finalized, proof: &[u8]) -> Result<Finalized, StoreError> {
+        let head = Finalized::retained(block.header(), &block.hash(), Some(proof), None)?;
+        self.head = Head::Finalized(head.clone());
+        Ok(head)
+    }
+
+    /// Returns the median GRANDPA recorded when a forced change enacted.
+    fn append_unverified(
+        &mut self,
+        finalized: &Finalized,
+        witness: Witness<'_>,
+    ) -> Result<Option<u32>, StoreError> {
         let finalized = finalized.owned()?;
         let header = finalized.header();
         match &self.head {
             // reason: block files received before a state import fold past its block, which the
             // fold already holds.
-            Head::Finalized(head) if header.number <= head.header().number => return Ok(()),
+            Head::Finalized(head) if header.number <= head.header().number => return Ok(None),
             Head::Finalized(_) => {
                 // reason: `append` and `settle` read every header to the checkpoint, so the set
                 // they count there is the chain's, and a declaration that differs from it is the
@@ -1136,11 +1206,6 @@ impl AuthoritySet {
                     return Err(StoreError::AuthoritySetMismatch { block: header.number });
                 }
                 let _ = self.record(header)?;
-                if let Some((at, _)) = self.forced
-                    && at <= header.number
-                {
-                    return Err(StoreError::MissingHardFork { block: at });
-                }
             }
             Head::HardFork { hash, number } => {
                 if header.number != *number || finalized.hash() != *hash {
@@ -1149,9 +1214,43 @@ impl AuthoritySet {
                 let _ = self.schedule(header, Tracking::Scheduled)?;
             }
         }
+        // A forced successor discards pending rotations after the outgoing set's
+        // median, even if their delay expired before the forced signal arrived.
+        let discarded = match witness {
+            Witness::Grandpa(signing) => signing
+                .previous
+                .is_some_and(|(previous, end)| previous == self.set_id && header.number > end),
+            Witness::Recovery(Recovery::Discard) => true,
+            Witness::Recovery(Recovery::Keep) | Witness::Unanchored => false,
+        };
+        if discarded {
+            self.pending = None;
+        }
+        let mut median = None;
+        if let Some((at, change)) = &self.forced
+            && *at <= header.number
+        {
+            let record::DelayKind::Best { median_last_finalized } = change.delay_kind else {
+                return Err(StoreError::InvalidAuthorityChanges);
+            };
+            let next = voters(&change.next_authorities)?;
+            match witness {
+                Witness::Grandpa(signing) => {
+                    if self.set_id.checked_add(1) != Some(signing.id) || next.set != signing.voters
+                    {
+                        return Err(StoreError::AuthoritySetMismatch { block: *at });
+                    }
+                }
+                Witness::Recovery(_) => {}
+                Witness::Unanchored => return Err(StoreError::MissingHardFork { block: *at }),
+            }
+            median = Some(median_last_finalized);
+            self.pending = Some((header.number, next, Arc::clone(change)));
+            self.forced = None;
+        }
         self.enact(header.number)?;
-        self.head = Head::Finalized(finalized.clone());
-        Ok(())
+        self.head = Head::Finalized(finalized);
+        Ok(median)
     }
 
     /// This fold's set in GRANDPA's encoding: its changes pend on the finalized chain only, and
@@ -1763,6 +1862,32 @@ pub(crate) fn finalizes(
     Ok(verified.encode_with_legacy())
 }
 
+/// Checks an ordinary recovery block against its publisher's signing set.
+pub fn verify_recovery(
+    header: &Header,
+    set_id: u64,
+    authorities: &AuthorityList,
+    proof: &[u8],
+) -> Result<(), StoreError> {
+    if signalled(header, Tracking::Forced, Roster::Classical) != (None, None) {
+        return Err(StoreError::InvalidCheckpoint);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if authorities.is_empty()
+        || authorities.iter().any(|(id, weight)| *weight == 0 || !seen.insert(id))
+    {
+        return Err(StoreError::InvalidAuthorities);
+    }
+    let proof = GrandpaJustification::<Block>::decode_with_legacy(proof)?;
+    if proof.target() != (header.number, header.hash()) {
+        return Err(StoreError::InvalidCheckpoint);
+    }
+    let activation =
+        if authorities.iter().any(|(id, _)| id.scheme().is_some()) { Some(set_id) } else { None };
+    proof.verify_with_activation(set_id, authorities, activation)?;
+    Ok(())
+}
+
 /// Whether `header` hands off immediately, as GRANDPA requires for a warp proof.
 pub fn schedules(header: &Header) -> bool {
     signalled(header, Tracking::Scheduled, Roster::Classical)
@@ -1811,12 +1936,16 @@ fn signalled(
     if tracking == Tracking::Scheduled {
         return (scheduled, None);
     }
+    (scheduled, forced_change(header, roster))
+}
+
+fn forced_change(header: &Header, roster: Roster) -> Forced {
     let mut forced = sc_consensus_grandpa::find_forced_change::<Block>(header);
     if forced.is_none() && roster == Roster::Classical {
         forced = sc_consensus_grandpa::find_legacy_change::<u32>(header, true)
             .and_then(|(median, change)| median.map(|number| (number, change)));
     }
-    (scheduled, forced)
+    forced
 }
 
 /// A decoded header with its selected proof and its admitted original SCALE bytes.
@@ -1909,6 +2038,29 @@ impl LegacySignal {
     }
 }
 
+/// The last finalized block and forced enactment that bound a stalled rotation.
+pub fn forced_interval(header: &Header) -> Option<(u32, u32)> {
+    let (median, change) = forced_change(header, Roster::Classical)?;
+    Some((median, header.number.checked_add(change.delay)?))
+}
+
+/// Whether a forced successor covered by the checkpoint discarded the pending rotation.
+#[derive(Clone, Copy)]
+pub(crate) enum Recovery {
+    Keep,
+    Discard,
+}
+
+impl Recovery {
+    pub(crate) fn at(forced: &[(u32, u32)], number: u32, checkpoint: u32) -> Self {
+        if forced.iter().any(|&(median, at)| median < number && number <= at && at < checkpoint) {
+            Self::Discard
+        } else {
+            Self::Keep
+        }
+    }
+}
+
 /// Collects the block numbers where a hard fork, a signal or an enactment can change the set, and
 /// the lowest enactment past `last`, from the signals from `first` through `last`.
 pub(crate) fn signal_events(
@@ -1916,6 +2068,7 @@ pub(crate) fn signal_events(
     first: u32,
     last: u32,
     fork_list: &[AuthoritySetHardFork],
+    forced: &mut Vec<(u32, u32)>,
 ) -> Result<(std::collections::BTreeSet<u32>, Option<u32>), StoreError> {
     let mut events = std::collections::BTreeSet::from([first]);
     events.extend(
@@ -1930,10 +2083,9 @@ pub(crate) fn signal_events(
         let _ = events.insert(number);
         let logs = record::read_list(&mut value.value(), LegacySignal::log)?;
         for log in logs {
-            let delay = match log {
-                ConsensusLog::ScheduledChange(change) | ConsensusLog::ForcedChange(_, change) => {
-                    change.delay
-                }
+            let (median, delay) = match log {
+                ConsensusLog::ScheduledChange(change) => (None, change.delay),
+                ConsensusLog::ForcedChange(median, change) => (Some(median), change.delay),
                 ConsensusLog::OnDisabled(_) | ConsensusLog::Pause(_) | ConsensusLog::Resume(_) => {
                     continue;
                 }
@@ -1941,6 +2093,7 @@ pub(crate) fn signal_events(
             // The fold checks overflow only for signals it applies. Here we index possible heights.
             let Some(enact) = number.checked_add(delay) else { continue };
             if enact <= last {
+                forced.extend(median.map(|end| (end, enact)));
                 let _ = events.insert(enact);
             } else {
                 until = Some(match until {

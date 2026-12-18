@@ -10,7 +10,7 @@ use shukuzo_store::chain::{Request, Spec};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store, StoreError};
 use sp_consensus_grandpa::{AuthorityList, LegacyAuthorityList};
-use sp_core::{H256, ed25519};
+use sp_core::{H256, Pair as _, ed25519};
 use sp_runtime::BuildStorage as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs};
@@ -785,6 +785,63 @@ fn chain_input_states_checkpoint_once() {
     let mut unordered = input.clone();
     unordered["shukuzo"]["hardForks"] = json!([declared(9, later), declared(3, earlier)]);
     refused(&unordered, |error| matches!(error, StoreError::InvalidHardForks));
+}
+
+#[test]
+fn recovery_checkpoint_binds_the_ordinary_header_and_signing_set() {
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[8; 32]);
+    let header =
+        shukuzo_test_support::history::header(7, H256::repeat_byte(1), H256::repeat_byte(2));
+    let proof = shukuzo_test_support::justification::justification(
+        &header,
+        core::slice::from_ref(&key),
+        1,
+        3,
+    );
+    let mut input: Value = serde_json::from_slice(&shukuzo_test_support::spec::small(&[])).unwrap();
+    let legacy: LegacyAuthorityList = vec![(key.public(), 1)];
+    let tagged: AuthorityList = vec![(key.public().into(), 1)];
+    for list in [legacy.encode(), tagged.encode()] {
+        input["grandpaWarpSyncCheckpoint"] = json!({
+            "finalizedBlockHeader": format!("0x{}", hex::encode(header.encode())),
+            "grandpaAuthoritySet": format!("0x{}", hex::encode([3_u64.encode(), list].concat())),
+            "finalizedJustification": format!("0x{}", hex::encode(proof.encode())),
+        });
+        let (chain, _) = new(&serde_json::to_vec(&input).unwrap()).unwrap();
+        let (start, fork) = chain.warp_start();
+        assert_eq!(start, header.parent_hash);
+        assert_eq!(fork.unwrap().authorities, tagged);
+    }
+    let change =
+        sp_consensus_grandpa::ScheduledChange { next_authorities: tagged.clone(), delay: 2 };
+    for log in [
+        sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change.clone()),
+        sp_consensus_grandpa::ConsensusLog::ForcedChange(1, change),
+    ] {
+        let mut signal = header.clone();
+        signal.digest.push(sp_runtime::DigestItem::Consensus(
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+            log.encode(),
+        ));
+        let signed = shukuzo_test_support::justification::justification(
+            &signal,
+            core::slice::from_ref(&key),
+            1,
+            3,
+        );
+        assert!(matches!(
+            shukuzo_store::finality::verify_recovery(&signal, 3, &tagged, &signed.encode()),
+            Err(StoreError::InvalidCheckpoint)
+        ));
+    }
+    for set in [(4_u64, tagged.clone()), (3, [tagged.clone(), tagged].concat())] {
+        input["grandpaWarpSyncCheckpoint"]["grandpaAuthoritySet"] =
+            json!(format!("0x{}", hex::encode(set.encode())));
+        assert_eq!(
+            new(&serde_json::to_vec(&input).unwrap()).unwrap_err().kind(),
+            ErrorKind::Source
+        );
+    }
 }
 
 #[test]

@@ -24,6 +24,14 @@ use crate::finality::{AuthoritySet, Finalized, WarpSyncFragment, record};
 use crate::pruning::Pruning;
 use crate::{ErrorKind, Store, StoreError};
 
+pub(crate) fn signing_set(authority: &AuthoritySet) -> crate::finality::Signing {
+    crate::finality::Signing {
+        id: authority.set_id,
+        voters: authority.voters.set.clone(),
+        previous: None,
+    }
+}
+
 /// The authority set for the SDK's hard forks, the type the test chain documents carry.
 pub(crate) fn authority_set(
     forks: &[AuthoritySetHardFork<shukuzo_core::block::Block>],
@@ -523,7 +531,7 @@ fn authority_set_persists_across_open() {
             let next = &states[last + 1];
             let write = store.core().db.begin_write().unwrap();
             let mut candidate = expected.clone();
-            candidate.append(next).unwrap();
+            let _ = candidate.append(next).unwrap();
             candidate.write(&write, crate::store::Recorder::Client).unwrap();
             assert_eq!(candidate.set_id(), 8);
             assert_ne!(candidate.pending, expected.pending);
@@ -818,7 +826,7 @@ fn hard_fork_block_schedules_change() {
             );
             assert_eq!(authorities.set_id(), 6);
             for head in &finalized {
-                kept.append(head).unwrap();
+                let _ = kept.append(head).unwrap();
             }
             assert_eq!(kept.set_id(), 6);
             assert_eq!(kept.head(), authorities.head());
@@ -1185,7 +1193,7 @@ fn backfill_restores_its_lowest_authenticated_row() {
     let store = open();
     let mut authorities = store.chain().authority_set();
     for state in &states {
-        authorities.append(state).unwrap();
+        let _ = authorities.append(state).unwrap();
     }
     let target = states.last().unwrap();
     let rows = state().into_iter().map(|(key, value)| {
@@ -1465,7 +1473,10 @@ fn stored_forks_and_signals_preserve_classical_bytes_and_tag_rotated_keys() {
             .with_blocks_per_file(Some(chain.blocks_per_file().try_into().unwrap()))
             .check(persisted, 2)
             .unwrap();
-        assert_eq!(crate::finality::signal_events(&signals, 2, 2, &[]).unwrap().1, Some(6));
+        assert_eq!(
+            crate::finality::signal_events(&signals, 2, 2, &[], &mut Vec::new()).unwrap().1,
+            Some(6)
+        );
     }
 }
 
@@ -1890,9 +1901,8 @@ fn archive_import_refuses_tampered_checkpoint() {
                     justification::justification(header, core::slice::from_ref(&keys[key]), 1, set)
                         .encode();
                 if full_sync {
-                    let _ = authority
-                        .follow(header, Some(&proof), authority.set_id(), &authority.voters().set)
-                        .unwrap();
+                    let _ =
+                        authority.follow(header, Some(&proof), &signing_set(&authority)).unwrap();
                 } else {
                     let _ = authority
                         .advance(core::slice::from_ref(header), Some(&proof))
@@ -1906,8 +1916,8 @@ fn archive_import_refuses_tampered_checkpoint() {
                 .encode();
             let result = if full_sync {
                 authority
-                    .follow(header, Some(&proof), authority.set_id(), &authority.voters().set)
-                    .map(Some)
+                    .follow(header, Some(&proof), &signing_set(&authority))
+                    .map(|(block, _)| Some(block))
             } else {
                 authority.advance(core::slice::from_ref(header), Some(&proof))
             };
@@ -1941,6 +1951,55 @@ fn archive_import_refuses_tampered_checkpoint() {
 }
 
 #[test]
+fn forced_recovery_discards_pending_changes_and_crosses_the_ordinary_checkpoint() {
+    let keys = [1, 2, 3].map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32]));
+    for live in [true, false] {
+        let mut headers = chain_with_change(5, &keys[1], 0);
+        let forced = ConsensusLog::<u32>::ForcedChange(
+            2,
+            ScheduledChange { next_authorities: vec![(keys[2].public().into(), 1)], delay: 0 },
+        );
+        headers[3]
+            .digest
+            .push(DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, forced.encode()));
+        headers[4].parent_hash = headers[3].hash();
+        let forks = [(1, 0, 0), (5, 2, 1)].map(|(number, key, set_id)| AuthoritySetHardFork::<
+            shukuzo_core::block::Block,
+        > {
+            set_id,
+            block: (headers[number - 1].hash(), number as u32),
+            authorities: vec![(keys[key].public().into(), 1)],
+            last_finalized: None,
+        });
+        let mut fold = authority_set_at(&forks, Some(forks[1].block)).unwrap();
+        let mut signing = signing_set(&authority_set(&forks[1..]).unwrap());
+        signing.previous = Some((0, 2));
+        let mut changes = Vec::new();
+        for header in &headers {
+            let block = Finalized::retained(header, &header.hash(), None, None).unwrap();
+            if live {
+                changes.extend(fold.follow(header, None, &signing).unwrap().1);
+            } else if header.number < 5 {
+                let interval = crate::finality::forced_interval(&headers[3]).unwrap();
+                let recovery = crate::finality::Recovery::at(&[interval], header.number, 5);
+                changes.extend(fold.replay(block, None, recovery).unwrap().1);
+            } else {
+                let proof = justification::justification(header, &keys[2..], 1, 1);
+                let block =
+                    Finalized::retained(header, &header.hash(), Some(&proof.encode()), None)
+                        .unwrap();
+                let checked = fold.append(&block).unwrap();
+                assert_eq!(checked.justification(), Some(justification::encode(proof).as_slice()));
+            }
+        }
+        assert_eq!(changes, [(0, 2)]);
+        assert_eq!(fold.set_id(), 1);
+        assert_eq!(fold.head().unwrap().header(), &headers[4]);
+        assert!(fold.pending.is_none());
+    }
+}
+
+#[test]
 fn sparse_checkpoint_settles_successive_enactments() {
     let keys: Vec<_> =
         (1..=3).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
@@ -1966,7 +2025,7 @@ fn sparse_checkpoint_settles_successive_enactments() {
         let header = &headers[number - 1];
         let proof = justification::justification(header, core::slice::from_ref(&keys[key]), 1, set)
             .encode();
-        assert!(fold.settle(header, Some(&proof)).unwrap().is_continue());
+        assert!(fold.settle(header, Some(&proof), None).unwrap().is_continue());
     }
     assert_eq!(fold.set_id(), 2);
 }
@@ -2064,9 +2123,7 @@ fn warp_before_checkpoint_preserves_live_checkpoint_check() {
     let proof =
         justification::justification(&headers[4], core::slice::from_ref(&keys[1]), 1, 1).encode();
     let mut authority = store.authority_set();
-    let error = authority
-        .follow(&headers[4], Some(&proof), authority.set_id(), &authority.voters().set)
-        .unwrap_err();
+    let error = authority.follow(&headers[4], Some(&proof), &signing_set(&authority)).unwrap_err();
     assert!(matches!(error, StoreError::AuthoritySetMismatch { block: 4 }), "{error:?}");
 }
 
@@ -2196,9 +2253,7 @@ fn checkpoint_hash_and_signature_are_refused_without_advancing() {
             for header in &headers[..2] {
                 let proof = justification::justification(header, &keys[..1], 1, 0).encode();
                 if full_sync {
-                    let _ = fold
-                        .follow(header, Some(&proof), fold.set_id(), &fold.voters().set)
-                        .unwrap();
+                    let _ = fold.follow(header, Some(&proof), &signing_set(&fold)).unwrap();
                 } else {
                     let _ =
                         fold.advance(core::slice::from_ref(header), Some(&proof)).unwrap().unwrap();
@@ -2213,7 +2268,7 @@ fn checkpoint_hash_and_signature_are_refused_without_advancing() {
             }
             let proof = proof.encode();
             let result = if full_sync {
-                fold.follow(header, Some(&proof), fold.set_id(), &fold.voters().set).map(Some)
+                fold.follow(header, Some(&proof), &signing_set(&fold)).map(|(block, _)| Some(block))
             } else {
                 fold.advance(core::slice::from_ref(header), Some(&proof))
             };
@@ -2465,7 +2520,7 @@ fn window_bootstrap_folds_the_warp_fragments_at_or_below_its_block() {
 
     let mut ascending = store.chain().authority_set();
     for header in &headers[..=3] {
-        ascending
+        let _ = ascending
             .append(&Finalized::retained(header, &header.hash(), None, None).unwrap())
             .unwrap();
     }

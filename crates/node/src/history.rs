@@ -206,6 +206,14 @@ pub(crate) async fn receive(
         Some(_) if hashes.record(top.number)? == top.hash() => {}
         Some(_) => return Err(WarpError::Records { number: top.number }),
     }
+    if let (_, Some(checkpoint)) = store.chain().warp_start()
+        && from <= checkpoint.block.1
+    {
+        if hashes.record(checkpoint.block.1)? != checkpoint.block.0 {
+            return Err(WarpError::Records { number: checkpoint.block.1 });
+        }
+        store.recovery_history(hashes.take_forced());
+    }
     if complete.is_none() {
         bootstrap(store, &mut peers, &hashes, from, network, status).await?;
     }

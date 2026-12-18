@@ -4905,12 +4905,9 @@ async fn a_chain_branching_below_the_committed_head_is_refused() {
     held.stop().await;
 }
 
-/// A forced authority change this node lacks ends it at the finality that crosses the change,
-/// naming the block: an SDK node's chain forces a change enacted at 1,300, and the new set
-/// finalized 1,600. The node imports the chain, committing past its bound, and ends when the
-/// justification of 1,600 would finalize across 1,300.
+/// Full sync follows the SDK's forced set at 1,300 and finalizes 1,600 under it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_undeclared_forced_change_ends_the_node_at_finality() {
+async fn full_sync_finalizes_across_an_undeclared_forced_change() {
     let source_directory = shukuzo_test_utils::directory::scratch();
     let target_directory = shukuzo_test_utils::directory::scratch();
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
@@ -4952,28 +4949,22 @@ async fn an_undeclared_forced_change_ends_the_node_at_finality() {
         |info| info.finalized_hash == proven.hash(),
     )
     .await;
-    let node = Following::start(
+    let mut node = Following::start(
         &input,
         target_directory.path(),
         &["--sync=full", &format!("--bootnodes={}", source.address())],
         generated::genesis().hash(),
     );
-    let store = Arc::clone(&node.store);
-    node::holds(
-        "the node ends at the forced change",
-        &mut [("SDK", &mut source.tasks)],
-        async || store.ended().is_some(),
+    until(
+        "the node finalizes 1,600 under the forced set",
+        &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+        &node.client,
+        |info| info.finalized_hash == proven.hash(),
     )
     .await;
-    let Some(shukuzo_store::End::Failed(error)) = store.ended() else {
-        panic!("the node ended otherwise: {:?}", store.ended().map(|end| format!("{end:?}")));
-    };
-    assert_eq!(
-        shukuzo_core::error::report(&*error),
-        "#1,300 forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it"
-    );
-    assert_eq!(node.client.info().finalized_number, 0);
-    drop(store);
+    assert!(node.store.ended().is_none());
+    assert_eq!(node.store.authority_set().set_id(), 1);
+    assert_eq!(node.store.set_changes().unwrap(), [(0, 0)]);
     node.stop().await;
     source.stop().await;
 }

@@ -250,7 +250,7 @@ impl<List> RecordOf<List> {
 
 impl Record {
     /// `sc-consensus-grandpa/aux_schema.rs:333` selects the tagged record only on a whole decode.
-    pub(crate) fn read(bytes: &[u8]) -> Result<Self, crate::StoreError> {
+    pub fn read(bytes: &[u8]) -> Result<Self, crate::StoreError> {
         if let Ok(record) = shukuzo_core::scale::decode_all(bytes) {
             return Ok(record);
         }

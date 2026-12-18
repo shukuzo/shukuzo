@@ -107,27 +107,26 @@ impl WarpProvider {
             reason = "the cells of the `checkpoints` field, one for each hard fork"
         )]
         let checkpoints = forks.iter().map(|_| OnceLock::new()).collect();
-        Self {
-            grandpa: NetworkProvider::new(
-                Arc::clone(&store),
-                set,
-                HardForks::new_hard_forked_authorities(
-                    forks
-                        .iter()
-                        .map(|fork| AuthoritySetHardFork {
-                            set_id: fork.set_id,
-                            block: fork.block,
-                            authorities: fork.authorities.clone(),
-                            last_finalized: fork.last_finalized,
-                        })
-                        .collect(),
-                ),
-            )
-            .with_verified_state_import(),
-            store,
-            checkpoints,
-            started,
+        let mut grandpa = NetworkProvider::new(
+            Arc::clone(&store),
+            set,
+            HardForks::new_hard_forked_authorities(
+                forks
+                    .iter()
+                    .map(|fork| AuthoritySetHardFork {
+                        set_id: fork.set_id,
+                        block: fork.block,
+                        authorities: fork.authorities.clone(),
+                        last_finalized: fork.last_finalized,
+                    })
+                    .collect(),
+            ),
+        )
+        .with_verified_state_import();
+        if let (_, Some(checkpoint)) = store.chain().warp_start() {
+            grandpa = grandpa.with_required_checkpoint(checkpoint.block);
         }
+        Self { grandpa, store, checkpoints, started }
     }
 
     /// Hands the store the fragments of `proof`, whose verification by GRANDPA is `verified`.
