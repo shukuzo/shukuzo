@@ -324,7 +324,7 @@ pub struct Run {
     pub role: Role,
     pub dev_key: Option<&'static str>,
     pub force_authoring: bool,
-    pub sealing: Option<Sealing>,
+    pub sealing: Option<(Sealing, String)>,
     pub name: Option<String>,
     pub discover_local: bool,
     pub mdns: bool,

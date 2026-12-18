@@ -445,7 +445,7 @@ fn state_proofs_match_the_sdk_decoder() {
 }
 
 #[test]
-fn spent_warning_states_peer_from_and_max() {
+fn spent_budget_states_peer_from_and_max() {
     let peer = PeerId::random();
     let by_number = request();
     let mut by_hash = request();
@@ -459,8 +459,7 @@ fn spent_warning_states_peer_from_and_max() {
     assert_eq!(
         written,
         format!(
-            " WARN shukuzo::sync: Spent peer=\"{peer}\" from=\"10\" max=128\n \
-             WARN shukuzo::sync: Spent peer=\"{peer}\" from=\"{hash:#x}\" max=32\n"
+            "      Debug shukuzo::sync: Spent duplicate request budget peer=\"{peer}\" from=\"10\" max=128\n      Debug shukuzo::sync: Spent duplicate request budget peer=\"{peer}\" from=\"{hash:#x}\" max=32\n"
         )
     );
 }

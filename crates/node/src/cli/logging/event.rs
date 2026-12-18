@@ -1,12 +1,26 @@
-use core::fmt;
+use crate::cli::logging;
 
-/// A block rate formatted to two decimal places for tracing fields.
-struct Rate(f64);
+pub(crate) fn peers(count: usize) -> String {
+    shukuzo_executor::counted(crate::cast::widen_usize_to_u64(count), "peer")
+}
 
-impl fmt::Display for Rate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:.2}", self.0)
+pub(crate) fn rate(blocks: f64) -> String {
+    if blocks >= logging::WHOLE_FROM {
+        shukuzo_executor::grouped(format_args!("{blocks:.0}"))
+    } else {
+        format!("{blocks:.2}")
     }
+}
+
+pub(crate) fn speed(value: Option<f64>) -> String {
+    match value {
+        Some(value) => format!(", {} blocks/s", rate(value)),
+        None => String::new(),
+    }
+}
+
+fn destination(block: u32) -> String {
+    if block == 0 { String::from("genesis") } else { format!("#{block}") }
 }
 
 /// What the start states before it serves.
@@ -15,6 +29,8 @@ pub enum Opening<'text> {
     Shukuzo {
         version: &'text str,
         chain: &'text str,
+        role: &'text str,
+        sealing: Option<&'text str>,
     },
     Genesis {
         hash: &'text str,
@@ -48,44 +64,33 @@ impl Opening<'_> {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Shukuzo { version, chain } => {
-                tracing::info!(
-                    target: "shukuzo::node",
-                    version = *version,
-                    chain = *chain,
-                    "Shukuzo"
-                )
+            Self::Shukuzo { version, chain, role, sealing } => {
+                let sealing = match sealing {
+                    Some(value) => format!(", sealing {value}"),
+                    None => String::new(),
+                };
+                tracing::info!(target: "shukuzo::node", "Starting Shukuzo {version} on {chain} as {role}{sealing}")
             }
-            Self::Genesis { hash } => {
-                tracing::info!(target: "shukuzo::node", hash = *hash, "Genesis")
-            }
+            Self::Genesis { hash } => tracing::info!(target: "shukuzo::node", "Genesis {hash}"),
             Self::NewData { path } => {
-                tracing::info!(target: "shukuzo::store", path = *path, new = true, "Data")
+                tracing::info!(target: "shukuzo::store", "Created store at {path}")
             }
-            Self::Data { path, bytes, best, finalized } => {
-                tracing::info!(
-                    target: "shukuzo::store",
-                    path = *path,
-                    bytes = *bytes,
-                    best = *best,
-                    finalized = *finalized,
-                    "Data"
-                )
-            }
-            Self::Resumed { from, to } => {
-                tracing::info!(target: "shukuzo::store", from = *from, to = *to, "Resumed")
-            }
-            Self::WarpSync => {
-                tracing::info!(target: "shukuzo::sync", mode = "warp", "Sync")
-            }
+            Self::Data { path, bytes, best, finalized } => tracing::info!(
+                target: "shukuzo::store",
+                "Opened store at {path}, {}, best #{best}, finalized #{finalized}", logging::size(*bytes)
+            ),
+            Self::Resumed { from, to } => tracing::info!(
+                target: "shukuzo::store", "Resumed closing blocks #{from} to #{to}"
+            ),
+            Self::WarpSync => tracing::info!(target: "shukuzo::sync", "Syncing in warp mode"),
             Self::FullSync { best } => {
-                tracing::info!(target: "shukuzo::sync", mode = "full", best = *best, "Sync")
+                tracing::info!(target: "shukuzo::sync", "Syncing in full mode from #{best}")
             }
             Self::Decided { options } => {
-                tracing::info!(target: "shukuzo::node", no_effect = *options, "Options")
+                tracing::info!(target: "shukuzo::node", "Ignoring options with no effect: {options}")
             }
             Self::Archive => {
-                tracing::info!(target: "shukuzo::store", archive = "archive-canonical", "Pruning")
+                tracing::info!(target: "shukuzo::store", "Keeping finalized history only (archive-canonical)")
             }
         }
     }
@@ -114,10 +119,10 @@ impl Settling {
     pub fn emit(&self) {
         match self {
             Self::Loading => {
-                tracing::info!(target: "shukuzo::store", "Loading")
+                tracing::info!(target: "shukuzo::store", "Loading the store")
             }
             Self::Finishing { from, to } => {
-                tracing::info!(target: "shukuzo::store", from = *from, to = *to, "Finishing")
+                tracing::info!(target: "shukuzo::store", "Finishing blocks #{from} to #{to}")
             }
         }
     }
@@ -130,8 +135,7 @@ pub enum Serving<'text> {
         error: &'text std::io::Error,
     },
     P2P {
-        addresses: &'text str,
-        peer_id: &'text str,
+        address: &'text str,
     },
     Rpc {
         addresses: &'text str,
@@ -166,46 +170,31 @@ impl Serving<'_> {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::P2P { addresses, peer_id } => {
-                tracing::info!(
-                    target: "shukuzo::network",
-                    addresses = *addresses,
-                    peer_id = *peer_id,
-                    "P2P"
-                )
+            Self::P2P { address } => {
+                tracing::info!(target: "shukuzo::network", "Listening on {address}")
             }
             Self::Disabled { error } => {
-                tracing::warn!(target: "shukuzo::serve", error = %error, "Service disabled")
+                tracing::warn!(target: "shukuzo::serve", "Service disabled: {error}")
             }
             Self::Rpc { addresses } => {
-                tracing::info!(
-                    target: "shukuzo::serve",
-                    addresses = *addresses,
-                    "Running JSON-RPC server: addr={addresses}"
-                )
+                let suffix = if addresses.contains(',') { "" } else { "," };
+                tracing::info!(target: "shukuzo::serve", "Running JSON-RPC server: addr={addresses}{suffix}")
             }
             Self::FlightSql { addresses } => {
-                tracing::info!(target: "shukuzo::serve", addresses = *addresses, "Flight SQL")
+                tracing::info!(target: "shukuzo::serve", "Running Flight SQL server: addr={addresses}")
             }
             Self::Prometheus { addresses } => {
-                tracing::info!(target: "shukuzo::serve", addresses = *addresses, "Prometheus")
+                tracing::info!(target: "shukuzo::serve", "Running Prometheus server: addr={addresses}")
             }
-            Self::Public { addresses } => {
-                tracing::warn!(
-                    target: "shukuzo::serve",
-                    addresses = *addresses,
-                    authentication = "none",
-                    encryption = "none",
-                    proxy = "required",
-                    "Public"
-                );
-            }
+            Self::Public { addresses } => tracing::warn!(
+                target: "shukuzo::serve", "Public listeners without authentication or encryption: {addresses}. Use a proxy"
+            ),
             Self::History { from, to } => {
-                tracing::info!(target: "shukuzo::serve", from = *from, to = *to, "History")
+                tracing::info!(target: "shukuzo::serve", "Serving history from #{from} to #{to}")
             }
-            Self::Unserved { range, bytes } => {
-                tracing::warn!(target: "shukuzo::serve", range = *range, bytes = *bytes, "Unserved")
-            }
+            Self::Unserved { range, bytes } => tracing::warn!(
+                target: "shukuzo::serve", "Cannot serve history range {range} ({} exceeds the protocol limit)", logging::size(*bytes)
+            ),
         }
     }
 }
@@ -228,25 +217,13 @@ impl Receiving<'_> {
     pub fn emit(&self) {
         match self {
             Self::Started { from, to } => {
-                tracing::info!(target: "shukuzo::sync", from = *from, to = *to, "Receiving")
+                tracing::info!(target: "shukuzo::sync", "Receiving history from #{from} to #{to}")
             }
-            Self::Refused { peer, range, reason } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    refused = *peer,
-                    range = *range,
-                    reason = *reason,
-                    "Receiving"
-                )
-            }
+            Self::Refused { peer, range, reason } => tracing::debug!(
+                target: "shukuzo::sync", peer = *peer, range = *range, reason = *reason, "Refused history"
+            ),
             Self::Complete { from, to } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    from = *from,
-                    to = *to,
-                    complete = true,
-                    "Receiving"
-                )
+                tracing::info!(target: "shukuzo::sync", "Received history from #{from} to #{to}")
             }
         }
     }
@@ -264,26 +241,19 @@ impl Network<'_> {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Connected { peers, ms } => {
-                tracing::info!(target: "shukuzo::network", peers = *peers, ms = *ms, "Connected")
+            Self::Connected { peers: count, ms } => {
+                let connected = match ms {
+                    Some(ms) => logging::timed(*count, "peer", *ms),
+                    None => peers(*count),
+                };
+                tracing::info!(target: "shukuzo::network", "Connected to {connected}")
             }
-            Self::Disconnecting { reports, peer, reason } => {
-                tracing::debug!(
-                    target: "shukuzo::network",
-                    reports = *reports,
-                    peer = *peer,
-                    reason = *reason,
-                    "Disconnecting"
-                )
-            }
-            Self::Live { best, finalized } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    best = *best,
-                    finalized = *finalized,
-                    "Live"
-                )
-            }
+            Self::Disconnecting { reports, peer, reason } => tracing::debug!(
+                target: "shukuzo::network", reports = *reports, peer = *peer, reason = *reason, "Disconnecting peer"
+            ),
+            Self::Live { best, finalized } => tracing::info!(
+                target: "shukuzo::sync", "Synced to #{best}, finalized #{finalized}"
+            ),
         }
     }
 }
@@ -296,6 +266,7 @@ pub enum Warp<'text> {
         ms: u64,
     },
     State {
+        block: u32,
         bytes: u64,
         ms: u64,
     },
@@ -320,54 +291,21 @@ impl Warp<'_> {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Proof { block, ms } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    phase = "finality proofs verified",
-                    block = *block,
-                    ms = *ms,
-                    "Warp"
-                )
-            }
-            Self::State { bytes, ms } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    phase = "state imported",
-                    bytes = *bytes,
-                    ms = *ms,
-                    "Warp"
-                )
-            }
-            Self::Refused { peer, reason } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    phase = "finality proof refused",
-                    peer = *peer,
-                    reason = *reason,
-                    "Warp"
-                )
-            }
-            Self::Unproven { checkpoint } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    phase = if checkpoint.is_some() {
-                        "waiting for a peer that proves finality from the checkpoint"
-                    } else {
-                        "waiting for a peer that proves finality from genesis"
-                    },
-                    checkpoint = *checkpoint,
-                    "Warp"
-                )
-            }
-            Self::Waiting { block, hash } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    phase = "waiting for peers serving the target state",
-                    block = *block,
-                    hash = *hash,
-                    "Warp"
-                )
-            }
+            Self::Proof { block, ms } => tracing::info!(
+                target: "shukuzo::sync", "Verified finality to #{block} in {}", logging::duration(*ms)
+            ),
+            Self::State { block, bytes, ms } => tracing::info!(
+                target: "shukuzo::sync", "Imported state of #{block}, {} in {}", logging::size(*bytes), logging::duration(*ms)
+            ),
+            Self::Refused { peer, reason } => tracing::debug!(
+                target: "shukuzo::sync", peer = *peer, reason = *reason, "Refused finality proof"
+            ),
+            Self::Unproven { checkpoint } => tracing::info!(
+                target: "shukuzo::sync", "Waiting for a peer that proves finality from {}", destination(checkpoint.unwrap_or(0))
+            ),
+            Self::Waiting { block, hash } => tracing::info!(
+                target: "shukuzo::sync", "Waiting for a peer serving the state of #{block} {hash}"
+            ),
         }
     }
 }
@@ -375,7 +313,8 @@ impl Warp<'_> {
 /// Blocks the head imported.
 #[derive(Debug)]
 pub enum Blocks<'text> {
-    Imported { block: u32, hash: &'text str, finalized: u32 },
+    Imported { block: u32 },
+    Side { block: u32, hash: &'text str },
     Catchup { blocks: u32, block: u32, ms: u64 },
     Reorg { block: u32, hash: &'text str, replaces: &'text str, ancestor: u32 },
 }
@@ -384,34 +323,18 @@ impl Blocks<'_> {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Imported { block, hash, finalized } => {
-                tracing::info!(
-                    target: "shukuzo::import",
-                    block = *block,
-                    hash = *hash,
-                    finalized = *finalized,
-                    "Imported #{block}"
-                )
+            Self::Imported { block } => {
+                tracing::info!(target: "shukuzo::import", "Imported #{block}")
             }
-            Self::Catchup { blocks, block, ms } => {
-                tracing::info!(
-                    target: "shukuzo::import",
-                    blocks = *blocks,
-                    block = *block,
-                    ms = *ms,
-                    "Imported"
-                )
+            Self::Side { block, hash } => {
+                tracing::info!(target: "shukuzo::import", "Imported #{block} {hash} on a fork")
             }
-            Self::Reorg { block, hash, replaces, ancestor } => {
-                tracing::info!(
-                    target: "shukuzo::import",
-                    block = *block,
-                    hash = *hash,
-                    replaces = *replaces,
-                    ancestor = *ancestor,
-                    "Reorg"
-                )
-            }
+            Self::Catchup { blocks, block, ms } => tracing::info!(
+                target: "shukuzo::import", "Imported {} through #{block} in {}", shukuzo_executor::counted(u64::from(*blocks), "block"), logging::duration(*ms)
+            ),
+            Self::Reorg { block, hash, replaces, ancestor } => tracing::info!(
+                target: "shukuzo::import", "Reorg at #{ancestor}, #{block} {hash} replaces {replaces}"
+            ),
         }
     }
 }
@@ -447,195 +370,28 @@ impl Backfill {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Progress { percent, from, to, rate } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    percent = *percent,
-                    from = *from,
-                    to = *to,
-                    rate = rate.map(Rate).map(tracing::field::display),
-                    "Backfill"
-                )
-            }
-            Self::Waiting { block, peers } => {
-                tracing::info!(
-                    target: "shukuzo::sync",
-                    waiting = *block,
-                    peers = *peers,
-                    "Backfill"
-                )
-            }
-            Self::Received { block, ms } => {
-                tracing::info!(target: "shukuzo::sync", received = *block, ms = *ms, "Backfill")
-            }
-            Self::Counts { bytes, refused, requested, held } => {
-                tracing::debug!(
-                    target: "shukuzo::sync",
-                    bytes = *bytes,
-                    refused = *refused,
-                    requested = *requested,
-                    held = *held,
-                    "Backfill"
-                )
-            }
+            Self::Progress { percent: 100, from: _, to, rate: _ } => tracing::info!(
+                target: "shukuzo::sync", "Backfilled history to {}", destination(*to)
+            ),
+            Self::Progress { percent, from, to, rate } => tracing::info!(
+                target: "shukuzo::sync", "Backfilling #{from} to {}, {percent}%{}", destination(*to), speed(*rate)
+            ),
+            Self::Waiting { block, peers: count } => tracing::info!(
+                target: "shukuzo::sync", "Waiting for a peer serving #{block}, {} connected", peers(*count)
+            ),
+            Self::Received { block, ms } => tracing::info!(
+                target: "shukuzo::sync", "Received #{block} after waiting {}", logging::duration(*ms)
+            ),
+            Self::Counts { bytes, refused, requested, held } => tracing::debug!(
+                target: "shukuzo::sync", bytes = *bytes, refused = *refused, requested = *requested, held = *held, "Backfill requests"
+            ),
         }
     }
 }
 
-/// The status line.
+/// Diagnostics for stalled imports, resource limits and repeated requests.
 #[derive(Debug)]
-pub enum Status<'text> {
-    Warp {
-        step: &'text str,
-        percent: Option<u32>,
-        bytes: Option<u64>,
-        peers: usize,
-    },
-    Headers {
-        to: u32,
-        left: u32,
-        rate: Option<f64>,
-        peers: usize,
-    },
-    History {
-        block: u32,
-        left: u32,
-        percent: u64,
-        rate: Option<f64>,
-        received: Option<f64>,
-        executed: Option<f64>,
-        sending: usize,
-    },
-    Sync {
-        best: u32,
-        finalized: u32,
-        target: Option<u32>,
-        remaining: Option<u32>,
-        reason: Option<&'text str>,
-        percent: Option<u64>,
-        rate: Option<f64>,
-        executing: Option<u32>,
-        executing_ms: Option<u64>,
-        peers: usize,
-    },
-    Live {
-        best: u32,
-        finalized: u32,
-        peers: usize,
-        backfill: Option<u64>,
-        inbound: Option<u64>,
-        outbound: Option<u64>,
-    },
-    Waiting {
-        best: u32,
-        finalized: u32,
-        peers: usize,
-        waiting: Option<u32>,
-        reason: &'text str,
-    },
-}
-
-impl Status<'_> {
-    /// Sends the event through tracing.
-    #[expect(clippy::too_many_lines, reason = "one tracing call for each variant of `Status`")]
-    pub fn emit(&self) {
-        match self {
-            Self::Warp { step, percent, bytes, peers } => {
-                tracing::info!(
-                    target: "shukuzo::status",
-                    phase = "warp",
-                    step = *step,
-                    percent = *percent,
-                    bytes = *bytes,
-                    peers = *peers,
-                    "Status"
-                )
-            }
-            Self::Headers { to, left, rate, peers } => {
-                tracing::info!(
-                    target: "shukuzo::status",
-                    phase = "headers",
-                    to = *to,
-                    left = *left,
-                    rate = rate.map(Rate).map(tracing::field::display),
-                    peers = *peers,
-                    "Status"
-                )
-            }
-            Self::History { block, left, percent, rate, received, executed, sending } => {
-                tracing::info!(
-                    target: "shukuzo::status",
-                    phase = "history",
-                    block = *block,
-                    left = *left,
-                    percent = *percent,
-                    rate = rate.map(Rate).map(tracing::field::display),
-                    received = received.map(Rate).map(tracing::field::display),
-                    executed = executed.map(Rate).map(tracing::field::display),
-                    sending = *sending,
-                    "Status"
-                )
-            }
-            Self::Sync {
-                best,
-                finalized,
-                target,
-                remaining,
-                reason,
-                percent,
-                rate,
-                executing,
-                executing_ms,
-                peers,
-            } => {
-                tracing::info!(
-                    target: "shukuzo::status",
-                    phase = "sync",
-                    best = *best,
-                    finalized = *finalized,
-                    target = *target,
-                    remaining = *remaining,
-                    reason = *reason,
-                    percent = *percent,
-                    rate = rate.map(Rate).map(tracing::field::display),
-                    executing = *executing,
-                    executing_ms = *executing_ms,
-                    peers = *peers,
-                    "Status"
-                )
-            }
-            Self::Live { best, finalized, peers, backfill, inbound, outbound } => {
-                tracing::info!(
-                    target: "shukuzo::status",
-                    phase = "live",
-                    best = *best,
-                    finalized = *finalized,
-                    peers = *peers,
-                    backfill = *backfill,
-                    inbound = *inbound,
-                    outbound = *outbound,
-                    "Status"
-                )
-            }
-            Self::Waiting { best, finalized, peers, waiting, reason } => {
-                tracing::info!(
-                    target: "shukuzo::status",
-                    phase = "waiting",
-                    best = *best,
-                    finalized = *finalized,
-                    peers = *peers,
-                    waiting = *waiting,
-                    reason = *reason,
-                    "Status"
-                )
-            }
-        }
-    }
-}
-
-/// Conditions an operator may act on.
-#[derive(Debug)]
-pub enum Warning<'text> {
+pub enum Diagnostic<'text> {
     Stalled {
         seconds: u64,
         peers: usize,
@@ -656,43 +412,39 @@ pub enum Warning<'text> {
     },
 }
 
-impl Warning<'_> {
+impl Diagnostic<'_> {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
             Self::Stalled {
                 seconds,
-                peers,
+                peers: count,
                 last_peer_left,
                 last_block,
                 last_block_at,
                 external,
                 listen,
             } => {
+                let imported = match last_block_at {
+                    Some(time) => format!(", last import at {time}"),
+                    None => String::new(),
+                };
+                let left = match last_peer_left {
+                    Some(time) => format!(", last peer left at {time}"),
+                    None => String::new(),
+                };
                 tracing::warn!(
                     target: "shukuzo::sync",
-                    seconds = *seconds,
-                    peers = *peers,
-                    last_peer_left = *last_peer_left,
-                    last_block = *last_block,
-                    last_block_at = *last_block_at,
-                    external = *external,
-                    listen = *listen,
-                    "Stalled"
+                    "Stalled at #{last_block} for {}{imported}, {}{left}, external addresses: {external}, listening on {listen}",
+                    logging::duration(seconds * 1000), peers(*count)
                 )
             }
             Self::Descriptors { error } => {
-                tracing::warn!(target: "shukuzo::node", error = *error, "Descriptors")
+                tracing::warn!(target: "shukuzo::node", "Cannot raise the open file limit: {error}")
             }
-            Self::Spent { peer, from, max } => {
-                tracing::warn!(
-                    target: "shukuzo::sync",
-                    peer = *peer,
-                    from = *from,
-                    max = *max,
-                    "Spent"
-                )
-            }
+            Self::Spent { peer, from, max } => tracing::debug!(
+                target: "shukuzo::sync", peer = *peer, from = *from, max = *max, "Spent duplicate request budget"
+            ),
         }
     }
 }
@@ -705,7 +457,7 @@ pub enum Ending<'text> {
         status: u64,
     },
     Stopping {
-        signal: &'text str,
+        signal: shukuzo_store::Cause,
     },
     /// Import reached the configured hard fork at `block`, which declares set `set`; the run ends
     /// and the next start crosses it, so the line names the restart that continues it.
@@ -737,45 +489,43 @@ impl Ending<'_> {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Failed { error, status: exit } => {
-                tracing::error!(target: "shukuzo::node", error = *error, status = *exit, "Failed")
-            }
+            Self::Failed { error, status: exit } => tracing::error!(
+                target: "shukuzo::node", "{error} (exit status {exit})"
+            ),
             Self::Stopping { signal } => {
-                tracing::info!(target: "shukuzo::node", signal = *signal, "Stopping")
+                let name = match signal {
+                    shukuzo_store::Cause::Interrupt => "SIGINT",
+                    shukuzo_store::Cause::Terminate => "SIGTERM",
+                };
+                tracing::info!(target: "shukuzo::node", "Stopping on {name}")
             }
-            Self::Crossed { set, block } => {
-                tracing::info!(
-                    target: "shukuzo::node",
-                    set = *set,
-                    block = *block,
-                    action = "start again, as systemd Restart=always or docker --restart unless-stopped does",
-                    "Crossed"
-                )
-            }
+            Self::Crossed { set, block } => tracing::info!(
+                target: "shukuzo::node", "Crossed into authority set {set} at #{block}. Restart the node to continue"
+            ),
             Self::Waiting { tasks, closing, seconds } => {
-                tracing::info!(
-                    target: "shukuzo::node",
-                    tasks = *tasks,
-                    from = closing.map(|(from, _)| from),
-                    to = closing.map(|(_, to)| to),
-                    seconds = *seconds,
-                    "Waiting"
-                )
+                let range = match closing {
+                    Some((from, to)) => format!(" blocks #{from} to #{to}"),
+                    None => String::new(),
+                };
+                tracing::info!(target: "shukuzo::node", "Waiting for {tasks}{range}, {} left", shukuzo_executor::counted(*seconds, "second"))
             }
             Self::Held { holders } => {
-                tracing::warn!(target: "shukuzo::node", held = *holders, "Waiting")
+                let held = if holders.is_empty() { String::new() } else { format!(" ({holders})") };
+                tracing::warn!(target: "shukuzo::node", "Still waiting for the store to close{held}")
             }
             Self::Stopped { block, uptime_ms, running } => {
-                tracing::info!(
-                    target: "shukuzo::node",
-                    block = *block,
-                    uptime_ms = *uptime_ms,
-                    running = *running,
-                    "Stopped"
-                )
+                let store = match block {
+                    Some(number) => format!(", store at #{number}"),
+                    None => String::new(),
+                };
+                let tasks = match running {
+                    Some(names) => format!(", still running: {names}"),
+                    None => String::new(),
+                };
+                tracing::info!(target: "shukuzo::node", "Stopped after {}{store}{tasks}", logging::duration(*uptime_ms))
             }
             Self::Query { status: query } => {
-                tracing::debug!(target: "shukuzo::query", status = *query, "Query")
+                tracing::debug!(target: "shukuzo::query", status = *query, "Query finished")
             }
         }
     }

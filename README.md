@@ -97,30 +97,41 @@ A pruning flag left out of the command line leaves its stored value. Another pos
 
 ### What a first run prints
 
-Logs go to standard error and command results to standard output. This example shows a fresh start with `--base-path /srv/shukuzo --db-cache 4096` and the default ports. The first line names the options that have no effect. Timestamps and the peer ID are illustrative.
+Logs go to standard error and command results to standard output. These lines illustrate a first run with `--base-path /srv/shukuzo` and the default ports.
 
 ```text
-2026-11-13T03:22:21.474102Z  INFO shukuzo::node: Options no_effect="--db-cache"
-2026-11-13T03:22:21.486311Z  INFO shukuzo::node: Shukuzo version="0.1.0" chain="Bittensor"
-2026-11-13T03:22:22.558920Z  INFO shukuzo::node: Genesis hash="0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03"
-2026-11-13T03:22:23.630117Z  INFO shukuzo::store: Data path="/srv/shukuzo/chains/bittensor/store" new=true
-2026-11-13T03:22:23.630402Z  INFO shukuzo::sync: Sync mode="warp"
-2026-11-13T03:22:23.751846Z  INFO shukuzo::status: Status phase="warp" step="waiting for peers" peers=0
-2026-11-13T03:22:23.920231Z  INFO shukuzo::network: P2P addresses="/ip6/::/tcp/30333/ws,/ip4/0.0.0.0/tcp/30333/ws" peer_id="12D3KooW…"
-2026-11-13T03:22:23.920518Z  INFO shukuzo::serve: Running JSON-RPC server: addr=127.0.0.1:9944,[::1]:9944 addresses="127.0.0.1:9944,[::1]:9944"
-2026-11-13T03:22:23.920740Z  INFO shukuzo::serve: Flight SQL addresses="127.0.0.1:8815,[::1]:8815"
-2026-11-13T03:22:23.920802Z  INFO shukuzo::serve: Prometheus addresses="127.0.0.1:9615"
+2026-12-18 16:01:27.463Z    Starting Shukuzo 0.1.0 on Bittensor as a full node
+2026-12-18 16:01:27.684Z   Compiling runtime 0x47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f, 60,000 heap pages
+2026-12-18 16:01:28.038Z     Genesis 0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03
+2026-12-18 16:01:28.101Z   Compiling runtime 0x739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77, 60,000 heap pages
+2026-12-18 16:01:28.543Z     Created store at /srv/shukuzo/chains/bittensor/store
+2026-12-18 16:01:28.543Z     Syncing in warp mode
+2026-12-18 16:01:28.548Z     Running Prometheus server: addr=127.0.0.1:9615
+2026-12-18 16:01:28.550Z   Listening on /ip4/127.0.0.1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
+2026-12-18 16:01:28.550Z   Listening on /ip6/::1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
+2026-12-18 16:01:28.550Z     Running JSON-RPC server: addr=127.0.0.1:9944,[::1]:9944
+2026-12-18 16:01:28.550Z     Running Flight SQL server: addr=127.0.0.1:8815,[::1]:8815
+2026-12-18 16:01:33.550Z     Waiting for 3 peers to warp, 0 connected
+2026-12-18 16:01:35.549Z   Connected to 2 peers in 7.0 s
+2026-12-18 16:01:44.704Z    Verified finality to #9750435 in 16.2 s
+2026-12-18 16:01:51.549Z Downloading state of #9750435, 87.2 MiB from 4 peers
+2026-12-18 16:02:36.556Z   Importing state of #9750435
+2026-12-18 16:02:59.549Z    Imported state of #9750435, 738 MiB in 1m13s
+2026-12-18 16:03:00.037Z    Imported 7 blocks through #9750442 in 0.5 s
+2026-12-18 16:03:00.037Z    Imported #9750443
+2026-12-18 16:03:00.432Z    Imported #9750444
+2026-12-18 16:03:00.564Z      Synced to #9750444, finalized #9750441
 ```
 
-The events you see depend on the log filter, sync progress and available peers. `Connected` reports the first peer. Under warp, `Warp` reports verified finality proofs and imported state. `Receiving` reports the history range, peer refusals and completion. `Live` reports that the node is following the head. `Backfill` reports earlier headers, bodies and justifications. `Status` is written every 5 seconds.
+Each `Listening` line gives one address with the peer ID. The node announces Flight SQL before it starts serving. Check readiness with the RPC and SQL requests in [Status](docs/OPERATING.md#status).
 
-The `P2P` line lists configured addresses. The node reports the Flight SQL addresses before starting the serving task. Check readiness with the RPC and SQL requests in [Status](docs/OPERATING.md#status).
+`Synced` marks the switch to following the head. The node reports each new best block as `Imported #N` and writes a `Live` line every minute. During warp, catch-up and waits it checks for changed progress every five seconds. `Backfilling` tracks earlier headers, bodies and justifications.
 
-When a restarted store holds finalized state, the node reports `mode="full"`. A warp start interrupted before importing finalized state resumes in warp mode. On reopen `Data.bytes` counts the apparent length of `store.redb` and the sizes of distinct referenced immutable files. See [disk use](docs/OPERATING.md#disk-use) for allocated space.
+On restart, `Opened` gives the size of the store and its best and finalized blocks. See [disk use](docs/OPERATING.md#disk-use) for allocated space. A store with finalized state resumes in full mode. An interrupted warp resumes in warp mode until it imports finalized state.
 
-Each line is a UTC time, the level, the target, a message and any fields as `name=value`. Colour is on when standard error is a terminal and `NO_COLOR` is unset or empty. `--log TARGET=LEVEL` and `RUST_LOG` filter as on the SDK's node: by default Shukuzo's events are shown with the SDK's warnings and errors, and `--log sync=info` restores an SDK target's information. The events and their fields are listed in [SHUKUZO section 10.1](SHUKUZO.md#101-operator-output).
+The log shows UTC to the millisecond. Use `--log TARGET=LEVEL` or `RUST_LOG` to change the default of Shukuzo information and SDK warnings and errors. For example, `--log shukuzo::sync=debug` shows peer refusals. See [SHUKUZO section 10.1](SHUKUZO.md#101-operator-output) for the full vocabulary.
 
-Stop the node with SIGINT (Ctrl-C) or SIGTERM. It prints `Stopping`, waits at most 60 seconds for its tasks, closes the store and prints `Stopped` with the block the store closed at. Store closure has no time bound. A second signal skips the remaining ordinary task and runtime-join waits. The node still waits for the voter acknowledgement until the shutdown deadline and for the store to close, then exits with status 130.
+Stop the node with SIGINT (Ctrl-C) or SIGTERM. It prints `Stopping`, waits at most 60 seconds for its tasks, closes the store and prints `Stopped` with the store's committed block. Store closure has no time bound. A second signal skips the remaining ordinary task and runtime-join waits. The node still waits for the voter acknowledgement until the shutdown deadline and for the store to close, then exits with status 130.
 
 ## Status
 

@@ -1045,6 +1045,7 @@ fn new_full(
     );
     // reason: backfill asks for as many blocks per request as the head's sync does.
     let blocks_per_request = config.network.max_blocks_per_request;
+    let backfill_start = store.lowest_number();
     let (backfill_waiting, waiting) = tokio::sync::watch::channel(None);
     let (backfill_counts, counts) = tokio::sync::watch::channel(crate::backfill::Counts::default());
     let listeners = listeners.release();
@@ -1325,6 +1326,7 @@ fn new_full(
                 disconnects,
                 store: Arc::clone(&store),
                 published,
+                backfill_start,
                 waiting,
                 counts,
                 warped,

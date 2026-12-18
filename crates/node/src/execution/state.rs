@@ -193,9 +193,6 @@ fn reply(
     }
 }
 
-/// The size of the key space among its first three bytes.
-const KEY_SPACE: u64 = 1 << 24;
-
 /// A remaining part `(cursor, end]` of the key space; the empty cursor includes the empty key.
 struct Interval {
     cursor: Cursor,
@@ -245,21 +242,6 @@ impl Interval {
                 _ => false,
             },
             (Reached::At(_), None) => false,
-        }
-    }
-
-    /// The interval's width among the first three bytes of the key space, whose end is `KEY_SPACE`.
-    fn width(&self) -> u64 {
-        if self.finished() {
-            return 0;
-        }
-        let end = match &self.end {
-            Some(end) => point(end),
-            None => KEY_SPACE,
-        };
-        match self.frontier().main() {
-            Some(main) => end - point(main),
-            None => end,
         }
     }
 
@@ -392,26 +374,7 @@ pub struct Reception {
     next: u64,
     excluded: BTreeSet<PeerId>,
     holds: crate::request::Backoff<PeerId>,
-    progress: tokio::sync::watch::Sender<Progress>,
-}
-
-/// How far a reception is: the percent of the key space covered, by its first three bytes, and
-/// the verified response bytes so far.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Progress {
-    pub percent: u32,
-    pub bytes: u64,
-}
-
-/// Number of leading key bytes that place a key in the key space.
-const POINT_BYTES: usize = 3;
-
-/// A key's place among the first three bytes of the key space.
-fn point(key: &[u8]) -> u64 {
-    key.iter()
-        .chain(core::iter::repeat(&0))
-        .take(POINT_BYTES)
-        .fold(0_u64, |point, byte| (point << 8_u32) | u64::from(*byte))
+    progress: tokio::sync::watch::Sender<u64>,
 }
 
 impl Reception {
@@ -425,12 +388,12 @@ impl Reception {
             next: 1,
             excluded: BTreeSet::new(),
             holds: crate::request::Backoff::default(),
-            progress: tokio::sync::watch::Sender::new(Progress::default()),
+            progress: tokio::sync::watch::Sender::new(0),
         }
     }
 
-    /// Follows this reception's progress while it runs.
-    pub fn progress(&self) -> tokio::sync::watch::Receiver<Progress> {
+    /// Follows the number of verified response bytes received.
+    pub fn progress(&self) -> tokio::sync::watch::Receiver<u64> {
         self.progress.subscribe()
     }
 
@@ -655,12 +618,7 @@ impl Reception {
                 }
                 let _ = peers.served.insert(peer);
                 self.verified(start, verified, rows).await?;
-                let remaining = self.intervals.values().map(Interval::width).sum::<u64>();
-                self.progress.send_modify(|progress| {
-                    progress.percent = u32::try_from(100 - remaining * 100 / KEY_SPACE)
-                        .expect("a percent of the key space fits 32 bits");
-                    progress.bytes += size;
-                });
+                self.progress.send_modify(|bytes| *bytes += size);
             }
         }
         self.prune();

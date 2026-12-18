@@ -714,7 +714,7 @@ struct Root {
     validator: Option<()>,
     key: Option<&'static str>,
     force: Option<()>,
-    sealing: Option<Sealing>,
+    sealing: Option<(Sealing, String)>,
     name: Option<String>,
     discover: Option<()>,
     no_mdns: Option<()>,
@@ -789,7 +789,8 @@ impl Root {
             }
             "sealing" => {
                 let value = reader.value(&option, inline)?;
-                let mode = match reader.text(&option, value)?.to_ascii_lowercase().as_str() {
+                let text = reader.text(&option, value)?;
+                let mode = match text.to_ascii_lowercase().as_str() {
                     "manual" => Sealing::Manual,
                     "instant" => Sealing::Instant,
                     _ => Sealing::Interval(reader.parsed(
@@ -798,7 +799,7 @@ impl Root {
                         "manual, instant or a positive interval in milliseconds",
                     )?),
                 };
-                reader.once(&mut self.sealing, &option, mode)?;
+                reader.once(&mut self.sealing, &option, (mode, String::from(text)))?;
             }
             "offchain-worker" => {
                 let value = reader.value(&option, inline)?;

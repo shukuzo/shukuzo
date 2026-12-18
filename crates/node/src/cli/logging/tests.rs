@@ -9,7 +9,7 @@ use nix::fcntl::{FcntlArg, FdFlag};
 use parking_lot::Mutex;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use crate::cli::logging::event;
+use crate::cli::logging::{Line, event};
 
 #[derive(Clone, Default)]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -25,8 +25,7 @@ impl std::io::Write for Buffer {
     }
 }
 
-/// The node's formatter writing to `writer`, without colour and time, so a test reads each
-/// event's level, target, message and fields.
+/// A fixed clock keeps the whole log line reproducible.
 fn output<
     W: std::io::Write + Clone + Send + Sync + 'static,
     S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
@@ -36,7 +35,7 @@ fn output<
     tracing_subscriber::fmt::layer()
         .with_writer(move || writer.clone())
         .with_ansi(false)
-        .without_time()
+        .event_format(Line(|| DateTime::UNIX_EPOCH))
 }
 
 /// A subscriber writing lines for this thread while the guard lives, and what it wrote.
@@ -156,40 +155,70 @@ pub(crate) fn capture<F: FnOnce()>(emit: F) -> String {
         emit,
     );
     let bytes = buffer.0.lock().clone();
-    String::from_utf8(bytes).unwrap()
+    String::from_utf8(bytes).unwrap().replace("1970-01-01 00:00:00.000Z ", "")
 }
 
 #[test]
-fn typed_events_escape_their_values() {
+fn lines_align_the_action_and_keep_library_fields() {
+    for (colour, expected) in [
+        (
+            false,
+            concat!(
+                "1970-01-01 00:00:00.000Z    Imported #12\n",
+                "1970-01-01 00:00:00.000Z     Warning Service disabled: busy\n",
+                "1970-01-01 00:00:00.000Z       Error sc_service: Failed. code=2\n",
+            ),
+        ),
+        (
+            true,
+            concat!(
+                "\x1b[2m1970-01-01 00:00:00.000Z\x1b[0m \x1b[1;32m   Imported\x1b[0m #12\n",
+                "\x1b[2m1970-01-01 00:00:00.000Z\x1b[0m \x1b[1;33m    Warning\x1b[0m Service disabled: busy\n",
+                "\x1b[2m1970-01-01 00:00:00.000Z\x1b[0m \x1b[1;31m      Error\x1b[0m sc_service: Failed. code=2\n",
+            ),
+        ),
+    ] {
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(Line(|| DateTime::UNIX_EPOCH))
+            .with_writer(move || writer.clone())
+            .with_ansi(colour);
+        shukuzo_test_support::capture::scope(tracing_subscriber::registry().with(layer), || {
+            event::Blocks::Imported { block: 12 }.emit();
+            event::Serving::Disabled { error: &std::io::Error::other("busy") }.emit();
+            tracing::error!(target: "sc_service", { "log.line" = 283, code = 2 }, "Failed.");
+        });
+        assert_eq!(String::from_utf8(buffer.0.lock().clone()).unwrap(), expected);
+    }
+}
+
+#[test]
+fn events_escape_controls_in_the_gutter_and_message() {
     let written = capture(|| {
+        event::Opening::NewData { path: "ready\x1b[31m" }.emit();
+        event::Ending::Failed { error: "bad\x1b[2J", status: 1 }.emit();
         event::Ending::Query { status: "ready\n\x1b[31m" }.emit();
+        tracing::info!(target: "shukuzo", "First\nword followed by text");
+        tracing::warn!(target: "shukuzo", "bad\x01value");
     });
-    assert_eq!(written.lines().count(), 1, "{written}");
-    assert!(!written.contains('\x1b'), "{written}");
-    assert!(written.contains("Query status="), "{written}");
+    assert_eq!(written.lines().count(), 5, "{written}");
+    assert!(written.lines().all(|line| !line.contains(char::is_control)), "{written}");
+    assert!(written.contains("First\\nword followed by text"), "{written}");
+    assert!(written.contains("Debug shukuzo::query: Query finished status="), "{written}");
 }
 
-/// Every line names its target, an SDK line's among them, which names its crate.
 #[test]
-fn lines_keep_sdk_targets() {
-    let written = capture(|| {
-        event::Ending::Query { status: "ready" }.emit();
-        tracing::warn!(target: "sc_network", "Dropped");
-        tracing::event!(target: "sc_service", tracing::Level::ERROR, log.line = 283, "Failed.");
-    });
-    let lines: Vec<&str> = written.lines().collect();
-    assert_eq!(lines.len(), 3, "{written}");
-    assert!(lines[0].contains("shukuzo::query: Query"), "{written}");
-    assert!(lines[1].ends_with("WARN sc_network: Dropped"), "{written}");
-    // reason: a bridged `log` record's location fields are the formatter's, not the line's.
-    assert!(lines[2].ends_with("ERROR sc_service: Failed."), "{written}");
-}
-
-/// Each event writes its message and every given field; an absent optional field is left out.
-#[test]
-fn every_event_states_its_fields() {
+fn operator_messages_use_the_documented_vocabulary() {
     let error = std::io::Error::other("setrlimit refused");
     let written = capture(|| {
+        event::Opening::Shukuzo {
+            version: "1",
+            chain: "Local",
+            role: "an authority",
+            sealing: Some("manual"),
+        }
+        .emit();
         event::Opening::Genesis { hash: "0x2f05" }.emit();
         event::Opening::NewData { path: "/data/store" }.emit();
         event::Opening::Resumed { from: 1023, to: 2047 }.emit();
@@ -202,16 +231,20 @@ fn every_event_states_its_fields() {
         event::Network::Connected { peers: 8, ms: Some(2900) }.emit();
         event::Network::Connected { peers: 1, ms: None }.emit();
         event::Network::Live { best: 11, finalized: 9 }.emit();
+        event::Serving::P2P { address: "/ip4/127.0.0.1/tcp/30333/p2p/12D3KooWtest" }.emit();
+        event::Serving::Rpc { addresses: "127.0.0.1:9944" }.emit();
+        event::Serving::Rpc { addresses: "127.0.0.1:9944,[::1]:9944" }.emit();
         event::Serving::Public { addresses: "0.0.0.0:8815" }.emit();
         event::Ending::Crossed { set: 7, block: 2 }.emit();
         event::Serving::History { from: 0, to: 9_691_135 }.emit();
         event::Serving::Unserved { range: 2, bytes: 4_294_967_296 }.emit();
         event::Warp::Proof { block: 9, ms: 4800 }.emit();
-        event::Warp::State { bytes: 3_435_973_837, ms: 343_000 }.emit();
-        event::Blocks::Imported { block: 12, hash: "0x8c1f", finalized: 10 }.emit();
+        event::Warp::State { block: 9, bytes: 3_435_973_837, ms: 343_000 }.emit();
+        event::Blocks::Imported { block: 12 }.emit();
+        event::Blocks::Side { block: 12, hash: "0x8c1f" }.emit();
         event::Blocks::Reorg { block: 13, hash: "0x44e1", replaces: "0x90bd", ancestor: 12 }.emit();
-        event::Warning::Descriptors { error: &error }.emit();
-        event::Warning::Spent { peer: "12D3KooWtest", from: "10", max: 128 }.emit();
+        event::Diagnostic::Descriptors { error: &error }.emit();
+        event::Diagnostic::Spent { peer: "12D3KooWtest", from: "10", max: 128 }.emit();
         event::Ending::Waiting { tasks: "closing", closing: Some((1023, 2047)), seconds: 59 }
             .emit();
         event::Ending::Held { holders: "closing" }.emit();
@@ -220,56 +253,46 @@ fn every_event_states_its_fields() {
     assert_eq!(
         written.lines().collect::<Vec<_>>(),
         [
-            " INFO shukuzo::node: Genesis hash=\"0x2f05\"",
-            " INFO shukuzo::store: Data path=\"/data/store\" new=true",
-            " INFO shukuzo::store: Resumed from=1023 to=2047",
-            " INFO shukuzo::sync: Sync mode=\"warp\"",
-            " INFO shukuzo::sync: Sync mode=\"full\" best=7",
-            " INFO shukuzo::node: Options no_effect=\"--db-cache, --in-peers\"",
-            " INFO shukuzo::store: Pruning archive=\"archive-canonical\"",
-            " INFO shukuzo::store: Loading",
-            " INFO shukuzo::store: Finishing from=1023 to=2047",
-            " INFO shukuzo::network: Connected peers=8 ms=2900",
-            " INFO shukuzo::network: Connected peers=1",
-            " INFO shukuzo::sync: Live best=11 finalized=9",
-            " WARN shukuzo::serve: Public addresses=\"0.0.0.0:8815\" authentication=\"none\" encryption=\"none\" proxy=\"required\"",
-            " INFO shukuzo::node: Crossed set=7 block=2 action=\"start again, as systemd Restart=always or docker --restart unless-stopped does\"",
-            " INFO shukuzo::serve: History from=0 to=9691135",
-            " WARN shukuzo::serve: Unserved range=2 bytes=4294967296",
-            " INFO shukuzo::sync: Warp phase=\"finality proofs verified\" block=9 ms=4800",
-            " INFO shukuzo::sync: Warp phase=\"state imported\" bytes=3435973837 ms=343000",
-            " INFO shukuzo::import: Imported #12 block=12 hash=\"0x8c1f\" finalized=10",
-            " INFO shukuzo::import: Reorg block=13 hash=\"0x44e1\" replaces=\"0x90bd\" ancestor=12",
-            " WARN shukuzo::node: Descriptors error=setrlimit refused",
-            " WARN shukuzo::sync: Spent peer=\"12D3KooWtest\" from=\"10\" max=128",
-            " INFO shukuzo::node: Waiting tasks=\"closing\" from=1023 to=2047 seconds=59",
-            " WARN shukuzo::node: Waiting held=\"closing\"",
-            " INFO shukuzo::node: Stopped uptime_ms=61000 running=\"closing\"",
+            "   Starting Shukuzo 1 on Local as an authority, sealing manual",
+            "    Genesis 0x2f05",
+            "    Created store at /data/store",
+            "    Resumed closing blocks #1023 to #2047",
+            "    Syncing in warp mode",
+            "    Syncing in full mode from #7",
+            "   Ignoring options with no effect: --db-cache, --in-peers",
+            "    Keeping finalized history only (archive-canonical)",
+            "    Loading the store",
+            "  Finishing blocks #1023 to #2047",
+            "  Connected to 8 peers in 2.9 s",
+            "  Connected to 1 peer",
+            "     Synced to #11, finalized #9",
+            "  Listening on /ip4/127.0.0.1/tcp/30333/p2p/12D3KooWtest",
+            "    Running JSON-RPC server: addr=127.0.0.1:9944,",
+            "    Running JSON-RPC server: addr=127.0.0.1:9944,[::1]:9944",
+            "    Warning Public listeners without authentication or encryption: 0.0.0.0:8815. Use a proxy",
+            "    Crossed into authority set 7 at #2. Restart the node to continue",
+            "    Serving history from #0 to #9691135",
+            "    Warning Cannot serve history range 2 (4.0 GiB exceeds the protocol limit)",
+            "   Verified finality to #9 in 4.8 s",
+            "   Imported state of #9, 3.2 GiB in 5m43s",
+            "   Imported #12",
+            "   Imported #12 0x8c1f on a fork",
+            "      Reorg at #12, #13 0x44e1 replaces 0x90bd",
+            "    Warning Cannot raise the open file limit: setrlimit refused",
+            "      Debug shukuzo::sync: Spent duplicate request budget peer=\"12D3KooWtest\" from=\"10\" max=128",
+            "    Waiting for closing blocks #1023 to #2047, 59 seconds left",
+            "    Warning Still waiting for the store to close (closing)",
+            "    Stopped after 1m01s, still running: closing",
         ],
-        "{written}"
     );
     let (_, section) = include_str!("../../../../../SHUKUZO.md")
         .split_once("\n### 10.1 Operator output\n")
         .unwrap();
     let (table, _) = section.split_once("\n## 11. ").unwrap();
-    let mut missing = Vec::new();
     for line in written.lines() {
-        let (level, event) = line.split_once(": ").unwrap();
-        let level = level.split_whitespace().next().unwrap().to_ascii_lowercase();
-        let words = event
-            .split(' ')
-            .take_while(|word| !word.contains('=') && !word.starts_with('#'))
-            .collect::<Vec<_>>();
-        let word = format!("`{}`", words.join(" "));
-        let documented = table.lines().filter(|row| row.starts_with("| `")).any(|row| {
-            let mut cells = row.split('|').skip(1);
-            cells.next().unwrap().contains(&word) && cells.next().unwrap().contains(&level)
-        });
-        if !documented {
-            missing.push(format!("{level} {word}"));
-        }
+        let word = line.split_whitespace().next().unwrap();
+        assert!(table.contains(&format!("`{word} ")), "{word} has no example");
     }
-    assert!(missing.is_empty(), "SHUKUZO.md section 10.1 has no row for {}", missing.join(", "));
 }
 
 #[test]
@@ -304,7 +327,7 @@ fn logger_initialization_uses_directives() {
             }
             initialized.unwrap();
             event::Ending::Query { status: "ready" }.emit();
-            event::Ending::Stopping { signal: "interrupt" }.emit();
+            event::Ending::Stopping { signal: shukuzo_store::Cause::Interrupt }.emit();
             event::Ending::Failed { error: "disk full", status: 1 }.emit();
             tracing::debug!(target: "shukuzo", "logging_debug");
             tracing::info!(target: "shukuzo", "logging_info");
@@ -349,9 +372,9 @@ fn logger_initialization_uses_directives() {
                 continue;
             }
             let messages = [
-                ("DEBUG shukuzo::query: Query ", case == "command"),
-                ("ERROR shukuzo::node: Failed ", case != "command"),
-                ("INFO shukuzo::node: Stopping ", case == "default"),
+                ("Debug shukuzo::query: Query finished ", case == "command"),
+                ("Error disk full (exit status 1)", case != "command"),
+                ("Stopping on SIGINT", case == "default"),
                 ("logging_debug", case == "command"),
                 ("logging_info", case != "environment"),
                 ("logging_error", true),
@@ -374,7 +397,7 @@ fn logger_initialization_uses_directives() {
             }
             assert!(!text.contains('\u{1b}'), "{case}: {text}");
             for line in text.lines().filter(|line| line.contains("logging_")) {
-                let (time, _) = line.split_once(' ').unwrap();
+                let time = &line[..24];
                 assert!(DateTime::parse_from_rfc3339(time).is_ok(), "{case}: {line}");
                 assert!(time.ends_with('Z'), "{case}: {line}");
             }
@@ -453,7 +476,11 @@ fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
             });
             assert!(status.success(), "{case} {no_color:?}: {status}: {written}");
             let line = written.lines().find(|line| line.contains("terminal_colour")).unwrap();
-            assert_eq!(line.contains("\x1b[31mERROR"), colour, "{case} {no_color:?}: {line}");
+            assert_eq!(
+                line.contains("\x1b[1;31m      Error"),
+                colour,
+                "{case} {no_color:?}: {line}"
+            );
             assert_eq!(line.contains('\u{1b}'), colour, "{case} {no_color:?}: {line}");
         }
     });

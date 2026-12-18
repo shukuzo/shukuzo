@@ -96,7 +96,7 @@ async fn a_wrong_size_refuses_and_a_changed_length_drops() {
     assert_eq!(
         written,
         format!(
-            " INFO shukuzo::sync: Receiving refused=\"{short}\" range=0 \
+            "      Debug shukuzo::sync: Refused history peer=\"{short}\" range=0 \
              reason=an answer of 104 bytes where 2097156 were due\n"
         )
     );

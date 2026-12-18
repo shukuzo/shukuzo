@@ -265,14 +265,14 @@ fn the_protected_node_authors_with_alice() {
         "--no-telemetry",
         "--no-mdns",
         "--unsafe-force-node-key-generation",
-        "--sealing=manual",
+        "--sealing=Manual",
     ])
     .unwrap();
     let Command::Run(run) = parsed.command else { panic!("service command") };
     assert_eq!(run.chain, Chain::Dev);
     assert_eq!(run.dev_key, Some("Alice"));
     assert!(run.role.is_authority());
-    assert_eq!(run.sealing, Some(cli::Sealing::Manual));
+    assert_eq!(run.sealing, Some((cli::Sealing::Manual, String::from("Manual"))));
     assert!(!run.mdns);
 }
 

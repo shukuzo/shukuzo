@@ -713,7 +713,7 @@ fn spent(peer: &PeerId, request: &BlockRequest<Block>) {
         FromBlock::Number(number) => format!("{number}"),
         FromBlock::Hash(hash) => format!("{hash:#x}"),
     };
-    crate::cli::logging::event::Warning::Spent {
+    crate::cli::logging::event::Diagnostic::Spent {
         peer: &format!("{peer}"),
         from: &from,
         max: maximum_blocks(request),

@@ -214,11 +214,7 @@ fn lines(schema: &Schema, values: &[Vec<String>], widths: &[usize], rows: usize)
 
 /// The footer of a table: its row count and the query's time.
 pub(crate) fn footer(rows: usize, milliseconds: u64) -> String {
-    format!(
-        "\n{} in {}\n",
-        logging::counted(u64::try_from(rows).expect("a row count fits in u64"), "row"),
-        logging::duration(milliseconds)
-    )
+    format!("\n{}\n", logging::timed(rows, "row", milliseconds))
 }
 
 #[cfg(test)]

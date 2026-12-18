@@ -233,7 +233,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::SystemTime;
 
-    use sc_network::service::traits::NetworkStatus;
     use sc_network_sync::{SyncState, SyncStatus};
     use sc_service::config::Role;
     use shukuzo_store::Store;
@@ -263,11 +262,6 @@ mod tests {
                 queued_blocks: 0,
                 state_sync: None,
                 warp_sync: None,
-            },
-            network: NetworkStatus {
-                num_connected_peers: 1,
-                total_bytes_inbound: 0,
-                total_bytes_outbound: 0,
             },
             warp: None,
             waiting: None,

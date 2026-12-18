@@ -524,12 +524,11 @@ fn reached_places_follow_the_sdk_traversal() {
     assert!(!child.finished());
     child.proven = Some(at(&[b"m"]));
     assert!(child.finished());
-    assert_eq!(child.width(), 0);
     assert_eq!(child.split(), None);
 }
 
 /// With every slot busy, the first interval's verified overshoot is recorded on each busy
-/// interval it passes: they cannot split or count as remaining, and each settles on the proven
+/// interval it passes: they cannot split, and each settles on the proven
 /// place when its own answer arrives, whether that answer is shorter or failed. Rows already
 /// written below a frontier are not written again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -558,7 +557,7 @@ async fn overshoot_is_proven_on_busy_intervals() {
             .intervals
             .iter()
             .map(|(id, interval)| {
-                (*id, interval.frontier(), interval.width() == 0, interval.exhausted.len())
+                (*id, interval.frontier(), interval.finished(), interval.exhausted.len())
             })
             .collect::<Vec<_>>()
     };
@@ -1081,9 +1080,8 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
         let cursor = reception.intervals[&0].cursor.clone();
         assert!(!cursor.is_empty());
         let progress = *reception.progress().borrow();
-        assert!(progress.percent > 0);
-        assert_eq!(progress.bytes, size);
-        assert!(progress.bytes > 0);
+        assert_eq!(progress, size);
+        assert!(progress > 0);
         reception.intervals.get_mut(&0).unwrap().peer = Some(peer);
         reception
             .answered(

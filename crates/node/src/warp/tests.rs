@@ -2902,7 +2902,8 @@ async fn a_peer_proving_from_an_undeclared_checkpoint_is_refused_by_name() {
     .await
     .unwrap();
     let text = written();
-    let line = format!("Warp phase=\"finality proof refused\" peer=\"{peer}\" reason={refusal}");
+    let line =
+        format!("Debug shukuzo::sync: Refused finality proof peer=\"{peer}\" reason={refusal}");
     assert_eq!(text.matches(&line).count(), 1, "{text}");
 }
 
@@ -3359,8 +3360,7 @@ async fn warp_follow_wakes_on_peer_connected_without_waiting_for_poll_interval()
     };
     let connected = Mutex::new(std::collections::BTreeMap::new());
     let (wake, mut woken) = tokio::sync::watch::channel(false);
-    let (_progress_tx, shown) =
-        tokio::sync::watch::channel(crate::execution::state::Progress::default());
+    let (_progress_tx, shown) = tokio::sync::watch::channel(0);
     let (status, _status_rx) = tokio::sync::watch::channel(None);
     let following = crate::warp::follow(&network, 100, &connected, &wake, &shown, &status);
     tokio::pin!(following);

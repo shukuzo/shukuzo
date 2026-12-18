@@ -344,39 +344,22 @@ fn an_empty_archive_receives_history_from_genesis() {
 #[derive(Clone, Default)]
 struct Stated(Arc<parking_lot::Mutex<Vec<[u64; 2]>>>);
 
-/// The block and percent of a status line, if it states history.
-#[derive(Default)]
-struct Line {
-    history: bool,
-    fields: [Option<u64>; 2],
-}
-
-impl tracing::field::Visit for Line {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "phase" {
-            self.history = value == "history";
+impl tracing::field::Visit for Stated {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+        if field.name() == "message"
+            && let Some(history) = format!("{value:?}").strip_prefix("Building history #")
+        {
+            let (block, rest) = history.split_once(" of #").unwrap();
+            let (_, progress) = rest.split_once(", ").unwrap();
+            let (percent, _) = progress.split_once('%').unwrap();
+            self.0.lock().push([block.parse().unwrap(), percent.parse().unwrap()]);
         }
     }
-
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        if let Some(at) = ["block", "percent"].iter().position(|name| *name == field.name()) {
-            self.fields[at] = Some(value);
-        }
-    }
-
-    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn core::fmt::Debug) {}
 }
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Stated {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let mut line = Line::default();
-        event.record(&mut line);
-        if line.history {
-            let [Some(block), Some(percent)] = line.fields else {
-                panic!("a history status line states its block and percent")
-            };
-            self.0.lock().push([block, percent]);
-        }
+        event.record(&mut self.clone());
     }
 }
 

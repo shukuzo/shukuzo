@@ -42,7 +42,7 @@ fn ended(
 
 /// No line of a stop is an error.
 fn no_error(lines: &[String]) {
-    assert!(!lines.iter().any(|line| line.contains(" ERROR ")), "{lines:#?}");
+    assert!(!lines.iter().any(|line| line.contains(" Error ")), "{lines:#?}");
 }
 
 /// The executing chain's spec and a base path in a fresh directory.
@@ -136,9 +136,9 @@ fn node_starts_and_stops() {
             let [rpc, flight, prometheus] = binary::every_address(
                 &lines,
                 [
-                    " INFO shukuzo::serve: Running JSON-RPC server: addr=",
-                    " INFO shukuzo::serve: Flight SQL addresses=\"",
-                    " INFO shukuzo::serve: Prometheus addresses=\"",
+                    " Running JSON-RPC server: addr=",
+                    " Running Flight SQL server: addr=",
+                    " Running Prometheus server: addr=",
                 ],
             );
             #[cfg(target_os = "linux")]
@@ -259,19 +259,16 @@ fn node_starts_and_stops() {
             assert!(!last.iter().any(|line| line.contains("the node is stopping")), "{last:#?}");
             let stopping: Vec<_> = last
                 .iter()
-                .filter_map(|line| line.split_once(" INFO shukuzo::node: Stopping signal="))
+                .filter_map(|line| line.split_once(" Stopping on "))
                 .map(|(_, signal)| signal)
                 .collect();
-            assert!(
-                matches!(stopping.as_slice(), ["\"interrupt\"" | "\"terminate\""]),
-                "{last:#?}"
-            );
+            assert!(matches!(stopping.as_slice(), ["SIGINT" | "SIGTERM"]), "{last:#?}");
             let stopped = last
                 .iter()
-                .find_map(|line| line.split_once(" INFO shukuzo::node: Stopped block="))
+                .find_map(|line| line.split_once(", store at #"))
                 .unwrap()
                 .1
-                .split_whitespace()
+                .split(',')
                 .next()
                 .unwrap()
                 .parse::<u32>()
@@ -300,13 +297,13 @@ fn node_starts_and_stops() {
         let (second, refused) = binary::node(&chain, &base);
         let (status, refused) = ended(second, &refused, REFUSED);
         assert_eq!(status.code(), Some(1), "{status}");
-        let errors: Vec<_> = refused.iter().filter(|line| line.contains(" ERROR ")).collect();
+        let errors: Vec<_> = refused.iter().filter(|line| line.contains(" Error ")).collect();
         assert_eq!(errors.len(), 1, "{refused:#?}");
         // reason: the store's error reaches the operator's Error line as itself, with no
         // error-type prefix.
         assert!(
             errors[0].ends_with(
-                " ERROR shukuzo::node: Failed error=\"another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI\" status=1"
+                " Error another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI (exit status 1)"
             ),
             "{refused:#?}"
         );
@@ -314,12 +311,10 @@ fn node_starts_and_stops() {
         let (status, last) = ended(running, &lines, SERVICE_STOP);
         assert!(status.success(), "{status}: {last:#?}");
         no_error(&last);
-        let stopping = last
-            .iter()
-            .position(|line| line.ends_with(" INFO shukuzo::node: Stopping signal=\"terminate\""));
+        let stopping = last.iter().position(|line| line.ends_with(" Stopping on SIGTERM"));
         let stopped = last
             .iter()
-            .position(|line| line.contains(" INFO shukuzo::node: Stopped block=0 uptime_ms="));
+            .position(|line| line.contains(" Stopped after ") && line.ends_with(", store at #0"));
         assert!(
             matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopping < stopped),
             "{last:#?}"
@@ -544,24 +539,23 @@ fn stop_during_start_is_named() {
     // reason: the logger writes the first byte: no-effect options are its first event, once.
     let decided = binary::line(&lines, &deadline, "the no-effect options", &[]);
     assert!(
-        decided.ends_with(
-            " INFO shukuzo::node: Options no_effect=\"--rpc-max-connections, --db-cache\""
-        ),
+        decided.ends_with(" Ignoring options with no effect: --rpc-max-connections, --db-cache"),
         "{decided}"
     );
     let seen = vec![decided];
     let banner = binary::line(&lines, &deadline, "banner", &seen);
-    assert!(banner.contains(" INFO shukuzo::node: Shukuzo version="), "{banner}");
+    assert!(banner.contains(" Starting Shukuzo "), "{banner}");
+    assert!(banner.ends_with(" as a full node"), "{banner}");
     signal(&running, &["-INT"]);
     let (status, last) = ended(running, &lines, STOP);
     assert!(status.success(), "{status}: {last:#?}");
     no_error(&last);
-    assert!(!last.iter().any(|line| line.contains(" Flight SQL addresses=")), "{last:#?}");
-    let stopping = last
-        .iter()
-        .position(|line| line.ends_with(" INFO shukuzo::node: Stopping signal=\"interrupt\""));
-    let stopped =
-        last.iter().position(|line| line.contains(" INFO shukuzo::node: Stopped uptime_ms="));
+    assert!(
+        !last.iter().any(|line| line.contains(" Running Flight SQL server: addr=")),
+        "{last:#?}"
+    );
+    let stopping = last.iter().position(|line| line.ends_with(" Stopping on SIGINT"));
+    let stopped = last.iter().position(|line| line.contains(" Stopped after "));
     assert!(
         matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopping < stopped),
         "{last:#?}"
@@ -574,7 +568,7 @@ fn a_second_node_skips_busy_default_listeners_and_dials_out_only() {
     binary::declare(&chain, 32);
     let start = |path| binary::started(binary::command(&[]), &chain, Some(path), &["--no-mdns"]);
     let (first, lines) = start(base.as_path());
-    let rpc = " INFO shukuzo::serve: Running JSON-RPC server: addr=";
+    let rpc = " Running JSON-RPC server: addr=";
     let _ = binary::announcements(&lines, [rpc]);
     let second_base = directory.path().join("second");
     let (second, lines) = start(second_base.as_path());
@@ -585,7 +579,7 @@ fn a_second_node_skips_busy_default_listeners_and_dials_out_only() {
         if let Some(address) = binary::announcement(&line, rpc) {
             break address.to_owned();
         }
-        assert!(!line.contains("P2P addresses="), "{line}");
+        assert!(!line.contains("Listening on "), "{line}");
         seen.push(line);
     };
     assert_eq!(
@@ -596,9 +590,7 @@ fn a_second_node_skips_busy_default_listeners_and_dials_out_only() {
         [(":30333", "--port"), (":8815", "--flight-port"), (":9615", "--prometheus-port")]
     {
         let warnings = seen.iter().filter(|line| {
-            line.contains(" WARN shukuzo::serve: Service disabled")
-                && line.contains(port)
-                && line.contains(flag)
+            line.contains(" Warning Service disabled") && line.contains(port) && line.contains(flag)
         });
         assert_eq!(warnings.count(), 1, "{seen:?}");
     }
@@ -607,8 +599,10 @@ fn a_second_node_skips_busy_default_listeners_and_dials_out_only() {
 }
 
 #[test]
-fn operator_field_filters_keep_server_and_store_announcements() {
+fn operator_target_filters_keep_server_and_store_announcements() {
     let (_directory, chain, base) = generated_chain();
+    let hash = sp_crypto_hashing::blake2_256(&shukuzo_test_support::generated::code());
+    let compiling = format!(" Compiling runtime 0x{}, 60,000 heap pages", hex::encode(hash));
     for new in [true, false] {
         let mut process = binary::command(&["--flight-port=0", binary::LOOPBACK]);
         let _ = process.env_remove("RUST_LOG");
@@ -619,33 +613,27 @@ fn operator_field_filters_keep_server_and_store_announcements() {
             &[
                 "--no-prometheus",
                 "--log",
-                "shukuzo=off,shukuzo::serve[{addresses}]=info,shukuzo::store[{bytes}]=info",
+                "shukuzo=off,shukuzo::executor=info,\
+                 shukuzo::serve=info,shukuzo::store=info",
             ],
         );
         let mut seen = Vec::new();
         let deadline = wait::Deadline::new(wait::START);
         loop {
             let next = binary::line(&lines, &deadline, "filtered server announcement", &seen);
-            let last = binary::announcement(&next, " INFO shukuzo::serve: Flight SQL addresses=\"")
-                .is_some();
+            let last = binary::announcement(&next, " Running Flight SQL server: addr=").is_some();
             seen.push(next);
             if last {
                 break;
             }
         }
-        for event in ["Running JSON-RPC server: addr=", "Flight SQL addresses=\""] {
-            assert!(
-                seen.iter().any(|line| {
-                    binary::announcement(line, &format!(" INFO shukuzo::serve: {event}")).is_some()
-                        && line.contains(" addresses=\"")
-                }),
-                "{event}: {seen:?}"
-            );
-        }
+        assert_eq!(seen.iter().any(|line| line.ends_with(&compiling)), new, "{seen:?}");
+        assert!(!seen.iter().any(|line| line.contains(" Starting Shukuzo ")), "{seen:?}");
+        assert_eq!(seen.iter().any(|line| line.contains(" Created store at ")), new, "{seen:?}");
+        assert!(seen.iter().any(|line| line.contains("Running JSON-RPC server:")), "{seen:?}");
         assert_eq!(
-            seen.iter().any(
-                |line| line.contains(" INFO shukuzo::store: Data ") && line.contains(" bytes=")
-            ),
+            seen.iter()
+                .any(|line| line.contains(" Opened store at ") && line.contains(", finalized #")),
             !new,
             "{seen:?}"
         );
@@ -666,22 +654,19 @@ fn public_listeners_warn_once() {
         let (running, lines) = binary::node_with(&chain, Some(&base), extra, 32);
         let [rpc, flight] = binary::announcements(
             &lines,
-            [
-                " INFO shukuzo::serve: Running JSON-RPC server: addr=",
-                " INFO shukuzo::serve: Flight SQL addresses=\"",
-            ],
+            [" Running JSON-RPC server: addr=", " Running Flight SQL server: addr="],
         );
         signal(&running, &["-INT"]);
         let (status, last) = ended(running, &lines, STOP);
         assert!(status.success(), "{status}: {last:#?}");
         assert!(!last.iter().any(|line| line.contains("panicked")), "{last:#?}");
         let warnings: Vec<_> =
-            last.iter().filter(|line| line.contains(" WARN shukuzo::serve: Public ")).collect();
+            last.iter().filter(|line| line.contains(" Warning Public ")).collect();
         assert_eq!(warnings.len(), warned, "{last:#?}");
         if warned == 1 {
             assert!(warnings[0].contains(&format!("JSON-RPC {rpc}")), "{last:#?}");
             assert!(warnings[0].contains(&format!("Flight SQL {flight}")), "{last:#?}");
-            assert!(warnings[0].contains("proxy=\"required\""), "{last:#?}");
+            assert!(warnings[0].contains("Use a proxy"), "{last:#?}");
         }
     }
 }

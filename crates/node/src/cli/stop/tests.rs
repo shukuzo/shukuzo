@@ -248,9 +248,7 @@ async fn waiting_names_running_tasks() {
     .await;
     let written = written();
     assert!(
-        written.ends_with(
-            "INFO shukuzo::node: Waiting tasks=\"closing\" from=9280800 to=9287999 seconds=59\n"
-        ),
+        written.ends_with("Waiting for closing blocks #9280800 to #9287999, 59 seconds left\n"),
         "{written:?}"
     );
     // reason: task completion runs on a real blocking thread, so its wait uses the real clock.
@@ -271,11 +269,7 @@ async fn waiting_for_the_voter_ends_at_the_stop_deadline() {
     let running = stop::wait(core::future::pending(), None, deadline, &mut None).await.unwrap();
     assert_eq!(running, ["grandpa-voter"]);
     assert_eq!(self::deadline() - stop::SHUTDOWN, deadline);
-    assert!(
-        written().ends_with("INFO shukuzo::node: Waiting tasks=\"grandpa-voter\" seconds=29\n"),
-        "{:?}",
-        written()
-    );
+    assert!(written().ends_with("Waiting for grandpa-voter, 29 seconds left\n"), "{:?}", written());
 }
 
 /// The node's own clock for the stop's deadline.
@@ -376,7 +370,7 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
             "a signal delivered during teardown went unread"
         );
         assert!(
-            written().contains("WARN shukuzo::node: Waiting held=\"closing\"\n"),
+            written().contains("Warning Still waiting for the store to close (closing)\n"),
             "{:?}",
             written()
         );
@@ -452,7 +446,7 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
         assert_eq!(stopped.running, ["grandpa-voter"]);
         assert_eq!(stopped.head, Some(1));
         assert!(
-            written().contains("WARN shukuzo::node: Waiting held=\"grandpa-voter\"\n"),
+            written().contains("Warning Still waiting for the store to close (grandpa-voter)\n"),
             "{:?}",
             written()
         );
@@ -598,7 +592,11 @@ fn stalled_database_close_is_named_at_the_deadline() {
     shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
     assert_eq!(stopped.unwrap().head, Some(1));
     assert!(closed.wait(Duration::ZERO), "the stop returned before redb closed");
-    assert!(written().contains("WARN shukuzo::node: Waiting held=\"\"\n"), "{:?}", written());
+    assert!(
+        written().contains("Warning Still waiting for the store to close\n"),
+        "{:?}",
+        written()
+    );
 }
 
 /// A shutdown that fails still takes the bounded teardown: past the deadline it names what may
@@ -648,7 +646,7 @@ fn failed_shutdown_waits_for_the_database_close() {
     assert!(closed.wait(Duration::ZERO), "the stop returned before redb closed");
     // reason: the voter that failed to acknowledge kept the registry, so it may hold the store.
     assert!(
-        written().contains("WARN shukuzo::node: Waiting held=\"grandpa-voter\"\n"),
+        written().contains("Warning Still waiting for the store to close (grandpa-voter)\n"),
         "{:?}",
         written()
     );
@@ -658,7 +656,7 @@ fn failed_shutdown_waits_for_the_database_close() {
 const STEP: Duration = Duration::from_secs(10);
 
 const CAUSE: &str = "close the file range 0 to 3599: disk full";
-const WAITING: &str = "WARN shukuzo::node: Waiting held=\"closing\"\n";
+const WAITING: &str = "Warning Still waiting for the store to close (closing)\n";
 /// An essential task's failure is reported once, before its teardown: the error line precedes the
 /// teardown naming what holds the store past the deadline, the SDK's report of an essential task
 /// ending during the teardown does not follow it, and the command's status is 1 once the database
@@ -758,19 +756,11 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
     assert!(closed.wait(Duration::ZERO), "the failure returned before redb closed");
     assert_eq!(written.matches(CAUSE).count(), 1, "{written:?}");
     assert!(
-        precedes(
-            &written,
-            &format!("ERROR shukuzo::node: Failed error=\"{CAUSE}\" status=1\n"),
-            WAITING
-        ),
+        precedes(&written, &format!("Error {CAUSE} (exit status 1)\n"), WAITING),
         "the failure is reported before its teardown: {written:?}"
     );
     assert!(
-        precedes(
-            &written,
-            &format!("ERROR shukuzo::node: Failed error=\"{CAUSE}\" status=1\n"),
-            "Essential task"
-        ),
+        precedes(&written, &format!("Error {CAUSE} (exit status 1)\n"), "Essential task"),
         "the SDK's essential-task report follows the cause: {written:?}"
     );
 }
@@ -781,7 +771,7 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
 #[test]
 fn failed_start_reports_its_cause_before_the_teardown() {
     let cause = "the client did not build";
-    let message = "WARN shukuzo::node: Waiting held=\"\"\n";
+    let message = "Warning Still waiting for the store to close\n";
     let (directory, store, finalized) = crate::tests::closing_store();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let runtime = runtime();
@@ -840,11 +830,7 @@ fn failed_start_reports_its_cause_before_the_teardown() {
     assert!(closed.wait(Duration::ZERO), "the failure returned before redb closed");
     assert_eq!(written.matches(cause).count(), 1, "{written:?}");
     assert!(
-        precedes(
-            &written,
-            &format!("ERROR shukuzo::node: Failed error=\"{cause}\" status=1\n"),
-            message
-        ),
+        precedes(&written, &format!("Error {cause} (exit status 1)\n"), message),
         "the failure is reported before its teardown: {written:?}"
     );
     assert_eq!(reopened(directory.path()).head().map(|(number, _)| number), Some(1));

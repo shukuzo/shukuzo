@@ -2,16 +2,20 @@
 //!
 //! It carries Shukuzo's events and every `tracing` event and `log` record of
 //! the SDK, filtered by the `--log` directives and `RUST_LOG` as sc-tracing filters them, and
-//! written to standard error by `tracing-subscriber`'s formatter: one line per event, its message
-//! and then its fields.
+//! written to standard error, one line per event.
 
 use core::{error, fmt};
 use std::ffi::OsStr;
 use std::io::IsTerminal as _;
 
-use tracing_log::AsLog as _;
+use chrono::{DateTime, Utc};
+use tracing::Level;
+use tracing_log::{AsLog as _, NormalizeEvent as _};
 use tracing_subscriber::filter::ParseError;
+use tracing_subscriber::fmt::FmtContext;
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 pub mod event;
@@ -38,6 +42,61 @@ const DIRECTIVES: [&str; 13] = [
     "rustls::common_state=off",
     "rustls::conn=off",
 ];
+
+/// The first word names our progress. Diagnostics and library records lead with their level.
+struct Line(fn() -> DateTime<Utc>);
+
+impl<
+    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+    N: for<'writer> FormatFields<'writer> + 'static,
+> FormatEvent<S, N> for Line
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> fmt::Result {
+        let normalized = event.normalized_metadata();
+        let metadata = match &normalized {
+            Some(metadata) => metadata,
+            None => event.metadata(),
+        };
+        let target = metadata.target();
+        let level = *metadata.level();
+        let own = (target == "shukuzo" || target.starts_with("shukuzo::")) && level <= Level::INFO;
+        let mut text = String::new();
+        ctx.format_fields(Writer::new(&mut text), event)?;
+        if text.contains(char::is_control) {
+            text = text.escape_debug().collect();
+        }
+        let (word, colour) = match level {
+            Level::ERROR => ("Error", "\x1b[1;31m"),
+            Level::WARN => ("Warning", "\x1b[1;33m"),
+            Level::INFO => ("Info", "\x1b[1;32m"),
+            Level::DEBUG => ("Debug", "\x1b[1m"),
+            Level::TRACE => ("Trace", "\x1b[1m"),
+        };
+        let (word, body) = if own && level == Level::INFO {
+            text.split_once(' ').unwrap_or((&text, ""))
+        } else {
+            (word, text.as_str())
+        };
+        let (dim, bold, reset) =
+            if writer.has_ansi_escapes() { ("\x1b[2m", colour, "\x1b[0m") } else { ("", "", "") };
+        let now = (self.0)();
+        let time = now.format("%Y-%m-%d %H:%M:%S%.3fZ");
+        write!(writer, "{dim}{time}{reset} {bold}{word:>11}{reset}")?;
+        if !own {
+            write!(writer, " {target}:")?;
+        }
+        if !body.is_empty() {
+            writer.write_char(' ')?;
+            writer.write_str(body)?;
+        }
+        writeln!(writer)
+    }
+}
 
 /// Reasons the event stream is not installed.
 #[derive(Debug)]
@@ -119,34 +178,20 @@ pub fn init(
         clippy::disallowed_methods,
         reason = "the global subscriber owns standard error for the life of the process; main's handle is borrowed by `run`"
     )]
-    let output = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(
-        log.colored && std::io::stderr().is_terminal() && no_color.is_none_or(OsStr::is_empty),
-    );
+    let output = tracing_subscriber::fmt::layer()
+        .event_format(Line(Utc::now))
+        .with_writer(std::io::stderr)
+        .with_ansi(
+            log.colored && std::io::stderr().is_terminal() && no_color.is_none_or(OsStr::is_empty),
+        );
     tracing::subscriber::set_global_default(
         tracing_subscriber::registry().with(filter).with(output),
     )
     .map_err(LoggingError::InstallSubscriber)?;
     if let Err(error) = fdlimit::raise_fd_limit() {
-        event::Warning::Descriptors { error: &error }.emit();
+        event::Diagnostic::Descriptors { error: &error }.emit();
     }
     Ok(())
-}
-
-/// `number` with thousands separators, its sign kept.
-pub(crate) fn grouped<Number: fmt::Display>(number: Number) -> String {
-    let text = format!("{number}");
-    let (sign, digits) = match text.strip_prefix('-') {
-        Some(digits) => ("-", digits),
-        None => ("", text.as_str()),
-    };
-    let mut grouped = String::from(sign);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
 }
 
 const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -179,23 +224,23 @@ pub(crate) fn size(bytes: u64) -> String {
 }
 
 /// A duration as one token: `38 ms`, `0.9 s`, `5m43s`, `1h12m`.
-pub fn duration(milliseconds: u64) -> String {
+pub(crate) fn duration(milliseconds: u64) -> impl fmt::Display {
     let seconds = milliseconds / 1000;
-    match seconds {
-        0 if milliseconds < MILLISECONDS_BELOW => format!("{milliseconds} ms"),
-        0..60 => format!(
+    fmt::from_fn(move |output| match seconds {
+        0 if milliseconds < MILLISECONDS_BELOW => write!(output, "{milliseconds} ms"),
+        0..60 => write!(
+            output,
             "{:.1} s",
-            f64::from(u32::try_from(milliseconds).expect("under a minute fits in u32")) / 1000.0
+            f64::from(u32::try_from(milliseconds).expect("under a minute fits in u32"))
+                / 1_000.0_f64
         ),
-        60..3600 => format!("{}m{:02}s", seconds / 60, seconds % 60),
-        _ => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
-    }
+        60..3600 => write!(output, "{}m{:02}s", seconds / 60, seconds % 60),
+        _ => write!(output, "{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
+    })
 }
 
-/// `count` of `noun`, plural but for one.
-pub fn counted(count: u64, noun: &str) -> String {
-    match count {
-        1 => format!("1 {noun}"),
-        _ => format!("{} {noun}s", grouped(count)),
-    }
+/// A count with the time it took, as in `2 peers in 7.0 s`.
+pub fn timed(count: usize, noun: &str, milliseconds: u64) -> String {
+    let count = shukuzo_executor::counted(crate::cast::widen_usize_to_u64(count), noun);
+    format!("{count} in {}", duration(milliseconds))
 }

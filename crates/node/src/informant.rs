@@ -1,10 +1,11 @@
-//! One immutable status from completed store, sync, network and worker outputs.
+//! One immutable status from completed store, sync and worker outputs.
 //! The same capture supplies the informant's periodic status and backfill lines; import
 //! notifications produce their own events.
 
 pub(crate) mod metrics;
 pub(crate) mod rpc;
 
+use core::fmt::Write as _;
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -12,10 +13,10 @@ use std::time::{Instant, SystemTime};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures::StreamExt as _;
+use sc_client_api::BlockchainEvents as _;
 use sc_client_api::client::BlockImportNotification;
-use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
 use sc_network::Multiaddr;
-use sc_network::service::traits::{NetworkService, NetworkStatus};
+use sc_network::service::traits::NetworkService;
 use sc_network_sync::types::BadPeer;
 use sc_network_sync::{SyncStatus, SyncingService, WarpSyncPhase};
 use sc_transaction_pool_api::TransactionPool as _;
@@ -23,22 +24,21 @@ use shukuzo_core::block::Block;
 use shukuzo_store::Store;
 use sp_consensus::SyncOracle as _;
 
-use crate::cli::logging::event;
-use crate::execution::state::Progress;
+use crate::cli::logging::{self, event};
 use crate::service::Client;
 use crate::warp::{Climb, Warping};
 
 /// How often the informant reads the sync status.
 const TICK: Duration = Duration::from_secs(1);
 
-/// How often the status line is written, as sc-informant writes its own
+/// How often the status line is written outside live operation, as sc-informant writes its own
 /// (`informant/src/lib.rs:55`).
 pub(crate) const STATUS: Duration = Duration::from_secs(5);
 
 /// The peer progress deadline during sync and while waiting for announcements.
 const STALL: Duration = Duration::from_secs(60);
 
-/// The interval between backfill lines and the history kept for sync rates.
+/// The interval between live and backfill reports and the history kept for sync rates.
 const PROGRESS: Duration = Duration::from_secs(60);
 
 const RATE_SAMPLES: usize = 61;
@@ -48,19 +48,9 @@ const _: () = assert!(
     "the inclusive sample count over PROGRESS at TICK spacing is 61",
 );
 
-/// What the informant reads from the network on each tick.
-#[derive(Clone, Copy)]
-struct Sample {
-    at: Instant,
-    best: u32,
-    inbound: u64,
-    outbound: u64,
-}
-
 /// A sync's sampled progress, with a separate summary for imports during major sync.
 struct Catchup {
-    summary: Option<(Instant, u32)>,
-    warp: bool,
+    summary: (Instant, u32),
     samples: VecDeque<(Instant, u32)>,
 }
 
@@ -78,10 +68,7 @@ enum Phase {
 
 /// The status phase with the active warp or wait witness that selected it.
 enum Stage {
-    Warp {
-        step: WarpStep,
-        progress: Option<Progress>,
-    },
+    Warp(WarpStep),
     /// Recording block hashes down to `to`, at block `next`.
     Headers {
         to: u32,
@@ -97,7 +84,7 @@ enum Stage {
 impl Stage {
     fn phase(&self) -> rpc::Phase {
         match self {
-            Self::Warp { step: _, progress: _ } => rpc::Phase::Warp,
+            Self::Warp(_) => rpc::Phase::Warp,
             Self::Headers { to: _, next: _ } => rpc::Phase::Headers,
             Self::History(_) => rpc::Phase::History,
             Self::Sync => rpc::Phase::Sync,
@@ -114,6 +101,7 @@ impl Stage {
 
 /// The warp state download under way: when it started and its bytes so far.
 struct Download {
+    block: u32,
     started: Instant,
     bytes: u64,
 }
@@ -148,7 +136,6 @@ pub(crate) struct Status {
     store: shukuzo_store::metrics::Status,
     ready_transactions: usize,
     sync: SyncStatus<Block>,
-    network: NetworkStatus,
     warp: Option<Warping>,
     waiting: Option<u32>,
     counts: crate::backfill::Counts,
@@ -165,11 +152,6 @@ impl Status {
     /// The announced block the store's best block has not reached.
     fn target(&self) -> Option<u32> {
         self.announced.filter(|target| *target > self.store.info.best_number)
-    }
-
-    /// Whether the node is in a major sync or behind its announced target.
-    fn syncing(&self) -> bool {
-        self.sync.state.is_major_syncing() || self.target().is_some()
     }
 
     /// Why import or backfill is waiting, ordered from store hold to peer wait.
@@ -189,9 +171,9 @@ impl Status {
             Stage::Headers { to, next }
         } else if let Some(Warping::History(climb)) = self.warp {
             Stage::History(climb)
-        } else if let Some((step, progress)) = warping(self.warp.as_ref()) {
-            Stage::Warp { step, progress }
-        } else if self.syncing() {
+        } else if let Some(step) = self.warp.as_ref().and_then(warping) {
+            Stage::Warp(step)
+        } else if self.sync.state.is_major_syncing() {
             Stage::Sync
         } else if let Some(reason) = self.reason() {
             Stage::Waiting(reason)
@@ -258,6 +240,8 @@ pub(crate) struct Params {
     pub store: Arc<Store>,
     /// Where each status is published.
     pub published: tokio::sync::watch::Sender<Option<Arc<Status>>>,
+    /// The lowest authenticated block before the backfill task starts.
+    pub backfill_start: Option<u32>,
     /// The block backfill waits for a peer to serve.
     pub waiting: tokio::sync::watch::Receiver<Option<u32>>,
     /// The backfill's counts.
@@ -283,6 +267,7 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
         disconnects,
         store,
         published,
+        backfill_start,
         waiting,
         counts,
         warped,
@@ -291,6 +276,7 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
     let mut imports = client.import_notification_stream().fuse();
     let mut tick = tokio::time::interval(TICK);
     let mut informant = Informant::new(Moment::now().instant);
+    informant.backfill = backfill_start.map(|lowest| (lowest, None));
     informant.checkpoint = store.chain().warp_start().1.map(|fork| fork.block.1);
     // Bound: each pass takes one import notification or tick until import EOF, network failure or
     // sync closure.
@@ -301,13 +287,13 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
                     return Ok(());
                 };
                 if !sync.is_major_syncing() {
-                    informant.imported(Moment::now().instant, &notification, &client);
+                    informant.imported(Moment::now().instant, &notification);
                 }
             }
             _ = tick.tick() => {
-                let Ok(network_status) = network.status().await else {
+                if network.status().await.is_err() {
                     return Err(InformantError::NetworkClosed);
-                };
+                }
                 let Ok(sync_status) = sync.status().await else {
                     return Ok(());
                 };
@@ -318,7 +304,6 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
                     store: shukuzo_store::metrics::Status::capture(&store),
                     ready_transactions: transaction_pool.status().ready,
                     sync: sync_status,
-                    network: network_status,
                     warp: warped.borrow().clone(),
                     waiting: *waiting.borrow(),
                     counts: *counts.borrow(),
@@ -342,14 +327,10 @@ fn rfc3339(time: SystemTime) -> String {
 }
 
 fn addresses(addresses: &[Multiaddr]) -> String {
+    if addresses.is_empty() {
+        return String::from("none");
+    }
     addresses.iter().map(|address| format!("{address}")).collect::<Vec<_>>().join(",")
-}
-
-/// `numerator` per second of `elapsed`, where any time has passed.
-fn per_second(numerator: u64, elapsed: Duration) -> Option<u64> {
-    let millis =
-        u64::try_from(elapsed.as_millis()).expect("an interval in milliseconds fits in 64 bits");
-    numerator.saturating_mul(1000).checked_div(millis)
 }
 
 /// `numerator` blocks per second of `elapsed`, where any time has passed.
@@ -376,13 +357,15 @@ struct Informant {
     was_live: bool,
     catchup: Option<Catchup>,
     download: Option<Download>,
-    previous: Option<Sample>,
+    previous: Option<u32>,
     /// The history step the last status line named and when, which the next line's rates
     /// count from.
     climbed: Option<(Instant, Warping)>,
-    /// When the last status line was written, or when the informant started before the first.
+    /// When status was last due and the last progress reported.
     stated: Instant,
-    backfill: Option<(Instant, u32)>,
+    progress: String,
+    /// The lowest block at start or at the last progress line, and when that line was written.
+    backfill: Option<(u32, Option<Instant>)>,
     counts: Option<(Instant, crate::backfill::Counts)>,
     disconnects: u64,
     /// The block backfill waits for a peer to serve, and since when.
@@ -411,6 +394,7 @@ impl Informant {
             previous: None,
             climbed: None,
             stated: started,
+            progress: String::new(),
             backfill: None,
             counts: None,
             disconnects: 0,
@@ -419,42 +403,6 @@ impl Informant {
             warp_unproven: false,
             checkpoint: None,
         }
-    }
-
-    fn track_catchup(&mut self, status: &Status) {
-        let at = status.at.instant;
-        let best = status.store.info.best_number;
-        let major = status.sync.state.is_major_syncing();
-        let syncing = status.syncing();
-        let warp = status.stage().warps();
-        if !syncing {
-            self.caught_up(at, best);
-        }
-        match (&mut self.catchup, syncing) {
-            (None, true) => {
-                let mut samples = VecDeque::with_capacity(RATE_SAMPLES);
-                samples.push_back((at, best));
-                self.catchup = Some(Catchup {
-                    summary: if major { Some((at, best)) } else { None },
-                    warp,
-                    samples,
-                });
-            }
-            (Some(catchup), true) => {
-                catchup.warp |= warp;
-                if major && catchup.summary.is_none() {
-                    catchup.summary = Some((at, best));
-                }
-            }
-            (Some(_), false) => self.catchup = None,
-            (None, false) => {}
-        }
-    }
-
-    fn catchup_rate(&self, status: &Status) -> Option<f64> {
-        let (first_at, first_best) = self.catchup.as_ref()?.samples.front()?;
-        let advanced = u64::from(status.store.info.best_number.saturating_sub(*first_best));
-        blocks_per_second(advanced, status.at.instant.saturating_duration_since(*first_at))
     }
 
     fn observed<F: FnOnce() -> (Vec<Multiaddr>, Vec<Multiaddr>)>(
@@ -470,23 +418,21 @@ impl Informant {
         let finalized = status.store.info.finalized_number;
         let peers =
             usize::try_from(status.sync.num_peers).expect("a peer count fits in the address space");
-        let sample = Sample {
-            at,
-            best,
-            inbound: status.network.total_bytes_inbound,
-            outbound: status.network.total_bytes_outbound,
-        };
         self.connection(at, wall, peers);
-        let warping = warping(status.warp.as_ref());
         self.waited_for_warp(status.warp.as_ref());
-        self.downloading(at, warping.as_ref());
-        self.track_catchup(status);
+        self.downloading(at, status.warp.as_ref(), &stage);
+        if phase == rpc::Phase::Sync {
+            status.rate = self.sampled(at, best);
+        } else {
+            self.caught_up(at, best);
+        }
         let live = phase == rpc::Phase::Live;
         if live && !self.was_live {
             event::Network::Live { best, finalized }.emit();
+            self.stated = at;
+            self.progress.clear();
         }
         self.was_live = live;
-        // reason: the status line names the store's hold at every interval.
         let deadline = if live { status.trigger.deadline() } else { Some(STALL) };
         if let Some(limit) = deadline
             && self.watch_stall(&status.at, best, &stage, status.executing.as_ref(), limit)
@@ -498,17 +444,18 @@ impl Informant {
         }
         self.waited(at, status.waiting, peers);
         self.counts(at, &status.counts);
-        let backfill = self.backfill(at, &status.store);
-        self.sampled(at, best);
-        if phase == rpc::Phase::Sync {
-            status.rate = self.catchup_rate(status);
-        }
-        if at.saturating_duration_since(self.stated) >= STATUS {
-            self.status(status, &sample, backfill);
+        self.backfill(at, &status.store);
+        let interval = if live { PROGRESS } else { STATUS };
+        if at.saturating_duration_since(self.stated) >= interval {
+            let line = self.status(status, stage);
+            if live || line != self.progress {
+                tracing::info!(target: "shukuzo::status", "{line}");
+                self.progress = line;
+                self.climbed = status.warp.clone().map(|warp| (at, warp));
+            }
             self.stated = at;
-            self.climbed = status.warp.clone().map(|warp| (at, warp));
         }
-        self.previous = Some(sample);
+        self.previous = Some(best);
     }
 
     /// The line for the disconnects reported since the last status.
@@ -545,18 +492,20 @@ impl Informant {
     }
 
     /// The warp state download's start, its bytes so far and its line at its end.
-    fn downloading(&mut self, at: Instant, warping: Option<&(WarpStep, Option<Progress>)>) {
-        match (&mut self.download, warping) {
-            (None, Some((_, Some(progress)))) => {
-                self.download = Some(Download { started: at, bytes: progress.bytes });
+    fn downloading(&mut self, at: Instant, warp: Option<&Warping>, stage: &Stage) {
+        if let Some(Warping::Receiving { number, bytes, hash: _ }) = warp {
+            let download =
+                self.download.get_or_insert(Download { block: *number, started: at, bytes: 0 });
+            download.bytes = *bytes;
+        } else if !matches!(stage, Stage::Warp(_))
+            && let Some(download) = self.download.take()
+        {
+            event::Warp::State {
+                block: download.block,
+                bytes: download.bytes,
+                ms: millis(at, download.started),
             }
-            (Some(download), Some((_, Some(progress)))) => download.bytes = progress.bytes,
-            (Some(download), None) => {
-                event::Warp::State { bytes: download.bytes, ms: millis(at, download.started) }
-                    .emit();
-                self.download = None;
-            }
-            _ => {}
+            .emit();
         }
     }
 
@@ -571,7 +520,7 @@ impl Informant {
         limit: Duration,
     ) -> bool {
         let Moment { instant: at, wall } = *clock;
-        let advanced = self.previous.is_some_and(|previous| best > previous.best);
+        let advanced = self.previous.is_some_and(|previous| best > previous);
         if advanced {
             self.last_block_at = Some(wall);
         }
@@ -589,37 +538,37 @@ impl Informant {
     }
 
     /// Keeps the catch-up's rate samples within `PROGRESS` and one per `TICK`.
-    fn sampled(&mut self, at: Instant, best: u32) {
-        if let Some(catchup) = &mut self.catchup {
-            // Bound: each pass pops the oldest sample while a second sample is at least PROGRESS
-            // old, bounded by the samples already queued.
-            while catchup
-                .samples
-                .get(1)
-                .is_some_and(|(sampled, _)| at.saturating_duration_since(*sampled) >= PROGRESS)
-            {
-                let _ = catchup.samples.pop_front();
-            }
-            // Missed timer ticks can arrive together, so elapsed time bounds the sample count.
-            if catchup
-                .samples
-                .back()
-                .is_some_and(|(sampled, _)| at.saturating_duration_since(*sampled) >= TICK)
-            {
-                catchup.samples.push_back((at, best));
-            }
+    fn sampled(&mut self, at: Instant, best: u32) -> Option<f64> {
+        let catchup = self.catchup.get_or_insert_with(|| Catchup {
+            summary: (at, best),
+            samples: VecDeque::with_capacity(RATE_SAMPLES),
+        });
+        // Bound: each pass pops the oldest sample while a second sample is at least PROGRESS
+        // old, bounded by the samples already queued.
+        while catchup
+            .samples
+            .get(1)
+            .is_some_and(|(sampled, _)| at.saturating_duration_since(*sampled) >= PROGRESS)
+        {
+            let _ = catchup.samples.pop_front();
         }
+        // Missed timer ticks can arrive together, so elapsed time bounds the sample count.
+        if catchup
+            .samples
+            .back()
+            .is_none_or(|(sampled, _)| at.saturating_duration_since(*sampled) >= TICK)
+        {
+            catchup.samples.push_back((at, best));
+        }
+        let (first_at, first_best) = catchup.samples.front()?;
+        let advanced = u64::from(best.saturating_sub(*first_best));
+        blocks_per_second(advanced, at.saturating_duration_since(*first_at))
     }
 
     /// One block's line at its import, as sc-informant prints it (`informant/src/lib.rs:110-158`),
     /// and a reorg's where the import retracted the best chain. A major sync omits the block in
     /// favour of the sampled catch-up progress, so its caller does not report it.
-    fn imported(
-        &mut self,
-        at: Instant,
-        notification: &BlockImportNotification<Block>,
-        client: &Client,
-    ) {
+    fn imported(&mut self, at: Instant, notification: &BlockImportNotification<Block>) {
         if notification.is_new_best {
             self.caught_up(at, notification.header.number.saturating_sub(1));
         }
@@ -634,18 +583,16 @@ impl Informant {
             }
             .emit();
         }
-        event::Blocks::Imported {
-            block: notification.header.number,
-            hash: &format!("{:#x}", notification.hash),
-            finalized: client.info().finalized_number,
+        let block = notification.header.number;
+        if notification.is_new_best {
+            event::Blocks::Imported { block }.emit();
+        } else {
+            event::Blocks::Side { block, hash: &format!("{:#x}", notification.hash) }.emit();
         }
-        .emit();
     }
 
     fn caught_up(&mut self, at: Instant, best: u32) {
-        if let Some(catchup) = &mut self.catchup
-            && let Some((started, first)) = catchup.summary.take()
-            && !catchup.warp
+        if let Some(Catchup { summary: (started, first), samples: _ }) = self.catchup.take()
             && best > first
         {
             event::Blocks::Catchup { blocks: best - first, block: best, ms: millis(at, started) }
@@ -682,7 +629,7 @@ impl Informant {
             Some(
                 Warping::Proving(_)
                 | Warping::Unproven
-                | Warping::Receiving { number: _, hash: _, progress: _ }
+                | Warping::Receiving { number: _, hash: _, bytes: _ }
                 | Warping::Importing { number: _, hash: _ }
                 | Warping::Headers { to: _, next: _ }
                 | Warping::History(_),
@@ -729,42 +676,34 @@ impl Informant {
     }
 
     /// Authenticated block progress behind the warp target, independent of head growth.
-    fn backfill(&mut self, at: Instant, store: &shukuzo_store::metrics::Status) -> Option<u64> {
+    fn backfill(&mut self, at: Instant, store: &shukuzo_store::metrics::Status) {
         let (Some(target), Some(lowest)) = (store.first_complete_block, store.lowest_block) else {
-            return None;
+            return;
         };
         let wanted = store.window.floor();
         if target <= wanted {
-            return None;
+            return;
         }
         let lowest = lowest.clamp(wanted, target);
-        let percent = u64::from(target - lowest) * 100 / u64::from(target - wanted);
         let finished = lowest == wanted;
-        let due = match self.backfill {
-            None => at.saturating_duration_since(self.started) >= PROGRESS,
-            Some((last, previous)) => {
-                previous != lowest && (finished || at.saturating_duration_since(last) >= PROGRESS)
-            }
-        };
-        if due {
-            let progress = self.backfill.map(|(last, previous)| {
-                (u64::from(previous.saturating_sub(lowest)), at.saturating_duration_since(last))
-            });
+        let (previous, last) = self.backfill.unwrap_or((target, None));
+        let elapsed = last.map(|last| at.saturating_duration_since(last));
+        if lowest < previous && (finished || elapsed.is_none_or(|time| time >= PROGRESS)) {
             event::Backfill::Progress {
-                percent,
+                percent: u64::from(target - lowest) * 100 / u64::from(target - wanted),
                 from: lowest,
-                to: target,
-                rate: progress.and_then(|(advanced, elapsed)| blocks_per_second(advanced, elapsed)),
+                to: wanted,
+                rate: elapsed
+                    .and_then(|time| blocks_per_second(u64::from(previous - lowest), time)),
             }
             .emit();
-            self.backfill = Some((at, lowest));
+            self.backfill = Some((lowest, Some(at)));
         }
-        if !finished { Some(percent) } else { None }
     }
 
     /// The status line of the hash files' descent to block `to`, at block `next`, with its rate
     /// since the last line at `at`.
-    fn headers(&self, to: u32, next: u32, at: Instant, peers: usize) {
+    fn headers(&self, to: u32, next: u32, at: Instant, peers: usize) -> String {
         let rate = if let Some((then, Warping::Headers { to: down_to, next: was })) = &self.climbed
             && *down_to == to
         {
@@ -772,12 +711,17 @@ impl Informant {
         } else {
             None
         };
-        event::Status::Headers { to, left: next - to + 1, rate, peers }.emit();
+        format!(
+            "Recording hashes to #{to}, {} left, {}{}",
+            shukuzo_executor::counted(u64::from(next - to + 1), "block"),
+            event::peers(peers),
+            event::speed(rate)
+        )
     }
 
     /// The status line of the history cursor's `climb`, with its rates since the last line at
     /// `at`.
-    fn history(&self, climb: &Climb, at: Instant) {
+    fn history(&self, climb: &Climb, at: Instant) -> String {
         let Climb { from, block, to, received, executed, sending } = *climb;
         let [rate, received_rate, executed_rate] = match &self.climbed {
             Some((then, Warping::History(was))) => {
@@ -787,98 +731,88 @@ impl Informant {
             }
             Some(_) | None => [None, None, None],
         };
-        event::Status::History {
-            block,
-            left: to - block,
-            percent: u64::from(block - from) * 100 / u64::from(to - from),
-            rate,
-            received: received_rate,
-            executed: executed_rate,
-            sending,
+        let percent = u64::from(block - from) * 100 / u64::from(to - from);
+        let mut line = format!(
+            "Building history #{block} of #{to}, {percent}%, {} sending",
+            event::peers(sending)
+        );
+        if let (Some(total), Some(receiving), Some(executing)) =
+            (rate, received_rate, executed_rate)
+        {
+            write!(
+                line,
+                ", {} blocks/s ({} received, {} executed)",
+                event::rate(total),
+                event::rate(receiving),
+                event::rate(executing)
+            )
+            .expect("a String accepts every write");
         }
-        .emit();
+        line
     }
 
-    /// The status line from what the node reads: a warp names no block, because the client holds
-    /// none above genesis until the target's state is imported, and states its download by the
-    /// percent of the key space received and the bytes so far, because the state's size is not
-    /// known.
-    fn status(&self, status: &Status, sample: &Sample, backfill: Option<u64>) {
-        let info = &status.store.info;
+    fn status(&self, status: &Status, stage: Stage) -> String {
+        let best = status.store.info.best_number;
+        let finalized = status.store.info.finalized_number;
         let peers =
             usize::try_from(status.sync.num_peers).expect("a peer count fits in the address space");
-        match status.stage() {
-            Stage::Warp { step, progress } => {
-                event::Status::Warp {
-                    step: step.as_str(),
-                    percent: progress.map(|progress| progress.percent),
-                    bytes: progress.map(|progress| progress.bytes),
-                    peers,
+        let at = status.at.instant;
+        match stage {
+            Stage::Warp(step) => match status.warp {
+                Some(Warping::Proving(WarpSyncPhase::AwaitingPeers { required_peers })) => format!(
+                    "Waiting for {} to warp, {peers} connected",
+                    event::peers(required_peers)
+                ),
+                Some(Warping::Receiving { number, bytes, hash: _ }) => format!(
+                    "Downloading state of #{number}, {} from {}",
+                    logging::size(bytes),
+                    event::peers(peers)
+                ),
+                Some(Warping::Importing { number, hash: _ }) => {
+                    format!("Importing state of #{number}")
                 }
-                .emit();
-            }
-            Stage::Headers { to, next } => self.headers(to, next, sample.at, peers),
-            Stage::History(climb) => self.history(&climb, sample.at),
+                _ => {
+                    let mut line = format!("{}, {}", step.as_str(), event::peers(peers));
+                    line.get_mut(..1)
+                        .expect("warp steps start with an ASCII letter")
+                        .make_ascii_uppercase();
+                    line
+                }
+            },
+            Stage::Headers { to, next } => self.headers(to, next, at, peers),
+            Stage::History(climb) => self.history(&climb, at),
             Stage::Sync => {
-                let target = status.target();
-                let reason = status.reason();
-                let executing = status.executing.map(|(block, _)| block);
-                let executing_ms = status.executing.map(|(_, since)| millis(sample.at, since));
-                event::Status::Sync {
-                    best: info.best_number,
-                    finalized: info.finalized_number,
-                    target,
-                    remaining: target.map(|target| target.saturating_sub(info.best_number)),
-                    reason: reason.as_deref(),
-                    percent: target
-                        .filter(|target| *target > 0)
-                        .map(|target| u64::from(info.best_number) * 100 / u64::from(target)),
-                    rate: status.rate,
-                    executing,
-                    executing_ms,
-                    peers,
+                let mut line = format!("Syncing #{best}");
+                if let Some(target) = status.target() {
+                    write!(line, " of #{target}").expect("a String accepts every write");
                 }
-                .emit();
-            }
-            Stage::Waiting(reason) => {
-                event::Status::Waiting {
-                    best: info.best_number,
-                    finalized: info.finalized_number,
-                    peers,
-                    waiting: status.waiting,
-                    reason: &reason,
+                write!(
+                    line,
+                    ", finalized #{finalized}, {}{}",
+                    event::peers(peers),
+                    event::speed(status.rate)
+                )
+                .expect("a String accepts every write");
+                if let Some((block, since)) = status.executing {
+                    write!(
+                        line,
+                        ", executing #{block} for {}",
+                        logging::duration(millis(at, since))
+                    )
+                    .expect("a String accepts every write");
                 }
-                .emit();
-            }
-            Stage::Live => {
-                event::Status::Live {
-                    best: info.best_number,
-                    finalized: info.finalized_number,
-                    peers,
-                    backfill,
-                    inbound: rate(self.previous.as_ref(), sample, sample.inbound, |taken| {
-                        taken.inbound
-                    }),
-                    outbound: rate(self.previous.as_ref(), sample, sample.outbound, |taken| {
-                        taken.outbound
-                    }),
+                if let Some(reason) = status.reason() {
+                    write!(line, ", {reason}").expect("a String accepts every write");
                 }
-                .emit();
+                line
             }
+            Stage::Waiting(reason) => format!(
+                "Waiting at #{best}, finalized #{finalized}, {}: {reason}",
+                event::peers(peers)
+            ),
+            Stage::Live => format!("Live #{best}, finalized #{finalized}, {}", event::peers(peers)),
         }
     }
-}
-
-/// Bytes per second from the `previous` sample to `sample`, where `then` reads the counter that
-/// `now` is the current value of.
-fn rate(
-    previous: Option<&Sample>,
-    sample: &Sample,
-    now: u64,
-    then: fn(&Sample) -> u64,
-) -> Option<u64> {
-    let previous = previous?;
-    per_second(now.saturating_sub(then(previous)), sample.at.saturating_duration_since(previous.at))
 }
 
 #[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
@@ -907,27 +841,22 @@ impl WarpStep {
     }
 }
 
-/// The warp step under way and its state progress, where the warp has not yet imported its
-/// target's state.
-fn warping(warp: Option<&Warping>) -> Option<(WarpStep, Option<Progress>)> {
-    match warp? {
+/// The warp step before the target state is imported.
+fn warping(warp: &Warping) -> Option<WarpStep> {
+    match warp {
         Warping::Proving(phase) => match phase {
-            WarpSyncPhase::AwaitingPeers { required_peers: _ } => {
-                Some((WarpStep::AwaitingPeers, None))
-            }
-            WarpSyncPhase::DownloadingWarpProofs => Some((WarpStep::DownloadingWarpProofs, None)),
-            WarpSyncPhase::DownloadingTargetBlock => Some((WarpStep::DownloadingTargetBlock, None)),
+            WarpSyncPhase::AwaitingPeers { required_peers: _ } => Some(WarpStep::AwaitingPeers),
+            WarpSyncPhase::DownloadingWarpProofs => Some(WarpStep::DownloadingWarpProofs),
+            WarpSyncPhase::DownloadingTargetBlock => Some(WarpStep::DownloadingTargetBlock),
             WarpSyncPhase::DownloadingState
             | WarpSyncPhase::ImportingState
             | WarpSyncPhase::DownloadingBlocks(_)
             | WarpSyncPhase::Complete => None,
         },
-        Warping::Unproven => Some((WarpStep::Unproven, None)),
-        Warping::Receiving { progress, number: _, hash: _ } => {
-            Some((WarpStep::Receiving, Some(*progress)))
-        }
-        Warping::Waiting { number: _, hash: _ } => Some((WarpStep::Waiting, None)),
-        Warping::Importing { number: _, hash: _ } => Some((WarpStep::Importing, None)),
+        Warping::Unproven => Some(WarpStep::Unproven),
+        Warping::Receiving { number: _, hash: _, bytes: _ } => Some(WarpStep::Receiving),
+        Warping::Waiting { number: _, hash: _ } => Some(WarpStep::Waiting),
+        Warping::Importing { number: _, hash: _ } => Some(WarpStep::Importing),
         Warping::Headers { to: _, next: _ } | Warping::History(_) => None,
     }
 }
@@ -944,18 +873,14 @@ fn stalled(
     listen: &[Multiaddr],
     limit: Duration,
 ) {
-    let external = match external {
-        [] => String::from("none"),
-        discovered => addresses(discovered),
-    };
-    event::Warning::Stalled {
+    event::Diagnostic::Stalled {
         seconds: limit.as_secs(),
         peers,
         last_peer_left: (last_peer_left.map(rfc3339)).as_deref(),
         last_block,
         last_block_at: (last_block_at.map(rfc3339)).as_deref(),
-        external: &external,
-        listen: &(addresses(listen)),
+        external: &addresses(external),
+        listen: &addresses(listen),
     }
     .emit();
 }

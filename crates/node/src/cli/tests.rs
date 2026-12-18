@@ -644,23 +644,28 @@ async fn development_flags_select_keys_discovery_and_workers() {
     assert!(!config.offchain_worker.enabled);
     let (run, config) = configure(&[
         "--chain=local",
-        "--sealing=250",
+        "--sealing=0250",
         "--offchain-worker=always",
         "--discover-local",
     ]);
     assert_eq!(run.chain, cli::Chain::Local);
-    assert!(matches!(run.sealing, Some(cli::Sealing::Interval(period)) if period.get() == 250));
+    assert!(
+        matches!(run.sealing, Some((cli::Sealing::Interval(period), value)) if period.get() == 250 && value == "0250")
+    );
     assert!(config.network.allow_non_globals_in_dht && config.offchain_worker.enabled);
     assert!(!config.role.is_authority());
     let (run, config) =
         configure(&["--validator", "--force-authoring", "--sealing=instant", "--no-mdns"]);
-    assert_eq!(run.sealing, Some(cli::Sealing::Instant));
+    assert_eq!(run.sealing, Some((cli::Sealing::Instant, String::from("instant"))));
     assert!(config.role.is_authority() && config.force_authoring && config.disable_grandpa);
     assert!(matches!(
         config.network.transport,
         sc_network::config::TransportConfig::Normal { enable_mdns: false, .. }
     ));
-    assert_eq!(configure(&["--sealing=manual"]).0.sealing, Some(cli::Sealing::Manual));
+    assert_eq!(
+        configure(&["--sealing=manual"]).0.sealing,
+        Some((cli::Sealing::Manual, String::from("manual")))
+    );
     for flags in
         [["--one", "--two"], ["--name", "a.b"], ["--sealing", "0"], ["--offchain-worker", "on"]]
     {

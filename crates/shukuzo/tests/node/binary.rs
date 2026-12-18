@@ -63,7 +63,7 @@ fn limited(
 
 /// The first address after an announcement's `prefix`.
 fn announcement<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    line.split_once(prefix).and_then(|(_, addresses)| addresses.split([',', ' ', '"']).next())
+    line.split_once(prefix).and_then(|(_, addresses)| addresses.split(',').next())
 }
 
 /// The values a shell's table output shows, without its headers and row counts, which carry
@@ -261,16 +261,7 @@ fn binary_commands() {
         assert!(shukuzo_store::testing::close_gap_blocks(&store, 29..=31).unwrap());
     }
     let (process, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
-    let [compiling, _, flight] = announcements(
-        &lines,
-        [
-            " INFO shukuzo::executor: Compiling runtime ",
-            " INFO shukuzo::serve: Running JSON-RPC server: addr=",
-            " INFO shukuzo::serve: Flight SQL addresses=\"",
-        ],
-    );
-    assert_ne!(compiling, "");
-    let flight = format!("http://{flight}");
+    let [_, flight] = announced(&lines);
     let query_args = [
         "query",
         "--connect",
@@ -288,7 +279,7 @@ fn binary_commands() {
     let [query, measured] = &errors.lines().collect::<Vec<_>>()[..] else {
         panic!("one event and one cost: {errors}");
     };
-    assert!(query.contains(" DEBUG shukuzo::query: Query status=\""), "{query}");
+    assert!(query.contains(" Debug shukuzo::query: Query finished status=\""), "{query}");
     assert!(
         query
             .contains(&format!(r#"\"head\":{{\"number\":31,\"hash\":\"{:x}\""#, headers[2].hash())),
@@ -439,7 +430,7 @@ fn a_query_whose_node_ends_mid_answer_says_so() {
     let stderr = fs::read_to_string(stderr).unwrap();
     assert!(
         stderr.contains(
-            "Failed error=\"the node closed the connection before the answer ended.\" status=1"
+            "Error the node closed the connection before the answer ended. (exit status 1)"
         ),
         "{stderr}"
     );
@@ -471,10 +462,7 @@ fn accept_errors_do_not_end_service() {
         let (_refused, lines) = limited(&chain, &base, REFUSED);
         let deadline = wait::Deadline::new(wait::START);
         let mut seen = Vec::new();
-        while !seen
-            .last()
-            .is_some_and(|line: &String| line.contains(" ERROR shukuzo::node: Failed"))
-        {
+        while !seen.last().is_some_and(|line: &String| line.contains(" Error ")) {
             seen.push(line(&lines, &deadline, "the descriptor refusal", &seen));
         }
         let refusal = seen.last().unwrap();
@@ -490,10 +478,7 @@ fn accept_errors_do_not_end_service() {
     let (mut process, lines) = limited(&chain, &base, descriptors_limit);
     let [rpc, flight_address] = announcements(
         &lines,
-        [
-            " INFO shukuzo::serve: Running JSON-RPC server: addr=",
-            " INFO shukuzo::serve: Flight SQL addresses=\"",
-        ],
+        [" Running JSON-RPC server: addr=", " Running Flight SQL server: addr="],
     );
     let flight = format!("http://{flight_address}");
     let idle = descriptors(process.id());
@@ -983,10 +968,7 @@ pub(crate) fn line(
 fn announced(lines: &mpsc::Receiver<std::io::Result<String>>) -> [String; 2] {
     let [rpc, flight] = announcements(
         lines,
-        [
-            " INFO shukuzo::serve: Running JSON-RPC server: addr=",
-            " INFO shukuzo::serve: Flight SQL addresses=\"",
-        ],
+        [" Running JSON-RPC server: addr=", " Running Flight SQL server: addr="],
     );
     [rpc, format!("http://{flight}")]
 }
@@ -1021,10 +1003,8 @@ fn every_address_before<const N: usize>(
         );
         let line = line(lines, &deadline, "server announcement", &seen);
         for (prefix, found) in prefixes.iter().zip(&mut found) {
-            if let Some((_, addresses)) = line.split_once(prefix)
-                && let Some(addresses) = addresses.split([' ', '"']).next()
-            {
-                *found = Some(addresses.split(',').map(str::to_owned).collect());
+            if let Some((_, addresses)) = line.split_once(prefix) {
+                *found = Some(addresses.split_terminator(',').map(str::to_owned).collect());
             }
         }
         seen.push(line);
@@ -1169,7 +1149,7 @@ fn a_restart_within_a_second_binds_its_p2p_port() {
     let chain = generated_chain(directory.path());
     let base = directory.path().join("base");
     let (first, lines) = node(&chain, &base);
-    let announcement = [" INFO shukuzo::network: P2P addresses=\""];
+    let announcement = [" Listening on "];
     let [listening] = announcements(&lines, announcement);
     let (p2p, _) = listening.split_once("/p2p/").unwrap();
     let port: u16 = p2p.strip_prefix("/ip4/127.0.0.1/tcp/").unwrap().parse().unwrap();
@@ -1484,7 +1464,7 @@ fn check_store_ignores_a_damaged_execution_checkpoint() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(output.stdout, b"Store integrity: ok\n", "{stderr}");
-    assert!(!stderr.contains("WARN"), "{stderr}");
+    assert!(!stderr.contains(" Warning "), "{stderr}");
     assert!(!stderr.contains("sync into a new base path"), "{stderr}");
     assert_eq!(fs::read(database).unwrap(), b"");
 }

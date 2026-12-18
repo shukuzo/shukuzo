@@ -535,7 +535,7 @@ fn service(
         }
         Err(signal) => {
             let cause = signal?;
-            event::Ending::Stopping { signal: cause.name() }.emit();
+            event::Ending::Stopping { signal: cause }.emit();
             drop(start);
             let status = stop::status(stop::Wait::Completed, &signals)?;
             stopped(None, startup.started.instant, &[]);
@@ -545,7 +545,7 @@ fn service(
     };
     drop(start);
     match runtime.block_on(stop::until(&mut task_manager, &store, &signals)) {
-        stop::Ended::Signal(signal) => event::Ending::Stopping { signal: signal.name() }.emit(),
+        stop::Ended::Signal(signal) => event::Ending::Stopping { signal }.emit(),
         stop::Ended::Crossed { set, block } => event::Ending::Crossed { set, block }.emit(),
         stop::Ended::Failed(error) => {
             drop(shutdown);
@@ -675,7 +675,7 @@ async fn serve(
     tasks: &mut Option<TaskManager>,
     startup: &Startup,
 ) -> Result<(TaskManager, Arc<Store>, service::consensus::Shutdown), CommandError> {
-    event::Opening::Shukuzo { version: cli::version(), chain: config.chain_spec.name() }.emit();
+    announce_start(&config, run);
     let (listeners, flight) = reserve(&mut config, run, startup)?;
     let (retention, store_randomness, hasher) = (run.pruning, startup.randomness, startup.hasher);
     let show_data = tracing::enabled!(target: "shukuzo::store", tracing::Level::INFO);
@@ -726,8 +726,9 @@ async fn serve(
     };
     let listening = flight.as_ref().map(|(sockets, _)| addresses(sockets)).transpose()?;
     let width = listeners.width();
+    let sealing = run.sealing.as_ref().map(|(mode, _)| *mode);
     let service::Started { task_manager, network, rpc, shutdown } =
-        match service::start(listeners, configured, partial, &startup.started, run.sealing) {
+        match service::start(listeners, configured, partial, &startup.started, sealing) {
             Ok(started) => started,
             Err(service::StartFailure { error, task_manager }) => {
                 // reason: a failed start's report precedes the end of the tasks it started.
@@ -839,6 +840,16 @@ fn spawn_flight(
     Ok(())
 }
 
+fn announce_start(config: &Configuration, run: &cli::Run) {
+    event::Opening::Shukuzo {
+        version: cli::version(),
+        chain: config.chain_spec.name(),
+        role: if config.role.is_authority() { "an authority" } else { "a full node" },
+        sealing: run.sealing.as_ref().map(|(_, text)| text.as_str()),
+    }
+    .emit();
+}
+
 /// The start's lines for the store it opened: its data, its unclosed range and how it syncs.
 fn announce_open(store: &Store, opened: &Opened) -> Result<(), CommandError> {
     let info = opened.partial.parts.client.info();
@@ -874,15 +885,8 @@ fn announce_serving(
     rpc: &RpcHandlers,
     listening: Option<&str>,
 ) {
-    let p2p = network
-        .listen_addresses()
-        .iter()
-        .map(|address| format!("{address}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    if !p2p.is_empty() {
-        event::Serving::P2P { addresses: &p2p, peer_id: &format!("{}", network.local_peer_id()) }
-            .emit();
+    for address in network.listen_addresses() {
+        event::Serving::P2P { address: &format!("{address}") }.emit();
     }
     let rpc_addresses = rpc.listen_addresses().iter().map(socket).collect::<Vec<_>>().join(",");
     if !rpc_addresses.is_empty() {

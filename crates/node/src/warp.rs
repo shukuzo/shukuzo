@@ -44,7 +44,7 @@ use sp_runtime::SaturatedConversion as _;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::{LayoutV0, LayoutV1, TrieConfiguration as _};
 
-use crate::execution::state::{Peers, Progress, Ran, Reception};
+use crate::execution::state::{Peers, Ran, Reception};
 use crate::history::Start;
 
 /// How often the warp reads the sync service's peers and their best blocks.
@@ -210,7 +210,7 @@ pub enum Warping {
     /// peers. The warp asks the next peer the sync peers list.
     Unproven,
     /// Receiving the target's state.
-    Receiving { number: u32, hash: H256, progress: Progress },
+    Receiving { number: u32, hash: H256, bytes: u64 },
     /// The fixed target's state waits for a connected peer that serves it.
     Waiting { number: u32, hash: H256 },
     /// The SDK verifier and block import import the target with its received state.
@@ -1164,7 +1164,7 @@ pub(crate) async fn receive(
             let _ = status.send_replace(Some(Warping::Receiving {
                 number,
                 hash,
-                progress: *shown.borrow(),
+                bytes: *shown.borrow(),
             }));
             if reception.run(&network.requests, &mut peers, &mut woken).await? == Ran::Complete {
                 return Ok::<_, WarpError>(());
@@ -1189,7 +1189,7 @@ async fn follow(
     number: u32,
     connected: &Mutex<BTreeMap<PeerId, Option<Duration>>>,
     wake: &tokio::sync::watch::Sender<bool>,
-    shown: &tokio::sync::watch::Receiver<Progress>,
+    shown: &tokio::sync::watch::Receiver<u64>,
     status: &tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<Infallible, WarpError> {
     let mut events = network.sync.event_stream("warp-follow").fuse();
@@ -1209,10 +1209,10 @@ async fn follow(
             _ = clock.tick() => {
                 refresh_serving(network, number, connected, wake).await?;
                 let _ = status.send_if_modified(|current| match current {
-                    Some(Warping::Receiving { progress, number: _, hash: _ }) => {
+                    Some(Warping::Receiving { bytes, number: _, hash: _ }) => {
                         let now = *shown.borrow();
-                        let moved = *progress != now;
-                        *progress = now;
+                        let moved = *bytes != now;
+                        *bytes = now;
                         moved
                     }
                     Some(

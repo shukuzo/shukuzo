@@ -836,11 +836,11 @@ impl Runtime {
                     hash
                 }
             };
-            Some(form::Form::new(directory, &hash, heap_pages))
+            Some((form::Form::new(directory, &hash, heap_pages), sp_core::H256(hash)))
         } else {
             None
         };
-        if let Some(form) = &form
+        if let Some((form, _)) = &form
             && let Some(version) = form.version()?
         {
             let module = form.link(engine)?;
@@ -856,7 +856,14 @@ impl Runtime {
         let binary = sized(blob, heap_pages)?;
         count(Site::Created(&binary), 1);
         let module = match &form {
-            Some(form) => form.compile(engine, &binary)?,
+            Some((form, hash)) => {
+                tracing::info!(
+                    target: "shukuzo::executor",
+                    "Compiling runtime {hash:#x}, {}",
+                    counted(u64::from(heap_pages), "heap page")
+                );
+                form.compile(engine, &binary)?
+            }
             None => Module::new(engine, binary).map_err(|error| format_module_error(&error))?,
         };
         let instance_pre = instance_pre(&shared.linker, &module, MissingImports::Reject)?;
@@ -879,7 +886,7 @@ impl Runtime {
                 runtime.version = Some(answered);
             }
         }
-        if let Some(form) = form {
+        if let Some((form, _)) = form {
             form.complete(runtime.version.as_ref())?;
         }
         Ok(runtime)
@@ -1950,6 +1957,31 @@ fn count(site: Site<'_>, amount: usize) {
         _ => {
             let _ = (site, amount);
         }
+    }
+}
+
+/// `number` with thousands separators, its sign kept.
+pub fn grouped<Number: fmt::Display>(number: Number) -> String {
+    let text = format!("{number}");
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", text.as_str()),
+    };
+    let mut grouped = String::from(sign);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// `count` of `noun`, plural but for one.
+pub fn counted(count: u64, noun: &str) -> String {
+    match count {
+        1 => format!("1 {noun}"),
+        _ => format!("{} {noun}s", grouped(count)),
     }
 }
 
