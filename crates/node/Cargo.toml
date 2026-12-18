@@ -46,6 +46,7 @@ sc-consensus-aura = { workspace = true, features = ["full_crypto"] }
 sc-consensus-babe.workspace = true
 sc-consensus-epochs.workspace = true
 sc-consensus-grandpa.workspace = true
+sc-consensus-manual-seal.workspace = true
 sc-consensus-slots.workspace = true
 sc-transaction-pool.workspace = true
 sc-utils.workspace = true

@@ -70,6 +70,7 @@ smallvec = { version = "=1.15.1", default-features = false }
 log = { version = "=0.4.34", default-features = false }
 parking_lot = { version = "=0.12.5", features = ["arc_lock", "send_guard"] }
 sc-consensus-grandpa = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
+sc-consensus-manual-seal = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 sc-consensus-slots = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 trie-db = { version = "=0.30.1", default-features = false }
 flate2 = { version = "=1.1.10", default-features = false }

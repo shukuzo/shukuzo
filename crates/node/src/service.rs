@@ -25,6 +25,7 @@ use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
 use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_consensus::{BasicQueue, ImportQueue as _, LongestChain};
 use sc_consensus_grandpa::{GrandpaParams, LinkHalf, SharedVoterState, VotingRulesBuilder};
+use sc_consensus_manual_seal::rpc::{ManualSeal, ManualSealApiServer as _};
 use sc_executor::error::WasmError;
 use sc_network::config::{
     FullNetworkConfiguration, NetworkConfiguration, NodeKeyConfig, Secret, ed25519,
@@ -72,6 +73,7 @@ pub mod consensus;
 pub(crate) mod engines;
 pub(crate) mod keystore;
 mod proof;
+mod sealing;
 
 pub type ClientOf<B, E> =
     sc_service::client::Client<B, LocalCallExecutor<Block, B, E>, Block, runtime_apis::RuntimeApi>;
@@ -916,7 +918,9 @@ fn new_full(
             metrics.clone(),
             net_config.peer_store_handle(),
         );
-    net_config.add_notification_protocol(grandpa_protocol_config);
+    if sealing.is_none() {
+        net_config.add_notification_protocol(grandpa_protocol_config);
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "the node's clock times warp proof verification from the network's start for its Warp line"
@@ -1059,6 +1063,13 @@ fn new_full(
             metrics_registry: registry.as_ref(),
             metrics,
         })?;
+    let (manual, seal_commands) = match sealing {
+        Some(choice) => {
+            let (sender, receiver) = sealing::commands();
+            (Some(sender), Some((choice, receiver)))
+        }
+        None => (None, None),
+    };
     let trigger = if config.role.is_authority() {
         let authoring = authoring::Authoring {
             config: &config,
@@ -1093,7 +1104,12 @@ fn new_full(
                 workers.run(Arc::clone(&client), task_manager.spawn_handle()).boxed(),
             );
         }
-        Some(authoring.aura(Arc::clone(&sync_service), Arc::clone(&keystore))?)
+        Some(match seal_commands {
+            Some((choice, receiver)) => {
+                sealing::seal(&authoring, choice, receiver, sp_timestamp::Timestamp::current())?
+            }
+            None => authoring.aura(Arc::clone(&sync_service), Arc::clone(&keystore))?,
+        })
     } else {
         None
     };
@@ -1251,6 +1267,11 @@ fn new_full(
                 Arc::clone(&transaction_pool),
             ));
             crate::rpc::pq_author::register(&mut module, Arc::clone(&keys))?;
+            if let Some(sink) = &manual {
+                module
+                    .merge(ManualSeal::new(sink.clone()).into_rpc())
+                    .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+            }
             Ok(module)
         })
     };
@@ -1330,28 +1351,33 @@ fn new_full(
         &consensus,
         sync_transitions,
     )?;
-    let voter = sc_consensus_grandpa::run_grandpa_voter(GrandpaParams {
-        config: sc_consensus_grandpa::Config {
-            gossip_duration: GOSSIP_DURATION,
-            justification_generation_period: GRANDPA_JUSTIFICATION_PERIOD,
-            name: Some(name),
-            observer_enabled: false,
-            keystore: if role.is_authority() { Some(Arc::clone(&keystore)) } else { None },
-            local_role: role,
+    let voter = if sealing.is_some() {
+        core::future::pending().boxed()
+    } else {
+        sc_consensus_grandpa::run_grandpa_voter(GrandpaParams {
+            config: sc_consensus_grandpa::Config {
+                gossip_duration: GOSSIP_DURATION,
+                justification_generation_period: GRANDPA_JUSTIFICATION_PERIOD,
+                name: Some(name),
+                observer_enabled: false,
+                keystore: if role.is_authority() { Some(Arc::clone(&keystore)) } else { None },
+                local_role: role,
+                telemetry: None,
+                protocol_name,
+            },
+            link,
+            network: Arc::clone(&network),
+            sync: sync_service,
+            notification_service,
+            voting_rule: VotingRulesBuilder::default().build(),
+            prometheus_registry: registry,
+            shared_voter_state: SharedVoterState::empty(),
             telemetry: None,
-            protocol_name,
-        },
-        link,
-        network: Arc::clone(&network),
-        sync: sync_service,
-        notification_service,
-        voting_rule: VotingRulesBuilder::default().build(),
-        prometheus_registry: registry,
-        shared_voter_state: SharedVoterState::empty(),
-        telemetry: None,
-        offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool),
-    })?;
-    let shutdown = consensus::spawn_voter(essential, trigger, voter.boxed(), syncing);
+            offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool),
+        })?
+        .boxed()
+    };
+    let shutdown = consensus::spawn_voter(essential, trigger, voter, syncing);
     // reason: a commit ending a file range waits for closing; the listener is registered
     // before closing probes, so neither an import nor a completed drain can lose its wake.
     spawn_closing(task_manager, store);
