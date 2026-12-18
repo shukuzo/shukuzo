@@ -82,12 +82,11 @@ impl Timing {
 
     fn inherents(
         &self,
-        shield: stp_shield::ShieldKeystorePtr,
+        keystore: stp_shield::ShieldKeystorePtr,
     ) -> Result<(Digest, InherentData), RpcError> {
-        let providers =
-            engines::authoring_data(engines::slot_time(self.slot, self.timestamp), shield);
+        let shield = stc_shield::InherentDataProvider::new(keystore);
         let (item, data) = if self.babe {
-            let (_, timestamp, shield) = providers;
+            let timestamp = sp_timestamp::InherentDataProvider::new(self.timestamp);
             let slot = sp_consensus_babe::inherents::InherentDataProvider::new(self.slot);
             let item =
                 DigestItem::babe_pre_digest(PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
@@ -99,7 +98,8 @@ impl Timing {
             let item = <DigestItem as sp_consensus_aura::digests::CompatibleDigestItem<
                 sp_consensus_aura::sr25519::AuthoritySignature,
             >>::aura_pre_digest(self.slot);
-            (item, futures::executor::block_on(providers.create_inherent_data()))
+            let (slot, timestamp) = engines::slot_time(self.slot, self.timestamp);
+            (item, futures::executor::block_on((slot, timestamp, shield).create_inherent_data()))
         };
         Ok((Digest { logs: vec![item] }, data.map_err(crate::rpc::eth::runtime::error)?))
     }

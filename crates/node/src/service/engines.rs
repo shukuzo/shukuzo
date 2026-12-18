@@ -425,17 +425,6 @@ pub(crate) fn slot_time(
     )
 }
 
-pub(crate) fn authoring_data(
-    time: (sp_consensus_aura::inherents::InherentDataProvider, sp_timestamp::InherentDataProvider),
-    shield: stp_shield::ShieldKeystorePtr,
-) -> (
-    sp_consensus_aura::inherents::InherentDataProvider,
-    sp_timestamp::InherentDataProvider,
-    stc_shield::InherentDataProvider,
-) {
-    (time.0, time.1, stc_shield::InherentDataProvider::new(shield))
-}
-
 /// Whether `header` carries a BABE pre-runtime digest, as Subtensor's `is_babe_digest` selects.
 pub(crate) fn is_babe_digest(header: &shukuzo_core::block::Header) -> bool {
     header

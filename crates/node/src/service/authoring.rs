@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::{self, BoxFuture};
+use sc_client_api::HeaderBackend as _;
 use sc_consensus_aura::{PqAuraPair, SlotProportion, StartAuraParams};
 use sc_consensus_slots::BackoffAuthoringOnFinalizedHeadLagging;
 use sc_service::{Configuration, SpawnTaskHandle};
@@ -15,8 +16,7 @@ use stp_shield::ShieldKeystorePtr;
 
 use crate::prepared::{Handoff, RuntimeCalls};
 use crate::service::consensus::Consensus;
-use crate::service::engines;
-use crate::service::{Client, TransactionPool};
+use crate::service::{Client, TransactionPool, engines};
 
 pub(crate) struct Builder {
     factory:
@@ -71,13 +71,18 @@ impl Authoring<'_> {
         keystore: sp_keystore::KeystorePtr,
     ) -> Result<Trigger, sc_service::Error> {
         let shield: ShieldKeystorePtr = Arc::new(stc_shield::MemoryShieldKeystore::new());
-        stc_shield::spawn_key_rotation_on_own_import(
-            &self.spawn,
-            Arc::clone(self.client),
-            Arc::clone(&shield),
-        );
+        let slot_duration = if self.client.info().finalized_state.is_none() {
+            // A fresh warp sync has the chain's code but no committed state.
+            self.store
+                .chain()
+                .code()
+                .aura_slot_duration()
+                .map_err(|error| sc_service::Error::Application(Box::new(error)))?
+        } else {
+            sc_consensus_aura::slot_duration(&**self.client)?
+        };
         let (proposer_factory, block_import, handoff) = self.builder(Arc::clone(&shield))?;
-        let slot_duration = sc_consensus_aura::slot_duration(&**self.client)?;
+        let rotation = Arc::clone(&shield);
         let run = sc_consensus_aura::start_aura::<PqAuraPair, Block, _, _, _, _, _, _, _, _, _>(
             StartAuraParams {
                 slot_duration,
@@ -90,7 +95,8 @@ impl Authoring<'_> {
                 create_inherent_data_providers: move |_, ()| {
                     let shield = Arc::clone(&shield);
                     async move {
-                        Ok(engines::authoring_data(engines::inherent_data(slot_duration)?, shield))
+                        let (slot, timestamp) = engines::inherent_data(slot_duration)?;
+                        Ok((slot, timestamp, stc_shield::InherentDataProvider::new(shield)))
                     }
                 },
                 force_authoring: self.config.force_authoring,
@@ -105,6 +111,11 @@ impl Authoring<'_> {
                 compatibility_mode: sc_consensus_aura::CompatibilityMode::None,
             },
         )?;
+        stc_shield::spawn_key_rotation_on_own_import(
+            &self.spawn,
+            Arc::clone(self.client),
+            rotation,
+        );
         Ok(Trigger { run: run.boxed(), handoff })
     }
 }
@@ -182,4 +193,31 @@ impl Proposer<Block> for Building {
 pub(crate) struct Trigger {
     pub run: BoxFuture<'static, ()>,
     pub handoff: Handoff,
+}
+
+impl Trigger {
+    pub(crate) fn spawn(
+        self,
+        essential: &dyn sp_core::traits::SpawnEssentialNamed,
+    ) -> tokio::sync::watch::Sender<()> {
+        let (stop, mut stopping) = tokio::sync::watch::channel(());
+        // Import can wait on a peer's execution lock. Keep the voter on its own worker.
+        essential.spawn_essential_blocking(
+            "block-authoring",
+            None,
+            async move {
+                tokio::select! {
+                    biased;
+                    Ok(()) = stopping.changed() => (),
+                    () = self.run => return,
+                }
+                drop(self.handoff.lock().await.take());
+                drop(stopping);
+                // A deliberate stop must not signal an essential task failure.
+                core::future::pending::<()>().await;
+            }
+            .boxed(),
+        );
+        stop
+    }
 }

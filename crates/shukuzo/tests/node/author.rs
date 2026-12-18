@@ -238,3 +238,43 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_warp_authority_starts_before_genesis_state_and_keeps_its_worker_key() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = development::document();
+    let key = sp_core::crypto::KeyTypeId(*b"drnd");
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let (mut config, command) = crate::node::configuration(
+            &document,
+            directory.path(),
+            &["--sync=warp", "--state-pruning=32"],
+            32,
+        );
+        config.role = sc_service::config::Role::Authority;
+        config.offchain_worker.enabled = true;
+        let (store, genesis) = crate::node::store(&config, &command, &document).unwrap();
+        let closed = store.closed();
+        let partial = service::new_partial(&config, store, genesis).unwrap();
+        assert!(partial.parts.client.info().finalized_state.is_none());
+        let keystore = partial.parts.keystore_container.keystore();
+        assert_eq!(keystore.sr25519_public_keys(key), keys);
+        let service::Started { task_manager, shutdown, .. } = service::start(
+            crate::rpc::rpc_listeners(&config),
+            config,
+            partial,
+            &service::Moment::now(),
+        )
+        .map_err(|failure| failure.error)
+        .unwrap();
+        if keys.is_empty() {
+            keys = keystore.sr25519_public_keys(key);
+            assert_eq!(keys.len(), 1);
+        } else {
+            assert_eq!(keystore.sr25519_public_keys(key), keys);
+        }
+        let _ = wait::completed("the authority stops", shutdown(task_manager)).await.unwrap();
+        shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
+    }
+}

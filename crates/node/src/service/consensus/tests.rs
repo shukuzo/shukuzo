@@ -215,14 +215,25 @@ async fn voter_stop_drops_the_future_before_acknowledging() {
         core::future::pending::<()>().await;
     };
     let (syncing, mut stopping) = tokio::sync::watch::channel(());
+    let handoff = crate::prepared::Handoff::default();
+    let proposal = handoff.lock().await;
+    let (mut stopped_trigger, running) = tokio::sync::oneshot::channel::<()>();
+    let trigger = crate::service::authoring::Trigger {
+        run: async move { running.await.unwrap() }.boxed(),
+        handoff: Arc::clone(&handoff),
+    };
     let stop = crate::service::consensus::spawn_voter(
         &manager.spawn_essential_handle(),
-        None,
+        Some(trigger),
         voter.boxed(),
         syncing,
     );
     wait::completed("the voter starts", started).await.unwrap();
     let mut stopped = stop(manager);
+    wait::completed("the trigger drops before the proposal drains", stopped_trigger.closed()).await;
+    assert!(!dropped.load(Ordering::SeqCst));
+    assert!(!stopping.has_changed().unwrap());
+    drop(proposal);
     wait::completed("sync stops after the voter", stopping.changed()).await.unwrap();
     assert!(dropped.load(Ordering::SeqCst));
     assert!(stopped.as_mut().now_or_never().is_none());

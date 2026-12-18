@@ -845,7 +845,7 @@ fn build_pool(
     Ok(transaction_pool)
 }
 
-/// Subtensor's `new_full` (`node/src/service.rs:330-697`) for a node that authors nothing:
+/// Subtensor's `new_full` (`node/src/service.rs:330-760`) with the Shukuzo store and import queue.
 /// `build_network` with GRANDPA's notification protocol, SDK block requests and a warp-sync
 /// provider over the chain input's hard forks; `spawn_tasks` with the SDK's JSON-RPC set,
 /// `rpc` replacing `state_queryStorage` and `state_queryStorageAt`, and
@@ -1296,7 +1296,7 @@ fn new_full(
             justification_generation_period: GRANDPA_JUSTIFICATION_PERIOD,
             name: Some(name),
             observer_enabled: false,
-            keystore: role.is_authority().then(|| Arc::clone(&keystore)),
+            keystore: if role.is_authority() { Some(Arc::clone(&keystore)) } else { None },
             local_role: role,
             telemetry: None,
             protocol_name,

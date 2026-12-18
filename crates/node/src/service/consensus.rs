@@ -221,10 +221,11 @@ pub const GRANDPA_VOTER: &str = "grandpa-voter";
 // polling its notification service when the network drops the senders.
 pub(crate) fn spawn_voter(
     essential: &dyn SpawnEssentialNamed,
-    mut trigger: Option<crate::service::authoring::Trigger>,
+    trigger: Option<crate::service::authoring::Trigger>,
     mut voter: BoxFuture<'static, ()>,
     syncing: tokio::sync::watch::Sender<()>,
 ) -> Shutdown {
+    let authoring = trigger.map(|active| active.spawn(essential));
     let (stop, mut stopping) = tokio::sync::oneshot::channel::<TaskManager>();
     let (ended, stopped) = tokio::sync::oneshot::channel();
     essential.spawn_essential_blocking(
@@ -241,16 +242,10 @@ pub(crate) fn spawn_voter(
                 biased;
                 manager = stopping_wait => Some(manager),
                 () = &mut voter => None,
-                () = async {
-                    match &mut trigger {
-                        Some(active) => (&mut active.run).await,
-                        None => core::future::pending().await,
-                    }
-                } => None,
             };
-            if let Some(active) = trigger {
-                drop(active.run);
-                drop(active.handoff.lock().await.take());
+            if let Some(active) = authoring {
+                active.send_replace(());
+                active.closed().await;
             }
             drop(voter);
             syncing.send_replace(());
