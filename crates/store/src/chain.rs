@@ -17,11 +17,12 @@ use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 use sp_core::{Bytes, H256};
 use sp_runtime::Digest;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::{StateVersion, Storage, StorageMap};
-use sp_trie::TrieConfiguration as _;
+use sp_state_machine::{Ext, OverlayedChanges, TrieBackendBuilder};
+use sp_storage::Storage;
 
 use crate::chain::extension::Extension;
 use crate::finality::{AuthoritySet, record};
+use crate::genesis::Rooted;
 use crate::runtime::Code;
 use crate::{ChainInput, StoreError};
 
@@ -340,41 +341,13 @@ fn code_substitutes(
     Ok(substitutes)
 }
 
-/// The genesis header of `storage`, whose top trie takes each child trie's root.
-fn genesis_header(storage: &mut Storage, code: &Code) -> (Header, crate::ethereum::Genesis) {
-    let state_version = code.version().state_version();
-    #[expect(
-        clippy::iter_over_hash_type,
-        reason = "each child's root is written under its own key, so the order does not matter"
-    )]
-    for child in storage.children_default.values() {
-        let key = child.child_info.prefixed_storage_key().into_inner();
-        if child.data.is_empty() {
-            let _ = storage.top.remove(&key);
-        } else {
-            let root = trie_root(&child.data, state_version);
-            let _ = storage.top.insert(key, Vec::from(root.as_bytes()));
-        }
-    }
-    let state_root = trie_root(&storage.top, state_version);
-    let ethereum = crate::ethereum::Genesis::read(storage);
-    (
-        Header {
-            number: 0,
-            parent_hash: H256::zero(),
-            state_root,
-            extrinsics_root: BlakeTwo256::trie_root(Vec::new(), state_version),
-            digest: Digest::default(),
-        },
-        ethereum,
-    )
-}
-
-/// The root of the trie that holds `pairs`, in `state_version`'s layout.
-pub(crate) fn trie_root(pairs: &StorageMap, state_version: StateVersion) -> H256 {
-    match state_version {
-        StateVersion::V0 => sp_trie::LayoutV0::<BlakeTwo256>::trie_root(pairs),
-        StateVersion::V1 => sp_trie::LayoutV1::<BlakeTwo256>::trie_root(pairs),
+fn genesis_header(storage: &Rooted) -> Header {
+    Header {
+        number: 0,
+        parent_hash: H256::zero(),
+        state_root: storage.root(),
+        extrinsics_root: BlakeTwo256::trie_root(Vec::new(), storage.version()),
+        digest: Digest::default(),
     }
 }
 
@@ -410,7 +383,7 @@ fn hard_fork_extension(
     checkpoint: Option<(AuthoritySetHardFork, H256)>,
     genesis_hash: &H256,
     code: &Code,
-    storage: &Storage,
+    storage: &Rooted,
     stored: Option<&Persisted>,
 ) -> Result<Extension, StoreError> {
     let undeclared = declared.is_none();
@@ -434,8 +407,11 @@ fn hard_fork_extension(
                     Some(3..) => "PqGrandpaConsensusApi_pq_grandpa_authorities",
                     _ => "GrandpaApi_grandpa_authorities",
                 };
-                crate::finality::decode_authorities(&code.call_over(
-                    storage.clone(),
+                let backend =
+                    TrieBackendBuilder::<_, BlakeTwo256>::new(storage, storage.root()).build();
+                let mut overlay = OverlayedChanges::default();
+                crate::finality::decode_authorities(&code.call_with(
+                    &mut Ext::new(&mut overlay, &backend, None),
                     &crate::runtime::OFFCHAIN,
                     method,
                     &[],
@@ -473,7 +449,13 @@ impl Request {
         blocks_per_file: Option<NonZeroU32>,
         stored: Option<&Persisted>,
     ) -> Result<(Self, Storage), StoreError> {
-        Self::try_from_input(input::Input::parse(document)?, executor, blocks_per_file, stored)
+        let (request, state) = Self::try_from_input(
+            input::Input::parse(document)?,
+            executor,
+            blocks_per_file,
+            stored,
+        )?;
+        Ok((request, state.into_storage()))
     }
 
     /// Types a streamed chain spec with the store's executor and persisted inputs.
@@ -482,7 +464,7 @@ impl Request {
         executor: &Executor,
         blocks_per_file: Option<NonZeroU32>,
         stored: Option<&Persisted>,
-    ) -> Result<(Self, Storage), StoreError> {
+    ) -> Result<(Self, Rooted), StoreError> {
         let (mut spec, mut storage, hash) = input.resolve(executor)?;
         let blocks_per_file = match blocks_per_file {
             Some(_) => blocks_per_file,
@@ -504,7 +486,14 @@ impl Request {
         };
         let code = Code::try_new(code_bytes, executor)?;
         let substitutes = code_substitutes(spec.code_substitutes, executor)?;
-        let (genesis, ethereum) = genesis_header(&mut storage, &code);
+        // The chain spec supplies child rows, which replace any root in its top map.
+        #[expect(clippy::iter_over_hash_type, reason = "each child names a distinct root")]
+        for child in storage.children_default.values() {
+            let _ = storage.top.remove(&child.child_info.prefixed_storage_key().into_inner());
+        }
+        let storage = Rooted::try_new(storage, code.version().state_version())?;
+        let ethereum = crate::ethereum::Genesis::read(storage.pairs());
+        let genesis = genesis_header(&storage);
         let genesis_hash = genesis.hash();
         let checkpoint_block = checkpoint.as_ref().map(|(checkpoint, _)| checkpoint.block);
         let warp_begin = match &checkpoint {

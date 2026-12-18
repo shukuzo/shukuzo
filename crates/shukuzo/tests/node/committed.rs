@@ -41,12 +41,12 @@ impl Built {
 }
 
 static CHAINS: std::sync::LazyLock<
-    BTreeMap<u32, (shukuzo_store::chain::Request, sp_storage::Storage)>,
+    BTreeMap<u32, (shukuzo_store::chain::Request, shukuzo_store::genesis::Rooted)>,
 > = std::sync::LazyLock::new(|| {
     [32, 64]
         .map(|blocks| {
-            let chain = shukuzo_store::chain::Request::try_new(
-                &slice::document(),
+            let chain = shukuzo_store::chain::Request::try_from_input(
+                shukuzo_store::chain::input::Input::parse(&slice::document()).unwrap(),
                 &shukuzo_test_support::runtime::executor(),
                 Some(core::num::NonZeroU32::new(blocks).unwrap()),
                 None,
@@ -59,7 +59,7 @@ static CHAINS: std::sync::LazyLock<
 
 pub(crate) fn chain(
     blocks_per_file: u32,
-) -> &'static (shukuzo_store::chain::Request, sp_storage::Storage) {
+) -> &'static (shukuzo_store::chain::Request, shukuzo_store::genesis::Rooted) {
     &CHAINS[&blocks_per_file]
 }
 

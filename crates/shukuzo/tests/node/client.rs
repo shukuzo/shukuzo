@@ -72,7 +72,7 @@ struct GeneratedHistory {
     fragments: Vec<shukuzo_store::finality::WarpSyncFragment>,
     document: Vec<u8>,
     chain: Arc<shukuzo_store::chain::Request>,
-    genesis_storage: sp_storage::Storage,
+    genesis_storage: shukuzo_store::genesis::Rooted,
 }
 
 impl GeneratedHistory {
@@ -189,8 +189,8 @@ fn generated_history_from(base: StateVersion, replay: &Replay) -> GeneratedHisto
         &forks,
     ))
     .unwrap();
-    let (chain, genesis_storage) = shukuzo_store::chain::Request::try_new(
-        &document,
+    let (chain, genesis_storage) = shukuzo_store::chain::Request::try_from_input(
+        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
         &runtime::executor(),
         Some(core::num::NonZeroU32::new(number + 2).unwrap()),
         None,
@@ -632,7 +632,7 @@ fn an_imported_state_cannot_execute_an_earlier_block() {
             }])
             .unwrap();
         let mut operation = store.begin_operation().unwrap();
-        let _ = operation.reset_storage(storage.clone(), StateVersion::V1).unwrap();
+        let _ = operation.reset_storage(storage.pairs().clone(), StateVersion::V1).unwrap();
         operation
             .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
@@ -702,8 +702,9 @@ async fn prepared_genesis_refuses_other_storage() {
     let document = spec::small(&[spec::small_genesis()]);
     let (config, command) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (store, genesis) = node::store(&config, &command, &document).unwrap();
-    let mut invalid = genesis.clone();
+    let mut invalid = genesis.pairs().clone();
     let _ = invalid.top.insert(well_known_keys::CODE.to_vec(), b"another genesis".to_vec());
+    let invalid = shukuzo_store::genesis::Rooted::try_new(invalid, genesis.version()).unwrap();
     let error = service::new_partial(&config, Arc::clone(&store), invalid)
         .err()
         .expect("different genesis storage is refused");

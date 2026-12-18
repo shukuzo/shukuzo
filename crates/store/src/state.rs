@@ -980,20 +980,7 @@ impl FlatStorage {
             let Some(trie) = head.children.get(child.storage_key()) else { return Ok(None) };
             return trie.node(hash, &position, &self.rows(Some(child)));
         }
-        if let Some(node) = head.main.node(hash, prefix, &self.rows(None))? {
-            return Ok(Some(node));
-        }
-        // reason: the SDK reads a child's nodes under its keyspace with no delimiter, so each
-        // child whose keyspace begins the prefix is a candidate; the hash selects the node.
-        for (key, trie) in head.children.iter() {
-            let info = ChildInfo::new_default(key);
-            if let Some(rest) = prefix.0.strip_prefix(info.keyspace())
-                && let Some(node) = trie.node(hash, &(rest, prefix.1), &self.rows(Some(&info)))?
-            {
-                return Ok(Some(node));
-            }
-        }
-        Ok(None)
+        head.node(self, hash, prefix)
     }
 
     /// The tries of this state, where the store keeps them: at the drained block and above.

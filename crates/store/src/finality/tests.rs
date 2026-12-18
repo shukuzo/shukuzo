@@ -1196,7 +1196,7 @@ fn backfill_restores_its_lowest_authenticated_row() {
         let _ = authorities.append(state).unwrap();
     }
     let target = states.last().unwrap();
-    let rows = state().into_iter().map(|(key, value)| {
+    let mut rows = state().into_iter().map(|(key, value)| {
         Ok(crate::Row {
             child: None,
             key,
@@ -1205,7 +1205,7 @@ fn backfill_restores_its_lowest_authenticated_row() {
     });
     let _ = store
         .import_state(
-            rows,
+            crate::store::StateRows::Stream(&mut rows),
             crate::store::StateImport {
                 finalized: target,
                 authorities,

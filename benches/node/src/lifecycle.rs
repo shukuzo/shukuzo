@@ -16,12 +16,12 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_node::cli::stop;
 use shukuzo_node::service;
 use shukuzo_store::chain::Request;
+use shukuzo_store::genesis::Rooted;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{Cause, End, Store};
 use shukuzo_test_support::{generated, history};
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::Pair as _;
-use sp_storage::Storage;
 use tokio::runtime::Runtime;
 
 use crate::network;
@@ -39,7 +39,7 @@ struct Prepared {
 struct Opened {
     prepared: Prepared,
     store: Arc<Store>,
-    storage: Storage,
+    storage: Rooted,
 }
 
 struct Running {
@@ -210,7 +210,7 @@ pub(crate) fn run() {
                     TaskManager::new(opened.prepared.runtime.handle().clone(), None).unwrap();
                 let executor = opened.store.chain().executor().clone();
                 let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
-                    opened.storage.clone(),
+                    opened.storage.pairs().clone(),
                     true,
                     Arc::clone(&opened.store),
                     executor.clone(),

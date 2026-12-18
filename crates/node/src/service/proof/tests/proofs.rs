@@ -186,7 +186,8 @@ fn warp_proofs_follow_a_staged_rotation() {
                 .any(|item| item.is_err())
         );
     }
-    let genesis_rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
+    let genesis_rows =
+        shukuzo_store::genesis::rows(storage.into_storage(), sp_storage::StateVersion::V1);
     let _guard = store.import_lock().write();
     let _ = store.bootstrap(genesis_rows.map(Ok), &third, None).unwrap();
     let kept = store.justifications(first.hash()).unwrap().unwrap();
@@ -452,7 +453,9 @@ fn warp_proof_packing_matches_sdk_at_its_size_limit() {
             let _import = store.import_lock().write();
             store.warp(&fragments).unwrap();
             let mut operation = store.begin_operation().unwrap();
-            let _ = operation.reset_storage(storage, sp_storage::StateVersion::V1).unwrap();
+            let _ = operation
+                .reset_storage(storage.into_storage(), sp_storage::StateVersion::V1)
+                .unwrap();
             operation
                 .set_block_data(last.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
                 .unwrap();

@@ -10,7 +10,7 @@ use futures::FutureExt as _;
 use sc_service::{Configuration, RpcHandlers, TaskManager};
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
-use sp_storage::Storage;
+use shukuzo_store::genesis::Rooted;
 use tokio::runtime::Handle;
 
 pub(crate) fn run<Test: Future<Output = ()>>(test: Test) {
@@ -87,7 +87,7 @@ pub(crate) fn store(
     config: &Configuration,
     command: &Command,
     document: &[u8],
-) -> Result<(Arc<Store>, Storage), Box<dyn core::error::Error + Send + Sync>> {
+) -> Result<(Arc<Store>, Rooted), Box<dyn core::error::Error + Send + Sync>> {
     let (chain, genesis) = service::chain(
         config,
         shukuzo_store::chain::input::Input::parse(document).unwrap(),

@@ -145,7 +145,7 @@ fn warped_changes(
         )
         .unwrap();
     let mut operation = store.begin_operation().unwrap();
-    let _ = operation.reset_storage(storage, sp_storage::StateVersion::V1).unwrap();
+    let _ = operation.reset_storage(storage.into_storage(), sp_storage::StateVersion::V1).unwrap();
     operation
         .set_block_data(headers[target].clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();

@@ -1833,7 +1833,9 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
         let _import = store.import_lock().write();
         let _ = store
             .import_state(
-                crate::genesis::rows(chain.storage(), StateVersion::V1).map(Ok),
+                crate::store::StateRows::Stream(
+                    &mut crate::genesis::rows(chain.storage(), StateVersion::V1).map(Ok),
+                ),
                 crate::store::StateImport {
                     finalized: &finalized,
                     authorities,

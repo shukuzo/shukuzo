@@ -448,7 +448,7 @@ fn a_streamed_raw_spec_can_cross_the_old_file_limit() {
     let (chain, actual) =
         Request::try_from_input(input, &shukuzo_test_support::runtime::executor(), None, None)
             .unwrap();
-    assert_eq!(actual.top, storage.top);
+    assert_eq!(actual.pairs().top, storage.top);
     assert_eq!(chain.genesis(), expected.genesis());
     assert_ne!(chain.hash(), expected.hash());
 }

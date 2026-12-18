@@ -21,7 +21,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
 use sc_client_api::HeaderBackend as _;
-use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
+use sc_client_api::backend::Backend as _;
 use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_consensus::{BasicQueue, ImportQueue as _, LongestChain};
 use sc_consensus_grandpa::{GrandpaParams, LinkHalf, SharedVoterState, VotingRulesBuilder};
@@ -50,12 +50,12 @@ use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use shukuzo_core::block::Block;
 use shukuzo_executor::Executor;
 use shukuzo_store::chain::{Chain, Persisted, Request};
+use shukuzo_store::genesis::Rooted;
 use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
 use sp_core::traits::{SpawnEssentialNamed, SpawnNamed};
-use sp_storage::Storage;
 use substrate_frame_rpc_system::{System, SystemApiServer};
 use substrate_prometheus_endpoint::PrometheusError;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
@@ -268,7 +268,7 @@ pub fn chain(
     cache_path: Option<&Path>,
     blocks_per_file: Option<NonZeroU32>,
     stored: Option<&Persisted>,
-) -> Result<(Request, Storage), shukuzo_store::StoreError> {
+) -> Result<(Request, Rooted), shukuzo_store::StoreError> {
     let _chain_guard = phase(config, "chain")?;
     Request::try_from_input(
         document,
@@ -629,7 +629,7 @@ pub fn existing_node_key(config: &NodeKeyConfig) -> Result<Option<NodeKeyConfig>
 
 struct Genesis {
     store: Arc<Store>,
-    storage: Storage,
+    storage: Rooted,
     commit: bool,
 }
 
@@ -639,13 +639,13 @@ impl BuildGenesisBlock<Block> for Genesis {
     fn build_genesis_block(self) -> sp_blockchain::Result<(Block, Self::BlockImportOperation)> {
         let chain = self.store.chain();
         let mut operation = self.store.begin_operation()?;
-        let root = operation.set_genesis_state(
-            self.storage,
-            self.commit,
-            chain.code().version().state_version(),
-        )?;
-        if root != chain.genesis().state_root {
+        if self.storage.version() != chain.code().version().state_version()
+            || self.storage.root() != chain.genesis().state_root
+        {
             return Err(sp_blockchain::Error::InvalidStateRoot);
+        }
+        if self.commit {
+            operation.install_state(self.storage);
         }
         Ok((Block { header: chain.genesis().clone(), extrinsics: Vec::new() }, operation))
     }
@@ -717,7 +717,7 @@ pub fn client_config(config: &Configuration, chain: &Chain) -> ClientConfig<Bloc
 pub fn new_partial(
     config: &Configuration,
     store: Arc<Store>,
-    genesis: Storage,
+    genesis: Rooted,
 ) -> Result<Service, sc_service::Error> {
     let _client_guard = phase(config, "client")?;
     {

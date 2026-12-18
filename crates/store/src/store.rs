@@ -2958,6 +2958,33 @@ struct Reopened {
     change_rows: ReadOnlyTable<crate::block::Key, Option<&'static [u8]>>,
 }
 
+/// Only a prepared state owns the tries for the rows it supplies.
+pub(crate) enum StateRows<'rows> {
+    Pairs(Box<crate::genesis::Rooted>),
+    Stream(&'rows mut dyn Iterator<Item = Result<Row, StoreError>>),
+}
+
+impl StateRows<'_> {
+    fn write(
+        self,
+        number: u32,
+        flat: &mut crate::state::flat::Tables<'_>,
+        live: &mut Table<'_, &'static [u8], u64>,
+    ) -> Result<crate::nodes::head::Head, StoreError> {
+        match self {
+            Self::Pairs(state) => {
+                let (rows, head) = state.into_rows();
+                import_rows(rows.map(Ok), number, flat, live)?;
+                Ok(head)
+            }
+            Self::Stream(rows) => {
+                import_rows(rows, number, flat, live)?;
+                crate::state::tries::imported(flat)
+            }
+        }
+    }
+}
+
 /// A state import: the block it finalizes, the finality that verified it, and what it writes
 /// beside the state.
 pub(crate) struct StateImport<'import, Enacted> {
@@ -3511,9 +3538,9 @@ impl Store {
             finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
         enacted.extend(change);
         let mut unread = None;
-        let rows = rows.map(|row| row.map_err(|error| unread_row(&mut unread, error)));
+        let mut rows = rows.map(|row| row.map_err(|error| unread_row(&mut unread, error)));
         let imported = self.import_state(
-            rows,
+            StateRows::Stream(&mut rows),
             StateImport {
                 finalized: &finalized,
                 authorities,
@@ -3536,12 +3563,9 @@ impl Store {
     /// supplied body and justification are kept. `kept`, the authenticated blocks below it its warp
     /// proof finalized, are kept with their justifications as backfill keeps them, and `enacted`, the
     /// set changes the store's verification of `finalized` enacted, are recorded.
-    pub(crate) fn import_state<
-        Rows: Iterator<Item = Result<Row, StoreError>>,
-        Enacted: IntoIterator<Item = (u64, u32)>,
-    >(
+    pub(crate) fn import_state<Enacted: IntoIterator<Item = (u64, u32)>>(
         &self,
-        rows: Rows,
+        rows: StateRows<'_>,
         import: StateImport<'_, Enacted>,
     ) -> Result<Proven, StoreError> {
         let finalized = import.finalized;
@@ -4660,14 +4684,11 @@ impl Store {
         )
     }
 
-    fn write_imported<
-        Rows: Iterator<Item = Result<Row, StoreError>>,
-        Enacted: IntoIterator<Item = (u64, u32)>,
-    >(
+    fn write_imported<Enacted: IntoIterator<Item = (u64, u32)>>(
         &self,
         write: &WriteTransaction,
         update: &mut crate::unfinalized::TreeUpdate,
-        rows: Rows,
+        rows: StateRows<'_>,
         imported: StateImport<'_, Enacted>,
         next: &mut Published,
         body: Option<&(StateVersion, &[u8])>,
@@ -5368,11 +5389,11 @@ impl Store {
         Ok(())
     }
 
-    fn write_state<Rows: Iterator<Item = Result<Row, StoreError>>>(
+    fn write_state(
         &self,
         write: &WriteTransaction,
         tables: StateTables<'_, '_>,
-        rows: Rows,
+        rows: StateRows<'_>,
         finalized: &Finalized,
         floor: Option<u32>,
         body: Option<&[u8]>,
@@ -5389,9 +5410,9 @@ impl Store {
         let result = {
             let mut flat = crate::state::flat::Tables::open(&stated)?;
             let mut live = stated.open_table(counts::LIVE)?;
-            import_rows(rows, finalized.header().number, &mut flat, &mut live)?;
-            let (head, merkle) = crate::state::tries::imported(&flat)?;
             let header = finalized.header();
+            let head = rows.write(header.number, &mut flat, &mut live)?;
+            let merkle = crate::state::tries::merkle(&flat, &head)?;
             let _ = stated
                 .open_table(view::APPLIED)?
                 .insert((), (header.number, finalized.hash().0))?;

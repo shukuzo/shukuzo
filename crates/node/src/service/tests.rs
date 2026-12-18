@@ -361,9 +361,10 @@ pub(crate) fn justify(
 /// genesis storage.
 pub(crate) fn open(
     directory: &std::path::Path,
-) -> (Arc<shukuzo_store::Store>, sp_storage::Storage) {
-    let (chain, storage) = shukuzo_store::chain::Request::try_new(
-        &generated::document(&[(generated::genesis().hash(), 0)]),
+) -> (Arc<shukuzo_store::Store>, shukuzo_store::genesis::Rooted) {
+    let document = generated::document(&[(generated::genesis().hash(), 0)]);
+    let (chain, storage) = shukuzo_store::chain::Request::try_from_input(
+        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
         None,

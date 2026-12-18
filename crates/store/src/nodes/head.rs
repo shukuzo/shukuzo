@@ -280,6 +280,31 @@ pub(crate) struct Head {
     pub children: Arc<std::collections::BTreeMap<Vec<u8>, Trie>>,
 }
 
+impl Head {
+    /// SDK node lookups carry a prefix but no separate child identifier.
+    pub(crate) fn node<S: Source>(
+        &self,
+        source: &S,
+        hash: &H256,
+        prefix: &Prefix<'_>,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(node) = self.main.node(hash, prefix, &source.rows(None))? {
+            return Ok(Some(node));
+        }
+        // reason: the SDK reads a child's nodes under its keyspace with no delimiter, so each
+        // child whose keyspace begins the prefix is a candidate; the hash selects the node.
+        for (key, trie) in self.children.iter() {
+            let info = ChildInfo::new_default(key);
+            if let Some(rest) = prefix.0.strip_prefix(info.keyspace())
+                && let Some(node) = trie.node(hash, &(rest, prefix.1), &source.rows(Some(&info)))?
+            {
+                return Ok(Some(node));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// A branch node: its partial key in nibbles, its value, its reference at its place in the trie,
 /// and its children in nibble order, each leaf by its reference and each branch by its node.
 pub(crate) struct Branch {

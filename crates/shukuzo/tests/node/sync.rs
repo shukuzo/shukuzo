@@ -49,6 +49,7 @@ use shukuzo_node::service::{self, Client, Service};
 use shukuzo_store::Store;
 use shukuzo_store::file::Kind;
 use shukuzo_store::finality::WarpSyncFragment;
+use shukuzo_store::genesis::Rooted;
 use shukuzo_test_support::{generated, history, justification, levels};
 use shukuzo_test_utils::wait;
 use sp_blockchain::{Backend as _, Info};
@@ -61,7 +62,7 @@ use sp_keystore::Keystore as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{DigestItem, Justifications};
 use sp_state_machine::Backend as _;
-use sp_storage::{StateVersion, Storage, well_known_keys};
+use sp_storage::{StateVersion, well_known_keys};
 use substrate_prometheus_endpoint::Registry;
 
 use crate::node::{self, Running};
@@ -2344,7 +2345,7 @@ pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
 
 /// A Shukuzo node's configuration and service over `directory` for the chain `input`, warp-syncing,
 /// with the chain's genesis storage and the registry its metrics are gathered in.
-fn metered(input: &[u8], directory: &Path) -> (Configuration, Service, Storage, Registry) {
+fn metered(input: &[u8], directory: &Path) -> (Configuration, Service, Rooted, Registry) {
     let (mut config, command) = node::configuration(input, directory, &["--sync=warp"], 32);
     let metrics = Registry::new();
     config.prometheus_config = Some(PrometheusConfig {
@@ -3625,7 +3626,8 @@ fn binary_keeps_commits_at_stop_signals() {
 
 /// Warp-syncs the empty `service` through its queue to the last of `fragments` with `storage`,
 /// the generated chain's genesis storage.
-async fn warp_through_queue(service: &mut Service, storage: Storage, fragments: &[(Header, u64)]) {
+async fn warp_through_queue(service: &mut Service, storage: Rooted, fragments: &[(Header, u64)]) {
+    let storage = storage.into_storage();
     assert!(storage.children_default.is_empty());
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let fragments: Vec<_> = fragments
@@ -3980,6 +3982,7 @@ async fn native_babe_ancestors_import_without_babe_built() {
         }])
         .unwrap();
     let mut operation = store.begin_operation().unwrap();
+    let storage = storage.into_storage();
     let version = [StateVersion::V0, StateVersion::V1]
         .into_iter()
         .find(|version| {
@@ -4089,7 +4092,7 @@ async fn every_operation_is_measured() {
         registry: registry.clone(),
     });
     let (store, storage) = node::store(&config, &command, &input).unwrap();
-    let code = storage.top.get(well_known_keys::CODE).cloned();
+    let code = storage.pairs().top.get(well_known_keys::CODE).cloned();
     let mut service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
     warp_through_queue(&mut service, storage, &[(target.clone(), 0)]).await;
     let _ = shukuzo_store::testing::record_ancestry(
@@ -4335,6 +4338,7 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
     let (config, command) = node::configuration(&input, directory.path(), &["--sync=warp"], 32);
     let (store, storage) = node::store(&config, &command, &input).unwrap();
     let service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
+    let storage = storage.into_storage();
     let ours = Arc::clone(&service.parts.client);
     let sdk_backend = Arc::new(sc_client_db::Backend::<Block>::new_test(256, 0));
     let executor = shukuzo_test_support::runtime::executor();

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
@@ -21,7 +21,7 @@ use sp_state_machine::{
 use sp_storage::{StateVersion, Storage};
 
 use crate::finality::AuthoritySet;
-use crate::store::{Committed, Finalizing, Lease, Recorder};
+use crate::store::{Committed, Finalizing, Lease, Recorder, StateRows};
 use crate::unfinalized::{Finality, FinalityDisposition, Imported, Materialized, Tree, TreeUpdate};
 use crate::{BlockTrie, Store, StoreError, Unfinalized, limits};
 
@@ -61,7 +61,7 @@ impl core::fmt::Debug for BlockImportOperation {
 /// The state an operation resets to: the SDK's pairs under their version, or a sync target's state
 /// bound to its authenticated block.
 enum Reset {
-    Pairs { state: Box<Storage>, version: StateVersion },
+    Pairs(Box<crate::genesis::Rooted>),
     Target(crate::prepare::Target),
 }
 
@@ -253,38 +253,9 @@ impl Drop for FinalizedReimport<'_> {
 }
 
 impl BlockImportOperation {
-    /// The root of `storage` under `version`, as `sc-client-db`'s `apply_new_state` computes it,
-    /// once its top rows hold each child trie's root. A top row that names a child trie may hold
-    /// only that root.
-    fn root(storage: &mut Storage, version: StateVersion) -> Result<H256, StoreError> {
-        let mut children = BTreeMap::new();
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "the children are collected into a BTreeMap"
-        )]
-        for child in storage.children_default.values() {
-            if !child.data.is_empty() {
-                let key = child.child_info.prefixed_storage_key().into_inner();
-                let root = crate::chain::trie_root(&child.data, version);
-                let _ = children.insert(key, Vec::from(root.as_bytes()));
-            }
-        }
-        if storage.top.iter().any(|(key, value)| {
-            sp_storage::well_known_keys::is_child_storage_key(key)
-                && children.get(key) != Some(value)
-        }) {
-            return Err(StoreError::from(sp_blockchain::Error::InvalidState));
-        }
-        storage.top.extend(children);
-        Ok(crate::chain::trie_root(&storage.top, version))
-    }
-
-    /// The root of `storage` under `version`; the state is kept for the commit, which takes its
-    /// rows once.
-    fn storage(&mut self, mut storage: Storage, version: StateVersion) -> Result<H256, StoreError> {
-        let root = Self::root(&mut storage, version)?;
-        self.storage = Some(Reset::Pairs { state: Box::new(storage), version });
-        Ok(root)
+    /// Keeps the prepared pairs and their tries together until commit.
+    pub fn install_state(&mut self, state: crate::genesis::Rooted) {
+        self.storage = Some(Reset::Pairs(Box::new(state)));
     }
 
     /// The handed target's root, when the SDK client resets to exactly that state's `:code`,
@@ -374,15 +345,15 @@ impl backend::BlockImportOperation<Block> for BlockImportOperation {
     // plainstyle-allow(accessor-prefix): the SDK's `BlockImportOperation` trait fixes this method name.
     fn set_genesis_state(
         &mut self,
-        mut storage: Storage,
+        storage: Storage,
         commit: bool,
         state_version: StateVersion,
     ) -> sp_blockchain::Result<H256> {
-        let root = if commit {
-            self.storage(storage, state_version)?
-        } else {
-            Self::root(&mut storage, state_version)?
-        };
+        let state = crate::genesis::Rooted::try_new(storage, state_version)?;
+        let root = state.root();
+        if commit {
+            self.install_state(state);
+        }
         Ok(root)
     }
 
@@ -393,7 +364,7 @@ impl backend::BlockImportOperation<Block> for BlockImportOperation {
     ) -> sp_blockchain::Result<H256> {
         let root = match self.received.take() {
             Some((hash, target)) => self.received(&hash, target, &storage)?,
-            None => self.storage(storage, state_version)?,
+            None => self.set_genesis_state(storage, true, state_version)?,
         };
         Ok(root)
     }
@@ -892,8 +863,7 @@ impl Store {
         &self,
         header: &Header,
         justification: Option<&[u8]>,
-        state: Storage,
-        version: StateVersion,
+        state: Box<crate::genesis::Rooted>,
         aux: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
     ) -> Result<(), StoreError> {
         let mut authorities = self.authority_set();
@@ -903,7 +873,7 @@ impl Store {
         })?;
         let Some(target) = target else { return Err(StoreError::InvalidHardForks) };
         let _ = self.import_state(
-            crate::genesis::rows(state, version).map(Ok),
+            StateRows::Pairs(state),
             crate::store::StateImport {
                 finalized: &target,
                 authorities,
@@ -1533,15 +1503,15 @@ impl Store {
             Some(Reset::Target(_)) => {
                 return Err(StoreError::UnexpectedState);
             }
-            Some(Reset::Pairs { state, version }) if self.chain().first_hard_fork().1 == 0 => {
-                self.bootstrap_genesis(header, justification, *state, version, aux)?;
+            Some(Reset::Pairs(state)) if self.chain().first_hard_fork().1 == 0 => {
+                self.bootstrap_genesis(header, justification, state, aux)?;
             }
             // reason: finality is trusted from the first hard fork, so a store whose first hard
             // fork is later bootstraps there and until then holds the chain's genesis in memory,
             // finalized without state and with no committed head change to publish. The SDK
             // client writes genesis again without storage at each start while no state is
             // committed.
-            Some(Reset::Pairs { state: _, version: _ }) | None => {
+            Some(Reset::Pairs(_)) | None => {
                 self.tree.write().hold_genesis(hash, header);
             }
         }
@@ -1583,13 +1553,13 @@ impl Store {
             return Err(StoreError::AuthoritySetMismatch { block: header.number });
         }
         let completed;
-        let rows: Box<dyn Iterator<Item = Result<crate::Row, StoreError>>> = match reset {
-            Reset::Pairs { state, version } => {
-                Box::new(crate::genesis::rows(*state, version).map(Ok))
-            }
+        let mut received_rows;
+        let rows = match reset {
+            Reset::Pairs(state) => StateRows::Pairs(state),
             Reset::Target(crate::prepare::Target::Received(received)) => {
                 completed = received;
-                Box::new(completed.rows()?)
+                received_rows = completed.rows()?;
+                StateRows::Stream(&mut received_rows)
             }
             // reason: the cursor committed every block below its top, which this import commits
             // finalized by the verified target, with GRANDPA's and BABE's records, under the set
@@ -2207,7 +2177,7 @@ pub(crate) mod tests {
     // claim(imports): the file's own import of this module does not carry the name, which only the tests use.
     use sp_storage::{ChildInfo, well_known_keys};
     // claim(imports): the file's own import of this module does not carry the name, which only the tests use.
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
     /// A `Signed` chain whose blocks after genesis each finalize one write of `b"k"`.

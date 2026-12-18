@@ -68,10 +68,11 @@ fn state_import_refuses_conflicting_child_roots_without_replacing_storage() {
 
 /// The accepted storage reset `operation` keeps, and its state version.
 fn pending(operation: &BlockImportOperation) -> (StorageMap, ChildrenMap, StateVersion) {
-    let Some(Reset::Pairs { state: storage, version }) = &operation.storage else {
+    let Some(Reset::Pairs(state)) = &operation.storage else {
         panic!("the operation keeps its accepted storage reset")
     };
-    (storage.top.clone(), storage.children_default.clone(), *version)
+    let storage = state.pairs();
+    (storage.top.clone(), storage.children_default.clone(), state.version())
 }
 
 #[test]

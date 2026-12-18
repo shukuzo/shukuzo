@@ -8,6 +8,7 @@ use sc_client_api::backend::BlockImportOperation as _;
 use sc_client_api::{HeaderBackend as _, ProofProvider as _};
 use sc_service::BuildGenesisBlock as _;
 use shukuzo_core::block::Block;
+use shukuzo_node::cli::Chain;
 use shukuzo_node::service;
 use shukuzo_store::BlockImportOperation;
 use shukuzo_test_support::{generated, history};
@@ -130,6 +131,7 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
             assert_eq!(chain.genesis().state_root, sdk.header.state_root);
             assert_eq!(chain.genesis_hash(), sdk.header.hash());
             assert_eq!(chain.genesis(), &sdk.header);
+            let storage = storage.pairs();
             assert_eq!(storage.top.contains_key(&root_key), populated);
             assert_eq!(storage.children_default[child.storage_key()].data.is_empty(), !populated,);
         }
@@ -138,6 +140,25 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
 
 fn storage_key(pallet: &[u8], entry: &[u8]) -> Vec<u8> {
     [sp_crypto_hashing::twox_128(pallet), sp_crypto_hashing::twox_128(entry)].concat()
+}
+
+#[test]
+fn local_presets_match_sdk_genesis() {
+    let executor = shukuzo_test_support::runtime::executor();
+    for preset in [Chain::Dev, Chain::Local] {
+        let (chain, state) = shukuzo_store::chain::Request::try_from_input(
+            preset.document(None).unwrap(),
+            &executor,
+            None,
+            None,
+        )
+        .unwrap();
+        let version = chain.code().version().state_version();
+        let sdk = InMemoryBackend::<BlakeTwo256>::from((state.into_storage(), version));
+        let block = sc_chain_spec::construct_genesis_block::<Block>(*sdk.root(), version);
+        assert_eq!(chain.genesis().state_root, *sdk.root());
+        assert_eq!(chain.genesis_hash(), block.header.hash());
+    }
 }
 
 #[test]

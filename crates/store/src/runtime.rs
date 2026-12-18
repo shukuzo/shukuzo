@@ -1130,18 +1130,6 @@ impl Code {
         self.unserialized_call(call)
     }
 
-    /// `method` of this code executed over `storage`, such as a chain spec's genesis storage, on
-    /// `instance`.
-    pub(crate) fn call_over(
-        &self,
-        storage: sp_storage::Storage,
-        instance: &Instance,
-        method: &str,
-        input: &[u8],
-    ) -> Result<Vec<u8>, StoreError> {
-        self.call_with(&mut BasicExternalities::new(storage), instance, method, input)
-    }
-
     /// Executes an export against the already built state, including a genesis trie.
     pub(crate) fn call_with(
         &self,
@@ -1546,7 +1534,7 @@ impl Code {
     }
 
     fn call(&self, instance: &Instance, method: &str, input: &[u8]) -> Result<Vec<u8>, StoreError> {
-        self.call_over(sp_storage::Storage::default(), instance, method, input)
+        self.call_with(&mut BasicExternalities::new_empty(), instance, method, input)
     }
 }
 

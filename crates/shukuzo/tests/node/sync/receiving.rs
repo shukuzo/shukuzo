@@ -600,7 +600,7 @@ fn only_a_complete_archive_provides_history() {
         let justification = justification::justification(warped, &[key], 1, 0);
         store.warp(&[WarpSyncFragment { header: warped.clone(), justification }]).unwrap();
         let mut operation = store.begin_operation().unwrap();
-        let _ = operation.reset_storage(storage.clone(), StateVersion::V1).unwrap();
+        let _ = operation.reset_storage(storage.pairs().clone(), StateVersion::V1).unwrap();
         operation
             .set_block_data(warped.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();

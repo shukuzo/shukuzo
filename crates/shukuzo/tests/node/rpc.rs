@@ -110,7 +110,7 @@ fn configured_store(
     config: sc_service::Configuration,
     run: &cli::Run,
     store: Arc<Store>,
-    genesis: sp_storage::Storage,
+    genesis: shukuzo_store::genesis::Rooted,
     started: &service::Moment,
 ) -> Node {
     let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
@@ -2738,7 +2738,10 @@ fn install_warp_target(path: &Path, flags: &[&str], head: &Header) -> Arc<Store>
     };
     store.warp(&[fragment]).unwrap();
     let mut operation = store.begin_operation().unwrap();
-    assert_eq!(operation.reset_storage(storage, StateVersion::V1).unwrap(), head.state_root);
+    assert_eq!(
+        operation.reset_storage(storage.into_storage(), StateVersion::V1).unwrap(),
+        head.state_root
+    );
     operation
         .set_block_data(head.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
@@ -2880,7 +2883,10 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
             }])
             .unwrap();
         let mut operation = store.begin_operation().unwrap();
-        assert_eq!(operation.reset_storage(storage, StateVersion::V1).unwrap(), head.state_root);
+        assert_eq!(
+            operation.reset_storage(storage.into_storage(), StateVersion::V1).unwrap(),
+            head.state_root
+        );
         operation
             .set_block_data(head.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();

@@ -41,7 +41,7 @@ pub(crate) struct Serving {
     pub bodies: Vec<Vec<OpaqueExtrinsic>>,
     pub proofs: Vec<Vec<u8>>,
     pub document: Vec<u8>,
-    pub storage: Storage,
+    pub storage: shukuzo_store::genesis::Rooted,
     pub directory: Scratch,
 }
 
@@ -202,8 +202,8 @@ fn build(
     }
     let document = serde_json::to_vec(&document).unwrap();
     let executor = runtime::executor();
-    let (chain, storage) = Request::try_new(
-        &document,
+    let (chain, storage) = Request::try_from_input(
+        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
         &executor,
         Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
         None,
@@ -309,7 +309,7 @@ fn build(
         let mut operation = memory.begin_operation().unwrap();
         if header.number == 0 {
             // reason: the SDK memory reset derives child roots and requires prefixed child-map keys.
-            let mut genesis = storage.clone();
+            let mut genesis = storage.pairs().clone();
             genesis.top.retain(|key, _| !sp_storage::well_known_keys::is_child_storage_key(key));
             genesis.children_default = genesis
                 .children_default
@@ -366,8 +366,8 @@ fn build(
     assert!(store.body(headers[(FIRST - 1) as usize].hash()).unwrap().is_none());
     assert!(store.body(headers[FIRST as usize].hash()).unwrap().is_some());
     Serving {
-        client: client(Arc::clone(&store), storage.clone()),
-        memory: client(memory, storage.clone()),
+        client: client(Arc::clone(&store), storage.pairs().clone()),
+        memory: client(memory, storage.pairs().clone()),
         store,
         headers,
         bodies,

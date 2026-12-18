@@ -220,17 +220,20 @@ pub(crate) fn dense(read: &redb::ReadTransaction) -> Result<Head, StoreError> {
     )
 }
 
-/// The tries of the state an import wrote to `flat` in this transaction, each child root its
-/// main rows name checked, and the main trie's Merkle values.
-pub(crate) fn imported(flat: &flat::Tables<'_>) -> Result<(Head, MerkleValues), StoreError> {
+/// The tries of rows streamed into the state database by an import.
+pub(crate) fn imported(flat: &flat::Tables<'_>) -> Result<Head, StoreError> {
     let (main, children) = (&flat.main, &flat.children);
-    let head = build(
+    build(
         main.head.iter()?.map(|found| main_row(&main.values, found)),
         children.head.iter()?.map(|found| child_row(&children.values, found)),
-    )?;
-    check_child_roots(&head, main)?;
-    let merkle = head.main.merkle(&MainRows { head: &main.head, values: &main.values })?;
-    Ok((head, merkle))
+    )
+}
+
+/// Checks each child root and reads the main trie's Merkle values from the imported rows.
+pub(crate) fn merkle(flat: &flat::Tables<'_>, head: &Head) -> Result<MerkleValues, StoreError> {
+    let main = &flat.main;
+    check_child_roots(head, main)?;
+    head.main.merkle(&MainRows { head: &main.head, values: &main.values })
 }
 
 /// Refuses a head whose main state names a child root its child rows do not hash to, or that
@@ -413,7 +416,8 @@ mod tests {
             let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
             let transaction = database.begin_write().unwrap();
             let mut flat = flat::Tables::open(&transaction).unwrap();
-            let (_, empty) = crate::state::tries::imported(&flat).unwrap();
+            let head = crate::state::tries::imported(&flat).unwrap();
+            let empty = crate::state::tries::merkle(&flat, &head).unwrap();
             assert_eq!(empty.elements(), []);
             assert_eq!(empty.root(), merkle::EMPTY_TRIE_ROOT);
             let (state, children) = (&mut flat.main, &mut flat.children);
@@ -492,7 +496,8 @@ mod tests {
             rows.sort_unstable_by(|left, right| left.key.cmp(&right.key));
             assert_eq!(state.head.len().unwrap(), rows.len() as u64);
             let (memory, nodes) = crate::state::tests::merkle(state).unwrap();
-            let (head, actual) = crate::state::tries::imported(&flat).unwrap();
+            let head = crate::state::tries::imported(&flat).unwrap();
+            let actual = crate::state::tries::merkle(&flat, &head).unwrap();
             assert_eq!(memory.encode(), actual.encode());
             let mut reference = MemoryDB::<BlakeTwo256>::default();
             let root = merkle::testing::rebuild(&mut reference, &rows).unwrap();

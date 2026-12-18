@@ -271,6 +271,8 @@ async fn development_roles_install_only_announced_keys_even_with_a_password() {
         None,
     )
     .unwrap();
+    assert_eq!(chain.genesis_hash(), genesis.hash());
+    assert_eq!(storage.root(), genesis.state_root);
     let store = shukuzo_store::testing::open(
         &directory.path().join("store"),
         chain,
