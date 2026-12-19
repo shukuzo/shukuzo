@@ -154,7 +154,7 @@ fn only_the_sdk_account_takes_ss58_text() {
     }
     assert!(matches!(
         declared::array(&text, foreign_domain.field(), InputShape::Ordinary),
-        Err(DataFusionError::Plan(message)) if message == "argument cannot convert Utf8 to BinaryView"
+        Err(DataFusionError::Plan(message)) if message == "argument cannot convert Utf8 to Binary"
     ));
 }
 

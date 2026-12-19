@@ -7,7 +7,7 @@ use core::ops::ControlFlow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{Array as _, ArrayRef, AsArray as _, StringViewArray, StructArray};
+use arrow::array::{Array as _, ArrayRef, AsArray as _, StringArray, StructArray};
 use arrow::datatypes::DataType;
 use frame_decode::storage::{StorageEntryInfo, StorageTypeInfo};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14, v15, v16};
@@ -35,9 +35,9 @@ pub fn members(value: &ArrayRef, row: usize) -> (String, String, Vec<u8>) {
     let value = value.as_struct();
     let member = |name| value.column_by_name(name).unwrap();
     (
-        member("pallet").as_string_view().value(row).to_owned(),
-        member("name").as_string_view().value(row).to_owned(),
-        member("encoded").as_binary_view().value(row).to_vec(),
+        member("pallet").as_string::<i32>().value(row).to_owned(),
+        member("name").as_string::<i32>().value(row).to_owned(),
+        member("encoded").as_binary::<i32>().value(row).to_vec(),
     )
 }
 
@@ -82,9 +82,9 @@ fn v14_calls_are_their_pallet_name_and_bytes() {
             let encoded: Vec<_> = extrinsics.iter().map(|bytes| Some(&bytes[..])).collect();
             let rows = body.decode(&encoded, &mut Charge::default()).unwrap();
             let calls = rows.as_struct().column_by_name("call").unwrap().as_struct();
-            let pallets = calls.column_by_name("pallet").unwrap().as_string_view();
-            let names = calls.column_by_name("name").unwrap().as_string_view();
-            let call_bytes = calls.column_by_name("encoded").unwrap().as_binary_view();
+            let pallets = calls.column_by_name("pallet").unwrap().as_string::<i32>();
+            let names = calls.column_by_name("name").unwrap().as_string::<i32>();
+            let call_bytes = calls.column_by_name("encoded").unwrap().as_binary::<i32>();
             for (index, bytes) in extrinsics.iter().enumerate() {
                 let at = format!("spec {spec} block {number} extrinsic {index}");
                 let decoded = frame_decode::extrinsics::decode_extrinsic(
@@ -319,25 +319,11 @@ fn nested_calls_are_their_pallet_name_and_bytes() {
         .finish(&mut charge)
         .unwrap();
     let twice = twice.value().as_list::<i32>().values();
-    for (member, names) in [
-        ("pallet", calls.iter().map(|(pallet, _, _)| pallet).collect::<Vec<_>>()),
-        ("name", calls.iter().map(|(_, name, _)| name).collect()),
-    ] {
-        let held = |values: &ArrayRef| -> usize {
-            values
-                .as_struct()
-                .column_by_name(member)
-                .unwrap()
-                .as_string_view()
-                .data_buffers()
-                .iter()
-                .map(arrow::buffer::Buffer::len)
-                .sum()
+    for member in ["pallet", "name"] {
+        let held = |values: &ArrayRef| {
+            values.as_struct().column_by_name(member).unwrap().as_string::<i32>().value_data().len()
         };
-        let long: Vec<_> = names.into_iter().filter(|name| name.len() > 12).collect();
-        let distinct: std::collections::BTreeSet<_> = long.iter().collect();
-        assert!(long.len() > distinct.len(), "{member}: a long name repeats");
-        assert_eq!(held(batch), held(twice), "{member}: shared name buffers do not grow with rows");
+        assert_eq!(held(twice), 2 * held(batch));
     }
     for (row, (pallet, name, call)) in calls.into_iter().enumerate() {
         assert_eq!(members(items, row), (pallet, name, call));
@@ -364,9 +350,9 @@ fn encoding_refuses_what_an_outer_value_does_not_state() {
     let value = value.value();
     assert_eq!(call_declared.encode(value.as_ref(), 0).unwrap(), Some(call.clone()));
     let unnamed = replace(
-        &replace(value, "pallet", Arc::new(StringViewArray::from(vec![None::<&str>]))),
+        &replace(value, "pallet", Arc::new(StringArray::from(vec![None::<&str>]))),
         "name",
-        Arc::new(StringViewArray::from(vec![None::<&str>])),
+        Arc::new(StringArray::from(vec![None::<&str>])),
     );
     assert_eq!(call_declared.encode(unnamed.as_ref(), 0).unwrap(), Some(call));
 
@@ -542,10 +528,11 @@ fn opaque(
     assert_eq!(cursor, [0_u8; 0]);
     let value = value.value().as_struct();
     let text = |name| {
-        let text = value.column_by_name(name).unwrap().as_string_view();
+        let text = value.column_by_name(name).unwrap().as_string::<i32>();
         if text.is_valid(0) { Some(text.value(0).to_owned()) } else { None }
     };
-    let encoded_bytes = value.column_by_name("encoded").unwrap().as_binary_view().value(0).to_vec();
+    let encoded_bytes =
+        value.column_by_name("encoded").unwrap().as_binary::<i32>().value(0).to_vec();
     (text("pallet"), text("name"), encoded_bytes)
 }
 
@@ -617,7 +604,7 @@ fn a_recursive_type_inside_and_outside_a_call_decodes_alike() {
         whole.value().as_struct().column(1).to_data()
     );
     assert_eq!(
-        programmed.value().as_struct().column(0).as_binary_view().value(0),
+        programmed.value().as_struct().column(0).as_binary::<i32>().value(0),
         Tree::Branch(vec![Tree::Branch(vec![Tree::Leaf(3)]), Tree::Leaf(4)]).encode()
     );
 }
@@ -806,7 +793,7 @@ fn a_short_value_of_many_fixed_fields_is_refused_without_nesting_per_field() {
     assert_eq!(rest, [0_u8; 0]);
     let column = decoder.finish(&mut charge).unwrap();
     assert_eq!(
-        column.value().as_struct().column_by_name("encoded").unwrap().as_binary_view().value(0),
+        column.value().as_struct().column_by_name("encoded").unwrap().as_binary::<i32>().value(0),
         encoded
     );
 }
@@ -995,7 +982,7 @@ fn a_list_item_cuts_its_opaque_field_where_it_lies() {
         assert!(inputs.iter().all(|rest| rest.is_empty()));
         let items = column.value().as_list::<i32>().values().as_struct().clone();
         let opaque = items.column(if items.num_columns() == 4 { 2 } else { 0 }).as_struct();
-        let bytes = opaque.column_by_name("encoded").unwrap().as_binary_view();
+        let bytes = opaque.column_by_name("encoded").unwrap().as_binary::<i32>();
         let values: Vec<&[u8]> = bytes.iter().map(Option::unwrap).collect();
         assert_eq!(
             values,

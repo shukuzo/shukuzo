@@ -119,7 +119,7 @@ async fn preserve_captured_values() {
             hash(headers[..3].iter().map(|header| Some(header.parent_hash)).collect()),
             hash(headers[..3].iter().map(|header| Some(header.state_root)).collect()),
             hash(headers[..3].iter().map(|header| Some(header.extrinsics_root)).collect()),
-            Arc::new(arrow::array::BinaryViewArray::from_iter_values(
+            Arc::new(arrow::array::BinaryArray::from_iter_values(
                 headers[..3].iter().map(Encode::encode),
             )),
         ],

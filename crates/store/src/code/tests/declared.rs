@@ -935,13 +935,13 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
             let _ = outer.header(&[15, 0]).unwrap_err();
         } else {
             let [pallet, _] = outer.header(&[15, 0]).unwrap();
-            let names = shukuzo_core::decode::program::views::outer(
+            let names = shukuzo_core::decode::program::bytes::outer(
                 outer,
                 [pallet.unwrap()].into_iter(),
                 &mut Charge::default(),
             )
             .unwrap();
-            assert_eq!(arrow::array::AsArray::as_string_view(&names).value(0), "Added");
+            assert_eq!(arrow::array::AsArray::as_string::<i32>(&names).value(0), "Added");
         }
     }
     let mut earlier = budget.charge(0).unwrap();

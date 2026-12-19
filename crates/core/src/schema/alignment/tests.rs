@@ -2,8 +2,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, AsArray as _, FixedSizeBinaryArray, StringArray, StringViewArray, StructArray,
-    UInt8Array, UInt16Array, UInt32Array,
+    ArrayRef, AsArray as _, BinaryViewArray, FixedSizeBinaryArray, ListBuilder, StringArray,
+    StringViewArray, StringViewBuilder, StructArray, UInt8Array, UInt16Array, UInt32Array,
 };
 use arrow::datatypes::{DataType, Field};
 use parity_scale_codec::{Compact, Encode as _};
@@ -108,12 +108,9 @@ fn enum_indices_change_the_key_encoding_even_for_an_unaffected_arm() {
     assert_eq!(common.occurrence(0, &[1], &mut charge).unwrap().as_ref(), &[0]);
     let DataType::Struct(fields) = common.field().data_type() else { panic!("enum shape") };
     assert_eq!(fields.len(), 1);
-    assert_eq!(fields[0].data_type(), &DataType::Utf8View);
-    let literal = StructArray::new(
-        fields.clone(),
-        vec![Arc::new(StringViewArray::from(vec!["First"]))],
-        None,
-    );
+    assert_eq!(fields[0].data_type(), &DataType::Utf8);
+    let literal =
+        StructArray::new(fields.clone(), vec![Arc::new(StringArray::from(vec!["First"]))], None);
     assert_eq!(common.literal(&literal, 0, None, &mut charge).unwrap(), Some(vec![1]));
     let text = StringArray::from(vec!["First"]);
     assert_eq!(common.literal(&text, 0, None, &mut charge).unwrap(), Some(vec![1]));
@@ -350,9 +347,32 @@ fn a_literal_text_names_a_variant_that_carries_no_value() {
     );
     assert_eq!(declaration.native().native_literal(&names, 1, None, &mut charge).unwrap(), None);
     assert_eq!(declaration.native().native_literal(&names, 2, None, &mut charge).unwrap(), None);
+    let views = StringViewArray::from(&names);
+    assert_eq!(
+        declaration.native().native_literal(&views, 0, None, &mut charge).unwrap(),
+        Some(vec![2])
+    );
     let valued = declare::<Result<u8, bool>>(1, false);
     let ok = StringArray::from(vec!["Ok"]);
     assert_eq!(valued.native().native_literal(&ok, 0, None, &mut charge).unwrap(), None);
+}
+
+#[test]
+fn nested_views_encode_in_declaration_order() {
+    let declaration = declare::<(Vec<String>, Vec<u8>, [u8; 3])>(1, false);
+    let words = ["one", "a longer string"];
+    let mut list = ListBuilder::new(StringViewBuilder::new());
+    list.append_value(words.map(Some));
+    let bytes = b"a longer binary value".as_slice();
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("_2", Arc::new(BinaryViewArray::from(vec![b"abc".as_slice()]))),
+        ("_1", Arc::new(BinaryViewArray::from(vec![bytes]))),
+        ("_0", Arc::new(list.finish())),
+    ];
+    let value = StructArray::try_from(columns).unwrap();
+    let encoded =
+        declaration.native().native_literal(&value, 0, None, &mut Charge::default()).unwrap();
+    assert_eq!(encoded, Some((words.as_slice(), bytes, *b"abc").encode()));
 }
 
 #[test]
@@ -460,7 +480,7 @@ fn range_enum_admits_more_names_than_a_wire_tag_and_preserves_key_equality() {
             (decoder, _) = decoder.append(&wire, &mut charge).unwrap();
             let value = decoder.finish(&mut charge).unwrap();
             let named = value.value().as_struct();
-            let names = named.column_by_name("tag").unwrap().as_string_view();
+            let names = named.column_by_name("tag").unwrap().as_string::<i32>();
             assert_eq!(names.value(0), format!("{prefix}{tag}"));
             assert_eq!(value.value().data_type(), &DataType::Struct(fields.clone()));
             let key = aligned.occurrence(run, &wire, &mut charge).unwrap();
@@ -564,7 +584,7 @@ fn missing_option_member_encodes_from_bound_domain_literal() {
     let DataType::Struct(option_fields) = fields[0].data_type() else {
         panic!("missing option member uses flat option struct")
     };
-    let tag_col: ArrayRef = Arc::new(StringViewArray::from(vec![Some("Some"), Some("None"), None]));
+    let tag_col: ArrayRef = Arc::new(StringArray::from(vec![Some("Some"), Some("None"), None]));
     let some_col: ArrayRef = Arc::new(UInt32Array::from(vec![Some(7), None, None]));
     let option_col: ArrayRef = Arc::new(
         StructArray::try_new(

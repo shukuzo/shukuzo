@@ -387,9 +387,9 @@ async fn outer_names_follow_the_declared_tags() {
     {
         let sql = format!("SELECT pallet, name, encoded FROM {table} WHERE block = 4094");
         let rows = tests::rows(&mut session, &sql).await;
-        assert_eq!(rows.column(0).as_string_view().value(0), pallet);
-        assert_eq!(rows.column(1).as_string_view().value(0), name);
-        assert_eq!(rows.column(2).data_type(), &DataType::BinaryView);
+        assert_eq!(rows.column(0).as_string::<i32>().value(0), pallet);
+        assert_eq!(rows.column(1).as_string::<i32>().value(0), name);
+        assert_eq!(rows.column(2).data_type(), &DataType::Binary);
         assert!(!rows.schema().field(2).metadata().contains_key("scale_outer"));
     }
 }
@@ -758,7 +758,7 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
         [Some(2), Some(1), None, Some(0), Some(1)]
     );
     assert_eq!(
-        rows.column(1).as_string_view().iter().collect::<Vec<_>>(),
+        rows.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
         [
             "ExtrinsicFailed",
             "TransactionFeePaid",
@@ -769,7 +769,7 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
         .map(Some)
     );
     assert_eq!(
-        rows.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        rows.column(2).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("BadOrigin"), None, None, None, Some("Module")]
     );
     assert_eq!(
@@ -799,14 +799,14 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
         r#"SELECT value.dispatch_error.tag FROM events.System.ExtrinsicFailed
            WHERE block = 4094 AND value.dispatch_error."Module".index = 7 ORDER BY block, event LIMIT 1"#,
     ).await;
-    assert_eq!(limited.column(0).as_string_view().value(0), "Module");
+    assert_eq!(limited.column(0).as_string::<i32>().value(0), "Module");
     let absent = tests::rows(
         &mut session,
         r#"SELECT value.dispatch_error.tag FROM events.System.ExtrinsicFailed
            WHERE block = 4094 AND value.dispatch_error."Module".index IS NULL"#,
     )
     .await;
-    assert_eq!(absent.column(0).as_string_view().iter().collect::<Vec<_>>(), [Some("BadOrigin")]);
+    assert_eq!(absent.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("BadOrigin")]);
     for (sql, predicate, withheld) in [
         (
             "EXPLAIN SELECT event FROM events.System.ExtrinsicFailed
@@ -953,7 +953,7 @@ async fn repeated_events_keep_each_payload_and_missing_events_leave_bodies_intac
             rows.column(0).as_primitive::<UInt32Type>().iter().collect::<Vec<_>>(),
             [Some(0); 3]
         );
-        assert_eq!(rows.column(1).as_string_view().iter().collect::<Vec<_>>(), names.map(Some));
+        assert_eq!(rows.column(1).as_string::<i32>().iter().collect::<Vec<_>>(), names.map(Some));
         let paid = rows.column(2).as_struct();
         for (name, expected) in [("actual_fee", fees), ("tip", tips)] {
             let amounts = paid.column_by_name(name).unwrap().as_primitive::<Decimal256Type>();
@@ -973,7 +973,7 @@ async fn repeated_events_keep_each_payload_and_missing_events_leave_bodies_intac
     )
     .await;
     assert_eq!(events.column(0).as_primitive::<UInt32Type>().values(), &[0]);
-    assert_eq!(events.column(1).as_string_view().value(0), "ExtrinsicSuccess");
+    assert_eq!(events.column(1).as_string::<i32>().value(0), "ExtrinsicSuccess");
     let rows = tests::rows(
         &mut session,
         "SELECT extrinsic FROM extrinsics WHERE block = 4094 ORDER BY extrinsic",
@@ -1006,7 +1006,7 @@ async fn bodies_need_no_event_record() {
     .await;
     assert_eq!(rows.columns(), original.columns());
     assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0]);
-    assert_eq!(rows.column(2).as_string_view().value(0), "Empty");
+    assert_eq!(rows.column(2).as_string::<i32>().value(0), "Empty");
     refusal(&session,
         "SELECT e.ordinal FROM extrinsics AS e(height, instant, ordinal, pre, addr, sig, c, ext, signer, passed, fault, amount, gratuity) WHERE e.height = 4094",
         &["8 columns", "13 names"]
@@ -1133,7 +1133,7 @@ async fn a_fee_event_exposes_only_its_declared_amount() {
          FROM events e LEFT JOIN events.TransactionPayment.TransactionFeePaid p USING (block, event) WHERE e.block = 4094 ORDER BY e.event",
     ).await;
     assert_eq!(
-        rows.column(0).as_string_view().iter().collect::<Vec<_>>(),
+        rows.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("ExtrinsicSuccess"), Some("TransactionFeePaid")]
     );
     assert_eq!(
@@ -1517,7 +1517,7 @@ async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
         [1, 1, 0, 0].map(Some)
     );
     assert_eq!(
-        events.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        events.column(2).as_string::<i32>().iter().collect::<Vec<_>>(),
         ["ExtrinsicSuccess", "TransactionFeePaid", "ExtrinsicSuccess", "TransactionFeePaid"]
             .map(Some)
     );
@@ -1593,7 +1593,7 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     let batch = batches.iter().find(|batch| batch.num_rows() != 0).unwrap();
     assert_eq!(batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 0);
     assert_eq!(batch.column(1).as_primitive::<UInt32Type>().values(), &[1]);
-    assert_eq!(batch.column(2).as_string_view().iter().next(), Some(Some("ExtrinsicSuccess")));
+    assert_eq!(batch.column(2).as_string::<i32>().iter().next(), Some(Some("ExtrinsicSuccess")));
     assert_eq!(batch.column(3).as_primitive::<Decimal256Type>().values(), &[i256::from_i128(7)]);
 }
 
@@ -1615,7 +1615,7 @@ async fn schema_only_body_reads_hold_the_field_reservation_until_export_drops() 
         if column == "extensions" {
             assert!(matches!(field.data_type(), DataType::Struct(_)));
         } else {
-            assert_eq!(field.data_type(), &DataType::Utf8View);
+            assert_eq!(field.data_type(), &DataType::Utf8);
         }
         assert!(pool.reserved() > 0, "schema-only {column} retains its field reservation");
         drop(exported);
@@ -1736,11 +1736,11 @@ async fn extrinsics_drops_signed_account_and_accelerates_address_id_equality() {
          WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IN ('{addr}', '{foreign}') ORDER BY block, extrinsic"
     );
     let rows = tests::rows(&mut session, &narrowed_sql).await;
-    assert_eq!(rows.schema().field(2).data_type(), &DataType::Utf8View);
+    assert_eq!(rows.schema().field(2).data_type(), &DataType::Utf8);
     assert!(rows.schema().field(2).metadata().is_empty());
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
     assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[1, 0]);
-    assert_eq!(rows.column(2).as_string_view().value(0), addr);
+    assert_eq!(rows.column(2).as_string::<i32>().value(0), addr);
     assert_ne!(
         tests::point_read::operators(&mut session, &narrowed_sql).await,
         tests::point_read::operators(&mut session, &unbound_sql).await,
@@ -1760,12 +1760,46 @@ async fn extrinsics_drops_signed_account_and_accelerates_address_id_equality() {
 enum SdkEvent {
     #[codec(index = 3)]
     System(SdkSystem),
+    #[codec(index = 9)]
+    TransactionPayment(Fee),
+    #[codec(index = 10)]
+    SubtensorModule(Alpha),
+}
+
+#[derive(Encode, TypeInfo)]
+enum Fee {
+    TransactionFeePaid { who: AccountId32, actual_fee: u64, tip: u64 },
+}
+
+#[derive(Encode, TypeInfo)]
+enum Alpha {
+    TransactionFeePaidWithAlpha { tao_amount: u64 },
 }
 
 #[derive(Encode, TypeInfo)]
 enum SdkSystem {
     #[codec(index = 1)]
-    ExtrinsicFailed { dispatch_error: SdkDispatch },
+    ExtrinsicFailed { dispatch_error: SdkDispatch, dispatch_info: DispatchCost },
+    #[codec(index = 0)]
+    ExtrinsicSuccess { dispatch_info: DispatchCost },
+}
+
+#[derive(Encode, TypeInfo)]
+struct DispatchCost {
+    weight: Weight,
+    pays_fee: Pays,
+}
+
+#[derive(Encode, TypeInfo)]
+struct Weight {
+    ref_time: u32,
+    proof_size: u32,
+}
+
+#[derive(Encode, TypeInfo)]
+enum Pays {
+    Yes,
+    No,
 }
 
 #[derive(Encode, TypeInfo)]
@@ -1843,11 +1877,15 @@ fn sdk_error_metadata_with(
     });
     let mut system = pallet("System", 3);
     system.event = Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<SdkSystem>() });
+    let mut fees = pallet("TransactionPayment", 9);
+    fees.event = Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<Fee>() });
+    let mut alpha = pallet("SubtensorModule", 10);
+    alpha.event = Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<Alpha>() });
     v15::RuntimeMetadataV15::new(
-        vec![ledger, system],
+        vec![ledger, system, fees, alpha],
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: scale_info::meta_type::<AccountId32>(),
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
             call_ty: scale_info::meta_type::<Call>(),
             signature_ty: scale_info::meta_type::<[u8; 64]>(),
             extra_ty,
@@ -1868,6 +1906,10 @@ fn sdk_failed(index: u32, pallet: u8, error: [u8; 4]) -> (Phase, SdkEvent) {
     (
         Phase::ApplyExtrinsic(index),
         SdkEvent::System(SdkSystem::ExtrinsicFailed {
+            dispatch_info: DispatchCost {
+                weight: Weight { ref_time: 3, proof_size: 4 },
+                pays_fee: Pays::No,
+            },
             dispatch_error: SdkDispatch::Module(sp_runtime::ModuleError {
                 index: pallet,
                 error,
@@ -1875,6 +1917,110 @@ fn sdk_failed(index: u32, pallet: u8, error: [u8; 4]) -> (Phase, SdkEvent) {
             }),
         }),
     )
+}
+
+fn census(blocks: u32) -> String {
+    let range = format!("block BETWEEN 4094 AND {}", 4093 + blocks);
+    format!("WITH outcomes AS (
+    SELECT block, phase.ApplyExtrinsic AS extrinsic, true as ok, value.dispatch_info.weight.ref_time as ref, value.dispatch_info.weight.proof_size as proof, value.dispatch_info.pays_fee.tag as pays, cast(null as varchar) as err
+    FROM events.System.ExtrinsicSuccess WHERE {range}
+    UNION ALL
+    SELECT block, phase.ApplyExtrinsic, false, value.dispatch_info.weight.ref_time, value.dispatch_info.weight.proof_size, value.dispatch_info.pays_fee.tag, coalesce(value.dispatch_error.Module.name,value.dispatch_error.tag)
+    FROM events.System.ExtrinsicFailed WHERE {range}
+), payments AS (
+    SELECT block, phase.ApplyExtrinsic AS extrinsic, value.actual_fee AS fee, value.tip AS tip,value.who as payer
+    FROM events.TransactionPayment.TransactionFeePaid WHERE {range}
+), alpha as (
+    SELECT block, phase.ApplyExtrinsic AS extrinsic, value.tao_amount as alpha_rao
+    FROM events.SubtensorModule.TransactionFeePaidWithAlpha WHERE {range}
+)
+SELECT c.block,c.extrinsic,c.pallet,c.name,c.address is not null as signed, x.size as bytes,o.ok,o.ref,o.proof,o.pays,o.err,p.fee,p.tip,p.payer<>c.address.Id as other_payer,a.alpha_rao
+FROM calls c join extrinsics x on c.block=x.block and c.extrinsic=x.extrinsic
+left join outcomes o on c.block=o.block and c.extrinsic=o.extrinsic
+left join payments p on c.block=p.block and c.extrinsic=p.extrinsic
+left join alpha a on c.block=a.block and c.extrinsic=a.extrinsic
+where c.{range} and x.{range} and c.call=0")
+}
+
+fn census_store<const N: usize>(
+    calls: u32,
+) -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {
+    let code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        sdk_error_metadata(scale_info::meta_type::<LedgerErrorV1>()).into(),
+    );
+    let journal = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
+    let mut states = vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]); N];
+    for (block, state) in states.iter_mut().enumerate().skip(1) {
+        let mut events = vec![sdk_failed(1, 7, [9, 0, 0, 0])];
+        for index in 0..calls {
+            if index != 1 {
+                let dispatch_info = DispatchCost {
+                    weight: Weight { ref_time: 1, proof_size: 2 },
+                    pays_fee: Pays::Yes,
+                };
+                events.push((
+                    Phase::ApplyExtrinsic(index),
+                    SdkEvent::System(SdkSystem::ExtrinsicSuccess { dispatch_info }),
+                ));
+            }
+            let fee =
+                Fee::TransactionFeePaid { who: AccountId32::new([3; 32]), actual_fee: 7, tip: 0 };
+            events.push((Phase::ApplyExtrinsic(index), SdkEvent::TransactionPayment(fee)));
+        }
+        let alpha = Alpha::TransactionFeePaidWithAlpha { tao_amount: block as u64 };
+        events.push((Phase::ApplyExtrinsic(0), SdkEvent::SubtensorModule(alpha)));
+        let _ = state.insert(journal.clone(), records(events));
+    }
+    let bodies: [_; N] = core::array::from_fn(|block| {
+        if block == 0 { Vec::new() } else { vec![signed_body(3); calls as usize] }
+    });
+    let (directory, store, _, _) = tests::bootstrapped(
+        code,
+        states,
+        bodies,
+        &tests::Setup { format: Some(42), snapshots: &[], close: false },
+    );
+    (directory, store)
+}
+
+#[tokio::test]
+async fn projecting_union_outcomes_preserves_the_error_type() {
+    let (_directory, store) = census_store::<3>(2);
+    let mut session = tests::session(&store, 64 << 20).await.with_flight_options(None);
+    let sql = census(1).replace("o.ref,o.proof,", "");
+    let rows = tests::rows(&mut session, &format!("{sql} ORDER BY c.extrinsic")).await;
+    let text =
+        |name| rows.column_by_name(name).unwrap().as_string::<i32>().iter().collect::<Vec<_>>();
+    assert_eq!(text("pays"), [Some("Yes"), Some("No")]);
+    assert_eq!(text("err"), [None, Some("Denied")]);
+}
+
+#[tokio::test]
+async fn census_joins_hold_memory_in_proportion_to_the_block_range() {
+    let calls = 25;
+    let (_directory, store) = census_store::<301>(calls);
+    let head = Head::new(store);
+    let held = async |blocks| {
+        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let mut batches = session.stream(&census(blocks), Vec::new()).await.unwrap();
+        let peak = shukuzo_test_utils::allocations::peak(0);
+        let mut rows = 0;
+        while let Some(batch) = batches.try_next().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, (blocks * calls) as usize);
+        peak.bytes()
+    };
+    // Compare the same warm pages across all three reads.
+    let _ = held(300).await;
+    let peaks = [held(100).await, held(200).await, held(300).await];
+    let [first, middle, last] = peaks;
+    assert!(
+        first < middle && middle < last && (27 * first..=33 * first).contains(&(10 * last)),
+        "{peaks:?}"
+    );
 }
 
 #[tokio::test]
@@ -1933,19 +2079,19 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
     assert_eq!(rows.num_rows(), 4);
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4094, 4095]);
     assert_eq!(
-        rows.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        rows.column(2).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Ledger"), Some("Ledger"), Some("Ledger"), Some("Ledger")]
     );
     assert_eq!(
-        rows.column(3).as_string_view().iter().collect::<Vec<_>>(),
+        rows.column(3).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Denied"), Some("Exceeded"), Some("Limit"), Some("Frozen")]
     );
     assert_eq!(
-        rows.column(4).as_string_view().iter().collect::<Vec<_>>(),
+        rows.column(4).as_string::<i32>().iter().collect::<Vec<_>>(),
         [None, Some("42"), Some("{code: 5, tag: 0x0abc}"), None]
     );
     for col in 2..=4 {
-        assert_eq!(rows.schema().field(col).data_type(), &DataType::Utf8View);
+        assert_eq!(rows.schema().field(col).data_type(), &DataType::Utf8);
         assert!(rows.schema().field(col).metadata().is_empty());
     }
 
@@ -1957,7 +2103,7 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
     )
     .await;
     assert_eq!(
-        names_only.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        names_only.column(2).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Denied"), Some("Exceeded"), Some("Limit"), Some("Frozen")]
     );
 
@@ -1969,8 +2115,8 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
     .await;
     assert_eq!(storage_changes.num_rows(), 1);
     assert_eq!(storage_changes.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
-    assert_eq!(storage_changes.column(1).as_string_view().value(0), "Ledger");
-    assert_eq!(storage_changes.column(2).as_string_view().value(0), "Denied");
+    assert_eq!(storage_changes.column(1).as_string::<i32>().value(0), "Ledger");
+    assert_eq!(storage_changes.column(2).as_string::<i32>().value(0), "Denied");
     assert!(storage_changes.column(3).is_null(0));
 
     for (block, expected) in [(4094, "Denied"), (4095, "Frozen")] {
@@ -1983,8 +2129,8 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
         )
         .await;
         assert_eq!(point.num_rows(), 1, "block {block}");
-        assert_eq!(point.column(0).as_string_view().value(0), "Ledger");
-        assert_eq!(point.column(1).as_string_view().value(0), expected);
+        assert_eq!(point.column(0).as_string::<i32>().value(0), "Ledger");
+        assert_eq!(point.column(1).as_string::<i32>().value(0), expected);
         assert!(point.column(2).is_null(0));
     }
 }
@@ -2103,7 +2249,7 @@ async fn extrinsic_extension_module_error_resolves_at_row_block() {
     let v1 = shukuzo_test_support::runtime::metadata_code(1, 1, metadata.into());
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), v1)]);
     let mut inner = vec![0x84_u8];
-    inner.extend_from_slice(&[7_u8; 32]);
+    inner.extend(MultiAddress::<AccountId32, u32>::Id(AccountId32::new([7; 32])).encode());
     inner.extend_from_slice(&[9_u8; 64]);
     inner.extend_from_slice(
         &sp_runtime::ModuleError { index: 7, error: [9, 0, 0, 0], message: None }.encode(),
@@ -2125,8 +2271,8 @@ async fn extrinsic_extension_module_error_resolves_at_row_block() {
     )
     .await;
     assert_eq!(rows.num_rows(), 1);
-    assert_eq!(rows.column(0).as_string_view().value(0), "Ledger");
-    assert_eq!(rows.column(1).as_string_view().value(0), "Denied");
+    assert_eq!(rows.column(0).as_string::<i32>().value(0), "Ledger");
+    assert_eq!(rows.column(1).as_string::<i32>().value(0), "Denied");
     let whole =
         tests::rows(&mut session, "SELECT extensions FROM extrinsics WHERE block = 4094").await;
     assert_eq!(whole.num_rows(), 1);

@@ -97,7 +97,7 @@ async fn closed_history_admits_a_large_row_only_within_the_pool() {
     let (_, mut first) = tests::executed(&admitted, sql).await;
     let batch = first.next().await.unwrap().unwrap();
     assert_eq!(batch.num_rows(), 1);
-    assert_eq!(batch.column(0).as_binary_view().value(0), bytes);
+    assert_eq!(batch.column(0).as_binary::<i32>().value(0), bytes);
     assert!(first.next().await.is_none());
 
     let refused = tests::session(&store, 2 << 20).await;

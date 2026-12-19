@@ -1,4 +1,4 @@
-//! A type that belongs to a recursive group is its SCALE bytes (`BinaryView`) wherever it is
+//! A type that belongs to a recursive group is its SCALE bytes (`Binary`) wherever it is
 //! referenced. Everything outside the group is typed as before.
 use std::sync::Arc;
 
@@ -76,10 +76,10 @@ fn recursive_values_are_their_bytes() {
     let names: Vec<_> = members.iter().map(|field| field.name()).collect();
     assert_eq!(names, ["count", "first", "rest", "maybe"]);
     assert_eq!(members[0].data_type(), &DataType::UInt32);
-    assert_eq!(members[1].data_type(), &DataType::BinaryView);
+    assert_eq!(members[1].data_type(), &DataType::Binary);
     let DataType::List(item) = members[2].data_type() else { panic!("a list of trees") };
-    assert_eq!(item.data_type(), &DataType::BinaryView);
-    assert_eq!(members[3].data_type(), &DataType::BinaryView);
+    assert_eq!(item.data_type(), &DataType::Binary);
+    assert_eq!(members[3].data_type(), &DataType::Binary);
     assert!(members[3].is_nullable());
 
     let forests = [
@@ -102,13 +102,13 @@ fn recursive_values_are_their_bytes() {
             rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(row),
             forest.count
         );
-        assert_eq!(rows.column(1).as_binary_view().value(row), forest.first.encode());
+        assert_eq!(rows.column(1).as_binary::<i32>().value(row), forest.first.encode());
         let items = rest.value(row);
         assert_eq!(items.len(), forest.rest.len());
         for (index, tree) in forest.rest.iter().enumerate() {
-            assert_eq!(items.as_binary_view().value(index), tree.encode());
+            assert_eq!(items.as_binary::<i32>().value(index), tree.encode());
         }
-        let maybe = rows.column(3).as_binary_view();
+        let maybe = rows.column(3).as_binary::<i32>();
         match &forest.maybe {
             Some(tree) => {
                 assert!(maybe.is_valid(row));

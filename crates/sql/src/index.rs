@@ -4,8 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{
-    BinaryViewBuilder, BooleanBuilder, RecordBatch, RecordBatchOptions, StringViewBuilder,
-    UInt32Builder,
+    BinaryBuilder, BooleanBuilder, RecordBatch, RecordBatchOptions, StringBuilder, UInt32Builder,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
@@ -13,6 +12,7 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::LogicalPlanBuilder;
 use datafusion::physical_plan::SendableRecordBatchStream;
+use shukuzo_core::decode::program::bytes;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
@@ -30,9 +30,9 @@ pub(crate) const NAME: &str = "keys";
 pub(crate) fn fields() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("block", DataType::UInt32, false),
-        Field::new("pallet", DataType::Utf8View, false),
-        Field::new("name", DataType::Utf8View, false),
-        Field::new("key", DataType::BinaryView, false),
+        Field::new("pallet", DataType::Utf8, false),
+        Field::new("name", DataType::Utf8, false),
+        Field::new("key", DataType::Binary, false),
         Field::new("present", DataType::Boolean, false),
     ]))
 }
@@ -202,9 +202,9 @@ fn batch(
     admit: &mut Charge,
 ) -> Result<RecordBatch> {
     let mut blocks = UInt32Builder::new();
-    let mut pallets = StringViewBuilder::new();
-    let mut names = StringViewBuilder::new();
-    let mut keys = BinaryViewBuilder::new();
+    let mut pallets = StringBuilder::with_capacity(0, 0);
+    let mut names = StringBuilder::with_capacity(0, 0);
+    let mut keys = BinaryBuilder::with_capacity(0, 0);
     let mut presence = BooleanBuilder::new();
     let mut joined = Vec::new();
     let key_column = schema.index_of("key").is_ok();
@@ -214,7 +214,7 @@ fn batch(
     let present_column = schema.index_of("present").is_ok();
     let block_column = schema.index_of("block").is_ok();
     admit
-        .grow(4 * rows.len() * schema.fields().len() * size_of::<u128>())
+        .grow(4 * (rows.len() + 1) * schema.fields().len() * size_of::<i32>())
         .map_err(lookup::memory)?;
     for matched in rows {
         let row = &matched.row;
@@ -243,8 +243,8 @@ fn batch(
             admit.reserve(&mut joined, key.bytes().len() + suffix.len()).map_err(lookup::memory)?;
             joined.extend_from_slice(key.bytes());
             joined.extend_from_slice(suffix);
-            admit.grow(4 * joined.len()).map_err(lookup::memory)?;
-            keys.append_value(&joined);
+            bytes::append(&mut keys, &joined, admit)
+                .map_err(crate::error::external("index key"))?;
         }
         if named {
             let state = row.block.saturating_sub(u32::from(!present));
@@ -257,12 +257,13 @@ fn batch(
                     row.block
                 )));
             };
-            admit.grow(4 * (pallet.len() + name.len())).map_err(lookup::memory)?;
             if pallet_column {
-                pallets.append_value(pallet);
+                bytes::append(&mut pallets, pallet, admit)
+                    .map_err(crate::error::external("index key name"))?;
             }
             if name_column {
-                names.append_value(name);
+                bytes::append(&mut names, name, admit)
+                    .map_err(crate::error::external("index key name"))?;
             }
         }
     }
@@ -273,9 +274,9 @@ fn finish(
     schema: &SchemaRef,
     count: usize,
     mut blocks: UInt32Builder,
-    mut pallets: StringViewBuilder,
-    mut names: StringViewBuilder,
-    mut keys: BinaryViewBuilder,
+    mut pallets: StringBuilder,
+    mut names: StringBuilder,
+    mut keys: BinaryBuilder,
     mut presence: BooleanBuilder,
 ) -> Result<RecordBatch> {
     let mut columns: Vec<arrow::array::ArrayRef> = Vec::with_capacity(schema.fields().len());

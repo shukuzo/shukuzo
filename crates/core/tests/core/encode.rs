@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, BinaryViewArray, BooleanArray, Decimal256Array, ListArray, NullArray,
-    StringArray, StringViewArray, StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array as _, ArrayRef, BinaryArray, BooleanArray, Decimal256Array, ListArray, NullArray,
+    StringArray, StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, i256};
 use frame_decode::storage::StorageHasher;
@@ -36,7 +36,7 @@ enum Branch {
 }
 
 #[derive(Encode, TypeInfo)]
-struct Views {
+struct NestedBytes {
     text: String,
     lists: Vec<Vec<u8>>,
     fixed: [Vec<u8>; 2],
@@ -169,7 +169,7 @@ fn encoding_fixed_items_refuses_values_in_row_order() {
         let numbers = Decimal256Array::from(numbers).with_precision_and_scale(39, 0).unwrap();
         let values = StructArray::new(
             entries.fields().clone(),
-            vec![Arc::new(numbers), Arc::new(StringViewArray::from(characters))],
+            vec![Arc::new(numbers), Arc::new(StringArray::from(characters))],
             None,
         );
         let list =
@@ -261,8 +261,8 @@ fn encoding_zero_length_arrays_refuses_nonempty_values() {
                 None,
             ))
         } else {
-            assert_eq!(field.data_type(), &DataType::BinaryView);
-            Arc::new(BinaryViewArray::from(vec![&[7_u8][..]]))
+            assert_eq!(field.data_type(), &DataType::Binary);
+            Arc::new(BinaryArray::from(vec![&[7_u8][..]]))
         };
         let value: ArrayRef = match fields {
             Some(fields) => Arc::new(StructArray::new(
@@ -299,15 +299,15 @@ fn encoding_zero_length_arrays_refuses_nonempty_values() {
 
 #[test]
 fn arrow_values_encode_without_traps() {
-    let views = schema::schema::<Views>();
-    let bytes = Views {
+    let nested = schema::schema::<NestedBytes>();
+    let bytes = NestedBytes {
         text: "\u{1f980}".into(),
         lists: vec![vec![], vec![1, 2]],
         fixed: [vec![3], vec![]],
     }
     .encode();
-    let original = decode::column(&views, &mut bytes.as_slice()).unwrap();
-    assert_eq!(views.encode(original.value().as_ref(), 0).unwrap(), Some(bytes));
+    let original = decode::column(&nested, &mut bytes.as_slice()).unwrap();
+    assert_eq!(nested.encode(original.value().as_ref(), 0).unwrap(), Some(bytes));
 
     let boolean = schema::schema::<bool>();
     assert!(matches!(
@@ -339,16 +339,16 @@ fn arrow_values_encode_without_traps() {
         let value: ArrayRef = if declared.field.data_type() == &DataType::Boolean {
             Arc::new(BooleanArray::from(vec![false]))
         } else {
-            Arc::new(BinaryViewArray::from(vec![&[1][..]]))
+            Arc::new(BinaryArray::from(vec![&[1][..]]))
         };
         assert_eq!(declared.encode(value.as_ref(), 0).unwrap(), None);
     }
 
     let branch = schema::schema::<Branch>();
     let original = decode::column(&branch, &mut Branch::More(7).encode().as_slice()).unwrap();
-    let unknown = replace(original.value(), 0, Arc::new(StringViewArray::from(vec!["Unknown"])));
+    let unknown = replace(original.value(), 0, Arc::new(StringArray::from(vec!["Unknown"])));
     assert_eq!(branch.encode(unknown.as_ref(), 0).unwrap(), None);
-    let mismatched = replace(original.value(), 0, Arc::new(StringViewArray::from(vec!["End"])));
+    let mismatched = replace(original.value(), 0, Arc::new(StringArray::from(vec!["End"])));
     assert_eq!(branch.encode(mismatched.as_ref(), 0).unwrap(), None);
 
     for hasher in
@@ -392,8 +392,7 @@ fn encoding_options_of_uninhabited_types_preserves_none() {
     ] {
         let decoded = decode::column(&declared, &mut bytes.as_slice()).unwrap();
         let data_type = declared.field.data_type();
-        let empty_enum =
-            DataType::Struct(vec![Field::new("tag", DataType::Utf8View, false)].into());
+        let empty_enum = DataType::Struct(vec![Field::new("tag", DataType::Utf8, false)].into());
         if tuple {
             let DataType::Struct(fields) = data_type else { panic!("tuple fields") };
             assert_eq!(fields.len(), 1);

@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use arrow::datatypes::FieldRef;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion, TreeNodeVisitor};
+use datafusion::common::tree_node::{
+    Transformed, TreeNode as _, TreeNodeRecursion, TreeNodeVisitor,
+};
 use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, TableReference};
 use datafusion::datasource;
 use datafusion::execution::SessionState;
@@ -13,7 +15,8 @@ use datafusion::logical_expr::planner::{
     PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning, TypePlanner,
 };
 use datafusion::logical_expr::{
-    DescribeTable, Expr, LogicalPlan, LogicalPlanBuilder, PlanType, ToStringifiedPlan as _,
+    DescribeTable, Expr, ExprSchemable as _, LogicalPlan, LogicalPlanBuilder, PlanType, Projection,
+    ToStringifiedPlan as _,
 };
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::optimizer::analyzer::function_rewrite::ApplyFunctionRewrites;
@@ -24,7 +27,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 
 use crate::block::time;
-use crate::session::discovery;
+use crate::session::{discovery, exported};
 use crate::tables::{Catalog, Statement};
 use crate::{error, relation};
 
@@ -63,6 +66,49 @@ impl AnalyzerRule for Rewrite {
         })?;
         if found == TreeNodeRecursion::Stop { self.native.analyze(plan, config) } else { Ok(plan) }
     }
+}
+
+/// Only the statement result crosses the Arrow interface. Leave the engine's
+/// internal expressions and coercions intact.
+#[derive(Debug)]
+pub(crate) struct Offsets;
+
+impl AnalyzerRule for Offsets {
+    fn name(&self) -> &str {
+        "result_offsets"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        let result = if matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_)) {
+            plan.map_children(project)?
+        } else {
+            project(plan)?
+        };
+        Ok(result.data)
+    }
+}
+
+fn project(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let schema = plan.schema();
+    let mut expressions = Vec::new();
+    for (index, (qualifier, field)) in schema.iter().enumerate() {
+        let target = exported::offset_type(field.data_type())?;
+        if target != *field.data_type() {
+            if expressions.is_empty() {
+                expressions.reserve(schema.fields().len());
+                expressions.extend(schema.iter().take(index).map(Expr::from));
+            }
+            let cast = Expr::from((qualifier, field)).cast_to(&target, schema)?;
+            expressions.push(cast.alias_qualified(qualifier.cloned(), field.name()));
+        } else if !expressions.is_empty() {
+            expressions.push(Expr::from((qualifier, field)));
+        }
+    }
+    if expressions.is_empty() {
+        return Ok(Transformed::no(plan));
+    }
+    let projection = Projection::try_new(expressions, Arc::new(plan))?;
+    Ok(Transformed::yes(LogicalPlan::Projection(projection)))
 }
 
 /// Plans `VERSION AS OF` and `TIMESTAMP AS OF`.
@@ -183,7 +229,7 @@ impl ParameterFields {
             && !field.data_type().is_null()
             && let btree_map::Entry::Vacant(slot) = self.inferred.entry(ordinal)
         {
-            let _ = slot.insert(Arc::clone(field));
+            let _ = slot.insert(exported::offset_field(field)?);
         }
         Ok(TreeNodeRecursion::Continue)
     }
@@ -244,7 +290,7 @@ impl Read {
         }
         if self.describe {
             return Ok(LogicalPlan::DescribeTable(DescribeTable {
-                schema: Arc::new(plan.schema().as_arrow().clone()),
+                schema: exported::offsets(plan.schema().as_arrow())?,
                 output_schema: Arc::new(DFSchema::try_from(LogicalPlan::describe_schema())?),
             }));
         }

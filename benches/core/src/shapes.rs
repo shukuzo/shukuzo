@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryViewArray, Decimal256Array, FixedSizeBinaryArray, Int8Array, ListArray,
-    StringViewArray, StructArray, UInt16Array, UInt32Array, UInt64Array,
+    ArrayRef, BinaryArray, Decimal256Array, FixedSizeBinaryArray, Int8Array, ListArray,
+    StringArray, StructArray, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Fields, i256};
@@ -241,7 +241,7 @@ impl Arrow for AccountId32 {
 
 impl Arrow for Vec<u8> {
     fn array(values: &[Self], _: &Field) -> ArrayRef {
-        Arc::new(BinaryViewArray::from_iter_values(values))
+        Arc::new(BinaryArray::from_iter_values(values))
     }
 }
 
@@ -318,7 +318,7 @@ impl Arrow for Call {
                     })
                     .collect();
                 let remarks: ArrayRef =
-                    Arc::new(BinaryViewArray::from_iter_values(calls.iter().map(|call| call.1)));
+                    Arc::new(BinaryArray::from_iter_values(calls.iter().map(|call| call.1)));
                 let inner_tags: Vec<&str> = calls.iter().map(|call| call.0).collect();
                 flat_variants(arm_field, &inner_tags, |_, inner| {
                     structure(inner, vec![Arc::clone(&remarks)], None)
@@ -367,7 +367,7 @@ fn flat_variants<F: Fn(&str, &Field) -> ArrayRef>(
 ) -> ArrayRef {
     let cols = members(field);
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(cols.len());
-    arrays.push(Arc::new(StringViewArray::from_iter_values(tags.iter().copied())));
+    arrays.push(Arc::new(StringArray::from_iter_values(tags.iter().copied())));
     for arm_field in cols.iter().skip(1) {
         let name = arm_field.name().as_str();
         let built = payload(name, arm_field);
@@ -384,7 +384,7 @@ fn raw_accounts<'a>(accounts: impl Iterator<Item = &'a [u8]>) -> ArrayRef {
 
 fn ss58_accounts<'a>(accounts: impl Iterator<Item = &'a [u8]>) -> ArrayRef {
     let format = Format::bind(42).unwrap();
-    Arc::new(StringViewArray::from_iter_values(accounts.map(|raw| {
+    Arc::new(StringArray::from_iter_values(accounts.map(|raw| {
         let bytes: [u8; 32] = raw.try_into().unwrap();
         let mut buffer = [0; shukuzo_core::ss58::MAX_TEXT];
         format.encode(&bytes, &mut buffer).to_owned()

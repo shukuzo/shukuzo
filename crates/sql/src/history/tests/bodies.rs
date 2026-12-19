@@ -169,7 +169,7 @@ async fn call_scan_preserves_positions_before_selecting_the_payload() {
         "SELECT call, encoded FROM calls WHERE block = 4094 AND call <= 2",
     )
     .await;
-    let encoded = calls.column(1).as_binary_view();
+    let encoded = calls.column(1).as_binary::<i32>();
     let positions = calls.column(0).as_primitive::<UInt32Type>();
     assert_eq!(calls.num_rows(), 3);
     for (position, expected) in [
@@ -220,7 +220,7 @@ async fn equal_signatures_use_their_own_outer() {
     )
     .await;
     assert_eq!(
-        rows.column(1).as_string_view().iter().collect::<Vec<_>>(),
+        rows.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Ledger"), Some("Renamed")]
     );
 }
@@ -321,7 +321,7 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
         let rows = tests::rows(&mut session, sql).await;
         assert_eq!(rows.num_rows(), 2);
         let positions = rows.column(0).as_primitive::<UInt32Type>();
-        let bytes = rows.column(1).as_binary_view();
+        let bytes = rows.column(1).as_binary::<i32>();
         let [first, second] = [0, 1].map(|index| {
             bytes.value(positions.iter().position(|value| value == Some(index)).unwrap())
         });
@@ -433,7 +433,7 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
     let actual: Vec<_> = rows
         .iter()
         .flat_map(|batch| {
-            batch.column(0).as_binary_view().iter().map(|value| value.unwrap().to_vec())
+            batch.column(0).as_binary::<i32>().iter().map(|value| value.unwrap().to_vec())
         })
         .collect();
     assert_eq!(actual, expected);
@@ -455,14 +455,14 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
             rows.column(1).as_primitive::<UInt32Type>().value(row),
             u32::try_from(bytes.len()).unwrap()
         );
-        assert_eq!(rows.column(2).as_binary_view().value(row), bytes);
+        assert_eq!(rows.column(2).as_binary::<i32>().value(row), bytes);
         let sql = format!(
             "SELECT encoded FROM extrinsics WHERE block = 4094 AND hash = X'{}'",
             hex::encode(hash)
         );
         let hit = tests::rows(&mut session, &sql).await;
         assert_eq!(hit.num_rows(), 1);
-        assert_eq!(hit.column(0).as_binary_view().value(0), bytes);
+        assert_eq!(hit.column(0).as_binary::<i32>().value(0), bytes);
     }
     let total =
         tests::rows(&mut session, "SELECT sum(size) FROM extrinsics WHERE block = 4094").await;
@@ -543,9 +543,9 @@ async fn events_and_extrinsics_preserve_values() {
         "SELECT block, event, phase.\"ApplyExtrinsic\", pallet, name, encoded FROM events WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event",
     )
     .await;
-    assert_eq!(events.schema().field(5).data_type(), &DataType::BinaryView);
+    assert_eq!(events.schema().field(5).data_type(), &DataType::Binary);
     for (row, record) in records.iter().enumerate() {
-        assert_eq!(events.column(5).as_binary_view().value(row), record.event.encode());
+        assert_eq!(events.column(5).as_binary::<i32>().value(row), record.event.encode());
     }
     assert_eq!(events.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4094]);
     assert_eq!(events.column(1).as_primitive::<UInt32Type>().values(), &[0, 1, 2]);
@@ -554,11 +554,11 @@ async fn events_and_extrinsics_preserve_values() {
         [Some(0), None, None]
     );
     assert_eq!(
-        events.column(3).as_string_view().iter().collect::<Vec<_>>(),
+        events.column(3).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Ledger"), Some("Other"), Some("Ledger")]
     );
     assert_eq!(
-        events.column(4).as_string_view().iter().collect::<Vec<_>>(),
+        events.column(4).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Stored"), Some("Empty"), Some("Nested")]
     );
     let shadowed = tests::rows(
@@ -736,7 +736,7 @@ async fn events_and_extrinsics_preserve_values() {
         .unwrap();
     let rows = compute::concat_batches(&rows[0].schema(), &rows).unwrap();
     assert_eq!(
-        rows.column(1).as_string_view().iter().collect::<Vec<_>>(),
+        rows.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("ApplyExtrinsic"), Some("Initialization")]
     );
     let rows = context
@@ -747,9 +747,9 @@ async fn events_and_extrinsics_preserve_values() {
         .await
         .unwrap();
     let rows = compute::concat_batches(&rows[0].schema(), &rows).unwrap();
-    let names: Vec<_> = rows.column(0).as_string_view().iter().collect();
+    let names: Vec<_> = rows.column(0).as_string::<i32>().iter().collect();
     assert_eq!(names, [Some("Stored"), Some("Nested")]);
-    let encoded: Vec<_> = rows.column(1).as_binary_view().iter().collect();
+    let encoded: Vec<_> = rows.column(1).as_binary::<i32>().iter().collect();
     assert_eq!(
         encoded,
         [
@@ -780,14 +780,14 @@ async fn events_and_extrinsics_preserve_values() {
         .unwrap();
     let rows = compute::concat_batches(&rows[0].schema(), &rows).unwrap();
     assert_eq!(rows.num_rows(), 4);
-    assert_eq!(rows.schema().field(2).data_type(), &DataType::Utf8View);
+    assert_eq!(rows.schema().field(2).data_type(), &DataType::Utf8);
     assert!(rows.schema().field(2).metadata().is_empty());
     // Only the Id arm carries the declared account.
     for row in 0..4 {
         for (column, expected) in [
             ScalarValue::UInt32(Some(4094)),
             ScalarValue::UInt32(Some(row as u32)),
-            ScalarValue::Utf8View(match row {
+            ScalarValue::Utf8(match row {
                 1 => Some(addr_03.clone()),
                 _ => None,
             }),
@@ -819,7 +819,7 @@ async fn events_and_extrinsics_preserve_values() {
             assert_eq!(limited.column(0).as_primitive::<UInt32Type>().value(row), 4094);
             assert_eq!(
                 ScalarValue::try_from_array(limited.column(2), row).unwrap(),
-                ScalarValue::Utf8View(match index {
+                ScalarValue::Utf8(match index {
                     1 => Some(addr_03.clone()),
                     _ => None,
                 })
@@ -1001,7 +1001,7 @@ async fn events_and_extrinsics_preserve_values() {
     assert!(selected.schema().field(2).is_nullable());
     assert_eq!(
         ScalarValue::try_from_array(selected.column(2), 0).unwrap(),
-        ScalarValue::Utf8View(Some(addr_03.clone()))
+        ScalarValue::Utf8(Some(addr_03.clone()))
     );
     assert_eq!(
         ScalarValue::try_from_array(selected.column(3), 0).unwrap(),
@@ -1016,13 +1016,13 @@ async fn events_and_extrinsics_preserve_values() {
         "SELECT call, pallet, name, encoded FROM calls WHERE block = 4094 AND name = 'Store' ORDER BY extrinsic, call",
     ).await;
     assert_eq!(rows.num_rows(), 3);
-    assert_eq!(rows.schema().field(3).data_type(), &DataType::BinaryView);
+    assert_eq!(rows.schema().field(3).data_type(), &DataType::Binary);
     for row in 0..3 {
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(row), 0);
-        assert_eq!(rows.column(1).as_string_view().value(row), "Ledger");
-        assert_eq!(rows.column(2).as_string_view().value(row), "Store");
+        assert_eq!(rows.column(1).as_string::<i32>().value(row), "Ledger");
+        assert_eq!(rows.column(2).as_string::<i32>().value(row), "Store");
         assert_eq!(
-            rows.column(3).as_binary_view().value(row),
+            rows.column(3).as_binary::<i32>().value(row),
             Call::Ledger(Ledger::Store(u64::MAX)).encode()
         );
     }
@@ -1123,10 +1123,10 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
                 "SELECT block, event.event.encoded AS value FROM (SELECT block, unnest(value) AS event FROM changes.Ledger.Events WHERE block BETWEEN {from} AND 4095) ORDER BY block"
             );
             let rows = tests::rows(&mut session, &sql).await;
-            assert_eq!(rows.schema().field(1).data_type(), &DataType::BinaryView);
+            assert_eq!(rows.schema().field(1).data_type(), &DataType::Binary);
             let values: Vec<_> = rows
                 .column(1)
-                .as_binary_view()
+                .as_binary::<i32>()
                 .iter()
                 .map(|value| value.unwrap().to_vec())
                 .collect();
@@ -1164,7 +1164,7 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
             let phase = record.column_by_name("phase").unwrap().as_struct();
             assert!(phase.is_valid(0), "{sql}");
             assert_eq!(
-                phase.column_by_name("tag").unwrap().as_string_view().value(0),
+                phase.column_by_name("tag").unwrap().as_string::<i32>().value(0),
                 "ApplyExtrinsic"
             );
             let applied = phase.column_by_name("ApplyExtrinsic").unwrap();
@@ -1175,10 +1175,13 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
             }
             let event = record.column_by_name("event").unwrap().as_struct();
             assert!(event.is_valid(0), "{sql}");
-            assert_eq!(event.column_by_name("pallet").unwrap().as_string_view().value(0), "Ledger");
-            assert_eq!(event.column_by_name("name").unwrap().as_string_view().value(0), "Stored");
             assert_eq!(
-                event.column_by_name("encoded").unwrap().as_binary_view().value(0),
+                event.column_by_name("pallet").unwrap().as_string::<i32>().value(0),
+                "Ledger"
+            );
+            assert_eq!(event.column_by_name("name").unwrap().as_string::<i32>().value(0), "Stored");
+            assert_eq!(
+                event.column_by_name("encoded").unwrap().as_binary::<i32>().value(0),
                 Event::Ledger(LedgerEvent::Stored(19)).encode()
             );
             let topics = record.column_by_name("topics").unwrap().as_list::<i32>();
@@ -1248,7 +1251,7 @@ async fn historical_events_follow_the_selected_prefix() {
         );
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(
-            rows.column(0).as_binary_view().value(0),
+            rows.column(0).as_binary::<i32>().value(0),
             Event::Ledger(LedgerEvent::Stored(expected)).encode()
         );
     }
@@ -1448,7 +1451,7 @@ impl TestBody {
         let extensions = if wire.root.versions.is_empty() {
             Field::new("extensions", DataType::Null, true)
         } else {
-            let mut fields = vec![Field::new("tag", DataType::Utf8View, false)];
+            let mut fields = vec![Field::new("tag", DataType::Utf8, false)];
             for (version, declared) in &wire.root.versions {
                 let record = Tree::Record(
                     declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
@@ -1572,7 +1575,7 @@ async fn address_filter(
     assert_eq!(batch.num_rows(), 1);
     assert_eq!(batch.column(0).as_primitive::<UInt32Type>().value(0), at);
     match (arm, ScalarValue::try_from_array(batch.column(1), 0).unwrap()) {
-        ("Raw", ScalarValue::Binary(Some(value)) | ScalarValue::BinaryView(Some(value)))
+        ("Raw", ScalarValue::Binary(Some(value)))
         | ("Address32", ScalarValue::FixedSizeBinary(32, Some(value))) => assert_eq!(value, bytes),
         other => panic!("expected address bytes, got {other:?}"),
     }
@@ -1733,7 +1736,7 @@ async fn selected_signed_account_is_null_for_an_index_address() {
         "SELECT address.\"Id\" FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY extrinsic",
     )
     .await;
-    let accounts = rows.column(0).as_string_view();
+    let accounts = rows.column(0).as_string::<i32>();
     assert_eq!(accounts.len(), 2);
     assert_eq!(
         accounts.value(0),

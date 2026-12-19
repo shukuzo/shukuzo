@@ -553,13 +553,13 @@ impl PalletSchema {
             let fields = storage::chain_shape(None, &entry, head, &chain)?.fields();
             let table: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
                 ScanKind::Changes { upper: None },
-                block::time::fields(&table::views(&fields)),
+                block::time::fields(&fields),
             ));
             let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
             return Ok(Some(table));
         }
         let aligned = storage::point_shape(None, &entry, &chain, head)?;
-        let fields = block::time::fields(&table::views(&aligned.fields()));
+        let fields = block::time::fields(&aligned.fields());
         let constraints = point_constraints(&own);
         let uncached: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
             ScanKind::Point {
@@ -681,11 +681,11 @@ impl Statement {
             let fields = storage::chain_shape(Some(self), name, block, &chain)?.fields();
             return Ok(Arc::new(CatalogScan::new(
                 ScanKind::Changes { upper: Some(block) },
-                block::time::fields(&table::views(&fields)),
+                block::time::fields(&fields),
             )));
         }
         let aligned = storage::point_shape(Some(self), name, &chain, block)?;
-        let fields = block::time::fields(&table::views(&aligned.fields()));
+        let fields = block::time::fields(&aligned.fields());
         let constraints = point_constraints(&own);
         Ok(Arc::new(CatalogScan::new(
             ScanKind::Point {
@@ -1330,7 +1330,7 @@ fn plan_scan(
             let (chain, _) =
                 statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
             let fields = storage::chain_shape(Some(statement), name, at, &chain)?.fields();
-            return Ok(PlannedScan::Empty { schema: block::time::fields(&table::views(&fields)) });
+            return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
         }
         return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
     }
@@ -1730,7 +1730,7 @@ fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewT
             &changes.chain,
         )?
         .fields();
-        return Ok(ViewTable::new(table::empty(table::views(&fields))?, None));
+        return Ok(ViewTable::new(table::empty(fields)?, None));
     }
     let aligned = storage::align(
         statement,

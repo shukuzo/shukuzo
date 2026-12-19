@@ -21,6 +21,7 @@ mod entry;
 mod envelope;
 mod events;
 mod extrinsic;
+mod fields;
 mod inventory;
 mod keys;
 mod merkle;
@@ -42,9 +43,6 @@ mod text;
 mod trie;
 mod value;
 mod variants;
-#[path = "../../../crates/core/tests/core/view_cases.rs"]
-mod view_cases;
-mod views;
 
 use shukuzo_test_utils::bench::counts;
 
@@ -87,7 +85,6 @@ fn main() -> std::process::ExitCode {
             ("entry", entry::run),
             ("events", events::run),
             ("padding", padding::run),
-            ("views", views::run),
             ("paths", paths::run),
             ("roots", roots::run),
             ("variants", variants::run),

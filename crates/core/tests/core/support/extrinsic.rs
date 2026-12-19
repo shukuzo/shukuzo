@@ -87,7 +87,7 @@ impl Body {
         let extensions_field = if wire.root.versions.is_empty() {
             Field::new("extensions", DataType::Null, true)
         } else {
-            let mut fields = vec![Field::new("tag", DataType::Utf8View, false)];
+            let mut fields = vec![Field::new("tag", DataType::Utf8, false)];
             for (version, declared) in &wire.root.versions {
                 let record = Tree::Record(
                     declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
@@ -189,7 +189,7 @@ impl Body {
         let ext_col = value.column_by_name("extensions").unwrap();
         let version = if ext_col.data_type() != &DataType::Null && ext_col.is_valid(row) {
             let ext = ext_col.as_struct();
-            let tag = ext.column_by_name("tag").unwrap().as_string_view();
+            let tag = ext.column_by_name("tag").unwrap().as_string::<i32>();
             if tag.is_valid(row) {
                 let parsed: u8 = tag.value(row).parse().unwrap();
                 header.push(parsed);

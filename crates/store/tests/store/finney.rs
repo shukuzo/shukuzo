@@ -301,9 +301,9 @@ fn accounts(
         }
         if let DataType::Struct(_) = column.data_type() {
             accounts(column.as_struct(), row, names, found);
-        } else if column.data_type() == &DataType::Utf8View
+        } else if column.data_type() == &DataType::Utf8
             && let Ok((decoded, version)) =
-                AccountId32::from_ss58check_with_version(column.as_string_view().value(row))
+                AccountId32::from_ss58check_with_version(column.as_string::<i32>().value(row))
             && version == 42_u16.into()
         {
             found.push((names.clone(), AsRef::<[u8]>::as_ref(&decoded).to_vec()));
@@ -414,8 +414,8 @@ fn finney_events_name_the_raw_signers_account() {
     // Each event is an opaque value: its bytes after the pallet index decode as that pallet's
     // event enum, which the metadata declares beside the pallet.
     let event = records.column_by_name("event").unwrap().as_struct();
-    let pallets = event.column_by_name("pallet").unwrap().as_string_view();
-    let encoded = event.column_by_name("encoded").unwrap().as_binary_view();
+    let pallets = event.column_by_name("pallet").unwrap().as_string::<i32>();
+    let encoded = event.column_by_name("encoded").unwrap().as_binary::<i32>();
     let mut named = Vec::new();
     let format = shukuzo_core::ss58::Format::bind(42).unwrap();
     for record in 0..records.len() {

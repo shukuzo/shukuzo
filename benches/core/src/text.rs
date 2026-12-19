@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{StringViewArray, StringViewBuilder};
+use arrow::array::{StringArray, StringBuilder};
 
 const COUNT: usize = 256;
 
@@ -17,7 +17,7 @@ pub(crate) fn run() {
             &strings,
             &format!("UTF8 strings of {} bytes", repeats * 8),
             &values,
-            |values, _| Arc::new(StringViewArray::from_iter_values(values)),
+            |values, _| Arc::new(StringArray::from_iter_values(values)),
         );
     }
     let characters = crate::columns::schema::<char>();
@@ -28,7 +28,7 @@ pub(crate) fn run() {
             &format!("Unicode scalars of {} UTF8 bytes", character.len_utf8()),
             &values,
             |values, _| {
-                let mut builder = StringViewBuilder::with_capacity(values.len());
+                let mut builder = StringBuilder::with_capacity(values.len(), 0);
                 for &value in values {
                     let mut bytes = [0; 4];
                     builder.append_value(char::from_u32(value).unwrap().encode_utf8(&mut bytes));

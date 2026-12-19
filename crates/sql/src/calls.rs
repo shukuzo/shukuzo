@@ -2,16 +2,14 @@
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
-use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryViewArray, BinaryViewBuilder, ByteView, UInt32Array,
-};
+use arrow::array::{Array as _, ArrayRef, AsArray as _, BinaryBuilder, UInt32Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, TableReference};
 use datafusion::logical_expr::{Expr, Operator};
 use either::Either;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::walk::Stored;
-use shukuzo_core::decode::program::{Program, ScannedMember, views};
+use shukuzo_core::decode::program::{Program, ScannedMember, bytes};
 use shukuzo_core::extrinsic::table::CallWalk;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
@@ -542,7 +540,7 @@ pub(crate) fn fields(
     };
     let (_, address) = members.find("address").expect("the envelope has an address");
     let payload = arm.map(|arm| arm.field(view, Kind::Call, charge)).transpose()?;
-    Ok(crate::block::time::fields(&crate::table::views(&schema(Arc::clone(address), payload))))
+    Ok(crate::block::time::fields(&schema(Arc::clone(address), payload)))
 }
 
 fn schema(address: FieldRef, payload: Option<FieldRef>) -> SchemaRef {
@@ -555,9 +553,9 @@ fn schema(address: FieldRef, payload: Option<FieldRef>) -> SchemaRef {
         fields.push(value);
     } else {
         fields.extend(
-            ["pallet", "name"].map(|label| Arc::new(Field::new(label, DataType::Utf8View, true))),
+            ["pallet", "name"].map(|label| Arc::new(Field::new(label, DataType::Utf8, true))),
         );
-        fields.push(Arc::new(Field::new("encoded", DataType::BinaryView, true)));
+        fields.push(Arc::new(Field::new("encoded", DataType::Binary, true)));
     }
     Arc::new(Schema::new(fields))
 }
@@ -638,7 +636,7 @@ impl Source {
     }
 
     pub(crate) fn wire(fields: &Fields) -> Fields {
-        let encoded = Field::new("encoded", DataType::BinaryView, true);
+        let encoded = Field::new("encoded", DataType::Binary, true);
         let call = Field::new("call", DataType::Struct(Fields::from(vec![encoded])), true);
         let mut wire = vec![Arc::new(call)];
         if let Some((_, address)) = fields.find("address") {
@@ -668,8 +666,8 @@ impl Source {
             .as_struct()
             .column_by_name("encoded")
             .expect("a wire call has encoded bytes")
-            .as_binary_view();
-        let mut result = Expanded::new(fields, calls, Some(self.call.clone()));
+            .as_binary::<i32>();
+        let mut result = Expanded::new(fields, Some(self.call.clone()));
         for indices in [&mut result.parents, &mut result.positions].into_iter().flatten() {
             charge.reserve(indices, calls.len()).map_err(error::external("calls"))?;
         }
@@ -696,8 +694,7 @@ impl Source {
                             "call at block {block} leaves {trailing} undecoded bytes"
                         )));
                     }
-                    let input =
-                        Members { calls, row, block, outer, direction, reports: (bytes, members) };
+                    let input = Members { row, block, outer, direction, reports: (bytes, members) };
                     self.programs.emit(&input, &mut result, limit - start, charge, &mut columns)
                 })
                 .map_err(|failure| {
@@ -738,7 +735,6 @@ impl Source {
 }
 
 struct Members<'input> {
-    calls: &'input BinaryViewArray,
     row: usize,
     block: u32,
     outer: Option<&'input Stored>,
@@ -747,10 +743,9 @@ struct Members<'input> {
 }
 
 impl Members<'_> {
-    fn value(&self, position: usize) -> (usize, &[u8]) {
+    fn value(&self, position: usize) -> &[u8] {
         let range = self.reports.1.get(position).expect("a position in this call").range();
-        let value = self.reports.0.get(range.clone()).expect("a report lies inside its call");
-        (range.start, value)
+        self.reports.0.get(range.clone()).expect("a report lies inside its call")
     }
 }
 
@@ -782,7 +777,7 @@ impl Programs {
             }
             return Ok(());
         }
-        let matching = order.filter(|&position| self.selected.matches(input.value(position).1));
+        let matching = order.filter(|&position| self.selected.matches(input.value(position)));
         let mut scratch = charge.split(0);
         let mut positions = Vec::new();
         let selected = if let Some(predicate) = &self.predicate {
@@ -793,8 +788,7 @@ impl Programs {
             if positions.is_empty() {
                 return Ok(());
             }
-            let mut projected =
-                Expanded::new(predicate.schema.fields(), input.calls, input.outer.cloned());
+            let mut projected = Expanded::new(predicate.schema.fields(), input.outer.cloned());
             projected.fill(input, positions.iter().copied(), &mut self.condition, &mut scratch)?;
             if let Some(parents) = &mut projected.parents {
                 scratch.reserve(parents, positions.len()).map_err(error::external("calls"))?;
@@ -820,7 +814,7 @@ pub(crate) struct Expanded {
     outer: Option<Stored>,
     pallets: Option<Vec<u32>>,
     names: Option<Vec<u32>>,
-    encoded: Option<BinaryViewBuilder>,
+    encoded: Option<BinaryBuilder>,
     parts: Vec<ArrayRef>,
 }
 
@@ -845,12 +839,12 @@ impl Expanded {
             "pallet" => {
                 let outer = self.outer.as_ref().expect("the scan holds outer call labels");
                 let ids = self.pallets.take().expect("the scan projects pallets");
-                views::outer(outer, ids.into_iter(), charge).map_err(error::external("calls"))?
+                bytes::outer(outer, ids.into_iter(), charge).map_err(error::external("calls"))?
             }
             "name" => {
                 let outer = self.outer.as_ref().expect("the scan holds outer call labels");
                 let ids = self.names.take().expect("the scan projects names");
-                views::outer(outer, ids.into_iter(), charge).map_err(error::external("calls"))?
+                bytes::outer(outer, ids.into_iter(), charge).map_err(error::external("calls"))?
             }
             "encoded" => Arc::new(self.encoded.as_mut().expect("the scan projects bytes").finish()),
             "value" => concatenate(field, &self.parts, charge)?,
@@ -858,19 +852,10 @@ impl Expanded {
         })
     }
 
-    fn new(fields: &Fields, calls: &BinaryViewArray, outer: Option<Stored>) -> Self {
+    fn new(fields: &Fields, outer: Option<Stored>) -> Self {
         let parents = fields.iter().any(|field| {
             matches!(field.name().as_str(), "block" | "timestamp" | "extrinsic" | "address")
         });
-        let encoded = if fields.find("encoded").is_some() {
-            let mut builder = BinaryViewBuilder::with_capacity(calls.len());
-            for buffer in calls.data_buffers() {
-                let _ = builder.append_block(buffer.clone());
-            }
-            Some(builder)
-        } else {
-            None
-        };
         Self {
             count: 0,
             parents: if parents { Some(Vec::new()) } else { None },
@@ -878,7 +863,7 @@ impl Expanded {
             outer,
             pallets: fields.find("pallet").map(|_| Vec::new()),
             names: fields.find("name").map(|_| Vec::new()),
-            encoded,
+            encoded: fields.find("encoded").map(|_| BinaryBuilder::with_capacity(0, 0)),
             parts: Vec::new(),
         }
     }
@@ -908,14 +893,11 @@ impl Expanded {
             self.parts.push(part);
         } else {
             if self.encoded.is_some() {
-                charge.grow(count * size_of::<u128>()).map_err(error::external("calls"))?;
+                charge.grow(count * 3 * size_of::<i32>()).map_err(error::external("calls"))?;
             }
-            let view =
-                ByteView::from(*input.calls.views().get(input.row).expect("one view per call"));
             for position in positions {
-                let (offset, value) = input.value(position);
                 self.position(position);
-                self.append(input.outer, view, offset, value, charge)?;
+                self.append(input.outer, input.value(position), charge)?;
             }
         }
         Ok(())
@@ -927,7 +909,7 @@ impl Expanded {
         position: usize,
     ) -> (u32, &'input [u8]) {
         self.position(position);
-        (input.block, input.value(position).1)
+        (input.block, input.value(position))
     }
 
     fn position(&mut self, position: usize) {
@@ -937,22 +919,9 @@ impl Expanded {
         }
     }
 
-    fn append(
-        &mut self,
-        outer: Option<&Stored>,
-        view: ByteView,
-        offset: usize,
-        bytes: &[u8],
-        charge: &mut Charge,
-    ) -> Result<()> {
+    fn append(&mut self, outer: Option<&Stored>, bytes: &[u8], charge: &mut Charge) -> Result<()> {
         if let Some(encoded) = &mut self.encoded {
-            let length = u32::try_from(bytes.len()).expect("a call fits its parent view");
-            if length <= arrow::array::MAX_INLINE_VIEW_LEN {
-                encoded.append_value(bytes);
-            } else {
-                let start = u32::try_from(offset).expect("a call starts inside its parent view");
-                encoded.try_append_view(view.buffer_index, view.offset + start, length)?;
-            }
+            bytes::append(encoded, bytes, charge).map_err(error::external("calls"))?;
         }
         let Some(outer) = outer else { return Ok(()) };
         if self.pallets.is_none() && self.names.is_none() {

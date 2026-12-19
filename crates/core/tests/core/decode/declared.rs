@@ -27,7 +27,7 @@ fn record(name: &str, children: Vec<FieldRef>) -> FieldRef {
 }
 
 fn option(name: &str) -> FieldRef {
-    record(name, vec![field("tag", DataType::Utf8View), field("Some", DataType::UInt16)])
+    record(name, vec![field("tag", DataType::Utf8), field("Some", DataType::UInt16)])
 }
 
 fn program(tree: &Tree, output: &FieldRef) -> Program {
@@ -42,7 +42,7 @@ fn one_batch_widens_reorders_and_pads_selected_members_across_declarations() {
         "value",
         vec![
             Arc::clone(&count),
-            field("skip", DataType::BinaryView),
+            field("skip", DataType::Binary),
             field("change", DataType::Int64),
             option("maybe"),
         ],
@@ -89,8 +89,8 @@ fn one_batch_widens_reorders_and_pads_selected_members_across_declarations() {
     );
     let maybe = values.column(2).as_struct();
     assert!(maybe.is_null(0) && maybe.is_null(3));
-    assert_eq!(maybe.column(0).as_string_view().value(1), "None");
-    assert_eq!(maybe.column(0).as_string_view().value(2), "Some");
+    assert_eq!(maybe.column(0).as_string::<i32>().value(1), "None");
+    assert_eq!(maybe.column(0).as_string::<i32>().value(2), "Some");
     assert_eq!(maybe.column(1).as_primitive::<UInt16Type>().value(2), 12);
 }
 
@@ -113,7 +113,7 @@ fn stored_and_nested_options_keep_all_states() {
     assert!(values.is_null(0));
     assert!(values.is_valid(1) && values.is_valid(2));
     assert_eq!(
-        values.column(0).as_string_view().iter().collect::<Vec<_>>(),
+        values.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
         [None, Some("None"), Some("Some")]
     );
     assert_eq!(
@@ -123,7 +123,7 @@ fn stored_and_nested_options_keep_all_states() {
 }
 
 #[test]
-fn declared_arms_write_flat_views_and_reserve_null_for_inactive_payloads() {
+fn declared_arms_write_flat_tags_and_reserve_null_for_inactive_payloads() {
     let wide = "A_long_arm_name";
     let tree = Tree::Enum(vec![
         Arm { index: 3, name: "Idle".into(), fields: vec![] },
@@ -144,12 +144,9 @@ fn declared_arms_write_flat_views_and_reserve_null_for_inactive_payloads() {
     let value = record(
         "value",
         vec![
-            field("tag", DataType::Utf8View),
+            field("tag", DataType::Utf8),
             option("Active"),
-            record(
-                wide,
-                vec![field("raw", DataType::BinaryView), field("word", DataType::Utf8View)],
-            ),
+            record(wide, vec![field("raw", DataType::Binary), field("word", DataType::Utf8)]),
         ],
     );
     let word = "a string longer than a view";
@@ -160,29 +157,40 @@ fn declared_arms_write_flat_views_and_reserve_null_for_inactive_payloads() {
             .unwrap();
     let results = rows.value().as_struct();
     assert_eq!(results.num_columns(), 3);
-    let tags = results.column(0).as_string_view();
+    let tags = results.column(0).as_string::<i32>();
     assert_eq!(
         tags.iter().collect::<Vec<_>>(),
         [Some("Idle"), Some("Active"), Some("Active"), Some(wide), Some(wide)]
     );
-    assert_eq!(tags.views()[3], tags.views()[4]);
-    assert_eq!(tags.data_buffers()[0].len(), wide.len());
+    assert_eq!(tags.value_data().len(), "IdleActiveActive".len() + 2 * wide.len());
     let active = results.column(1).as_struct();
     assert!(active.is_null(0) && active.is_null(3));
     assert!(active.is_valid(1));
-    assert_eq!(active.column(0).as_string_view().value(1), "None");
+    assert_eq!(active.column(0).as_string::<i32>().value(1), "None");
     assert_eq!(active.column(1).as_primitive::<UInt16Type>().value(2), 42);
     let pair = results.column(2).as_struct();
-    assert_eq!(pair.column(0).as_binary_view().value(3), bytes);
-    assert_eq!(pair.column(1).as_string_view().value(4), word);
+    assert_eq!(pair.column(0).as_binary::<i32>().value(3), bytes);
+    assert_eq!(pair.column(1).as_string::<i32>().value(4), word);
 }
 
 #[test]
-fn one_view_block_per_declaration_keeps_long_tags_after_the_batch() {
+fn a_refused_text_growth_leaves_the_offsets_and_payload_intact() {
+    let mut values = arrow::array::StringBuilder::with_capacity(2, 3);
+    values.append_value("one");
+    let mut charge = decode::limited(1);
+    let error =
+        shukuzo_core::decode::program::bytes::append(&mut values, "two", &mut charge).unwrap_err();
+    assert!(matches!(error, DecodeError::InsufficientMemory { .. }));
+    assert_eq!(charge.bytes(), 0);
+    assert_eq!(values.finish().iter().collect::<Vec<_>>(), [Some("one")]);
+}
+
+#[test]
+fn long_tags_outlive_their_declarations() {
     let first = "First_long_name";
     let second = "Second_long_name";
     let mut charge = decode::limited(1 << 20);
-    let value = record("value", vec![field("tag", DataType::Utf8View)]);
+    let value = record("value", vec![field("tag", DataType::Utf8)]);
     let make = |name: &str, charge: &mut Charge| {
         let tree = Tree::Enum(vec![
             Arm { index: 6, name: name.into(), fields: vec![] },
@@ -201,8 +209,7 @@ fn one_view_block_per_declaration_keeps_long_tags_after_the_batch() {
         rows = rows.extend(&mut [&[6]], &mut charge).unwrap();
         Arc::clone(rows.finish(&mut charge).unwrap().value())
     };
-    let tags = rows.as_struct().column(0).as_string_view();
-    assert_eq!(tags.data_buffers().len(), 2);
+    let tags = rows.as_struct().column(0).as_string::<i32>();
     assert_eq!(
         tags.iter().collect::<Vec<_>>(),
         [Some(first), Some(second), Some("Idle"), Some(first)]
@@ -271,24 +278,24 @@ fn both_indices_are_tested_before_reading_a_payload() {
     let fields = Selection::new(record(
         "call",
         vec![
-            field("pallet", DataType::Utf8View),
-            field("name", DataType::Utf8View),
-            field("encoded", DataType::BinaryView),
+            field("pallet", DataType::Utf8),
+            field("name", DataType::Utf8),
+            field("encoded", DataType::Binary),
         ],
     ));
     let calls = Program::declared(&source, &fields, &mut charge).unwrap();
     let rows = decode::rows(&calls, &[&[1, 2, 1, 1, 77], &[3, 9], &[2, 1, 55]]).unwrap();
     let record = rows.value().as_struct();
     assert_eq!(
-        record.column(0).as_string_view().iter().collect::<Vec<_>>(),
+        record.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("First"), Some("Byte"), Some("Second")]
     );
     assert_eq!(
-        record.column(1).as_string_view().iter().collect::<Vec<_>>(),
+        record.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Recurse"), None, Some("Value")]
     );
-    assert_eq!(record.column(2).as_binary_view().value(0), &[1, 2, 1, 1, 77]);
-    assert_eq!(record.column(2).as_binary_view().value(1), &[3, 9]);
+    assert_eq!(record.column(2).as_binary::<i32>().value(0), &[1, 2, 1, 1, 77]);
+    assert_eq!(record.column(2).as_binary::<i32>().value(1), &[3, 9]);
     assert!(
         matches!(decode::rows(&calls, &[&[2, 9]]), Err(DecodeError::Column { source, field: _, position: 0 }) if matches!(*source, DecodeError::UnknownVariant { index: 9 }))
     );
@@ -303,7 +310,7 @@ fn both_indices_are_tested_before_reading_a_payload() {
     let no_labels = unit_row.value().as_struct();
     assert!(no_labels.column(0).is_null(0));
     assert!(no_labels.column(1).is_null(0));
-    assert_eq!(no_labels.column(2).as_binary_view().iter().collect::<Vec<_>>(), [Some(&[][..])]);
+    assert_eq!(no_labels.column(2).as_binary::<i32>().iter().collect::<Vec<_>>(), [Some(&[][..])]);
     let stored = outer[0].as_ref().unwrap();
     assert_eq!(stored.indices("First", "Value"), Some([1, 1]));
     assert_eq!(stored.indices("Byte", "Value"), None);
@@ -404,11 +411,11 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
         definitions: &[],
         outer: outer.each_ref().map(Option::as_ref),
     };
-    let fields = Selection::new(record("call", vec![field("name", DataType::Utf8View)]));
+    let fields = Selection::new(record("call", vec![field("name", DataType::Utf8)]));
     let calls = Program::declared(&source, &fields, &mut charge).unwrap();
     let rows = decode::rows(&calls, &inputs).unwrap();
     assert_eq!(
-        rows.value().as_struct().column(0).as_string_view().iter().collect::<Vec<_>>(),
+        rows.value().as_struct().column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("None"), Some("Some")]
     );
 }
@@ -435,7 +442,7 @@ fn list_items_widen_and_empty_arrays_consume_no_bytes() {
         vec![
             field("_0", DataType::List(field("item", DataType::Decimal256(39, 0)))),
             field("_1", DataType::List(field("item", DataType::UInt16))),
-            field("_2", DataType::BinaryView),
+            field("_2", DataType::Binary),
             field("_3", DataType::Boolean),
         ],
     );
@@ -448,7 +455,7 @@ fn list_items_widen_and_empty_arrays_consume_no_bytes() {
         &[i256::from(i32::MIN), i256::from(5)]
     );
     assert_eq!(values.column(1).as_list::<i32>().value_offsets(), [0, 0, 0]);
-    assert_eq!(values.column(2).as_binary_view().value(1), b"");
+    assert_eq!(values.column(2).as_binary::<i32>().value(1), b"");
     assert!(values.column(3).as_boolean().value(1));
 }
 
@@ -475,7 +482,7 @@ fn checked_skip_and_budget_refusals_do_not_publish_a_batch() {
         (None, Tree::Primitive(TypeDefPrimitive::Str)),
         (None, Tree::Bytes(None)),
     ]);
-    let field = record("row", vec![field("_1", DataType::BinaryView)]);
+    let field = record("row", vec![field("_1", DataType::Binary)]);
     let mut charge = decode::limited(1);
     assert!(matches!(
         Program::declared(&(&tree).into(), &Selection::new(Arc::clone(&field)), &mut charge),
@@ -508,7 +515,7 @@ fn projecting_a_stored_option_to_its_tag_keeps_absence_distinct() {
         index: 7,
         fields: vec![],
     }])));
-    let tag = field("tag", DataType::Utf8View);
+    let tag = field("tag", DataType::Utf8);
     let mut selection =
         Selection::new(record("f", vec![Arc::clone(&tag), record("Some", vec![tag])]));
     selection.reserve(&[]);
@@ -521,7 +528,7 @@ fn projecting_a_stored_option_to_its_tag_keeps_absence_distinct() {
         batch.extend(&mut [&[0], &[1, 7]], &mut charge).unwrap().finish(&mut charge).unwrap();
     assert!(Arc::ptr_eq(rows.field(), selection.field()));
     assert_eq!(
-        rows.value().as_struct().column(0).as_string_view().iter().collect::<Vec<_>>(),
+        rows.value().as_struct().column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
         [None, Some("None"), Some("Some")]
     );
 }
@@ -542,7 +549,7 @@ fn multi_field_arms_spend_the_record_level_before_execution() {
         output = record(
             "next",
             vec![
-                field("tag", DataType::Utf8View),
+                field("tag", DataType::Utf8),
                 record("A", vec![output, field("pad", DataType::UInt8)]),
             ],
         );
@@ -550,7 +557,7 @@ fn multi_field_arms_spend_the_record_level_before_execution() {
             let mut input = [1, 0].repeat(levels);
             input.resize(3 * levels + 1, 0);
             let result = decode::rows(&program(&tree, &output), &[&input]).unwrap();
-            assert_eq!(result.value().as_struct().column(0).as_string_view().value(0), "A");
+            assert_eq!(result.value().as_struct().column(0).as_string::<i32>().value(0), "A");
         }
     }
     assert!(matches!(
@@ -587,7 +594,7 @@ fn nested_lists_keep_empty_items_and_require_their_length() {
 #[test]
 fn refusals_keep_the_input_position_through_gathers_and_lists() {
     let inner = Tree::Enum(vec![Arm { index: 7, name: "Busy".into(), fields: vec![] }]);
-    let output = record("state", vec![field("tag", DataType::Utf8View)]);
+    let output = record("state", vec![field("tag", DataType::Utf8)]);
     let direct = program(&inner, &output);
     let mut charge = Charge::default();
     for (mut inputs, expected) in [([&[7][..], &[9]], 1), ([&[9][..], &[7]], 0)] {
@@ -605,7 +612,7 @@ fn refusals_keep_the_input_position_through_gathers_and_lists() {
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &output) && matches!(*source, DecodeError::UnknownVariant { index: 9 })));
 
-    let words = field("word", DataType::Utf8View);
+    let words = field("word", DataType::Utf8);
     let list = program(
         &Tree::Option(Box::new(Tree::List {
             length: None,
@@ -750,12 +757,12 @@ fn recursive_members_end_before_the_next_selected_field() {
     };
     let mut charge = Charge::default();
     let tail = field("_1", DataType::UInt16);
-    let output = record("value", vec![field("_0", DataType::BinaryView), Arc::clone(&tail)]);
+    let output = record("value", vec![field("_0", DataType::Binary), Arc::clone(&tail)]);
     let all = Program::declared(&(&source).into(), &Selection::new(output), &mut charge).unwrap();
     let rows = decode::rows(&all, &[&[1, 1, 0, 9], &[0, 8]]).unwrap();
     let record_values = rows.value().as_struct();
-    assert_eq!(record_values.column(0).as_binary_view().value(0), &[1, 1, 0]);
-    assert_eq!(record_values.column(0).as_binary_view().value(1), &[0]);
+    assert_eq!(record_values.column(0).as_binary::<i32>().value(0), &[1, 1, 0]);
+    assert_eq!(record_values.column(0).as_binary::<i32>().value(1), &[0]);
     let selection = Selection::new(record("value", vec![tail]));
     let projected = Program::declared(&(&source).into(), &selection, &mut charge).unwrap();
     let rows = decode::rows(&projected, &[&[1, 1, 0, 9], &[0, 8]]).unwrap();
@@ -800,9 +807,9 @@ fn a_shared_recursive_body_reports_the_member_that_entered_it() {
         root: Tree::Record(vec![(None, Tree::Recursive(0)), (None, Tree::Recursive(0))]),
         definitions: vec![Tree::Option(Box::new(Tree::Recursive(0)))],
     };
-    let second = field("_1", DataType::BinaryView);
+    let second = field("_1", DataType::Binary);
     for children in
-        [vec![field("_0", DataType::BinaryView), Arc::clone(&second)], vec![Arc::clone(&second)]]
+        [vec![field("_0", DataType::Binary), Arc::clone(&second)], vec![Arc::clone(&second)]]
     {
         let selection = Selection::new(record("pair", children));
         let program =
@@ -923,9 +930,9 @@ fn non_enum_outer_does_not_take_nested_outer_labels() {
     let source =
         Binding { tree: &Tree::OuterEvent, definitions: &[], outer: [Some(&call), Some(&event)] };
     let fields = vec![
-        Field::new("pallet", DataType::Utf8View, true),
-        Field::new("name", DataType::Utf8View, true),
-        Field::new("encoded", DataType::BinaryView, true),
+        Field::new("pallet", DataType::Utf8, true),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("encoded", DataType::Binary, true),
     ];
     let field = Arc::new(Field::new("event", DataType::Struct(fields.into()), false));
     let mut charge = Charge::default();
@@ -935,10 +942,10 @@ fn non_enum_outer_does_not_take_nested_outer_labels() {
     assert_eq!(rest, b"");
     let column = rows.finish(&mut charge).unwrap();
     let values = column.value().as_struct();
-    assert_eq!(values.column(0).as_string_view().iter().collect::<Vec<_>>(), [None]);
-    assert_eq!(values.column(1).as_string_view().iter().collect::<Vec<_>>(), [None]);
+    assert_eq!(values.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [None]);
+    assert_eq!(values.column(1).as_string::<i32>().iter().collect::<Vec<_>>(), [None]);
     assert_eq!(
-        values.column(2).as_binary_view().iter().collect::<Vec<_>>(),
+        values.column(2).as_binary::<i32>().iter().collect::<Vec<_>>(),
         [Some(&[0_u8, 0][..])]
     );
 }

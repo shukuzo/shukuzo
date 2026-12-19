@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, BinaryViewBuilder};
+use arrow::array::{ArrayRef, AsArray as _, BinaryBuilder};
 use parity_scale_codec::Encode;
 use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, TypeInfo};
@@ -49,7 +49,7 @@ pub(crate) fn run() {
             let mut decode = || columns::finish(columns::fill(&program, &inputs, &mut rest));
             let column = Arc::clone(decode().value());
             let library = || -> ArrayRef {
-                let mut encoded = BinaryViewBuilder::with_capacity(count);
+                let mut encoded = BinaryBuilder::with_capacity(count, 0);
                 for &input in &inputs {
                     validate(input);
                     encoded.append_value(input);
@@ -62,7 +62,7 @@ pub(crate) fn run() {
             };
             assert_eq!(encode(), encoded[..count]);
             let copy = || {
-                let values = column.as_binary_view();
+                let values = column.as_binary::<i32>();
                 (0..count)
                     .map(|row| {
                         let input = values.value(row);

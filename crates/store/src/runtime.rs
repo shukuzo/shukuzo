@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::sync::{Arc, OnceLock, Weak};
 
+use arrow::array::BinaryBuilder;
 use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::Mutex;
@@ -13,10 +14,11 @@ use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use schnellru::{ByLength, LruMap};
 use serde_json::value::RawValue;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::scale::{self, ScaleError};
 use shukuzo_executor::Executor;
+use sp_core::H256;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
-use sp_core::{H256, OpaqueMetadata};
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
 
@@ -458,17 +460,22 @@ impl Prepared {
 
     /// Reads the original export under the preparation lock. API 2 may have selected
     /// a different export for typing.
-    fn legacy_metadata<C: core::borrow::Borrow<Code>, F: FnOnce() -> Result<C, StoreError>>(
+    fn legacy_metadata<
+        C: core::borrow::Borrow<Code>,
+        F: FnOnce() -> Result<C, StoreError>,
+        T,
+        Read: FnOnce(&[u8]) -> Result<T, StoreError>,
+    >(
         &self,
         code: F,
-        charge: Option<&mut shukuzo_core::memory::Charge>,
-    ) -> Result<OpaqueMetadata, StoreError> {
+        read: Read,
+    ) -> Result<T, StoreError> {
         if let Some(response) = self.legacy.response.get() {
-            return opaque(response, charge);
+            return read(payload(response, None)?);
         }
         let code = code()?;
         let bytes = code.borrow().call(&OFFCHAIN, Call::METADATA.method(), &[])?;
-        let metadata = opaque(&bytes, charge)?;
+        let metadata = read(payload(&bytes, None)?)?;
         code.borrow().publish(
             self,
             Preparation {
@@ -604,27 +611,17 @@ fn payload(mut bytes: &[u8], version: Option<u32>) -> Result<&[u8], StoreError> 
     Ok(metadata)
 }
 
-fn opaque(
-    bytes: &[u8],
-    charge: Option<&mut shukuzo_core::memory::Charge>,
-) -> Result<OpaqueMetadata, StoreError> {
-    if let Some(charge) = charge {
-        charge.grow(bytes.len())?;
-    }
-    Ok(scale::decode_all(bytes)?)
-}
-
-/// Reads the executing code's version and, with a destination charge, its RPC metadata.
+/// Reads the executing code's version and appends its RPC metadata when projected.
 pub fn record(
     view: &crate::ReadView,
     hash: &[u8; DIGEST_BYTES],
-    metadata: Option<&mut shukuzo_core::memory::Charge>,
-) -> Result<(RuntimeVersion, Option<Vec<u8>>), StoreError> {
+    metadata: Option<(&mut BinaryBuilder, &mut Charge)>,
+) -> Result<RuntimeVersion, StoreError> {
     let read = &view.committed().read;
-    let Some(charge) = metadata else {
+    let Some((column, charge)) = metadata else {
         let facts =
             row::<Resolution>(read, hash, crate::error::scale)?.ok_or(StoreError::MissingRecord)?;
-        return Ok((facts.version, None));
+        return Ok(facts.version);
     };
     let store = view.store();
     let facts = preparation(store, hash, || load(read, hash))?.ok_or(StoreError::MissingRecord)?;
@@ -632,11 +629,14 @@ pub fn record(
         return Err(StoreError::UnreadDeclaration(Box::new(reason.clone())));
     }
     let _preparing_guard = facts.preparing.lock();
-    let bytes = facts.legacy_metadata(
+    facts.legacy_metadata(
         || crate::code::history::runtime(store, hash, Some(Arc::clone(&facts))),
-        Some(charge),
+        |bytes| {
+            shukuzo_core::decode::program::bytes::append(column, bytes, charge)
+                .map_err(StoreError::from)
+        },
     )?;
-    Ok((facts.version.clone(), Some(sp_core::Bytes::from(bytes).0)))
+    Ok(facts.version.clone())
 }
 
 impl Store {
@@ -1061,9 +1061,7 @@ impl Code {
         if let Some(serialized) = facts.serialized.get() {
             return Ok(Arc::clone(serialized));
         }
-        let metadata = facts.legacy_metadata(|| Ok(self), None)?;
-        let serialized =
-            Arc::from(serde_json::value::to_raw_value(&sp_core::Bytes::from(metadata))?);
+        let serialized = facts.legacy_metadata(|| Ok(self), response_json)?;
         Ok(Arc::clone(facts.serialized.get_or_init(|| serialized)))
     }
 

@@ -664,7 +664,7 @@ async fn functions_read_prepared_code_by_hash() {
         assert_eq!(ids.value(index), id);
         assert_eq!(versions.value(index), *number);
     }
-    assert_eq!(column("metadata").as_binary_view().value(0), legacy);
+    assert_eq!(column("metadata").as_binary::<i32>().value(0), legacy);
     assert_eq!(
         prepared.serialized_metadata().unwrap().get(),
         format!(r#""0x{}""#, hex::encode(legacy))
@@ -981,7 +981,7 @@ async fn metadata_batches_split_at_batch_bytes() {
             .column_by_name("spec_version")
             .unwrap()
             .as_primitive::<arrow::datatypes::UInt32Type>();
-        let metadata = batch.column_by_name("metadata").unwrap().as_binary_view();
+        let metadata = batch.column_by_name("metadata").unwrap().as_binary::<i32>();
         for row in 0..batch.num_rows() {
             let bytes = metadata.value(row);
             observed.push((versions.value(row), bytes.len(), bytes[0]));

@@ -2,9 +2,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
-    FixedSizeListArray, Int32Array, Int64Array, LargeBinaryArray, ListArray, RecordBatch,
-    StringArray, StringViewArray, StructArray, UInt8Array, UInt32Array,
+    Array as _, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, FixedSizeListArray,
+    Int32Array, Int64Array, LargeBinaryArray, ListArray, RecordBatch, StringArray, StructArray,
+    UInt8Array, UInt32Array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Int32Type};
@@ -67,10 +67,10 @@ fn columns() -> Vec<ArrayRef> {
         Arc::new(UInt8Array::from_iter_values(0..20)),
         Some(NullBuffer::from(vec![true, true, false, true, true])),
     );
-    let names: ArrayRef = Arc::new(StringViewArray::from_iter(strings.iter().take(5).cloned()));
+    let names: ArrayRef = Arc::new(StringArray::from_iter(strings.iter().take(5).cloned()));
     let record = StructArray::new(
         vec![
-            Arc::new(Field::new("name", DataType::Utf8View, true)),
+            Arc::new(Field::new("name", DataType::Utf8, true)),
             Arc::new(Field::new("index", DataType::UInt32, false)),
         ]
         .into(),
@@ -86,7 +86,7 @@ fn columns() -> Vec<ArrayRef> {
         Arc::new(BinaryArray::from_opt_vec(bytes.iter().take(5).copied().collect())),
         Arc::new(LargeBinaryArray::from_opt_vec(bytes.iter().take(5).copied().collect())),
         Arc::clone(&names),
-        Arc::new(BinaryViewArray::from_iter(bytes.iter().take(5).copied())),
+        Arc::new(BinaryArray::from_iter(bytes.iter().take(5).copied())),
         Arc::new(list),
         Arc::new(fixed),
         Arc::new(record),
@@ -150,10 +150,8 @@ fn a_budget_of_exactly_the_admitted_size_charges_every_layout() {
 
 #[test]
 fn a_buffer_kept_after_its_batch_stays_charged_until_it_drops() {
-    let strings = StringViewArray::from_iter((0..8).map(|index| Some(long(index))));
-    let payload = strings.data_buffers()[0].clone();
-    let capacity = payload.capacity();
-    drop(payload);
+    let strings = StringArray::from_iter((0..8).map(|index| Some(long(index))));
+    let capacity = strings.values().capacity();
     let integers: ArrayRef = Arc::new(UInt32Array::from_iter_values(0..8));
     let batch = batch(vec![Arc::new(strings), Arc::clone(&integers)]);
     drop(integers);

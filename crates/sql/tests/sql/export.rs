@@ -3,10 +3,10 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
-    Decimal256Array, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Float64Array,
-    Int8Array, ListArray, NullArray, StringArray, StringViewArray, StructArray,
-    TimestampMillisecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array as _, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array,
+    DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Float64Array, Int8Array, ListArray,
+    NullArray, StringArray, StructArray, TimestampMillisecondArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{
@@ -180,11 +180,11 @@ fn text_forms_print_one_text_for_each_value() {
     };
     let zero = [0_u8; 32];
     let address = AccountId32::new(zero).to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
-    let who = Field::new("who", DataType::Utf8View, true);
+    let who = Field::new("who", DataType::Utf8, true);
     let nested_account: ArrayRef = Arc::new(
         StructArray::try_new(
             vec![who].into(),
-            vec![Arc::new(StringViewArray::from_iter([Some(address.as_str()), None]))],
+            vec![Arc::new(StringArray::from_iter([Some(address.as_str()), None]))],
             valid(),
         )
         .unwrap(),
@@ -238,7 +238,7 @@ fn text_forms_print_one_text_for_each_value() {
     let columns: [(&str, ArrayRef); 17] = [
         ("flag", Arc::new(BooleanArray::from(vec![Some(true), None]))),
         ("text", Arc::new(StringArray::from(vec![Some(""), None]))),
-        ("view", Arc::new(StringViewArray::from_iter([Some("a,\"b\""), None]))),
+        ("quoted", Arc::new(StringArray::from_iter([Some("a,\"b\""), None]))),
         ("small", Arc::new(Int8Array::from(vec![Some(-1), None]))),
         ("large", Arc::new(UInt64Array::from(vec![Some(u64::MAX), None]))),
         ("amount", Arc::new(amount)),
@@ -247,10 +247,10 @@ fn text_forms_print_one_text_for_each_value() {
             Arc::new(TimestampMillisecondArray::from(vec![Some(20), None]).with_timezone("UTC")),
         ),
         ("bytes", Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), None]))),
-        ("view_bytes", Arc::new(BinaryViewArray::from_iter([Some(&b""[..]), None]))),
+        ("empty_bytes", Arc::new(BinaryArray::from_iter([Some(&b""[..]), None]))),
         ("fixed", fixed(2, b"ab")),
         ("hash", fixed(32, &[0x11; 32])),
-        ("account", Arc::new(StringViewArray::from_iter([Some(address.as_str()), None]))),
+        ("account", Arc::new(StringArray::from_iter([Some(address.as_str()), None]))),
         ("nested_account", nested_account),
         ("list", list),
         ("array", array),
@@ -307,7 +307,7 @@ fn text_forms_print_one_text_for_each_value() {
     assert_eq!(
         String::from_utf8(bytes(write(&batch, Format::Json))).unwrap(),
         format!(
-            r#"[{{"flag":true,"text":"","view":"a,\"b\"","small":-1,"large":{large},"amount":{max},"time":"1970-01-01T00:00:00.020Z","bytes":"0x00ff","view_bytes":"0x","fixed":"0x6162","hash":"{hash}","account":"{address}","nested_account":{{"who":"{address}"}},"list":["0x01",null],"array":[1,2],"choice":{{"tag":0,"variants":{{"some":7,"none":null}}}},"unit":null}},{{{nulls}}}]"#
+            r#"[{{"flag":true,"text":"","quoted":"a,\"b\"","small":-1,"large":{large},"amount":{max},"time":"1970-01-01T00:00:00.020Z","bytes":"0x00ff","empty_bytes":"0x","fixed":"0x6162","hash":"{hash}","account":"{address}","nested_account":{{"who":"{address}"}},"list":["0x01",null],"array":[1,2],"choice":{{"tag":0,"variants":{{"some":7,"none":null}}}},"unit":null}},{{{nulls}}}]"#
         )
     );
     let amount: ArrayRef = Arc::new(
@@ -515,11 +515,11 @@ fn export_parquet_preserves_accepted_types() {
         Some(arrow::datatypes::IntervalDayTime::new(3, -7)),
     ])));
     let strings = StringArray::from(vec![Some(""), None, Some("\u{d55c}\u{ae00}")]);
-    for kind in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+    for kind in [DataType::Utf8, DataType::LargeUtf8] {
         arrays.push(arrow::compute::cast(&strings, &kind).unwrap());
     }
     let binary = BinaryArray::from(vec![Some(&b""[..]), None, Some(&b"\0\xff"[..])]);
-    for kind in [DataType::Binary, DataType::LargeBinary, DataType::BinaryView] {
+    for kind in [DataType::Binary, DataType::LargeBinary] {
         arrays.push(arrow::compute::cast(&binary, &kind).unwrap());
     }
     arrays.push(Arc::new(
@@ -535,12 +535,7 @@ fn export_parquet_preserves_accepted_types() {
         let kind = values.data_type();
         if matches!(
             kind,
-            DataType::Null
-                | DataType::Boolean
-                | DataType::Float16
-                | DataType::Interval(_)
-                | DataType::Utf8View
-                | DataType::BinaryView
+            DataType::Null | DataType::Boolean | DataType::Float16 | DataType::Interval(_)
         ) || matches!(kind, DataType::Decimal128(precision,_) | DataType::Decimal256(precision,_) if *precision > 18)
         {
             continue;

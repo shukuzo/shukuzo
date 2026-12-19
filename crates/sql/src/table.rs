@@ -213,14 +213,6 @@ impl<F, I> Batches<F, I> {
     }
 }
 
-/// `schema` in the view types a typed read of its files produces.
-pub(crate) fn views(schema: &SchemaRef) -> SchemaRef {
-    Arc::new(Schema::new_with_metadata(
-        schema.fields().iter().map(|field| shukuzo_core::schema::view(field)).collect::<Vec<_>>(),
-        schema.metadata().clone(),
-    ))
-}
-
 pub(crate) fn empty(schema: SchemaRef) -> Result<LogicalPlan> {
     LogicalPlanBuilder::scan(
         "empty",
@@ -257,16 +249,11 @@ pub(crate) fn body_fields(schema: &SchemaRef) -> SchemaRef {
     if let Some((_, value)) = schema.fields().find("value")
         && let DataType::Struct(members) = value.data_type()
     {
-        fields.extend(
-            members
-                .iter()
-                .filter(|member| member.name() != "call")
-                .map(|field| Arc::new(shukuzo_core::schema::view(field))),
-        );
+        fields.extend(members.iter().filter(|member| member.name() != "call").cloned());
     }
     fields.push(Arc::new(crate::block::BlocksColumn::Hash.field()));
     fields.push(Arc::new(Field::new("size", DataType::UInt32, false)));
-    fields.push(Arc::new(Field::new("encoded", DataType::BinaryView, false)));
+    fields.push(Arc::new(Field::new("encoded", DataType::Binary, false)));
     Arc::new(Schema::new(fields))
 }
 

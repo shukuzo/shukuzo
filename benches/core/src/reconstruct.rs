@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, BinaryViewArray, FixedSizeBinaryArray, ListArray, StringViewArray, StructArray,
-    UInt32Array,
+    Array, BinaryArray, FixedSizeBinaryArray, ListArray, StringArray, StructArray, UInt32Array,
 };
 use arrow::datatypes::Field;
 use frame_decode::storage::StorageTypeInfo as _;
@@ -142,7 +141,7 @@ impl<'a> Native<'a> {
     fn validate(&self, row: usize) -> Result<usize, &'static str> {
         require(self.records.is_valid(row), "record null")?;
         let phase: &StructArray = cast(self.records.column(0).as_ref());
-        let variant: &StringViewArray = cast(phase.column(0).as_ref());
+        let variant: &StringArray = cast(phase.column(0).as_ref());
         let applied: &UInt32Array = cast(phase.column(1).as_ref());
         require(phase.is_valid(row) && variant.is_valid(row), "phase null")?;
         let phase_size = match variant.value(row) {
@@ -157,7 +156,7 @@ impl<'a> Native<'a> {
             _ => return Err("phase tag"),
         };
         let event: &StructArray = cast(self.records.column(1).as_ref());
-        let encoded: &BinaryViewArray = cast(event.column(2).as_ref());
+        let encoded: &BinaryArray = cast(event.column(2).as_ref());
         require(event.is_valid(row) && encoded.is_valid(row), "event null")?;
         let bytes = encoded.value(row);
         let mut input = bytes;
@@ -179,7 +178,7 @@ impl<'a> Native<'a> {
 
     fn write(&self, row: usize, output: &mut Vec<u8>) {
         let phase: &StructArray = cast(self.records.column(0).as_ref());
-        let variant: &StringViewArray = cast(phase.column(0).as_ref());
+        let variant: &StringArray = cast(phase.column(0).as_ref());
         match variant.value(row) {
             "ApplyExtrinsic" => {
                 let applied: &UInt32Array = cast(phase.column(1).as_ref());
@@ -191,7 +190,7 @@ impl<'a> Native<'a> {
             _ => unreachable!("validated phase"),
         }
         let event: &StructArray = cast(self.records.column(1).as_ref());
-        let bytes: &BinaryViewArray = cast(event.column(2).as_ref());
+        let bytes: &BinaryArray = cast(event.column(2).as_ref());
         output.extend_from_slice(bytes.value(row));
         let topics: &ListArray = cast(self.records.column(2).as_ref());
         let values: &FixedSizeBinaryArray = cast(topics.values().as_ref());

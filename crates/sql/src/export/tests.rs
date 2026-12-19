@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, Date32Array, DurationMillisecondArray, DurationSecondArray,
-    ListArray, RecordBatch, StringArray, StringViewArray, StructArray, TimestampSecondArray,
+    ListArray, RecordBatch, StringArray, StructArray, TimestampSecondArray,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema};
@@ -102,7 +102,7 @@ fn exports_refuse_repeated_column_names_before_writing() {
 }
 
 fn text(word: &str) -> ArrayRef {
-    Arc::new(StringViewArray::from_iter_values([word]))
+    Arc::new(StringArray::from_iter_values([word]))
 }
 
 #[test]

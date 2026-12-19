@@ -204,28 +204,37 @@ impl KeyPart {
             )));
         }
         let bytes = if let DataType::FixedSizeBinary(width) = target {
-            usize::try_from(*width).expect("a binary width is nonnegative")
+            rows * usize::try_from(*width).expect("a binary width is nonnegative")
         } else if integer {
-            target.primitive_width().expect("an integer has a fixed width")
+            rows * target.primitive_width().expect("an integer has a fixed width")
         } else {
-            size_of::<u128>()
+            (rows + 1) * size_of::<i32>()
         };
         let copied = if let DataType::FixedSizeBinary(width) = source
-            && *target == DataType::BinaryView
-            && width.cast_unsigned() > arrow::array::MAX_INLINE_VIEW_LEN
+            && *target == DataType::Binary
         {
             let present = match value {
                 ColumnarValue::Array(array) => rows - array.null_count(),
                 ColumnarValue::Scalar(scalar) => usize::from(!scalar.is_null()),
             };
             present * usize::try_from(width).expect("a binary width is nonnegative")
+        } else if matches!(target, DataType::Utf8 | DataType::Binary) {
+            match value {
+                ColumnarValue::Array(array) if source == DataType::Utf8View => {
+                    array.as_string_view().total_bytes_len()
+                }
+                ColumnarValue::Array(array) if source == DataType::BinaryView => {
+                    array.as_binary_view().total_bytes_len()
+                }
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some(payload))) => payload.len(),
+                ColumnarValue::Scalar(ScalarValue::BinaryView(Some(payload))) => payload.len(),
+                ColumnarValue::Array(_) | ColumnarValue::Scalar(_) => 0,
+            }
         } else {
             0
         };
-        charge.grow(rows * bytes + rows.div_ceil(8) + copied).map_err(lookup::memory)?;
-        if source.is_string()
-            && let DataType::FixedSizeBinary(width) = target
-        {
+        charge.grow(bytes + rows.div_ceil(8) + copied).map_err(lookup::memory)?;
+        if hex && let DataType::FixedSizeBinary(width) = target {
             let mut scratch = charge.split(0);
             if source != DataType::Utf8View {
                 scratch.grow(rows * size_of::<u128>()).map_err(lookup::memory)?;
@@ -292,7 +301,7 @@ pub(crate) fn table(
             .view
             .require_point(&statement.tables.head, &entry, block)
             .map_err(error::external("storage"))?;
-        crate::table::empty(crate::table::views(&aligned.fields()))?
+        crate::table::empty(aligned.fields())?
     } else {
         let prefix = match lookup {
             Lookup::Key(suffix) => {

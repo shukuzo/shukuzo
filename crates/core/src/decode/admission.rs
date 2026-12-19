@@ -1,6 +1,6 @@
 use arrow::array::{
     ArrayBuilder, ArrayData, ArrayRef, BinaryBuilder, BooleanBuilder, Decimal256Builder,
-    FixedSizeBinaryBuilder, FixedSizeListBuilder, ListBuilder, StringViewBuilder, StructBuilder,
+    FixedSizeBinaryBuilder, FixedSizeListBuilder, ListBuilder, StructBuilder,
 };
 use arrow::buffer::Buffer;
 use arrow::datatypes::DataType;
@@ -66,9 +66,7 @@ pub(crate) fn builder(
             }
         }
         DataType::Binary
-        | DataType::BinaryView
         | DataType::Utf8
-        | DataType::Utf8View
         | DataType::Null
         | DataType::Boolean
         | DataType::UInt8
@@ -89,11 +87,6 @@ pub(crate) fn builder(
 
 pub(crate) fn builder_node(admit: &mut Charge, data: &DataType) -> Result<(), DecodeError> {
     builder_header(admit)?;
-    if matches!(data, DataType::Utf8View) {
-        // reason: a view builder outgrows the header every builder is charged; only the
-        // columns that build one pay for it, as the header charges three of each.
-        reserve(admit, 3 * size_of::<StringViewBuilder>())?;
-    }
     if let DataType::Struct(fields) = data {
         vector::<(usize, Option<(usize, usize, u64)>)>(admit, 1)?;
         vector::<(Box<dyn ArrayBuilder>, ArrayRef)>(admit, fields.len() + 8)?;
@@ -177,7 +170,6 @@ pub(crate) fn width(data: &DataType) -> usize {
         | DataType::Binary
         | DataType::Utf8
         | DataType::List(_) => 5,
-        DataType::BinaryView | DataType::Utf8View => 17,
         DataType::Boolean | DataType::Struct(_) | DataType::FixedSizeList(_, _) => 1,
         // reason: the schema admits only these Arrow datatypes.
         _ => unreachable!("accepted SCALE Arrow mapping"),

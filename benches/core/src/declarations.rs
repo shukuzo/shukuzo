@@ -9,7 +9,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::Runtime;
 
-use crate::view_cases;
+use crate::fields;
 
 const CALLS: u32 = 256;
 
@@ -99,7 +99,7 @@ fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: 
                 let fields = selected
                     .0
                     .iter()
-                    .map(|field| Arc::new(view_cases::construct(field)))
+                    .map(|field| Arc::new(fields::construct(field)))
                     .collect::<Vec<_>>();
                 (fields, hashers.clone())
             };

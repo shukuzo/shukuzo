@@ -269,9 +269,9 @@ fn list_and_binary_values_decode_by_block() {
         let value = batch.column_by_name("value").unwrap();
         assert_eq!(value.null_count(), 0);
         if shape == scale_info::meta_type::<Vec<u8>>() {
-            assert_eq!(value.data_type(), &arrow::datatypes::DataType::BinaryView);
+            assert_eq!(value.data_type(), &arrow::datatypes::DataType::Binary);
             let actual: Vec<&[u8]> =
-                (0..value.len()).map(|row| value.as_binary_view().value(row)).collect();
+                (0..value.len()).map(|row| value.as_binary::<i32>().value(row)).collect();
             assert_eq!(actual, [&[7_u8, 9, 11][..], &[][..], &[13_u8, 17][..]]);
         } else if shape == scale_info::meta_type::<Vec<Vec<u32>>>() {
             let lists = value.as_any().downcast_ref::<ListArray>().unwrap();
@@ -327,7 +327,7 @@ fn decoded_item_lists(lists: &ListArray) -> Vec<Vec<DecodedItem>> {
     for row in 0..lists.len() {
         let items = lists.value(row);
         let items = items.as_struct();
-        let tags = items.column_by_name("tag").unwrap().as_string_view();
+        let tags = items.column_by_name("tag").unwrap().as_string::<i32>();
         let leaves =
             items.column_by_name("Leaf").unwrap().as_primitive::<arrow::datatypes::UInt32Type>();
         let branches = items.column_by_name("Branch").unwrap().as_list::<i32>();

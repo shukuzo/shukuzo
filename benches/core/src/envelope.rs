@@ -89,7 +89,7 @@ impl Extrinsics {
         let extensions_field = if wire.root.versions.is_empty() {
             Field::new("extensions", DataType::Null, true)
         } else {
-            let mut fields = vec![Field::new("tag", DataType::Utf8View, false)];
+            let mut fields = vec![Field::new("tag", DataType::Utf8, false)];
             for (version, declared) in &wire.root.versions {
                 let record = Tree::Record(
                     declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),

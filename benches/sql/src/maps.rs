@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, UInt32Array};
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionConfig;
 use frame_metadata::v14;
@@ -170,10 +170,7 @@ fn build<F: Fn(u32) -> Vec<u8>>(
 }
 
 fn fields(storage: &DeclaredStorage, columns: &[usize]) -> SchemaRef {
-    let selected = storage.fields().project(columns).unwrap();
-    Arc::new(Schema::new(
-        selected.fields().iter().map(|field| shukuzo_core::schema::view(field)).collect::<Vec<_>>(),
-    ))
+    Arc::new(storage.fields().project(columns).unwrap())
 }
 
 fn verify(
@@ -304,16 +301,7 @@ fn direct(
         let versions: Vec<_> = rows.iter().map(|row| row.version().unwrap()).collect();
         let mut batch_admit = decoding.split(0);
         let batch = storage.decode_versions(&versions, columns, &mut batch_admit);
-        let cols = batch
-            .columns()
-            .iter()
-            .zip(schema.fields())
-            .map(|(column, field)| {
-                decoding.grow(shukuzo_store::schema::view_bytes(column.as_ref()).unwrap()).unwrap();
-                arrow::compute::cast(column, field.data_type()).unwrap()
-            })
-            .collect();
-        batches.push(RecordBatch::try_new(Arc::clone(&schema), cols).unwrap());
+        batches.push(batch);
     }
     let combined = arrow::compute::concat_batches(&schema, &batches).unwrap();
     decoding.grow(combined.get_array_memory_size() * 2 + combined.num_rows() * 8).unwrap();

@@ -292,7 +292,7 @@ fn an_opaque_address_names_no_account_and_keeps_its_bytes() {
         ));
         let row = round_trip(&table, payload, false);
         let row = row.as_any().downcast_ref::<StructArray>().unwrap();
-        let encoded = row.column_by_name("address").unwrap().as_binary_view();
+        let encoded = row.column_by_name("address").unwrap().as_binary::<i32>();
         assert_eq!(encoded.value(0), address.encode());
     }
 }
@@ -334,15 +334,15 @@ fn kept_extrinsics_reconstruct() {
             if sample == Some(index) {
                 let call_col = row.as_struct().column_by_name("call").unwrap().as_struct();
                 assert_eq!(
-                    call_col.column_by_name("pallet").unwrap().as_string_view().value(0),
+                    call_col.column_by_name("pallet").unwrap().as_string::<i32>().value(0),
                     decoded.pallet_name()
                 );
                 assert_eq!(
-                    call_col.column_by_name("name").unwrap().as_string_view().value(0),
+                    call_col.column_by_name("name").unwrap().as_string::<i32>().value(0),
                     decoded.call_name()
                 );
                 assert_eq!(
-                    call_col.column_by_name("encoded").unwrap().as_binary_view().value(0),
+                    call_col.column_by_name("encoded").unwrap().as_binary::<i32>().value(0),
                     &bytes[decoded.call_data_range()]
                 );
             }
@@ -439,7 +439,7 @@ fn extrinsic_identity_is_metadata_bound() {
         row.as_any().downcast_ref::<StructArray>().unwrap().column_by_name("address").unwrap();
     let mut expected_buf = [0_u8; 50];
     let expected_ss58 = ss58::Format::bind(42).unwrap().encode(&[53; 32], &mut expected_buf);
-    assert_eq!(signer.as_string_view().value(0), expected_ss58);
+    assert_eq!(signer.as_string::<i32>().value(0), expected_ss58);
     let _ = round_trip(&body(legacy(scale_info::meta_type::<[u8; 32]>())), payload.clone(), false);
     let RuntimeMetadata::V15(mut renamed) = legacy(scale_info::meta_type::<AccountId32>()) else {
         unreachable!()
@@ -671,7 +671,7 @@ fn nested_calls_close_to_runtime_depth() {
             .as_struct()
             .column_by_name("encoded")
             .unwrap()
-            .as_binary_view()
+            .as_binary::<i32>()
             .value(0),
         nested(257)
     );
@@ -682,7 +682,13 @@ fn nested_calls_close_to_runtime_depth() {
         assert_eq!(rest, [0_u8; 0]);
         let column = decoder.finish(&mut charge).unwrap();
         assert_eq!(
-            column.value().as_struct().column_by_name("encoded").unwrap().as_binary_view().value(0),
+            column
+                .value()
+                .as_struct()
+                .column_by_name("encoded")
+                .unwrap()
+                .as_binary::<i32>()
+                .value(0),
             encoded
         );
         let bytes = body_bytes(depth);
@@ -724,10 +730,10 @@ fn recursive_addresses_keep_each_rows_bytes_and_metadata() {
         assert_eq!(rows.len(), 5);
         assert!(rows.is_null(3));
         let address = rows.as_struct().column_by_name("address").unwrap().as_struct();
-        let raw = address.column_by_name("Raw").unwrap().as_binary_view();
+        let raw = address.column_by_name("Raw").unwrap().as_binary::<i32>();
         assert!(raw.is_valid(4));
         assert_eq!(raw.value(4), &[23; 32]);
-        let id = address.column_by_name("Id").unwrap().as_binary_view();
+        let id = address.column_by_name("Id").unwrap().as_binary::<i32>();
         assert!(id.is_null(4));
         for (row, expected) in expected.iter().map(Some).chain([None, None, None]).enumerate() {
             assert_eq!(id.is_null(row), expected.is_none(), "row {row}");
@@ -795,14 +801,18 @@ fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
         let sizes = sizes.lock().unwrap();
         assert!(before_second > 0);
         assert!(sizes.len() - 1 > before_second);
+        let peak = *sizes.iter().max().unwrap();
         for (denied, pair) in sizes.windows(2).enumerate() {
             let [prior, next] = *pair else { unreachable!() };
+            if next <= prior {
+                continue;
+            }
             let seen = Arc::new(AtomicUsize::new(0));
             let calls = Arc::clone(&seen);
             let refused_at = Arc::new(AtomicU64::new(0));
             let allocation = Arc::clone(&refused_at);
             let budget = Arc::new(
-                Budget::with_reservation(next.max(1), move |size| {
+                Budget::with_reservation(peak, move |size| {
                     // The first resize opens the charge at zero bytes.
                     if calls.fetch_add(1, Ordering::Relaxed) == denied + 1 {
                         assert_eq!(size, next);
@@ -845,7 +855,7 @@ fn declared_body_decodes_account_address_as_ss58_and_refuses_missing_format() {
     };
     let selected = Fields::from(vec![
         Arc::new(arrow::datatypes::Field::new("preamble", DataType::UInt8, true)),
-        Arc::new(arrow::datatypes::Field::new("address", DataType::Utf8View, true)),
+        Arc::new(arrow::datatypes::Field::new("address", DataType::Utf8, true)),
     ]);
     let mut charge = Charge::default();
     let refused =
@@ -865,7 +875,7 @@ fn declared_body_decodes_account_address_as_ss58_and_refuses_missing_format() {
     let bare = vec![4_u8].encode();
     let rows =
         body.decode(&[Some(signed.as_slice()), Some(bare.as_slice()), None], &mut charge).unwrap();
-    let addresses = rows.as_struct().column_by_name("address").unwrap().as_string_view();
+    let addresses = rows.as_struct().column_by_name("address").unwrap().as_string::<i32>();
     assert_eq!(addresses.value(0), "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n");
     assert!(addresses.is_null(1) && addresses.is_null(2));
 }

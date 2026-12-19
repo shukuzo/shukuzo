@@ -2,29 +2,34 @@ use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _, RecordBatch, StringArray};
 use arrow::compute;
-use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+use arrow::datatypes::{DataType, Field, Int32Type, Schema, UnionFields, UnionMode};
 use arrow::ipc::MessageHeader;
-use arrow_flight::FlightDescriptor;
+use arrow::record_batch::RecordBatchWriter as _;
 use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{
-    Any, CommandGetCatalogs, CommandGetCrossReference, CommandGetExportedKeys,
+    Any, Command, CommandGetCatalogs, CommandGetCrossReference, CommandGetExportedKeys,
     CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetXdbcTypeInfo, ProstMessageExt as _,
     XdbcDataType,
 };
+use arrow_flight::{FlightDescriptor, FlightInfo};
 use datafusion::catalog::{
     CatalogProvider as _, CatalogProviderList, MemTable, MemoryCatalogProvider,
     MemoryCatalogProviderList, MemorySchemaProvider, SchemaProvider as _,
 };
-use datafusion::common::{Constraint, Constraints};
+use datafusion::common::{Constraint, Constraints, ScalarValue};
 use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
+use datafusion::optimizer::analyzer::AnalyzerRule as _;
+use datafusion::physical_plan;
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use tonic::Request;
 
+use crate::export::{Format, Text, Writer};
 use crate::flight::{self, Server, tests};
 use crate::history;
-use crate::session::Head;
+use crate::session::{Head, Session, planner};
 
 async fn discovery(server: &Server, command: Any) -> RecordBatch {
     let descriptor = FlightDescriptor::new_cmd(command.encode_to_vec());
@@ -212,6 +217,304 @@ async fn primary_keys_use_constraint_order_and_exact_names() {
     assert_eq!(flight::primary_keys(&catalogs, command).await.unwrap(), empty);
 }
 
+fn assert_offsets(schema: &Schema) {
+    for field in schema.flattened_fields() {
+        let kind = field.data_type();
+        if let DataType::Dictionary(_, values) = kind {
+            assert_offsets(&Schema::new(vec![Field::new("value", *values.clone(), true)]));
+        }
+        assert!(!matches!(kind, DataType::Utf8View | DataType::BinaryView), "{field:?}");
+    }
+}
+
+#[tokio::test]
+async fn every_table_declares_offset_strings_and_bytes_at_every_depth() {
+    let built = history::tests::slice::build(32);
+    let session = Head::new(built.store).session(None, 64 << 20).unwrap().unwrap();
+    let catalogs = session.state().catalog_list();
+    let mut tables = 0;
+    for name in catalogs.catalog_names() {
+        let catalog = catalogs.catalog(&name).unwrap();
+        for schema in catalog.schema_names() {
+            let provider = catalog.schema(&schema).unwrap();
+            for table in provider.table_names() {
+                let relation = provider.table(&table).await.unwrap().unwrap();
+                assert_offsets(&relation.schema());
+                tables += 1;
+            }
+        }
+    }
+    assert!(tables > 0);
+}
+
+#[tokio::test]
+async fn coerced_functions_emit_offsets_in_plans_flight_and_exports() {
+    let built = history::tests::slice::build(32);
+    let first = shukuzo_test_support::slice::slice().first.0.number + 1;
+    let head = Arc::new(Head::new(built.store));
+    let server =
+        Server::new(Arc::clone(&head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
+    for expression in [
+        "left(pallet, block)",
+        "right(pallet, extrinsic)",
+        "substr_index(pallet, '.', block)",
+        "translate(pallet, 'a', NULL)",
+        "regexp_match(pallet, NULL)",
+        "reverse(block)",
+        "lower(NULL)",
+        "upper(NULL)",
+        "btrim(NULL)",
+        "ltrim(NULL)",
+        "rtrim(NULL)",
+        "initcap(NULL)",
+        r#""substr"(NULL, 1)"#,
+        "split_part(NULL, '.', 1)",
+        "string_to_array(NULL, ',')",
+    ] {
+        let sql = format!("SELECT {expression} AS result FROM calls WHERE block = {first} LIMIT 1");
+        let batch = check_function(&head, &server, sql).await;
+        let result = batch.column(0);
+        if expression.starts_with("regexp_match") || expression.starts_with("string_to_array") {
+            assert_eq!(result.as_list::<i32>().values().data_type(), &DataType::Utf8);
+        } else {
+            assert_eq!(result.data_type(), &DataType::Utf8, "{expression}");
+        }
+    }
+
+    let sql = "DESCRIBE SELECT left(pallet, block) FROM calls";
+    let description = check_function(&head, &server, sql.into()).await;
+    assert_eq!(description.column(1).as_string::<i32>().value(0), "Utf8");
+    let source = format!("SELECT * FROM calls WHERE block = {first} LIMIT 1");
+    check_compositions(&head, &server, first, &source).await;
+}
+
+async fn check_compositions(head: &Head, server: &Server, first: u32, source: &str) {
+    let block = format!("SELECT * FROM blocks WHERE block = {first}");
+    for query in [
+        "SELECT count(*) FROM b WHERE hash = lower(NULL)",
+        "SELECT left(CASE WHEN true THEN '2020-01-01' ELSE timestamp END, 4) FROM b",
+        "SELECT left(CASE WHEN true THEN pallet ELSE header END, 1) FROM c JOIN b USING (block)",
+        "SELECT left(pallet, block) || X'61' FROM c",
+        "SELECT CASE WHEN true THEN left(pallet, block) ELSE X'61' END FROM c",
+        "SELECT left(pallet, block) FROM c WHERE left(pallet, block) = pallet",
+        "SELECT p FROM (SELECT left(pallet, block) AS p FROM c) t WHERE p <> 'Sys'",
+        "SELECT CASE WHEN block > 0 THEN left(pallet, block) ELSE pallet END FROM c",
+        "SELECT CASE WHEN block > 0 THEN pallet ELSE left(pallet, block) END FROM c",
+        "SELECT coalesce(left(pallet, block), pallet) FROM c",
+        "SELECT nullif(left(pallet, block), pallet) FROM c",
+        "SELECT concat(left(pallet, block), 'x') FROM c",
+        "SELECT map(['key'], [left(pallet, block)]) FROM c",
+        "SELECT named_struct('a', left(pallet, block)) FROM c",
+        "SELECT make_array(left(pallet, block), pallet) FROM c",
+        "SELECT left(pallet, block) FROM c UNION ALL SELECT pallet FROM c LIMIT 1",
+        "SELECT left(pallet, block) FROM c UNION SELECT right(pallet, block) FROM c LIMIT 1",
+        "SELECT p FROM (SELECT left(pallet, block) p FROM c) t JOIN c ON t.p = c.pallet",
+        "SELECT min(CASE WHEN true THEN pallet ELSE left(pallet, block) END) FROM c",
+        "SELECT first_value(CASE WHEN true THEN pallet ELSE left(pallet, block) END) OVER () FROM c",
+    ] {
+        let _ =
+            check_function(head, server, format!("WITH c AS ({source}), b AS ({block}) {query}"))
+                .await;
+    }
+    for query in [
+        "SELECT * FROM (VALUES (lower(NULL))) t",
+        "SELECT left(CASE WHEN true THEN 'a' ELSE X'61' END, 1)",
+        "SELECT right(CASE WHEN true THEN 'a' ELSE X'61' END, 1)",
+        "SELECT reverse(CASE WHEN true THEN 'a' ELSE X'61' END)",
+        "SELECT regexp_match(CASE WHEN true THEN 'a' ELSE X'61' END, 'a')",
+        "SELECT left(a, 1) FROM (SELECT 'a' AS a UNION ALL SELECT X'61' AS a) t",
+        "SELECT min(left(CASE WHEN true THEN 'a' ELSE X'61' END, 1))",
+        "SELECT first_value(left(CASE WHEN true THEN 'a' ELSE X'61' END, 1)) OVER ()",
+    ] {
+        let _ = check_function(head, server, query.into()).await;
+    }
+    let seed = "SELECT left(pallet, block) AS p FROM c";
+    let sql = format!("WITH c AS ({source}) SELECT (SELECT t.p FROM c LIMIT 1) FROM ({seed}) t");
+    // DataFusion cannot decorrelate a scalar LIMIT, but its captured types must still agree.
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let _ = check_plan(&session, &sql).await;
+    // VALUES freezes the first CASE branch type before coercion widens the row.
+    let wide = "SELECT * FROM (VALUES (left(CASE WHEN true THEN 'a' ELSE X'61' END, 1))) t";
+    let _ = check_plan(&session, wide).await;
+    for query in [
+        "SELECT p FROM t WHERE EXISTS (SELECT 1 FROM c WHERE c.pallet = t.p)",
+        "SELECT (SELECT max(c.pallet) FROM c WHERE c.pallet = t.p) FROM t",
+        "SELECT p FROM t WHERE p IN (SELECT c.pallet FROM c WHERE c.pallet = t.p)",
+    ] {
+        let sql = format!("WITH c AS ({source}), t AS ({seed}) {query}");
+        let _ = check_function(head, server, sql).await;
+    }
+    let sql = format!("WITH c AS ({source}) SELECT * FROM ({seed}) a JOIN ({seed}) b ON a.p = b.p");
+    let joined = check_batch(head, server, sql).await;
+    assert_eq!(joined.schema().field(0).name(), "p");
+    assert_eq!(joined.schema().field(1).name(), "p");
+    let _ = Text::try_new(&joined.schema()).unwrap().columns(&joined).unwrap();
+    let mut csv = Writer::try_new(Vec::new(), joined.schema(), Format::Csv).unwrap();
+    csv.write(&joined).unwrap();
+    csv.close().unwrap();
+    for format in [Format::Json, Format::Parquet] {
+        let error = Writer::try_new(Vec::new(), joined.schema(), format).unwrap_err();
+        assert!(error.to_string().contains("duplicate"), "{error}");
+    }
+    let sql = format!(
+        "WITH RECURSIVE c AS ({source}), t(p) AS ({seed} UNION ALL SELECT p FROM t WHERE p = 'never') SELECT * FROM t"
+    );
+    let _ = check_function(head, server, sql).await;
+}
+
+async fn check_plan(session: &Session, sql: &str) -> Vec<String> {
+    let (plan, _statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let names = plan.schema().fields().iter().map(|field| field.name().clone()).collect();
+    let state = session.state();
+    let analyzed =
+        state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {}).unwrap();
+    assert_offsets(analyzed.schema().as_arrow());
+    names
+}
+
+async fn check_function(head: &Head, server: &Server, sql: String) -> RecordBatch {
+    let batch = check_batch(head, server, sql).await;
+    check_exports(&batch);
+    batch
+}
+
+async fn check_batch(head: &Head, server: &Server, sql: String) -> RecordBatch {
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let names = check_plan(&session, &sql).await;
+    let (rows, _) = answer(statement(server, &sql).await).await;
+    assert!(!rows.is_empty(), "{sql}");
+    for row in &rows {
+        assert_offsets(&row.schema());
+        assert!(row.schema().fields().iter().map(|field| field.name()).eq(&names), "{sql}");
+    }
+    let flight = compute::concat_batches(&rows[0].schema(), &rows).unwrap();
+    let batch = tokio::task::spawn_blocking(move || {
+        let reader = session.execute(&sql, Vec::new()).unwrap();
+        let schema = reader.schema();
+        assert_offsets(&schema);
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        for batch in &batches {
+            assert_eq!(batch.schema(), schema);
+        }
+        compute::concat_batches(&schema, &batches).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(batch.columns(), flight.columns());
+    batch
+}
+
+fn check_exports(batch: &RecordBatch) {
+    let _ = Text::try_new(&batch.schema()).unwrap().columns(batch).unwrap();
+    for format in [Format::Csv, Format::Json, Format::Parquet] {
+        let mut writer = Writer::try_new(Vec::new(), batch.schema(), format).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn offsets_only_project_results_with_views() {
+    let built = history::tests::slice::build(32);
+    let session = Head::new(built.store).session(None, 64 << 20).unwrap().unwrap();
+    let state = session.state();
+    let (plan, _statement) =
+        session.prepare("SELECT pallet FROM calls", Vec::new(), false).await.unwrap();
+    assert_eq!(planner::Offsets.analyze(plan.clone(), state.config_options()).unwrap(), plan);
+
+    let field = Field::new("text", DataType::Utf8View, true);
+    let fields = UnionFields::try_new([0], [field]).unwrap();
+    for mode in [UnionMode::Dense, UnionMode::Sparse] {
+        let value = ScalarValue::Union(None, fields.clone(), mode);
+        let plan = LogicalPlanBuilder::values(vec![vec![Expr::Literal(value, None)]])
+            .unwrap()
+            .build()
+            .unwrap();
+        let error = planner::Offsets.analyze(plan, state.config_options()).unwrap_err();
+        assert!(error.to_string().contains("Cannot automatically convert Union"), "{error}");
+    }
+
+    let value = ScalarValue::Dictionary(
+        Box::new(DataType::Int32),
+        Box::new(ScalarValue::new_utf8view("one")),
+    );
+    let plan = LogicalPlanBuilder::values(vec![vec![Expr::Literal(value, None)]])
+        .unwrap()
+        .build()
+        .unwrap();
+    let plan = state.create_physical_plan(&plan).await.unwrap();
+    assert_offsets(&plan.schema());
+    let batches = physical_plan::collect(plan, state.task_ctx()).await.unwrap();
+    let mut schema = batches[0].schema();
+    let _ = Arc::make_mut(&mut schema).metadata.insert("shukuzo.status".into(), "{}".into());
+    let messages = tests::messages(schema, batches, None).await;
+    let DecodedPayload::RecordBatch(batch) = &messages[0].0 else {
+        panic!("expected a dictionary batch")
+    };
+    assert_eq!(
+        batch.column(0).data_type(),
+        &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+    );
+    check_exports(batch);
+}
+
+#[tokio::test]
+async fn prepared_text_fields_match_the_bound_result() {
+    let built = history::tests::slice::build(32);
+    let first = shukuzo_test_support::slice::slice().first.0.number + 1;
+    let head = Arc::new(Head::new(built.store));
+    let server =
+        Arc::new(Server::new(head, 64 << 20, 1 << 30, None, tokio::runtime::Handle::current()));
+    for (output, length, binding) in
+        [("pallet", "3", "Tim"), ("left(pallet, block)", "block", "Timestamp")]
+    {
+        let sql = format!(
+            "SELECT {output} FROM calls WHERE left(pallet, {length}) = $1 AND block = {first}"
+        );
+        let mut replies =
+            server.do_action(tests::create_statement(&sql)).await.unwrap().into_inner();
+        let body = replies.try_next().await.unwrap().unwrap().body;
+        let Command::ActionCreatePreparedStatementResult(prepared) =
+            flight::command(&body).unwrap()
+        else {
+            panic!("expected a prepared statement");
+        };
+        let parameters =
+            Schema::try_from(arrow_flight::IpcMessage(prepared.parameter_schema)).unwrap();
+        assert_eq!(parameters.field(0).data_type(), &DataType::Utf8);
+        let batch = RecordBatch::try_new(
+            Arc::new(parameters),
+            vec![Arc::new(StringArray::from(vec![binding]))],
+        )
+        .unwrap();
+        let handle =
+            tests::bind_handle(&server, prepared.prepared_statement_handle, &batch).await.unwrap();
+        let request = Request::new(tests::prepared_descriptor(handle));
+        let info = server.get_flight_info(request).await.unwrap().into_inner();
+        assert_eq!(prepared.dataset_schema, info.schema);
+        let (rows, _) = answer(response(&server, info).await).await;
+        assert_eq!(rows[0].column(0).as_string::<i32>().value(0), "Timestamp");
+    }
+}
+
+#[tokio::test]
+async fn flight_keeps_the_text_of_a_struct_member_as_utf8() {
+    let built = history::tests::slice::build(32);
+    let server = Server::new(
+        Arc::new(Head::new(built.store)),
+        64 << 20,
+        1 << 30,
+        None,
+        tokio::runtime::Handle::current(),
+    );
+    let first = shukuzo_test_support::slice::slice().first.0.number + 1;
+    let sql =
+        format!("SELECT address FROM calls WHERE block >= {first} AND address IS NOT NULL LIMIT 1");
+    let (rows, _) = answer(statement(&server, &sql).await).await;
+    let address = rows[0].column(0).as_struct();
+    assert_eq!(address.column_by_name("Id").unwrap().data_type(), &DataType::Utf8);
+}
+
 #[tokio::test]
 async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let built = history::tests::slice::build(32);
@@ -296,7 +599,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
            AND address."Id" = '5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT'"#
     );
     let indexed = format!(
-        r#"extrinsics blocks {low} to {high} (91 blocks), index key given, where (block = UInt32({low}) OR block = UInt32({high})) AND address."Id" = Utf8View("5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT")"#
+        r#"extrinsics blocks {low} to {high} (91 blocks), index key given, where (block = UInt32({low}) OR block = UInt32({high})) AND address."Id" = Utf8("5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT")"#
     );
     explain(&server, &sql, &[("reads", &indexed), ("holds", "nothing")]).await;
 
@@ -317,7 +620,11 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
 }
 
 async fn statement(server: &Server, sql: &str) -> FlightDataDecoder {
-    let mut info = server.get_flight_info(tests::describe(sql)).await.unwrap().into_inner();
+    let info = server.get_flight_info(tests::describe(sql)).await.unwrap().into_inner();
+    response(server, info).await
+}
+
+async fn response(server: &Server, mut info: FlightInfo) -> FlightDataDecoder {
     assert!(info.app_metadata.is_empty());
     let ticket = info.endpoint.pop().unwrap().ticket.unwrap();
     let data = server.do_get(Request::new(ticket)).await.unwrap().into_inner();

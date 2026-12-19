@@ -121,14 +121,14 @@ fn typed_rows_follow_arrow_shape() {
         assert!(actual.is_valid(0));
         if metadata.resolution().as_ref().unwrap().event().as_ref() != Some(&entry) {
             let keys = Vec::<u8>::decode_all(&mut &value[..]).unwrap();
-            assert_eq!(actual.as_binary_view().value(0), keys);
+            assert_eq!(actual.as_binary::<i32>().value(0), keys);
             continue;
         }
 
         let records = actual.as_list::<i32>().value(0);
         let records = records.as_struct();
         let phase = records.column_by_name("phase").unwrap().as_struct();
-        let tag = phase.column_by_name("tag").unwrap().as_string_view();
+        let tag = phase.column_by_name("tag").unwrap().as_string::<i32>();
         let index = phase.column_by_name("ApplyExtrinsic").unwrap().as_primitive::<UInt32Type>();
         let event = records.column_by_name("event").unwrap().as_struct();
         let topics = records.column_by_name("topics").unwrap().as_list::<i32>();
@@ -162,10 +162,10 @@ fn typed_rows_follow_arrow_shape() {
             let encoded = &encoded[..encoded.len() - input.len()];
             assert_eq!(event.columns().len(), 3);
             assert!(event.is_valid(row) && event.columns().iter().all(|field| field.is_valid(row)));
-            let pallet_name = event.column(0).as_string_view().value(row);
-            let variant_name = event.column(1).as_string_view().value(row);
+            let pallet_name = event.column(0).as_string::<i32>().value(row);
+            let variant_name = event.column(1).as_string::<i32>().value(row);
             assert_eq!(outer_events.indices(pallet_name, variant_name).unwrap(), encoded[..2]);
-            assert_eq!(event.column(2).as_binary_view().value(row), encoded);
+            assert_eq!(event.column(2).as_binary::<i32>().value(row), encoded);
             assert!(topics.is_valid(row));
             let expected = Vec::<[u8; 32]>::decode(&mut input).unwrap();
             let hashes = topics.value(row);

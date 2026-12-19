@@ -6,8 +6,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayAccessor, ArrayRef, AsArray as _, BinaryArray, BinaryViewArray,
-    FixedSizeBinaryArray, LargeBinaryArray, PrimitiveArray,
+    Array, ArrayAccessor, ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray,
+    LargeBinaryArray, PrimitiveArray,
 };
 use arrow::compute;
 use arrow::datatypes::{
@@ -174,7 +174,7 @@ impl Text {
         for field in schema.fields() {
             let Some(kind) = plain(field.data_type(), session::STATEMENT) else {
                 return Err(ArrowError::SchemaError(format!(
-                    "the column {} nests too deeply to print",
+                    "the column {} is too deeply nested or has an unsupported type for text output",
                     field.name()
                 )));
             };
@@ -210,10 +210,11 @@ pub(crate) fn value_text(array: &dyn Array, row: usize) -> Result<String, ArrowE
 }
 
 /// `kind` with every dictionary and run-end encoding replaced by its values' type, at any depth,
-/// or None when it nests deeper than `depth`, the budget Flight carries a result's fields with.
+/// or None for a view or a type beyond the nesting budget.
 fn plain(kind: &DataType, depth: Depth) -> Option<DataType> {
     let below = depth.descend()?;
     Some(match kind {
+        DataType::Utf8View | DataType::BinaryView => return None,
         DataType::Dictionary(_, values) => plain(values, below)?,
         DataType::RunEndEncoded(_, values) => plain(values.data_type(), below)?,
         DataType::Struct(fields) => DataType::Struct(
@@ -250,10 +251,8 @@ fn plain(kind: &DataType, depth: Depth) -> Option<DataType> {
         | DataType::Binary
         | DataType::FixedSizeBinary(_)
         | DataType::LargeBinary
-        | DataType::BinaryView
         | DataType::Utf8
         | DataType::LargeUtf8
-        | DataType::Utf8View
         | DataType::Union(_, _)
         | DataType::Decimal32(_, _)
         | DataType::Decimal64(_, _)
@@ -364,7 +363,6 @@ fn nonfinite(array: &dyn Array) -> bool {
 enum Bytes<'array> {
     Binary(&'array BinaryArray),
     LargeBinary(&'array LargeBinaryArray),
-    BinaryView(&'array BinaryViewArray),
     FixedSizeBinary(&'array FixedSizeBinaryArray),
 }
 
@@ -374,8 +372,6 @@ impl<'array> Bytes<'array> {
             Some(Self::Binary(values))
         } else if let Some(values) = array.as_binary_opt::<i64>() {
             Some(Self::LargeBinary(values))
-        } else if let Some(values) = array.as_binary_view_opt() {
-            Some(Self::BinaryView(values))
         } else {
             array.as_fixed_size_binary_opt().map(Self::FixedSizeBinary)
         }
@@ -386,7 +382,6 @@ impl<'array> Bytes<'array> {
         match self {
             Self::Binary(values) => valid(values, row),
             Self::LargeBinary(values) => valid(values, row),
-            Self::BinaryView(values) => valid(values, row),
             Self::FixedSizeBinary(values) => valid(values, row),
         }
     }
@@ -606,7 +601,9 @@ fn parquet(kind: &DataType, path: &str, depth: Depth) -> Result<(), ArrowError> 
         )));
     };
     match kind {
-        DataType::Union(_, _)
+        DataType::Utf8View
+        | DataType::BinaryView
+        | DataType::Union(_, _)
         | DataType::RunEndEncoded(_, _)
         | DataType::Time32(TimeUnit::Microsecond | TimeUnit::Nanosecond)
         | DataType::Time64(TimeUnit::Second | TimeUnit::Millisecond)
@@ -655,10 +652,8 @@ fn parquet(kind: &DataType, path: &str, depth: Depth) -> Result<(), ArrowError> 
         | DataType::Binary
         | DataType::FixedSizeBinary(_)
         | DataType::LargeBinary
-        | DataType::BinaryView
         | DataType::Utf8
-        | DataType::LargeUtf8
-        | DataType::Utf8View => Ok(()),
+        | DataType::LargeUtf8 => Ok(()),
     }
 }
 

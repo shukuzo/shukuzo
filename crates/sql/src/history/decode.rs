@@ -2,15 +2,15 @@ use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray as _, BinaryViewArray, BooleanArray, FixedSizeBinaryBuilder,
-    RecordBatch, RecordBatchOptions, UInt32Array,
+    Array, ArrayRef, AsArray as _, BooleanArray, FixedSizeBinaryBuilder, RecordBatch,
+    RecordBatchOptions, UInt32Array,
 };
 use arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datafusion::common::{DataFusionError, Result};
 use frame_decode::storage::StorageHasher;
-use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::walk::Stored;
+use shukuzo_core::decode::program::{Program, bytes};
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -724,7 +724,7 @@ impl DeclaredStorage {
     ) -> Result<Vec<ArrayRef>> {
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
         for (position, &slot) in self.columns.iter().enumerate() {
-            let mut col: ArrayRef = match slot {
+            let col: ArrayRef = match slot {
                 StorageColumn::Key(index) => {
                     Arc::clone(keys.column(index).expect("a selected key has a column"))
                 }
@@ -738,12 +738,6 @@ impl DeclaredStorage {
                     ),
                 },
             };
-            let target_field = self.fields.field(position);
-            if col.data_type() != target_field.data_type() {
-                let bytes = schema::view_bytes(col.as_ref()).map_err(error::external("history"))?;
-                window.grow(bytes).map_err(StoreError::from).map_err(error::external("history"))?;
-                col = arrow::compute::cast(&col, target_field.data_type())?;
-            }
             columns.push(col);
         }
         Ok(columns)
@@ -956,14 +950,8 @@ impl DeclaredBodyProjection {
                     .expect("an encoded extrinsic fits its block")
             }))),
             "value" if datatype == &DataType::Null => Arc::new(arrow::array::NullArray::new(count)),
-            "value" | "encoded" => {
-                let bytes =
-                    slice.iter().map(|row| row.bytes.map(<[u8]>::len).unwrap_or(0)).sum::<usize>();
-                window
-                    .grow(bytes + count * size_of::<u128>())
-                    .map_err(error::external("history"))?;
-                Arc::new(BinaryViewArray::from_iter(slice.iter().map(|row| row.bytes)))
-            }
+            "value" | "encoded" => bytes::binary(slice.iter().map(|row| row.bytes), window)
+                .map_err(error::external("history"))?,
             other => {
                 return Err(DataFusionError::Internal(format!(
                     "unexpected extrinsic column {other}"
@@ -1092,14 +1080,6 @@ impl DeclaredBodyProjection {
                 }
                 "value" if let Some(value) = value => Arc::clone(value),
                 other => Self::physical(other, field.data_type(), slice, hash, window)?,
-            };
-            let column = if column.data_type() == field.data_type() {
-                column
-            } else {
-                let bytes =
-                    schema::view_bytes(column.as_ref()).map_err(error::external("history"))?;
-                window.grow(bytes).map_err(error::external("history"))?;
-                arrow::compute::cast(&column, field.data_type())?
             };
             columns.push(column);
         }
@@ -1311,7 +1291,12 @@ fn raw_batch(
 ) -> Result<RecordBatch> {
     let mut columns = Vec::with_capacity(fields.fields().len());
     for field in fields.fields() {
-        charge.grow(rows.len() * size_of::<u128>()).map_err(error::external("history"))?;
+        let bytes = match field.name().as_str() {
+            "block" | "timestamp" => rows.len() * size_of::<u32>(),
+            "hashed" => 2 * rows.len().div_ceil(8),
+            _ => 0,
+        };
+        charge.grow(bytes).map_err(error::external("history"))?;
         let column: ArrayRef = match field.name().as_str() {
             "block" => Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.block))),
             "timestamp" => {
@@ -1331,14 +1316,7 @@ fn raw_batch(
                     "suffix" => row.key.get(prefix.len()..),
                     _ => row.value.map(|value| value.bytes),
                 });
-                charge
-                    .grow(values.clone().flatten().map(<[u8]>::len).sum())
-                    .map_err(error::external("history"))?;
-                if field.data_type() == &DataType::Binary {
-                    Arc::new(arrow::array::BinaryArray::from_iter(values))
-                } else {
-                    Arc::new(BinaryViewArray::from_iter(values))
-                }
+                bytes::binary(values, charge).map_err(error::external("history"))?
             }
             name => return Err(DataFusionError::Internal(format!("unexpected raw field {name}"))),
         };

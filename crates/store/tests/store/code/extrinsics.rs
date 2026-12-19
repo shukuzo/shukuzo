@@ -74,8 +74,8 @@ fn decoded_call_value_bytes(batch: &RecordBatch, row: usize) -> Vec<u8> {
     assert!(value.is_valid(row));
     let call = value.column_by_name("call").unwrap().as_struct();
     assert!(call.is_valid(row));
-    assert_eq!(call.column_by_name("pallet").unwrap().as_string_view().value(row), "Example");
-    call.column_by_name("encoded").unwrap().as_binary_view().value(row).to_vec()
+    assert_eq!(call.column_by_name("pallet").unwrap().as_string::<i32>().value(row), "Example");
+    call.column_by_name("encoded").unwrap().as_binary::<i32>().value(row).to_vec()
 }
 
 #[test]
@@ -288,10 +288,10 @@ fn check(
                 );
                 let call = values.column_by_name("call").unwrap().as_struct();
                 assert_eq!(
-                    call.column_by_name("pallet").unwrap().as_string_view().value(row),
+                    call.column_by_name("pallet").unwrap().as_string::<i32>().value(row),
                     "Example"
                 );
-                let encoded = call.column_by_name("encoded").unwrap().as_binary_view().value(row);
+                let encoded = call.column_by_name("encoded").unwrap().as_binary::<i32>().value(row);
                 assert!(payload.ends_with(encoded));
             }
         }

@@ -13,10 +13,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayBuilder as _, ArrayRef, BooleanBuilder, Decimal256Builder, FixedSizeBinaryBuilder,
-    FixedSizeListArray, Int8Builder, Int16Builder, Int32Builder, Int64Builder, ListArray,
-    NullBufferBuilder, PrimitiveBuilder, StructArray, UInt8Builder, UInt16Builder, UInt32Builder,
-    UInt64Builder,
+    Array as _, ArrayBuilder as _, ArrayRef, BinaryBuilder, BooleanBuilder, Decimal256Builder,
+    FixedSizeBinaryBuilder, FixedSizeListArray, Int8Builder, Int16Builder, Int32Builder,
+    Int64Builder, ListArray, NullBufferBuilder, PrimitiveBuilder, StringArray, StringBuilder,
+    StructArray, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, FieldRef, i256};
@@ -27,14 +27,12 @@ use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
 use shukuzo_kernel::limits::Depth;
 
 use crate::decode::program::declared::{Binding, OuterLink, Report, Selection};
-use crate::decode::program::views::{Tags, Views};
 use crate::decode::{self, Column, DecodeError, admission};
 use crate::memory::{Charge, MemoryError};
 
+pub mod bytes;
 pub mod declared;
-pub mod views;
 pub mod walk;
-use crate::decode::program::walk::Stored;
 
 /// The largest value of a compact in its one-byte mode.
 const MAX_COMPACT_SINGLE: u32 = 0b0011_1111;
@@ -217,7 +215,11 @@ impl Op {
             }
             Self::Variant(variant) => {
                 size_of_val(variant.as_ref())
-                    + variant.tag.as_ref().map(|tag| tag.names.bytes()).unwrap_or(0)
+                    + variant
+                        .tag
+                        .as_ref()
+                        .map(|tag| tag.names.get_buffer_memory_size())
+                        .unwrap_or(0)
                     + size_of_val(variant.arms.as_ref())
             }
             Self::Encoded(value) => value.owned_bytes(),
@@ -247,7 +249,7 @@ pub(crate) struct Sequence {
 
 struct Tag {
     node: u32,
-    names: Tags,
+    names: StringArray,
 }
 
 pub(crate) struct Variant {
@@ -1130,9 +1132,6 @@ fn width(primitive: &TypeDefPrimitive) -> Width {
     }
 }
 
-/// The pinned Arrow view's inline byte width.
-const INLINE_NAME_BYTES: usize = 12;
-
 /// One node's column of a batch, created when first written.
 enum Values {
     Boolean(BooleanBuilder),
@@ -1146,7 +1145,8 @@ enum Values {
     Int64(Int64Builder),
     Decimal(Decimal256Builder),
     Fixed(FixedSizeBinaryBuilder),
-    Views(Box<Views>),
+    Text(StringBuilder),
+    Binary(BinaryBuilder),
     Struct(NullBufferBuilder),
     List { offsets: Vec<i32>, nulls: NullBufferBuilder },
     FixedList(NullBufferBuilder),
@@ -1174,7 +1174,8 @@ impl Values {
             DataType::FixedSizeBinary(width) => {
                 Self::Fixed(FixedSizeBinaryBuilder::with_capacity(rows, *width))
             }
-            DataType::Utf8View | DataType::BinaryView => Self::Views(Box::new(Views::new(rows))),
+            DataType::Utf8 => Self::Text(StringBuilder::with_capacity(rows, 0)),
+            DataType::Binary => Self::Binary(BinaryBuilder::with_capacity(rows, 0)),
             DataType::Struct(_) => Self::Struct(NullBufferBuilder::new(rows)),
             DataType::List(_) => {
                 let mut offsets = Vec::with_capacity(rows + 1);
@@ -1200,7 +1201,8 @@ impl Values {
             Self::Int64(values) => values.len(),
             Self::Decimal(values) => values.len(),
             Self::Fixed(values) => values.len(),
-            Self::Views(values) => values.written(),
+            Self::Text(values) => values.len(),
+            Self::Binary(values) => values.len(),
             Self::Struct(nulls) | Self::List { offsets: _, nulls } | Self::FixedList(nulls) => {
                 nulls.len()
             }
@@ -1225,7 +1227,8 @@ impl Values {
             | Self::Int64(_)
             | Self::Decimal(_)
             | Self::Fixed(_)
-            | Self::Views(_) => unreachable!("struct or list column"),
+            | Self::Text(_)
+            | Self::Binary(_) => unreachable!("struct or list column"),
         }
     }
 
@@ -1247,7 +1250,8 @@ impl Values {
             Self::Int64(values) => values.append_nulls(count),
             Self::Decimal(values) => values.append_nulls(count),
             Self::Fixed(values) => values.append_nulls(count),
-            Self::Views(values) => values.pad(count),
+            Self::Text(values) => values.append_nulls(count),
+            Self::Binary(values) => values.append_nulls(count),
             Self::Struct(nulls) | Self::FixedList(nulls) => nulls.append_n_nulls(count),
             Self::List { offsets, nulls } => {
                 // reason: a List column starts with its zero offset.
@@ -1861,7 +1865,8 @@ fn build(
         Values::Int64(mut values) => Arc::new(values.finish()),
         Values::Decimal(mut values) => Arc::new(values.finish()),
         Values::Fixed(mut values) => Arc::new(values.finish()),
-        Values::Views(values) => values.finish(data),
+        Values::Text(mut values) => Arc::new(values.finish()),
+        Values::Binary(mut values) => Arc::new(values.finish()),
         Values::Struct(mut nulls) => {
             let fields = members(&node_entry.field);
             let mut arrays: Vec<ArrayRef> = Vec::with_capacity(node_entry.children.len());
@@ -2279,37 +2284,25 @@ impl<'input> Run<'_, '_, 'input> {
             self.valid(node, At::From(row), 1)
                 .map_err(|error| program.refusal(Some(node), position, error))?;
             if let Some(target) = pallet {
-                self.write_view(target, row, resolved.pallet.as_bytes())
+                self.write_text(target, row, &resolved.pallet)
                     .map_err(|error| program.refusal(Some(node), position, error))?;
             }
             if let Some(target) = name {
-                self.write_view(target, row, resolved.name.as_bytes())
+                self.write_text(target, row, &resolved.name)
                     .map_err(|error| program.refusal(Some(node), position, error))?;
             }
             if let (Some(target), Some(text)) = (value, resolved.value) {
-                self.write_view(target, row, text.as_bytes())
+                self.write_text(target, row, &text)
                     .map_err(|error| program.refusal(Some(node), position, error))?;
             }
         }
         Ok(())
     }
 
-    fn write_view(&mut self, node: u32, row: usize, bytes: &[u8]) -> Result<(), DecodeError> {
+    fn write_text(&mut self, node: u32, row: usize, text: &str) -> Result<(), DecodeError> {
         let (column, charge) = self.charged_column(node, row)?;
-        let Values::Views(views) = column else { unreachable!("module error fields use views") };
-        views.append(bytes, charge)
-    }
-
-    fn write_label(
-        &mut self,
-        node: u32,
-        row: usize,
-        outer: &Stored,
-        id: u32,
-    ) -> Result<(), DecodeError> {
-        let (column, charge) = self.charged_column(node, row)?;
-        let Values::Views(views) = column else { unreachable!("outer labels use views") };
-        views.append_view(outer.buffer(), outer.view(id), charge)
+        let Values::Text(values) = column else { unreachable!("a label is text") };
+        bytes::append(values, text, charge)
     }
 
     /// Writes `count` rows valid from `at`.
@@ -2404,15 +2397,15 @@ impl<'input> Run<'_, '_, 'input> {
                 let choices = &mut lists.choices;
                 match &variant.tag {
                     Some(Tag { node, names }) => {
-                        let (Values::Views(values), admit) =
+                        let (Values::Text(values), admit) =
                             self.charged_column(*node, at.row(0))?
                         else {
-                            unreachable!("declared enum tags are text views")
+                            unreachable!("declared enum tags are text")
                         };
-                        let block = values.share(names.names(), admit)?;
-                        each(inputs, at, Every, values.as_mut(), |column, input| {
+
+                        each(inputs, at, Every, values, |column, input| {
                             let position = index(input, tags)?;
-                            column.tag(names, block, position);
+                            bytes::append(column, names.value(position), admit)?;
                             choices.push(position);
                             Ok(())
                         })
@@ -3026,9 +3019,36 @@ impl<'input> Run<'_, '_, 'input> {
                     Ok(())
                 })
             }
-            (Leaf::Str | Leaf::Char | Leaf::Account(_) | Leaf::Bytes(_), Values::Views(values)) => {
-                each(inputs, at, keep, values.as_mut(), |column, input| {
-                    column.write(leaf, input, admit)
+            (Leaf::Str, Values::Text(values)) => each(inputs, at, keep, values, |column, input| {
+                let text = core::str::from_utf8(bytes::read(input)?)?;
+                bytes::append(column, text, admit)
+            }),
+            (Leaf::Char, Values::Text(values)) => {
+                each(inputs, at, keep, values, |column, input| {
+                    let code = u32::decode(input)?;
+                    let value = char::from_u32(code).ok_or(DecodeError::InvalidChar { code })?;
+                    bytes::append(column, value.encode_utf8(&mut [0; char::MAX.len_utf8()]), admit)
+                })
+            }
+            (Leaf::Account(format), Values::Text(values)) => {
+                each(inputs, at, keep, values, |column, input| {
+                    let raw = take(input, crate::ss58::ACCOUNT_BYTES)?;
+                    let account = <&[u8; crate::ss58::ACCOUNT_BYTES]>::try_from(raw)
+                        .expect("an account leaf reads 32 bytes");
+                    bytes::append(
+                        column,
+                        format.encode(account, &mut [0; crate::ss58::MAX_TEXT]),
+                        admit,
+                    )
+                })
+            }
+            (Leaf::Bytes(length), Values::Binary(values)) => {
+                each(inputs, at, keep, values, |column, input| {
+                    let value = match length {
+                        Some(size) => take(input, to_usize(size))?,
+                        None => bytes::read(input)?,
+                    };
+                    bytes::append(column, value, admit)
                 })
             }
             (Leaf::Wide, Values::Fixed(values)) => {
@@ -3524,7 +3544,7 @@ mod tests {
         );
         let source =
             Binding { tree: &Tree::OuterCall, definitions: &[], outer: [Some(&outer), None] };
-        let fields = ["pallet", "name"].map(|name| Field::new(name, DataType::Utf8View, true));
+        let fields = ["pallet", "name"].map(|name| Field::new(name, DataType::Utf8, true));
         let field = Arc::new(Field::new("call", DataType::Struct(Vec::from(fields).into()), false));
         let mut charge = Charge::default();
         let program =
@@ -3544,11 +3564,11 @@ mod tests {
             let column = rows.finish(&mut charge).unwrap();
             let labels = column.value().as_struct();
             assert_eq!(
-                labels.column(0).as_string_view().iter().collect::<Vec<_>>(),
+                labels.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
                 [Some("Some"), Some("None")]
             );
             assert_eq!(
-                labels.column(1).as_string_view().iter().collect::<Vec<_>>(),
+                labels.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
                 [Some("Deep"), None]
             );
             for input in [&[9][..], &[1], &[1, 9]] {
@@ -3605,7 +3625,7 @@ mod tests {
         );
         let source =
             Binding { tree: &Tree::OuterCall, definitions: &[], outer: [Some(&outer), None] };
-        let name = Field::new("name", DataType::Utf8View, true);
+        let name = Field::new("name", DataType::Utf8, true);
         let field = Arc::new(Field::new("call", DataType::Struct(vec![name].into()), false));
         let mut charge = Charge::default();
         let program =

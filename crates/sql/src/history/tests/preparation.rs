@@ -250,12 +250,12 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
         let stream = session.stream(&sql, Vec::new()).await.unwrap();
         assert_eq!(observation.starts.load(Ordering::SeqCst), before);
         let schema = stream.schema();
-        assert_eq!(schema.field(0).data_type(), &arrow::datatypes::DataType::Utf8View);
+        assert_eq!(schema.field(0).data_type(), &arrow::datatypes::DataType::Utf8);
         assert!(schema.field(0).metadata().is_empty());
         let batches = stream.try_collect::<Vec<_>>().await.unwrap();
         let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
         assert_eq!(
-            rows.column(0).as_string_view().iter().collect::<Vec<_>>(),
+            rows.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
             expected.map(Some).into_iter().collect::<Vec<_>>()
         );
         assert_eq!(observation.starts.load(Ordering::SeqCst), before + 1);

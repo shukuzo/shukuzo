@@ -1,16 +1,13 @@
 //! Portable type declarations and alignment from runtime metadata.
 
 use core::{error, fmt};
-use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field};
 use frame_metadata::RuntimeMetadata;
 use scale_info::form::PortableForm;
 use scale_info::{PortableRegistry, Type, TypeDef, TypeDefPrimitive};
 use scale_type_resolver::portable_registry;
 use shukuzo_kernel::limits::Depth;
 
-use crate::decode;
 use crate::error::ErrorKind;
 
 pub mod alignment;
@@ -121,29 +118,6 @@ impl fmt::Display for SchemaError {
 }
 
 impl error::Error for SchemaError {}
-
-/// Preserve the declared field while requesting native Arrow view values.
-pub fn view(field: &Field) -> Field {
-    viewed(field, decode::ARROW)
-}
-
-fn viewed(field: &Field, depth: Depth) -> Field {
-    let below = depth.descend().expect("a schema's column nests within the walk budget");
-    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-    let data_type = match field.data_type() {
-        DataType::Binary => DataType::BinaryView,
-        DataType::Utf8 => DataType::Utf8View,
-        DataType::Struct(fields) => {
-            DataType::Struct(fields.iter().map(|child| Arc::new(viewed(child, below))).collect())
-        }
-        DataType::List(field) => DataType::List(Arc::new(viewed(field, below))),
-        DataType::FixedSizeList(field, length) => {
-            DataType::FixedSizeList(Arc::new(viewed(field, below)), *length)
-        }
-        data_type => data_type.clone(),
-    };
-    field.clone().with_data_type(data_type)
-}
 
 /// The portable registry of V14 to V16 metadata.
 pub fn registry(metadata: &RuntimeMetadata) -> Option<&PortableRegistry> {

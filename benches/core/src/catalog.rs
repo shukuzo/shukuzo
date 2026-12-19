@@ -6,7 +6,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::Runtime;
 
-use crate::{catalog_cases, view_cases};
+use crate::{catalog_cases, fields};
 
 const CALLS: u32 = 128;
 
@@ -55,7 +55,7 @@ pub(crate) fn run() {
                 || {
                     expected
                         .iter()
-                        .map(|field| Arc::new(view_cases::construct(field)))
+                        .map(|field| Arc::new(fields::construct(field)))
                         .collect::<Vec<_>>()
                 },
             );

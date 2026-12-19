@@ -27,10 +27,7 @@ const POINTS: usize = 32;
 fn fields(storage: &DeclaredStorage) -> SchemaRef {
     let fields = storage.fields();
     let value = fields.field(fields.index_of("value").unwrap());
-    Arc::new(Schema::new(vec![
-        Field::new("point", DataType::Int64, false),
-        shukuzo_core::schema::view(value),
-    ]))
+    Arc::new(Schema::new(vec![Field::new("point", DataType::Int64, false), value.clone()]))
 }
 
 fn state(block: u32, prefixes: &[[u8; 32]]) -> BTreeMap<Vec<u8>, Vec<u8>> {
@@ -123,7 +120,7 @@ fn expected(
             storage.value().decoder(1, &mut charge).unwrap().append(value, &mut charge).unwrap();
         assert_eq!(rest, b"");
         let column = decoder.finish(&mut charge).unwrap();
-        let value = compute::cast(column.value(), schema.field(1).data_type()).unwrap();
+        let value = Arc::clone(column.value());
         rows.push(
             RecordBatch::try_new(
                 Arc::clone(&schema),
@@ -165,10 +162,8 @@ fn direct(
         let mut batch_admit = admit.split(0);
         let batch = storage.decode_versions(&version, &columns, &mut batch_admit);
         assert_eq!(batch.num_rows(), 1);
-        admit
-            .grow(shukuzo_store::schema::view_bytes(batch.column(0).as_ref()).unwrap() + 128)
-            .unwrap();
-        let value = compute::cast(batch.column(0), schema.field(1).data_type()).unwrap();
+        admit.grow(128).unwrap();
+        let value = Arc::clone(batch.column(0));
         batches.push(
             RecordBatch::try_new(
                 Arc::clone(&schema),

@@ -66,7 +66,7 @@ async fn value_metadata_comes_from_the_version_read() {
     .await;
     let values = result.column(0).as_struct();
     assert_eq!(
-        values.column_by_name("tag").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        values.column_by_name("tag").unwrap().as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Some"), Some("None"), None, None, Some("Some")]
     );
     assert_eq!(
@@ -90,7 +90,7 @@ async fn value_metadata_comes_from_the_version_read() {
         if let Some((tag, some)) = expected {
             let value = batch.column(1).as_struct();
             assert_eq!(
-                value.column_by_name("tag").unwrap().as_string_view().value(0),
+                value.column_by_name("tag").unwrap().as_string::<i32>().value(0),
                 tag,
                 "{sql}"
             );
@@ -238,7 +238,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
     .await;
     let map = result.column(0).as_struct();
     assert_eq!(
-        map.column_by_name("tag").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        map.column_by_name("tag").unwrap().as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("None"), Some("Some"), None, None, Some("Some")]
     );
     assert_eq!(
@@ -310,7 +310,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
         assert!(batch.schema().field(3).metadata().is_empty(), "{sql}");
         if present {
             let value = batch.column(3).as_struct();
-            let tag = value.column_by_name("tag").unwrap().as_string_view().value(0);
+            let tag = value.column_by_name("tag").unwrap().as_string::<i32>().value(0);
             let payload = value
                 .column_by_name("Some")
                 .unwrap()
@@ -360,7 +360,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
     for (suffix, present) in
         [(recursive.encode(), true), (Tree::Next(Box::new(Tree::Leaf(2))).encode(), false)]
     {
-        let key = ScalarValue::BinaryView(Some(suffix));
+        let key = ScalarValue::Binary(Some(suffix));
         let plan = session
             .prepare(
                 "SELECT value FROM Visible.Recursive WHERE key_0 = $1",
@@ -600,7 +600,7 @@ async fn a_struct_key_names_the_declared_type_on_failure() {
 }
 
 #[tokio::test]
-async fn binary_views_reserve_the_fixed_bytes_they_copy() {
+async fn binary_keys_reserve_offsets_and_copied_values() {
     let (_directory, store) = default_map(scale_info::meta_type::<Vec<u8>>());
     let name = datafusion::common::TableReference::partial("Visible", "DefaultMap");
     let history =
@@ -625,16 +625,16 @@ async fn binary_views_reserve_the_fixed_bytes_they_copy() {
     let full: ArrayRef = Arc::new(input);
     let (fits, held) = bind(Arc::clone(&full), 256 << 10);
     assert!(!fits, "8192 fixed keys fit with {held} bytes reserved");
-    let views = 8192 * size_of::<u128>() + 1024;
-    assert_eq!(bind(full, 512 << 10), (true, views + 8192 * 32));
+    let offsets = 8193 * size_of::<i32>() + 1024;
+    assert_eq!(bind(full, 512 << 10), (true, offsets + 8192 * 32));
     let some = arrow::array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
         (0..8192).map(|row| (row % 2 == 0).then_some([1_u8; 32])),
         32,
     )
     .unwrap();
-    assert_eq!(bind(Arc::new(some), 512 << 10), (true, views + 4096 * 32));
-    let inline =
+    assert_eq!(bind(Arc::new(some), 512 << 10), (true, offsets + 4096 * 32));
+    let short =
         arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::repeat_n([1_u8; 12], 8192))
             .unwrap();
-    assert_eq!(bind(Arc::new(inline), 256 << 10), (true, views));
+    assert_eq!(bind(Arc::new(short), 256 << 10), (true, offsets + 8192 * 12));
 }

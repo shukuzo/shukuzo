@@ -6,7 +6,7 @@ use core::{error, fmt};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray as _, StringArray, StringViewArray, StructArray};
+use arrow::array::{Array, AsArray as _, StructArray};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use parity_scale_codec::{Compact, Encode as _};
 use scale_info::TypeDefPrimitive;
@@ -1001,7 +1001,7 @@ impl Node {
         owner: &mut FieldOwner,
     ) -> Result<DataType, AlignmentError> {
         owner.allocation.grow(2 * ARC_HEADER + 2 * size_of::<FieldRef>())?;
-        let tag = Arc::new(Field::new("tag", DataType::Utf8View, false));
+        let tag = Arc::new(Field::new("tag", DataType::Utf8, false));
         let some = Arc::new(self.field(mode, depth, owner)?.with_name("Some").with_nullable(true));
         Ok(DataType::Struct(Fields::from([tag, some])))
     }
@@ -1308,19 +1308,19 @@ impl Leaf {
         Ok(match self {
             Self::Primitive(primitive) => primitive_datatype(primitive),
             Self::Account => match mode {
-                FieldMode::Public | FieldMode::Call => DataType::Utf8View,
+                FieldMode::Public | FieldMode::Call => DataType::Utf8,
                 FieldMode::Wire => DataType::FixedSizeBinary(32),
             },
             Self::ModuleError => match mode {
                 FieldMode::Public | FieldMode::Call => {
-                    let pallet = simple_field("pallet", DataType::Utf8View, &mut owner.allocation)?;
-                    let name = simple_field("name", DataType::Utf8View, &mut owner.allocation)?;
-                    let value = simple_field("value", DataType::Utf8View, &mut owner.allocation)?;
+                    let pallet = simple_field("pallet", DataType::Utf8, &mut owner.allocation)?;
+                    let name = simple_field("name", DataType::Utf8, &mut owner.allocation)?;
+                    let value = simple_field("value", DataType::Utf8, &mut owner.allocation)?;
                     DataType::Struct(fields(vec![pallet, name, value], &mut owner.allocation)?)
                 }
                 FieldMode::Wire => DataType::FixedSizeBinary(5),
             },
-            Self::Bytes(None | Some(0)) | Self::Recursive => DataType::BinaryView,
+            Self::Bytes(None | Some(0)) | Self::Recursive => DataType::Binary,
             Self::Bytes(Some(length)) => {
                 let Ok(length) = i32::try_from(*length) else {
                     return Err(AlignmentError::Incompatible);
@@ -1333,12 +1333,12 @@ impl Leaf {
                 DataType::List(item)
             }
             Self::Outer(which) => {
-                let pallet = simple_field("pallet", DataType::Utf8View, &mut owner.allocation)?;
-                let name = simple_field("name", DataType::Utf8View, &mut owner.allocation)?;
+                let pallet = simple_field("pallet", DataType::Utf8, &mut owner.allocation)?;
+                let name = simple_field("name", DataType::Utf8, &mut owner.allocation)?;
                 let reference = if matches!((mode, which), (FieldMode::Call, OuterEnum::Call)) {
                     simple_field("call", DataType::UInt32, &mut owner.allocation)?
                 } else {
-                    simple_field("encoded", DataType::BinaryView, &mut owner.allocation)?
+                    simple_field("encoded", DataType::Binary, &mut owner.allocation)?
                 };
                 DataType::Struct(fields(vec![pallet, name, reference], &mut owner.allocation)?)
             }
@@ -1461,7 +1461,7 @@ fn write_primitive(
 fn primitive_datatype(primitive: &TypeDefPrimitive) -> DataType {
     match primitive {
         TypeDefPrimitive::Bool => DataType::Boolean,
-        TypeDefPrimitive::Char | TypeDefPrimitive::Str => DataType::Utf8View,
+        TypeDefPrimitive::Char | TypeDefPrimitive::Str => DataType::Utf8,
         TypeDefPrimitive::U8 => DataType::UInt8,
         TypeDefPrimitive::U16 => DataType::UInt16,
         TypeDefPrimitive::U32 => DataType::UInt32,
@@ -1601,7 +1601,7 @@ fn flat_enum(
     )?;
     let mut members = Vec::with_capacity(ordered.len() + 1);
     owner.allocation.grow(ARC_HEADER + size_of::<Field>() + "tag".len())?;
-    members.push(Arc::new(Field::new("tag", DataType::Utf8View, false)));
+    members.push(Arc::new(Field::new("tag", DataType::Utf8, false)));
     for field in ordered.iter() {
         if field.data_type() != &DataType::Null {
             members.push(Arc::clone(field));
@@ -1893,10 +1893,10 @@ fn text(array: &dyn Array, row: usize) -> Option<&str> {
     if !array.is_valid(row) {
         return None;
     }
-    if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
-        Some(array.value(row))
+    if let Some(strings) = array.as_string_opt::<i32>() {
+        Some(strings.value(row))
     } else {
-        Some(array.as_any().downcast_ref::<StringViewArray>()?.value(row))
+        Some(array.as_string_view_opt()?.value(row))
     }
 }
 

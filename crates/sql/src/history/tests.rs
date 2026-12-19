@@ -75,23 +75,6 @@ mod tree;
 #[expect(trivial_numeric_casts, reason = "the derived Encode casts each variant index to usize")]
 mod wide;
 
-#[test]
-fn typed_views_share_payload_buffers() {
-    for length in [12, 13, 65536] {
-        let bytes = [vec![7; length], vec![9; length]];
-        let values =
-            bytes.each_ref().map(|bytes| BinaryArray::from_iter_values([bytes.as_slice()]));
-        let [left, right] = values.map(|values| -> arrow::array::ArrayRef { Arc::new(values) });
-        let raw = RecordBatch::try_from_iter([("left", left), ("right", right)]).unwrap();
-        let schema = crate::table::views(&raw.schema());
-        for (column, expected) in bytes.iter().enumerate() {
-            let view =
-                arrow::compute::cast(raw.column(column), schema.field(column).data_type()).unwrap();
-            assert_eq!(view.as_binary_view().value(0), expected);
-        }
-    }
-}
-
 fn constant(value: &ScalarValue) -> String {
     #[expect(clippy::wildcard_enum_match_arm, reason = "ScalarValue is an upstream enum")]
     match value {
@@ -1131,6 +1114,12 @@ async fn an_entry_before_its_first_file_reads_absent() {
     }
 }
 
+#[test]
+fn timestamp_literals_accept_string_views() {
+    let text = ScalarValue::new_utf8view("1970-01-01T00:00:01Z");
+    assert_eq!(crate::block::time::value(&text), Some(1_000_000_000));
+}
+
 #[tokio::test]
 async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
     for format in [0, 42, 1000, 16383] {
@@ -1139,14 +1128,17 @@ async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
         let context = context(&session);
         let accounts: arrow::array::ArrayRef =
             Arc::new(BinaryArray::from(vec![Some(&[255; 32][..]), None]));
+        let views =
+            arrow::compute::cast(&accounts, &arrow::datatypes::DataType::BinaryView).unwrap();
         let _ = context
             .register_batch(
                 "accounts",
-                RecordBatch::try_from_iter([("account", accounts)]).unwrap(),
+                RecordBatch::try_from_iter([("account", accounts), ("bytes", views)]).unwrap(),
             )
             .unwrap();
-        let batches = context.sql("SELECT account, ss58(account) AS address, from_ss58(ss58(account)) AS decoded, encode(account, 'hex') AS hex FROM accounts").await.unwrap().collect().await.unwrap();
+        let batches = context.sql("SELECT account, ss58(account) AS address, from_ss58(ss58(account)) AS decoded, encode(account, 'hex') AS hex, ss58(bytes) AS encoded FROM accounts").await.unwrap().collect().await.unwrap();
         let batch = &batches[0];
+        assert_eq!(batch.column(1), batch.column(4));
         let address = batch.column(1).as_string::<i32>().value(0);
         let (account, actual) = AccountId32::from_ss58check_with_version(address).unwrap();
         assert_eq!(u16::from(actual), format);
@@ -1504,7 +1496,7 @@ async fn typed_points_preserve_values() {
     let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
     assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
     assert_eq!(
-        batch.column(1).as_string_view().iter().collect::<Vec<_>>(),
+        batch.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
         vec![Some("Some"), Some("None")]
     );
     assert_eq!(
@@ -1647,8 +1639,8 @@ async fn collected(context: &SessionContext, sql: &str) -> RecordBatch {
 
 /// The SCALE bytes of each row of a recursive type's values.
 fn opaque(column: &dyn Array) -> Vec<Vec<u8>> {
-    let views = column.as_binary_view();
-    (0..views.len()).map(|row| views.value(row).to_vec()).collect()
+    let bytes = column.as_binary::<i32>();
+    (0..bytes.len()).map(|row| bytes.value(row).to_vec()).collect()
 }
 
 #[derive(scale_info::TypeInfo)]
@@ -1811,7 +1803,7 @@ async fn typed_extremes_survive_native_sql() {
         let tags: Vec<_> = batches
             .iter()
             .flat_map(|batch| {
-                batch.column(0).as_string_view().iter().map(|tag| tag.unwrap().to_owned())
+                batch.column(0).as_string::<i32>().iter().map(|tag| tag.unwrap().to_owned())
             })
             .collect();
         assert_eq!(tags, (0..variants).map(|tag| format!("V{tag}")).collect::<Vec<_>>());
@@ -2006,7 +1998,7 @@ async fn bounded_changes(
 fn slices_of_one_raw_history_batch_keep_one_reservation() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 10));
     let memory = Arc::new(MemoryConsumer::new("history slices").register(&pool));
-    let fields = crate::table::views(&shukuzo_store::schema::raw("key", "value"));
+    let fields = shukuzo_store::schema::raw("key", "value");
     let payload = [&[1][..], &64_u32.to_le_bytes(), &[7; 64]].concat();
     let rows = [2, 3].map(|block| file::Row::try_new(&[], block, &payload, usize::MAX).unwrap());
     let stored = versions(&Entry::Child(Box::default()), &rows);
@@ -2037,7 +2029,7 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
     assert_eq!(pool.reserved(), bytes);
     assert_eq!(first.column(1).as_primitive::<UInt32Type>().value(0), 2);
     assert_eq!(second.column(1).as_primitive::<UInt32Type>().value(0), 3);
-    let value = second.column(3).as_binary_view().data_buffers()[0].clone();
+    let value = second.column(3).as_binary::<i32>().values().clone();
     drop((first, second));
     // reason: each allocation keeps its own share; the kept buffer stays charged until it drops.
     assert_eq!(pool.reserved(), value.capacity());
@@ -2065,7 +2057,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     .unwrap();
     let (chain, storage) = declared.point(&name, 4093, &mut charge).unwrap();
     let aligned = crate::storage::point_shape(None, &name, &chain, 4093).unwrap();
-    let fields = crate::table::views(&aligned.fields());
+    let fields = aligned.fields();
     let typed = history::point_typed(storage, Some(aligned));
     let values: Vec<_> = (0..4).map(|_| Wide::Eight([3; 512])).collect();
     let values = values.encode();
@@ -2114,7 +2106,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
                         .values()
                         .as_struct()
                         .column(0)
-                        .as_string_view()
+                        .as_string::<i32>()
                         .value(0),
                     "Eight"
                 );
@@ -2136,7 +2128,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     let nested = batches[0].column(1).as_list::<i32>().values().as_struct().column(0).slice(0, 1);
     drop(batches);
     assert!(pool.reserved() > 0);
-    assert_eq!(nested.as_string_view().value(0), "Eight");
+    assert_eq!(nested.as_string::<i32>().value(0), "Eight");
     drop(nested);
     assert_eq!(pool.reserved(), 0);
 }
@@ -2212,16 +2204,8 @@ fn snapshot(
     let blocks = 4093..=last;
     let typed = test_typed(&statement, &entry, &blocks, &schema).unwrap();
     let source = (file::Storage::Snapshot(entry.clone()), 4093..=4093);
-    let (blocks, plan) = fixture_read(
-        &statement,
-        &entry,
-        blocks,
-        4094,
-        crate::table::views(&schema),
-        typed,
-        vec![source],
-    )
-    .unwrap();
+    let (blocks, plan) =
+        fixture_read(&statement, &entry, blocks, 4094, schema, typed, vec![source]).unwrap();
     crate::status::table(&statement, plan, Some(BTreeSet::from([entry])), blocks).unwrap()
 }
 
@@ -2298,7 +2282,7 @@ pub(crate) fn typed_read(
     datafusion::logical_expr::LogicalPlan,
 )> {
     let typed = test_typed(statement, entry, &blocks, &fields)?;
-    fixture_read(statement, entry, blocks, from, crate::table::views(&fields), typed, Vec::new())
+    fixture_read(statement, entry, blocks, from, fields, typed, Vec::new())
 }
 
 fn test_typed(
@@ -2451,7 +2435,7 @@ async fn using_columns_keep_their_common_type() {
                 "SELECT CAST(block AS VARCHAR) AS block FROM (VALUES (1)) AS t(block)
                  ORDER BY block = '1'",
             ),
-            ScalarValue::Utf8View(Some(String::from("1"))),
+            ScalarValue::Utf8(Some(String::from("1"))),
         ),
         (
             format!("SELECT block = 8870605 {joined} WHERE c.block = 8870605 AND call = 0"),

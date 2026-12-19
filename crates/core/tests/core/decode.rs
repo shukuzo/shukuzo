@@ -250,7 +250,7 @@ fn recursive_keys_and_values_are_their_bytes() {
     let bytes = value.encode();
 
     let row = decode(&declared, &[&bytes]).unwrap();
-    assert_eq!(row.value().as_binary_view().value(0), bytes);
+    assert_eq!(row.value().as_binary::<i32>().value(0), bytes);
     let programs = [declared.program()];
     let key = KeyBatch::try_new(
         &programs,
@@ -1264,5 +1264,5 @@ fn a_recursive_group_of_many_types_compiles_without_exhausting_the_stack() {
         program.decoder(1, &mut charge).unwrap().append(&bytes, &mut charge).unwrap();
     assert_eq!(rest, [0_u8; 0]);
     let column = decoder.finish(&mut charge).unwrap();
-    assert_eq!(column.value().as_binary_view().value(0), bytes);
+    assert_eq!(column.value().as_binary::<i32>().value(0), bytes);
 }

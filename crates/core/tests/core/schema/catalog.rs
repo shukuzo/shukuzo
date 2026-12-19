@@ -46,7 +46,7 @@ fn schema_roots_preserve_the_portable_graph_declarations() {
                     };
                     assert_eq!(actual, &path.clone());
                     if shape == "recursive records" {
-                        assert_eq!(field.data_type(), &DataType::BinaryView);
+                        assert_eq!(field.data_type(), &DataType::Binary);
                     } else {
                         let DataType::Struct(fields) = field.data_type() else {
                             panic!("record roots have struct fields")

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use arrow::array::{StringArray, StringViewArray, StructArray, UInt8Array, UInt32Array};
+use arrow::array::{StringArray, StructArray, UInt8Array, UInt32Array};
 use arrow::datatypes::DataType;
 use frame_decode::storage::StorageHasher;
 use frame_metadata::RuntimeMetadata;
@@ -157,11 +157,8 @@ fn an_untouched_key_uses_distinct_prefixes_for_retagged_members() {
     let after = members(&stable, &[new_key], &[0]);
     assert_eq!(boundary.changes(&before, &after, &mut charge).unwrap(), []);
     let DataType::Struct(fields) = boundary.field().data_type() else { unreachable!() };
-    let literal = StructArray::new(
-        fields.clone(),
-        vec![Arc::new(StringViewArray::from(vec!["First"]))],
-        None,
-    );
+    let literal =
+        StructArray::new(fields.clone(), vec![Arc::new(StringArray::from(vec!["First"]))], None);
     assert_eq!(
         boundary.seeks(&literal, 0, None, &mut charge).unwrap(),
         [Some(vec![8, 0, 0]), Some(vec![8, 1, 1])]

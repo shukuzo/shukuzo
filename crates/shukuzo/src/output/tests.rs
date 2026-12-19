@@ -204,7 +204,7 @@ async fn query_output_propagates_partial_write_and_final_flush_failures() {
 async fn table_distinguishes_empty_text_from_null_and_renders_accounts() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("text", DataType::Utf8, true),
-        Field::new("address", DataType::Utf8View, false),
+        Field::new("address", DataType::Utf8, false),
     ]));
     let bytes = [11_u8; 32];
     let address =
@@ -213,7 +213,7 @@ async fn table_distinguishes_empty_text_from_null_and_renders_accounts() {
         Arc::clone(&schema),
         vec![
             Arc::new(StringArray::from(vec![Some(""), Some("NULL"), None])),
-            Arc::new(arrow::array::StringViewArray::from_iter_values([address.as_str(); 3])),
+            Arc::new(StringArray::from_iter_values([address.as_str(); 3])),
         ],
     )
     .unwrap();

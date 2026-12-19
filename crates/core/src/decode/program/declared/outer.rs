@@ -38,8 +38,8 @@ impl Encoded {
         };
         for field in fields.iter() {
             match (field.name().as_str(), field.data_type()) {
-                ("pallet" | "name", DataType::Utf8View)
-                | ("encoded", DataType::BinaryView)
+                ("pallet" | "name", DataType::Utf8)
+                | ("encoded", DataType::Binary)
                 | ("call", DataType::UInt32) => {}
                 _ => return Err(AlignmentError::IncompatibleMember(field.name().clone())),
             }
@@ -118,7 +118,7 @@ impl Encoded {
             run.valid(self.node, At::From(row), 1)?;
             for (target, id) in [(columns.pallet, selected[0]), (columns.name, selected[1])] {
                 if let (Some(node), Some(id)) = (target, id) {
-                    run.write_label(node, row, &columns.outer, id)?;
+                    run.write_text(node, row, columns.outer.label(id))?;
                 }
             }
             let Some(target) = columns.encoded else { return Ok(()) };
@@ -126,6 +126,8 @@ impl Encoded {
         } else {
             self.node
         };
-        run.write_view(target, row, bytes)
+        let (column, charge) = run.charged_column(target, row)?;
+        let Values::Binary(values) = column else { unreachable!("encoded calls are binary") };
+        crate::decode::program::bytes::append(values, bytes, charge)
     }
 }

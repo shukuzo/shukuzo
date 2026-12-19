@@ -2905,8 +2905,8 @@ fn runtime_call_resolves_module_error_against_post_state() {
     let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
     assert_eq!(rows.num_rows(), 1);
     let pallet =
-        rows.column(0).as_any().downcast_ref::<arrow::array::StringViewArray>().unwrap().value(0);
+        rows.column(0).as_any().downcast_ref::<arrow::array::StringArray>().unwrap().value(0);
     let name =
-        rows.column(1).as_any().downcast_ref::<arrow::array::StringViewArray>().unwrap().value(0);
+        rows.column(1).as_any().downcast_ref::<arrow::array::StringArray>().unwrap().value(0);
     assert_eq!((pallet, name), ("Ledger", "Frozen"));
 }

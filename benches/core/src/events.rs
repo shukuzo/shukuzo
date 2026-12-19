@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryViewArray, FixedSizeBinaryBuilder, ListArray, StringViewArray, StructArray,
-    UInt32Array,
+    ArrayRef, BinaryArray, FixedSizeBinaryBuilder, ListArray, StringArray, StructArray, UInt32Array,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Fields};
@@ -239,13 +238,13 @@ fn record_array(records: &[Record<'_>], field: &Field) -> ArrayRef {
     let phases = Arc::new(StructArray::new(
         phase.clone(),
         vec![
-            Arc::new(StringViewArray::from_iter_values(records.iter().map(|record| {
-                match record.phase {
+            Arc::new(StringArray::from_iter_values(records.iter().map(
+                |record| match record.phase {
                     Phase::ApplyExtrinsic(_) => "ApplyExtrinsic",
                     Phase::Finalization => "Finalization",
                     Phase::Initialization => "Initialization",
-                }
-            }))),
+                },
+            ))),
             Arc::new(UInt32Array::from(applied)),
         ],
         None,
@@ -267,9 +266,9 @@ fn record_array(records: &[Record<'_>], field: &Field) -> ArrayRef {
     let events = Arc::new(StructArray::new(
         fields(&root[1]).clone(),
         vec![
-            Arc::new(StringViewArray::from_iter_values(records.iter().map(|record| record.pallet))),
-            Arc::new(StringViewArray::from_iter_values(records.iter().map(|record| record.name))),
-            Arc::new(BinaryViewArray::from_iter_values(records.iter().map(|record| record.event))),
+            Arc::new(StringArray::from_iter_values(records.iter().map(|record| record.pallet))),
+            Arc::new(StringArray::from_iter_values(records.iter().map(|record| record.name))),
+            Arc::new(BinaryArray::from_iter_values(records.iter().map(|record| record.event))),
         ],
         None,
     ));

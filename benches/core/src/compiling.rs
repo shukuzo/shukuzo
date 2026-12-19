@@ -12,7 +12,7 @@ use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::declaration::Tree;
 
-use crate::{columns, view_cases};
+use crate::{columns, fields};
 
 const CALLS: u32 = 64;
 
@@ -168,7 +168,7 @@ pub(crate) fn run() {
             shukuzo_test_utils::bench::bench(
                 &format!("assemble the declared field for {name} with arrow"),
                 CALLS,
-                || view_cases::construct(&expected_field),
+                || fields::construct(&expected_field),
             );
         }
     }

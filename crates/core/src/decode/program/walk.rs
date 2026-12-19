@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use arrow::array::ByteView;
-use arrow::buffer::Buffer;
 use parity_scale_codec::{Decode, Encode};
 
 use crate::decode::program::declared::{self, Binding, Site};
@@ -48,8 +46,8 @@ pub(crate) struct Graph {
 struct StoredWalks {
     peer: Option<OuterEnum>,
     graph: Box<[u8]>,
-    buffer: Buffer,
-    views: Box<[u128]>,
+    text: String,
+    labels: Box<[Span]>,
     arm_tags: Box<[u8]>,
     pallets: Box<[PalletSlot; TAGS]>,
     has_pallets: bool,
@@ -71,10 +69,10 @@ fn push_text(text: &mut String, name: &str) -> Span {
     Span { start, len: program::to_id(name.len()) }
 }
 
-fn label_view(text: &str, span: Span, views: &mut Vec<u128>) -> Result<u32, DecodeError> {
-    let Some(slice) = span.range().and_then(|range| text.get(range)) else { return Err(invalid()) };
-    let id = u32::try_from(views.len()).map_err(|_overflow| invalid())?;
-    views.push(arrow::array::make_view(slice.as_bytes(), 0, span.start));
+fn label_id(text: &str, span: Span, labels: &mut Vec<Span>) -> Result<u32, DecodeError> {
+    let Some(_) = span.range().and_then(|range| text.get(range)) else { return Err(invalid()) };
+    let id = u32::try_from(labels.len()).map_err(|_overflow| invalid())?;
+    labels.push(span);
     Ok(id)
 }
 
@@ -146,11 +144,11 @@ impl Stored {
             return Err(invalid());
         }
         let Header { peer, text, pallets: raw_pallets, arms: raw_arms } = header;
-        let mut views = Vec::with_capacity(raw_pallets.len() + raw_arms.len());
+        let mut labels = Vec::with_capacity(raw_pallets.len() + raw_arms.len());
         let mut arm_tags = Vec::with_capacity(raw_arms.len());
         for (tag, span) in raw_arms {
             arm_tags.push(tag);
-            let _ = label_view(&text, span, &mut views)?;
+            let _ = label_id(&text, span, &mut labels)?;
         }
         let mut pallets = Box::new(core::array::from_fn(|_| None));
         let has_pallets = !raw_pallets.is_empty();
@@ -167,24 +165,24 @@ impl Stored {
                     return Err(invalid());
                 }
             }
-            *slot = Some((label_view(&text, name, &mut views)?, arms));
+            *slot = Some((label_id(&text, name, &mut labels)?, arms));
         }
         let peer = peer.map(|other| if other { OuterEnum::Event } else { OuterEnum::Call });
-        let (graph, text_bytes) = (Box::<[u8]>::from(rest), text.into_bytes());
+        let graph = Box::<[u8]>::from(rest);
         let held = size_of::<StoredWalks>()
             + 2 * size_of::<usize>()
             + size_of::<[PalletSlot; TAGS]>()
             + graph.len()
-            + text_bytes.capacity()
-            + views.len() * size_of::<u128>()
+            + text.capacity()
+            + labels.len() * size_of::<Span>()
             + arm_tags.len();
         drop(scratch);
         admission::reserve(charge, held)?;
         Ok(Self(Arc::new(StoredWalks {
             peer,
             graph,
-            buffer: Buffer::from_vec(text_bytes),
-            views: views.into_boxed_slice(),
+            text,
+            labels: labels.into_boxed_slice(),
             arm_tags: arm_tags.into_boxed_slice(),
             pallets,
             has_pallets,
@@ -226,11 +224,11 @@ impl Stored {
     pub fn indices(&self, pallet: &str, name: &str) -> Option<[u8; 2]> {
         for (tag, &entry) in self.0.pallets.iter().enumerate() {
             let Some((label, Some(span))) = entry else { continue };
-            if !self.eq_name(label, pallet) {
+            if self.label(label) != pallet {
                 continue;
             }
             for (offset, &arm) in self.arm_tags(span).iter().enumerate() {
-                if self.eq_name(span.start + program::to_id(offset), name) {
+                if self.label(span.start + program::to_id(offset)) == name {
                     return Some([u8::try_from(tag).expect("table index fits u8"), arm]);
                 }
             }
@@ -246,28 +244,14 @@ impl Stored {
         )
     }
 
-    pub(crate) fn buffer(&self) -> &Buffer {
-        &self.0.buffer
-    }
-
-    pub(crate) fn view(&self, id: u32) -> u128 {
-        *self.0.views.get(program::to_usize(id)).expect("label id lies in table")
+    pub(crate) fn label(&self, id: u32) -> &str {
+        let span = self.0.labels.get(program::to_usize(id)).expect("label id lies in table");
+        let range = span.range().expect("validated label span fits usize");
+        self.0.text.get(range).expect("validated label lies in text")
     }
 
     fn arm_tags(&self, span: Span) -> &[u8] {
         let range = span.range().expect("validated arm span fits usize");
         self.0.arm_tags.get(range).expect("validated arm span lies in tags")
-    }
-
-    fn eq_name(&self, id: u32, name: &str) -> bool {
-        let view = ByteView::from(self.view(id));
-        let (len, raw) = (program::to_usize(view.length), view.as_u128().to_le_bytes());
-        let bytes = if len <= program::INLINE_NAME_BYTES {
-            raw.get(4..4 + len)
-        } else {
-            let offset = program::to_usize(view.offset);
-            self.0.buffer.as_slice().get(offset..offset + len)
-        };
-        bytes == Some(name.as_bytes())
     }
 }

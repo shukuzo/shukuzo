@@ -224,13 +224,13 @@ async fn wide_body_buffers_keep_their_statement_after_cancellation() {
         let first = reader.next().unwrap().unwrap();
         assert!(Arc::ptr_eq(&fields, &first.schema()));
         let address = first.column_by_name("address").unwrap().as_struct();
-        let account = address.column_by_name("Id").unwrap().as_string_view();
+        let account = address.column_by_name("Id").unwrap().as_string::<i32>();
         let expected = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
             &AccountId32::new([3; 32]),
             42_u16.into(),
         );
         assert_eq!(account.value(0), expected);
-        let retained = account.views().inner().clone();
+        let retained = account.values().clone();
         (fields, retained)
     });
     let all = tokio::task::spawn_blocking(move || {

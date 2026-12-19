@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryViewBuilder, FixedSizeBinaryBuilder, RecordBatch, RecordBatchOptions,
+    ArrayRef, BinaryBuilder, FixedSizeBinaryBuilder, RecordBatch, RecordBatchOptions,
     TimestampMillisecondArray, UInt32Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -30,6 +30,8 @@ use datafusion::physical_plan::{
     SortOrderPushdownResult,
 };
 use either::Either;
+use shukuzo_core::decode::program::bytes;
+use shukuzo_core::memory::Charge;
 use shukuzo_store::{ReadView, import};
 
 use crate::predicate::{self, Predicate};
@@ -83,7 +85,7 @@ impl BlocksColumn {
             Self::ParentHash => hash_field("parent_hash"),
             Self::StateRoot => hash_field("state_root"),
             Self::ExtrinsicsRoot => hash_field("extrinsics_root"),
-            Self::Header => Field::new("header", DataType::BinaryView, false),
+            Self::Header => Field::new("header", DataType::Binary, false),
             Self::Timestamp => Field::new(
                 "timestamp",
                 DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))),
@@ -122,7 +124,7 @@ impl BlocksColumn {
     const fn width(self) -> usize {
         match self {
             Self::Block => size_of::<u32>(),
-            Self::Header => size_of::<u128>(),
+            Self::Header => size_of::<i32>(),
             Self::Timestamp => size_of::<i64>() + 1,
             Self::Hash | Self::ParentHash | Self::StateRoot | Self::ExtrinsicsRoot => {
                 size_of::<sp_core::H256>()
@@ -520,7 +522,7 @@ impl BlocksTable {
         &self,
         range: &RangeInclusive<u32>,
         columns: &[BlocksColumn],
-        condition: &mut Option<(Arc<Predicate>, shukuzo_core::memory::Charge)>,
+        condition: &mut Option<(Arc<Predicate>, Charge)>,
         input: &mut Headers<'_>,
     ) -> Result<RecordBatch> {
         if self.columns.contains(&BlocksColumn::Timestamp)
@@ -643,7 +645,8 @@ impl BlocksTable {
         for &column in fields {
             memory.try_grow(column.bytes(rows))?;
             if column == BlocksColumn::Header {
-                headers = Some(BinaryViewBuilder::with_capacity(rows));
+                let payload = table::charge(Arc::new(memory.new_empty()))?;
+                headers = Some((BinaryBuilder::with_capacity(rows, 0), payload));
             } else if column.needs_header() {
                 hashes.push((column, FixedSizeBinaryBuilder::with_capacity(rows, HASH_WIDTH)));
             }
@@ -666,7 +669,8 @@ impl BlocksTable {
         for column in fields {
             let array: ArrayRef = match column {
                 BlocksColumn::Header => {
-                    Arc::new(headers.as_mut().expect("a projected header has a builder").finish())
+                    let (builder, _) = headers.as_mut().expect("a projected header has a builder");
+                    Arc::new(builder.finish())
                 }
                 BlocksColumn::Block => Arc::new(UInt32Array::from_iter_values(numbers.clone())),
                 BlocksColumn::Timestamp => time::array(
@@ -699,7 +703,7 @@ impl BlocksTable {
         selected: Option<&[u32]>,
         input: &mut Headers<'_>,
         hashes: &mut [(BlocksColumn, FixedSizeBinaryBuilder)],
-        mut headers: Option<&mut BinaryViewBuilder>,
+        mut headers: Option<&mut (BinaryBuilder, Charge)>,
         reads: &mut shukuzo_store::file::Reads,
     ) -> Result<()> {
         if selected.is_none_or(|rows| !rows.is_empty())
@@ -739,7 +743,7 @@ impl BlocksTable {
         entire: &RangeInclusive<u32>,
         input: &mut Headers<'_>,
         hashes: &mut [(BlocksColumn, FixedSizeBinaryBuilder)],
-        mut headers: Option<&mut BinaryViewBuilder>,
+        mut headers: Option<&mut (BinaryBuilder, Charge)>,
         reads: &mut shukuzo_store::file::Reads,
     ) -> Result<()> {
         let memory = input.memory;
@@ -797,9 +801,9 @@ impl BlocksTable {
                     .get(usize::try_from(offset).expect("a batch fits usize"))
                     .expect("the predicate read every header")
             };
-            if let Some(builder) = &mut headers {
-                memory.try_grow(row.encoded.len())?;
-                builder.append_value(&row.encoded);
+            if let Some((builder, charge)) = &mut headers {
+                bytes::append(builder, &row.encoded, charge)
+                    .map_err(crate::error::external("block"))?;
             }
             for (column, builder) in &mut *hashes {
                 self.append_hash(*column, builder, row, range, previous.as_ref())?;

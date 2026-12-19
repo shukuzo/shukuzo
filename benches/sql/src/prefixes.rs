@@ -33,7 +33,7 @@ fn fields(storage: &DeclaredStorage) -> SchemaRef {
     let fields = storage.fields();
     Arc::new(Schema::new(
         ["key_0", "key_1", "value"]
-            .map(|name| shukuzo_core::schema::view(fields.field(fields.index_of(name).unwrap())))
+            .map(|name| fields.field_with_name(name).unwrap().clone())
             .to_vec(),
     ))
 }

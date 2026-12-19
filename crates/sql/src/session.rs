@@ -450,6 +450,7 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     config.options_mut().optimizer.hash_join_inlist_pushdown_max_distinct_values =
         JOIN_INLIST_MAX_VALUES;
     config.options_mut().optimizer.hash_join_inlist_pushdown_max_size = JOIN_INLIST_MAX_BYTES;
+    config.options_mut().sql_parser.map_string_types_to_utf8view = false;
     config.options_mut().sql_parser.parse_float_as_decimal = true;
     config.options_mut().sql_parser.enable_ident_normalization = false;
     let mut aggregates = SessionStateDefaults::default_aggregate_functions();
@@ -500,7 +501,7 @@ fn install_physical_rules(state: &mut SessionStateBuilder) {
 fn install_analyzer_rules(state: &mut SessionStateBuilder, comparisons: Arc<ss58::Comparisons>) {
     let analyzer = state.analyzer().get_or_insert_default();
     let mut rules: Vec<Arc<dyn datafusion::optimizer::analyzer::AnalyzerRule + Send + Sync>> =
-        Vec::with_capacity(analyzer.rules.len() + 4);
+        Vec::with_capacity(analyzer.rules.len() + 5);
     // Account IN operands must be comparable before native coercion. Checked operators use its
     // resulting types and must reach the optimizer before it simplifies their expressions.
     rules.push(Arc::new(planner::Rewrite::new(comparisons, ss58::Comparisons::needed)));
@@ -517,6 +518,7 @@ fn install_analyzer_rules(state: &mut SessionStateBuilder, comparisons: Arc<ss58
         Arc::new(arithmetic::Checked),
         arithmetic::Checked::needed,
     )));
+    rules.push(Arc::new(planner::Offsets));
     analyzer.rules = rules;
 }
 
@@ -715,12 +717,10 @@ impl Session {
         Ok(Box::new(RecordBatchIterator::new(batches, schema)))
     }
 
-    /// Uses Flight's SQL string format and result compaction.
+    /// Tracks the statement cost for Flight and follows the head unless pinned.
     pub(crate) fn with_flight_options(mut self, at: Option<&BlockId<Block>>) -> Self {
         self.follow_head = at.is_none();
-        let mut config = self.state.config().clone().with_extension(Arc::new(Flight::default()));
-        config.options_mut().sql_parser.map_string_types_to_utf8view = false;
-        *self.state.config_mut() = config;
+        self.state.config_mut().set_extension(Arc::new(Flight::default()));
         self
     }
 
@@ -791,9 +791,7 @@ impl Session {
         let rows = stream.map(move |batch| attach(batch, &output, &fields));
         let flight = self.flight();
         let rows = if let Some(slot) = &flight {
-            let views =
-                MemoryConsumer::new("Flight views").register(&self.state.runtime_env().memory_pool);
-            let mut batches = crate::flight::compact(rows, views);
+            let mut batches = rows;
             let scope = Arc::clone(self.control());
             let mut pending = Some(Arc::clone(slot));
             // The adapter drops its input before returning None. Measure inside the holder.
@@ -853,7 +851,7 @@ impl Session {
         let schema = if fields.count == 0 {
             execution::physical_plan(&self.state, &plan).await?.schema()
         } else {
-            Arc::new(plan.schema().as_arrow().clone())
+            exported::offsets(plan.schema().as_arrow())?
         };
         let result = exported::SchemaResult::new(
             schema,

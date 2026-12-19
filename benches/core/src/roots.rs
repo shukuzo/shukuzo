@@ -7,7 +7,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::Runtime;
 
-use crate::view_cases;
+use crate::fields;
 
 const CALLS: u32 = 256;
 
@@ -67,7 +67,7 @@ fn measure<T: TypeInfo + 'static>(shape: &str) {
                 declarations
                     .iter()
                     .map(|&(name, id, field)| {
-                        (id, Arc::new(view_cases::construct(field).with_name(name)))
+                        (id, Arc::new(fields::construct(field).with_name(name)))
                     })
                     .collect::<Vec<_>>()
             };

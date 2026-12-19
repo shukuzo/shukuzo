@@ -121,7 +121,7 @@ pub(crate) fn changes(
         }
     }
     // Each run's rows decode under its own declaration; one scan reads them all.
-    let schema = block::time::fields(&table::views(&aligned.fields()));
+    let schema = block::time::fields(&aligned.fields());
     let plan = scan(statement, &schema, reads)?;
     status::table(statement, plan, Some(entries), blocks)
 }
@@ -277,9 +277,7 @@ impl Relation {
             Self::AlignedBodies { aligned, source: _, calls: None } => {
                 table::body_fields(&aligned.fields())
             }
-            Self::AlignedBodies { aligned, source: _, calls: Some(_) } => {
-                table::views(&aligned.fields())
-            }
+            Self::AlignedBodies { aligned, source: _, calls: Some(_) } => aligned.fields(),
         };
         if base.index_of("block").is_ok() { block::time::fields(&base) } else { base }
     }
@@ -370,7 +368,7 @@ fn point_schema(
         )?,
     };
     let fields = aligned.fields();
-    Ok((block::time::fields(&table::views(&fields)), Some(point_typed(declared, Some(aligned)))))
+    Ok((block::time::fields(&fields), Some(point_typed(declared, Some(aligned)))))
 }
 
 /// What types the values of a point read.

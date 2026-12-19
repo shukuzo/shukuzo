@@ -103,8 +103,8 @@ async fn moved_pallet_matches_walk() {
     let walk = tests::rows(&mut session, "SELECT block, pallet, name FROM events WHERE block BETWEEN 4093 AND 4095 ORDER BY block, event").await;
     let mut expected: Vec<_> = (0..walk.num_rows())
         .filter(|&at| {
-            walk.column(1).as_string_view().value(at) == "Ledger"
-                && walk.column(2).as_string_view().value(at) == "Stored"
+            walk.column(1).as_string::<i32>().value(at) == "Ledger"
+                && walk.column(2).as_string::<i32>().value(at) == "Stored"
         })
         .map(|at| walk.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(at))
         .collect();
@@ -471,7 +471,7 @@ async fn call_positions_identify_the_written_call_at_every_depth() {
         &[1, 2, 3, 4],
     );
     assert_eq!(
-        (0..4).map(|index| children.column(1).as_string_view().value(index)).collect::<Vec<_>>(),
+        (0..4).map(|index| children.column(1).as_string::<i32>().value(index)).collect::<Vec<_>>(),
         ["Batch", "Store", "Store", "Store"],
     );
     assert_eq!(children.column(2).as_boolean().true_count(), 4);
@@ -494,13 +494,13 @@ async fn call_positions_identify_the_written_call_at_every_depth() {
     )
     .await;
     assert_eq!(
-        storage.column(1).as_binary_view().iter().collect::<Vec<_>>(),
+        storage.column(1).as_binary::<i32>().iter().collect::<Vec<_>>(),
         [Some(s1.encode().as_slice()), Some(s2.encode().as_slice())],
     );
     let point =
         tests::rows(&mut session, "SELECT value.encoded FROM Ledger.Calls VERSION AS OF 4095")
             .await;
-    assert_eq!(point.column(0).as_binary_view().value(0), s2.encode());
+    assert_eq!(point.column(0).as_binary::<i32>().value(0), s2.encode());
 }
 
 #[tokio::test]

@@ -783,7 +783,7 @@ async fn an_enum_tag_does_not_require_its_payloads_to_align() {
         "SELECT value.tag FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
     )
     .await;
-    let tags = rows.column(0).as_string_view();
+    let tags = rows.column(0).as_string::<i32>();
     assert_eq!(tags.iter().collect::<Vec<_>>(), [Some("Reading"), Some("Reading")]);
     let sql = "SELECT value.tag FROM Visible.Value";
     let point = tests::rows(&mut session, sql).await;
@@ -1003,7 +1003,7 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
     let values = |rows: &arrow::array::RecordBatch| -> Vec<(u32, usize, u8)> {
         let blocks = rows.column(0).as_primitive::<UInt32Type>().values().iter().copied();
         blocks
-            .zip(rows.column(1).as_binary_view().iter())
+            .zip(rows.column(1).as_binary::<i32>().iter())
             .map(|(block, value)| {
                 let value = value.unwrap();
                 (block, value.len(), value[0])
@@ -2152,8 +2152,8 @@ async fn saved_examples_execute() {
         tests::rows(&mut session, "SELECT block, value IS NULL AS removed, value.tag, value.\"Some\".tag AS inner_tag, \
          value.\"Some\".\"Some\" AS inner_value FROM changes.Types.Options WHERE block >= 4093 ORDER BY block").await;
     let removed = rows.column(1).as_boolean();
-    let tags = rows.column(2).as_string_view();
-    let inner_tags = rows.column(3).as_string_view();
+    let tags = rows.column(2).as_string::<i32>();
+    let inner_tags = rows.column(3).as_string::<i32>();
     let some = rows.column(4).as_primitive::<arrow::datatypes::UInt64Type>();
     assert_eq!(
         (0..rows.num_rows())
@@ -2636,7 +2636,7 @@ async fn storage_root_option_distinguishes_removed_key_from_stored_none() {
     .await;
     assert_eq!(at_4093.num_rows(), 1);
     assert!(!at_4093.column(0).as_boolean().value(0));
-    assert_eq!(at_4093.column(1).as_string_view().value(0), "Some");
+    assert_eq!(at_4093.column(1).as_string::<i32>().value(0), "Some");
     assert_eq!(at_4093.column(2).as_primitive::<UInt32Type>().value(0), 7);
     let at_4094 = tests::rows(
         &mut session,
@@ -2646,7 +2646,7 @@ async fn storage_root_option_distinguishes_removed_key_from_stored_none() {
     .await;
     assert_eq!(at_4094.num_rows(), 1);
     assert!(!at_4094.column(0).as_boolean().value(0));
-    assert_eq!(at_4094.column(1).as_string_view().value(0), "None");
+    assert_eq!(at_4094.column(1).as_string::<i32>().value(0), "None");
     assert!(at_4094.column(2).is_null(0));
     let at_4095 =
         tests::rows(&mut session, "SELECT value.tag FROM Visible.Value VERSION AS OF 4095").await;
@@ -2659,7 +2659,7 @@ async fn storage_root_option_distinguishes_removed_key_from_stored_none() {
     .await;
     let blocks = rows.column(0).as_primitive::<UInt32Type>();
     let removed = rows.column(1).as_boolean();
-    let tags = rows.column(2).as_string_view();
+    let tags = rows.column(2).as_string::<i32>();
     let some = rows.column(3).as_primitive::<UInt32Type>();
     let actual: Vec<_> = (0..rows.num_rows())
         .map(|row| {

@@ -128,13 +128,13 @@ async fn arguments_use_indexed_key_domains() {
         assert!(report.contains("invalid lookup value at block 4094"), "{report}");
     }
     assert_eq!(
-        found.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        found.column(2).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Ledger"), Some("Renamed")]
     );
     assert_eq!(found.column(5).as_boolean().iter().collect::<Vec<_>>(), [Some(false), Some(true)]);
     assert_eq!(found.num_rows(), 2);
     assert_eq!(
-        found.column(3).as_string_view().iter().collect::<Vec<_>>(),
+        found.column(3).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("First"), Some("Second")]
     );
 }
@@ -244,10 +244,10 @@ async fn names_a_key_of_the_last_declared_entry() {
     .await;
     assert_eq!(rows.num_rows(), 1);
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(0), 4094);
-    assert_eq!(rows.column(1).as_string_view().value(0), "Ledger");
-    assert_eq!(rows.column(2).as_string_view().value(0), "Pair");
+    assert_eq!(rows.column(1).as_string::<i32>().value(0), "Ledger");
+    assert_eq!(rows.column(2).as_string::<i32>().value(0), "Pair");
     assert_eq!(
-        rows.column(3).as_binary_view().value(0),
+        rows.column(3).as_binary::<i32>().value(0),
         [prefix("Pair"), vec![7; 32], vec![8; 32]].concat()
     );
     assert!(rows.column(4).as_boolean().value(0));
@@ -379,7 +379,7 @@ async fn an_event_in_the_phase_is_not_the_direct_event() {
     .await;
     let phase = rows.column_by_name("phase").unwrap().as_struct();
     assert_eq!(
-        phase.column_by_name("tag").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        phase.column_by_name("tag").unwrap().as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Contains"), Some("Contains")]
     );
     assert_eq!(
@@ -423,11 +423,11 @@ async fn layout<R: TypeInfo + Encode + 'static>(
         &[0, 1]
     );
     assert_eq!(
-        rows.column_by_name("pallet").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        rows.column_by_name("pallet").unwrap().as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Balances"), Some("Balances")]
     );
     assert_eq!(
-        rows.column_by_name("name").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        rows.column_by_name("name").unwrap().as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("Empty"), Some("Paid")]
     );
     let typed =
@@ -437,9 +437,12 @@ async fn layout<R: TypeInfo + Encode + 'static>(
     assert_eq!(names(&typed), expected);
     assert_eq!(typed.column_by_name("event").unwrap().as_primitive::<UInt32Type>().values(), &[1]);
     let value = typed.column_by_name("value").unwrap();
-    assert_eq!(rows.column_by_name("encoded").unwrap().as_binary_view().value(1), paid().encode());
     assert_eq!(
-        value.as_struct().column(0).as_string_view().value(0),
+        rows.column_by_name("encoded").unwrap().as_binary::<i32>().value(1),
+        paid().encode()
+    );
+    assert_eq!(
+        value.as_struct().column(0).as_string::<i32>().value(0),
         AccountId32::new([3; 32]).to_ss58check_with_version(42_u16.into())
     );
 
@@ -913,7 +916,7 @@ async fn due_snapshot_merges_previous_and_changes() {
     let actual: Vec<_> = (0..rows.num_rows())
         .map(|row| {
             (
-                rows.column(0).as_string_view().value(row),
+                rows.column(0).as_string::<i32>().value(row),
                 rows.column(1).as_primitive::<UInt32Type>().value(row),
                 rows.column(2).as_boolean().value(row),
             )
@@ -1131,13 +1134,13 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
     let batches: Vec<_> = stream.try_collect().await.unwrap();
     let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[1, 1, 0]);
-    assert_eq!(keys.column(2).as_string_view().iter().collect::<Vec<_>>(), [Some("Balances"); 3]);
+    assert_eq!(keys.column(2).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("Balances"); 3]);
     assert_eq!(
-        keys.column(3).as_string_view().iter().collect::<Vec<_>>(),
+        keys.column(3).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("First"), Some("First"), Some("Second")]
     );
     assert_eq!(
-        keys.column(4).as_binary_view().iter().collect::<Vec<_>>(),
+        keys.column(4).as_binary::<i32>().iter().collect::<Vec<_>>(),
         [Some(first.as_slice()), Some(first.as_slice()), Some(second.as_slice())]
     );
     assert_eq!(
@@ -1515,7 +1518,7 @@ async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
     assert_eq!(store.files(Some(&[Entry::Extrinsics]), 4094, 4096).unwrap(), []);
     assert_eq!(session.control().blocks_read(), 2);
     assert_eq!(session.control().bytes_fetched(), file::Reads::default().requested_bytes);
-    let pallets = rows.column(2).as_string_view();
+    let pallets = rows.column(2).as_string::<i32>();
     assert!(pallets.iter().all(|pallet| pallet == Some("Ledger")));
 }
 
@@ -1577,7 +1580,7 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095, 4096]);
     assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[1, 0, 0]);
-    let pallets = rows.column(2).as_string_view();
+    let pallets = rows.column(2).as_string::<i32>();
     assert!(pallets.iter().all(|pallet| pallet == Some("Ledger")));
     let count = tests::rows(&mut session, &format!("SELECT count(*) {signed}")).await;
     assert_eq!(count.column(0).as_primitive::<arrow::datatypes::Int64Type>().values(), &[3]);
@@ -1732,9 +1735,7 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
         let details = plan[0].column(1).as_string::<i32>();
         assert_eq!(
             details.value(0),
-            format!(
-                "extrinsics {range}, index key given, where address.\"Id\" = Utf8View(\"{addr}\")"
-            )
+            format!("extrinsics {range}, index key given, where address.\"Id\" = Utf8(\"{addr}\")")
         );
         assert_eq!(details.value(1), "nothing");
     }

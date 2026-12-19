@@ -44,52 +44,78 @@ pub(crate) fn detach(schema: &Schema, admit: &MemoryReservation) -> Result<Schem
         return Err(size_error());
     };
     admit.try_grow(bytes)?;
-    let fields = fields(schema.fields(), session::STATEMENT)?;
+    let fields = fields(schema.fields(), session::STATEMENT, |kind| {
+        if let DataType::Timestamp(unit, zone) = kind {
+            DataType::Timestamp(*unit, zone.as_deref().map(Arc::from))
+        } else {
+            kind.clone()
+        }
+    })?;
     Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
 }
 
-fn fields(source: &Fields, depth: Depth) -> Result<Fields> {
-    let fields: Result<Vec<_>> = source.iter().map(|field| detached(field, depth)).collect();
+fn fields(source: &Fields, depth: Depth, leaf: fn(&DataType) -> DataType) -> Result<Fields> {
+    let fields: Result<Vec<_>> = source.iter().map(|field| map_field(field, depth, leaf)).collect();
     Ok(Fields::from(fields?))
 }
 
-fn detached(field: &Field, depth: Depth) -> Result<FieldRef> {
-    Ok(Arc::new(field.clone().with_data_type(datatype(field.data_type(), depth)?)))
+fn map_field(field: &Field, depth: Depth, leaf: fn(&DataType) -> DataType) -> Result<FieldRef> {
+    Ok(Arc::new(field.clone().with_data_type(datatype(field.data_type(), depth, leaf)?)))
 }
 
-fn datatype(source: &DataType, depth: Depth) -> Result<DataType> {
+fn offset(kind: &DataType) -> DataType {
+    if kind == &DataType::Utf8View {
+        DataType::Utf8
+    } else if kind == &DataType::BinaryView {
+        DataType::Binary
+    } else {
+        kind.clone()
+    }
+}
+
+pub(crate) fn offset_type(kind: &DataType) -> Result<DataType> {
+    datatype(kind, session::STATEMENT, offset)
+}
+
+pub(crate) fn offset_field(field: &Field) -> Result<FieldRef> {
+    map_field(field, session::STATEMENT, offset)
+}
+
+pub(crate) fn offsets(schema: &Schema) -> Result<SchemaRef> {
+    let result = fields(schema.fields(), session::STATEMENT, offset)?;
+    Ok(Arc::new(Schema::new_with_metadata(result, schema.metadata().clone())))
+}
+
+fn datatype(source: &DataType, depth: Depth, leaf: fn(&DataType) -> DataType) -> Result<DataType> {
     let below = descend(depth)?;
     #[expect(clippy::wildcard_enum_match_arm, reason = "this match names the nested Arrow layouts")]
     Ok(match source {
-        DataType::List(item) => DataType::List(detached(item, below)?),
-        DataType::LargeList(item) => DataType::LargeList(detached(item, below)?),
-        DataType::ListView(item) => DataType::ListView(detached(item, below)?),
-        DataType::LargeListView(item) => DataType::LargeListView(detached(item, below)?),
+        DataType::List(item) => DataType::List(map_field(item, below, leaf)?),
+        DataType::LargeList(item) => DataType::LargeList(map_field(item, below, leaf)?),
+        DataType::ListView(item) => DataType::ListView(map_field(item, below, leaf)?),
+        DataType::LargeListView(item) => DataType::LargeListView(map_field(item, below, leaf)?),
         DataType::FixedSizeList(item, length) => {
-            DataType::FixedSizeList(detached(item, below)?, *length)
+            DataType::FixedSizeList(map_field(item, below, leaf)?, *length)
         }
-        DataType::Map(item, sorted) => DataType::Map(detached(item, below)?, *sorted),
-        DataType::Struct(children) => DataType::Struct(fields(children, below)?),
+        DataType::Map(item, sorted) => DataType::Map(map_field(item, below, leaf)?, *sorted),
+        DataType::Struct(children) => DataType::Struct(fields(children, below, leaf)?),
         DataType::Union(children, mode) => {
             let mut indices = Vec::with_capacity(children.len());
             let mut fields = Vec::with_capacity(children.len());
             for (id, child) in children.iter() {
                 indices.push(id);
-                fields.push(detached(child, below)?);
+                fields.push(map_field(child, below, leaf)?);
             }
             DataType::Union(UnionFields::try_new(indices, fields)?, *mode)
         }
         DataType::Dictionary(keys, values) => DataType::Dictionary(
-            Box::new(datatype(keys, below)?),
-            Box::new(datatype(values, below)?),
+            Box::new(datatype(keys, below, leaf)?),
+            Box::new(datatype(values, below, leaf)?),
         ),
         DataType::RunEndEncoded(ends, values) => {
-            DataType::RunEndEncoded(detached(ends, below)?, detached(values, below)?)
+            DataType::RunEndEncoded(map_field(ends, below, leaf)?, map_field(values, below, leaf)?)
         }
-        DataType::Timestamp(unit, zone) => {
-            DataType::Timestamp(*unit, zone.as_deref().map(Arc::from))
-        }
-        plain => plain.clone(),
+        plain => leaf(plain),
     })
 }
 

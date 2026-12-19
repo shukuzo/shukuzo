@@ -985,7 +985,7 @@ fn compile_body(
     let extensions = if envelope.root.versions.is_empty() {
         Field::new("extensions", DataType::Null, true)
     } else {
-        let mut fields = vec![Field::new("tag", DataType::Utf8View, false)];
+        let mut fields = vec![Field::new("tag", DataType::Utf8, false)];
         for (version, declared) in &envelope.root.versions {
             let record = declaration::Tree::Record(
                 declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
@@ -2443,7 +2443,7 @@ fn typed_files_keep_recursive_values_opaque() {
     let batches = typed_batches(&store, &changes).unwrap();
     let batch = &batches[0];
     assert_eq!(batch.num_rows(), 2);
-    let encoded = batch.column_by_name("value").unwrap().as_binary_view();
+    let encoded = batch.column_by_name("value").unwrap().as_binary::<i32>();
     for (index, original) in values.iter().enumerate() {
         assert_eq!(encoded.value(index), original.as_slice());
     }

@@ -192,7 +192,7 @@ fn check_extrinsics(
         .collect();
     let addresses = batch.column_by_name("address").unwrap();
     let extensions = batch.column_by_name("extensions").unwrap().as_struct();
-    let tags = extensions.column_by_name("tag").unwrap().as_string_view();
+    let tags = extensions.column_by_name("tag").unwrap().as_string::<i32>();
     for (row, bytes) in body.iter().enumerate() {
         let decoded = frame_decode::extrinsics::decode_extrinsic(
             &mut bytes.as_slice(),
@@ -209,11 +209,11 @@ fn check_extrinsics(
             row as u32
         );
         assert_eq!(
-            batch.column_by_name("pallet").unwrap().as_string_view().value(row),
+            batch.column_by_name("pallet").unwrap().as_string::<i32>().value(row),
             decoded.pallet_name()
         );
         assert_eq!(
-            batch.column_by_name("name").unwrap().as_string_view().value(row),
+            batch.column_by_name("name").unwrap().as_string::<i32>().value(row),
             decoded.call_name()
         );
         if let Some(signature) = decoded.signature_payload() {

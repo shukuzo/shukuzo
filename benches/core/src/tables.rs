@@ -12,7 +12,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::declaration::Runtime;
 
 use crate::envelope::{self, Extrinsics};
-use crate::view_cases;
+use crate::fields;
 
 const CALLS: u32 = 16;
 
@@ -102,7 +102,7 @@ fn measure(
     assert_eq!(fields.len(), 5);
     assert_eq!(fields[0].name(), "preamble");
     assert_eq!(fields[4].name(), "extensions");
-    assert_eq!(view_cases::construct(expected.body.field()), **expected.body.field());
+    assert_eq!(fields::construct(expected.body.field()), **expected.body.field());
     let cold = || Extrinsics::from_metadata(&metadata.1);
     let shared = || Extrinsics::from_runtime(&runtime);
     for table in [cold(), shared()] {
@@ -134,7 +134,7 @@ fn measure(
     shukuzo_test_utils::bench::bench(
         &format!("assemble the {name} extrinsic field with arrow"),
         CALLS,
-        || view_cases::construct(expected.body.field()),
+        || fields::construct(expected.body.field()),
     );
 }
 

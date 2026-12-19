@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, BinaryViewArray, FixedSizeBinaryArray};
+use arrow::array::{ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray};
 use arrow::datatypes::{DataType, FieldRef};
 use frame_decode::storage::{StorageHasher, StorageInfo, StorageKeyInfo};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
@@ -100,7 +100,7 @@ pub(crate) fn run() {
                 };
                 shukuzo_test_utils::bench::bench(&floor, iterations, || {
                     if hasher.ends_with_key() {
-                        let values = column.as_binary_view();
+                        let values = column.as_binary::<i32>();
                         (0..count).map(|row| suffix(hasher, values.value(row))).collect::<Vec<_>>()
                     } else {
                         let hashes = column.as_fixed_size_binary();
@@ -121,7 +121,7 @@ fn library(
     let values = keys.iter().map(|key| part(key, info, declared.registry()));
     let field = &declared.field;
     if hasher.ends_with_key() {
-        (Arc::clone(field), Arc::new(BinaryViewArray::from_iter_values(values)))
+        (Arc::clone(field), Arc::new(BinaryArray::from_iter_values(values)))
     } else {
         (
             Arc::new(

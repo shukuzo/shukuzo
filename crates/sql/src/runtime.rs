@@ -4,17 +4,17 @@ use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayBuilder, BinaryViewBuilder, FixedSizeBinaryBuilder, ListBuilder, RecordBatch,
+    self, ArrayBuilder, BinaryBuilder, FixedSizeBinaryBuilder, ListBuilder, RecordBatch,
     StringBuilder, StructBuilder, UInt8Builder, UInt32Builder,
 };
-use arrow::buffer::Buffer;
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::Result;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
+use shukuzo_core::decode::program::bytes;
 use shukuzo_core::memory::Charge;
 use shukuzo_store::code::declared::{self, Execution};
 use shukuzo_store::{ReadView, code};
@@ -28,7 +28,7 @@ const API_WIDTH: i32 = 8;
 const API_BYTES: usize = 8;
 
 pub(crate) fn fields() -> SchemaRef {
-    let api = DataType::Struct(arrow::datatypes::Fields::from(vec![
+    let api = DataType::Struct(Fields::from(vec![
         Field::new("id", DataType::FixedSizeBinary(API_WIDTH), false),
         Field::new("version", DataType::UInt32, false),
     ]));
@@ -44,7 +44,7 @@ pub(crate) fn fields() -> SchemaRef {
         Field::new("apis", DataType::new_list(api, false), false),
         Field::new("transaction_version", DataType::UInt32, false),
         Field::new("system_version", DataType::UInt8, false),
-        Field::new("metadata", DataType::BinaryView, false),
+        Field::new("metadata", DataType::Binary, false),
     ]))
 }
 
@@ -183,21 +183,23 @@ impl Scan {
         charge: &mut Charge,
     ) -> Result<RecordBatch> {
         let fields = self.schema.fields();
-        let metadata = self.schema.column_with_name("metadata").is_some();
+        let metadata = self.schema.column_with_name("metadata");
         let details = fields.iter().any(|field| {
             !matches!(field.name().as_str(), "first_block" | "last_block" | "code_hash")
         });
-        let mut batch = StructBuilder::from_fields(fields.clone(), limit);
+        let mut batch = builder(fields, limit, charge)?;
         for run in runs.take(limit) {
-            let (version, mut bytes) = if details {
-                let destination = if metadata { Some(&mut *charge) } else { None };
-                let (version, bytes) =
+            let version = if details {
+                let destination =
+                    metadata.map(|(index, _)| (column(&mut batch, index), &mut *charge));
+                Some(
                     shukuzo_store::runtime::record(&self.view, &run.hash, destination)
-                        .map_err(error::external("runtime"))?;
-                (Some(version), bytes)
+                        .map_err(error::external("runtime"))?,
+                )
             } else {
-                (None, None)
+                None
             };
+            let mut full = false;
             for (index, field) in fields.iter().enumerate() {
                 match (field.name().as_str(), &version) {
                     ("first_block", _) => {
@@ -208,14 +210,20 @@ impl Scan {
                     }
                     ("code_hash", _) => column::<FixedSizeBinaryBuilder>(&mut batch, index)
                         .append_value(run.hash)?,
-                    ("spec_name", Some(version)) => {
-                        text(column(&mut batch, index), &version.spec_name)?
-                    }
+                    ("spec_name", Some(version)) => bytes::append(
+                        column::<StringBuilder>(&mut batch, index),
+                        &version.spec_name,
+                        charge,
+                    )
+                    .map_err(error::external("runtime"))?,
                     ("spec_version", Some(version)) => column::<UInt32Builder>(&mut batch, index)
                         .append_value(version.spec_version),
-                    ("impl_name", Some(version)) => {
-                        text(column(&mut batch, index), &version.impl_name)?
-                    }
+                    ("impl_name", Some(version)) => bytes::append(
+                        column::<StringBuilder>(&mut batch, index),
+                        &version.impl_name,
+                        charge,
+                    )
+                    .map_err(error::external("runtime"))?,
                     ("authoring_version", Some(version)) => {
                         column::<UInt32Builder>(&mut batch, index)
                             .append_value(version.authoring_version)
@@ -229,15 +237,15 @@ impl Scan {
                     }
                     ("system_version", Some(version)) => column::<UInt8Builder>(&mut batch, index)
                         .append_value(version.system_version),
-                    ("metadata", _) => append_metadata(
-                        column(&mut batch, index),
-                        bytes.take().expect("the projection selects metadata"),
-                    )?,
+                    ("metadata", _) => {
+                        let values = column::<BinaryBuilder>(&mut batch, index);
+                        full = values.values_slice().len() >= table::BATCH_BYTES;
+                    }
                     _ => unreachable!("a runtime field"),
                 }
             }
             batch.append(true);
-            if charge.bytes() >= table::BATCH_BYTES {
+            if full {
                 break;
             }
         }
@@ -245,26 +253,26 @@ impl Scan {
     }
 }
 
+fn builder(fields: &Fields, limit: usize, charge: &mut Charge) -> Result<StructBuilder> {
+    let mut builders: Vec<Box<dyn ArrayBuilder>> = Vec::with_capacity(fields.len());
+    for field in fields {
+        let kind = field.data_type();
+        if matches!(kind, DataType::Utf8 | DataType::Binary) {
+            bytes::offsets(limit, charge).map_err(error::external("runtime"))?;
+        }
+        builders.push(if *kind == DataType::Utf8 {
+            Box::new(StringBuilder::with_capacity(limit, 0))
+        } else if *kind == DataType::Binary {
+            Box::new(BinaryBuilder::with_capacity(limit, 0))
+        } else {
+            array::make_builder(kind, limit)
+        });
+    }
+    Ok(StructBuilder::new(fields.clone(), builders))
+}
+
 fn column<T: ArrayBuilder>(batch: &mut StructBuilder, index: usize) -> &mut T {
     batch.field_builder(index).expect("the builder has the projected field's type")
-}
-
-fn append_metadata(builder: &mut BinaryViewBuilder, bytes: Vec<u8>) -> Result<()> {
-    let length = u32::try_from(bytes.len()).expect("an opaque metadata length is a SCALE u32");
-    let block = builder.append_block(Buffer::from_vec(bytes));
-    builder.try_append_view(block, 0, length)?;
-    Ok(())
-}
-
-fn text(builder: &mut StringBuilder, value: &str) -> Result<()> {
-    if i32::try_from(builder.values_slice().len() + value.len()).is_err() {
-        return Err(DataFusionError::from(arrow::error::ArrowError::MemoryError(String::from(
-            "runtime field exceeds Arrow offset capacity",
-        )))
-        .context("runtime"));
-    }
-    builder.append_value(value);
-    Ok(())
 }
 
 fn apis(

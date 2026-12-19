@@ -5,11 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryArray, BinaryViewArray, DictionaryArray,
-    FixedSizeListArray, Int8Array, ListArray, RecordBatch, StringArray, StringViewArray,
-    StructArray, UInt32Array,
+    Array as _, ArrayRef, AsArray as _, BinaryArray, DictionaryArray, Int8Array, ListArray,
+    RecordBatch, StringArray, UInt32Array,
 };
-use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{
     DataType, Field, Int8Type, Schema, SchemaRef, UInt32Type, UInt64Type, UnionFields, UnionMode,
 };
@@ -690,258 +688,34 @@ async fn flight_preserves_batch_boundaries_and_dictionaries() {
     assert_eq!(arrow::compute::concat_batches(&large.schema(), &slices).unwrap(), large);
 }
 
-// The storage relation's native `value` schema, including its produced view containers.
-type Stored = (String, Vec<u8>, Vec<String>, [String; 1]);
-
 #[tokio::test]
-async fn flight_compacts_storage_value_views() {
-    let mut registry = scale_info::Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<Stored>()).id;
-    let metadata = shukuzo_test_support::runtime::registry_metadata(registry.into());
-    let runtime = shukuzo_core::schema::declaration::Runtime::read(&metadata.1).unwrap();
-    let wire = runtime.tree(id).unwrap();
-    let mut charge = shukuzo_core::memory::Charge::default();
-    let decl =
-        shukuzo_core::schema::alignment::Declaration::bound("value", &(&wire).into(), &mut charge)
-            .unwrap();
-    let domain =
-        shukuzo_core::schema::alignment::Domain::new_charged(&[decl], &mut charge).unwrap();
-    let field = shukuzo_core::schema::view(domain.field());
-    let DataType::Struct(fields) = field.data_type() else { panic!("storage value struct") };
-    let text = StringViewArray::from(vec!["x".repeat(1 << 20), "selected storage string".into()])
-        .slice(1, 1);
-    let bytes = BinaryViewArray::from_iter_values([vec![0; 1 << 20], vec![7; 32]]).slice(1, 1);
-    let DataType::List(item) = fields[2].data_type() else { panic!("storage sequence") };
-    let items = ListArray::new(
-        Arc::clone(item),
-        OffsetBuffer::new(vec![0, 1].into()),
-        Arc::new(text.clone()),
-        None,
+async fn flight_preserves_zero_column_rows() {
+    let schema = Arc::new(
+        Schema::empty().with_metadata(HashMap::from([(crate::status::STATUS.into(), "{}".into())])),
     );
-    let DataType::FixedSizeList(item, size) = fields[3].data_type() else {
-        panic!("storage fixed array")
-    };
-    let fixed = FixedSizeListArray::new(Arc::clone(item), *size, Arc::new(text.clone()), None);
-    let payload: ArrayRef = Arc::new(StructArray::new(
-        fields.clone(),
-        vec![Arc::new(text), Arc::new(bytes), Arc::new(items), Arc::new(fixed)],
-        None,
-    ));
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    for bytes in [64 << 20, payload.get_array_memory_size()] {
-        let mut head = Head::new(Arc::clone(&store));
-        let source = Arc::clone(&payload);
-        head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
-            logical_expr::create_udf(
-                "payload",
-                Vec::new(),
-                payload.data_type().clone(),
-                Volatility::Volatile,
-                Arc::new(move |_| Ok(ColumnarValue::Array(Arc::clone(&source)))),
-            ),
-        ));
-        let server =
-            Server::new(Arc::new(head), bytes, 1 << 30, None, tokio::runtime::Handle::current());
-        let (mut batches, _control) = server
-            .planning
-            .execute(
-                flight::query(&describe("SELECT payload()")).unwrap(),
-                &server.planning.declared(None).unwrap(),
-            )
-            .await
-            .unwrap();
-        if bytes == payload.get_array_memory_size() {
-            let error = batches.try_next().await.unwrap_err();
-            assert!(error.to_string().contains("Flight views"), "{error}");
-            continue;
-        }
-        let data =
-            encode(batches, IpcWriteOptions::default()).try_collect::<Vec<_>>().await.unwrap();
-        let wire: usize = data.iter().map(Message::encoded_len).sum();
-        assert!(wire < 4096, "unused storage backing buffers sent: {wire} bytes");
-        let mut decoded =
-            FlightRecordBatchStream::new_from_flight_data(stream::iter(data.into_iter().map(Ok)));
-        let batch = decoded.try_next().await.unwrap().unwrap();
-        assert_eq!(batch.column(0).as_ref(), payload.as_ref());
-        assert_eq!(batch.column(0).data_type(), field.data_type());
-        assert!(batch.schema().metadata().contains_key("shukuzo.status"));
-        assert!(decoded.try_next().await.unwrap().is_none());
-    }
-    let text: ArrayRef = Arc::new(
-        StringViewArray::from(vec![
-            "x".repeat(8192),
-            "ignored prefix string".into(),
-            "first selected string".into(),
-            "second selected string".into(),
-        ])
-        .slice(1, 3),
-    );
-    let item = Arc::new(Field::new("item", DataType::Utf8View, true));
-    let nulls = Some(NullBuffer::from(vec![true, false, true]));
-    let parents: Vec<ArrayRef> = vec![
-        Arc::new(StructArray::new(
-            vec![Arc::new(Field::new("prefix", DataType::UInt32, false)), Arc::clone(&item)].into(),
-            vec![Arc::new(UInt32Array::from(vec![0, 1, 2])), Arc::clone(&text)],
-            nulls.clone(),
-        )),
-        Arc::new(ListArray::new(
-            Arc::clone(&item),
-            OffsetBuffer::new(vec![0, 1, 2, 3].into()),
-            Arc::clone(&text),
-            nulls.clone(),
-        )),
-        Arc::new(FixedSizeListArray::new(item, 1, text, nulls)),
-    ];
-    let text = StringViewArray::from(vec![
-        Some("x".repeat(8192)),
-        None,
-        Some("selected string beyond twelve bytes".into()),
-    ])
-    .slice(1, 2);
-    let binary =
-        BinaryViewArray::from_iter([Some(vec![0; 8192]), None, Some(vec![5; 32])]).slice(1, 2);
-    let columns: [Vec<(&str, ArrayRef)>; 4] = [
-        vec![("text", Arc::new(text)), ("bytes", Arc::new(binary))],
-        vec![("record", parents[0].slice(1, 2))],
-        vec![("list", parents[1].slice(1, 2))],
-        vec![("fixed", parents[2].slice(1, 2))],
-    ];
-    for columns in columns {
-        let batch = RecordBatch::try_from_iter(columns).unwrap();
-        let schema = Arc::new(
-            batch
-                .schema()
-                .as_ref()
-                .clone()
-                .with_metadata(HashMap::from([("shukuzo.status".into(), "{}".into())])),
-        );
-        let batch = batch.with_schema(Arc::clone(&schema)).unwrap();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-        let memory = MemoryConsumer::new("test").register(&pool);
-        let input =
-            RecordBatchStreamAdapter::new(Arc::clone(&schema), stream::iter([Ok(batch.clone())]));
-        let mut compacted = flight::compact(input, memory);
-        let result = compacted.try_next().await.unwrap().unwrap();
-        assert_eq!(result, batch);
-        assert!(result.get_array_memory_size() < 4096);
-        if batch.num_columns() == 2 {
-            assert!(pool.reserved() >= result.get_array_memory_size());
-        }
-
-        assert!(pool.reserved() > 0);
-        let received = messages(schema, vec![result], None).await;
-        assert_eq!(received.len(), 1);
-        let (DecodedPayload::RecordBatch(actual), metadata) = &received[0] else {
-            panic!("view batch")
-        };
-        assert_eq!(actual, &batch);
-        assert_eq!(metadata, &Vec::<u8>::new());
-        drop(compacted);
-        assert_eq!(pool.reserved(), 0);
-    }
-}
-
-#[test]
-fn flight_compaction_refuses_before_copying() {
-    let array: ArrayRef = Arc::new(
-        StringViewArray::from(vec!["x".repeat(8192), "selected string beyond twelve bytes".into()])
-            .slice(1, 1),
-    );
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-    let memory = MemoryConsumer::new("test").register(&pool);
-    let result = flight::compact_array(&array, &memory, session::STATEMENT).unwrap();
-    assert!(memory.size() >= result.get_array_memory_size());
-    let required = memory.size();
-    drop(memory);
-    assert_eq!(pool.reserved(), 0);
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(required - 1));
-    let memory = MemoryConsumer::new("test").register(&pool);
-    let before = allocations::thread().unwrap();
-    let expected = memory.try_grow(required).unwrap_err();
-    let refusal = allocations::thread().unwrap().since(before);
-    assert_eq!(pool.reserved(), 0);
-    let before = allocations::thread().unwrap();
-    let error = flight::compact_array(&array, &memory, session::STATEMENT).unwrap_err();
-    let calls = allocations::thread().unwrap().since(before);
-    assert!(matches!(&error, DataFusionError::ResourcesExhausted(_)));
-    assert_eq!(error.to_string(), expected.to_string());
-    assert_eq!(calls, refusal, "refused compaction allocated beyond its error");
-    assert_eq!(pool.reserved(), 0);
-
-    let charge = result.get_array_memory_size();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge));
-    let memory = MemoryConsumer::new("compact input").register(&pool);
-    memory.try_grow(charge).unwrap();
-    let kept = flight::compact_array(&result, &memory, session::STATEMENT).unwrap();
-    assert_eq!(kept.as_ref(), result.as_ref());
-    assert_eq!(pool.reserved(), charge);
-}
-
-#[tokio::test]
-async fn flight_compaction_releases_before_next_batch_and_on_drop() {
-    let array =
-        StringViewArray::from(vec!["x".repeat(8192), "selected string beyond twelve bytes".into()])
-            .slice(1, 1);
-    let column: ArrayRef = Arc::new(array);
-    let batch = RecordBatch::try_from_iter([("text", column)]).unwrap();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-    let memory = MemoryConsumer::new("test").register(&pool);
-    let observed = Arc::clone(&pool);
-    let input = stream::iter([batch.clone(), batch]).map(move |batch| {
-        assert_eq!(
-            observed.reserved(),
-            0,
-            "previous compaction charge reached the next source poll"
-        );
-        Ok(batch)
-    });
-    let input = RecordBatchStreamAdapter::new(
-        Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8View, false)])),
-        input,
-    );
-    let mut compacted = flight::compact(input, memory);
-    drop(compacted.try_next().await.unwrap().unwrap());
-    assert!(pool.reserved() > 0);
-    drop(compacted.try_next().await.unwrap().unwrap());
-    assert!(pool.reserved() > 0);
-    drop(compacted);
-    assert_eq!(pool.reserved(), 0);
-}
-
-#[tokio::test]
-async fn flight_compaction_preserves_zero_column_rows() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
-    let schema = Arc::new(Schema::empty());
     let batch = RecordBatch::try_new_with_options(
         Arc::clone(&schema),
         Vec::new(),
         &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(3)),
     )
     .unwrap();
-    let input = RecordBatchStreamAdapter::new(schema, stream::iter([Ok(batch)]));
-    let mut compacted = flight::compact(input, MemoryConsumer::new("test").register(&pool));
-    assert_eq!(compacted.try_next().await.unwrap().unwrap().num_rows(), 3);
-    assert!(compacted.try_next().await.unwrap().is_none());
-    assert_eq!(pool.reserved(), 0);
+    let received = messages(schema, vec![batch], None).await;
+    let DecodedPayload::RecordBatch(actual) = &received[0].0 else { panic!("a batch") };
+    assert_eq!(actual.num_rows(), 3);
 }
 
 #[tokio::test]
-async fn flight_compaction_refunds_after_a_later_column_fails() {
-    let array: ArrayRef = Arc::new(
-        StringViewArray::from(vec!["x".repeat(8192), "selected string beyond twelve bytes".into()])
-            .slice(1, 1),
-    );
-    let sizing: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-    let memory = MemoryConsumer::new("test").register(&sizing);
-    let _ = flight::compact_array(&array, &memory, session::STATEMENT).unwrap();
-    let required = memory.size();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(required));
-    let batch =
-        RecordBatch::try_from_iter([("first", Arc::clone(&array)), ("second", array)]).unwrap();
-    let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
-    let mut compacted = flight::compact(input, MemoryConsumer::new("test").register(&pool));
-    assert!(matches!(compacted.try_next().await, Err(DataFusionError::ResourcesExhausted(_))));
-    assert_eq!(pool.reserved(), 0);
+async fn flight_sends_only_the_selected_text_and_bytes() {
+    let text: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(1 << 20), "selected".into()]));
+    let bytes: ArrayRef = Arc::new(BinaryArray::from_iter_values([vec![0; 1 << 20], vec![7; 32]]));
+    let batch = RecordBatch::try_from_iter([("text", text), ("bytes", bytes)]).unwrap().slice(1, 1);
+    let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch.clone())]));
+    let data =
+        encode(Box::pin(input), IpcWriteOptions::default()).try_collect::<Vec<_>>().await.unwrap();
+    assert!(data.iter().map(Message::encoded_len).sum::<usize>() < 4096);
+    let mut decoded =
+        FlightRecordBatchStream::new_from_flight_data(stream::iter(data.into_iter().map(Ok)));
+    assert_eq!(decoded.try_next().await.unwrap().unwrap(), batch);
 }
 
 #[tokio::test]

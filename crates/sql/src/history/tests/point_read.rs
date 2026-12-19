@@ -1245,8 +1245,8 @@ async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
     )
     .await;
     assert_eq!(rows.num_rows(), 1);
-    assert_eq!(rows.schema().field(0).data_type(), &DataType::Utf8View);
-    assert_eq!(rows.schema().field(1).data_type(), &DataType::Utf8View);
+    assert_eq!(rows.schema().field(0).data_type(), &DataType::Utf8);
+    assert_eq!(rows.schema().field(1).data_type(), &DataType::Utf8);
     assert!(
         rows.schema().field(0).metadata().is_empty(),
         "{:?}",
@@ -1258,8 +1258,8 @@ async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
         rows.schema().field(1).metadata()
     );
     assert!(!rows.schema().metadata().contains_key("shukuzo.ss58_format"));
-    assert_eq!(rows.column(0).as_string_view().value(0), first);
-    assert_eq!(rows.column(1).as_string_view().value(0), first);
+    assert_eq!(rows.column(0).as_string::<i32>().value(0), first);
+    assert_eq!(rows.column(1).as_string::<i32>().value(0), first);
 
     let ordinary =
         tests::rows(&mut session, &format!("SELECT value.account = '{second}' FROM Measure.Map"))

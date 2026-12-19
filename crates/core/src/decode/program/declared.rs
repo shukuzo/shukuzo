@@ -10,8 +10,8 @@ use scale_info::TypeDefPrimitive;
 use shukuzo_kernel::limits::Depth;
 
 use crate::decode::program::{
-    self, Compiler, Layout, Leaf, Node, Op, Program, Region, Sequence, Skip, Span, Tag, Tags,
-    Variant, Walk,
+    self, Compiler, Layout, Leaf, Node, Op, Program, Region, Sequence, Skip, Span, Tag, Variant,
+    Walk,
 };
 use crate::decode::{self, DecodeError, admission};
 use crate::memory::Charge;
@@ -690,7 +690,7 @@ impl Compiler<Target<'_, '_>> {
             Tree::Recursive(index) => {
                 let pass = self.reference(*index)?;
                 if let Some(node) = output
-                    && *self.data(node) != DataType::BinaryView
+                    && *self.data(node) != DataType::Binary
                 {
                     return Err(AlignmentError::Incompatible);
                 }
@@ -742,7 +742,7 @@ impl Compiler<Target<'_, '_>> {
     fn account(&mut self, output: Option<u32>) -> Result<Part, AlignmentError> {
         let pass = self.fixed(crate::ss58::ACCOUNT_BYTES);
         let leaf = match output {
-            Some(node) if *self.data(node) == DataType::Utf8View => {
+            Some(node) if *self.data(node) == DataType::Utf8 => {
                 let Some(format) = self.schema.ss58 else {
                     return Err(AlignmentError::MissingSs58Format);
                 };
@@ -768,7 +768,7 @@ impl Compiler<Target<'_, '_>> {
         };
         for field in fields {
             match (field.name().as_str(), field.data_type()) {
-                ("pallet" | "name" | "value", DataType::Utf8View) => {}
+                ("pallet" | "name" | "value", DataType::Utf8) => {}
                 _ => return Err(AlignmentError::IncompatibleMember(field.name().clone())),
             }
         }
@@ -1006,7 +1006,7 @@ impl Compiler<Target<'_, '_>> {
         let tag = match tag {
             Some(target) => Some(Tag {
                 node: target,
-                names: Tags::try_new(
+                names: program::bytes::tags(
                     sorted.iter().map(crate::schema::declaration::Choice::name),
                     &mut self.schema.allocation,
                 )?,
@@ -1034,7 +1034,7 @@ impl Compiler<Target<'_, '_>> {
         }
         let tag = output.and_then(|node| self.child(node, "tag"));
         if let Some(tag) = tag
-            && *self.data(tag) != DataType::Utf8View
+            && *self.data(tag) != DataType::Utf8
         {
             return Err(AlignmentError::Incompatible);
         }
@@ -1082,7 +1082,7 @@ fn compact_target(tree: &Tree) -> bool {
 
 fn byte_field(length: Option<u32>, data: &DataType) -> bool {
     match length {
-        None | Some(0) => *data == DataType::BinaryView,
+        None | Some(0) => *data == DataType::Binary,
         Some(length) => {
             matches!(data, DataType::FixedSizeBinary(bytes) if u32::try_from(*bytes) == Ok(length))
         }
@@ -1101,7 +1101,7 @@ fn list_field(length: Option<u32>, data: &DataType) -> bool {
 fn fits(primitive: &TypeDefPrimitive, data: &DataType) -> bool {
     let (same_sign, bytes) = match primitive {
         TypeDefPrimitive::Bool => return *data == DataType::Boolean,
-        TypeDefPrimitive::Char | TypeDefPrimitive::Str => return *data == DataType::Utf8View,
+        TypeDefPrimitive::Char | TypeDefPrimitive::Str => return *data == DataType::Utf8,
         TypeDefPrimitive::U8 => (data.is_unsigned_integer(), size_of::<u8>()),
         TypeDefPrimitive::U16 => (data.is_unsigned_integer(), size_of::<u16>()),
         TypeDefPrimitive::U32 => (data.is_unsigned_integer(), size_of::<u32>()),

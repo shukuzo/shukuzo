@@ -33,7 +33,7 @@ fn fields(field: &Field) -> &Fields {
 fn enum_fields(field: &Field) -> &Fields {
     let columns = fields(field);
     assert_eq!(columns[0].name(), "tag");
-    assert_eq!(columns[0].data_type(), &DataType::Utf8View);
+    assert_eq!(columns[0].data_type(), &DataType::Utf8);
     assert!(columns.iter().all(|column| column.metadata().is_empty()));
     columns
 }
@@ -101,8 +101,8 @@ fn container_contract_pinned() {
         DataType::Int64,
         DataType::Decimal256(39, 0),
         DataType::Decimal256(39, 0),
-        DataType::Utf8View,
-        DataType::Utf8View,
+        DataType::Utf8,
+        DataType::Utf8,
     ];
     for (index, (column, expected)) in columns.iter().zip(expected).enumerate() {
         assert_eq!(column.name(), &format!("_{index}"));
@@ -133,7 +133,7 @@ fn container_contract_pinned() {
     let runtime = Runtime::read(&meta.1).unwrap();
     let declared = schema::from_registry(registry, id);
     let columns = fields(&declared.field);
-    assert_eq!(columns[0].data_type(), &DataType::BinaryView);
+    assert_eq!(columns[0].data_type(), &DataType::Binary);
     assert_eq!(columns[1].data_type(), &DataType::FixedSizeBinary(32));
     assert!(
         matches!(columns[2].data_type(), DataType::List(item) if item.data_type() == &DataType::UInt16)
@@ -143,7 +143,7 @@ fn container_contract_pinned() {
     );
     assert_eq!(columns[4].data_type(), &DataType::UInt64);
     assert_eq!(columns[5].data_type(), &DataType::Boolean);
-    assert_eq!(columns[6].data_type(), &DataType::BinaryView);
+    assert_eq!(columns[6].data_type(), &DataType::Binary);
     assert!(
         matches!(columns[7].data_type(), DataType::List(item) if item.data_type() == &DataType::UInt16)
     );
@@ -171,7 +171,7 @@ fn container_contract_pinned() {
     let inner = fields(&nested.field);
     assert_eq!(inner.len(), 2);
     assert_eq!(inner[0].name(), "tag");
-    assert_eq!(inner[0].data_type(), &DataType::Utf8View);
+    assert_eq!(inner[0].data_type(), &DataType::Utf8);
     assert_eq!(inner[1].name(), "Some");
     assert_eq!(inner[1].data_type(), &DataType::Boolean);
     assert!(inner[1].is_nullable());
@@ -238,7 +238,7 @@ fn container_contract_pinned() {
     let empty = enum_fields(&declared.field);
     assert_eq!(empty.len(), 1);
     assert_eq!(empty[0].name(), "tag");
-    assert_eq!(empty[0].data_type(), &DataType::Utf8View);
+    assert_eq!(empty[0].data_type(), &DataType::Utf8);
     assert!(declared.field.metadata().is_empty());
 
     for (registry, id) in [
@@ -248,7 +248,7 @@ fn container_contract_pinned() {
     ] {
         let declared = schema::from_registry(registry, id);
         assert!(declared.field.is_nullable());
-        assert_eq!(declared.field.data_type(), &DataType::BinaryView);
+        assert_eq!(declared.field.data_type(), &DataType::Binary);
         assert!(declared.field.metadata().is_empty());
     }
 }
@@ -477,7 +477,7 @@ fn storage_values_keep_whole_sequences() {
     for (registry, root, expected) in [
         {
             let (registry, root) = registry::<Vec<u8>>();
-            (registry, root, Some(DataType::BinaryView))
+            (registry, root, Some(DataType::Binary))
         },
         {
             let (registry, root) = registry::<Nested>();
@@ -489,7 +489,7 @@ fn storage_values_keep_whole_sequences() {
         },
         {
             let (registry, root) = registry::<Option<Vec<u8>>>();
-            (registry, root, Some(DataType::BinaryView))
+            (registry, root, Some(DataType::Binary))
         },
     ] {
         let declared = schema::from_registry(registry, root);
@@ -498,31 +498,15 @@ fn storage_values_keep_whole_sequences() {
             assert_eq!(actual, &expected);
         } else {
             let DataType::List(element) = actual else { panic!("nested byte lists") };
-            assert_eq!(element.data_type(), &DataType::BinaryView);
+            assert_eq!(element.data_type(), &DataType::Binary);
         }
     }
     let (registry, root) = registry::<Recursive>();
     let declared = schema::from_registry(registry, root);
-    assert_eq!(declared.field.data_type(), &DataType::BinaryView);
+    assert_eq!(declared.field.data_type(), &DataType::Binary);
     let value = Recursive(vec![Recursive(Vec::new())]).encode();
     let mut cursor = value.as_slice();
     let _ = decode::column(&declared, &mut cursor).unwrap();
     assert_eq!(cursor, b"");
     assert_eq!(Nested(Vec::new()).encode(), vec![0]);
-}
-
-#[test]
-fn arrow_views_keep_nested_field_declarations() {
-    crate::view_cases::cases(|count, depth, shape, source, expected| {
-        assert_eq!(
-            &shukuzo_core::schema::view(source),
-            expected,
-            "{count} {shape} fields at depth {depth}",
-        );
-        assert_eq!(
-            &crate::view_cases::construct(expected),
-            expected,
-            "{count} {shape} Arrow fields at depth {depth}",
-        );
-    });
 }

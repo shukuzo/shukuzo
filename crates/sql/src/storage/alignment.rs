@@ -708,7 +708,7 @@ fn body_schema(
     let other = if shapes.is_empty() {
         Field::new("extensions", DataType::Null, true)
     } else {
-        let mut fields = vec![Arc::new(Field::new("tag", DataType::Utf8View, true))];
+        let mut fields = vec![Arc::new(Field::new("tag", DataType::Utf8, true))];
         for shape in shapes.into_values() {
             fields.push(body_field(shape, statement)?);
         }

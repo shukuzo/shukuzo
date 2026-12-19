@@ -11,4 +11,3 @@ pub mod range;
 pub mod recursive;
 pub mod schema;
 pub mod support;
-mod view_cases;

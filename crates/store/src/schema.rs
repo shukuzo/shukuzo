@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use arrow::array::AsArray as _;
 use arrow::datatypes::{DataType, Field, SchemaRef};
 use frame_decode::storage::{
     StorageInfo, StorageInfoError, StorageTypeInfo as _, encode_storage_key_prefix,
@@ -12,48 +11,8 @@ use shukuzo_core::decode;
 use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::limits::Depth;
 
-use crate::StoreError;
-
 pub(crate) mod events;
 pub mod output;
-
-/// Metadata allocated when Arrow casts ordinary binary/string arrays to views. Payload,
-/// validity and list-offset buffers remain shared with the source arrays.
-pub fn view_bytes(array: &dyn arrow::array::Array) -> Result<usize, StoreError> {
-    viewed_bytes(array, decode::ARROW)
-}
-
-fn viewed_bytes(array: &dyn arrow::array::Array, depth: Depth) -> Result<usize, StoreError> {
-    let below = depth.descend().expect("a schema's column nests within the walk budget");
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "other accepted Arrow types keep their buffers"
-    )]
-    match array.data_type() {
-        DataType::Binary | DataType::Utf8 => {
-            let Some(bytes) = array.len().checked_mul(size_of::<u128>()) else {
-                return Err(StoreError::SizeOverflow);
-            };
-            Ok(bytes)
-        }
-        DataType::Struct(_) => {
-            let mut bytes: usize = 0;
-            for column in array.as_struct().columns() {
-                let inner = viewed_bytes(column.as_ref(), below)?;
-                let Some(sum) = bytes.checked_add(inner) else {
-                    return Err(StoreError::SizeOverflow);
-                };
-                bytes = sum;
-            }
-            Ok(bytes)
-        }
-        DataType::List(_) => viewed_bytes(array.as_list::<i32>().values().as_ref(), below),
-        DataType::FixedSizeList(..) => {
-            viewed_bytes(array.as_fixed_size_list().values().as_ref(), below)
-        }
-        _ => Ok(0),
-    }
-}
 
 /// A storage declaration: its name, entry and native storage information.
 #[derive(Debug)]
@@ -174,8 +133,7 @@ fn width(data_type: &DataType, depth: Depth) -> usize {
         DataType::FixedSizeBinary(length) => {
             usize::try_from(*length).expect("a binary length is not negative") + 1
         }
-        DataType::List(_) => 5,
-        DataType::Binary | DataType::Utf8 | DataType::BinaryView | DataType::Utf8View => 17,
+        DataType::List(_) | DataType::Binary | DataType::Utf8 => 5,
         DataType::Boolean => 1,
         DataType::Null => 0,
         // reason: `core::schema` builds only the types above and fixed-width primitives.
@@ -184,14 +142,14 @@ fn width(data_type: &DataType, depth: Depth) -> usize {
 }
 
 const BATCH_ROWS: usize = 1024;
-/// Rows scheduled by the fixed decoder, view and queued-output slots, including validity.
+/// Rows scheduled by the fixed decoder and queued-output slots, including validity.
 ///
 /// Each wide enum row holds every variant's slots. Workspace and variable payloads remain
 /// admitted independently of this `BATCH_BYTES` scheduling allowance.
 pub fn batch_rows(fields: &SchemaRef) -> usize {
     let width: usize =
         fields.fields().iter().map(|field| width(field.data_type(), decode::ARROW)).sum();
-    // reason: reserve decoder capacity, view descriptors and the bounded output within BATCH_BYTES.
+    // reason: reserve decoder capacity and the bounded output within BATCH_BYTES.
     (crate::import::BATCH_BYTES / 8 / width.max(1)).clamp(1, BATCH_ROWS)
 }
 

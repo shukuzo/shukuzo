@@ -5,12 +5,9 @@ use core::task::Poll;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, FixedSizeListArray, GenericByteViewArray, Int32Array,
-    ListArray, RecordBatch, StringArray, StringBuilder, StructArray,
-};
+use arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray, StringBuilder};
 use arrow::compute::kernels::comparison;
-use arrow::datatypes::{ByteViewType, DataType, Field, Fields};
+use arrow::datatypes::{DataType, Field, Fields};
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow::ipc::{DateUnit, IntervalUnit, Precision, TimeUnit, Type};
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
@@ -35,7 +32,6 @@ use datafusion::catalog::information_schema::InformationSchemaProvider;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion::common::{Constraint, DataFusionError, ScalarValue};
-use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use either::Either;
@@ -1265,123 +1261,6 @@ fn check_nodes(
 /// The status of a statement's failure.
 fn sql_error(error: &DataFusionError) -> Status {
     Status::from(crate::error::wording(error))
-}
-
-/// Copy only view payloads smaller than their backing buffers. The result keeps its query's
-/// reservation until the encoder has drained it, before the next source batch is requested.
-pub(crate) fn compact<
-    Batches: Stream<Item = Result<RecordBatch, DataFusionError>> + Send + Unpin,
->(
-    batches: Batches,
-    memory: MemoryReservation,
-) -> Pin<Box<impl Stream<Item = Result<RecordBatch, DataFusionError>> + Send>> {
-    let rows = stream::try_unfold((batches, memory), async |(mut input, reservation)| {
-        let _ = reservation.free();
-        let Some(batch) = input.try_next().await? else { return Ok(None) };
-        let (parts, mut columns, rows) = batch.into_parts();
-        for column in &mut columns {
-            *column = compact_array(column, &reservation, session::STATEMENT)?;
-        }
-        let compacted = RecordBatch::try_new_with_options(
-            parts,
-            columns,
-            &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows)),
-        )?;
-        Ok(Some((compacted, (input, reservation))))
-    });
-    Box::pin(rows)
-}
-
-fn compact_array(
-    array: &ArrayRef,
-    memory: &MemoryReservation,
-    depth: Depth,
-) -> Result<ArrayRef, DataFusionError> {
-    // A column nested deeper than the budget is sent as it is.
-    let Some(below) = depth.descend() else { return Ok(Arc::clone(array)) };
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only Shukuzo's native view types and their containers need compaction"
-    )]
-    match array.data_type() {
-        DataType::BinaryView => compact_view(array, array.as_binary_view(), memory),
-        DataType::Utf8View => compact_view(array, array.as_string_view(), memory),
-        DataType::Struct(fields) => {
-            let value = array.as_struct();
-            for (index, column) in value.columns().iter().enumerate() {
-                let compacted = compact_array(column, memory, below)?;
-                if Arc::ptr_eq(column, &compacted) {
-                    continue;
-                }
-                memory.try_grow(size_of_val(value) + fields.len() * size_of::<ArrayRef>())?;
-                let mut columns = Vec::from(value.columns());
-                let mut tail = columns.iter_mut().skip(index);
-                if let Some(slot) = tail.next() {
-                    *slot = compacted;
-                }
-                for rest in tail {
-                    *rest = compact_array(rest, memory, below)?;
-                }
-                return Ok(Arc::new(StructArray::try_new_with_length(
-                    fields.clone(),
-                    columns,
-                    value.nulls().cloned(),
-                    value.len(),
-                )?));
-            }
-            Ok(Arc::clone(array))
-        }
-        DataType::List(field) => {
-            let value = array.as_list::<i32>();
-            let values = compact_array(value.values(), memory, below)?;
-            if Arc::ptr_eq(&values, value.values()) {
-                return Ok(Arc::clone(array));
-            }
-            memory.try_grow(size_of_val(value))?;
-            Ok(Arc::new(ListArray::try_new(
-                Arc::clone(field),
-                value.offsets().clone(),
-                values,
-                value.nulls().cloned(),
-            )?))
-        }
-        DataType::FixedSizeList(field, length) => {
-            let value = array.as_fixed_size_list();
-            let values = compact_array(value.values(), memory, below)?;
-            if Arc::ptr_eq(&values, value.values()) {
-                return Ok(Arc::clone(array));
-            }
-            memory.try_grow(size_of_val(value))?;
-            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
-                Arc::clone(field),
-                *length,
-                values,
-                value.nulls().cloned(),
-                value.len(),
-            )?))
-        }
-        _ => Ok(Arc::clone(array)),
-    }
-}
-
-fn compact_view<T: ByteViewType>(
-    original: &ArrayRef,
-    array: &GenericByteViewArray<T>,
-    memory: &MemoryReservation,
-) -> Result<ArrayRef, DataFusionError> {
-    let used = array.total_buffer_bytes_used();
-    if used >= array.data_buffers().iter().map(arrow::buffer::Buffer::len).sum() {
-        return Ok(Arc::clone(original));
-    }
-    // reason: in Arrow 59.3, gc allocates one view per row and copies each non-inline payload.
-    // The null bitmap is shared, but its native Arrow memory size remains charged.
-    memory.try_grow(
-        size_of_val(array)
-            + array.len() * size_of::<u128>()
-            + used
-            + array.nulls().iter().map(|nulls| nulls.buffer().capacity()).sum::<usize>(),
-    )?;
-    Ok(Arc::new(array.gc()))
 }
 
 fn encode(

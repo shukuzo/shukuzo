@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BinaryViewArray, RecordBatch, RecordBatchOptions, UInt32Array};
+use arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{Session, TableProvider};
@@ -22,7 +22,7 @@ use datafusion::physical_plan::{
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::decode::program::declared::{Binding, Report, Selection};
 use shukuzo_core::decode::program::walk::Stored;
-use shukuzo_core::decode::program::{Program, ScannedMember, views};
+use shukuzo_core::decode::program::{Program, ScannedMember, bytes};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::alignment::{AlignmentError, FieldMode, Shape};
@@ -444,9 +444,9 @@ fn schema_of(selection: &Selection, direct: usize, payload: Option<FieldRef>) ->
     }
     fields.push(match payload {
         Some(field) => field,
-        None => Arc::new(Field::new("encoded", DataType::BinaryView, true)),
+        None => Arc::new(Field::new("encoded", DataType::Binary, true)),
     });
-    Ok(table::views(&Arc::new(Schema::new(fields))))
+    Ok(Arc::new(Schema::new(fields)))
 }
 
 pub(crate) fn fields(
@@ -1891,17 +1891,14 @@ impl Programs {
                     )?
                 }
                 Source::Encoded => {
-                    let bytes = rows.iter().map(|(_, row)| row.event().len()).sum::<usize>();
-                    window.grow(rows.len() * size_of::<u128>() + bytes).map_err(memory)?;
-                    Arc::new(BinaryViewArray::from_iter_values(
-                        rows.iter().map(|(_, row)| row.event()),
-                    ))
-                }
-                Source::Pallet => {
-                    views::outer(outer, rows.iter().map(|(_, row)| row.pallet), window)
+                    bytes::binary(rows.iter().map(|(_, row)| Some(row.event())), window)
                         .map_err(error::external("events"))?
                 }
-                Source::Name => views::outer(outer, rows.iter().map(|(_, row)| row.name), window)
+                Source::Pallet => {
+                    bytes::outer(outer, rows.iter().map(|(_, row)| row.pallet), window)
+                        .map_err(error::external("events"))?
+                }
+                Source::Name => bytes::outer(outer, rows.iter().map(|(_, row)| row.name), window)
                     .map_err(error::external("events"))?,
                 Source::Record { side, slot } => {
                     let record = match side {

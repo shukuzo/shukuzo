@@ -3,7 +3,7 @@
 use core::ops::ControlFlow;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, NullArray, StringViewBuilder, StructArray, UInt8Array};
+use arrow::array::{ArrayRef, NullArray, StringBuilder, StructArray, UInt8Array};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use frame_decode::extrinsics::ExtrinsicTypeInfo as _;
@@ -644,9 +644,11 @@ impl DeclaredBody {
         let mut parts: Vec<ArrayRef> = Vec::with_capacity(fields.len());
         for field in fields {
             if field.name() == "tag" {
-                admission::builder(admit, &DataType::Utf8View, crate::decode::ARROW)?;
-                admission::rows(admit, &DataType::Utf8View, versions.len())?;
-                let mut builder = StringViewBuilder::with_capacity(versions.len());
+                admission::builder(admit, &DataType::Utf8, crate::decode::ARROW)?;
+                admission::rows(admit, &DataType::Utf8, versions.len())?;
+                let capacity = versions.len() * 3;
+                admission::reserve(admit, capacity)?;
+                let mut builder = StringBuilder::with_capacity(versions.len(), capacity);
                 for version in versions {
                     match version {
                         Some(version) => builder.append_value(format!("{version}")),

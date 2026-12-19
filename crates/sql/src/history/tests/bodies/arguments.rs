@@ -224,7 +224,7 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
         .prepare("SELECT value FROM Ledger.Accounts WHERE key_0 = X'0707'", Vec::new(), false)
         .await;
     let error = account_binary.expect_err("raw binary must not bind an account key");
-    assert_eq!(crate::wording(&error).to_string(), "argument cannot convert Binary to Utf8View");
+    assert_eq!(crate::wording(&error).to_string(), "argument cannot convert Binary to Utf8");
     let text = session
         .prepare(sql, vec![ScalarValue::Utf8(Some(String::from("text"))).into()], false)
         .await;
