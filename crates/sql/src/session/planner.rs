@@ -15,7 +15,7 @@ use datafusion::logical_expr::planner::{
     PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning, TypePlanner,
 };
 use datafusion::logical_expr::{
-    DescribeTable, Expr, ExprSchemable as _, LogicalPlan, LogicalPlanBuilder, PlanType, Projection,
+    Expr, ExprSchemable as _, LogicalPlan, LogicalPlanBuilder, PlanType, Projection,
     ToStringifiedPlan as _,
 };
 use datafusion::optimizer::analyzer::AnalyzerRule;
@@ -289,10 +289,8 @@ impl Read {
             plan = plan.replace_params_with_values(parameters)?;
         }
         if self.describe {
-            return Ok(LogicalPlan::DescribeTable(DescribeTable {
-                schema: exported::offsets(plan.schema().as_arrow())?,
-                output_schema: Arc::new(DFSchema::try_from(LogicalPlan::describe_schema())?),
-            }));
+            return LogicalPlanBuilder::describe(exported::offsets(plan.schema().as_arrow())?)?
+                .build();
         }
         Ok(plan)
     }

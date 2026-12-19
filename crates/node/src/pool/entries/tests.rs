@@ -225,11 +225,11 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
         Entry::try_new(Arc::clone(&transaction), TransactionSource::External, now(), 0, &budget)
             .unwrap();
     for at in [Arc::clone(&first), Arc::clone(&second)] {
+        let validation =
+            queue.validate(&transaction, TransactionSource::External, at).await.unwrap();
         let completed = tokio::time::timeout(
             shukuzo_test_utils::wait::ANSWER,
-            crate::pool::validation::Validation::wait(
-                queue.validate(&transaction, TransactionSource::External, at).unwrap(),
-            ),
+            crate::pool::validation::Validation::wait(validation),
         )
         .await
         .unwrap()

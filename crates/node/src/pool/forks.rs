@@ -421,13 +421,13 @@ impl Forks {
         Ok(Stale { transactions, charge })
     }
 
-    /// Starts the validation of `transaction` in the best block's state.
-    pub(crate) fn validate(
+    /// Starts the validation of `transaction` in the best block's state if a job permit is free.
+    pub(crate) fn try_validate(
         &self,
         transaction: &Arc<Transaction>,
         source: TransactionSource,
     ) -> Result<Arc<Validation>, error::Error> {
-        self.queue.validate(transaction, source, Arc::clone(&self.best.at))
+        self.queue.try_validate(transaction, source, Arc::clone(&self.best.at))
     }
 
     /// Whether the best fork holds the transaction.
@@ -926,7 +926,7 @@ impl Forks {
         // reason: SDK global replacement obtains priority at best before mutating any view;
         // failed validation and missing tags are refused as pool capacity here.
         let Ok(validation) =
-            self.queue.validate(transaction, submission.source(), Arc::clone(&self.best.at))
+            self.queue.validate(transaction, submission.source(), Arc::clone(&self.best.at)).await
         else {
             return Ok(false);
         };
@@ -1371,7 +1371,7 @@ impl Pass {
             return None;
         }
         let validation =
-            match queue.validate(transaction, submission.source(), Arc::clone(&fork.at)) {
+            match queue.validate(transaction, submission.source(), Arc::clone(&fork.at)).await {
                 Ok(validation) => Validation::wait(validation).await,
                 Err(error) => {
                     choose(&mut self.failure, 3, SdkError::from(error));

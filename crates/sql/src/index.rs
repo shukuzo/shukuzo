@@ -85,7 +85,7 @@ impl Relation {
     pub(crate) fn project(
         &self,
         state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion::logical_expr::Expr],
     ) -> Result<Self> {
         let schema = match projection {

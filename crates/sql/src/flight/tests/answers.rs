@@ -444,10 +444,9 @@ async fn offsets_only_project_results_with_views() {
         .unwrap();
     let plan = state.create_physical_plan(&plan).await.unwrap();
     assert_offsets(&plan.schema());
-    let batches = physical_plan::collect(plan, state.task_ctx()).await.unwrap();
-    let mut schema = batches[0].schema();
-    let _ = Arc::make_mut(&mut schema).metadata.insert("shukuzo.status".into(), "{}".into());
-    let messages = tests::messages(schema, batches, None).await;
+    let mut batches = physical_plan::collect(plan, state.task_ctx()).await.unwrap();
+    let _ = batches[0].schema_metadata_mut().insert("shukuzo.status", "{}");
+    let messages = tests::messages(batches[0].schema(), batches, None).await;
     let DecodedPayload::RecordBatch(batch) = &messages[0].0 else {
         panic!("expected a dictionary batch")
     };

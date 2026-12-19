@@ -1265,8 +1265,8 @@ impl Visitor for FunctionPlaceholders<'_> {
 
 /// Deepest expression-subquery nesting after expanding each `WITH` name to its body.
 /// `DataFusion`'s invariant check validates each expression subquery once from every enclosing
-/// level's walk, doubling work per level (`datafusion-expr` 55.0.0
-/// `logical_plan/invariants.rs:129-162`, three times per statement in release).
+/// level's walk, doubling work per level (`datafusion-expr` 56.0.0
+/// `logical_plan/invariants.rs:120-165`, three times per statement in release).
 pub(crate) const MAX_SUBQUERY_DEPTH: usize = 8;
 
 fn check_statement_bounds(
@@ -1293,7 +1293,9 @@ fn check_statement_bounds(
             Statement::CreateExternalTable(create) => {
                 break visit_external_table(create, &mut bounds);
             }
-            Statement::Reset(_) => break ControlFlow::Continue(()),
+            Statement::CreateExternalCatalog(_) | Statement::Reset(_) => {
+                break ControlFlow::Continue(());
+            }
         }
     };
     if let ControlFlow::Break(error) = flow {
@@ -1442,7 +1444,7 @@ impl Visitor for StatementBounds {
             self.record_depth(0)?;
         }
         self.add_size(1)?;
-        if let ast::Expr::Cast { kind: _, expr: _, data_type, array: _, format: _ }
+        if let ast::Expr::Cast { kind: _, expr: _, data_type, format: _ }
         | ast::Expr::TypedString(TypedString { data_type, value: _, uses_odbc_syntax: _ }) =
             expression
         {
@@ -1496,7 +1498,7 @@ fn sized(written: &ast::DataType, depth: Depth) -> bool {
         )
         | ast::DataType::Nullable(item)
         | ast::DataType::LowCardinality(item) => sized(item, below),
-        ast::DataType::Map(key, value) => sized(key, below) || sized(value, below),
+        ast::DataType::Map(key, value, _) => sized(key, below) || sized(value, below),
         ast::DataType::Struct(fields, _) => {
             fields.iter().any(|field| sized(&field.field_type, below))
         }
@@ -1506,9 +1508,9 @@ fn sized(written: &ast::DataType, depth: Depth) -> bool {
 }
 
 /// Writes a number literal whose exponent exceeds its fraction digits as the digits it denotes:
-/// `1e9` as `1000000000.`, which reads as `Decimal128(10, 0)`. `DataFusion` 55 reads `1e9` as
-/// `Decimal128(1, -9)`, and its simplifier overflows on a negative scale (`casts.rs:268`); the
-/// `DataFusion` upgrade rechecks that and deletes this rewrite once upstream no longer needs it.
+/// `1e9` as `1000000000.`, which reads as `Decimal128(10, 0)`. `DataFusion` 56 still parses
+/// `1e9` as `Decimal128(1, -9)`, which would give `block / 1e9` a narrower decimal type than
+/// `block / 1000000000.` or a bound `Decimal128(10, 0)` parameter.
 fn positional(text: &mut String) -> Result<(), DataFusionError> {
     let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else { return Ok(()) };
     if exponent.starts_with('-') {

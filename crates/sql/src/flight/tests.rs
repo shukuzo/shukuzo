@@ -8,9 +8,7 @@ use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BinaryArray, DictionaryArray, Int8Array, ListArray,
     RecordBatch, StringArray, UInt32Array,
 };
-use arrow::datatypes::{
-    DataType, Field, Int8Type, Schema, SchemaRef, UInt32Type, UInt64Type, UnionFields, UnionMode,
-};
+use arrow::datatypes::{DataType, Field, Int8Type, Schema, SchemaRef, UInt32Type, UInt64Type};
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::decode::{DecodedPayload, FlightDataDecoder, FlightRecordBatchStream};
 use arrow_flight::flight_service_client::FlightServiceClient;
@@ -123,7 +121,7 @@ async fn bind_handle(
     batch: &RecordBatch,
 ) -> Result<prost::bytes::Bytes, Status> {
     let mut messages =
-        arrow_flight::utils::batches_to_flight_data(&batch.schema(), vec![batch.clone()]).unwrap();
+        arrow_flight::utils::batches_to_flight_data(&batch.schema(), [batch]).unwrap();
     messages[0].flight_descriptor = Some(prepared_descriptor(handle));
     let mut client = FlightServiceClient::new(FlightServiceServer::from_arc(Arc::clone(server)));
     let mut replies = client.do_put(stream::iter(messages)).await?.into_inner();
@@ -428,8 +426,7 @@ async fn flight_refuses_a_list_schema_before_its_row() {
     let list = ListArray::from_iter_primitive::<UInt32Type, _, _>([Some(vec![Some(7)])]);
     let column: ArrayRef = Arc::new(list);
     let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
-    let mut data =
-        arrow_flight::utils::batches_to_flight_data(&batch.schema(), vec![batch]).unwrap();
+    let mut data = arrow_flight::utils::batches_to_flight_data(&batch.schema(), [&batch]).unwrap();
     data[0].flight_descriptor = Some(descriptor);
     let input = stream::iter(data).take(1);
     let error = client.do_put(input).await.unwrap_err();
@@ -1011,95 +1008,37 @@ fn flight_parameters_of_the_other_byte_order_are_refused() {
 }
 
 #[tokio::test]
-async fn flight_rejects_a_nested_large_list_before_issuing_a_ticket() {
+async fn flight_preserves_nested_large_lists() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let mut head = Head::new(store);
-    let list = DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true)));
-    let nested = DataType::Struct(vec![Field::new("inner", list, true)].into());
-    let value = arrow::array::new_null_array(&nested, 1);
-    head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
-        logical_expr::create_udf(
-            "nested",
-            Vec::new(),
-            nested,
-            Volatility::Volatile,
-            Arc::new(move |_| Ok(ColumnarValue::Array(Arc::clone(&value)))),
-        ),
-    ));
-    let server =
-        Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
-    let query = "SELECT nested() AS result";
-    for error in [
-        server.get_schema(describe(query)).await.unwrap_err(),
-        server.get_flight_info(describe(query)).await.unwrap_err(),
-    ] {
-        assert_eq!(error.code(), tonic::Code::Unimplemented);
-        assert_eq!(error.message(), "Flight results cannot carry the LargeList field result.inner");
-    }
-    assert_eq!(server.planning.queries.held(), 0);
-}
-
-#[test]
-fn flight_refuses_large_lists_through_every_container() {
     let item = Arc::new(Field::new("item", DataType::Utf8, true));
-    for (list, refused) in [
-        (DataType::List(Arc::clone(&item)), false),
-        (DataType::ListView(Arc::clone(&item)), false),
-        (DataType::LargeList(Arc::clone(&item)), true),
-        (DataType::LargeListView(Arc::clone(&item)), true),
-    ] {
-        let child = Arc::new(Field::new("inner", list.clone(), true));
-        let allowed = Arc::new(Field::new("allowed", DataType::UInt8, true));
-        let fields = vec![Arc::clone(&allowed), Arc::clone(&child)];
-        let union = UnionFields::try_new([3, 7], fields.clone()).unwrap();
-        let entries = Arc::new(Field::new(
-            "entries",
-            DataType::Struct(
-                vec![Arc::new(Field::new("key", DataType::Utf8, false)), Arc::clone(&child)].into(),
+    for list in [DataType::LargeList(Arc::clone(&item)), DataType::LargeListView(item)] {
+        let mut head = Head::new(Arc::clone(&store));
+        let nested = DataType::Struct(vec![Field::new("inner", list.clone(), true)].into());
+        let value = arrow::array::new_null_array(&nested, 1);
+        head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
+            logical_expr::create_udf(
+                "nested",
+                Vec::new(),
+                nested.clone(),
+                Volatility::Volatile,
+                Arc::new(move |_| Ok(ColumnarValue::Array(Arc::clone(&value)))),
             ),
-            false,
         ));
-        for (container, path) in [
-            (list.clone(), "result"),
-            (DataType::List(Arc::clone(&child)), "result.inner"),
-            (DataType::ListView(Arc::clone(&child)), "result.inner"),
-            (DataType::FixedSizeList(Arc::clone(&child), 2), "result.inner"),
-            (DataType::Map(entries, false), "result.entries.inner"),
-            (
-                DataType::RunEndEncoded(
-                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
-                    child,
-                ),
-                "result.inner",
-            ),
-            (DataType::Struct(fields.clone().into()), "result.inner"),
-            (DataType::Union(union.clone(), UnionMode::Dense), "result.inner"),
-            (DataType::Union(union, UnionMode::Sparse), "result.inner"),
-            (DataType::Dictionary(Box::new(DataType::Int8), Box::new(list)), "result.value"),
-            (
-                DataType::Dictionary(
-                    Box::new(DataType::Int8),
-                    Box::new(DataType::Struct(fields.into())),
-                ),
-                "result.value.inner",
-            ),
-        ] {
-            let schema = Schema::new(vec![
-                Field::new("allowed_root", DataType::UInt8, true),
-                Field::new("result", container, true),
-            ]);
-            let result = flight::representable(schema.fields(), "", session::STATEMENT);
-            if refused {
-                let status = result.unwrap_err();
-                assert_eq!(status.code(), tonic::Code::Unimplemented);
-                assert_eq!(
-                    status.message(),
-                    format!("Flight results cannot carry the LargeList field {path}")
-                );
-            } else {
-                result.unwrap();
-            }
-        }
+        let server =
+            Server::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
+        let query = "SELECT nested() AS result";
+        let info = server.get_flight_info(describe(query)).await.unwrap().into_inner();
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        let stream = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
+        let batches: Vec<RecordBatch> =
+            FlightRecordBatchStream::new_from_flight_data(statement_data(stream).map(Ok))
+                .try_collect()
+                .await
+                .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema().field(0).data_type(), &nested);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(server.planning.queries.held(), 0);
     }
 }
 
@@ -1158,7 +1097,9 @@ async fn parameter_header_mutations_return_a_flight_status() {
     assert_eq!(messages.len(), 2);
     let schema = flight::parameter_data(&messages[0], &mut 0, None)
         .unwrap()
-        .map(arrow::ipc::convert::fb_to_schema);
+        .map(arrow::ipc::convert::try_fb_to_schema)
+        .transpose()
+        .unwrap();
     let _ = flight::parameter_data(&messages[1], &mut 0, schema.as_ref()).unwrap();
     for (index, message) in messages.iter().enumerate() {
         let mut refused = 0_usize;
@@ -1219,7 +1160,7 @@ async fn flight_parameters_preserve_flat_scalar_values() {
         if let Some(received) = flight::parameter_data(&data, &mut bytes, schema.as_ref())
             .map_err(arrow_flight::error::FlightError::from)?
         {
-            schema = Some(arrow::ipc::convert::fb_to_schema(received));
+            schema = Some(arrow::ipc::convert::try_fb_to_schema(received)?);
         }
         Ok(data)
     });
@@ -1621,7 +1562,7 @@ async fn temporal_flight_names_parser_recursion_limit() {
     let sql = format!("SELECT {}0{}", "(".repeat(64), ")".repeat(64));
     let refusal = server.get_schema(describe(&sql)).await.unwrap_err();
     assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
-    assert!(refusal.message().contains("SQL parser recursion depth limit 50"), "{refusal}");
+    assert!(refusal.message().contains("SQL parser recursion depth limit 51"), "{refusal}");
 }
 
 #[derive(TypeInfo)]

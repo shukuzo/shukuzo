@@ -413,7 +413,7 @@ pub const SEND_BUFFER_BYTES: usize = 400 << 10;
 const WINDOW: usize = 65_535;
 // h2 0.4.20 codec/framed_read.rs:193 limits each decoded header list.
 const HEADER_LIST: usize = 8 << 10;
-// Tonic 0.14.7 codec/mod.rs:50, decode.rs:161 and encode.rs:70.
+// Tonic 0.14.9 codec/mod.rs:50, decode.rs:161 and encode.rs:70.
 const CODEC_BYTES: usize = 8 << 10;
 // The request and response share one charge with Arc's strong and weak counts.
 const CHARGE_BYTES: usize = size_of::<Charge>() + 2 * size_of::<usize>();

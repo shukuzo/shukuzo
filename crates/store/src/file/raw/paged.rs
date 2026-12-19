@@ -64,7 +64,7 @@ pub(crate) const SAMPLE: usize = 8 << 20;
 pub(crate) const DICTIONARY_FROM: usize = 2 << 20;
 /// Sample bytes per dictionary byte.
 pub(crate) const SAMPLES_PER_BYTE: usize = 32;
-/// The entropy tables a zstd 1.5.7 decompression context builds from a loaded dictionary.
+/// The entropy tables a zstd 1.6.0 decompression context builds from a loaded dictionary.
 const DICTIONARY_TABLES: u64 = 32 << 10;
 /// The window a paged writer's compression context searches: a page after the largest
 /// dictionary.
@@ -91,7 +91,7 @@ const _: () =
 const _: () =
     assert!(ARRAY_PAGE <= 1 << u16::BITS, "every byte offset in an array page fits in a u16");
 
-/// A zstd 1.5.7 decoder dictionary prepared from a Keys dictionary of `dictionary` bytes: its
+/// A zstd 1.6.0 decoder dictionary prepared from a Keys dictionary of `dictionary` bytes: its
 /// copy and the entropy tables built from it, which every reader of a region binding it shares
 /// (measured by `paged_contexts_fit_their_charges`).
 pub(crate) fn prepared_bytes(dictionary: u64) -> u64 {

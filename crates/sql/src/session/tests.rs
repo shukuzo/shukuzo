@@ -13,7 +13,7 @@ use futures::TryStreamExt as _;
 use crate::session::{Head, Parameters, Relations, Session};
 use crate::tables;
 
-pub(crate) const SCALARS: [&str; 160] = [
+pub(crate) const SCALARS: [&str; 161] = [
     "abs",
     "acos",
     "acosh",
@@ -105,6 +105,7 @@ pub(crate) const SCALARS: [&str; 160] = [
     "substr_index",
     "tan",
     "tanh",
+    "timezone",
     "to_char",
     "to_date",
     "to_hex",
@@ -349,6 +350,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
         "WITH a AS (SELECT block FROM blocks), b AS (SELECT block FROM a UNION ALL SELECT block FROM a) SELECT block FROM b ORDER BY block",
         "WITH \"KeepCase\" AS (SELECT block FROM blocks) SELECT block FROM \"KeepCase\" ORDER BY block",
         "SELECT (SELECT NULLIF(block, block) FROM blocks WHERE false) AS absent",
+        "SELECT (SELECT block FROM blocks WHERE false) AS absent",
     ]
     .into_iter()
     .chain(core::iter::once(analytic.as_str()))
@@ -373,18 +375,24 @@ async fn admitted_subqueries_answer_like_copied_rows() {
         assert_eq!(actual.num_rows(), expected.num_rows(), "{sql}");
         assert_eq!(actual.columns(), expected.columns(), "{sql}");
     }
-    let sql = "SELECT (SELECT block FROM blocks WHERE false) AS absent";
-    let expected = reference.sql(sql).await.unwrap().collect().await.unwrap_err();
-    let actual = Session::try_new(&owner, head, 64 << 20)
-        .unwrap()
-        .stream(sql, Vec::new())
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap_err();
-    assert_eq!(actual.find_root().to_string(), expected.find_root().to_string());
-    assert!(expected.to_string().contains("declared as non-nullable"));
+}
+
+#[tokio::test]
+async fn repeated_projections_compose() {
+    let (_directory, store) = crate::history::tests::genesis_store(1);
+    let head = Head::new(store);
+    for (sql, expected) in [
+        ("SELECT n+1 AS n FROM (SELECT n+1 AS n FROM (SELECT 1 AS n))", 3),
+        ("SELECT 1 AS n |> SELECT (n+2)+1 AS n |> SELECT n+2 AS n |> SELECT n+1 AS n", 7),
+    ] {
+        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let stream = session.stream(sql, Vec::new()).await.unwrap();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert_eq!(batches.len(), 1, "{sql}");
+        assert_eq!(batches[0].num_rows(), 1, "{sql}");
+        let value = ScalarValue::try_from_array(batches[0].column(0), 0).unwrap();
+        assert_eq!(value, ScalarValue::Int64(Some(expected)), "{sql}");
+    }
 }
 
 #[tokio::test]
@@ -538,9 +546,7 @@ fn token_bound_statements_run_on_the_serving_stacks() {
         ];
         for (opening, closing, refusal, answer) in [
             ("(", ")", "recursion limit exceeded", "0"),
-            // sqlparser 0.62 reads a `CASE` past the depth limit as a column named CASE
-            // (`parser/mod.rs:1816-1824`), which leaves one END over.
-            ("CASE WHEN true THEN ", " END", "Expected: end of statement, found: END", "0"),
+            ("CASE WHEN true THEN ", " END", "Expected: end of statement, found: true", "0"),
         ] {
             let nested = |depth: usize| {
                 at_bound(

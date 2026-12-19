@@ -204,14 +204,33 @@ async fn result_status_pinned() {
             );
         }
     }
-    for suffix in ["LIMIT 0", "WHERE false"] {
-        let sql = format!("SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094 {suffix}");
-        let reader = execute(&store, &head, &sql).await;
+    for sql in [
+        "SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094 LIMIT 0",
+        "SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094 WHERE false",
+        "SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094 WHERE value = 14 AND value = 15",
+        "SELECT v FROM (SELECT block AS b, value AS v FROM changes.\"Ledger\".\"Count\") WHERE b = 4094 AND v = 14 AND v = 15",
+        "SELECT v FROM (SELECT block AS b, value AS v FROM changes.\"Ledger\".\"Count\") WHERE v = 14 AND v = 15 AND b = 4094",
+        "WITH c AS (SELECT block AS b, value AS v FROM changes.\"Ledger\".\"Count\") SELECT v FROM c WHERE v = 14 AND v = 15 AND b = 4094",
+        "SELECT v FROM (SELECT b, v FROM (SELECT block AS b, value AS v FROM changes.\"Ledger\".\"Count\") WHERE v = 14 AND v = 15) WHERE b = 4094",
+        "SELECT v FROM (SELECT block AS b, value AS v FROM changes.\"Ledger\".\"Count\" UNION ALL SELECT block AS b, value AS v FROM changes.\"Ledger\".\"Count\") WHERE v = 14 AND v = 15 AND b = 4094",
+        "SELECT v FROM (SELECT block AS b, value AS v FROM changes.\"Ledger\".\"Count\") WHERE b = 4094 AND false",
+        "SELECT a.value FROM changes.\"Ledger\".\"Count\" a JOIN changes.\"Ledger\".\"Count\" b USING (block) WHERE a.block = 4094 AND a.value = 14 AND a.value = 15",
+        "SELECT a.value FROM changes.\"Ledger\".\"Count\" a JOIN changes.\"Ledger\".\"Count\" b ON a.block = b.block WHERE a.block = 4094 AND b.block = 4094 AND a.value = 14 AND a.value = 15",
+    ] {
+        let reader = execute(&store, &head, sql).await;
         let value: Value =
             serde_json::from_str(reader.schema().metadata().get("shukuzo.status").unwrap())
                 .unwrap();
         assert_eq!(value["genesis_hash"], genesis_hash);
-        assert_eq!(value["inputs"][0]["from_block"], 4094);
+        assert_eq!(
+            value["inputs"],
+            serde_json::json!([{
+                "from_block": 4094,
+                "to_block": 4095,
+                "requested_entries": [hex::encode(entry.encode())],
+            }]),
+            "{sql}"
+        );
         let batches = drain(reader).await;
         assert!(batches.iter().all(|batch| batch.num_rows() == 0));
     }

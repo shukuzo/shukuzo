@@ -66,7 +66,7 @@ async fn revalidate(forks: &mut Forks, node: &Node, next: sp_core::H256) -> Chan
     let mut stale = forks.stale(&[]).unwrap();
     let mut answers = Vec::new();
     while let Some(StaleTransaction { transaction, source }) = stale.transactions.pop() {
-        let validation = forks.validate(&transaction, source).unwrap();
+        let validation = forks.try_validate(&transaction, source).unwrap();
         let completed = tokio::time::timeout(
             shukuzo_test_utils::wait::ANSWER,
             crate::pool::validation::Validation::wait(validation),

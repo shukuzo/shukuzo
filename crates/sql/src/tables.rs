@@ -21,14 +21,15 @@ use datafusion::datasource::empty::EmptyTable;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableScan, TableType, utils,
+    Expr, Filter, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableScan,
+    TableType, utils,
 };
-use datafusion::optimizer::Optimizer;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::optimizer::{ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
 use frame_metadata::RuntimeMetadata;
 use shukuzo_core::memory::Charge;
@@ -247,7 +248,7 @@ impl TableProvider for CatalogScan {
     >(
         &'scan self,
         _state: &'state dyn datafusion::catalog::Session,
-        _projection: Option<&'proj Vec<usize>>,
+        _projection: Option<&'proj [usize]>,
         _filters: &'filt [Expr],
         _limit: Option<usize>,
     ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn ExecutionPlan>>> + Send + 'async_trait>>
@@ -754,6 +755,58 @@ pub(crate) fn materialize(
     Ok(materialized)
 }
 
+/// Keep a contradiction and its block bounds until the scans have recorded their inputs.
+#[derive(Debug)]
+struct PushDownScanFilters;
+
+impl OptimizerRule for PushDownScanFilters {
+    fn name(&self) -> &str {
+        "push_down_scan_filters"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::TopDown)
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let rule = PushDownFilter::new();
+        let LogicalPlan::Filter(filter) = plan else { return rule.rewrite(plan, config) };
+        let pushed = rule.rewrite(LogicalPlan::Filter(filter.clone()), config)?;
+        if !matches!(&pushed.data, LogicalPlan::EmptyRelation(empty) if !empty.produce_one_row) {
+            return Ok(pushed);
+        }
+        let mut child = Arc::unwrap_or_clone(filter.input);
+        let mut predicates = utils::split_conjunction_owned(filter.predicate);
+        // Bound: each step removes one stacked Filter node from the plan tree.
+        while let LogicalPlan::Filter(inner) = child {
+            predicates.extend(utils::split_conjunction_owned(inner.predicate));
+            child = Arc::unwrap_or_clone(inner.input);
+        }
+        let mut kept = Vec::new();
+        let mut changed = false;
+        for expr in predicates {
+            let single =
+                LogicalPlan::Filter(Filter::try_new(expr.clone(), Arc::new(child.clone()))?);
+            let step = rule.rewrite(single, config)?;
+            if step.transformed
+                && !matches!(&step.data, LogicalPlan::EmptyRelation(empty) if !empty.produce_one_row)
+            {
+                child = step.data;
+                changed = true;
+            } else {
+                kept.push(expr);
+            }
+        }
+        let Some(predicate) = utils::conjunction(kept) else { return Ok(Transformed::yes(child)) };
+        let rebuilt = LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(child))?);
+        Ok(Transformed::new(rebuilt, changed, TreeNodeRecursion::Continue))
+    }
+}
+
 fn push_filters_and_projections(
     state: &SessionState,
     plan: LogicalPlan,
@@ -765,7 +818,7 @@ fn push_filters_and_projections(
     let optimizer = Optimizer::with_rules(vec![
         Arc::new(DecorrelatePredicateSubquery::new()),
         Arc::new(ScalarSubqueryToJoin::new()),
-        Arc::new(PushDownFilter::new()),
+        Arc::new(PushDownScanFilters),
         Arc::new(OptimizeProjections::new()),
     ]);
     #[expect(

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray, StringBuilder};
 use arrow::compute::kernels::comparison;
-use arrow::datatypes::{DataType, Field, Fields};
+use arrow::datatypes::{DataType, Field};
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow::ipc::{DateUnit, IntervalUnit, Precision, TimeUnit, Type};
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
@@ -40,7 +40,6 @@ use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
 use prost::Message as _;
 use prost::bytes::{Buf as _, Bytes};
 use shukuzo_core::block::Block;
-use shukuzo_kernel::limits::Depth;
 use sp_runtime::generic::BlockId;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Histogram, PrometheusError, Registry};
@@ -191,7 +190,6 @@ impl Server {
 
 impl Planning {
     fn schema_bytes(&self, schema: &arrow::datatypes::Schema) -> Result<Bytes, Status> {
-        representable(schema.fields(), "", session::STATEMENT)?;
         let ipc = SchemaAsIpc::new(schema, &self.ipc_options);
         let result =
             SchemaResult::try_from(ipc).map_err(|error| Status::internal(format!("{error}")))?;
@@ -818,7 +816,6 @@ impl FlightService for Server {
             let driver = Driver::plan::<Status, _>(async move {
                 let declared = planning.declared(at.as_ref())?;
                 let (batches, answer) = Box::pin(planning.execute(query, &declared)).await?;
-                representable(batches.schema().fields(), "", session::STATEMENT)?;
                 let messages = encode(batches, planning.ipc_options.clone());
                 Ok(table::holding(completed(messages, answer), (call, statement)))
             })?;
@@ -987,11 +984,12 @@ impl<'data> Parameters<'data> {
 
     fn batch(self, row: &FlightData) -> Result<RecordBatch, Status> {
         let wire = self.wire + row.encoded_len();
-        let schema = arrow::ipc::convert::fb_to_schema(self.schema);
+        let schema =
+            arrow::ipc::convert::try_fb_to_schema(self.schema).map_err(|error| invalid(&error))?;
         let mut decoded = 0;
         let _ = parameter_data(row, &mut decoded, Some(&schema))?;
         parameter_budget(wire, decoded)?;
-        let dictionaries = HashMap::with_hasher(schema.metadata().hasher().clone());
+        let dictionaries = HashMap::default();
         arrow_flight::utils::flight_data_to_arrow_batch(row, Arc::new(schema), &dictionaries)
             .map_err(|error| invalid(&error))
     }
@@ -1278,7 +1276,7 @@ fn encode(
 const COST: &str = "shukuzo-cost";
 /// Hyper 1.11.1 proto/h2/server.rs:39,75,142 sets h2's send buffer per stream.
 const SEND_BUFFER_BYTES: usize = 400 << 10;
-/// Tonic 0.14.7 codec/mod.rs:51 yields a chunk at this size.
+/// Tonic 0.14.9 codec/mod.rs:51 yields a chunk at this size.
 const YIELD_THRESHOLD: usize = 32 << 10;
 
 /// Only successful SQL exhaustion has a measurement. Discovery ends with its rows.
@@ -1297,7 +1295,7 @@ fn completed<S: Stream<Item = Result<FlightData, Status>> + Unpin>(
                 let Some((_, charge)) = &answer else { return Poll::Ready(Some(Ok(data))) };
                 let bytes = data.encoded_len() + tonic::codec::HEADER_SIZE;
                 largest = largest.max(bytes);
-                // Tonic 0.14.7 coalesces up to 32 KiB plus the crossing message; the turn channel,
+                // Tonic 0.14.9 coalesces up to 32 KiB plus the crossing message; the turn channel,
                 // Hyper 1.11.1, h2 0.4.20 across its 400 KiB send buffer and one partly written
                 // allocation can each hold one chunk.
                 let bound = SEND_BUFFER_BYTES + 4 * (YIELD_THRESHOLD + largest);
@@ -1335,43 +1333,6 @@ pub fn cost_line(trailers: Option<&tonic::metadata::MetadataMap>) -> Result<Stri
         .map_err(|error| FlightError::protocol(format!("invalid statement cost: {error}")))?;
     let cost = Cost { blocks, bytes, peak };
     Ok(format!("{cost}"))
-}
-
-/// Refuses a field arrow-flight 59.3 would misdeclare: it states a `LargeList` as a List while
-/// sending `LargeList` buffers, which a client can decode into wrong rows.
-fn representable(fields: &Fields, path: &str, depth: Depth) -> Result<(), Status> {
-    let Some(below) = depth.descend() else {
-        return Err(Status::unimplemented(format!(
-            "Flight results cannot carry the fields below {path}, which nest too deeply"
-        )));
-    };
-    for field in fields {
-        let path =
-            if path.is_empty() { field.name().clone() } else { format!("{path}.{}", field.name()) };
-        #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-        let children = match field.data_type() {
-            DataType::LargeList(_) | DataType::LargeListView(_) => {
-                return Err(Status::unimplemented(format!(
-                    "Flight results cannot carry the LargeList field {path}"
-                )));
-            }
-            DataType::List(child)
-            | DataType::ListView(child)
-            | DataType::FixedSizeList(child, _)
-            | DataType::Map(child, _)
-            | DataType::RunEndEncoded(_, child) => Fields::from(vec![Arc::clone(child)]),
-            DataType::Struct(children) => children.clone(),
-            DataType::Union(children, _) => {
-                children.iter().map(|(_, child)| Arc::clone(child)).collect()
-            }
-            DataType::Dictionary(_, value) => {
-                Fields::from(vec![Field::new("value", value.as_ref().clone(), true)])
-            }
-            _ => continue,
-        };
-        representable(&children, &path, below)?;
-    }
-    Ok(())
 }
 
 /// The block a query or discovery request's `shukuzo-at` metadata names, the latest when absent.

@@ -281,7 +281,6 @@ fn coordinate(udf: &ScalarUDF, args: &mut Vec<ast::FunctionArg>) -> Result<()> {
             kind: ast::CastKind::Cast,
             expr: Box::new(ast::Expr::Value(ast::Value::Null.with_empty_span())),
             data_type: ast::DataType::IntUnsigned(None),
-            array: false,
             format: None,
         }),
     });

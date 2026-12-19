@@ -60,7 +60,7 @@ impl OptimizerRule for ValuePaths {
         .with_projection(scan.projection.clone())
         .with_filters(scan.filters.clone())
         .with_fetch(scan.fetch)
-        .with_statistics_requests(scan.statistics_requests.clone())
+        .with_statistics_requests((*scan.statistics_requests).clone())
         .build()?;
         let projection =
             Projection::try_new(projection.expr.clone(), Arc::new(LogicalPlan::TableScan(scan)))?;
@@ -233,7 +233,7 @@ fn schema_bytes(schema: &SchemaRef) -> Result<usize> {
 }
 
 pub(crate) fn memory(
-    columns: Option<&Vec<usize>>,
+    columns: Option<&[usize]>,
     pool: &Arc<dyn MemoryPool>,
 ) -> Result<Arc<MemoryReservation>> {
     // Shared inputs keep their store owners; charge this scan's column list and Arc.

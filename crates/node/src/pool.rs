@@ -84,6 +84,8 @@ pub(crate) enum PoolError {
     ReadVersion(Box<sp_api::ApiError>),
     /// The metrics registry refused the pool's metrics.
     RegisterMetrics(Box<PrometheusError>),
+    /// The validation thread pool could not be started.
+    StartValidationThreads(Box<rayon::ThreadPoolBuildError>),
     /// The store refused a memory charge or a read; the inner error says why.
     Store(StoreError),
     /// The client holds no block `hash` to validate in.
@@ -114,6 +116,7 @@ impl fmt::Display for PoolError {
             Self::ReadTreeRoute(_) => f.write_str("read route to best block"),
             Self::RegisterMetrics(_) => f.write_str("register transaction pool metrics"),
             Self::ReadVersion(_) => f.write_str("read transaction API version"),
+            Self::StartValidationThreads(_) => f.write_str("start transaction validation threads"),
             Self::Store(_) => f.write_str("transaction pool failed in the store"),
             Self::UnknownBlock { hash } => write!(f, "validation block {hash:#x} is unknown"),
             Self::ValidateTransaction(_) => f.write_str("validate transaction"),
@@ -134,6 +137,7 @@ impl error::Error for PoolError {
             | Self::ReadBlockNumber(source)
             | Self::ReadTreeRoute(source) => Some(source.as_ref()),
             Self::RegisterMetrics(source) => Some(source.as_ref()),
+            Self::StartValidationThreads(source) => Some(source.as_ref()),
             Self::Store(source) => Some(source),
             Self::LimitOverflow
             | Self::MissingApi
@@ -485,7 +489,8 @@ impl TransactionPool {
         });
         let hasher = *store.hasher();
         let shared = Arc::new(Shared { published, watches: Arc::new(WatchStreams::new(hasher)) });
-        let chain = Chain { client, store, spawn, limits, role };
+        let validators = validation::threads()?;
+        let chain = Chain { client, store, spawn, validators, limits, role };
         let submitted = metrics.as_ref().map(Metrics::submitted);
         let worker = Worker::try_new(chain, received, events, Arc::clone(&shared), metrics)?;
         let bytes = Arc::clone(worker.bytes());

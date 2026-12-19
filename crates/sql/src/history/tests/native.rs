@@ -70,7 +70,7 @@ async fn reader_preserves_pool_and_logical_lease() {
         ss58: None,
         client: None,
     };
-    let native = source.scan(session.state(), Some(&vec![block]), &[], None).await.unwrap();
+    let native = source.scan(session.state(), Some(&[block]), &[], None).await.unwrap();
     let table = tests::snapshot(&session, entry, 4093, schema);
     let context = tests::context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();

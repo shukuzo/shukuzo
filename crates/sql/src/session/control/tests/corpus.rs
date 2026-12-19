@@ -224,14 +224,13 @@ async fn answer(head: &Head, sql: &str) -> Result<usize, String> {
 
 /// Answers the statements that panic by construction, then the corpus with the questions last.
 async fn answered(head: &Head, corpus: &[(&Head, String)]) -> Outcome {
-    for (sql, message) in [
-        ("SELECT CAST(block AS DECIMAL(5,-2)) = 100 FROM blocks", "the statement panicked: "),
-        ("SELECT panics_typing(7)", "the statement panicked: typed"),
-    ] {
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
-        let error = session.stream(sql, Vec::new()).await.err().unwrap();
-        assert!(format!("{error}").contains(message), "{sql}: {error}");
-    }
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let error = session.stream("SELECT panics_typing(7)", Vec::new()).await.err().unwrap();
+    assert!(format!("{error}").contains("the statement panicked: typed"), "{error}");
+    assert_eq!(
+        answer(head, "SELECT CAST(block AS DECIMAL(5,-2)) = 100 FROM blocks").await.unwrap(),
+        3
+    );
     for sql in ["SELECT panics(7)", "SELECT panics(CAST(block AS BIGINT)) FROM blocks"] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
         let mut rows = session.stream(sql, Vec::new()).await.unwrap();

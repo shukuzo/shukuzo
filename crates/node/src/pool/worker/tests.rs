@@ -1336,3 +1336,220 @@ async fn the_pool_enforces_its_limits_as_the_sdk_pool_does() {
     within(worker).await.unwrap();
     node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conclude_ends_superseded_queued_background_validation_without_leaking_permits() {
+    let mut node = Node::new();
+    let base = node.runtime_table(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (40, sdk::validity(5, &[], &[20])),
+        (41, sdk::validity(5, &[], &[30])),
+    ]);
+    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let incoming =
+        crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let answered = worker
+        .submit(
+            &base,
+            crate::pool::forks::Submission::Checked(TransactionSource::External),
+            incoming,
+            None,
+        )
+        .await;
+    assert_eq!(answered.result.unwrap(), hash(37));
+    let next = node.child(base);
+    let _ = worker.best(&next, &[], &[]);
+    let queue = worker.forks.as_ref().unwrap().validator();
+    let at = node.at(next);
+    let mut blocked = Vec::new();
+    let mut resumes = Vec::new();
+    for id in [40, 41] {
+        let tx = crate::pool::tests::transaction(development::extrinsic(id));
+        let (entering, resume) = queue.hold_validating();
+        blocked
+            .push(queue.validate(&tx, TransactionSource::External, Arc::clone(&at)).await.unwrap());
+        within(entering).await.unwrap();
+        resumes.push(resume);
+    }
+    worker.step();
+    assert!(worker.background.running.is_some());
+    assert_eq!(queue.available_jobs(), 1);
+    worker.conclude();
+    assert!(worker.background.running.is_none());
+    wait::eventually(
+        "superseded queued validation released its permit immediately",
+        wait::ANSWER,
+        || format!("jobs {}", queue.available_jobs()),
+        node.died(),
+        async || queue.available_jobs() == 2,
+    )
+    .await;
+    for resume in resumes {
+        resume.send(()).unwrap();
+    }
+    for pending in blocked {
+        let _ = within(crate::pool::validation::Validation::wait(pending)).await.unwrap();
+    }
+    wait::eventually(
+        "all permits returned after running validations finished",
+        wait::ANSWER,
+        || format!("jobs {}; work {}", queue.available_jobs(), queue.available_work()),
+        node.died(),
+        async || queue.available_jobs() == 4 && queue.available_work() == 2,
+    )
+    .await;
+    assert_eq!(
+        queue.calls(),
+        3,
+        "superseded queued background validation never called the runtime"
+    );
+    drop((at, queue, worker, own));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_submission_waits_for_a_validation_permit_and_succeeds() {
+    let mut node = Node::new();
+    let base = node.runtime_table(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (40, sdk::validity(5, &[], &[20])),
+        (41, sdk::validity(5, &[], &[30])),
+        (42, sdk::validity(5, &[], &[40])),
+        (43, sdk::validity(5, &[], &[50])),
+        (44, sdk::validity(5, &[], &[60])),
+    ]);
+    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let initial =
+        crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let answered = worker
+        .submit(
+            &base,
+            crate::pool::forks::Submission::Checked(TransactionSource::External),
+            initial,
+            None,
+        )
+        .await;
+    assert_eq!(answered.result.unwrap(), hash(37));
+    let queue = worker.forks.as_ref().unwrap().validator();
+    let at = node.at(base);
+    let mut blocked = Vec::new();
+    let mut resumes = Vec::new();
+    for id in [40, 41] {
+        let tx = crate::pool::tests::transaction(development::extrinsic(id));
+        let (entering, resume) = queue.hold_validating();
+        blocked
+            .push(queue.validate(&tx, TransactionSource::External, Arc::clone(&at)).await.unwrap());
+        within(entering).await.unwrap();
+        resumes.push(resume);
+    }
+    for id in [42, 43] {
+        let tx = crate::pool::tests::transaction(development::extrinsic(id));
+        blocked
+            .push(queue.validate(&tx, TransactionSource::External, Arc::clone(&at)).await.unwrap());
+    }
+    assert_eq!(queue.available_jobs(), 0);
+    let waiting =
+        crate::pool::Incoming::try_new(development::extrinsic(44), worker.bytes()).unwrap();
+    let worker_task = tokio::spawn(worker.run());
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    within(own.commands.send(crate::pool::Command::Submit {
+        at: base,
+        source: TransactionSource::External,
+        transaction: waiting,
+        reply,
+    }))
+    .await
+    .unwrap();
+    wait::eventually(
+        "worker popped the submission and parked on a validation permit",
+        wait::ANSWER,
+        || format!("commands capacity {}", own.commands.capacity()),
+        node.died(),
+        async || own.commands.capacity() == crate::pool::COMMANDS,
+    )
+    .await;
+    tokio::task::yield_now().await;
+    assert!(matches!(answer.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    assert_eq!(queue.available_jobs(), 0);
+    for resume in resumes {
+        resume.send(()).unwrap();
+    }
+    assert_eq!(within(answer).await.unwrap().unwrap(), hash(44));
+    for pending in blocked {
+        let _ = within(crate::pool::validation::Validation::wait(pending)).await.unwrap();
+    }
+    drop((at, queue, own));
+    within(worker_task).await.unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finality_mempool_recheck_is_not_starved_by_continuous_commands() {
+    let mut node = Node::new();
+    let future = sdk::validity(10, &[1], &[10]);
+    let base = node.runtime_table(&[(37, future.clone()), (38, future)]);
+    let (own, worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let own = Arc::new(own);
+    let worker_task = tokio::spawn(worker.run());
+    best(&own, base).await;
+    assert_eq!(submit(&own, base, 37).await.unwrap(), hash(37));
+
+    let mut chain = vec![base];
+    for step in 0..crate::pool::worker::FINALITY_BACKLOG + 1 {
+        let parent = *chain.last().unwrap();
+        let next = node.child(parent);
+        chain.push(next);
+        if step == 6 {
+            best(&own, next).await;
+        }
+    }
+    let at_eight = chain[7];
+    let mut watched = watch(&own, at_eight, 38).await;
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::Future));
+    let last = node.runtime_table_at(
+        *chain.last().unwrap(),
+        &[
+            (37, Err(InvalidTransaction::Payment.into())),
+            (38, Err(InvalidTransaction::Payment.into())),
+        ],
+    );
+    chain.push(last);
+    best(&own, last).await;
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut floods = Vec::new();
+    for worker_id in 0..2_u32 {
+        let flood_pool = Arc::clone(&own);
+        let stop = stop_rx.clone();
+        floods.push(tokio::spawn(async move {
+            let mut id = 1000_u32 + worker_id * 100_000;
+            while !*stop.borrow() {
+                let _ = flood_pool
+                    .submit_one(last, TransactionSource::External, development::extrinsic(id))
+                    .await;
+                id = id.wrapping_add(1);
+            }
+        }));
+    }
+    for [parent, finalized_hash] in chain.array_windows::<2>() {
+        let finalized =
+            ChainEvent::Finalized { hash: *finalized_hash, tree_route: Arc::from(vec![*parent]) };
+        within(own.maintain(finalized)).await;
+    }
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::Invalid));
+    wait::eventually(
+        "finalized mempool recheck removed the invalidated transaction under flood",
+        wait::ANSWER,
+        || format!("{:?}", own.status()),
+        node.died(),
+        async || own.status().future == 1,
+    )
+    .await;
+    let _ = stop_tx.send(true);
+    for flood in floods {
+        within(flood).await.unwrap();
+    }
+    drop((watched, own));
+    within(worker_task).await.unwrap();
+    node.shutdown().await;
+}

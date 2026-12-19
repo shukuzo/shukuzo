@@ -435,27 +435,18 @@ fn fixed_array_width_adds_only_the_scalar_column_bytes() {
     }
 }
 
-/// A program's size grows with its selection and holds at least itself and its field.
 #[test]
-fn a_larger_selection_holds_more_bytes() {
+fn retained_bytes_include_the_field_and_compiled_tables() {
     let declared = schema::<Fixed>();
-    let one = declared.selected(&[&[0]]);
-    let two = declared.selected(&[&[0], &[2]]);
-    let whole = declared.program();
-    assert!(
-        one.retained_bytes() < two.retained_bytes(),
-        "{} {}",
-        one.retained_bytes(),
-        two.retained_bytes()
-    );
-    assert!(
-        two.retained_bytes() < whole.retained_bytes(),
-        "{} {}",
-        two.retained_bytes(),
-        whole.retained_bytes()
-    );
-    for program in [&one, &two, &whole] {
-        assert!(program.retained_bytes() >= size_of::<Program>() + program.field().size());
+    for program in
+        [declared.selected(&[&[0]]), declared.selected(&[&[0], &[2]]), declared.program()]
+    {
+        let field = Arc::clone(program.field());
+        let retained = program.retained_bytes();
+        let memory = shukuzo_test_utils::allocations::peak(0);
+        drop(program);
+        let released = usize::try_from(-memory.live()).unwrap();
+        assert_eq!(retained, size_of::<Program>() + field.size() + released);
     }
 }
 

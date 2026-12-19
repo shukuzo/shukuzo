@@ -138,6 +138,7 @@ pub(crate) struct Chain {
     pub client: Arc<Client>,
     pub store: Arc<Store>,
     pub spawn: Arc<dyn SpawnNamed>,
+    pub validators: Arc<rayon::ThreadPool>,
     pub limits: Limits,
     pub role: Role,
 }
@@ -225,7 +226,12 @@ impl Chain {
 
     fn capture(&self, best: &H256, others: &[Arc<At>]) -> Result<Forks, PoolError> {
         let hasher = *self.store.hasher();
-        let queue = Queue::try_new(Arc::clone(&self.spawn), self.limits.ready.total_bytes, hasher)?;
+        let queue = Queue::try_new(
+            Arc::clone(&self.spawn),
+            Arc::clone(&self.validators),
+            self.limits.ready.total_bytes,
+            hasher,
+        )?;
         Forks::try_new(self.at(best)?, others, &self.limits, queue, self.role, hasher)
     }
 
@@ -357,7 +363,8 @@ async fn validate_route(queue: Arc<Queue>, inputs: RouteInputs) -> Pruned {
     let mut provided = Vec::with_capacity(transactions.len() - returning);
     let mut restored = Vec::with_capacity(returning);
     for input in transactions {
-        let Ok(validation) = queue.validate(&input.transaction, input.source, input.at) else {
+        let Ok(validation) = queue.validate(&input.transaction, input.source, input.at).await
+        else {
             continue;
         };
         let Ok(completed) = Validation::wait(validation).await else { continue };
@@ -382,7 +389,8 @@ async fn check_finalized_mempool(
     let mut answers = Vec::with_capacity(candidates.transactions.len());
     for candidate in candidates.transactions {
         let at = Arc::clone(&at);
-        let Ok(validation) = queue.validate(&candidate.transaction, candidate.source, at) else {
+        let Ok(validation) = queue.validate(&candidate.transaction, candidate.source, at).await
+        else {
             continue;
         };
         let Ok(completed) = Validation::wait(validation).await else { continue };
@@ -654,9 +662,10 @@ impl Worker {
         &self.bytes
     }
 
-    /// Serves commands until every handle of the pool is gone, and between them validates the
-    /// transactions the best block left to validate, so that no command waits for more than the
-    /// one validation that runs.
+    /// Serves chain maintenance and handle commands until every handle of the pool is gone,
+    /// validating the best block's remaining transactions between them. Chain maintenance and
+    /// finalized-mempool checks take priority over queued commands; a command behind a
+    /// submission waits through that submission's permit wait and validation.
     pub(crate) async fn run(mut self) {
         // Bound: serve one event or background step until a closed channel drains.
         loop {
@@ -691,6 +700,8 @@ impl Worker {
                         self.pruning.take().expect("the block whose tags are ready");
                     self.maintain(event, &pruned.provided, &pruned.restored, timer);
                 }
+                checked = mempool => self.finish_mempool_revalidation(&checked),
+                () = future::ready(()), if can_recheck => self.start_mempool_revalidation(),
                 event = self.maintenance.recv(), if can_maintain => {
                     let Some(event) = event else { return };
                     self.begin_maintenance(event);
@@ -703,8 +714,6 @@ impl Worker {
                     self.revalidated(completed);
                     self.background.observe_finished();
                 }
-                checked = mempool => self.finish_mempool_revalidation(&checked),
-                () = future::ready(()), if can_recheck => self.start_mempool_revalidation(),
                 () = future::ready(()), if can_step => self.step(),
             }
         }
@@ -749,7 +758,7 @@ impl Worker {
                 break;
             };
             // reason: a validation the queue refuses is left to a later block.
-            if let Ok(validation) = forks.validate(&transaction, source) {
+            if let Ok(validation) = forks.try_validate(&transaction, source) {
                 self.background.running = Some((transaction, validation));
             }
         }
@@ -779,7 +788,8 @@ impl Worker {
     }
 
     /// Finishes the prior view's revalidation before processing a chain event, using answers
-    /// already available. A validation still running can be retried at the next best block.
+    /// already available. Dropping any still-queued validation ends its job immediately; an
+    /// already-started runtime call finishes its bounded execution and releases its owners.
     fn conclude(&mut self) {
         if let Some((_, running)) = &self.background.running
             && let Some(completed) = Validation::wait(Arc::clone(running)).now_or_never()

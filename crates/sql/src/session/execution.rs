@@ -12,7 +12,9 @@ use datafusion::functions_aggregate::median::Median;
 use datafusion::functions_aggregate::percentile_cont::PercentileCont;
 use datafusion::functions_aggregate::string_agg::StringAgg;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::aggregates::{AggregateExec, AggregateOutputMode};
+use datafusion::physical_plan::aggregates::{
+    AggregateExec, AggregateOutputMode, GroupClusteringMode,
+};
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PiecewiseMergeJoinExec, SortMergeJoinExec,
     SymmetricHashJoinExec,
@@ -22,7 +24,7 @@ use datafusion::physical_plan::sorts::partial_sort::PartialSortExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::windows::WindowAggExec;
-use datafusion::physical_plan::{self, ExecutionPlan, InputOrderMode};
+use datafusion::physical_plan::{self, ExecutionPlan};
 use futures::{Stream, TryStreamExt as _, stream};
 
 use crate::session::pool::Cost;
@@ -239,7 +241,7 @@ fn aggregation(aggregate: &AggregateExec) -> Option<&'static str> {
     }
     if aggregate.group_expr().is_empty()
         || aggregate.limit_options().is_some()
-        || *aggregate.input_order_mode() == InputOrderMode::Sorted
+        || *aggregate.group_clustering_mode() == GroupClusteringMode::Full
     {
         return None;
     }

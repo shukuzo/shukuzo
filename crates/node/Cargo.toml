@@ -114,7 +114,7 @@ sp-trie.workspace = true
 smallvec.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "net", "std", "time"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "std", "time"] }
 
 [dev-dependencies]
 nix = { workspace = true, features = ["fs", "signal", "term"] }

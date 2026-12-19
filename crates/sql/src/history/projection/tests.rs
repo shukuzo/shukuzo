@@ -74,14 +74,14 @@ fn selected_value_paths_preserve_siblings_and_ancestors() {
 #[test]
 fn projection_metadata_refuses_and_releases_the_last_plan_owner() {
     let refused: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
-    let error = projection::memory(Some(&vec![0, 1]), &refused).unwrap_err();
+    let error = projection::memory(Some(&[0, 1]), &refused).unwrap_err();
     assert!(
         matches!(error.find_root(), datafusion::error::DataFusionError::ResourcesExhausted(_)),
         "{error}"
     );
     assert_eq!(refused.reserved(), 0);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(65536));
-    let reservation = projection::memory(Some(&vec![0, 1]), &pool).unwrap();
+    let reservation = projection::memory(Some(&[0, 1]), &pool).unwrap();
     assert!(pool.reserved() > 0);
     drop(reservation);
     assert_eq!(pool.reserved(), 0);

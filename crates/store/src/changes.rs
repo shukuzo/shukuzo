@@ -1201,12 +1201,10 @@ pub(crate) mod tests {
                 let streamed = row(outer, &changes).unwrap();
                 let expected_storage =
                     (outer, number, version, &main, &children, Vec::<()>::new()).encode();
-                let contiguous = zstd::stream::encode_all(
-                    expected_storage.as_slice(),
-                    zstd::DEFAULT_COMPRESSION_LEVEL,
-                )
-                .unwrap();
-                assert_eq!(streamed, contiguous);
+                assert_eq!(
+                    zstd::stream::decode_all(streamed.as_slice()).unwrap(),
+                    expected_storage
+                );
                 let (read_outer, read_changes) = Changes::read(&streamed).unwrap();
                 assert_eq!(read_outer, outer);
                 assert_eq!(read_changes.parts(), (main.clone(), children.clone(), Vec::new()));

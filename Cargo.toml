@@ -44,12 +44,12 @@ rust-version = "1.100.0"
 publish = false
 
 [workspace.dependencies]
-libc = { version = "=0.2.190", default-features = false }
+libc = { version = "=0.2.191", default-features = false }
 signal-hook = { version = "=0.3.18", default-features = false }
 nix = { version = "=0.31.3", default-features = false }
 rpds = { version = "=1.2.1" }
 arc-swap = { version = "=1.9.0" }
-zstd = { version = "=0.13.4", default-features = false, features = ["zdict_builder"] }
+zstd = { version = "=0.14.5", default-features = false, features = ["zdict_builder"] }
 crc = { version = "=3.2.1", default-features = false }
 crc32c = { version = "=0.6.9" }
 rustix = { version = "=1.1.6", default-features = false }
@@ -68,7 +68,7 @@ soketto = { version = "=0.8.1", default-features = false, features = ["http"] }
 hyper-util = { version = "=0.1.17", default-features = false }
 schnellru = { version = "=0.2.4", default-features = false }
 foldhash = { version = "=0.1.5", default-features = false }
-smallvec = { version = "=1.15.1", default-features = false }
+smallvec = { version = "=1.15.2", default-features = false }
 log = { version = "=0.4.34", default-features = false }
 parking_lot = { version = "=0.12.5", features = ["arc_lock", "send_guard"] }
 sc-consensus-grandpa = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
@@ -79,11 +79,11 @@ flate2 = { version = "=1.1.10", default-features = false }
 sc-executor = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 sc-allocator = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 sc-executor-common = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
-datafusion = { version = "=55.0.0", default-features = false }
+datafusion = { version = "=56.0.0", default-features = false }
 petgraph = { version = "=0.8.3", default-features = false }
 bytes = { version = "=1.12.1", default-features = false }
-arrow-csv = { version = "=59.3.3", default-features = false }
-arrow-json = { version = "=59.3.3", default-features = false }
+arrow-csv = { version = "=60.2.0", default-features = false }
+arrow-json = { version = "=60.2.0", default-features = false }
 tempfile = { version = "=3.27.0", default-features = false }
 thread_local = { version = "=1.1.9", default-features = false }
 blake2b_simd = { version = "=1.0.3" }
@@ -160,16 +160,16 @@ frame-decode = { version = "=0.18.1", default-features = false }
 scale-decode = { version = "=0.16.2", default-features = false }
 scale-bits = { version = "=0.7.0", default-features = false }
 scale-type-resolver = { version = "=0.2.0", default-features = false }
-arrow = { version = "=59.3.3", default-features = false, features = ["pool"] }
-arrow-buffer = { version = "=59.3.3", default-features = false }
-arrow-flight = { version = "=59.3.3", default-features = false, features = ["flight-sql"] }
+arrow = { version = "=60.2.0", default-features = false, features = ["pool"] }
+arrow-buffer = { version = "=60.2.0", default-features = false }
+arrow-flight = { version = "=60.2.0", default-features = false, features = ["flight-sql"] }
 flatbuffers = { version = "=25.12.19", default-features = false }
-tonic = { version = "=0.14.7", default-features = false, features = ["transport", "codegen", "router"] }
+tonic = { version = "=0.14.9", default-features = false, features = ["transport", "codegen", "router"] }
 prost-types = { version = "=0.14.4", default-features = false }
 prost = { version = "=0.14.4", default-features = false }
 # The node decodes SDK network responses with the SDK's prost 0.12.
 prost-sdk = { package = "prost", version = "=0.12.6", default-features = false }
-parquet = { version = "=59.3.3", default-features = false }
+parquet = { version = "=60.2.0", default-features = false }
 tokio = { version = "=1.53.3", default-features = false }
 rustyline = { version = "=18.0.1", default-features = false }
 tracing = { version = "=0.1.44", default-features = false }

@@ -318,23 +318,16 @@ fn binary_commands() {
         "\\at 29\nSELECT value FROM \"Public\".\"Item\";\n\\at {:#x}\nSELECT value FROM \"Public\".\"Item\";\n\\head\nSELECT value FROM \"Public\".\"Item\";\n\\quit\n",
         headers[1].hash()
     );
-    // DataFusion 55's simplifier overflows on a negative scale (`casts.rs:268`): the statement
-    // ends with an error, and the node keeps serving.
-    let output = collected(
-        &mut command(&[
-            "query",
-            "--connect",
-            &flight,
-            "--format",
-            "json",
-            "SELECT CAST(value AS DECIMAL(5,-2)) = 100 FROM \"Public\".\"Item\"",
-        ]),
-        None,
-        wait::START,
-    );
-    let errors = String::from_utf8(output.stderr).unwrap();
-    assert!(!output.status.success() && errors.contains("the statement panicked"), "{errors}");
-    assert!(!errors.contains("bytes held"), "{errors}");
+    let output = run(&[
+        "query",
+        "--connect",
+        &flight,
+        "--format",
+        "json",
+        "SELECT CAST(value AS DECIMAL(5,-2)) = 100 AS matches FROM \"Public\".\"Item\"",
+    ]);
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows, serde_json::json!([{"matches": false}]));
     let output =
         run(&["query", "--connect", &flight, "SELECT value / 1e9 AS tao FROM \"Public\".\"Item\""]);
     let text = String::from_utf8(output.stdout).unwrap();

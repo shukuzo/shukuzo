@@ -393,7 +393,7 @@ async fn export_failures_preserve_destination() {
         }
         let schema = batch("later").schema();
         let mut metadata = schema.metadata().clone();
-        let _ = metadata.insert("changed".into(), "true".into());
+        let _ = metadata.insert("changed", "true");
         let later = batch("later")
             .with_schema(Arc::new(schema.as_ref().clone().with_metadata(metadata)))
             .unwrap();

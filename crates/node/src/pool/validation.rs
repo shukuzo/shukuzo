@@ -21,14 +21,19 @@ use sp_runtime::transaction_validity::{
 };
 use sp_runtime::{Digest, OpaqueExtrinsic};
 use sp_transaction_pool::runtime_api::TaggedTransactionQueue;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::pool::{PoolError, Transaction};
 use crate::service::Client;
 
 // reason: the SDK's validator has two execution workers; two more admitted jobs may wait.
+// `JOBS` must strictly exceed the worker's two polled validating futures (`pruning` and
+// `mempool`) so a submission awaiting a permit behind them cannot deadlock the worker loop.
 const WORKERS: usize = 2;
 const JOBS: usize = WORKERS * 2;
+/// Nice increment placing transaction validation at peers' scheduling weight on Linux.
+#[cfg(target_os = "linux")]
+const PEERS_NICE: i32 = 10;
 // reason: includes completion, watch state, shared validity and their Arc allocations.
 const COMPLETION_BYTES: usize = 1024;
 // reason: weak completions retain their allocation; table growth also overlaps its old slots.
@@ -300,6 +305,7 @@ impl Cache {
 #[clippy::has_significant_drop]
 pub(crate) struct Queue {
     spawn: Arc<dyn SpawnNamed>,
+    validators: Arc<rayon::ThreadPool>,
     max_input_bytes: usize,
     cache: Mutex<Cache>,
     jobs: Arc<Semaphore>,
@@ -310,9 +316,39 @@ pub(crate) struct Queue {
     counts: crate::Counted,
 }
 
+#[cfg(target_os = "linux")]
+fn worker_start() -> impl Fn(usize) + Send + Sync {
+    // reason: reading the calling thread's own priority cannot fail on Linux.
+    let nice =
+        rustix::process::getpriority_process(None).expect("a thread can read its own priority");
+    move |_| {
+        // reason: nice is in [-20, 19], so nice + PEERS_NICE stays at or above the inherited
+        // priority and Linux clamps values above 19.
+        rustix::process::setpriority_process(None, nice + PEERS_NICE)
+            .expect("a thread can lower its own priority");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn worker_start() -> impl Fn(usize) + Send + Sync {
+    |_| {}
+}
+
+/// Builds the dedicated validation thread pool, running at peers' scheduling weight on Linux.
+pub(crate) fn threads() -> Result<Arc<rayon::ThreadPool>, PoolError> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(WORKERS)
+        .thread_name(|index| format!("shukuzo-val-{index}"))
+        .start_handler(worker_start())
+        .build()
+        .map_err(|error| PoolError::StartValidationThreads(Box::new(error)))?;
+    Ok(Arc::new(pool))
+}
+
 impl Queue {
     pub(crate) fn try_new(
         spawn: Arc<dyn SpawnNamed>,
+        validators: Arc<rayon::ThreadPool>,
         max_input_bytes: usize,
         hasher: SeedableRandomState,
     ) -> Result<Self, PoolError> {
@@ -329,6 +365,7 @@ impl Queue {
         let cache = Cache { values, charge: metadata.charge(0)? };
         Ok(Self {
             spawn,
+            validators,
             max_input_bytes,
             cache: Mutex::new(cache),
             jobs: Arc::new(Semaphore::new(JOBS)),
@@ -344,16 +381,66 @@ impl Queue {
     pub(crate) fn budget(&self) -> &Arc<Budget> {
         &self.metadata
     }
-    pub(crate) fn validate(
+
+    /// Validates `transaction` at `at`, waiting asynchronously for a validation job permit.
+    pub(crate) async fn validate(
         &self,
         transaction: &Arc<Transaction>,
         source: TransactionSource,
         at: Arc<At>,
     ) -> Result<Arc<Validation>, Error> {
+        let key = self.key(transaction, source, &at)?;
+        if let Some(cached) = self.cached(&key) {
+            return Ok(cached);
+        }
+        let Ok(job) = Arc::clone(&self.jobs).acquire_owned().await else {
+            return Err(Error::ImmediatelyDropped);
+        };
+        self.admit(&key, transaction, at, Some(job))
+    }
+
+    /// Starts validation of `transaction` at `at` without waiting when all job permits are busy.
+    pub(crate) fn try_validate(
+        &self,
+        transaction: &Arc<Transaction>,
+        source: TransactionSource,
+        at: Arc<At>,
+    ) -> Result<Arc<Validation>, Error> {
+        let key = self.key(transaction, source, &at)?;
+        self.admit(&key, transaction, at, None)
+    }
+
+    fn key(
+        &self,
+        transaction: &Transaction,
+        source: TransactionSource,
+        at: &At,
+    ) -> Result<Key, Error> {
         if transaction.encoded_len() > self.max_input_bytes {
             return Err(Error::ImmediatelyDropped);
         }
-        let key = Key { hash: transaction.hash, source, at: at.block.hash };
+        Ok(Key { hash: transaction.hash, source, at: at.block.hash })
+    }
+
+    fn cached(&self, key: &Key) -> Option<Arc<Validation>> {
+        #[expect(clippy::disallowed_types, reason = "the cache must not keep a validation alive")]
+        let cached = {
+            let cache = self.cache.lock();
+            cache.values.get(key).and_then(Weak::upgrade)
+        };
+        match cached {
+            Some(value) if value.reusable() => Some(value),
+            Some(_) | None => None,
+        }
+    }
+
+    fn admit(
+        &self,
+        key: &Key,
+        transaction: &Arc<Transaction>,
+        at: Arc<At>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<Arc<Validation>, Error> {
         let mut expired = None;
         let (validation, completed, job) = {
             let mut cache = self.cache.lock();
@@ -361,27 +448,43 @@ impl Queue {
                 clippy::disallowed_types,
                 reason = "the cache must not keep a validation alive"
             )]
-            let cached = cache.values.get(&key).and_then(Weak::upgrade);
+            let cached = cache.values.get(key).and_then(Weak::upgrade);
             if let Some(value) = cached {
                 if value.reusable() {
+                    drop(cache);
+                    drop(permit);
                     return Ok(value);
                 }
                 expired = Some(value);
             }
-            let Ok(job) = Arc::clone(&self.jobs).try_acquire_owned() else {
-                return Err(Error::ImmediatelyDropped);
+            let job = match permit {
+                Some(job) => job,
+                None => {
+                    let Ok(job) = Arc::clone(&self.jobs).try_acquire_owned() else {
+                        drop(cache);
+                        drop(expired);
+                        return Err(Error::ImmediatelyDropped);
+                    };
+                    job
+                }
             };
             let Ok(charge) = self.metadata.charge(COMPLETION_BYTES) else {
+                drop(cache);
+                drop(expired);
                 return Err(Error::ImmediatelyDropped);
             };
-            let Ok(()) = cache.reserve() else { return Err(Error::ImmediatelyDropped) };
+            let Ok(()) = cache.reserve() else {
+                drop(cache);
+                drop(expired);
+                return Err(Error::ImmediatelyDropped);
+            };
             let (sender, receiver) = watch::channel(());
             #[expect(
                 clippy::disallowed_types,
                 reason = "the blocking job sets each result once and waiters read it"
             )]
             let validation = Arc::new(Validation {
-                key,
+                key: *key,
                 at,
                 transaction: Arc::clone(transaction),
                 result: OnceLock::new(),
@@ -390,32 +493,54 @@ impl Queue {
                 retained_workspace: OnceLock::new(),
                 counts: self.shared_counts(),
             });
-            let _ = cache.values.insert(key, Arc::downgrade(&validation));
+            let _ = cache.values.insert(*key, Arc::downgrade(&validation));
             (validation, sender, job)
         };
         drop(expired);
-        let running = Arc::clone(&validation);
+        self.dispatch(&validation, completed, job);
+        Ok(validation)
+    }
+
+    fn dispatch(
+        &self,
+        validation: &Arc<Validation>,
+        completed: watch::Sender<()>,
+        job: OwnedSemaphorePermit,
+    ) {
+        let queued = Arc::downgrade(validation);
         let work = Arc::clone(&self.work);
+        let validators = Arc::clone(&self.validators);
         let workspace = Arc::clone(&self.workspace);
         let store = Arc::downgrade(&validation.at.store);
         self.spawn.spawn(
             "transaction-validation",
             Some("transaction-pool"),
             crate::service::supervised(store, "transaction-validation", async move {
-                let Ok(work) = work.acquire_owned().await else { return Ok(()) };
-                crate::blocking::run(move || {
+                let (running, slot) = tokio::select! {
+                    biased;
+                    () = completed.closed() => return Ok::<(), PoolError>(()),
+                    permit = work.acquire_owned() => {
+                        let Ok(slot) = permit else { return Ok(()) };
+                        let Some(running) = queued.upgrade() else { return Ok(()) };
+                        (running, slot)
+                    }
+                };
+                let (done, finished) = oneshot::channel();
+                validators.spawn(move || {
                     let result = complete(&running, &workspace)
                         .map_err(|error| ApiError::Application(Box::new(error)));
-                    drop((job, work));
+                    drop((job, slot));
                     // reason: waiters can start another validation as soon as they see this result.
                     running.result.set(result).expect("one validation completion per job");
                     completed.send_replace(());
-                })
-                .await
+                    // reason: a dropped receiver means the supervised task ended on shutdown.
+                    done.send(()).unwrap_or(());
+                });
+                let Ok(()) = finished.await else { return Err(PoolError::ValidationClosed) };
+                Ok(())
             })
             .boxed(),
         );
-        Ok(validation)
     }
 
     /// The table a validation of this queue counts into: the queue's own, under test.

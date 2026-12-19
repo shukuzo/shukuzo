@@ -81,6 +81,24 @@ impl Queue {
     pub(crate) fn workspace_used(&self) -> usize {
         self.workspace.limit() - self.workspace.remaining()
     }
+
+    pub(crate) fn available_jobs(&self) -> usize {
+        self.jobs.available_permits()
+    }
+
+    pub(crate) fn available_work(&self) -> usize {
+        self.work.available_permits()
+    }
+
+    pub(crate) fn hold_validating(
+        &self,
+    ) -> (oneshot::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
+        let (entered, entering) = oneshot::channel();
+        let (resume, resumed) = std::sync::mpsc::sync_channel(1);
+        self.counts
+            .once(crate::probe::Site::Validating, || Before { entered, resume: resumed }.wait());
+        (entering, resume)
+    }
 }
 
 impl Before {
@@ -125,7 +143,9 @@ impl Node {
 
     pub(crate) fn queue(&self) -> Queue {
         let spawn: Arc<dyn SpawnNamed> = Arc::new(self.partial.task_manager.spawn_handle());
-        Queue::try_new(spawn, 1024, shukuzo_store::SeedableRandomState::fixed()).unwrap()
+        let validators = validation::threads().unwrap();
+        Queue::try_new(spawn, validators, 1024, shukuzo_store::SeedableRandomState::fixed())
+            .unwrap()
     }
 
     pub(crate) fn runtime(&self, result: Option<TransactionValidity>, version: u32) -> H256 {
@@ -477,9 +497,9 @@ async fn retained_validation_shares_one_runtime_call_per_source_and_state() {
         )
         .unwrap();
     let pending =
-        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap();
+        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await.unwrap();
     let duplicate =
-        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap();
+        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await.unwrap();
     assert!(Arc::ptr_eq(&pending, &duplicate));
     let validated =
         tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(pending))
@@ -499,20 +519,20 @@ async fn retained_validation_shares_one_runtime_call_per_source_and_state() {
     );
     assert!(Arc::ptr_eq(validated.data(), &transaction.data));
     for _ in 0..64 {
-        let reused =
-            queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap();
+        let reused = queue
+            .validate(&transaction, TransactionSource::External, Arc::clone(&at))
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&validated.0, &reused));
     }
     assert_eq!(queue.calls(), 1);
-    let local = tokio::time::timeout(
-        shukuzo_test_utils::wait::ANSWER,
-        Validation::wait(
-            queue.validate(&transaction, TransactionSource::Local, Arc::clone(&at)).unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let local_pending =
+        queue.validate(&transaction, TransactionSource::Local, Arc::clone(&at)).await.unwrap();
+    let local =
+        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(local_pending))
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(local.source(), TransactionSource::Local);
     assert_eq!(
         local.result().as_ref().unwrap().as_ref().unwrap().source(),
@@ -520,15 +540,13 @@ async fn retained_validation_shares_one_runtime_call_per_source_and_state() {
     );
     assert_eq!(queue.calls(), 2);
     let next = node.runtime(Some(validity()), 3);
-    let other = tokio::time::timeout(
-        shukuzo_test_utils::wait::ANSWER,
-        Validation::wait(
-            queue.validate(&transaction, TransactionSource::External, node.at(next)).unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let other_pending =
+        queue.validate(&transaction, TransactionSource::External, node.at(next)).await.unwrap();
+    let other =
+        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(other_pending))
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(other.at(), next);
     assert_eq!(other.validity(), validity());
     assert_eq!(queue.calls(), 3);
@@ -585,8 +603,10 @@ async fn validity_results_keep_unknown_invalid_and_success_at_each_api_version()
                 ),
             };
             assert_eq!(uninitialized.is_err(), version < 3);
-            let validation =
-                queue.validate(&transaction, TransactionSource::External, node.at(hash)).unwrap();
+            let validation = queue
+                .validate(&transaction, TransactionSource::External, node.at(hash))
+                .await
+                .unwrap();
             let result = tokio::time::timeout(
                 shukuzo_test_utils::wait::ANSWER,
                 Validation::wait(validation),
@@ -609,25 +629,21 @@ async fn failed_runtime_completions_can_retry_while_the_old_result_is_retained()
     let queue = node.queue();
     let transaction = transaction(development::extrinsic(37));
     let at = node.at(node.runtime(None, 3));
-    let first = tokio::time::timeout(
-        shukuzo_test_utils::wait::ANSWER,
-        Validation::wait(
-            queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let first_pending =
+        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await.unwrap();
+    let first =
+        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(first_pending))
+            .await
+            .unwrap()
+            .unwrap();
     assert!(first.result().is_err());
-    let second = tokio::time::timeout(
-        shukuzo_test_utils::wait::ANSWER,
-        Validation::wait(
-            queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let second_pending =
+        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await.unwrap();
+    let second =
+        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(second_pending))
+            .await
+            .unwrap()
+            .unwrap();
     assert!(second.result().is_err());
     assert!(!Arc::ptr_eq(&first.0, &second.0));
     assert_eq!(queue.calls(), 2);
@@ -643,13 +659,9 @@ async fn dropping_the_waiter_keeps_running_validation_owned_until_completion() {
     let bytes = Arc::clone(transaction.bytes.budget().unwrap());
     let retained = Arc::downgrade(&transaction);
     let at = node.at(node.partial.parts.client.info().best_hash);
-    let (entered, entering) = oneshot::channel();
-    let (resume, resumed) = std::sync::mpsc::sync_channel(1);
-    queue
-        .counts
-        .once(crate::probe::Site::Validating, || Before { entered, resume: resumed }.wait());
+    let (entering, resume) = queue.hold_validating();
     let validation =
-        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap();
+        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await.unwrap();
     tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, entering).await.unwrap().unwrap();
     let held = Arc::downgrade(&validation);
     let cache_bytes = queue.cache.lock().charge.bytes();
@@ -709,15 +721,12 @@ async fn large_validity_tags_are_accepted_and_charged_while_valid() {
     let mut expected = validity().unwrap();
     expected.provides = vec![vec![9; 128 << 10]];
     let at = node.at(node.runtime(Some(Ok(expected.clone())), 3));
-    let result = tokio::time::timeout(
-        shukuzo_test_utils::wait::ANSWER,
-        Validation::wait(
-            queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let pending =
+        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await.unwrap();
+    let result = tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(pending))
+        .await
+        .unwrap()
+        .unwrap();
     let Ok(Ok(valid)) = result.result() else {
         panic!("the runtime's validity is kept whatever the size of its tags");
     };
@@ -764,15 +773,12 @@ async fn validity_beyond_the_metadata_budget_is_an_operational_failure_and_relea
         .metadata
         .charge(queue.metadata.remaining() - validation::COMPLETION_BYTES - (64 << 10))
         .unwrap();
-    let result = tokio::time::timeout(
-        shukuzo_test_utils::wait::ANSWER,
-        Validation::wait(
-            queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let pending =
+        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await.unwrap();
+    let result = tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(pending))
+        .await
+        .unwrap()
+        .unwrap();
     let Err(ApiError::Application(error)) = result.result() else {
         panic!("decoded tag admission refuses before constructing a validity result");
     };
@@ -821,32 +827,36 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
     let mut pending = Vec::new();
     let mut resumes = Vec::new();
     for transaction in transactions.iter().take(validation::WORKERS) {
-        let (entered, entering) = oneshot::channel();
-        let (resume, resumed) = std::sync::mpsc::sync_channel(1);
-        queue
-            .counts
-            .once(crate::probe::Site::Validating, || Before { entered, resume: resumed }.wait());
+        let (entering, resume) = queue.hold_validating();
         pending.push(
-            queue.validate(transaction, TransactionSource::External, Arc::clone(&at)).unwrap(),
+            queue
+                .validate(transaction, TransactionSource::External, Arc::clone(&at))
+                .await
+                .unwrap(),
         );
         tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, entering).await.unwrap().unwrap();
         resumes.push(resume);
     }
     for transaction in transactions.iter().take(validation::JOBS).skip(validation::WORKERS) {
         pending.push(
-            queue.validate(transaction, TransactionSource::External, Arc::clone(&at)).unwrap(),
+            queue
+                .validate(transaction, TransactionSource::External, Arc::clone(&at))
+                .await
+                .unwrap(),
         );
     }
     assert!(matches!(
-        queue.validate(
+        queue.try_validate(
             &transactions[validation::JOBS],
             TransactionSource::External,
             Arc::clone(&at)
         ),
         Err(sc_transaction_pool_api::error::Error::ImmediatelyDropped)
     ));
-    let duplicate =
-        queue.validate(&transactions[0], TransactionSource::External, Arc::clone(&at)).unwrap();
+    let duplicate = queue
+        .validate(&transactions[0], TransactionSource::External, Arc::clone(&at))
+        .await
+        .unwrap();
     assert!(Arc::ptr_eq(&pending[0], &duplicate));
     drop(duplicate);
     assert_eq!(queue.cache.lock().values.len(), validation::JOBS);
@@ -935,11 +945,13 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
 async fn configured_input_bytes_refuse_work_before_validation_admission() {
     let node = Node::new();
     let spawn: Arc<dyn SpawnNamed> = Arc::new(node.partial.task_manager.spawn_handle());
-    let queue = Queue::try_new(spawn, 0, shukuzo_store::SeedableRandomState::fixed()).unwrap();
+    let validators = validation::threads().unwrap();
+    let queue =
+        Queue::try_new(spawn, validators, 0, shukuzo_store::SeedableRandomState::fixed()).unwrap();
     let transaction = transaction(development::extrinsic(37));
     let at = node.at(node.partial.parts.client.info().best_hash);
     assert!(matches!(
-        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)),
+        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await,
         Err(sc_transaction_pool_api::error::Error::ImmediatelyDropped)
     ));
     assert_eq!(queue.jobs.available_permits(), validation::JOBS);
@@ -994,5 +1006,108 @@ async fn validation_context_allocation_is_independent_of_header_digest_bytes() {
             && allocated.bytes == floor.bytes + (size_of::<At>() + 2 * size_of::<usize>()) as u64),
         "validation context counts (digest bytes, context, SDK number and pin): {counts:?}"
     );
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submission_waits_for_a_validation_permit_instead_of_dropping() {
+    let mut node = Node::new();
+    let queue = node.queue();
+    let at = node.at(node.runtime(Some(validity()), 3));
+    let transactions = (0..=validation::JOBS)
+        .map(|value| transaction(development::extrinsic(value as u32)))
+        .collect::<Vec<_>>();
+    let mut pending = Vec::new();
+    let mut resumes = Vec::new();
+    for tx in transactions.iter().take(validation::WORKERS) {
+        let (entering, resume) = queue.hold_validating();
+        pending
+            .push(queue.validate(tx, TransactionSource::External, Arc::clone(&at)).await.unwrap());
+        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, entering).await.unwrap().unwrap();
+        resumes.push(resume);
+    }
+    for tx in transactions.iter().take(validation::JOBS).skip(validation::WORKERS) {
+        pending
+            .push(queue.validate(tx, TransactionSource::External, Arc::clone(&at)).await.unwrap());
+    }
+    assert_eq!(queue.available_jobs(), 0);
+    let mut waiting = Box::pin(queue.validate(
+        &transactions[validation::JOBS],
+        TransactionSource::External,
+        Arc::clone(&at),
+    ));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(pending.pop());
+    let admitted =
+        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, waiting).await.unwrap().unwrap();
+    for resume in resumes {
+        resume.send(()).unwrap();
+    }
+    let completed =
+        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(admitted))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(completed.validity(), validity());
+    for validation in pending {
+        let _ =
+            tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(validation))
+                .await
+                .unwrap()
+                .unwrap();
+    }
+    shukuzo_test_utils::wait::eventually(
+        "all validation permits released",
+        shukuzo_test_utils::wait::ANSWER,
+        || format!("jobs {}; work {}", queue.available_jobs(), queue.available_work()),
+        node.died(),
+        async || {
+            queue.available_jobs() == validation::JOBS
+                && queue.available_work() == validation::WORKERS
+        },
+    )
+    .await;
+    drop((completed, transactions, at, queue));
+    node.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+fn thread_nice() -> Option<i32> {
+    Some(rustix::process::getpriority_process(None).unwrap())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_nice() -> Option<i32> {
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn validation_threads_run_on_dedicated_workers_at_peers_weight() {
+    let node = Node::new();
+    let queue = node.queue();
+    let at = node.at(node.runtime(Some(validity()), 3));
+    let tx = transaction(development::extrinsic(37));
+    let parent_nice = thread_nice();
+    let (observed_tx, observed_rx) = oneshot::channel();
+    queue.counts.once(crate::probe::Site::Validating, move || {
+        let name = String::from(std::thread::current().name().unwrap_or(""));
+        let _ = observed_tx.send((name, thread_nice()));
+    });
+    let pending = queue.validate(&tx, TransactionSource::External, Arc::clone(&at)).await.unwrap();
+    let completed =
+        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(pending))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(completed.validity(), validity());
+    let (name, nice) =
+        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, observed_rx).await.unwrap().unwrap();
+    assert!(name.starts_with("shukuzo-val-"), "unexpected validation thread name: {name}");
+    if let Some(parent) = parent_nice {
+        let expected = parent.saturating_add(10).min(19);
+        assert_eq!(nice, Some(expected));
+        assert_eq!(thread_nice(), Some(parent));
+    }
+    drop((completed, tx, at, queue));
     node.shutdown().await;
 }

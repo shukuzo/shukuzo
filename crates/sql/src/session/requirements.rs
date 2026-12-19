@@ -22,7 +22,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::{ExecutionPlan, SortOrderPushdownResult};
 
-// reason: in DataFusion 55.0, sort pushdown forwards output fetch below OFFSET and other
+// reason: in DataFusion 56.0, sort pushdown forwards output fetch below OFFSET and other
 // row-reducing operators. Its other requirement passes retain each operator's own row bound.
 #[derive(Debug)]
 pub(crate) struct EnsureRequirements;
@@ -42,12 +42,9 @@ impl PhysicalOptimizerRule for EnsureRequirements {
             plan.transform_up(|plan| Ok(Transformed::yes(datafusion::physical_optimizer::enforce_distribution::reorder_join_keys_to_inputs(plan)?)))
                 .data()?
         };
+        let statistics = datafusion::physical_plan::statistics::StatisticsContext::new();
         let distributed = DistributionContext::new_default(plan)
-            .transform_up(|context| {
-                datafusion::physical_optimizer::enforce_distribution::ensure_distribution(
-                    context, config,
-                )
-            })
+            .transform_up(|context| datafusion::physical_optimizer::enforce_distribution::ensure_distribution_with_stats(context, config, &statistics))
             .data()?;
         let mut key = None;
         let directed = distributed.plan.transform_down(|node| direct(node, &mut key)).data()?;
