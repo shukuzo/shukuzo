@@ -8,7 +8,6 @@ use std::io::{self, Error, ErrorKind, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::net::UnixStream;
 
-use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet};
 use rustix::event::{self, PollFd, PollFlags};
 use rustix::fs::{self, Dir, Mode, OFlags};
 use rustix::io::Errno;
@@ -52,7 +51,7 @@ fn extract_sp(uc: &libc::ucontext_t) -> Option<usize> {
         all(target_os = "linux", target_arch = "x86_64") => {
             let index = usize::try_from(libc::REG_RSP).ok()?;
             let reg = *uc.uc_mcontext.gregs.get(index)?;
-            usize::try_from(u64::from_ne_bytes(reg.to_ne_bytes())).ok()
+            usize::try_from(reg.cast_unsigned()).ok()
         }
         all(target_os = "linux", target_arch = "aarch64") => {
             usize::try_from(uc.uc_mcontext.sp).ok()
@@ -98,17 +97,9 @@ extern "C" fn stack_fault(signum: libc::c_int, info: *mut libc::siginfo_t, conte
         // SAFETY: `_exit` is async-signal-safe and exits without touching the main stack.
         unsafe { libc::_exit(EXIT_STACK) }
     }
-    let Ok(sig) = signal::Signal::try_from(signum) else {
-        // SAFETY: `_exit` is async-signal-safe; an unknown signal cannot be reset to default.
-        unsafe { libc::_exit(EXIT_SETUP) }
-    };
-    let default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
     // SAFETY: restoring `SIG_DFL` is async-signal-safe; returning re-executes the faulting
     // instruction so the kernel terminates the worker with the original signal.
-    if unsafe { signal::sigaction(sig, &default) }.is_err() {
-        // SAFETY: `_exit` avoids re-entering this handler if resetting `SIG_DFL` fails.
-        unsafe { libc::_exit(EXIT_SETUP) }
-    }
+    let _ = unsafe { libc::signal(signum, libc::SIG_DFL) };
 }
 
 fn arm_altstack(buffer: &mut [u8]) -> io::Result<()> {
@@ -124,15 +115,11 @@ fn arm_altstack(buffer: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_vendor = "apple")]
-fn install_bus_handler(action: SigAction) -> io::Result<()> {
-    // SAFETY: the Darwin kernel raises `SIGBUS` on stack guard-page faults.
-    let _ = unsafe { signal::sigaction(signal::Signal::SIGBUS, &action) }.map_err(Error::from)?;
-    Ok(())
-}
-
-#[cfg(not(target_vendor = "apple"))]
-fn install_bus_handler(_action: SigAction) -> io::Result<()> {
+fn install_signal(signum: libc::c_int, action: &libc::sigaction) -> io::Result<()> {
+    // SAFETY: `action` points to a valid `libc::sigaction` with an async-signal-safe handler.
+    if unsafe { libc::sigaction(signum, action, ptr::null_mut()) } != 0_i32 {
+        return Err(Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -141,15 +128,29 @@ fn install_stack_handler() -> io::Result<Box<[u8]>> {
     PAGE_BYTES.store(rustix::param::page_size(), Ordering::Relaxed);
     let mut buffer = vec![0_u8; ALT_STACK_BYTES].into_boxed_slice();
     arm_altstack(&mut buffer)?;
-    let action = SigAction::new(
-        SigHandler::SigAction(stack_fault),
-        SaFlags::SA_SIGINFO | SaFlags::SA_ONSTACK,
-        SigSet::empty(),
-    );
-    // SAFETY: `stack_fault` is async-signal-safe and runs on the installed alternate stack;
-    // installed before Wasmtime so Wasmtime chains non-Wasm faults to it.
-    let _ = unsafe { signal::sigaction(signal::Signal::SIGSEGV, &action) }.map_err(Error::from)?;
-    install_bus_handler(action)?;
+    #[expect(
+        clippy::disallowed_types,
+        reason = "libc::sigaction requires zeroed storage before sigemptyset initializes sa_mask"
+    )]
+    let mut raw_action = core::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: `libc::sigaction` is a C struct valid when zeroed before `sigemptyset`.
+    let action = unsafe { raw_action.assume_init_mut() };
+    let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut c_void) = stack_fault;
+    #[expect(
+        clippy::as_conversions,
+        reason = "libc::sigaction takes the SA_SIGINFO handler address via pointer::addr"
+    )]
+    let handler_ptr = handler as *const c_void;
+    action.sa_sigaction = handler_ptr.addr();
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+    // SAFETY: `action.sa_mask` is valid writable storage for `sigemptyset`.
+    if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0_i32 {
+        return Err(Error::last_os_error());
+    }
+    install_signal(libc::SIGSEGV, action)?;
+    if cfg!(target_vendor = "apple") {
+        install_signal(libc::SIGBUS, action)?;
+    }
     Ok(buffer)
 }
 
@@ -274,20 +275,24 @@ fn declare<T, E: core::fmt::Display>(
     load: fn(UnixStream) -> Result<T, E>,
     socket: UnixStream,
     grants: UnixStream,
-) -> io::Result<T> {
+) -> io::Result<(T, Box<[u8]>)> {
     cfg_select! {
         target_os = "linux" => {
             let query = inherited(QUERY)?;
             let stack = inherited(STACK)?;
             limit(Resource::Data, query, inherited(BUDGET)?)?;
             limit(Resource::Stack, stack, stack)?;
+            let altstack = install_stack_handler()?;
             probe(query)?;
             shukuzo_allocator::install(grants, query)?;
-            load(socket).map_err(|error| Error::other(format!("{error}")))
+            let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
+            Ok((declaration, altstack))
         }
         _ => {
             drop(grants);
-            load(socket).map_err(|error| Error::other(format!("{error}")))
+            let altstack = install_stack_handler()?;
+            let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
+            Ok((declaration, altstack))
         }
     }
 }
@@ -327,7 +332,10 @@ fn prepare_child(
 ) -> io::Result<bool> {
     redirect_output()?;
     isolate_child(parent)?;
-    arm_altstack(altstack)?;
+    // reason: the Linux kernel inherits `sigaltstack` across `fork`, while Darwin resets it to `SS_DISABLE`.
+    if cfg!(not(target_os = "linux")) {
+        arm_altstack(altstack)?;
+    }
     // SAFETY: reset SIGCHLD before closing the child's self-pipe descriptor.
     let _ = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // SAFETY: only the child closes its inherited copy of this descriptor.
@@ -452,8 +460,7 @@ pub fn run<T, E: core::fmt::Display>(
     else {
         return Err(Error::from(ErrorKind::InvalidData));
     };
-    let altstack = install_stack_handler()?;
-    let declaration = declare(load, declaration_socket, grants)?;
+    let (declaration, altstack) = declare(load, declaration_socket, grants)?;
     let (exits, write) = UnixStream::pair()?;
     let exits_write = write.as_raw_fd();
     let _ = low_level::pipe::register(libc::SIGCHLD, write)?;

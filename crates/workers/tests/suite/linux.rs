@@ -122,7 +122,7 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
     assert_settle_bounds(initial, 0);
     let after = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
     assert_eq!(after, initial, "unmap must lower soft RLIMIT_DATA back to initial");
-    let peak = shukuzo_allocator::peak_bytes();
+    let peak = shukuzo_allocator::peak_bytes().expect("Linux worker tracks mapped peak");
     assert!(peak >= 128 << 20, "mapped high-water must retain the 128 MiB peak: {peak}");
     assert!(
         peak > shukuzo_allocator::data_bytes().unwrap(),
@@ -445,17 +445,11 @@ pub(crate) fn recurse(depth: usize) {
 pub(crate) fn segfault() {
     let page = rustix::param::page_size();
     // SAFETY: maps an inaccessible anonymous page to trigger a non-stack SIGSEGV.
-    let mapped = unsafe {
-        rustix::mm::mmap_anonymous(
-            core::ptr::null_mut(),
-            page,
-            rustix::mm::ProtFlags::empty(),
-            rustix::mm::MapFlags::PRIVATE,
-        )
-    }
-    .unwrap();
+    let mapped =
+        unsafe { mm::mmap_anonymous(ptr::null_mut(), page, ProtFlags::empty(), MapFlags::PRIVATE) }
+            .unwrap();
     // SAFETY: intentional fault on the inaccessible page above to verify non-stack SIGSEGV.
-    let byte = unsafe { core::ptr::read_volatile(mapped.cast::<u8>()) };
+    let byte = unsafe { ptr::read_volatile(mapped.cast::<u8>()) };
     let _ = hint::black_box(byte);
 }
 
@@ -600,8 +594,9 @@ pub(crate) fn pre_fork_burst() {
             check_descriptors_and_threads(&idle).await;
             drop(pool);
         };
-        let (outcome, ()) = tokio::join!(supervisor.run(crate::declaration, &mut output), test);
-        outcome.unwrap();
+        let (outcome, ()) =
+            tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
+        let _ = outcome.unwrap();
     });
 }
 
@@ -646,8 +641,9 @@ pub(crate) fn check_walk_128g() {
             );
             drop(pool);
         };
-        let (outcome, ()) = tokio::join!(supervisor.run(crate::declaration, &mut output), test);
-        outcome.unwrap();
+        let (outcome, ()) =
+            tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
+        let _ = outcome.unwrap();
     });
 }
 
@@ -744,8 +740,9 @@ pub(crate) fn check_small_6g() {
             assert_eq!(measure_free_for(&pool, 1, &limits).await, baseline);
             drop(pool);
         };
-        let (outcome, ()) = tokio::join!(supervisor.run(crate::declaration, &mut output), test);
-        outcome.unwrap();
+        let (outcome, ()) =
+            tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
+        let _ = outcome.unwrap();
     });
 }
 
@@ -761,7 +758,7 @@ async fn reply(call: &Call) -> Option<u8> {
 }
 
 fn expected_free(limits: &Limits, image: usize) -> usize {
-    let max_workers = limits.cpus.get() * pool::PER_CORE;
+    let max_workers = pool::max_workers(limits.cpus).unwrap();
     let waiting = limits.pre_fork.min(max_workers - 1);
     let image_cost = pool::charge(image).unwrap();
     let page_tables = image_cost - image;
@@ -771,7 +768,7 @@ fn expected_free(limits: &Limits, image: usize) -> usize {
 }
 
 async fn measure_free_for(pool: &Pool<u8>, key: u8, limits: &Limits) -> usize {
-    let max_workers = limits.cpus.get() * pool::PER_CORE;
+    let max_workers = pool::max_workers(limits.cpus).unwrap();
     let expected_children = 1 + limits.pre_fork.min(max_workers - 1);
     let (call, _, parent) = crate::take(pool, key).await;
     for _ in 0..500 {

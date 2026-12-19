@@ -56,18 +56,24 @@ pub(crate) async fn run_task(
         .unwrap()
         .expect("test store has a finalized head");
     let (tx, mut rx) = mpsc::channel(4);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let _ = ready_tx.try_send(());
     let worker_handle = std::thread::spawn(move || {
         worker::serve(loaded, call_worker).unwrap();
     });
     let node_handle = std::thread::spawn(move || {
         let (Ok(()) | Err(_)) =
-            boundary::serve_call(call_node, |socket| socket, publication, &task, &tx);
+            boundary::serve_call(call_node, |socket| socket, publication, &task, &tx, &ready_rx);
     });
     let mut frames = Vec::new();
     let mut terminal = None;
     while let Some(item) = rx.recv().await {
         match item {
-            Delivered::FlightData { data, charge: _ } => frames.push(*data),
+            Delivered::FlightData { data, charge } => {
+                drop(charge);
+                let _ = ready_tx.try_send(());
+                frames.push(*data);
+            }
             Delivered::End(end) => {
                 terminal = Some(end);
                 break;
@@ -193,6 +199,7 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
                 query_memory: 1000,
             }),
         }),
+        Some(flight::STACK_BYTES),
         Some(&metrics),
     );
     assert_eq!(allocation.code(), Code::ResourceExhausted);
@@ -200,26 +207,41 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
         assert!(allocation.message().contains(figure), "{allocation}");
     }
 
+    let custom_stack = 2 << 20;
     let stack = flight::ending_status(
         Some(&Ending {
             status: std::process::ExitStatus::from_raw(shukuzo_workers::zygote::EXIT_STACK << 8),
             refusal: None,
         }),
+        Some(custom_stack),
         Some(&metrics),
     );
     assert_eq!(stack.code(), Code::InvalidArgument);
-    assert!(stack.message().contains(&flight::STACK_BYTES.to_string()), "{stack}");
+    assert!(stack.message().contains(&custom_stack.to_string()), "{stack}");
     assert!(stack.message().contains("deep nesting"), "{stack}");
     assert!(stack.message().contains("long chain of operators"), "{stack}");
     assert_eq!(metrics.stack_refusals.get(), 1);
 
+    let unbounded_stack = flight::ending_status(
+        Some(&Ending {
+            status: std::process::ExitStatus::from_raw(shukuzo_workers::zygote::EXIT_STACK << 8),
+            refusal: None,
+        }),
+        None,
+        Some(&metrics),
+    );
+    assert_eq!(unbounded_stack.code(), Code::InvalidArgument);
+    assert!(unbounded_stack.message().contains("thread stack limit"), "{unbounded_stack}");
+    assert_eq!(metrics.stack_refusals.get(), 2);
+
     let segv = flight::ending_status(
         Some(&Ending { status: std::process::ExitStatus::from_raw(11), refusal: None }),
+        Some(flight::STACK_BYTES),
         Some(&metrics),
     );
     assert_eq!(segv.code(), Code::Internal);
     assert!(segv.message().contains("signal"), "{segv}");
-    assert_eq!(metrics.stack_refusals.get(), 1);
+    assert_eq!(metrics.stack_refusals.get(), 2);
 }
 
 #[test]

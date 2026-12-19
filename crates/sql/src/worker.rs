@@ -91,9 +91,6 @@ impl From<sc_executor::error::WasmError> for WorkerError {
     }
 }
 
-type WorkerBuilder =
-    fn(Option<(&[u8; HASH_BYTES], FormFile)>) -> Result<Worker, sc_executor::error::WasmError>;
-
 /// Declaration state built once on the single-threaded zygote and inherited by every forked worker.
 pub struct Loaded {
     template: SessionStateBuilder,
@@ -118,7 +115,12 @@ pub fn load(socket: UnixStream) -> Result<Loaded, WorkerError> {
     load_with(socket, Worker::try_new)
 }
 
-fn load_with(socket: UnixStream, build_worker: WorkerBuilder) -> Result<Loaded, WorkerError> {
+fn load_with<
+    F: FnOnce(Option<(&[u8; HASH_BYTES], FormFile)>) -> Result<Worker, sc_executor::error::WasmError>,
+>(
+    socket: UnixStream,
+    build_worker: F,
+) -> Result<Loaded, WorkerError> {
     session::control::install_tracer();
     let DeclarationInit { ss58_format, client, head_form } = Client::connect_declaration(socket)?;
     let executor = match head_form {
@@ -147,14 +149,15 @@ fn load_with(socket: UnixStream, build_worker: WorkerBuilder) -> Result<Loaded, 
 }
 
 /// Serves one statement call inside a forked worker process and exits cleanly once finished.
-pub fn serve(mut loaded: Loaded, socket: UnixStream) -> Result<(), WorkerError> {
+pub fn serve(loaded: Loaded, socket: UnixStream) -> Result<(), WorkerError> {
     let (client, task) = match Client::connect_work(socket) {
         Ok(work) => work,
         Err(Failure::Closed) => return Ok(()),
         Err(error) => return Err(WorkerError::from(error)),
     };
     let client = Arc::new(client);
-    let outcome = session::control::contained(|| run_task(&mut loaded, &client, task));
+    let outcome = session::control::contained(|| run_task(&loaded, &client, task));
+    drop(loaded);
     let terminal = match outcome {
         Ok(Ok(terminal)) => terminal,
         Ok(Err(status)) => Terminal::Refusal {
@@ -179,7 +182,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, Status> {
         .map_err(|error| Status::internal(format!("{error}")))
 }
 
-fn select_declared(loaded: &mut Loaded, client: &Arc<Client>) -> Result<Arc<Declared>, Status> {
+fn select_declared(loaded: &Loaded, client: &Arc<Client>) -> Result<Arc<Declared>, Status> {
     if let Some(existing) = &loaded.declared
         && existing.key == client.open().declaration_key
     {
@@ -188,10 +191,8 @@ fn select_declared(loaded: &mut Loaded, client: &Arc<Client>) -> Result<Arc<Decl
         existing.source.bind(Arc::clone(client));
         return Ok(Arc::clone(existing));
     }
-    loaded.declared = None;
     let fresh = Arc::new(Declared::load(client).map_err(|error| sql_error(&error))?);
     fresh.source.bind(Arc::clone(client));
-    loaded.declared = Some(Arc::clone(&fresh));
     Ok(fresh)
 }
 
@@ -252,6 +253,16 @@ fn run_describe(
     Ok(Terminal::Schema(schema))
 }
 
+fn send_flight_data(client: &Client, data: &FlightData) -> Result<(), Status> {
+    if data.encoded_len() > flight::MAX_RESULT_BYTES {
+        return Err(Status::resource_exhausted(format!(
+            "Flight result message exceeds {} bytes.",
+            flight::MAX_RESULT_BYTES
+        )));
+    }
+    client.send_flight_data(data).map_err(|error| sql_error(&error.into_error()))
+}
+
 fn run_execute(
     loaded: &Loaded,
     declared: Arc<Declared>,
@@ -276,7 +287,7 @@ fn run_execute(
             // Bound: emits each Flight IPC message from the finite statement stream.
             while let Some(item) = rt.block_on(encoded.next()) {
                 let data = item?;
-                client.send_flight_data(&data).map_err(|error| sql_error(&error.into_error()))?;
+                send_flight_data(client, &data)?;
             }
             let Cost { blocks, bytes, peak } = Cost::measured(&control);
             Ok(Terminal::Cost { blocks, bytes, peak })
@@ -297,25 +308,21 @@ fn run_execute(
             // Bound: emits the schema and single batch of one discovery answer.
             while let Some(item) = rt.block_on(encoded.next()) {
                 let data = item?;
-                client.send_flight_data(&data).map_err(|error| sql_error(&error.into_error()))?;
+                send_flight_data(client, &data)?;
             }
             Ok(Terminal::Done)
         }
     }
 }
 
-fn run_task(loaded: &mut Loaded, client: &Arc<Client>, task: Task) -> Result<Terminal, Status> {
+fn run_task(loaded: &Loaded, client: &Arc<Client>, task: Task) -> Result<Terminal, Status> {
     let declared = select_declared(loaded, client)?;
     let rt = runtime()?;
-    let result = match task {
+    match task {
         Task::Prepare { sql } => run_prepare(loaded, declared, client, &rt, &sql),
         Task::Describe { query } => run_describe(loaded, declared, client, &rt, query),
         Task::Execute { query } => run_execute(loaded, declared, client, &rt, query),
-    };
-    if let Some(cached) = &loaded.declared {
-        cached.source.clear();
     }
-    result
 }
 
 fn sql_error(error: &DataFusionError) -> Status {

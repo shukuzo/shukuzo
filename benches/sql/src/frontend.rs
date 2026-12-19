@@ -40,7 +40,6 @@ pub(crate) fn run() {
     config.options_mut().optimizer.repartition_aggregations = false;
     config.options_mut().optimizer.repartition_windows = false;
     config.options_mut().optimizer.repartition_sorts = false;
-    config.options_mut().execution.sort_in_place_threshold_bytes = usize::MAX;
     let environment = RuntimeEnvBuilder::new()
         .with_memory_pool(memory::pool())
         .with_disk_manager_builder(

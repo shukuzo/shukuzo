@@ -118,8 +118,6 @@ pub(crate) fn template(
     // reason: one pass suffices because materialize has already pushed filters into joins and
     // scans for every statement before the main pass runs.
     config.options_mut().optimizer.max_passes = 1;
-    // reason: in-place sorting keeps the complete sort kernel within the statement's execution slot.
-    config.options_mut().execution.sort_in_place_threshold_bytes = usize::MAX;
     // reason: a sort above a union sorts once after the gather, not once per input.
     config.options_mut().optimizer.repartition_sorts = false;
     config.options_mut().optimizer.hash_join_inlist_pushdown_max_distinct_values =

@@ -225,20 +225,20 @@ fn record_peak(bytes: usize) {
     let _ = PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
 }
 
-/// Mapped writable data high-water mark of this worker in bytes, or `0` outside a bounded worker.
+/// Mapped writable data high-water mark of this worker in bytes, or `None` outside a bounded worker.
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn peak_bytes() -> usize {
-    let current = data_bytes().unwrap_or(0);
+pub fn peak_bytes() -> Option<usize> {
+    let current = data_bytes()?;
     // reason: single-threaded process reads and updates its high-water writable data bytes.
-    PEAK_BYTES.fetch_max(current, Ordering::Relaxed).max(current)
+    Some(PEAK_BYTES.fetch_max(current, Ordering::Relaxed).max(current))
 }
 
-/// Mapped writable data high-water mark in bytes (`0` where query memory is unbounded).
+/// Mapped writable data high-water mark in bytes (`None` where query memory is unbounded).
 #[cfg(not(target_os = "linux"))]
 #[must_use]
-pub const fn peak_bytes() -> usize {
-    0
+pub const fn peak_bytes() -> Option<usize> {
+    None
 }
 
 #[cfg(target_os = "linux")]

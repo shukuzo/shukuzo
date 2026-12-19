@@ -58,7 +58,7 @@ shukuzo-store = { path = "../store", features = ["testing"] }
 sc-consensus-grandpa = { workspace = true }
 redb.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util", "time"] }
 scale-info = { workspace = true, features = ["derive"] }
 frame-metadata = { workspace = true, features = ["legacy"] }
 sp-runtime = { workspace = true, features = ["serde"] }

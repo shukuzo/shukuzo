@@ -260,7 +260,7 @@ fn reopen_with_cache(
     crate::boundary::tests::drain();
     let chain = Request::try_new(
         document,
-        &runtime::executor(),
+        &runtime::isolated_executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
         None,
     )
@@ -568,10 +568,14 @@ fn from_bootstrap<const N: usize>(
     let mut document = spec::document("generated", states[0].clone(), &hard_forks);
     document["properties"] = json!(format.map(|format| json!({"ss58Format": format})));
     let document = serde_json::to_vec(&document).unwrap();
-    let chain =
-        Request::try_new(&document, &runtime::executor(), core::num::NonZeroU32::new(32), None)
-            .unwrap()
-            .0;
+    let chain = Request::try_new(
+        &document,
+        &runtime::isolated_executor(),
+        core::num::NonZeroU32::new(32),
+        None,
+    )
+    .unwrap()
+    .0;
     let directory = shukuzo_test_utils::directory::scratch();
     let store = shukuzo_store::testing::open(
         directory.path(),
@@ -658,7 +662,7 @@ pub(crate) fn peer<F: FnOnce(&shukuzo_store::chain::extension::Extension) -> Pru
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = Request::try_new(
         &serde_json::to_vec(&forked).unwrap(),
-        &runtime::executor(),
+        &runtime::isolated_executor(),
         core::num::NonZeroU32::new(32),
         None,
     )

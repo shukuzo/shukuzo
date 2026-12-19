@@ -97,10 +97,6 @@ impl CatalogSource {
     pub(crate) fn bind(&self, client: Arc<Client>) {
         *self.client.lock() = Some(client);
     }
-
-    pub(crate) fn clear(&self) {
-        let _ = self.client.lock().take();
-    }
 }
 
 /// A pallet's declared relations: their fields, for declarations and planning alike.

@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
@@ -8,14 +9,15 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
-use arrow_flight::flight_service_server::FlightService as _;
+use arrow_flight::flight_service_client::FlightServiceClient;
+use arrow_flight::flight_service_server::{FlightService as _, FlightServiceServer};
 use arrow_flight::sql::{
     ActionCreatePreparedStatementRequest, Command, CommandPreparedStatementQuery,
-    CommandStatementQuery, ProstMessageExt as _,
+    CommandStatementQuery, DoPutPreparedStatementResult, ProstMessageExt as _,
 };
 use arrow_flight::{Action, FlightData, FlightDescriptor};
 use datafusion::common::ScalarValue;
-use futures::{StreamExt as _, TryStreamExt as _, stream};
+use futures::{StreamExt as _, TryStreamExt as _};
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
 use shukuzo_core::block::Header;
@@ -25,8 +27,10 @@ use shukuzo_sql::flight::{self, DeclarationKey, Metrics, Server};
 use shukuzo_store::Store;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::spec;
-use shukuzo_workers::pool::{Limits, Supervisor};
+use shukuzo_workers::pool::{self, Limits, Started, Supervisor};
 use substrate_prometheus_endpoint::Registry;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tonic::{Code, Request, Status};
 
 #[global_allocator]
@@ -95,7 +99,7 @@ fn chain(
 ) -> shukuzo_store::chain::Request {
     shukuzo_store::chain::Request::try_new(
         &spec::small(hard_forks),
-        &shukuzo_test_support::runtime::executor(),
+        &shukuzo_test_support::runtime::isolated_executor(),
         core::num::NonZeroU32::new(32),
         None,
     )
@@ -152,13 +156,14 @@ fn bootstrap(store: &Store, head: &shukuzo_store::finality::Finalized) {
 
 struct RunningServer {
     server: Server,
+    started: Started,
     registry: Registry,
     journal: Capture,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl RunningServer {
-    async fn start(store: Arc<Store>, query_memory: usize) -> Self {
+    async fn start(store: Arc<Store>, query_memory: usize, stack_bytes: usize) -> Self {
         let registry = Registry::new();
         let metrics = Metrics::register(&registry).unwrap();
         let cpus = core::num::NonZeroUsize::new(2).unwrap();
@@ -167,24 +172,24 @@ impl RunningServer {
         let limits = Limits {
             query_memory,
             query_bytes: flight::QUERY_BYTES,
-            stack_bytes: flight::STACK_BYTES,
+            stack_bytes,
             call_bytes: shukuzo_sql::boundary::CALL_BYTES,
             cpus,
             pre_fork: 2,
         };
-        let key: DeclarationKey = flight::declaration_key(&store);
+        let key: DeclarationKey = flight::declaration_key(&store).unwrap();
         let (pool, supervisor): (_, Supervisor<DeclarationKey>) =
-            shukuzo_workers::pool::channel(&limits, key).unwrap();
+            pool::channel(&limits, key).unwrap();
         let loader =
             flight::DeclarationLoader::new(Arc::clone(&store), reads.clone(), blocking.clone());
-        let (_started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
+        let (started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
         let journal = Capture::default();
         let mut sink = journal.clone();
         let task = tokio::spawn(async move {
-            let _ = running.run(|key| loader.load(key), &mut sink).await;
+            let _ = running.run(|key| loader.load(key), |_| {}, &mut sink).await;
         });
         let server = Server::new(store, pool, reads, blocking, Some(metrics));
-        Self { server, registry, journal, task }
+        Self { server, started, registry, journal, task }
     }
 
     async fn shutdown(self) {
@@ -239,7 +244,7 @@ async fn flight_service_end_to_end() {
     let mut authorities = store.authority_set();
     let head_100 = authorities.advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head_100);
-    let running = RunningServer::start(Arc::clone(&store), 2 << 30).await;
+    let running = RunningServer::start(Arc::clone(&store), 2 << 30, flight::STACK_BYTES).await;
 
     // Basic query + cost trailer + peak measurement.
     let (batches, cost) =
@@ -250,18 +255,51 @@ async fn flight_service_end_to_end() {
         ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
         ScalarValue::UInt32(Some(100))
     );
-    assert!(cost.contains("bytes held"), "{cost}");
     if cfg!(target_os = "linux") {
+        assert!(cost.contains("bytes held"), "{cost}");
         assert!(!cost.ends_with(", 0 bytes held"), "expected non-zero allocator peak: {cost}");
+    } else {
+        assert!(cost.ends_with(", memory unmeasured"), "expected unmeasured off Linux: {cost}");
     }
 
-    // Prepared statement + nested (List) parameter binding over DoPut.
+    // Prepared statement + scalar and nested (List) parameter binding over real DoPut gRPC.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let grpc_server = running.server.clone();
+    let incoming =
+        futures::stream::unfold(listener, async |listener| match listener.accept().await {
+            Ok((stream, _)) => Some((Ok::<_, io::Error>(stream), listener)),
+            Err(error) => Some((Err(error), listener)),
+        });
+    let serving = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(
+                FlightServiceServer::new(grpc_server)
+                    .max_decoding_message_size(flight::MAX_MESSAGE_BYTES)
+                    .max_encoding_message_size(flight::MAX_RESULT_BYTES),
+            )
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client =
+        FlightServiceClient::new(channel).max_decoding_message_size(flight::MAX_RESULT_BYTES);
     let create = ActionCreatePreparedStatementRequest {
-        query: String::from("SELECT $1 + 1 AS n"),
+        query: String::from(
+            "SELECT $1 + 1 AS n, array_element($2, 2) AS second, \
+             $2 = make_array(CAST(10 AS INT), CAST(20 AS INT), CAST(30 AS INT)) AS matched",
+        ),
         transaction_id: None,
     };
-    let mut replies = running
-        .server
+    let mut replies = client
         .do_action(Request::new(Action::new(
             "CreatePreparedStatement",
             create.as_any().encode_to_vec(),
@@ -298,29 +336,81 @@ async fn flight_service_end_to_end() {
         .with_options(IpcWriteOptions::default())
         .with_schema(params.schema())
         .with_dictionary_handling(DictionaryHandling::Resend)
-        .build(stream::iter([Ok(params)]))
+        .build(futures::stream::iter([Ok(params)]))
         .try_collect()
         .await
         .unwrap();
     frames[0].flight_descriptor = Some(FlightDescriptor::new_cmd(
         CommandPreparedStatementQuery {
-            prepared_statement_handle: prepared.prepared_statement_handle.clone(),
+            prepared_statement_handle: prepared.prepared_statement_handle,
         }
         .as_any()
         .encode_to_vec(),
     ));
-    let info = running
-        .server
+    let mut put_replies =
+        client.do_put(Request::new(futures::stream::iter(frames))).await.unwrap().into_inner();
+    let put_result = put_replies.try_next().await.unwrap().unwrap();
+    let bound = DoPutPreparedStatementResult::decode(put_result.app_metadata).unwrap();
+    let bound_handle = bound.prepared_statement_handle.unwrap();
+    let bound_info = client
         .get_flight_info(Request::new(FlightDescriptor::new_cmd(
-            CommandPreparedStatementQuery {
-                prepared_statement_handle: prepared.prepared_statement_handle,
-            }
-            .as_any()
-            .encode_to_vec(),
+            CommandPreparedStatementQuery { prepared_statement_handle: bound_handle }
+                .as_any()
+                .encode_to_vec(),
         )))
-        .await;
-    assert!(info.is_ok() || info.unwrap_err().code() == Code::InvalidArgument);
-    let _ = frames;
+        .await
+        .unwrap()
+        .into_inner();
+    let bound_ticket = bound_info.endpoint[0].ticket.clone().unwrap();
+    let bound_stream = client.do_get(Request::new(bound_ticket)).await.unwrap().into_inner();
+    let mut bound_dec = FlightDataDecoder::new(bound_stream.map_err(Into::into));
+    let mut bound_batches = Vec::new();
+    while let Some(message) = bound_dec.try_next().await.unwrap() {
+        if let DecodedPayload::RecordBatch(batch) = message.payload {
+            bound_batches.push(batch);
+        }
+    }
+    assert_eq!(bound_batches.len(), 1);
+    assert_eq!(
+        ScalarValue::try_from_array(bound_batches[0].column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(43))
+    );
+    assert_eq!(
+        ScalarValue::try_from_array(bound_batches[0].column(1), 0).unwrap(),
+        ScalarValue::Int32(Some(20))
+    );
+    assert_eq!(
+        ScalarValue::try_from_array(bound_batches[0].column(2), 0).unwrap(),
+        ScalarValue::Boolean(Some(true))
+    );
+
+    // Back-to-back near-limit result messages (~7.5 MiB each, just below 8 MiB MAX_RESULT_BYTES)
+    // must stream cleanly end-to-end over loopback gRPC.
+    let near_limit_bytes = flight::MAX_RESULT_BYTES - (512 << 10);
+    let wide_sql =
+        format!("SELECT repeat('a', {near_limit_bytes}) AS wide FROM generate_series(1, 2)");
+    let wide_info = client.get_flight_info(sql_descriptor(&wide_sql)).await.unwrap().into_inner();
+    let wide_ticket = wide_info.endpoint[0].ticket.clone().unwrap();
+    let wide_stream = client.do_get(Request::new(wide_ticket)).await.unwrap().into_inner();
+    let mut wide_dec = FlightDataDecoder::new(wide_stream.map_err(Into::into));
+    let mut wide_rows = 0_usize;
+    while let Some(message) = wide_dec.try_next().await.unwrap() {
+        if let DecodedPayload::RecordBatch(batch) = message.payload {
+            for row in 0..batch.num_rows() {
+                let ScalarValue::Utf8(Some(text)) =
+                    ScalarValue::try_from_array(batch.column(0), row).unwrap()
+                else {
+                    panic!("expected Utf8 wide row");
+                };
+                assert_eq!(text.len(), near_limit_bytes);
+                wide_rows += 1;
+            }
+        }
+    }
+    assert_eq!(wide_rows, 2);
+
+    let _ = shutdown_tx.send(());
+    serving.await.unwrap();
 
     // Head pinning: advance to 101, pinned ticket for 100 still returns 100.
     let info_100 = running
@@ -355,25 +445,53 @@ async fn flight_service_end_to_end() {
         ScalarValue::UInt32(Some(101))
     );
 
-    // Unpolled DoGet stream acquires no worker and dropping active DoGet kills worker cleanly.
-    let info = running
-        .server
-        .get_flight_info(sql_descriptor("SELECT * FROM generate_series(1, 100000)"))
-        .await
-        .unwrap()
-        .into_inner();
-    let ticket = info.endpoint[0].ticket.clone().unwrap();
-    let unread = running.server.do_get(Request::new(ticket.clone())).await.unwrap().into_inner();
-    drop(unread);
-    let mut partial = running.server.do_get(Request::new(ticket)).await.unwrap().into_inner();
-    let _ = partial.next().await.unwrap().unwrap();
-    drop(partial);
-
-    // Verify follow-up query still succeeds and no abnormal exits were logged.
-    let (ok_batches, _) = run_sql(&running.server, "SELECT 1 AS ok").await.unwrap();
-    assert_eq!(ok_batches[0].num_rows(), 1);
+    // Cancellation: an unpolled DoGet acquires no worker, and dropping an active DoGet running a
+    // non-terminating statement kills the worker and frees the sole slot within a tight bound.
+    let image = running.started.image;
     assert!(running.journal.text().is_empty(), "unexpected journal: {}", running.journal.text());
     running.shutdown().await;
+
+    let one_slot_budget = if cfg!(target_os = "linux") {
+        let probe_limits = Limits {
+            query_memory: 0,
+            query_bytes: flight::QUERY_BYTES,
+            stack_bytes: flight::STACK_BYTES,
+            call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+            cpus: core::num::NonZeroUsize::new(2).unwrap(),
+            pre_fork: 2,
+        };
+        pool::minimum_budget(&probe_limits, image).unwrap() + (8 << 20)
+    } else {
+        2 << 30
+    };
+    let single =
+        RunningServer::start(Arc::clone(&store), one_slot_budget, flight::STACK_BYTES).await;
+    let endless = "SELECT a.value, b.value FROM generate_series(1, 1000000) AS a(value) \
+                   CROSS JOIN generate_series(1, 1000000) AS b(value)";
+    let info = single.server.get_flight_info(sql_descriptor(endless)).await.unwrap().into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let unread = single.server.do_get(Request::new(ticket.clone())).await.unwrap().into_inner();
+    drop(unread);
+    let mut active = single.server.do_get(Request::new(ticket)).await.unwrap().into_inner();
+    let _first = active.next().await.unwrap().unwrap();
+    if cfg!(target_os = "linux") {
+        // With only one worker slot in the budget, a second query must wait while `active` holds it.
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(200),
+            run_sql(&single.server, "SELECT 1 AS ok"),
+        )
+        .await;
+        assert!(blocked.is_err(), "expected second query to wait while sole slot is occupied");
+    }
+    drop(active);
+    let (ok_batches, _) =
+        tokio::time::timeout(Duration::from_secs(5), run_sql(&single.server, "SELECT 1 AS ok"))
+            .await
+            .expect("dropping DoGet must kill worker and free slot promptly")
+            .unwrap();
+    assert_eq!(ok_batches[0].num_rows(), 1);
+    assert!(single.journal.text().is_empty(), "unexpected journal: {}", single.journal.text());
+    single.shutdown().await;
 }
 
 async fn read_only_wording_and_decimal_division() {
@@ -381,7 +499,7 @@ async fn read_only_wording_and_decimal_division() {
     let (store, [first, _]) = make_store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
-    let running = RunningServer::start(Arc::clone(&store), 2 << 30).await;
+    let running = RunningServer::start(Arc::clone(&store), 2 << 30, flight::STACK_BYTES).await;
 
     for (sql, expected) in [
         ("COPY (SELECT 1) TO '/x' STORED AS CSV", "DML not supported: COPY"),
@@ -428,7 +546,9 @@ async fn stack_positive_controls() {
     let (store, [first, _]) = make_store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
-    let running = RunningServer::start(Arc::clone(&store), 2 << 30).await;
+    let stack_bytes = if cfg!(target_os = "linux") { 2 << 20 } else { flight::STACK_BYTES };
+    let running = RunningServer::start(Arc::clone(&store), 2 << 30, stack_bytes).await;
+    let expected_stack_bytes = running.started.stack_bytes;
 
     let parser_ctrl = format!("{}SELECT 1", "EXPLAIN ".repeat(20_000));
     let planner_ctrl = format!("SELECT st{} FROM (SELECT NULL AS st)", "['x']".repeat(5_000));
@@ -455,7 +575,14 @@ async fn stack_positive_controls() {
         // Test via get_flight_info / do_get (whichever phase blows the stack).
         let error = run_sql(&running.server, &sql).await.unwrap_err();
         assert_eq!(error.code(), Code::InvalidArgument, "{name}: {error}");
-        assert!(error.message().contains(&flight::STACK_BYTES.to_string()), "{name}: {error}");
+        match expected_stack_bytes {
+            Some(limit) => {
+                assert!(error.message().contains(&limit.to_string()), "{name}: {error}");
+            }
+            None => {
+                assert!(error.message().contains("thread stack limit"), "{name}: {error}");
+            }
+        }
         assert!(error.message().contains("deep nesting"), "{name}: {error}");
         assert!(error.message().contains("long chain of operators"), "{name}: {error}");
         expected_count += 1;
@@ -474,7 +601,7 @@ async fn result_message_above_max_result_bytes_refused() {
     let (store, [first, _]) = make_store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
-    let running = RunningServer::start(Arc::clone(&store), 2 << 30).await;
+    let running = RunningServer::start(Arc::clone(&store), 2 << 30, flight::STACK_BYTES).await;
 
     let sql = format!("SELECT repeat('a', {}) AS huge", flight::MAX_RESULT_BYTES + (1 << 20));
     let error = run_sql(&running.server, &sql).await.unwrap_err();
@@ -488,9 +615,9 @@ async fn allocation_refusal_carries_four_exact_figures() {
     let (store, [first, _]) = make_store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
-    // Tight budget (~512 MiB) so a large allocation triggers EXIT_ALLOCATION (75).
-    let budget = 512 << 20;
-    let running = RunningServer::start(Arc::clone(&store), budget).await;
+    // Tight budget (~768 MiB) so a large allocation triggers EXIT_ALLOCATION (75).
+    let budget = 768 << 20;
+    let running = RunningServer::start(Arc::clone(&store), budget, flight::STACK_BYTES).await;
 
     let sql = "SELECT repeat('x', 268435456) FROM generate_series(1, 4)";
     let error = run_sql(&running.server, sql).await.unwrap_err();

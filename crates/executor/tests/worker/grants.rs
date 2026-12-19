@@ -100,7 +100,7 @@ fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
             writeln!(socket, "{error}")?;
         }
         [b'i'] => {
-            let error = worker.call(worker.head().1, &mut ext, "run", &[]).unwrap_err();
+            let error = worker.call(worker.head().unwrap().1, &mut ext, "run", &[]).unwrap_err();
             writeln!(socket, "{error}")?;
         }
         [b'g'] => {
@@ -214,8 +214,9 @@ fn check(path: &Path, head: &[u8; 32], other: &[u8; 32], budget: usize, commands
     };
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let mut output = Vec::new();
+        let (_started, running) = supervisor.start(declare).await.unwrap();
         let (result, ()) =
-            tokio::join!(supervisor.run(declare, &mut output), exercise(pool, commands));
+            tokio::join!(running.run(declare, |_| {}, &mut output), exercise(pool, commands));
         result.unwrap();
     });
 }

@@ -83,8 +83,8 @@ pub enum Terminal {
         blocks: u64,
         /// Bytes fetched from storage.
         bytes: u64,
-        /// Peak mapped worker memory in bytes.
-        peak: u64,
+        /// Peak mapped worker memory in bytes, or `None` when unmeasured on this platform.
+        peak: Option<u64>,
     },
     /// Discovery execution completed with no SQL cost trailer.
     Done,

@@ -21,7 +21,8 @@ use futures::{Stream, TryStreamExt as _, stream};
 use prost::Message as _;
 use prost::bytes::{Buf as _, Bytes};
 use shukuzo_core::block::Block;
-use shukuzo_store::Store;
+use shukuzo_core::memory::Charge;
+use shukuzo_store::{Store, StoreError};
 use shukuzo_workers::pool::{self, Ending, Pool};
 use sp_core::H256;
 use sp_runtime::generic::BlockId;
@@ -41,20 +42,20 @@ pub(crate) mod tests;
 /// Initial writable memory floor per admitted worker statement.
 pub const QUERY_BYTES: usize = 64 << 20;
 /// Main stack limit per worker process, calibrated on x86-64 production builds.
-pub const STACK_BYTES: usize = 8 << 20;
+pub const STACK_BYTES: usize = 32 << 20;
 /// Largest Flight request message, ticket, or prepared statement handle.
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 /// Largest single Flight result message forwarded from a worker.
-pub const MAX_RESULT_BYTES: usize = 16 << 20;
+pub const MAX_RESULT_BYTES: usize = 8 << 20;
 
 /// Key identifying the store's latest finalized declaration set for zygote reuse.
 pub type DeclarationKey = Option<(u64, [Option<u32>; 2])>;
 
 /// Computes the current finalized declaration key for `store`.
-pub fn declaration_key(store: &Arc<Store>) -> DeclarationKey {
+pub fn declaration_key(store: &Arc<Store>) -> Result<DeclarationKey, StoreError> {
     let view = store.read_view();
-    let (number, _) = view.head()?;
-    view.declaration_key(number).ok()
+    let Some((number, _)) = view.head() else { return Ok(None) };
+    view.declaration_key(number).map(Some)
 }
 
 /// Serves zygote declaration sockets for a [`Store`] on the node's blocking read pool.
@@ -240,12 +241,23 @@ impl Inner {
         let publication = self.capture(at, &call.request).await?;
         let head = publication.head_hash();
         let (tx, mut rx) = mpsc::channel(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        // reason: a freshly created channel of capacity 1 always accepts its seed token so any
+        // unexpected FlightData frame surfaces immediately instead of blocking.
+        ready_tx.try_send(()).unwrap_or(());
         let socket = Arc::clone(&call.request);
         drop(self.blocking.spawn_blocking(move || {
-            let (Ok(()) | Err(_)) =
-                boundary::serve_call(socket, pool::Request::socket, publication, &task, &tx);
+            let (Ok(()) | Err(_)) = boundary::serve_call(
+                socket,
+                pool::Request::socket,
+                publication,
+                &task,
+                &tx,
+                &ready_rx,
+            );
         }));
         let received = rx.recv().await;
+        drop(ready_tx);
         match received {
             Some(Delivered::End(Terminal::Refusal { code, message })) => {
                 Err(Status::new(Code::from_i32(code), message))
@@ -256,14 +268,18 @@ impl Inner {
             }
             None => {
                 let ending = call.status.await.ok();
-                Err(ending_status(ending.as_ref(), self.metrics.as_ref()))
+                Err(ending_status(ending.as_ref(), self.pool.stack_bytes(), self.metrics.as_ref()))
             }
         }
     }
 }
 
 /// Maps a worker's kernel wait status and node ledger to the exact Flight gRPC status.
-fn ending_status(ending: Option<&Ending>, metrics: Option<&Metrics>) -> Status {
+fn ending_status(
+    ending: Option<&Ending>,
+    stack_bytes: Option<usize>,
+    metrics: Option<&Metrics>,
+) -> Status {
     let Some(Ending { status, refusal }) = ending else {
         return Status::internal("query worker terminated without exit status");
     };
@@ -282,10 +298,16 @@ fn ending_status(ending: Option<&Ending>, metrics: Option<&Metrics>) -> Status {
         if let Some(metrics) = metrics {
             metrics.stack_refusals.inc();
         }
-        return Status::invalid_argument(format!(
-            "statement exceeded the {STACK_BYTES}-byte stack limit \
-             (caused by deep nesting or a long chain of operators)"
-        ));
+        return match stack_bytes {
+            Some(limit) => Status::invalid_argument(format!(
+                "statement exceeded the {limit}-byte stack limit \
+                 (caused by deep nesting or a long chain of operators)"
+            )),
+            None => Status::invalid_argument(
+                "statement exceeded the thread stack limit \
+                 (caused by deep nesting or a long chain of operators)",
+            ),
+        };
     }
     Status::internal(format!("query worker exited abnormally ({status})"))
 }
@@ -428,11 +450,57 @@ fn binding(mut schema: FlightData, mut row: FlightData) -> Bytes {
 
 struct ActiveStream {
     rx: mpsc::Receiver<Delivered>,
+    ready: std::sync::mpsc::SyncSender<()>,
+    held: Option<Charge>,
     status: Option<tokio::sync::oneshot::Receiver<Ending>>,
     inner: Arc<Inner>,
     #[expect(dead_code, reason = "timers record duration when the active stream drops")]
     timers: (Option<HistogramTimer>, Option<HistogramTimer>),
     done: bool,
+}
+
+impl ActiveStream {
+    async fn next_item(mut self) -> Option<(Result<FlightData, Status>, Self)> {
+        if self.held.take().is_some() {
+            // reason: a closed receiver means the blocking reader already stopped.
+            self.ready.try_send(()).unwrap_or(());
+        }
+        if self.done {
+            return None;
+        }
+        match self.rx.recv().await {
+            Some(Delivered::FlightData { data, charge }) => {
+                self.held = Some(charge);
+                Some((Ok(*data), self))
+            }
+            Some(Delivered::End(Terminal::Cost { blocks, bytes, peak })) => {
+                self.done = true;
+                Some((Err(trailers(&Cost { blocks, bytes, peak })), self))
+            }
+            Some(Delivered::End(Terminal::Done)) => None,
+            Some(Delivered::End(Terminal::Refusal { code, message })) => {
+                self.done = true;
+                Some((Err(Status::new(Code::from_i32(code), message)), self))
+            }
+            Some(Delivered::End(_)) => {
+                self.done = true;
+                Some((Err(Status::internal("unexpected terminal frame on DoGet")), self))
+            }
+            None => {
+                self.done = true;
+                let ending = match self.status.take() {
+                    Some(receiver) => receiver.await.ok(),
+                    None => None,
+                };
+                let status = ending_status(
+                    ending.as_ref(),
+                    self.inner.pool.stack_bytes(),
+                    self.inner.metrics.as_ref(),
+                );
+                Some((Err(status), self))
+            }
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -505,50 +573,32 @@ impl FlightService for Server {
                 return Err(Status::unavailable("query worker pool is closed"));
             };
             let publication = inner.capture(at.as_ref(), &call.request).await?;
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(2);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+            // reason: a freshly created channel of capacity 1 always accepts its seed token.
+            ready_tx.try_send(()).unwrap_or(());
             let socket = Arc::clone(&call.request);
             let task = Task::Execute { query };
             drop(inner.blocking.spawn_blocking(move || {
-                let (Ok(()) | Err(_)) =
-                    boundary::serve_call(socket, pool::Request::socket, publication, &task, &tx);
+                let (Ok(()) | Err(_)) = boundary::serve_call(
+                    socket,
+                    pool::Request::socket,
+                    publication,
+                    &task,
+                    &tx,
+                    &ready_rx,
+                );
             }));
             let active = ActiveStream {
                 rx,
+                ready: ready_tx,
+                held: None,
                 status: Some(call.status),
                 inner,
                 timers: (call_timer, statement_timer),
                 done: false,
             };
-            Ok::<_, Status>(stream::unfold(active, async |mut state| {
-                if state.done {
-                    return None;
-                }
-                match state.rx.recv().await {
-                    Some(Delivered::FlightData { data, charge: _ }) => Some((Ok(*data), state)),
-                    Some(Delivered::End(Terminal::Cost { blocks, bytes, peak })) => {
-                        state.done = true;
-                        Some((Err(trailers(&Cost { blocks, bytes, peak })), state))
-                    }
-                    Some(Delivered::End(Terminal::Done)) => None,
-                    Some(Delivered::End(Terminal::Refusal { code, message })) => {
-                        state.done = true;
-                        Some((Err(Status::new(Code::from_i32(code), message)), state))
-                    }
-                    Some(Delivered::End(_)) => {
-                        state.done = true;
-                        Some((Err(Status::internal("unexpected terminal frame on DoGet")), state))
-                    }
-                    None => {
-                        state.done = true;
-                        let ending = match state.status.take() {
-                            Some(receiver) => receiver.await.ok(),
-                            None => None,
-                        };
-                        let status = ending_status(ending.as_ref(), state.inner.metrics.as_ref());
-                        Some((Err(status), state))
-                    }
-                }
-            }))
+            Ok::<_, Status>(stream::unfold(active, ActiveStream::next_item))
         })
         .try_flatten();
         Ok(Response::new(Box::pin(stream)))
@@ -710,12 +760,12 @@ const COST: &str = "shukuzo-cost";
 fn trailers(cost: &Cost) -> Status {
     let Cost { blocks, bytes, peak } = cost;
     let json = serde_json::to_vec(&(blocks, bytes, peak))
-        .expect("three unsigned integers are JSON values");
+        .expect("unsigned integers and null are JSON values");
     let mut status = Status::ok("");
     let _ = status.metadata_mut().insert(
         COST,
         MetadataValue::try_from(Bytes::from(json))
-            .expect("a JSON array of unsigned integers is printable ASCII"),
+            .expect("a JSON array of unsigned integers or null is printable ASCII"),
     );
     status
 }

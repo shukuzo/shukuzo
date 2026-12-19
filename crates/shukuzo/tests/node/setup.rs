@@ -234,7 +234,7 @@ impl SqlServer {
             cpus,
             pre_fork: 1,
         };
-        let key = shukuzo_sql::flight::declaration_key(&store);
+        let key = shukuzo_sql::flight::declaration_key(&store).unwrap();
         let (pool, supervisor) = shukuzo_workers::pool::channel(&limits, key).unwrap();
         let supervisor = supervisor.with_binary(PathBuf::from(env!("CARGO_BIN_EXE_shukuzo")));
         let gate = shukuzo_sql::boundary::ReadGate::new(cpus);
@@ -247,7 +247,7 @@ impl SqlServer {
         let (_, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
         let supervisor = tokio::spawn(async move {
             let mut stderr = std::io::stderr();
-            let _ = running.run(|key| loader.load(key), &mut stderr).await;
+            let _ = running.run(|key| loader.load(key), |_| {}, &mut stderr).await;
         });
         let server = shukuzo_sql::flight::Server::new(store, pool.clone(), gate, handle, metrics);
         Self { server: Some(server), pool: Some(pool), supervisor: Some(supervisor) }
@@ -261,7 +261,7 @@ impl SqlServer {
         self.pool
             .as_ref()
             .expect("SqlServer is running")
-            .finalized(shukuzo_sql::flight::declaration_key(store));
+            .finalized(shukuzo_sql::flight::declaration_key(store).unwrap());
     }
 
     pub(crate) async fn open_stream(

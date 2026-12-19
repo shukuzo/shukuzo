@@ -255,6 +255,17 @@ async fn calls(pool: Pool<u8>, mode: &str) {
     linux::exits(&pool, second).await;
 }
 
+pub(crate) async fn run_supervisor<K>(
+    supervisor: pool::Supervisor<K>,
+    mut load: impl FnMut(&K) -> io::Result<UnixStream>,
+    output: &mut Vec<u8>,
+) -> io::Result<Vec<pool::Started>> {
+    let (started, running) = supervisor.start(&mut load).await?;
+    let mut generations = vec![started];
+    running.run(load, |next| generations.push(*next), output).await?;
+    Ok(generations)
+}
+
 fn check_minimum_budget() {
     // A budget above query_bytes (so the zygote runs and measures its exact image) but below
     // one slot (query + stack + call) must be refused at startup naming the exact figure.
@@ -265,7 +276,7 @@ fn check_minimum_budget() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(supervisor.run(declaration, &mut output))
+        .block_on(run_supervisor(supervisor, declaration, &mut output))
         .unwrap_err()
         .to_string();
     assert!(error.contains("bytes required"), "startup refusal must name required bytes: {error}");
@@ -312,8 +323,9 @@ fn check_per_core_saturation() {
             }
             drop(pool);
         };
-        let (outcome, ()) = tokio::join!(supervisor.run(declaration, &mut output), test);
-        outcome.unwrap();
+        let (outcome, ()) =
+            tokio::join!(run_supervisor(supervisor, declaration, &mut output), test);
+        let _ = outcome.unwrap();
     });
 }
 
@@ -345,18 +357,24 @@ fn main() {
     rustix::io::fcntl_setfd(&inherited, rustix::io::FdFlags::empty()).unwrap();
     let (pool, supervisor) = pool::channel(&BUDGET, 1).unwrap();
     let mut output = Vec::new();
-    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+    let generations = Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let (outcome, ()) =
-            tokio::join!(supervisor.run(declaration, &mut output), calls(pool, &mode));
-        outcome.unwrap();
+            tokio::join!(run_supervisor(supervisor, declaration, &mut output), calls(pool, &mode));
+        outcome.unwrap()
     });
     drop(inherited);
+    assert_ne!(generations, []);
+    for started in &generations {
+        assert_eq!(started.max_workers, pool::PER_CORE);
+        if cfg!(target_os = "linux") {
+            assert_eq!(started.budget, BUDGET.query_memory);
+            assert_eq!(started.stack_bytes, Some(BUDGET.stack_bytes));
+        } else {
+            assert_eq!(started.budget, 0);
+            assert_eq!(started.stack_bytes, None);
+        }
+    }
     let report = String::from_utf8(output).unwrap();
-    #[cfg(not(target_os = "linux"))]
-    assert!(
-        report.contains("query memory is not bounded on this platform, 32 max workers"),
-        "{report}"
-    );
     #[cfg(target_os = "linux")]
     {
         assert!(report.contains("query zygote stopped (signal: 9"), "{report}");
@@ -365,7 +383,6 @@ fn main() {
             1,
             "duplicate abnormal endings must log only once: {report}"
         );
-        assert!(report.contains("32 max workers, limit enforced"), "{report}");
     }
     println!("{report}");
 }

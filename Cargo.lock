@@ -10185,7 +10185,6 @@ name = "shukuzo-workers"
 version = "0.1.0"
 dependencies = [
  "libc",
- "nix 0.31.3",
  "rustix 1.1.6",
  "shukuzo-allocator",
  "signal-hook",

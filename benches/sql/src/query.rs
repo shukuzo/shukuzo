@@ -77,7 +77,8 @@ impl Head {
             pre_fork: 2,
         };
         let gate = ReadGate::new(cpus);
-        let (pool, supervisor) = pool::channel(&limits, flight::declaration_key(&store)).unwrap();
+        let (pool, supervisor) =
+            pool::channel(&limits, flight::declaration_key(&store).unwrap()).unwrap();
         let loader = flight::DeclarationLoader::new(
             Arc::clone(&store),
             gate.clone(),
@@ -86,7 +87,7 @@ impl Head {
         let (_, running) = runtime.block_on(supervisor.start(|key| loader.load(key))).unwrap();
         let supervisor = runtime.spawn(async move {
             let mut stderr = std::io::stderr();
-            let _ = running.run(|key| loader.load(key), &mut stderr).await;
+            let _ = running.run(|key| loader.load(key), |_| {}, &mut stderr).await;
         });
         let server = Server::new(store, pool, gate, runtime.handle().clone(), None);
         Self { runtime, server, supervisor }

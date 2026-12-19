@@ -671,11 +671,12 @@ async fn prepare_flight(
 ) -> Result<FlightWorkers, CommandError> {
     let (query_memory, source) = budget::resolve(run.query_memory)?;
     let metrics = config.prometheus_registry().map(flight::Metrics::register).transpose()?;
+    let max_workers = pool::max_workers(cpus)?;
     // reason: dropping a runtime in the start's async context panics in Tokio, so each runtime
     // moves into `Sql` as soon as it is built and only `Sql` drops it.
     let reads_runtime = tokio::runtime::Builder::new_current_thread()
         .thread_name("shukuzo-read")
-        .max_blocking_threads(cpus.get().saturating_mul(4).max(4))
+        .max_blocking_threads(max_workers.saturating_add(cpus.get()))
         .on_thread_start(sql_thread_start())
         .build()?;
     let reads = reads_runtime.handle().clone();
@@ -689,7 +690,7 @@ async fn prepare_flight(
         pre_fork: cpus.get(),
     };
     let gate = ReadGate::new(cpus);
-    let (pool, supervisor) = pool::channel(&limits, flight::declaration_key(store))?;
+    let (pool, supervisor) = pool::channel(&limits, flight::declaration_key(store)?)?;
     let loader = flight::DeclarationLoader::new(Arc::clone(store), gate.clone(), reads.clone());
     let (started, running) = supervisor.start(|key| loader.load(key)).await?;
     Ok(FlightWorkers {
@@ -875,7 +876,7 @@ impl Drop for Sql {
 fn sql_thread_start() -> impl Fn() {
     let nice =
         rustix::process::getpriority_process(None).expect("a thread can read its own priority");
-    let target = nice.saturating_add(10).min(19);
+    let target = nice.saturating_add(10).min(19_i32);
     move || {
         rustix::process::setpriority_process(None, target)
             .expect("a thread can lower its own priority");
@@ -885,6 +886,31 @@ fn sql_thread_start() -> impl Fn() {
 #[cfg(not(target_os = "linux"))]
 fn sql_thread_start() -> impl Fn() {
     || {}
+}
+
+async fn observe_finality(
+    mut finalized: sc_client_api::FinalityNotifications<Block>,
+    store: Arc<Store>,
+    pool: Pool<DeclarationKey>,
+    reads: tokio::runtime::Handle,
+) {
+    // Bound: forward each finality notification until the client's stream closes.
+    while finalized.next().await.is_some() {
+        let observed = Arc::clone(&store);
+        match reads.spawn_blocking(move || flight::declaration_key(&observed)).await {
+            Ok(Ok(key)) => pool.finalized(key),
+            Ok(Err(error)) => tracing::warn!(
+                target: "shukuzo::sql",
+                %error,
+                "Failed to read declaration key after finality"
+            ),
+            Err(error) => tracing::warn!(
+                target: "shukuzo::sql",
+                %error,
+                "Declaration key task ended unexpectedly"
+            ),
+        }
+    }
 }
 
 /// Serves Flight SQL on the wire runtime, forwarding statements to the worker pool and serving
@@ -899,14 +925,14 @@ fn spawn_flight(
     let FlightWorkers {
         sockets: listening,
         metrics,
-        source: _,
+        source,
         started: _,
         running,
         pool,
         gate,
         mut sql,
         reads,
-        mut finalized,
+        finalized,
     } = workers;
     let wire = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(width.get())
@@ -914,14 +940,7 @@ fn spawn_flight(
         .enable_all()
         .build()?;
     let wire = sql.wire.insert(wire);
-    let observer_store = Arc::clone(store);
-    let observer_pool = pool.clone();
-    drop(wire.spawn(async move {
-        // Bound: forward each finality notification until the client's stream closes.
-        while finalized.next().await.is_some() {
-            observer_pool.finalized(flight::declaration_key(&observer_store));
-        }
-    }));
+    drop(wire.spawn(observe_finality(finalized, Arc::clone(store), pool.clone(), reads.clone())));
     let loader = flight::DeclarationLoader::new(Arc::clone(store), gate.clone(), reads.clone());
     drop(wire.spawn(service::supervised(Arc::downgrade(store), "query-workers", async move {
         #[expect(
@@ -929,7 +948,9 @@ fn spawn_flight(
             reason = "the worker supervisor writes abnormal worker exit lines to stderr"
         )]
         let mut stderr = io::stderr();
-        running.run(|key| loader.load(key), &mut stderr).await?;
+        running
+            .run(|key| loader.load(key), |next| announce_query_memory(next, source), &mut stderr)
+            .await?;
         Ok::<(), CommandError>(())
     })));
     let server = Server::new(Arc::clone(store), pool, gate, reads, metrics);
@@ -1021,19 +1042,7 @@ fn announce_serving(
         event::Serving::FlightSql { addresses }.emit();
     }
     if let Some((started, source)) = query_memory {
-        if cfg!(target_os = "linux") {
-            let source_text = format!("{source}");
-            event::Serving::QueryMemory {
-                budget: u64::try_from(started.budget).unwrap_or(u64::MAX),
-                source: &source_text,
-                image: u64::try_from(started.image).unwrap_or(u64::MAX),
-                pool: u64::try_from(started.pool).unwrap_or(u64::MAX),
-                workers: started.max_workers,
-            }
-            .emit();
-        } else {
-            event::Serving::QueryMemoryUnbounded.emit();
-        }
+        announce_query_memory(started, *source);
     }
     if let Some(address) = metrics {
         event::Serving::Prometheus { addresses: &format!("{address}") }.emit();
@@ -1054,6 +1063,22 @@ fn announce_serving(
     }
     if !public.is_empty() {
         event::Serving::Public { addresses: &public.join("  ") }.emit();
+    }
+}
+
+fn announce_query_memory(started: &Started, source: Source) {
+    if cfg!(target_os = "linux") {
+        let source_text = format!("{source}");
+        event::Serving::QueryMemory {
+            budget: u64::try_from(started.budget).unwrap_or(u64::MAX),
+            source: &source_text,
+            image: u64::try_from(started.image).unwrap_or(u64::MAX),
+            pool: u64::try_from(started.pool).unwrap_or(u64::MAX),
+            workers: started.max_workers,
+        }
+        .emit();
+    } else {
+        event::Serving::QueryMemoryUnbounded.emit();
     }
 }
 

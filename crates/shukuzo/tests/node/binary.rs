@@ -99,11 +99,15 @@ fn shell(args: &[&str], input: &str) -> Output {
     output
 }
 
-fn cost(line: &str) -> (u64, u64, usize) {
+fn cost(line: &str) -> (u64, u64, Option<usize>) {
     let (blocks, rest) = line.split_once(" blocks read, ").unwrap();
     let (bytes, rest) = rest.split_once(" bytes fetched, ").unwrap();
-    let peak = rest.strip_suffix(" bytes held").unwrap();
-    (blocks.parse().unwrap(), bytes.parse().unwrap(), peak.parse().unwrap())
+    let peak = if rest == "memory unmeasured" {
+        None
+    } else {
+        Some(rest.strip_suffix(" bytes held").unwrap().parse().unwrap())
+    };
+    (blocks.parse().unwrap(), bytes.parse().unwrap(), peak)
 }
 
 /// The v507 image's build-spec output and the selected runtime in both formats.
@@ -295,7 +299,11 @@ fn binary_commands() {
     let plain = run(&query_args);
     assert_eq!(plain.stdout, output.stdout);
     let (_, _, peak) = cost(measured);
-    assert!(peak > 0);
+    if cfg!(target_os = "linux") {
+        assert!(peak.is_some_and(|bytes| bytes > 0));
+    } else {
+        assert_eq!(peak, None);
+    }
     assert_eq!(plain.stderr, format!("{measured}\n").as_bytes());
     for format in ["table", "csv", "json", "parquet"] {
         let path = directory.path().join(format);
@@ -344,7 +352,11 @@ fn binary_commands() {
     let errors = String::from_utf8(output.stderr).unwrap();
     let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
     assert_eq!((blocks, bytes), (0, 0));
-    assert!(peak >= 5 << 20);
+    if cfg!(target_os = "linux") {
+        assert!(peak >= Some(5 << 20));
+    } else {
+        assert_eq!(peak, None);
+    }
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let value = value[0]["value"].as_str().unwrap();
     assert_eq!(value.len(), 5 << 20);
@@ -364,7 +376,11 @@ fn binary_commands() {
         panic!("one refusal and two costs: {errors}");
     };
     assert!(!refusal.contains("bytes held"));
-    assert!(cost(old).2 > 0);
+    if cfg!(target_os = "linux") {
+        assert!(cost(old).2.is_some_and(|bytes| bytes > 0));
+    } else {
+        assert_eq!(cost(old).2, None);
+    }
     assert_eq!(*latest, *measured);
     assert_eq!(*refusal, "declarations: no history is kept at block 29");
     assert!(!errors.contains("Tonic error") && !errors.contains("code:"), "{errors}");
@@ -481,7 +497,13 @@ fn accept_errors_do_not_end_service() {
         [" Running JSON-RPC server: addr=", " Running Flight SQL server: addr="],
     );
     let flight = format!("http://{flight_address}");
-    let idle = descriptors(process.id());
+    // reason: run one statement before opening the held connections so the worker pool has
+    // pre-forked before descriptor exhaustion, and allow for the pool's pre-forked sockets.
+    let _ = run(&["query", "--connect", &flight, "--format", "json", "SELECT 1 AS value"]);
+    let worker_sockets =
+        u32::try_from(thread::available_parallelism().map_or(1, core::num::NonZero::get)).unwrap()
+            * 2;
+    let idle = descriptors(process.id()) + worker_sockets;
     // reason: a connection that sends nothing closes `FIRST_REQUEST` after its accept, sooner than
     // a loaded host fills the rest, while a WebSocket session stays open under the SDK's keepalive.
     let upgrade = format!(
@@ -524,7 +546,11 @@ fn accept_errors_do_not_end_service() {
     let errors = String::from_utf8(output.stderr).unwrap();
     let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
     assert_eq!((blocks, bytes), (0, 0));
-    assert!(peak > 0);
+    if cfg!(target_os = "linux") {
+        assert!(peak.is_some_and(|bytes| bytes > 0));
+    } else {
+        assert_eq!(peak, None);
+    }
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([{"value":30}])

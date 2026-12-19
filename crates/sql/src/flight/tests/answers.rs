@@ -569,7 +569,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     .await;
 }
 
-async fn statement(store: &Arc<Store>, sql: &str) -> (Vec<RecordBatch>, (u64, u64, u64)) {
+async fn statement(store: &Arc<Store>, sql: &str) -> (Vec<RecordBatch>, (u64, u64, Option<u64>)) {
     execute_payload(store, QueryPayload::Sql { sql: String::from(sql), parameters: Vec::new() })
         .await
 }
@@ -577,7 +577,7 @@ async fn statement(store: &Arc<Store>, sql: &str) -> (Vec<RecordBatch>, (u64, u6
 async fn execute_payload(
     store: &Arc<Store>,
     payload: QueryPayload,
-) -> (Vec<RecordBatch>, (u64, u64, u64)) {
+) -> (Vec<RecordBatch>, (u64, u64, Option<u64>)) {
     let described = tests::describe_schema(store, None, payload.clone()).await.unwrap();
     let (frames, terminal) = tests::execute_frames(store, None, payload).await;
     for message in &frames {
@@ -808,10 +808,8 @@ async fn analyze(store: &Arc<Store>, sql: &str, expected: u64) {
     assert_eq!(blocks, expected);
     let last = report.num_rows() - 1;
     assert_eq!(report.column(0).as_string::<i32>().value(last), "cost");
-    assert_eq!(
-        report.column(1).as_string::<i32>().value(last),
-        format!("{blocks} blocks read, {bytes} bytes fetched, {peak} bytes held")
-    );
+    let cost = crate::session::control::Cost { blocks, bytes, peak };
+    assert_eq!(report.column(1).as_string::<i32>().value(last), format!("{cost}"));
     let (_, actual) = statement(store, sql).await;
     assert_eq!(totals, actual);
 }

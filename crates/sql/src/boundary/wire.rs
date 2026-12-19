@@ -87,6 +87,14 @@ pub(crate) fn request<T: Decode>(
     read_request(&mut socket, size, charge).map(Some)
 }
 
+fn bytes_field_len(tag: u32, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        prost::encoding::key_len(tag) + prost::length_delimiter_len(len) + len
+    }
+}
+
 fn read_flight_data(
     socket: &mut &UnixStream,
     budget: &Arc<Budget>,
@@ -94,14 +102,16 @@ fn read_flight_data(
     let header_len = usize::try_from(read_u32(socket)?).expect("a u32 length fits in usize");
     let body_len = usize::try_from(read_u32(socket)?).expect("a u32 length fits in usize");
     let meta_len = usize::try_from(read_u32(socket)?).expect("a u32 length fits in usize");
-    let total = header_len.saturating_add(body_len).saturating_add(meta_len);
-    if total > flight::MAX_RESULT_BYTES {
+    let encoded_len = bytes_field_len(2, header_len)
+        .saturating_add(bytes_field_len(3, meta_len))
+        .saturating_add(bytes_field_len(1000, body_len));
+    if encoded_len > flight::MAX_RESULT_BYTES {
         return Err(Failure::Status {
             code: i32::from(Code::ResourceExhausted),
             message: format!("Flight result message exceeds {} bytes.", flight::MAX_RESULT_BYTES),
         });
     }
-    let msg_charge = budget.charge(total)?;
+    let msg_charge = budget.charge(encoded_len)?;
     let mut header = vec![0; header_len];
     socket.read_exact(&mut header)?;
     let mut body = vec![0; body_len];
@@ -121,6 +131,7 @@ pub(crate) fn next_incoming<R: Decode>(
     mut socket: &UnixStream,
     budget: &Arc<Budget>,
     charge: &mut Charge,
+    ready: &std::sync::mpsc::Receiver<()>,
 ) -> Result<Option<Incoming<R>>, Failure> {
     let Some(prefix) = length(&mut socket)? else { return Ok(None) };
     if prefix & ANSWER == 0 {
@@ -128,6 +139,9 @@ pub(crate) fn next_incoming<R: Decode>(
     }
     let tag = prefix & !ANSWER;
     if tag == TAG_FLIGHT_DATA {
+        if ready.recv().is_err() {
+            return Ok(None);
+        }
         let (data, msg_charge) = read_flight_data(&mut socket, budget)?;
         return Ok(Some(Incoming::FlightData { data, charge: msg_charge }));
     }

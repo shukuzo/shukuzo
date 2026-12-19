@@ -50,7 +50,7 @@ fn serve<F: FnOnce(&Runtime, Channel)>(store: Arc<Store>, run: F) {
     };
     let gate = ReadGate::new(cpus);
     let (pool, supervisor) =
-        pool::channel(&limits, shukuzo_sql::flight::declaration_key(&store)).unwrap();
+        pool::channel(&limits, shukuzo_sql::flight::declaration_key(&store).unwrap()).unwrap();
     let loader = shukuzo_sql::flight::DeclarationLoader::new(
         Arc::clone(&store),
         gate.clone(),
@@ -59,7 +59,7 @@ fn serve<F: FnOnce(&Runtime, Channel)>(store: Arc<Store>, run: F) {
     let (_, running) = runtime.block_on(supervisor.start(|key| loader.load(key))).unwrap();
     let supervisor = runtime.spawn(async move {
         let mut stderr = std::io::stderr();
-        let _ = running.run(|key| loader.load(key), &mut stderr).await;
+        let _ = running.run(|key| loader.load(key), |_| {}, &mut stderr).await;
     });
     let server = Server::new(store, pool, gate, runtime.handle().clone(), None);
     let serving = runtime.spawn(flight::serve(

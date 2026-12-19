@@ -47,10 +47,14 @@ use wire::{Frames, Incoming, Wire};
 pub const FRAME_BYTES: usize = import::PASS_BYTES;
 /// Largest request, including its length.
 pub const MAX_REQUEST_BYTES: usize = 4 << 20;
-/// One call's node and kernel allowance, independent of every other call.
-pub const CALL_BYTES: usize = 32 << 20;
-/// Socket buffers and page tables remain outside the reader; result messages charge `CALL_BYTES`.
-const TRANSPORT_BYTES: usize = (2 << 20) + FRAME_BYTES;
+/// Socket buffers, page tables, one wire frame, and up to three encoded result messages in flight
+/// across tonic, hyper's `buffered_data`, and h2's queued stream buffers.
+const TRANSPORT_BYTES: usize = (2 << 20) + FRAME_BYTES + 3 * crate::flight::MAX_RESULT_BYTES;
+/// Store reader cursors, open state, and bounded requests within one call (at least the prior
+/// ~29.9 MiB per-call reader share).
+const READER_BYTES: usize = 30 << 20;
+/// One call's node and kernel allowance: transport + one charged result message + store readers.
+pub const CALL_BYTES: usize = TRANSPORT_BYTES + crate::flight::MAX_RESULT_BYTES + READER_BYTES;
 
 type Blocks = RangeInclusive<u32>;
 type Reads = Vec<import::cursor::FileReads>;
@@ -249,11 +253,11 @@ struct WorkRef<'open> {
 
 /// One Flight message or final answer delivered from a worker back to the node.
 pub enum Delivered {
-    /// One encoded Arrow IPC message, holding its charge in `CALL_BYTES` until sent.
+    /// One encoded Arrow IPC message, holding its charge in `CALL_BYTES` until the next poll.
     FlightData {
         /// Encoded Arrow Flight payload.
         data: Box<arrow_flight::FlightData>,
-        /// Call-memory charge released once the message is written to the client.
+        /// Call-memory charge held until the stream is polled for the next message or dropped.
         charge: Charge,
     },
     /// Terminal message ending the call cleanly or with a worker-side refusal.
@@ -460,6 +464,18 @@ impl Publication {
     }
 }
 
+fn wait_worker_form(
+    store: &Store,
+    hash: &[u8; HASH_BYTES],
+    peer: &UnixStream,
+) -> Result<std::fs::File, Failure> {
+    let pending = store.worker_form(hash).map_err(crate::error::external("runtime form"))?;
+    pending
+        .wait(Some(peer))
+        .map(std::fs::File::from)
+        .map_err(|error| Failure::from(crate::error::external("runtime form")(error)))
+}
+
 /// Builds the node-side compiled-form provider bound to `store` and cancellation peer `socket`.
 pub fn forms_for<S: Send + Sync + 'static>(
     store: &Arc<Store>,
@@ -471,12 +487,7 @@ pub fn forms_for<S: Send + Sync + 'static>(
     Arc::new(move |code, charge| {
         import::check(charge)?;
         let Some(live) = weak.upgrade() else { return Err(Failure::Closed) };
-        let pending =
-            live.worker_form(&code.hash()).map_err(crate::error::external("runtime form"))?;
-        pending
-            .wait(Some(stream(&peer)))
-            .map(std::fs::File::from)
-            .map_err(|error| Failure::from(crate::error::external("runtime form")(error)))
+        wait_worker_form(&live, &code.hash(), stream(&peer))
     })
 }
 
@@ -488,18 +499,26 @@ pub fn serve_declaration(
 ) -> Result<(), Failure> {
     let socket = Arc::new(socket);
     let ss58_format = store.chain().ss58_format().map(u16::from);
-    let forms = forms_for(store, &socket, |sock| sock);
-    let publication = Publication::capture(store.read_view(), None, forms, reads)?;
     let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
+    let forms = forms_for(store, &socket, |sock| sock);
+    let publication = match Publication::capture(store.read_view(), None, forms, reads) {
+        Ok(publication) => publication,
+        Err(error) => {
+            drop(frames.reply(&Err::<(), _>(error.clone())));
+            return Err(error);
+        }
+    };
     let Some(publication) = publication else {
         return frames.reply(&Ok(InitRef { ss58_format, open: None, head_form_hash: None }));
     };
     let head_form = match &publication.open.code {
-        Ok(Some(code)) => store
-            .worker_form(&code.hash)
-            .ok()
-            .and_then(|pending| pending.wait(Some(&socket)).ok())
-            .map(|form| (code.hash, std::fs::File::from(form))),
+        Ok(Some(code)) => match wait_worker_form(store, &code.hash, &socket) {
+            Ok(file) => Some((code.hash, file)),
+            Err(failure) => {
+                drop(frames.reply(&Err::<(), _>(failure.clone())));
+                return Err(failure);
+            }
+        },
         Ok(None) | Err(_) => None,
     };
     let reader = Arc::clone(&socket);
@@ -509,7 +528,10 @@ pub fn serve_declaration(
     let output = Arc::new(Mutex::new(frames));
     let mut node = match Node::try_new(publication, budget, Arc::clone(&output), pass) {
         Ok(node) => node,
-        Err(error) => return output.lock().reply(&Err::<(), _>(error)),
+        Err(error) => {
+            drop(output.lock().reply(&Err::<(), _>(error.clone())));
+            return Err(error);
+        }
     };
     {
         let mut locked = output.lock();
@@ -537,12 +559,16 @@ pub fn serve_declaration(
 }
 
 /// Serves one worker call: sends `task`, answers store requests, and forwards Flight answers.
+///
+/// Waits on `ready` before charging and reading each `FlightData` frame so at most one result
+/// message is charged in `CALL_BYTES` at a time.
 pub fn serve_call<S: Send + Sync + 'static>(
     socket: Arc<S>,
     stream: fn(&S) -> &UnixStream,
     publication: Publication,
     task: &Task,
     deliver: &tokio::sync::mpsc::Sender<Delivered>,
+    ready: &std::sync::mpsc::Receiver<()>,
 ) -> Result<(), Failure> {
     let frames = Frames::new(Arc::clone(&socket), stream);
     let reader = Arc::clone(&socket);
@@ -568,7 +594,7 @@ pub fn serve_call<S: Send + Sync + 'static>(
                 return Ok(());
             }
         };
-        match wire::next_incoming::<Request>(stream(&reader), &node.budget, &mut charge) {
+        match wire::next_incoming::<Request>(stream(&reader), &node.budget, &mut charge, ready) {
             Ok(None) | Err(Failure::Closed) => return Ok(()),
             Ok(Some(Incoming::Request(request))) => {
                 if !dispatch_call_request(request, &mut node, &mut charge, deliver) {

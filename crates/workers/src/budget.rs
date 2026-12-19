@@ -5,14 +5,13 @@ use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
-/// Provisional node memory reserve subtracted from available memory when `--query-memory` is
-/// omitted; calibrated during node-wide benchmarking.
+/// Memory reserved for the node process outside the query worker pool.
 pub const NODE_BYTES: usize = 2 << 30;
 
 /// Maximum bytes read from small procfs and cgroup control files.
 const CONTROL_READ_BYTES: usize = 16 << 10;
 
-/// Failure to determine the default query memory budget from host limits.
+/// Failure to determine the query memory budget from host limits or `--query-memory`.
 #[derive(Debug)]
 pub enum BudgetError {
     /// A cgroup v2 limit file contained an unparseable byte count.
@@ -20,12 +19,23 @@ pub enum BudgetError {
         /// Path of the malformed control file.
         path: PathBuf,
     },
+    /// Explicit `--query-memory` exceeded the memory available after [`NODE_BYTES`].
+    ExceedsAvailable {
+        /// Byte count requested by `--query-memory`.
+        requested: usize,
+        /// Maximum query memory available from host or cgroup limits less [`NODE_BYTES`].
+        available: usize,
+        /// Source of `available`.
+        source: Source,
+    },
     /// Reading a procfs or cgroup control file failed.
     Io(io::Error),
     /// `/proc/meminfo` contained an unparseable or overflowing `MemTotal:` value.
     MemTotalInvalid,
     /// `/proc/meminfo` did not contain a `MemTotal:` entry.
     MemTotalMissing,
+    /// `--query-memory` was passed on a platform where query memory is not bounded.
+    UnsupportedPlatform,
 }
 
 impl fmt::Display for BudgetError {
@@ -37,6 +47,14 @@ impl fmt::Display for BudgetError {
             Self::CgroupLimitInvalid { path } => {
                 write!(f, "invalid cgroup memory limit in {}", path.display())
             }
+            Self::ExceedsAvailable { requested, available, source } => write!(
+                f,
+                "--query-memory ({requested} bytes) exceeds available query memory \
+                 ({available} bytes from {source})"
+            ),
+            Self::UnsupportedPlatform => f.write_str(
+                "--query-memory is only supported on Linux; query memory is not bounded on this platform",
+            ),
         }
     }
 }
@@ -47,7 +65,9 @@ impl core::error::Error for BudgetError {
             Self::Io(error) => Some(error),
             Self::MemTotalMissing
             | Self::MemTotalInvalid
-            | Self::CgroupLimitInvalid { path: _ } => None,
+            | Self::CgroupLimitInvalid { path: _ }
+            | Self::ExceedsAvailable { requested: _, available: _, source: _ }
+            | Self::UnsupportedPlatform => None,
         }
     }
 }
@@ -100,19 +120,46 @@ impl fmt::Display for Source {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Enforcement {
+    Bounded,
+    Unbounded,
+}
+
 /// Resolves the query memory budget and its source on this platform.
 pub fn resolve(explicit: Option<usize>) -> Result<(usize, Source), BudgetError> {
-    if !cfg!(target_os = "linux") {
-        return Ok((0, Source::Unbounded));
-    }
-    if let Some(bytes) = explicit {
-        return Ok((bytes, Source::Option));
-    }
-    resolve_from(
+    let enforcement =
+        if cfg!(target_os = "linux") { Enforcement::Bounded } else { Enforcement::Unbounded };
+    resolve_with(
+        enforcement,
+        explicit,
         Path::new("/proc/meminfo"),
         Path::new("/proc/self/cgroup"),
         Path::new("/sys/fs/cgroup"),
     )
+}
+
+fn resolve_with(
+    enforcement: Enforcement,
+    explicit: Option<usize>,
+    meminfo: &Path,
+    cgroup_file: &Path,
+    cgroup_root: &Path,
+) -> Result<(usize, Source), BudgetError> {
+    if matches!(enforcement, Enforcement::Unbounded) {
+        if explicit.is_some() {
+            return Err(BudgetError::UnsupportedPlatform);
+        }
+        return Ok((0, Source::Unbounded));
+    }
+    let (derived, source) = resolve_from(meminfo, cgroup_file, cgroup_root)?;
+    match explicit {
+        Some(requested) if requested > derived => {
+            Err(BudgetError::ExceedsAvailable { requested, available: derived, source })
+        }
+        Some(requested) => Ok((requested, Source::Option)),
+        None => Ok((derived, source)),
+    }
 }
 
 fn read_bounded(path: &Path) -> io::Result<String> {
@@ -258,5 +305,78 @@ mod tests {
         let (limit, source) = budget::resolve_from(&meminfo, &cgroup_file, &root).unwrap();
         assert_eq!(limit, (32 << 30) - budget::NODE_BYTES);
         assert_eq!(source, Source::Machine { total: 32 << 30 });
+    }
+
+    #[test]
+    fn explicit_budget_cannot_exceed_available_or_run_off_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let meminfo = dir.path().join("meminfo");
+        let cgroup_file = dir.path().join("cgroup");
+        let root = dir.path().join("sys_cgroup");
+        fs::create_dir_all(&root).unwrap();
+        // 8 GiB machine memory -> 6 GiB available after NODE_BYTES.
+        fs::write(&meminfo, "MemTotal:        8388608 kB\n").unwrap();
+        fs::write(&cgroup_file, "0::/\n").unwrap();
+
+        let available = (8 << 30) - budget::NODE_BYTES;
+        assert_eq!(
+            budget::resolve_with(
+                budget::Enforcement::Bounded,
+                Some(available),
+                &meminfo,
+                &cgroup_file,
+                &root
+            )
+            .unwrap(),
+            (available, Source::Option)
+        );
+        assert_eq!(
+            budget::resolve_with(
+                budget::Enforcement::Bounded,
+                Some(1 << 30),
+                &meminfo,
+                &cgroup_file,
+                &root
+            )
+            .unwrap(),
+            (1 << 30, Source::Option)
+        );
+        let too_large = budget::resolve_with(
+            budget::Enforcement::Bounded,
+            Some(available + 1),
+            &meminfo,
+            &cgroup_file,
+            &root,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                too_large,
+                budget::BudgetError::ExceedsAvailable { requested, available: avail, .. }
+                    if requested == available + 1 && avail == available
+            ),
+            "{too_large}"
+        );
+
+        assert_eq!(
+            budget::resolve_with(
+                budget::Enforcement::Unbounded,
+                None,
+                &meminfo,
+                &cgroup_file,
+                &root
+            )
+            .unwrap(),
+            (0, Source::Unbounded)
+        );
+        let off_linux = budget::resolve_with(
+            budget::Enforcement::Unbounded,
+            Some(1 << 30),
+            &meminfo,
+            &cgroup_file,
+            &root,
+        )
+        .unwrap_err();
+        assert!(matches!(off_linux, budget::BudgetError::UnsupportedPlatform), "{off_linux}");
     }
 }

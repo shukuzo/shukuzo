@@ -607,7 +607,7 @@ mod tests {
             cpus,
             pre_fork: 1,
         };
-        let key = flight::declaration_key(&store);
+        let key = flight::declaration_key(&store).unwrap();
         let (pool, supervisor) = shukuzo_workers::pool::channel(&limits, key).unwrap();
         let server =
             Server::new(store, pool, ReadGate::new(cpus), tokio::runtime::Handle::current(), None);

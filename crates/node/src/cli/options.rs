@@ -1137,8 +1137,8 @@ impl Root {
     }
 }
 
-/// Parses a positive byte count, optionally suffixed with binary (`K`/`M`/`G`/`T`, `KiB`..`TiB`)
-/// or decimal (`KB`..`TB`) units.
+/// Parses a positive byte count, optionally suffixed with `K`, `M`, `G`, `T`, `KiB`, `MiB`, `GiB`
+/// or `TiB`.
 fn parse_bytes(text: &str) -> Option<usize> {
     let text = text.trim_ascii();
     let split = text.find(|ch| !char::is_ascii_digit(&ch)).unwrap_or(text.len());
@@ -1148,15 +1148,11 @@ fn parse_bytes(text: &str) -> Option<usize> {
     }
     let count = digits.parse::<usize>().ok()?;
     let unit: usize = match suffix.to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
+        "" => 1,
         "k" | "kib" => 1 << 10,
         "m" | "mib" => 1 << 20,
         "g" | "gib" => 1 << 30,
         "t" | "tib" => 1_usize.checked_shl(40)?,
-        "kb" => 1_000,
-        "mb" => 1_000_000,
-        "gb" => 1_000_000_000,
-        "tb" => usize::try_from(1_000_000_000_000_u64).ok()?,
         _ => return None,
     };
     let bytes = count.checked_mul(unit)?;

@@ -16,12 +16,12 @@ use parking_lot::Mutex;
 /// The three measurements of a completed statement, in Flight wire order.
 ///
 /// Bytes fetched are spans of the store's closed files asked for by this statement;
-/// peak bytes are the worker's mapped high-water mark from the allocator hooks.
+/// peak bytes are the worker's mapped high-water mark from the allocator hooks when measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Cost {
     pub blocks: u64,
     pub bytes: u64,
-    pub peak: u64,
+    pub peak: Option<u64>,
 }
 
 impl Cost {
@@ -29,7 +29,8 @@ impl Cost {
         Self {
             blocks: control.blocks_read(),
             bytes: control.bytes_fetched(),
-            peak: u64::try_from(shukuzo_allocator::peak_bytes()).expect("peak bytes fit in u64"),
+            peak: shukuzo_allocator::peak_bytes()
+                .map(|bytes| u64::try_from(bytes).expect("peak bytes fit in u64")),
         }
     }
 }
@@ -37,7 +38,12 @@ impl Cost {
 impl fmt::Display for Cost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { blocks, bytes, peak } = self;
-        write!(f, "{blocks} blocks read, {bytes} bytes fetched, {peak} bytes held")
+        match peak {
+            Some(peak) => {
+                write!(f, "{blocks} blocks read, {bytes} bytes fetched, {peak} bytes held")
+            }
+            None => write!(f, "{blocks} blocks read, {bytes} bytes fetched, memory unmeasured"),
+        }
     }
 }
 

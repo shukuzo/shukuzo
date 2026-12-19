@@ -12,7 +12,6 @@ bench = false
 
 [dependencies]
 libc.workspace = true
-nix = { workspace = true, features = ["signal"] }
 rustix = { workspace = true, features = ["event", "fs", "mm", "net", "param", "process", "std", "stdio"] }
 shukuzo-allocator.workspace = true
 signal-hook.workspace = true

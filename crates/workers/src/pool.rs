@@ -26,6 +26,41 @@ use crate::{control, zygote};
 /// Maximum workers alive at once per available CPU.
 pub const PER_CORE: usize = 32;
 
+/// Maximum live workers admitted for `cpus`.
+pub fn max_workers(cpus: NonZero<usize>) -> io::Result<usize> {
+    let Some(limit) = cpus.get().checked_mul(PER_CORE) else {
+        return Err(Error::other("worker limit overflow"));
+    };
+    Ok(limit)
+}
+
+const fn slot_and_minimum(
+    query: usize,
+    stack: usize,
+    call: usize,
+    image: usize,
+) -> Option<(usize, usize)> {
+    let Some(base) = stack.checked_add(call) else { return None };
+    let Some(floor) = image.checked_add(query) else { return None };
+    let Some(slot_cost) = base.checked_add(floor) else { return None };
+    let Some(slot_cost) = charge(slot_cost) else { return None };
+    let Some(parents) = image.checked_mul(2) else { return None };
+    let Some(parents) = charge(parents) else { return None };
+    let Some(minimum) = parents.checked_add(slot_cost) else { return None };
+    Some((slot_cost, minimum))
+}
+
+/// Minimum query memory budget in bytes required for two zygotes and one active worker slot.
+#[must_use]
+pub const fn minimum_budget(limits: &Limits, image: usize) -> Option<usize> {
+    let Some((_, minimum)) =
+        slot_and_minimum(limits.query_bytes, limits.stack_bytes, limits.call_bytes, image)
+    else {
+        return None;
+    };
+    Some(minimum)
+}
+
 const PAGE_ENTRIES: usize = 512;
 
 /// Charge `bytes` with its kernel page tables (one part in 512).
@@ -193,11 +228,24 @@ pub struct Call {
 pub struct Pool<K> {
     requests: mpsc::Sender<oneshot::Sender<Call>>,
     key: watch::Sender<K>,
+    stack_bytes: Option<usize>,
 }
 
 impl<K> Clone for Pool<K> {
     fn clone(&self) -> Self {
-        Self { requests: self.requests.clone(), key: self.key.clone() }
+        Self {
+            requests: self.requests.clone(),
+            key: self.key.clone(),
+            stack_bytes: self.stack_bytes,
+        }
+    }
+}
+
+impl<K> Pool<K> {
+    /// Main stack limit applied to each worker process (`None` off Linux).
+    #[must_use]
+    pub const fn stack_bytes(&self) -> Option<usize> {
+        self.stack_bytes
     }
 }
 
@@ -243,6 +291,8 @@ pub struct Started {
     pub pool: usize,
     /// Maximum workers alive at once.
     pub max_workers: usize,
+    /// Applied main stack limit in bytes per worker (`None` off Linux).
+    pub stack_bytes: Option<usize>,
 }
 
 /// A supervisor whose initial zygote has already started and passed its platform checks.
@@ -255,6 +305,7 @@ struct Memory {
     budget: usize,
     query: usize,
     stack: usize,
+    applied_stack: Option<usize>,
     call: usize,
     #[expect(
         clippy::disallowed_types,
@@ -343,17 +394,17 @@ impl Abnormal {
 
 /// Size the worker population once, before launching the zygote.
 pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Supervisor<K>)> {
-    let Some(max_workers) = limits.cpus.get().checked_mul(PER_CORE) else {
-        return Err(Error::other("worker limit overflow"));
-    };
+    let max_workers = max_workers(limits.cpus)?;
     let pre_fork = limits.pre_fork.min(max_workers);
     let bounded = cfg!(target_os = "linux");
     let budget = if bounded { limits.query_memory } else { 0 };
+    let applied_stack = if bounded { Some(limits.stack_bytes) } else { None };
     #[expect(clippy::disallowed_types, reason = "one shared pool counter for both zygotes")]
     let memory = Arc::new(Memory {
         budget,
         query: if bounded { limits.query_bytes } else { 0 },
         stack: if bounded { limits.stack_bytes } else { 0 },
+        applied_stack,
         call: if bounded { limits.call_bytes } else { 0 },
         remaining: AtomicUsize::new(budget),
         freed: Notify::new(),
@@ -369,7 +420,7 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
         memory,
         binary: None,
     };
-    Ok((Pool { requests, key }, supervisor))
+    Ok((Pool { requests, key, stack_bytes: applied_stack }, supervisor))
 }
 
 const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
@@ -625,21 +676,10 @@ async fn handshake(
 }
 
 fn slot_cost_for(img: usize, memory: &Memory) -> io::Result<(usize, usize)> {
-    let Some(base) = memory.stack.checked_add(memory.call) else {
-        return Err(Error::other("slot base overflow"));
+    let Some(costs) = slot_and_minimum(memory.query, memory.stack, memory.call, img) else {
+        return Err(Error::other("slot budget overflow"));
     };
-    let Some(floor) = img.checked_add(memory.query) else {
-        return Err(Error::other("slot floor overflow"));
-    };
-    let Some(slot_cost) = base.checked_add(floor).and_then(charge) else {
-        return Err(Error::other("slot page-table charge overflow"));
-    };
-    let Some(minimum) =
-        img.checked_mul(2).and_then(charge).and_then(|parents| parents.checked_add(slot_cost))
-    else {
-        return Err(Error::other("minimum budget overflow"));
-    };
-    Ok((slot_cost, minimum))
+    Ok(costs)
 }
 
 async fn reconcile_image(
@@ -650,7 +690,8 @@ async fn reconcile_image(
     let (slot_cost, minimum) = slot_cost_for(image, memory)?;
     if memory.budget < minimum {
         return Err(Error::other(format!(
-            "query memory {} bytes is below the {minimum} bytes required",
+            "query memory {} bytes is below the {minimum} bytes required for one worker; \
+             increase host or cgroup memory, or pass a larger --query-memory within available memory",
             memory.budget
         )));
     }
@@ -726,7 +767,8 @@ impl Parent {
         let (slot_floor, _) = slot_cost_for(0, &memory)?;
         if memory.budget < slot_floor {
             return Err(Error::other(format!(
-                "query memory {} bytes is below the {slot_floor} bytes required to start",
+                "query memory {} bytes is below the {slot_floor} bytes required to start a worker; \
+                 increase host or cgroup memory, or pass a larger --query-memory within available memory",
                 memory.budget
             )));
         }
@@ -926,6 +968,18 @@ fn record_retiring<W: Write>(
     }
 }
 
+impl Started {
+    fn new(memory: &Memory, parent: &Parent, max_workers: usize) -> Self {
+        Self {
+            budget: memory.budget,
+            image: parent.image,
+            pool: memory.free(),
+            max_workers,
+            stack_bytes: memory.applied_stack,
+        }
+    }
+}
+
 impl<K> Supervisor<K> {
     /// Launch zygotes from `binary` instead of the current executable.
     #[must_use]
@@ -947,25 +1001,8 @@ impl<K> Supervisor<K> {
             self.binary.as_deref(),
         )
         .await?;
-        let started = Started {
-            budget: self.memory.budget,
-            image: parent.image,
-            pool: self.memory.free(),
-            max_workers: self.max_workers,
-        };
+        let started = Started::new(&self.memory, &parent, self.max_workers);
         Ok((started, Running { supervisor: self, parent }))
-    }
-
-    /// Start a zygote for each distinct declaration, retaining at most one retiring parent.
-    /// Each load supplies a fresh worker-side socket for the current declaration.
-    pub async fn run<F: FnMut(&K) -> io::Result<UnixStream>, W: Write + Send>(
-        self,
-        mut load: F,
-        output: &mut W,
-    ) -> io::Result<()> {
-        let (started, running) = self.start(&mut load).await?;
-        write_start(&started, output)?;
-        running.run(load, output).await
     }
 
     async fn serve<W: Write + Send>(
@@ -1043,27 +1080,17 @@ impl<K> Supervisor<K> {
     }
 }
 
-fn write_start<W: Write>(started: &Started, output: &mut W) -> io::Result<()> {
-    if cfg!(target_os = "linux") {
-        writeln!(
-            output,
-            "query memory {} bytes, image {} bytes, {} pool bytes, {} max workers, limit enforced",
-            started.budget, started.image, started.pool, started.max_workers
-        )
-    } else {
-        writeln!(
-            output,
-            "query memory is not bounded on this platform, {} max workers",
-            started.max_workers
-        )
-    }
-}
-
 impl<K> Running<K> {
     /// Drive the started zygote and every subsequent declaration generation until shutdown.
-    pub async fn run<F: FnMut(&K) -> io::Result<UnixStream>, W: Write + Send>(
+    /// Calls `on_started` whenever a replacement zygote generation finishes starting.
+    pub async fn run<
+        F: FnMut(&K) -> io::Result<UnixStream>,
+        G: FnMut(&Started),
+        W: Write + Send,
+    >(
         mut self,
         mut load: F,
+        mut on_started: G,
         output: &mut W,
     ) -> io::Result<()> {
         let permits = Arc::new(Semaphore::new(self.supervisor.max_workers));
@@ -1101,13 +1128,9 @@ impl<K> Running<K> {
                 self.supervisor.binary.as_deref(),
             )
             .await?;
-            let started = Started {
-                budget: self.supervisor.memory.budget,
-                image: parent.image,
-                pool: self.supervisor.memory.free(),
-                max_workers: self.supervisor.max_workers,
-            };
-            write_start(&started, output)?;
+            let started =
+                Started::new(&self.supervisor.memory, &parent, self.supervisor.max_workers);
+            on_started(&started);
         }
     }
 }

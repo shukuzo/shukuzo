@@ -104,13 +104,13 @@ async fn server_over(
         cpus,
         pre_fork: 2,
     };
-    let key: DeclarationKey = flight::declaration_key(&store);
+    let key: DeclarationKey = flight::declaration_key(&store).unwrap();
     let (pool, supervisor): (_, Supervisor<DeclarationKey>) = channel(&limits, key).unwrap();
     let loader =
         flight::DeclarationLoader::new(Arc::clone(&store), reads.clone(), blocking.clone());
     let (_started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
     let task = tokio::spawn(async move {
-        let _ = running.run(|key| loader.load(key), &mut io::sink()).await;
+        let _ = running.run(|key| loader.load(key), |_| {}, &mut io::sink()).await;
     });
     (Server::new(store, pool, reads, blocking, metrics), task)
 }
