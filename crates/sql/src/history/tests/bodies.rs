@@ -305,12 +305,10 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
         &[],
     );
     let mut session = tests::session(&store, 64 << 20).await;
-    let view = store.read_view();
-    let format = crate::ss58::format(store.chain().ss58_format());
+    let client = tests::statement(&session).client;
     let mut charge = shukuzo_core::memory::Charge::default();
     let mut errors = crate::errors::Errors::new(
-        view.clone(),
-        format,
+        &client,
         crate::errors::ResolutionPoint::Execution,
         charge.split(0),
     );
@@ -329,12 +327,12 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
             name: datafusion::common::TableReference::partial("Ledger", name),
             at: 4094,
         };
-        let runs = calls::Runs::try_new(&view, kind, &arm, &(4094..=4094), &mut charge).unwrap();
+        let runs = calls::Runs::open(&client, kind, &arm, &(4094..=4094), &mut charge).unwrap();
         let payload = runs.payload(4094, runs.aligned(), &mut charge).unwrap().unwrap();
         let values = payload
             .values([(4094, first), (4094, second)], None, &mut errors, &mut charge)
             .unwrap();
-        let field = arm.field(&view, kind, &mut charge).unwrap();
+        let field = arm.payload_field(&client, kind, &mut charge).unwrap();
         assert_eq!(field.data_type(), values.data_type());
         let column = values.as_struct().column_by_name("_0").unwrap();
         assert_eq!(column.as_primitive::<arrow::datatypes::UInt64Type>().values(), &[7, 13]);

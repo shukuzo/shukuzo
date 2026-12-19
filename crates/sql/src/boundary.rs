@@ -19,17 +19,21 @@ use shukuzo_store::code::declared::{self, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::runtime::RecordedVersion;
-use shukuzo_store::{Clock, ReadView, StoreError, file};
+use shukuzo_store::{BlockTrie, Clock, ReadView, StoreError, file};
 use sp_core::H256;
 use sp_runtime::generic::BlockId;
 use tonic::{Code, Status};
 
-use crate::call::{self, Executor, Function, Pin};
 use crate::flight;
 pub use crate::tables::HeadCode;
 
+mod remote;
 pub mod scan;
 mod sink;
+mod state;
+pub use remote::{Calls, Cursor, Remote};
+pub use state::{Forms, Opened, ReadGate};
+
 #[cfg(test)]
 pub(crate) mod tests;
 mod wire;
@@ -39,7 +43,7 @@ use sink::{Sink, Stream, Streamed};
 use wire::{Frames, Wire};
 
 /// One frame, including the length and continuation flags.
-pub const FRAME_BYTES: usize = 64 << 10;
+pub const FRAME_BYTES: usize = import::PASS_BYTES;
 /// Largest request, including its length.
 pub const MAX_REQUEST_BYTES: usize = 4 << 20;
 /// One call's node and kernel allowance, independent of every other call.
@@ -53,7 +57,7 @@ type Names = BTreeMap<String, BTreeSet<String>>;
 type Declarations = Vec<(u32, declared::Held)>;
 type Records = Vec<(RecordedVersion, Option<Vec<u8>>)>;
 type Times = Vec<Option<i64>>;
-type Calls = Vec<(u32, Vec<u8>)>;
+type Page = Batch<(Vec<u8>, Vec<u8>)>;
 
 #[expect(
     clippy::as_conversions,
@@ -63,7 +67,7 @@ type Calls = Vec<(u32, Vec<u8>)>;
     reason = "the SCALE derive casts variant indices to bytes and converts their tags"
 )]
 mod tags;
-pub use tags::{Failure, Method};
+pub use tags::Failure;
 
 /// A reader's handle, local to one statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
@@ -104,6 +108,12 @@ impl From<DataFusionError> for Failure {
     fn from(error: DataFusionError) -> Self {
         let status = Status::from(crate::wording(&error));
         Self::Status { code: i32::from(status.code()), message: String::from(status.message()) }
+    }
+}
+
+impl From<rustix::io::Errno> for Failure {
+    fn from(error: rustix::io::Errno) -> Self {
+        Self::from(io::Error::from_raw_os_error(error.raw_os_error()))
     }
 }
 
@@ -196,8 +206,6 @@ pub struct Open {
     pub token_symbol: Option<String>,
     /// Token decimal places.
     pub token_decimals: Option<u8>,
-    /// Whether this node serves runtime calls.
-    pub executor: bool,
 }
 
 /// Joins an in-process loopback server thread after `Client::wire` closes its socket.
@@ -238,15 +246,25 @@ impl Client {
     }
 }
 
-/// Connects an in-process statement client to a loopback boundary server for `head`.
+/// Connects an in-process statement client to a loopback boundary server for the requested head.
 pub(crate) fn loopback(
     view: ReadView,
-    head: &Finalized,
-    executor: Option<Arc<Executor>>,
+    requested: Option<&BlockId<Block>>,
+    reads: ReadGate,
 ) -> Result<Arc<Client>, DataFusionError> {
-    let hash = head.hash();
-    let Some(publication) = Publication::capture(view, Some(&BlockId::Hash(hash)), executor)
-        .map_err(Failure::into_error)?
+    let store = Arc::downgrade(view.store());
+    let forms: Arc<Forms> = Arc::new(move |code, charge| {
+        import::check(charge)?;
+        let store = store.upgrade().expect("the publication holds the store");
+        let pending =
+            store.worker_form(&code.hash()).map_err(crate::error::external("runtime form"))?;
+        pending
+            .wait()
+            .map(std::fs::File::from)
+            .map_err(|error| Failure::from(crate::error::external("runtime form")(error)))
+    });
+    let Some(publication) =
+        Publication::capture(view, requested, forms, reads).map_err(Failure::into_error)?
     else {
         return Err(Failure::MissingHead.into_error());
     };
@@ -278,11 +296,13 @@ enum Capture {
 
 struct Node<Dest> {
     output: Arc<Mutex<Dest>>,
+    pass: Arc<state::Pass>,
     clock: Result<Clock, Failure>,
     view: ReadView,
     head: Finalized,
-    executor: Option<Arc<Executor>>,
-    pin: Mutex<Option<Pin>>,
+    forms: Arc<Forms>,
+    reads: ReadGate,
+    state: Option<(Handle, Box<BlockTrie>, Charge)>,
     budget: Arc<Budget>,
     next: u32,
     captures: BTreeMap<Handle, (Capture, Charge)>,
@@ -294,7 +314,8 @@ pub struct Publication {
     view: ReadView,
     head: Finalized,
     open: Arc<Open>,
-    executor: Option<Arc<Executor>>,
+    forms: Arc<Forms>,
+    reads: ReadGate,
 }
 
 impl core::fmt::Debug for Publication {
@@ -308,7 +329,8 @@ impl Publication {
     pub fn capture(
         view: ReadView,
         requested: Option<&BlockId<Block>>,
-        executor: Option<Arc<Executor>>,
+        forms: Arc<Forms>,
+        reads: ReadGate,
     ) -> Result<Option<Self>, Failure> {
         let Some(at) = view.finalized(requested)? else { return Ok(None) };
         let chain = view.store().chain();
@@ -337,13 +359,12 @@ impl Publication {
             ss58_format: chain.ss58_format().map(u16::from),
             token_symbol: chain.token_symbol().map(String::from),
             token_decimals: chain.token_decimals(),
-            executor: executor.is_some(),
         };
-        Ok(Some(Self { view, head: at, open: Arc::new(open), executor }))
+        Ok(Some(Self { view, head: at, open: Arc::new(open), forms, reads }))
     }
 }
 
-/// Serves one call. Returning releases its view, cursors, leases and runtime pin together.
+/// Serves one call. Returning releases its view, cursors, leases and state together.
 pub fn serve<S: Send + Sync + 'static>(
     socket: Arc<S>,
     stream: fn(&S) -> &UnixStream,
@@ -353,10 +374,11 @@ pub fn serve<S: Send + Sync + 'static>(
     let Some(publication) = publication else { return frames.reply(&Ok(None::<Open>)) };
     let reader = Arc::clone(&socket);
     let budget =
-        Budget::try_new(CALL_BYTES)?.while_active(move || import::waiting(stream(&socket)));
+        frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(stream(&socket)));
     let open = Arc::clone(&publication.open);
+    let pass = frames.pass();
     let output = Arc::new(Mutex::new(frames));
-    let mut node = match Node::try_new(publication, budget, Arc::clone(&output)) {
+    let mut node = match Node::try_new(publication, budget, Arc::clone(&output), pass) {
         Ok(node) => node,
         Err(error) => return output.lock().reply(&Err::<(), _>(error)),
     };
@@ -420,7 +442,11 @@ type Answer<T> = Result<<T as Reply>::Value, Failure>;
 /// For example, `Gather gather(blocks: Vec<u32> = tests::timed()) -> Times` sends
 /// `Request::Gather(Gather { blocks })` and dispatches to `Node::gather`.
 macro_rules! requests {
-    ($open:ident; $($variant:ident $([$($derive:ident),*])? $name:ident($($arg:ident: $ty:ty = $($sample:ident)::+ $(($($value:ident),*))? $(.$field:ident)?),*) -> $reply:ty $(=> $check:ident)? $(, $binding:ident)*;)*) => {
+    (@call StateOpen $client:ident, $args:ident) => { $client.wire.lock().open($args) };
+    (@call $other:ident $client:ident, $args:ident) => { $client.wire.lock().call(&Request::$other($args)) };
+    (@reply StateOpen $node:ident, $reply:ident) => { $node.output.lock().open(&$reply) };
+    (@reply $other:ident $node:ident, $reply:ident) => { $node.output.lock().reply(&$reply) };
+    ($open:ident; $($variant:ident $([$($derive:ident),*])? $name:ident ($($arg:ident: $ty:ty = $($sample:ident)::+ $(($($value:ident),*))? $(.$field:ident)?),*) -> $reply:ty $(=> $check:ident)? $(, $binding:ident)*;)*) => {
         $(#[derive($($($derive,)*)? Decode, Encode)] pub(crate) struct $variant { $($arg: $ty),* }
         impl Reply for $variant { type Value = $reply; })*
         #[expect(
@@ -440,14 +466,16 @@ macro_rules! requests {
         impl Client {
             $(#[doc = concat!("Reads `", stringify!($name), "` from this statement's publication.")]
             pub fn $name(&self, $($arg: $ty),*) -> Result<$reply, Failure> {
-                self.wire.lock().call(&Request::$variant($variant { $($arg),* }))
+                let args = $variant { $($arg),* };
+                requests!(@call $variant self, args)
             })*
         }
         impl Request {
             fn dispatch<S: Send + Sync + 'static>(self, node: &mut Node<Frames<S>>, charge: &mut Charge) -> Result<(), Failure> {
                 match self { $(Self::$variant(args) => {
+                    node.output.lock().begin(&node.reads);
                     let reply = node.$name(args, charge);
-                    node.output.lock().reply(&reply)
+                    requests!(@reply $variant node, reply)
                 }),* }
             }
         }
@@ -516,8 +544,10 @@ requests! {
     Sources [Clone, Copy] source_names(id: Handle = lookup.id, block: u32 = tests::FIRST) -> (Blocks, Arc<declared::Definition>);
     Seek seek(id: Handle = lookup.id, prefix: Vec<u8> = tests::digest(), direction: Direction = Direction::Forward) -> ();
     NextPostings [Clone, Copy] postings(id: Handle = lookup.id, rows: NonZeroU32 = NonZeroU32::MIN) -> (Batch<(file::Row, bool)>, u64) => rows;
-    PinBlocks pin(blocks: Vec<u32> = tests::points()) -> Vec<H256> => pins;
-    RuntimeCalls runtime_calls(method: Method = tests::method(), inputs: Calls = tests::inputs()) -> Vec<Vec<u8>> => runtime;
+    StateOpen state_open(block: u32 = tests::FIRST, have: Option<[u8; 32]> = None) -> Opened, opened;
+    StateGet state_get(handle: Handle = opened.handle, child: Option<Vec<u8>> = None, key: Vec<u8> = tests::key()) -> Option<Vec<u8>>;
+    StatePage state_page(handle: Handle = opened.handle, child: Option<Vec<u8>> = None, prefix: Vec<u8> = tests::prefix(), start: Vec<u8> = Vec::new(), bytes: u32 = u32::MAX) -> (Page, bool);
+    StateNode state_node(handle: Handle = opened.handle, child: Option<Vec<u8>> = None, hash: H256 = opened.root, prefix: (Vec<u8>, Option<u8>) = tests::root()) -> Option<Vec<u8>>;
     Release [Clone, Copy] release(id: Handle = versions) -> ();
 }
 
@@ -526,21 +556,24 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         publication: Publication,
         mut budget: Budget,
         output: Arc<Mutex<Dest>>,
+        pass: Arc<state::Pass>,
     ) -> Result<Self, Failure> {
         budget.spend(TRANSPORT_BYTES + size_of::<Self>())?;
         let budget = Arc::new(budget);
-        let Publication { view, head, executor, open: _ } = publication;
+        let Publication { view, head, forms, reads, open: _ } = publication;
         let clock = match view.clock() {
             Ok(clock) => Ok(clock.reader(budget.charge(0)?)),
             Err(error) => Err(Failure::from(error)),
         };
         Ok(Self {
             output,
+            pass,
             clock,
             view,
             head,
-            executor,
-            pin: Mutex::new(None),
+            forms,
+            reads,
+            state: None,
             budget,
             next: 0,
             captures: BTreeMap::new(),
@@ -588,9 +621,13 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         Ok(sink.finish(&()))
     }
 
-    fn require_state_range(&self, request: RequireState, _charge: &Charge) -> Answer<RequireState> {
+    fn require_state_range(
+        &mut self,
+        request: RequireState,
+        _charge: &Charge,
+    ) -> Answer<RequireState> {
         let RequireState { blocks } = request;
-        Ok(self.view.require_state_range(&self.head, &blocks)?)
+        Ok(self.view.hold_state_range(&self.head, &blocks)?)
     }
 
     fn require_time(&self, request: RequireTime, _charge: &Charge) -> Answer<RequireTime> {
@@ -769,62 +806,16 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         Ok(self.view.lookup_encoding_run(&self.head, &entry, occurrence, block, charge)?)
     }
 
-    fn pin(&self, request: PinBlocks, charge: &Charge) -> Streamed<PinBlocks> {
-        self.batch(request.blocks, charge, |block| {
-            Ok(Pin::at(&self.pin, &self.view, &self.head, block)?)
-        })
-    }
-
-    fn runtime_calls(&self, request: RuntimeCalls, charge: &mut Charge) -> Streamed<RuntimeCalls> {
-        let RuntimeCalls { method, inputs } = request;
-        let (kind, name, export) = match &method {
-            Method::Api { name, export } => (Function::Api, name, export.as_str()),
-            Method::View(name) => {
-                (Function::View, name, frame_decode::view_functions::RUNTIME_API_NAME)
-            }
-        };
-        let Some(executor) = &self.executor else {
-            return Err(Failure::from(DataFusionError::Plan(format!(
-                "{} {name} needs the node's runtime executor",
-                kind.kind()
-            ))));
-        };
-        Sink::<RuntimeCalls, _>::new(&mut *self.output.lock()).start(&sink::count(inputs.len()));
-        let delivered = Arc::new(Mutex::new(false));
-        for (block, data) in inputs {
-            import::check(charge)?;
-            let hash = Pin::at(&self.pin, &self.view, &self.head, block).map_err(|error| {
-                error.context(format!("{} {name} at block {block}", kind.kind()))
-            })?;
-            if matches!(kind, Function::View) {
-                call::require_view(executor.as_ref(), &self.view, &(hash, block), name, charge)?;
-            }
-            let output = Arc::clone(&self.output);
-            let received = Arc::clone(&delivered);
-            let consume = shukuzo_executor::OutputAdmission::new(move |bytes| {
-                Sink::<RuntimeCalls, _>::new(&mut *output.lock()).row(bytes);
-                *received.lock() = true;
-                Some(Vec::new())
-            });
-            let rest =
-                call::output::invoke(executor.as_ref(), &(hash, block), &(export, &data), consume)
-                    .map_err(|error| {
-                        error.context(format!("{} {name} at block {block}", kind.kind()))
-                    })?;
-            if !rest.is_empty() || !core::mem::take(&mut *delivered.lock()) {
-                return Err(Failure::from(DataFusionError::Internal(String::from(
-                    "executor did not deliver its output",
-                ))));
-            }
-        }
-        Ok(Sink::<RuntimeCalls, _>::new(&mut *self.output.lock()).finish(&()))
+    fn handle(&mut self) -> Result<Handle, Failure> {
+        let id = Handle(self.next);
+        self.next = self.next.checked_add(1).ok_or(Failure::InvalidHandle)?;
+        Ok(id)
     }
 
     fn keep<T>(&mut self, value: T, wrap: fn(Box<T>) -> Capture) -> Result<Handle, Failure> {
-        let id = Handle(self.next);
+        let id = self.handle()?;
         let entry = shukuzo_store::availability::tree_bytes::<(Handle, Capture, Charge)>(1)?;
         let charge = self.budget.charge(size_of::<T>() + entry)?;
-        self.next = self.next.checked_add(1).ok_or(Failure::InvalidHandle)?;
         let _ = self.captures.insert(id, (wrap(Box::new(value)), charge));
         Ok(id)
     }

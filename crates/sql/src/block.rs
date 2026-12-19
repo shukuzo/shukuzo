@@ -33,10 +33,10 @@ use either::Either;
 use parity_scale_codec::{Compact, Decode};
 use shukuzo_core::decode::program::bytes;
 use shukuzo_core::memory::Charge;
-use shukuzo_store::{ReadView, StoreError, import};
+use shukuzo_store::{StoreError, import};
 use sp_core::H256;
 
-use crate::boundary::{self, Client, Failure, Handle};
+use crate::boundary::{Client, Handle};
 use crate::predicate::{self, Predicate};
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
@@ -144,31 +144,13 @@ pub(crate) fn fields() -> SchemaRef {
     Arc::new(Schema::new(Vec::from(BlocksColumn::ALL.map(BlocksColumn::field))))
 }
 
-pub(crate) fn client(view: ReadView) -> Result<Arc<Client>> {
-    let Some(head) = view.finalized(None).map_err(crate::error::external("tables"))? else {
-        return Err(Failure::MissingHead.into_error());
-    };
-    boundary::loopback(view, &head, None)
-}
-
-pub(crate) fn table(
-    view: ReadView,
-    head: shukuzo_store::finality::Finalized,
-    name: datafusion::common::TableReference,
-    blocks: RangeInclusive<u32>,
-) -> Result<ViewTable> {
-    shukuzo_store::availability::requested(&blocks, &head)
-        .map_err(crate::error::external("blocks"))?;
-    let client = boundary::loopback(view, &head, None)?;
-    drop(head);
-    provider(client, name, blocks)
-}
-
-fn provider(
+pub(crate) fn provider(
     client: Arc<Client>,
     name: datafusion::common::TableReference,
     blocks: RangeInclusive<u32>,
 ) -> Result<ViewTable> {
+    shukuzo_store::availability::through(&blocks, client.open().head.number)
+        .map_err(crate::error::external("blocks"))?;
     let source = BlocksTable {
         client,
         name,

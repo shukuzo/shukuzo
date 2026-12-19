@@ -169,7 +169,7 @@ fn runtime_cache_hits_allocate_nothing() {
         sc_executor::with_externalities_safe(
             &mut ext,
             AssertUnwindSafe(|| {
-                runtime.call(&executor.shared, "empty", &[], CallContext::Offchain, None)
+                runtime.call(&executor.shared, "empty", &[], CallContext::Offchain)
             }),
         )
         .expect("externalities scope")
@@ -822,7 +822,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 #[test]
 fn offchain_calls_leave_the_last_instance_for_onchain_calls() {
     let two = NonZeroU32::new(2).unwrap();
-    let executor = Executor::try_new(2, two, two, None).unwrap().for_state_machine();
+    let executor = Executor::try_new(2, two, two, None).unwrap();
     let warm = tagged(1);
     let cold = tagged(2);
     let call = |wasm: &[u8], mut ext: BasicExternalities, context| {
@@ -831,23 +831,7 @@ fn offchain_calls_leave_the_last_instance_for_onchain_calls() {
     };
     for wasm in [&warm, &cold] {
         std::thread::scope(|scope| {
-            let (entered, busy) = mpsc::sync_channel(1);
-            let (release, resume) = mpsc::sync_channel(1);
-            let held = std::thread::Builder::new()
-                .spawn_scoped(scope, || {
-                    let mut ext = BasicExternalities::default();
-                    ext.register_extension(crate::OutputAdmission::new(move |bytes| {
-                        entered.send(()).unwrap();
-                        if resume.recv_timeout(DEADLINE).is_ok() {
-                            Some(bytes.to_vec())
-                        } else {
-                            None
-                        }
-                    }));
-                    call(&warm, ext, CallContext::Offchain)
-                })
-                .unwrap();
-            busy.recv_timeout(DEADLINE).unwrap();
+            let held = executor.occupy_offchain();
             let (waiting, queued) = mpsc::sync_channel(1);
             let next = std::thread::Builder::new()
                 .spawn_scoped(scope, || {
@@ -858,8 +842,7 @@ fn offchain_calls_leave_the_last_instance_for_onchain_calls() {
             queued.recv_timeout(DEADLINE).expect("the second off-chain call waits");
             assert_eq!(call(wasm, BasicExternalities::default(), CallContext::Onchain), b"");
             assert!(!next.is_finished());
-            release.send(()).unwrap();
-            assert_eq!(held.join().unwrap(), b"");
+            drop(held);
             assert_eq!(next.join().unwrap(), b"");
         });
     }

@@ -494,6 +494,22 @@ fn default_map(
 }
 
 #[tokio::test]
+async fn scalar_entry_keys_span_request_frames() {
+    let (_directory, store) = default_map(scale_info::meta_type::<Vec<u8>>());
+    let mut session = tests::session(&store, 64 << 20).await;
+    let key = "01".repeat(crate::boundary::MAX_REQUEST_BYTES / 8192);
+    let sql = format!(
+        "SELECT Visible.DefaultMap(X'{key}', block => CASE WHEN id = 1 THEN NULL ELSE 0 END)
+         FROM generate_series(1, 8192) AS t(id)"
+    );
+    let rows = tests::rows(&mut session, &sql).await;
+    let values = rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
+    assert_eq!(rows.num_rows(), 8192);
+    assert_eq!(values.null_count(), 1);
+    assert!(values.iter().flatten().all(|value| value == 42));
+}
+
+#[tokio::test]
 async fn null_selects_the_none_key() {
     for (key, expected) in
         [(scale_info::meta_type::<Option<u32>>(), Some(42)), (scale_info::meta_type::<u32>(), None)]
@@ -548,9 +564,13 @@ async fn digest_columns_use_the_pool_before_conversion() {
     let error = refused(&session, &sql).await;
     assert!(error.contains("memory") || error.contains("65536"), "{error}");
     let name = datafusion::common::TableReference::partial("Visible", "Hash");
-    let history =
-        crate::storage::Declared::read(&store.read_view(), &name, 4095, Default::default())
-            .unwrap();
+    let history = crate::storage::Declared::load(
+        tests::statement(&session).client,
+        &name,
+        4095,
+        Default::default(),
+    )
+    .unwrap();
     let (_, own) = history.point(&name, 4095, &mut Default::default()).unwrap();
     let pool = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 10).unwrap());
     let mut charge = pool.charge(0).unwrap();
@@ -603,8 +623,14 @@ async fn a_struct_key_names_the_declared_type_on_failure() {
 async fn binary_keys_reserve_offsets_and_copied_values() {
     let (_directory, store) = default_map(scale_info::meta_type::<Vec<u8>>());
     let name = datafusion::common::TableReference::partial("Visible", "DefaultMap");
-    let history =
-        crate::storage::Declared::read(&store.read_view(), &name, 0, Default::default()).unwrap();
+    let history = crate::storage::Declared::load(
+        crate::boundary::tests::connect(store.read_view(), store.authority_set().head().unwrap())
+            .unwrap(),
+        &name,
+        0,
+        Default::default(),
+    )
+    .unwrap();
     let (_, own) = history.point(&name, 0, &mut Default::default()).unwrap();
     let input =
         arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::repeat_n([1_u8; 32], 8192))

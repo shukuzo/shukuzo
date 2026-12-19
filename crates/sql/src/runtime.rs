@@ -16,12 +16,12 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use shukuzo_core::decode::program::bytes;
 use shukuzo_core::memory::Charge;
-use shukuzo_store::code::declared::{self, Execution};
-use shukuzo_store::{ReadView, code};
+use shukuzo_store::code::declared::Execution;
 
+use crate::boundary::Client;
 use crate::relation::{self, UpperBound};
 use crate::session::execution::reader::Reader;
-use crate::{block, error, preparation, table};
+use crate::{block, error, table};
 
 const HASH_WIDTH: i32 = 32;
 const API_WIDTH: i32 = 8;
@@ -50,20 +50,15 @@ pub(crate) fn fields() -> SchemaRef {
 
 #[derive(Debug)]
 pub(crate) struct Runtimes {
-    view: ReadView,
-    source: Arc<code::Capture>,
+    client: Arc<Client>,
     blocks: RangeInclusive<u32>,
 }
 
-pub(crate) fn table(prepared: &preparation::Preparation) -> Result<Runtimes> {
-    let view = prepared.view();
-    let state = view.starting_state().map_err(error::external("runtimes"))?;
+pub(crate) fn table(client: Arc<Client>) -> Result<Runtimes> {
+    let state = client.open().starting_state.clone().map_err(error::remote("runtimes"))?;
     let start = if state == 0 { 0 } else { state.saturating_add(1) };
-    Ok(Runtimes {
-        view: view.clone(),
-        source: Arc::clone(prepared.source()),
-        blocks: start..=prepared.head().header().number,
-    })
+    let blocks = start..=client.open().head.number;
+    Ok(Runtimes { client, blocks })
 }
 
 #[tonic::async_trait]
@@ -107,8 +102,7 @@ impl TableProvider for Runtimes {
             None => fields(),
         };
         let scan = Scan {
-            view: self.view.clone(),
-            source: Arc::clone(&self.source),
+            client: Arc::clone(&self.client),
             blocks: self.blocks.clone(),
             first: relation::block_bounds(
                 filters,
@@ -133,8 +127,7 @@ impl TableProvider for Runtimes {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Scan {
-    view: ReadView,
-    source: Arc<code::Capture>,
+    client: Arc<Client>,
     blocks: RangeInclusive<u32>,
     first: RangeInclusive<u32>,
     last: RangeInclusive<u32>,
@@ -155,9 +148,14 @@ impl Scan {
         let batch_size = context.session_config().batch_size();
         table::stream("runtimes", Arc::clone(&self.schema), context, move |output| {
             let mut charge = table::charge(Arc::new(output.new_empty()))?;
-            let mut runs =
-                declared::executed_codes(&scan.view, &scan.source, &scan.blocks, &mut charge)
-                    .map_err(error::external("runtimes"))?;
+            let mut runs = scan
+                .client
+                .executed_codes(0..=*scan.blocks.end(), scan.blocks.clone())
+                .map_err(error::remote("runtimes"))?;
+            charge
+                .grow(runs.capacity() * size_of::<Execution>())
+                .map_err(shukuzo_store::StoreError::from)
+                .map_err(error::external("runtimes"))?;
             runs.retain(|run| {
                 scan.first.contains(run.blocks.start()) && scan.last.contains(run.blocks.end())
             });
@@ -176,6 +174,23 @@ impl Scan {
         })
     }
 
+    fn metadata(
+        &self,
+        run: &Execution,
+        column: &mut BinaryBuilder,
+        charge: &mut Charge,
+    ) -> Result<shukuzo_store::runtime::RecordedVersion> {
+        let (version, bytes) = self
+            .client
+            .records(vec![run.hash], true)
+            .map_err(error::remote("runtime"))?
+            .pop()
+            .expect("one record per hash");
+        bytes::append(column, &bytes.expect("the request included metadata"), charge)
+            .map_err(error::external("runtime"))?;
+        Ok(version)
+    }
+
     fn batch(
         &self,
         runs: &mut std::vec::IntoIter<Execution>,
@@ -188,16 +203,17 @@ impl Scan {
             !matches!(field.name().as_str(), "first_block" | "last_block" | "code_hash")
         });
         let mut batch = builder(fields, limit, charge)?;
+        let mut versions = if details && metadata.is_none() {
+            let hashes: Vec<_> = runs.as_slice().iter().take(limit).map(|run| run.hash).collect();
+            self.client.records(hashes, false).map_err(error::remote("runtime"))?.into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
         for run in runs.take(limit) {
-            let version = if details {
-                let destination =
-                    metadata.map(|(index, _)| (column(&mut batch, index), &mut *charge));
-                Some(
-                    shukuzo_store::runtime::record(&self.view, &run.hash, destination)
-                        .map_err(error::external("runtime"))?,
-                )
+            let version = if let Some((index, _)) = metadata {
+                Some(self.metadata(&run, column(&mut batch, index), charge)?.0)
             } else {
-                None
+                versions.next().map(|(version, _)| version.0)
             };
             let mut full = false;
             for (index, field) in fields.iter().enumerate() {

@@ -19,10 +19,10 @@ mod alignment;
 mod declared;
 mod entry;
 pub(crate) use alignment::{
-    Aligned, BodyDeclaration, BodySource, Disagreement, Fold, Projection, bodies, body_fields,
-    changed, member_path, runtime,
+    Aligned, BodyDeclaration, BodySource, Disagreement, Fold, Projection, bodies, changed,
+    envelope_fields, member_path, runtime,
 };
-pub(crate) use declared::{Declaration, Declared, Rows, Run, outers, readable, unknown};
+pub(crate) use declared::{Declaration, Declared, Rows, Run, load_outers, selection, unknown};
 pub(crate) use entry::Reader;
 
 #[derive(Clone)]
@@ -66,7 +66,7 @@ pub(crate) fn lookup(
     let allocation = datafusion::execution::memory_pool::MemoryConsumer::new("storage key literal")
         .register(&statement.pool);
     let mut charge = crate::table::charge(Arc::new(allocation))?;
-    let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
+    let ss58 = crate::tables::format(&statement.client);
     let mut key = Vec::new();
     for (root, &hasher) in hashers.iter().take(included).enumerate() {
         let (_, value) = parts
@@ -257,7 +257,7 @@ pub(crate) fn align(
 ) -> Result<Arc<Aligned>> {
     let mut aligned = alignment::columns(Some(statement), name, from_range, chain, projection)?;
     let mut charge = statement.declaration_charge()?;
-    let gap = Rows::gap(&statement.view, blocks, &mut charge)?;
+    let gap = Rows::missing(&statement.client, blocks, &mut charge)?;
     if let Some(span) = gap {
         aligned.unread(name, span);
     }
@@ -298,9 +298,9 @@ pub(crate) fn table(
     let entry = own.entry.clone();
     let plan = if matches!(lookup, Lookup::Missing) {
         let _ = statement
-            .view
-            .require_point(&statement.tables.head, &entry, block)
-            .map_err(error::external("storage"))?;
+            .client
+            .require_point(entry.clone(), block)
+            .map_err(error::remote("storage"))?;
         crate::table::empty(aligned.fields())?
     } else {
         let prefix = match lookup {

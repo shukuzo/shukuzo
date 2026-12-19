@@ -20,7 +20,10 @@ pub fn executor_cache() -> PathBuf {
     shukuzo_test_utils::directory::build().join("executor")
 }
 
-static EXECUTOR: LazyLock<shukuzo_executor::Executor> = LazyLock::new(|| {
+static EXECUTOR: LazyLock<shukuzo_executor::Executor> = LazyLock::new(isolated_executor);
+
+/// An executor whose pending forms belong to a single test store.
+pub fn isolated_executor() -> shukuzo_executor::Executor {
     shukuzo_executor::Executor::try_new(
         sc_executor_common::wasm_runtime::DEFAULT_HEAP_ALLOC_PAGES,
         NonZeroU32::new(64).expect("64 is not zero"),
@@ -28,7 +31,7 @@ static EXECUTOR: LazyLock<shukuzo_executor::Executor> = LazyLock::new(|| {
         None,
     )
     .expect("the test executor's engine")
-});
+}
 
 /// The process's executor at `DEFAULT_HEAP_ALLOC_PAGES`. Its clones share the runtime cache.
 ///

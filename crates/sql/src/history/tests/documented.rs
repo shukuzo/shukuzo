@@ -249,8 +249,8 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             let name = datafusion::common::TableReference::partial(pallet, member);
             let number = head.header().number;
             let mut charge = shukuzo_core::memory::Charge::default();
-            let declaration = crate::storage::Declared::read(
-                &built.store.read_view(),
+            let declaration = crate::storage::Declared::load(
+                crate::history::tests::statement(&planning).client,
                 &name,
                 number,
                 shukuzo_core::memory::Charge::default(),

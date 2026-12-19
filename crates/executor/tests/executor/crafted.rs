@@ -4,15 +4,13 @@
 mod proofs;
 mod trie_roots;
 
-use core::assert_matches;
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use parking_lot::Mutex;
 use sc_executor::error::Error;
 use sc_executor::{RuntimeVersionOf as _, WasmExecutor};
-use shukuzo_executor::{Executor, MissingImports, OutputAdmission};
+use shukuzo_executor::{Executor, MissingImports};
 use sp_core::traits::{
     CallContext, CodeExecutor as _, ReadRuntimeVersion as _, WrappedRuntimeCode,
 };
@@ -364,7 +362,7 @@ fn memory_bounds_answer_as_the_sdk() {
 }
 
 #[test]
-fn output_admission_sees_the_validated_length_once() {
+fn output_ranges_are_checked_with_read_only_externalities() {
     let pair = Pair::new();
     let wasm = wasm::runtime(&[
         wasm::MEMORY,
@@ -386,32 +384,7 @@ fn output_admission_sees_the_validated_length_once() {
     let unextended = pair.ours.call(&mut direct, &code, "echo", input, CallContext::Offchain).0;
     assert_eq!(unextended.unwrap(), expected);
 
-    let executor = pair.ours.for_state_machine();
-    for admit in [false, true] {
-        let mut ext = BasicExternalities::default();
-        let observed = Arc::new(Mutex::new(None));
-        let witness = Arc::clone(&observed);
-        ext.register_extension(OutputAdmission::new(move |bytes| {
-            *witness.lock() = Some(Vec::from(bytes));
-            if admit { Some(Vec::new()) } else { None }
-        }));
-        let result = executor.call(&mut ext, &code, "echo", input, CallContext::Offchain).0;
-        assert_eq!(observed.lock().as_deref(), Some(expected.as_slice()));
-        if admit {
-            assert_eq!(result.unwrap(), Vec::<u8>::new());
-        } else {
-            assert_matches!(
-                result,
-                Err(Error::Other(message)) if message == "the caller refused the runtime result"
-            );
-        }
-        let repeated = executor.call(&mut ext, &code, "echo", input, CallContext::Offchain).0;
-        assert_eq!(repeated.unwrap(), expected);
-    }
-
-    let mut ext = BasicExternalities::default();
-    ext.register_extension(OutputAdmission::new(|_| panic!("invalid output cannot be admitted")));
-    let result = executor.call(&mut ext, &code, "invalid", input, CallContext::Offchain).0;
+    let result = pair.ours.call(&mut direct, &code, "invalid", input, CallContext::Offchain).0;
     assert!(matches!(result, Err(Error::OutputExceedsBounds)));
 }
 

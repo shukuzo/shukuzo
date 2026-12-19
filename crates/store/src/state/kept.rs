@@ -104,11 +104,29 @@ impl Publication {
         Ok(published)
     }
 
-    /// This reader with what it holds across reads charged to `budget`.
-    pub(crate) fn charged(self, budget: Option<&Arc<Budget>>) -> Self {
-        let Self { core, installed, hold, selections, budget: _ } = self;
-        Self { core, installed, hold, selections, budget: budget.cloned() }
+    pub(crate) const fn budget(&self) -> Option<&Arc<Budget>> {
+        self.budget.as_ref()
     }
+
+    pub(crate) fn account_to(&mut self, budget: Option<&Arc<Budget>>) {
+        self.budget = budget.cloned();
+    }
+
+    /// This reader with what it holds across reads charged to `budget`.
+    pub(crate) fn charged(mut self, budget: Option<&Arc<Budget>>) -> Self {
+        self.account_to(budget);
+        self
+    }
+}
+
+fn admitted<F: Fn(usize) -> Result<(), StoreError>>(
+    value: &StorageBytes<&[u8]>,
+    admit: &F,
+) -> Result<crate::nodes::head::Payload, StoreError> {
+    if !value.hashed {
+        admit(value.bytes.len())?;
+    }
+    Ok(crate::nodes::head::stored(value))
 }
 
 /// Each key's latest version, a deletion as `None`, in key order.
@@ -334,16 +352,59 @@ impl<R: StorageRow> HistoryRows<R> {
         self.buffered_position().map(|row| row.and_then(|row| self.pair(row)))
     }
 
+    /// Hands the next live pair to its reader before any copy of the key or value.
+    pub(crate) fn with_next<T, F: FnOnce(&[u8], StorageBytes<&[u8]>) -> Result<T, StoreError>>(
+        &mut self,
+        read: F,
+    ) -> Option<Result<T, StoreError>>
+    where
+        R: StorageRow<Value = StorageBytes<Vec<u8>>>,
+    {
+        let row = match self.next_position()? {
+            Ok(row) => row,
+            Err(error) => return Some(Err(error)),
+        };
+        let key = self.position_key(&row);
+        Some(match &row {
+            PositionedRow::Ready { key: _, value } => read(key, value.as_slice()),
+            PositionedRow::Held(place) => read(key, self.held_value(*place)),
+            PositionedRow::Flat => self.flat_value().and_then(|value| read(key, value.get())),
+            PositionedRow::File { key: _, value } => match value {
+                Some(value) => read(key, value.value()),
+                None => Err(StoreError::MissingRecord),
+            },
+        })
+    }
+
+    pub(crate) fn next_stored<F: FnMut(usize, usize) -> Result<(), StoreError>>(
+        &mut self,
+        base: usize,
+        visit: &mut F,
+    ) -> Option<Result<crate::nodes::stored::StoredRow, StoreError>>
+    where
+        R: StorageRow<Value = StorageBytes<Vec<u8>>>,
+    {
+        self.with_next(|key, value| {
+            visit(key.len(), value.bytes.len())?;
+            let suffix = key.get(base..).ok_or(StoreError::InvalidPrefix)?;
+            Ok(crate::nodes::stored::StoredRow {
+                key: Vec::from(suffix),
+                value: value.into_owned(),
+            })
+        })
+    }
+
     /// Steps to the next present row as the trie holds it: a flat row's stored value hash is
     /// returned without reading `values` or re-hashing, and `values` is read only for a long value
     /// the trie keeps inline.
-    pub(crate) fn next_payload(
+    pub(crate) fn next_payload<F: Fn(usize) -> Result<(), StoreError>>(
         &mut self,
+        admit: F,
     ) -> Option<Result<(Vec<u8>, crate::nodes::head::Payload), StoreError>>
     where
         R: StorageRow<Value = StorageBytes<Vec<u8>>>,
     {
-        self.next_position().map(|row| row.and_then(|positioned| self.payload(positioned)))
+        self.next_position().map(|row| row.and_then(|positioned| self.payload(positioned, admit)))
     }
 
     /// Steps to the next present row of a walk with its entries already selected.
@@ -378,6 +439,7 @@ impl<R: StorageRow> HistoryRows<R> {
                         continue;
                     }
                 }
+                crate::import::check(&self.charge)?;
                 self.page = Vec::new().into_iter();
                 let Some((rows, _)) =
                     self.rows.as_mut().expect("the open entry installed its cursor").handed(None)
@@ -546,31 +608,31 @@ impl<R: StorageRow> HistoryRows<R> {
         R::value(StorageBytes::inline(Vec::new()))
     }
 
-    fn payload(
+    fn payload<F: Fn(usize) -> Result<(), StoreError>>(
         &self,
         row: PositionedRow<R::Value>,
+        admit: F,
     ) -> Result<(Vec<u8>, crate::nodes::head::Payload), StoreError>
     where
         R: StorageRow<Value = StorageBytes<Vec<u8>>>,
     {
+        admit(self.position_key(&row).len())?;
         Ok(match row {
-            PositionedRow::Ready { key, value } => {
-                (key, crate::nodes::head::stored(&value.as_slice()))
-            }
+            PositionedRow::Ready { key, value } => (key, admitted(&value.as_slice(), &admit)?),
             PositionedRow::File { key, value } => {
                 let stored = match &value {
                     Some(walked) => walked.value(),
                     None => StorageBytes::default(),
                 };
-                (Vec::from(key.key()), crate::nodes::head::stored(&stored))
+                (Vec::from(key.key()), admitted(&stored, &admit)?)
             }
             PositionedRow::Flat => {
                 let position = self.flat_position();
-                (Vec::from(position.key()), position.payload()?)
+                (Vec::from(position.key()), position.payload(&admit)?)
             }
             PositionedRow::Held(place) => {
                 let key = Vec::from(self.position_key(&row));
-                (key, crate::nodes::head::stored(&self.held_value(place)))
+                (key, admitted(&self.held_value(place), &admit)?)
             }
         })
     }
@@ -872,7 +934,7 @@ pub(crate) fn child_held(
         chain,
         layers,
         &Target { child: None, key: key.as_slice() },
-        &mut Charge::default(),
+        &mut crate::import::charge(publication.budget.as_ref(), 0)?,
         &mut |value| Ok(value.is_some()),
     )
 }
@@ -883,12 +945,12 @@ pub(crate) fn reconstructed(
     chain: &H256,
     block: u32,
     root: &H256,
-) -> Result<MerkleValues, StoreError> {
-    let (values, _) = merkle(publication, block, None, chain)?;
+) -> Result<(MerkleValues, Charge), StoreError> {
+    let (values, charge) = merkle(publication, block, publication.budget.as_ref(), chain)?;
     if values.root() != *root {
         return Err(StoreError::RecordMismatch);
     }
-    Ok(values)
+    Ok((values, charge))
 }
 
 /// A copy of `value`, charged to `charge`.
@@ -1414,6 +1476,7 @@ pub(crate) fn merkle(
         let base = canonical_base(base, &mut charge)?;
         return merkle_values(&base, values, charge);
     }
+    let mut pass = crate::import::Pass::default();
     for (_, span, journal) in &published.sources {
         if *span.start() > at {
             break;
@@ -1422,6 +1485,10 @@ pub(crate) fn merkle(
         for crate::changes::MerkleRow { key, value } in
             changed.flat_map(|changes| changes.merkle_rows())
         {
+            pass.row(
+                &charge,
+                key.len() + 1 + value.as_ref().map(|stored| stored.bytes.len()).unwrap_or(0),
+            )?;
             replace(&mut values, key, value.as_ref(), &mut charge)?;
         }
     }
@@ -1432,7 +1499,12 @@ pub(crate) fn merkle(
 fn canonical_base(base: Versions, charge: &mut Charge) -> Result<MerkleValues, StoreError> {
     charge.grow(base.len() * size_of::<(Key<Vec<u8>>, bool, Vec<u8>)>())?;
     let mut rows = Vec::with_capacity(base.len());
+    let mut pass = crate::import::Pass::default();
     for (key, value) in base {
+        pass.row(
+            charge,
+            key.len() + 1 + value.as_ref().map(|stored| stored.bytes.len()).unwrap_or(0),
+        )?;
         let Some(datum) = value else { return Err(StoreError::MalformedPage) };
         charge.grow(key.len())?;
         let entry = Entry::of(&key).into_owned();
@@ -1449,7 +1521,12 @@ fn merkle_values(
 ) -> Result<(MerkleValues, Charge), StoreError> {
     charge.grow(values.len() * size_of::<(Key<Vec<u8>>, Option<StorageBytes<Vec<u8>>>)>())?;
     let mut changes = Vec::with_capacity(values.len());
+    let mut pass = crate::import::Pass::default();
     for (key, value) in values {
+        pass.row(
+            &charge,
+            key.len() + 1 + value.as_ref().map(|stored| stored.bytes.len()).unwrap_or(0),
+        )?;
         charge.grow(key.len())?;
         changes.push((Entry::of(&key).into_owned(), value));
     }
@@ -1620,10 +1697,12 @@ fn read_merkle(
         None,
     );
     rows.latest();
+    let mut pass = crate::import::Pass::default();
     // Bound: consume batches until the latest rows run out or an error occurs.
     while let Some(required) = rows.required()? {
         let _row_guard = crate::import::charge(charge.budget(), required)?;
         for row in rows.read(required)?.into_iter().flatten() {
+            pass.row(charge, row.key().len() + row.payload().len() + 1)?;
             let value = file::storage(row.payload())?;
             replace(values, row.key(), value.as_ref(), charge)?;
         }

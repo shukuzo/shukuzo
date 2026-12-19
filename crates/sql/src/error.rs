@@ -41,8 +41,6 @@ pub(crate) enum SqlError {
         /// The session's block.
         head: u32,
     },
-    /// The client refused to pin a block.
-    PinBlock(Box<sc_client_api::blockchain::Error>),
     /// The store failed; the inner error says why.
     Read(StoreError),
     /// The statement holds more bytes than a statement may.
@@ -103,13 +101,6 @@ impl SqlError {
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => ErrorKind::Request,
             Self::InvalidSchema(source) => core_kind(source.kind()),
-            Self::PinBlock(source) => {
-                if matches!(**source, sc_client_api::blockchain::Error::UnknownBlock(_)) {
-                    ErrorKind::Unavailable
-                } else {
-                    ErrorKind::Backend
-                }
-            }
             Self::Read(source) => source.kind(),
         }
     }
@@ -145,7 +136,6 @@ impl fmt::Display for SqlError {
                     "{written}: this node holds no timed block through the session block {head}."
                 ),
             },
-            Self::PinBlock(_) => f.write_str("client refused to pin the block"),
             Self::Read(source) => source.fmt_fact(f),
             Self::StatementTooLong { bytes } => write!(
                 f,
@@ -181,7 +171,6 @@ impl error::Error for SqlError {
         match self {
             Self::BuildBatch(source) => Some(source),
             Self::InvalidSchema(source) => Some(source),
-            Self::PinBlock(source) => Some(source.as_ref()),
             Self::Read(source) => Some(source),
             Self::BlockNotKept(_)
             | Self::ExpandedTooLarge
@@ -490,6 +479,13 @@ fn causes(failure: &(dyn error::Error + 'static), depth: Depth) -> Refusal {
     };
     let cause = failure.source().map(|cause| causes(cause, below).text);
     Refusal::new(class, shukuzo_core::error::joined(core::iter::once(head).chain(cause)))
+}
+
+/// Restores a statement failure with the operation that issued the request.
+pub(crate) fn remote(
+    operation: &'static str,
+) -> impl Fn(crate::boundary::Failure) -> DataFusionError + Copy {
+    move |failure| failure.into_error().context(operation)
 }
 
 /// Converts a typed upstream or store error once, naming the operation it ended.

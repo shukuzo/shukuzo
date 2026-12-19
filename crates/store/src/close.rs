@@ -417,6 +417,7 @@ fn applied_state(
         &hash,
         crate::store::Hold::Work(store.core().lease(end)),
         |metrics| &metrics.head,
+        &mut shukuzo_core::memory::Charge::default(),
     )?;
     Ok(Opened { state, view })
 }

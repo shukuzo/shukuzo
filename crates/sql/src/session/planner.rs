@@ -594,9 +594,14 @@ fn at_time(
     let values = relation::simplified(&options, vec![expr])?;
     let [value] = values.as_slice() else { return Err(invalid_time_version(expression)) };
     let Some(instant) = time::value(value) else { return Err(invalid_time_version(expression)) };
-    let clock = statement.view.clock().map_err(error::external("timestamp"))?;
-    let head = statement.tables.head.header().number;
-    time::resolve(&clock, head, instant, &format!("{written} {expression}"))
+    let blocks = statement
+        .client
+        .resolve(vec![(instant, format!("{written} {expression}"))])
+        .map_err(crate::boundary::Failure::into_error)?;
+    let [block] = blocks.as_slice() else {
+        return Err(crate::boundary::Failure::Malformed.into_error());
+    };
+    Ok(*block)
 }
 
 fn invalid_time_version(expression: &ast::Expr) -> DataFusionError {

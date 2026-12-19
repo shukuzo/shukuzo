@@ -105,7 +105,7 @@ impl Projection {
             ss58: self.source.ss58,
             errors: self.errors.as_mut(),
             point_block,
-            view: self.source.view.as_ref(),
+            client: self.source.client.as_deref(),
         }
     }
 
@@ -123,7 +123,7 @@ impl Projection {
             }
             None => history::first(self.remaining.as_ref().unwrap_or(blocks), self.reverse),
         };
-        if let Some(view) = &source.view
+        if let Some(view) = &source.client
             && let Some(typed) = input.typed.as_deref()
             && let Some(aligned) = typed.aligned.as_deref()
         {
@@ -131,7 +131,7 @@ impl Projection {
                 history::Declared::Bodies { source: body, calls: _ } => Some(body),
                 history::Declared::Storage(_) => None,
             };
-            aligned.require(&view.declarations, block, body, &mut self.output)?;
+            aligned.require(view, block, body, &mut self.output)?;
         }
         if !matches!(
             input.read,
@@ -274,7 +274,7 @@ impl Projection {
                     ss58: source.ss58,
                     errors: errors.as_deref_mut(),
                     point_block: None,
-                    view: source.view.as_ref(),
+                    client: source.client.as_deref(),
                 },
             )
             .map(Some)
@@ -316,7 +316,7 @@ impl Projection {
             ss58: source.ss58,
             errors,
             point_block: None,
-            view: source.view.as_ref(),
+            client: source.client.as_deref(),
         };
         decode::bodies(&batch, typed, &mut decoding).map(Some)
     }
@@ -427,10 +427,9 @@ pub(crate) fn batches(
         .inputs
         .iter()
         .any(|input| input.typed.as_deref().is_some_and(history::Typed::uses_errors));
-    let errors = if uses_errors && let Some(view) = &source.view {
+    let errors = if uses_errors && let Some(view) = &source.client {
         Some(crate::errors::Errors::new(
-            view.declarations.clone(),
-            source.ss58,
+            view,
             crate::errors::ResolutionPoint::Execution,
             output.split(0),
         ))

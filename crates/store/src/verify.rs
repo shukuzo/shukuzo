@@ -245,9 +245,20 @@ pub(crate) fn root(
 ) -> Result<H256, StoreError> {
     let workspace = workspace(values)?;
     charge.grow(workspace)?;
-    let root = values.root();
+    let root = fold(values, None, charge);
     charge.shrink(workspace);
-    Ok(root)
+    root
+}
+
+pub(crate) fn fold<'fold>(
+    values: &'fold MerkleValues,
+    db: Option<&'fold mut dyn hash_db::HashDB<BlakeTwo256, Vec<u8>>>,
+    charge: &shukuzo_core::memory::Charge,
+) -> Result<H256, StoreError> {
+    let mut pass = crate::import::Pass::default();
+    values.try_fold(db, |element| {
+        pass.row(charge, element.key().len() + element.value().bytes.len() + 1)
+    })
 }
 
 /// Children of a branch node in the trie layout.
@@ -267,6 +278,16 @@ fn workspace(values: &MerkleValues) -> Result<usize, StoreError> {
     trie_workspace(keys, value, values.elements().len())
 }
 
+/// Branch header, partial key, child references and value of one encoded node.
+pub(crate) fn node_bytes(keys: usize, value: usize) -> Option<usize> {
+    5_usize
+        .checked_add(keys.checked_mul(2)?.div_ceil(255))?
+        .checked_add(keys)?
+        .checked_add(5)?
+        .checked_add(BRANCH_CHILDREN * (1 + 32))?
+        .checked_add(value)
+}
+
 /// Workspace shared by commitment folding and native proof trie construction.
 pub(crate) fn trie_workspace(
     keys: usize,
@@ -280,12 +301,7 @@ pub(crate) fn trie_workspace(
             Option<[u8; size_of::<usize>()]>,
             usize,
         )>())?;
-        let node = 5_usize
-            .checked_add(keys.checked_mul(2)?.div_ceil(255))?
-            .checked_add(keys)?
-            .checked_add(5)?
-            .checked_add(BRANCH_CHILDREN * (1 + 32))?
-            .checked_add(value)?;
+        let node = node_bytes(keys, value)?;
         stack
             .checked_add(node.checked_mul(5)?)?
             .checked_add(3 * BRANCH_CHILDREN * size_of::<Option<trie_db::ChildReference<H256>>>())?
@@ -352,7 +368,8 @@ pub(crate) fn apply(
         bytes = sum;
     }
     finality::admission(admit, bytes)?;
-    Ok(previous.apply(changes, |key, _| key.len() * 2)?)
+    let mut pass = crate::import::Pass::default();
+    previous.try_apply(changes, |key, _| key.len() * 2, |size| pass.row(admit, size))
 }
 
 /// Kept immutable arrays, shared payloads, native node plans and their owning charge.
@@ -438,7 +455,13 @@ pub(crate) fn canonical(
         bytes = sum;
     }
     finality::admission(admit, bytes)?;
-    Ok(MerkleValues::try_new(rows)?)
+    let mut pass = crate::import::Pass::default();
+    let mut elements = Vec::with_capacity(rows.len());
+    for shukuzo_core::merkle::Row { entry, value } in rows {
+        pass.row(admit, entry.bytes().len() + 1 + value.bytes.len())?;
+        elements.push(shukuzo_core::merkle::Element::try_new(entry, value)?);
+    }
+    Ok(MerkleValues::try_from_elements(elements)?)
 }
 
 #[cfg(test)]

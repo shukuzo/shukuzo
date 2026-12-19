@@ -16,7 +16,6 @@ mod host;
 mod wide_multiply;
 mod worker;
 
-use core::any::TypeId;
 use core::fmt;
 use core::hash::BuildHasherDefault;
 use core::num::NonZeroU32;
@@ -39,8 +38,8 @@ use schnellru::{ByLength, LruMap};
 use shukuzo_wasm_form::Directory;
 use shukuzo_wasm_memory::{Access, Bound, BoundStore, FixedView, Growing, InstantiateError, View};
 use sp_core::traits::{
-    CallContext, CodeExecutor, Externalities, ExternalitiesExt as _, FetchRuntimeCode as _,
-    ReadRuntimeVersion, RuntimeCode,
+    CallContext, CodeExecutor, Externalities, FetchRuntimeCode as _, ReadRuntimeVersion,
+    RuntimeCode,
 };
 use sp_version::RuntimeVersion;
 use sp_wasm_interface::{
@@ -50,32 +49,6 @@ use wasmtime::{
     Caller, Engine, ExternType, FuncType, InstanceAllocationStrategy, InstancePre, Linker, Module,
     OptLevel, PoolingAllocationConfig, ProfilingStrategy, Store, Val, ValType, WasmFeatures,
 };
-
-type AdmitOutput = Box<dyn FnOnce(&[u8]) -> Option<Vec<u8>> + Send>;
-
-/// A caller's one-shot consumer of a validated return in instance memory.
-pub struct OutputAdmission(Option<AdmitOutput>);
-
-impl OutputAdmission {
-    /// The consumer supplies the SDK result, or refuses the call.
-    pub fn new<F: FnOnce(&[u8]) -> Option<Vec<u8>> + Send + 'static>(admit: F) -> Self {
-        Self(Some(Box::new(admit)))
-    }
-}
-
-impl sp_externalities::Extension for OutputAdmission {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "type erasure is required by the SDK extension trait"
-    )]
-    fn as_mut_any(&mut self) -> &mut dyn core::any::Any {
-        self
-    }
-
-    fn type_id(&self) -> TypeId {
-        TypeId::of::<Self>()
-    }
-}
 
 /// The wasm page, in bytes.
 const PAGE_BYTES: usize = 65536;
@@ -130,7 +103,6 @@ pub type HostFunctions = (
 #[derive(Clone)]
 pub struct Executor {
     shared: Arc<Shared>,
-    output_admission: bool,
 }
 
 /// The files retained by one importing store at open.
@@ -395,8 +367,6 @@ enum CallError {
     MissingHeapBase,
     /// The module exports no `memory`.
     MissingMemory,
-    /// The caller refused memory for a validated return.
-    OutputRefused,
     /// The runtime trapped after it registered a panic message, attached.
     Panic(Box<MessageWithBacktrace>),
     /// The runtime was not prepared.
@@ -489,7 +459,7 @@ pub enum MissingImports {
 
 /// A taken slot, released when dropped.
 #[clippy::has_significant_drop]
-struct Slot<'instances>(&'instances Instances);
+pub struct Slot<'instances>(&'instances Instances);
 
 /// The store's data for one call.
 #[derive(Default)]
@@ -582,7 +552,6 @@ impl Executor {
                 },
                 heap_pages,
             }),
-            output_admission: false,
         })
     }
 
@@ -647,12 +616,10 @@ impl Executor {
         Ok(version)
     }
 
-    /// Shares this executor's runtimes with an SDK state machine, whose externalities support
-    /// output admission extensions.
-    pub fn for_state_machine(&self) -> Self {
-        let mut executor = self.clone();
-        executor.output_admission = true;
-        executor
+    /// Holds an off-chain instance while an import test advances the chain.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn occupy_offchain(&self) -> Slot<'_> {
+        self.shared.instances.take(CallContext::Offchain)
     }
 
     /// Executes a runtime export, returning absence only if the selected module does not export
@@ -725,23 +692,18 @@ impl Executor {
 
     fn contextual_call(
         &self,
-        mut ext: &mut dyn Externalities,
+        ext: &mut dyn Externalities,
         runtime_code: &RuntimeCode<'_>,
         method: &str,
         data: &[u8],
         context: CallContext,
     ) -> Result<Vec<u8>, CallError> {
         tracing::trace!(target: "executor", %method, "Executing function");
-        let admission = if self.output_admission {
-            ext.extension::<OutputAdmission>().and_then(|output| output.0.take())
-        } else {
-            None
-        };
         let heap_pages = self.context_heap_pages(runtime_code, context);
         let runtime = self.runtime(ext, runtime_code, heap_pages)?;
         match sc_executor::with_externalities_safe(
             ext,
-            AssertUnwindSafe(|| runtime.call(&self.shared, method, data, context, admission)),
+            AssertUnwindSafe(|| runtime.call(&self.shared, method, data, context)),
         ) {
             Ok(result) => result,
             Err(unwound) => Err(CallError::Unwind(Box::new(unwound))),
@@ -767,7 +729,7 @@ impl Executor {
             .map_err(|refused| CallError::CreateModule(refused.wasm()))?;
         match sc_executor::with_externalities_safe(
             ext,
-            AssertUnwindSafe(|| invoke(&instance_pre, export_name, call_data, None)),
+            AssertUnwindSafe(|| invoke(&instance_pre, export_name, call_data)),
         ) {
             Ok(result) => result,
             Err(unwound) => Err(CallError::Unwind(Box::new(unwound))),
@@ -899,7 +861,7 @@ impl Runtime {
             let Ok(answer) = sc_executor::with_externalities_safe(
                 ext,
                 AssertUnwindSafe(|| {
-                    runtime.call(shared, "Core_version", &[], CallContext::Onchain, None)
+                    runtime.call(shared, "Core_version", &[], CallContext::Onchain)
                 }),
             ) else {
                 return Err(Refused::Wasm(WasmError::Instantiation(String::from(
@@ -929,10 +891,9 @@ impl Runtime {
         method: &str,
         data: &[u8],
         context: CallContext,
-        admission: Option<AdmitOutput>,
     ) -> Result<Vec<u8>, CallError> {
         let _slot_guard = shared.instances.take(context);
-        invoke(&self.instance_pre, method, data, admission)
+        invoke(&self.instance_pre, method, data)
     }
 }
 
@@ -976,7 +937,6 @@ fn invoke<V: View>(
     instance_pre: &InstancePre<Bound<Guest, V>>,
     method: &str,
     data: &[u8],
-    admission: Option<AdmitOutput>,
 ) -> Result<Vec<u8>, CallError> {
     let mut store = match BoundStore::instantiate(instance_pre, "memory", Guest::default()) {
         Ok(store) => store,
@@ -1034,10 +994,7 @@ fn invoke<V: View>(
     else {
         return Err(CallError::InvalidOutputRange);
     };
-    match admission {
-        Some(consume) => consume(slice).ok_or(CallError::OutputRefused),
-        None => Ok(Box::<[u8]>::from(slice).into_vec()),
-    }
+    Ok(Box::<[u8]>::from(slice).into_vec())
 }
 
 /// Calls `entry` once and asserts the allocator did not overflow during it.
@@ -1127,7 +1084,6 @@ fn sdk(failure: CallError, method: &str) -> Error {
         CallError::MissingExport => Error::from(format!("Exported method {method} is not found")),
         CallError::MissingHeapBase => Error::from("__heap_base is not found"),
         CallError::MissingMemory => Error::from("memory is not exported under `memory` name"),
-        CallError::OutputRefused => Error::from("the caller refused the runtime result"),
         CallError::Panic(message) => Error::AbortedDueToPanic(*message),
         CallError::Prepare(source) => Error::RuntimeConstruction(source),
         CallError::Unpreparable(code) => Error::RuntimeConstruction(code.wasm()),

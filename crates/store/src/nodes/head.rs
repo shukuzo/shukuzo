@@ -79,6 +79,13 @@ pub(crate) enum Payload {
 }
 
 impl Payload {
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(bytes) => bytes.len(),
+            Self::Hashed(_) => H256::len_bytes(),
+        }
+    }
+
     fn node(&self) -> trie_db::node::Value<'_> {
         match self {
             Self::Inline(bytes) => trie_db::node::Value::Inline(bytes),
@@ -89,6 +96,11 @@ impl Payload {
 
 /// The state's rows as an update or a read of this trie needs them.
 pub(crate) trait Rows {
+    /// Reserve the copies and encoded node the caller will keep through its reply.
+    fn admit(&self, _bytes: usize) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// The first key after `after`, or the first where it is `None`, whose first `nibbles`
     /// nibbles are those of `path`, with its value.
     fn first(
@@ -1163,6 +1175,7 @@ impl Trie {
         let (bytes, odd) = *prefix;
         let at_root = bytes.is_empty() && odd.is_none();
         if at_root && self.top.is_none() && *hash == merkle::EMPTY_TRIE_ROOT {
+            rows.admit(Codec::empty_node().len())?;
             return Ok(Some(Vec::from(Codec::empty_node())));
         }
         let count = nibbles(bytes) + usize::from(odd.is_some());
@@ -1175,6 +1188,10 @@ impl Trie {
                 NodeRef::Leaf(reference) => {
                     let (key, value) = rows.only(&path, start)?;
                     if start == count && reference.hash() == Some(*hash) {
+                        rows.admit(
+                            crate::verify::node_bytes(key.len(), value.len())
+                                .ok_or(StoreError::SizeOverflow)?,
+                        )?;
                         let partial = trie_db::NibbleSlice::new_offset(&key, start);
                         let encoded =
                             Codec::leaf_node(partial.right_iter(), partial.len(), value.node());
@@ -1187,6 +1204,11 @@ impl Trie {
                 }
                 NodeRef::Branch(branch) => {
                     if start == count && branch.reference.hash() == Some(*hash) {
+                        let value = branch.value.as_deref().map(Payload::len).unwrap_or(0);
+                        rows.admit(
+                            crate::verify::node_bytes(branch.partial.len().div_ceil(2), value)
+                                .ok_or(StoreError::SizeOverflow)?,
+                        )?;
                         return Ok(Some(branch.encode()));
                     }
                     branch

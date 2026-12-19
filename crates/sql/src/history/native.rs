@@ -15,9 +15,8 @@ use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::file::{Row, Storage, Version};
-use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{Direction, History, cursor};
-use shukuzo_store::{ReadView, StoreError, schema};
+use shukuzo_store::import::{Direction, cursor};
+use shukuzo_store::{StoreError, schema};
 
 use crate::boundary::{self, Client, Failure};
 use crate::history::{self, Capture, Input, Read, Scan, Typed};
@@ -750,7 +749,7 @@ fn point_rows(
 /// Streams stored writes and removals of one key across D1 sub-spans in `Forward` or `Reverse`
 /// order, counting bytes and distinct blocks once into `StatementControl`.
 pub(crate) struct KeyWrites {
-    client: Arc<Client>,
+    captured: Capture,
     entry: Entry,
     key: Vec<u8>,
     direction: Direction,
@@ -770,14 +769,11 @@ pub(crate) struct KeyWriteSpec<'spec> {
 
 /// Opens a bounded D1 write stream for `spec.key` under `spec.entry` across `spec.blocks`.
 pub(crate) fn key_writes(
-    view: &ReadView,
-    head: &Finalized,
-    _captured: Arc<History>,
+    captured: Capture,
     spec: KeyWriteSpec<'_>,
-    _pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     control: Option<Arc<StatementControl>>,
 ) -> Result<KeyWrites> {
-    let client = boundary::loopback(view.clone(), head, None)?;
+    let client = &captured.client;
     let mut spans = if spec.blocks.is_empty() {
         Vec::new()
     } else {
@@ -789,7 +785,7 @@ pub(crate) fn key_writes(
         spans.reverse();
     }
     Ok(KeyWrites {
-        client,
+        captured,
         entry: spec.entry,
         key: Vec::from(spec.key),
         direction: spec.direction,
@@ -818,8 +814,7 @@ impl KeyWrites {
         loop {
             if self.cursor.is_none() {
                 let Some(span) = self.spans.pop() else { return Ok(None) };
-                let captured = Capture::history(&self.client, &self.entry, span.clone(), "events")?;
-                let cursor = captured.scan(
+                let cursor = self.captured.scan(
                     Storage::Changes(self.entry.clone()),
                     span,
                     self.direction,

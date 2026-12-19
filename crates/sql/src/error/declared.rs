@@ -5,9 +5,10 @@ use core::ops::RangeInclusive;
 use arrow::datatypes::Field;
 use datafusion::common::{DataFusionError, Result, TableReference};
 use shukuzo_core::memory::Charge;
-use shukuzo_store::code::declared::{Held, Outcomes, Run, Runtime, Unread};
-use shukuzo_store::{ReadView, StoreError};
+use shukuzo_store::StoreError;
+use shukuzo_store::code::declared::{Held, Kind, Outcomes, Run, Runtime, Unread};
 
+use crate::boundary::Client;
 use crate::error::{self, SqlError};
 
 #[derive(Clone, Copy)]
@@ -23,45 +24,33 @@ fn join(names: &[String], conjunction: &str) -> String {
 }
 
 impl Rule {
-    pub(crate) fn enter(
+    pub(crate) fn resolve(
         self,
-        view: &ReadView,
+        client: &Client,
         block: u32,
         written: &dyn core::fmt::Display,
         charge: &mut Charge,
     ) -> Result<Run> {
-        let Some(run) = view
-            .runtime_runs(&(block..=block), charge)
-            .map_err(error::external("declarations"))?
-            .pop()
+        let Some(run) =
+            client.runtime_runs(block..=block).map_err(error::remote("declarations"))?.pop()
         else {
-            return Err(self.missing(view, block));
+            return Err(self.missing(client, block));
         };
-        self.check(view, &run, written, charge)?;
+        crate::table::retain(&run, charge)?;
+        self.check(client, &run, written)?;
         Ok(run)
     }
 
     pub(crate) fn check(
         self,
-        view: &ReadView,
+        client: &Client,
         run: &Run,
         written: &dyn core::fmt::Display,
-        charge: &mut Charge,
     ) -> Result<()> {
         if run.resolution.as_ref().is_ok_and(|outcomes| self.accepts(outcomes)) {
             return Ok(());
         }
-        let mut next = None;
-        let start = run.blocks.end().saturating_add(1);
-        view.visit_runtimes(&(start..=u32::MAX), charge, |later, _owner| {
-            if later.resolution.as_ref().is_ok_and(|outcomes| self.accepts(outcomes)) {
-                next = Some(*later.blocks.start());
-                return Ok(false);
-            }
-            Ok(true)
-        })
-        .map_err(error::external("declarations"))?;
-        Err(error::converted(self.refusal(run, written, next)))
+        Err(self.rejected(client, run, written)?)
     }
 
     pub(crate) fn refusal(
@@ -75,6 +64,21 @@ impl Rule {
             Err(reason) => unread(reason, next),
         };
         undeclared(run, written, outcome)
+    }
+
+    fn rejected(
+        self,
+        client: &Client,
+        run: &Run,
+        written: &dyn core::fmt::Display,
+    ) -> Result<DataFusionError> {
+        let start = run.blocks.end().saturating_add(1);
+        let runs = client.runtime_runs(start..=u32::MAX).map_err(error::remote("declarations"))?;
+        let next = runs
+            .iter()
+            .find(|later| later.resolution.as_ref().is_ok_and(|outcomes| self.accepts(outcomes)))
+            .map(|later| *later.blocks.start());
+        Ok(error::converted(self.refusal(run, written, next)))
     }
 
     fn accepts(self, outcomes: &Outcomes) -> bool {
@@ -123,20 +127,20 @@ impl Rule {
         }
     }
 
-    fn missing(self, view: &ReadView, block: u32) -> DataFusionError {
+    fn missing(self, client: &Client, block: u32) -> DataFusionError {
         let operation = match self {
             Self::Events | Self::Account => "events",
             Self::Call => "extrinsics",
         };
-        missing_runtime(view, operation, block)
+        missing_runtime(client, operation, block)
     }
 }
 
-fn missing_runtime(view: &ReadView, operation: &'static str, block: u32) -> DataFusionError {
-    let error = match view.selection(block) {
+fn missing_runtime(client: &Client, operation: &'static str, block: u32) -> DataFusionError {
+    let error = match client.selection(block) {
         Ok((_, Runtime::Missing)) => StoreError::MissingMetadata { block },
         Ok((_, Runtime::Read(_) | Runtime::Unread(_))) => StoreError::RecordMismatch,
-        Err(error) => error,
+        Err(error) => return error.into_error().context(operation),
     };
     error::external(operation)(error)
 }
@@ -232,16 +236,14 @@ pub(crate) fn column(
 
 /// An unreadable envelope prevents reading its fields, but not the positions in a body.
 pub(crate) fn envelope(
-    view: &ReadView,
+    client: &Client,
     block: u32,
     written: &str,
     held: &Held,
-    charge: &mut Charge,
 ) -> Result<DataFusionError> {
-    let Some(run) =
-        view.runtime_runs(&(block..=block), charge).map_err(error::external("extrinsics"))?.pop()
+    let Some(run) = client.runtime_runs(block..=block).map_err(error::remote("extrinsics"))?.pop()
     else {
-        return Ok(Rule::Call.missing(view, block));
+        return Ok(Rule::Call.missing(client, block));
     };
     let reason = match (&run.resolution, held) {
         (Err(reason), _) => format!("metadata this node does not read ({reason})"),
@@ -255,16 +257,17 @@ pub(crate) fn envelope(
     };
     let mut next = None;
     let start = run.blocks.end().saturating_add(1);
-    view.visit_runtimes(&(start..=u32::MAX), charge, |later, mut owner| {
-        let first = *later.blocks.start();
-        let rows = view.extensions(&(first..=first), &mut owner)?;
+    let later = client.runtime_runs(start..=u32::MAX).map_err(error::remote("extrinsics"))?;
+    for candidate in later {
+        let first = *candidate.blocks.start();
+        let rows = client
+            .declaration_runs(Kind::Extension, String::new(), String::new(), first..=first)
+            .map_err(error::remote("extrinsics"))?;
         if matches!(rows.last(), Some((_, Held::Typed { declared: Some(_), retained: _ }))) {
             next = Some(first);
-            return Ok(false);
+            break;
         }
-        Ok(true)
-    })
-    .map_err(error::external("extrinsics"))?;
+    }
     let next = next.map(|first| format!("The next readable envelope starts at block {first}."));
     Ok(column(
         &written,
@@ -276,8 +279,8 @@ pub(crate) fn envelope(
 }
 
 /// The stored failure at the runtime that typed the requested block.
-pub(crate) fn failed(
-    view: &ReadView,
+pub(crate) fn failure(
+    client: &Client,
     block: u32,
     written: &dyn core::fmt::Display,
     what: &str,
@@ -285,31 +288,31 @@ pub(crate) fn failed(
     charge: &mut Charge,
 ) -> Result<DataFusionError> {
     let Some(run) =
-        view.runtime_runs(&(block..=block), charge).map_err(error::external("declarations"))?.pop()
+        client.runtime_runs(block..=block).map_err(error::remote("declarations"))?.pop()
     else {
-        return Err(missing_runtime(view, "declarations", block));
+        return Err(missing_runtime(client, "declarations", block));
     };
+    crate::table::retain(&run, charge)?;
     Ok(failed_run(&run, written, what, reason))
 }
 
 /// The stored failure at the post-state runtime holding at `block`.
 pub(crate) fn failed_post_state(
-    view: &ReadView,
+    client: &Client,
     block: u32,
     written: &dyn core::fmt::Display,
     what: &str,
     reason: Option<&Unread>,
     charge: &mut Charge,
 ) -> Result<DataFusionError> {
-    let Some(run) =
-        view.post_state_runtime(block, charge).map_err(error::external("declarations"))?
-    else {
+    let Some(run) = client.post_state_runtime(block).map_err(error::remote("declarations"))? else {
         return Err(error::external("declarations")(StoreError::RecordMismatch));
     };
+    crate::table::retain(&run, charge)?;
     Ok(failed_run(&run, written, what, reason))
 }
 
-fn failed_run(
+pub(crate) fn failed_run(
     run: &Run,
     written: &dyn core::fmt::Display,
     what: &str,

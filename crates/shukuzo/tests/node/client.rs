@@ -955,17 +955,12 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
     (store, client, tasks, blocks)
 }
 
-/// The rows of `sql` at the store's finalized head, with runtime calls through `client`.
-async fn query(
-    store: &Arc<Store>,
-    client: &service::Client,
-    sql: &str,
-) -> Result<RecordBatch, String> {
+/// The rows of `sql` at the store's finalized head.
+async fn query(store: &Arc<Store>, sql: &str) -> Result<RecordBatch, String> {
     wait::completed("the SQL query returns its batch", async {
         let head = store.finalized(None).unwrap().unwrap();
         // reason: an edge renders an error with its cause chain.
-        let source =
-            Head::new(Arc::clone(store)).with_executor(Arc::new(client.executor().clone()));
+        let source = Head::new(Arc::clone(store));
         let sql = sql.to_owned();
         let batches = tokio::task::spawn_blocking(move || {
             Session::try_new(&source, head, 64 << 20)
@@ -1022,7 +1017,6 @@ async fn runtime_calls_are_typed_by_metadata() {
     let version = RuntimeVersion::decode_all(&mut call("Core_version", &[]).as_slice()).unwrap();
     let rows = query(
         &store,
-        &client,
         "SELECT value.spec_name, value.spec_version, cardinality(value.apis), value.apis[1]['_1'] \
          FROM (SELECT Core.version(block => 1) AS value)",
     )
@@ -1040,10 +1034,9 @@ async fn runtime_calls_are_typed_by_metadata() {
 
     let versions =
         Vec::<u32>::decode_all(&mut call("Metadata_metadata_versions", &[]).as_slice()).unwrap();
-    let rows =
-        query(&store, &client, "SELECT CAST(Metadata.metadata_versions(block => 1) AS VARCHAR)")
-            .await
-            .unwrap();
+    let rows = query(&store, "SELECT CAST(Metadata.metadata_versions(block => 1) AS VARCHAR)")
+        .await
+        .unwrap();
     assert_eq!(
         text(&rows, 0),
         format!("[{}]", versions.iter().map(u32::to_string).collect::<Vec<_>>().join(", "))
@@ -1054,7 +1047,6 @@ async fn runtime_calls_are_typed_by_metadata() {
         u32::decode_all(&mut call("AccountNonceApi_account_nonce", &account).as_slice()).unwrap();
     let rows = query(
         &store,
-        &client,
         &format!("SELECT AccountNonceApi.account_nonce(X'{}', block => 1)", hex::encode(account)),
     )
     .await
@@ -1069,24 +1061,17 @@ async fn runtime_calls_are_typed_by_metadata() {
         42_u16.into(),
     );
     let rows =
-        query(&store, &client, &format!("SELECT AccountNonceApi.account_nonce('{address}')"))
-            .await
-            .unwrap();
+        query(&store, &format!("SELECT AccountNonceApi.account_nonce('{address}')")).await.unwrap();
     assert_eq!(text(&rows, 0), nonce.to_string());
 
     let dynamic = call("SubnetInfoRuntimeApi_get_dynamic_info", &1_u16.encode());
-    let rows = query(
-        &store,
-        &client,
-        "SELECT SubnetInfoRuntimeApi.get_dynamic_info(1, block => 1) IS NULL",
-    )
-    .await
-    .unwrap();
+    let rows = query(&store, "SELECT SubnetInfoRuntimeApi.get_dynamic_info(1, block => 1) IS NULL")
+        .await
+        .unwrap();
     assert_eq!(text(&rows, 0), (dynamic == [0]).to_string());
 
-    let error = query(&store, &client, "SELECT AccountNonceApi.account_nonce(block => 1)")
-        .await
-        .unwrap_err();
+    let error =
+        query(&store, "SELECT AccountNonceApi.account_nonce(block => 1)").await.unwrap_err();
     assert_eq!(
         error,
         "Error during planning: AccountNonceApi.account_nonce declares 1 input and takes one optional named block or timestamp"
@@ -1101,7 +1086,7 @@ async fn runtime_calls_are_typed_by_metadata() {
 async fn runtime_call_set_follows_upgrades() {
     let (subtensor, ..) = support::subtensor();
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, client, _tasks, _) = upgraded(directory.path());
+    let (store, _client, _tasks, _) = upgraded(directory.path());
     let (any, name) = any_proxy_type(subtensor);
     let account = hex::encode([7; 32]);
 
@@ -1163,10 +1148,6 @@ async fn runtime_call_set_follows_upgrades() {
             Err("no history is kept at block 100001"),
         ),
         (
-            "SELECT AccountNonceApi.account_nonce(X'00', block => block + 100000) FROM blocks WHERE block = 1".to_owned(),
-            Err("no history is kept at block 100001"),
-        ),
-        (
             "SELECT Core.version(block => NULL) IS NULL".to_owned(),
             Ok("true".to_owned()),
         ),
@@ -1191,17 +1172,17 @@ async fn runtime_call_set_follows_upgrades() {
             Err("takes at most one final named argument, block or timestamp"),
         ),
     ] {
-        match (query(&store, &client, &sql).await, expected) {
+        match (query(&store, &sql).await, expected) {
             (Ok(rows), Ok(expected)) => assert_eq!(text(&rows, 0), expected, "{sql}"),
             (Err(error), Err(expected)) => assert!(error.contains(expected), "{sql}: {error}"),
             (actual, expected) => panic!("{sql}: {actual:?}, expected {expected:?}"),
         }
     }
     let call = format!("SELECT Proxy.is_superset({any}, {any}, block => 1) AS value");
-    let fields = query(&store, &client, &format!("DESCRIBE {call}")).await.unwrap();
+    let fields = query(&store, &format!("DESCRIBE {call}")).await.unwrap();
     assert_eq!(text(&fields, 0), "value");
     assert_eq!(fields.num_rows(), 1);
-    let _ = query(&store, &client, &format!("EXPLAIN {call}")).await.unwrap();
+    let _ = query(&store, &format!("EXPLAIN {call}")).await.unwrap();
 }
 
 /// A call plans only at a block whose state the store keeps, and keeps that state for its scan,
@@ -1295,10 +1276,10 @@ async fn calls_pin_their_block() {
         import(header);
     }
     let call = |block: u32| format!("SELECT Core.version(block => {block})['spec_version']");
-    let retained = query(&store, &client, &call(1)).await.unwrap();
+    let retained = query(&store, &call(1)).await.unwrap();
     assert_eq!(text(&retained, 0), "447");
     let head = store.finalized(None).unwrap().unwrap();
-    let source = Head::new(Arc::clone(&store)).with_executor(Arc::new(client.executor().clone()));
+    let source = Head::new(Arc::clone(&store));
     let reader = tokio::task::spawn_blocking(move || {
         Session::try_new(&source, head, 64 << 20).unwrap().execute(&call(2), Vec::new()).unwrap()
     })
@@ -2127,17 +2108,7 @@ fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         value: StorageBytes::hashed(code),
     };
     shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
-    let wasm = runtime::executor().for_state_machine();
-    let executor = Arc::new(
-        sc_service::LocalCallExecutor::new(
-            Arc::clone(&store),
-            wasm.clone(),
-            sc_service::ClientConfig::default(),
-            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
-        )
-        .unwrap(),
-    );
-    let source = Head::new(Arc::clone(&store)).with_executor(executor);
+    let source = Head::new(Arc::clone(&store));
     let read = |argument| {
         let head = store.finalized(None).unwrap().unwrap();
         let reader = Session::try_new(&source, head, 4 << 20)
@@ -2282,17 +2253,7 @@ fn runtime_call_results_require_complete_scale_and_decode_memory() {
         value: StorageBytes::hashed(code),
     };
     shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
-    let wasm = runtime::executor().for_state_machine();
-    let executor = Arc::new(
-        sc_service::LocalCallExecutor::new(
-            Arc::clone(&store),
-            wasm.clone(),
-            sc_service::ClientConfig::default(),
-            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
-        )
-        .unwrap(),
-    );
-    let source = Head::new(Arc::clone(&store)).with_executor(executor);
+    let source = Head::new(Arc::clone(&store));
     let read = |method, argument: &'static str, bytes| {
         let head = store.finalized(None).unwrap().unwrap();
         let reader = Session::try_new(&source, head, bytes)
@@ -2484,17 +2445,7 @@ fn call_series_uses_post_state_and_maps_arguments_by_name() {
         ((true, 9_u32).encode(), vec![1_u8]),
     );
     let (_directory, store, headers) = series_store([first, second, third]);
-    let wasm = runtime::executor().for_state_machine();
-    let executor = Arc::new(
-        sc_service::LocalCallExecutor::new(
-            Arc::clone(&store),
-            wasm.clone(),
-            sc_service::ClientConfig::default(),
-            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
-        )
-        .unwrap(),
-    );
-    let head = Head::new(Arc::clone(&store)).with_executor(executor);
+    let head = Head::new(Arc::clone(&store));
     let at_one = store.finalized(Some(&sp_runtime::generic::BlockId::Number(1))).unwrap().unwrap();
     let reader = Session::try_new(&head, at_one.clone(), 64 << 20).unwrap().execute(
         "SELECT block, timestamp, Example.read(true, block + 8, block => block) AS value FROM blocks ORDER BY block",
@@ -2558,17 +2509,7 @@ fn call_series_names_a_changed_result_declaration() {
     let second =
         series_code(2, Vec::new(), scale_info::meta_type::<bool>(), (Vec::new(), true.encode()));
     let (_directory, store, _) = series_store([first, second]);
-    let wasm = runtime::executor();
-    let executor = Arc::new(
-        sc_service::LocalCallExecutor::new(
-            Arc::clone(&store),
-            wasm.clone(),
-            sc_service::ClientConfig::default(),
-            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
-        )
-        .unwrap(),
-    );
-    let head = Head::new(Arc::clone(&store)).with_executor(executor);
+    let head = Head::new(Arc::clone(&store));
     let at = store.finalized(None).unwrap().unwrap();
     let error = call_error(
         Session::try_new(&head, at, 64 << 20).unwrap(),
@@ -2582,6 +2523,39 @@ fn call_series_names_a_changed_result_declaration() {
         ),
         "{error}"
     );
+}
+
+#[test]
+fn unavailable_state_precedes_skipped_and_invalid_arguments() {
+    let code = |spec| {
+        series_code(
+            spec,
+            vec![v15::RuntimeApiMethodParamMetadata {
+                name: "key",
+                ty: scale_info::meta_type::<[u8; 32]>(),
+            }],
+            scale_info::meta_type::<u32>(),
+            (vec![0; 32], 7_u32.encode()),
+        )
+    };
+    let (_directory, store, headers) = series_store([code(1), code(2)]);
+    let at = store.finalized(None).unwrap().unwrap();
+    let session =
+        || Session::try_new(&Head::new(Arc::clone(&store)), at.clone(), 64 << 20).unwrap();
+    let sql = |value: &str| {
+        format!("SELECT Example.read({value}, block => block - 1) FROM blocks WHERE block = 1")
+    };
+    let invalid = call_error(session(), &sql("X'00'"));
+    assert!(invalid.contains("block 0 (spec 1)") && invalid.contains("length"), "{invalid}");
+    let skipped = session().execute(&sql("NULL"), Vec::new()).unwrap().next().unwrap().unwrap();
+    assert_eq!(skipped.num_rows(), 1);
+    assert!(skipped.column(0).is_null(0));
+    store.record_first_kept_test(1).unwrap();
+    assert!(!store.have_state_at(headers[0].hash(), 0));
+    for input in ["NULL", "X'00'"] {
+        let error = call_error(session(), &sql(input));
+        assert!(error.contains("no history is kept at block 0"), "{input}: {error}");
+    }
 }
 
 #[test]
@@ -2601,7 +2575,15 @@ fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     let (forks, proofs) = generated::finality(&[&headers[1], &headers[2]]);
     let document = serde_json::to_vec(&spec::document("call-gap", top.clone(), &forks)).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::setup::store(directory.path(), &document, 32);
+    // Another store can drop while its compiler still has this same code queued.
+    let (chain, _) = shukuzo_store::chain::Request::try_new(
+        &document,
+        &runtime::isolated_executor(),
+        core::num::NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
+    let store = crate::setup::store_chain(directory.path(), chain);
     let fragments: Vec<_> = headers[1..]
         .iter()
         .zip(proofs)
@@ -2624,17 +2606,7 @@ fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         vec![(headers[1].clone(), Vec::new()), (headers[0].clone(), Vec::new())],
     )
     .unwrap();
-    let wasm = runtime::executor().for_state_machine();
-    let executor = Arc::new(
-        sc_service::LocalCallExecutor::new(
-            Arc::clone(&store),
-            wasm.clone(),
-            sc_service::ClientConfig::default(),
-            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
-        )
-        .unwrap(),
-    );
-    let head = Head::new(Arc::clone(&store)).with_executor(executor);
+    let head = Head::new(Arc::clone(&store));
     let at = store.finalized(None).unwrap().unwrap();
     let head_before = store.head();
     let revision_before = store.revision();
@@ -2888,17 +2860,7 @@ fn runtime_call_resolves_module_error_against_post_state() {
                 .unwrap();
         }
     }
-    let wasm = runtime::executor().for_state_machine();
-    let executor = Arc::new(
-        sc_service::LocalCallExecutor::new(
-            Arc::clone(&store),
-            wasm.clone(),
-            sc_service::ClientConfig::default(),
-            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
-        )
-        .unwrap(),
-    );
-    let head = Head::new(Arc::clone(&store)).with_executor(executor);
+    let head = Head::new(Arc::clone(&store));
     let at_upgrade =
         store.finalized(Some(&sp_runtime::generic::BlockId::Number(4094))).unwrap().unwrap();
     let session = Session::try_new(&head, at_upgrade, 64 << 20).unwrap();

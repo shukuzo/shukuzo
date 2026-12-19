@@ -240,19 +240,20 @@ impl FlatPosition {
 
     /// The row's value as the trie holds it: a stored value hash is the trie's, and `values` is
     /// read only for a long value the trie keeps inline.
-    pub(crate) fn payload(&self) -> Result<crate::nodes::head::Payload, StoreError> {
+    pub(crate) fn payload<F: FnOnce(usize) -> Result<(), StoreError>>(
+        &self,
+        admit: F,
+    ) -> Result<crate::nodes::head::Payload, StoreError> {
         let row = flat_value(&self.row);
-        if let Some(payload) = crate::state::tries::row_payload(&row) {
+        if row.hashed
+            && let Some(payload) = crate::state::tries::row_payload(&row)
+        {
             return Ok(payload);
         }
-        match &self.row {
-            Either::Left((key, _)) => {
-                crate::state::tries::stored(self.view.values()?, key.value(), &row)
-            }
-            Either::Right((key, _)) => {
-                crate::state::tries::stored(self.view.child_values()?, key.value(), &row)
-            }
-        }
+        let value = self.value()?;
+        let stored = value.get();
+        admit(stored.bytes.len())?;
+        Ok(crate::nodes::head::stored(&stored))
     }
 }
 

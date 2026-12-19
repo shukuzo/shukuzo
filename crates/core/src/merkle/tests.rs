@@ -39,7 +39,7 @@ fn values(value: u32) -> MerkleValues {
 fn root_folded_once_per_block() {
     let reference = values(0);
     let before = allocations::thread().unwrap();
-    let expected = reference.fold(None);
+    let expected = reference.visit_nodes(None, |_| true);
     let folding = allocations::thread().unwrap().since(before);
     assert!(folding.allocations > 0);
     let mut parent = values(0);
@@ -78,6 +78,17 @@ fn root_folded_once_per_block() {
     let cached = values(1);
     let _ = cached.root();
     assert_eq!(cached, values(1), "the cached root takes no part in equality");
+}
+
+#[test]
+fn a_cancelled_fold_never_publishes_a_partial_root() {
+    let state = values(7);
+    let mut nodes = MemoryDB::<BlakeTwo256>::default();
+    let result = state
+        .try_fold(Some(&mut nodes), |element| if element.key() == b"b" { Err(()) } else { Ok(()) });
+    assert_eq!(result, Err(()));
+    assert_eq!(state.computed_root(), None);
+    assert_eq!(state.root(), values(7).root());
 }
 
 #[test]

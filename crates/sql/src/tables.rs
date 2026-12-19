@@ -2,7 +2,7 @@ use core::ops::RangeInclusive;
 use core::pin::Pin;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use datafusion::catalog::view::ViewTable;
@@ -40,12 +40,10 @@ use shukuzo_store::import::Occurrence;
 use shukuzo_store::{ReadView, Store, availability, code};
 use sp_core::storage::well_known_keys;
 
-use crate::preparation::Preparation;
+use crate::boundary::{self, Client};
 use crate::relation::{self, Fixed, UpperBound};
 use crate::session::{self, Relations};
-use crate::{
-    block, call, calls, error, events, history, lookup, runtime, ss58, status, storage, table,
-};
+use crate::{block, call, calls, error, events, history, lookup, runtime, status, storage, table};
 
 /// The length of a runtime code hash, in bytes.
 const CODE_HASH_BYTES: usize = 32;
@@ -73,24 +71,19 @@ pub struct HeadCode {
     pub pallets: Vec<(String, Vec<String>)>,
 }
 
-/// One statement's captures: the code history of `runtimes` and the imported history
-/// its relations read. Its providers hold what they read, so dropping it after status is read
-/// releases what remains.
+pub(crate) fn format(client: &Client) -> Option<shukuzo_core::ss58::Format> {
+    crate::ss58::format(client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from))
+}
+
+/// A statement and the publication that supplies its relations.
 pub(crate) struct Statement {
     pub tables: Arc<Tables>,
     pub pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     pub parameters: ParamValues,
     pub inputs: parking_lot::Mutex<Vec<status::Input>>,
     pub fields: FieldOwners,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the first provider that needs the preparation builds it, and later providers of the statement read it"
-    )]
-    pub preparation: OnceLock<Arc<Preparation>>,
-    /// The publication that owns the inputs while planning and result status choose them.
-    pub view: ReadView,
     /// Statement boundary client serving node-owned reads for this statement.
-    pub client: Arc<crate::boundary::Client>,
+    pub client: Arc<Client>,
     pub declarations_only: bool,
 }
 
@@ -110,6 +103,7 @@ pub(crate) type FieldOwners = Arc<parking_lot::Mutex<Vec<FieldOwner>>>;
 #[derive(Debug)]
 struct CatalogSource {
     store: Arc<Store>,
+    reads: boundary::ReadGate,
     key: (u64, [Option<u32>; 2]),
 }
 
@@ -213,7 +207,7 @@ impl CatalogScan {
     ) -> Result<SchemaRef> {
         if matches!(self.kind, ScanKind::Extrinsics { upper: _ }) && envelope(projection).is_some()
         {
-            return extrinsics_schema(&statement.view, at, &mut statement.declaration_charge()?);
+            return extrinsics_schema(&statement.client, at, &mut statement.declaration_charge()?);
         }
         Ok(Arc::clone(&self.schema))
     }
@@ -285,13 +279,13 @@ impl TableFunctionImpl for TableFunction {
                 self.name
             )));
         };
-        let last = statement.tables.head.header().number;
+        let last = statement.client.open().head.number;
         let [Expr::Literal(value, _)] = args.exprs() else {
             return Err(DataFusionError::Plan(format!("{} takes one account", self.name)));
         };
         let (first, fields) = if self.name == "events" {
             let mut charge = statement.declaration_charge()?;
-            (FIRST_EXECUTED_BLOCK, events::fields(&statement.view, last, None, &mut charge)?)
+            (FIRST_EXECUTED_BLOCK, events::fields(&statement.client, last, None, &mut charge)?)
         } else {
             (0, crate::index::fields())
         };
@@ -316,20 +310,6 @@ impl Tables {
             }
         };
         Self { store, head, code, code_error }
-    }
-
-    /// The head's execution code, which typed relations require.
-    pub(crate) fn code(&self) -> Result<&HeadCode> {
-        if let Some(failure) = &self.code_error {
-            return Err(DataFusionError::from(failure));
-        }
-        let Some(code) = self.code.as_ref() else {
-            return Err(DataFusionError::Plan(format!(
-                "no code that executed head {} is kept, so it has no typed relations",
-                self.head.header().number
-            )));
-        };
-        Ok(code)
     }
 
     fn execution_code(view: &ReadView, head: &Finalized) -> Result<Option<HeadCode>> {
@@ -399,12 +379,12 @@ fn reserve(names: &mut BTreeSet<TableReference>, name: &TableReference) -> Resul
     Ok(())
 }
 
-fn extrinsics_schema(view: &ReadView, block: u32, charge: &mut Charge) -> Result<SchemaRef> {
-    let fields = storage::body_fields(view, block, charge)?;
+fn extrinsics_schema(client: &Client, block: u32, charge: &mut Charge) -> Result<SchemaRef> {
+    let fields = storage::envelope_fields(client, block, charge)?;
     Ok(block::time::fields(&table::body_fields(&fields)))
 }
 
-fn fixed_schema(tables: &Tables, view: &ReadView) -> Result<MemorySchemaProvider> {
+fn fixed_schema(client: &Client) -> Result<MemorySchemaProvider> {
     let fixed = MemorySchemaProvider::new();
     for relation in Fixed::ALL {
         let _ = fixed.register_table(
@@ -414,7 +394,7 @@ fn fixed_schema(tables: &Tables, view: &ReadView) -> Result<MemorySchemaProvider
     }
     let mut catalogue_charge = Charge::default();
     let events_fields =
-        events::fields(view, tables.head.header().number, None, &mut catalogue_charge)?;
+        events::fields(client, client.open().head.number, None, &mut catalogue_charge)?;
     let _ = fixed.register_table(
         String::from("blocks"),
         Arc::new(CatalogScan::new(ScanKind::Blocks { upper: None }, block::fields())),
@@ -427,7 +407,7 @@ fn fixed_schema(tables: &Tables, view: &ReadView) -> Result<MemorySchemaProvider
         )),
     )?;
     let extrinsics_fields =
-        extrinsics_schema(view, tables.head.header().number, &mut catalogue_charge)?;
+        extrinsics_schema(client, client.open().head.number, &mut catalogue_charge)?;
     let _ = fixed.register_table(
         String::from("extrinsics"),
         Arc::new(CatalogScan::new(ScanKind::Extrinsics { upper: None }, extrinsics_fields)),
@@ -436,10 +416,11 @@ fn fixed_schema(tables: &Tables, view: &ReadView) -> Result<MemorySchemaProvider
         String::from("calls"),
         Arc::new(CatalogScan::new(
             ScanKind::Calls { upper: None },
-            calls::fields(view, tables.head.header().number, None, &mut catalogue_charge)?,
+            calls::fields(client, client.open().head.number, None, &mut catalogue_charge)?,
         )),
     )?;
-    let _ = fixed.register_table(String::from("chains"), Arc::new(table::chains(tables)?))?;
+    let _ =
+        fixed.register_table(String::from("chains"), Arc::new(table::chains(client.open())?))?;
     Ok(fixed)
 }
 
@@ -448,13 +429,13 @@ fn fixed_schema(tables: &Tables, view: &ReadView) -> Result<MemorySchemaProvider
 pub(crate) fn declare(
     default_catalog: &str,
     default_schema: &str,
-    tables: &Arc<Tables>,
-    view: &ReadView,
+    store: &Arc<Store>,
+    client: &Client,
+    reads: boundary::ReadGate,
     key: &(u64, [Option<u32>; 2]),
 ) -> Result<(MemoryCatalogProviderList, call::Functions)> {
-    let fixed = fixed_schema(tables, view)?;
-    let code = if tables.code.is_some() { Some(tables.code()?) } else { None };
-    let source = Arc::new(CatalogSource { store: Arc::clone(&tables.store), key: *key });
+    let source = Arc::new(CatalogSource { store: Arc::clone(store), reads, key: *key });
+    let fixed = fixed_schema(client)?;
     let schemas = MemoryCatalogProvider::new();
     let _ = schemas.register_schema(default_schema, Arc::new(fixed))?;
     let reserved =
@@ -462,9 +443,9 @@ pub(crate) fn declare(
     // reason: the declared names are a map, so only the head's own metadata shows a pallet or
     // an entry it declares twice.
     let mut head = BTreeSet::from(reserved.clone());
-    let pallets = match code {
-        Some(code) => code.pallets.as_slice(),
-        None => &[],
+    let pallets = match &client.open().code {
+        Ok(Some(code)) => code.pallets.as_slice(),
+        Ok(None) | Err(_) => &[],
     };
     for (pallet, entries) in pallets {
         reserve(&mut head, &TableReference::bare(pallet.as_str()))?;
@@ -475,10 +456,10 @@ pub(crate) fn declare(
     let mut names = BTreeSet::from(reserved);
     let changes = MemoryCatalogProvider::new();
     let mut functions = call::Functions::default();
-    let last = tables.head.header().number;
+    let last = client.open().head.number;
     let state = storage::Rows::through(Kind::Storage, last);
     let declared =
-        view.declared_names(Kind::Storage, state..=state).map_err(error::external("tables"))?;
+        client.declared_names(Kind::Storage, state..=state).map_err(error::remote("tables"))?;
     for (pallet, members) in declared {
         let pallet: Arc<str> = Arc::from(pallet);
         reserve(&mut names, &TableReference::bare(Arc::clone(&pallet)))?;
@@ -495,14 +476,14 @@ pub(crate) fn declare(
             let _ = catalog.register_schema(&pallet, Arc::new(schema))?;
         }
     }
-    functions.methods(view, last)?;
+    functions.methods(client)?;
     let catalogs = MemoryCatalogProviderList::new();
     let _ = catalogs.register_catalog(String::from(default_catalog), Arc::new(schemas));
     let _ = catalogs.register_catalog(String::from(Catalog::Changes.name()), Arc::new(changes));
     for (kind, family) in [(Kind::Call, Catalog::Calls), (Kind::Event, Catalog::Events)] {
         let catalog = MemoryCatalogProvider::new();
         for (pallet, members) in
-            view.declared_names(kind, state..=state).map_err(error::external("tables"))?
+            client.declared_names(kind, state..=state).map_err(error::remote("tables"))?
         {
             if members.is_empty() {
                 continue;
@@ -546,15 +527,16 @@ impl PalletSchema {
                 "the declaration history for {entry} at block {head} changed after the catalogue was opened"
             )));
         }
-        // The shared catalogue has no statement pool.
+        // Only the fields survive this lookup. The shared catalogue owns no publication.
+        let client = boundary::loopback(view, None, self.source.reads.clone())?;
         let mut charge = Charge::default();
         if let Catalog::Calls | Catalog::Events = self.catalog {
             let arm = calls::Arm { name: entry, at: head };
-            let table = arm_table(&view, self.catalog, &arm, None, &mut charge)?;
+            let table = arm_table(&client, self.catalog, &arm, None, &mut charge)?;
             let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
             return Ok(Some(table));
         }
-        let history = storage::Declared::read(&view, &entry, head, Charge::default())?;
+        let history = storage::Declared::load(client, &entry, head, Charge::default())?;
         let (chain, own) = history.point(&entry, head, &mut charge)?;
         if matches!(self.catalog, Catalog::Changes) {
             let fields = storage::chain_shape(None, &entry, head, &chain)?.fields();
@@ -583,7 +565,7 @@ impl PalletSchema {
 }
 
 fn arm_table(
-    view: &ReadView,
+    client: &Client,
     catalog: Catalog,
     arm: &calls::Arm,
     upper: Option<u32>,
@@ -591,11 +573,11 @@ fn arm_table(
 ) -> Result<Arc<dyn TableProvider>> {
     let (kind, fields) = match catalog {
         Catalog::Events => {
-            let fields = events::fields(view, arm.at, Some(arm), charge)?;
+            let fields = events::fields(client, arm.at, Some(arm), charge)?;
             (ScanKind::Events { upper }, block::time::fields(&fields))
         }
         Catalog::Calls => {
-            let fields = calls::fields(view, arm.at, Some(arm), charge)?;
+            let fields = calls::fields(client, arm.at, Some(arm), charge)?;
             (ScanKind::Calls { upper }, fields)
         }
         Catalog::Changes | Catalog::Chain => unreachable!("a storage name does not name an arm"),
@@ -636,30 +618,22 @@ impl SchemaProvider for PalletSchema {
 }
 
 impl Statement {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the statement starts with empty once cells populated during materialization"
-    )]
-    pub(crate) fn try_new(
+    pub(crate) fn new(
         tables: Arc<Tables>,
-        view: ReadView,
-        executor: Option<Arc<call::Executor>>,
+        client: Arc<Client>,
         parameters: ParamValues,
         state: &SessionState,
         relations: Relations,
-    ) -> Result<Self> {
-        let client = crate::boundary::loopback(view.clone(), &tables.head, executor)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             tables,
             pool: Arc::clone(&state.runtime_env().memory_pool),
             parameters,
             inputs: parking_lot::Mutex::new(Vec::new()),
             fields: FieldOwners::default(),
-            preparation: OnceLock::new(),
-            view,
             client,
             declarations_only: relations == Relations::Declared,
-        })
+        }
     }
 
     pub(crate) fn storage_declarations(
@@ -667,8 +641,13 @@ impl Statement {
         name: &TableReference,
         head: u32,
     ) -> Result<storage::Declared> {
-        let declared = storage::Declared::read(&self.view, name, head, self.declaration_charge()?)?;
-        Ok(declared.with_session_head(self.tables.head.header().number))
+        let declared = storage::Declared::load(
+            Arc::clone(&self.client),
+            name,
+            head,
+            self.declaration_charge()?,
+        )?;
+        Ok(declared.with_session_head(self.client.open().head.number))
     }
 
     pub(crate) fn declaration_charge(&self) -> Result<Charge> {
@@ -713,7 +692,7 @@ impl Statement {
         at: u32,
     ) -> Result<Arc<dyn TableProvider>> {
         arm_table(
-            &self.view,
+            &self.client,
             catalog,
             &calls::Arm { name, at },
             Some(at),
@@ -732,16 +711,16 @@ impl Statement {
         let (kind, schema) = match name {
             "blocks" => (ScanKind::Blocks { upper: Some(block) }, block::fields()),
             "events" => {
-                let fields = events::fields(&self.view, block, None, &mut charge)?;
+                let fields = events::fields(&self.client, block, None, &mut charge)?;
                 (ScanKind::Events { upper: Some(block) }, block::time::fields(&fields))
             }
             "calls" => (
                 ScanKind::Calls { upper: Some(block) },
-                calls::fields(&self.view, block, None, &mut charge)?,
+                calls::fields(&self.client, block, None, &mut charge)?,
             ),
             "extrinsics" => (
                 ScanKind::Extrinsics { upper: Some(block) },
-                extrinsics_schema(&self.view, block, &mut charge)?,
+                extrinsics_schema(&self.client, block, &mut charge)?,
             ),
             _ => {
                 return Err(DataFusionError::Plan(format!(
@@ -758,24 +737,6 @@ impl Statement {
 
     pub(crate) fn field_owners(&self) -> Vec<FieldOwner> {
         self.fields.lock().clone()
-    }
-
-    /// The code capture shared by the statement's scans of `runtimes`.
-    pub(crate) fn preparation(&self) -> Result<Arc<Preparation>> {
-        if let Some(preparation) = self.preparation.get() {
-            return Ok(Arc::clone(preparation));
-        }
-        let query = history::query(&self.pool)?;
-        let prepared = Arc::new(
-            Preparation::within(
-                self.view.clone(),
-                &self.tables.head,
-                0..=self.tables.head.header().number,
-                Some(&query),
-            )
-            .map_err(error::external("tables"))?,
-        );
-        Ok(Arc::clone(self.preparation.get_or_init(|| prepared)))
     }
 }
 
@@ -1256,8 +1217,7 @@ fn select_blocks(
     times: Option<&block::time::Filter>,
 ) -> Result<RangeInclusive<u32>> {
     if let Some(times) = times {
-        let clock = statement.view.clock().map_err(error::external("timestamp"))?;
-        blocks = block::time::narrowed(&clock, blocks, &times.span, &times.written)?;
+        blocks = block::time::select(&statement.client, blocks, &times.span, &times.written)?;
     }
     Ok(blocks)
 }
@@ -1316,7 +1276,7 @@ fn plan_scan(
     projection: storage::Projection,
 ) -> Result<PlannedScan> {
     let name = &scan.table_name;
-    let last = statement.tables.head.header().number;
+    let last = statement.client.open().head.number;
     let combined = fold_scan_filters(state, scan, parent_filters)?;
     let times = block::time::filter(&combined);
     let projected_time = if scan_uses_column(scan, "timestamp") {
@@ -1376,7 +1336,7 @@ fn plan_events_scan(
     let (cap, blocks) = history_bounds(
         filters.filters,
         FIRST_EXECUTED_BLOCK,
-        statement.tables.head.header().number,
+        statement.client.open().head.number,
         upper,
     );
     let blocks = select_blocks(statement, blocks, filters.times)?;
@@ -1394,7 +1354,7 @@ fn plan_events_scan(
     }
     if blocks.is_empty() {
         let fields = events::fields(
-            &statement.view,
+            &statement.client,
             cap,
             arm.as_deref(),
             &mut statement.declaration_charge()?,
@@ -1427,7 +1387,7 @@ fn plan_blocks_scan(
 ) -> Result<PlannedScan> {
     let cap = match upper {
         Some(block) => block,
-        None => statement.tables.head.header().number,
+        None => statement.client.open().head.number,
     };
     let blocks = relation::block_bounds(filters.filters, "block", 0..=cap, UpperBound::Clamp);
     let blocks = select_blocks(statement, blocks, filters.times)?;
@@ -1465,7 +1425,7 @@ fn plan_extrinsics_scan(
     filters: &ScanFilters<'_>,
     mut projection: storage::Projection,
 ) -> Result<PlannedScan> {
-    let last = statement.tables.head.header().number;
+    let last = statement.client.open().head.number;
     let (cap, blocks) = history_bounds(filters.filters, FIRST_EXECUTED_BLOCK, last, upper);
     let blocks = select_blocks(statement, blocks, filters.times)?;
     if blocks.is_empty() {
@@ -1534,7 +1494,7 @@ fn plan_point_scan(
     source: Option<&Point>,
     filters: &ScanFilters<'_>,
 ) -> Result<PlannedScan> {
-    let last = statement.tables.head.header().number;
+    let last = statement.client.open().head.number;
     let Point { block, own, aligned } = match source {
         Some(point) => point.clone(),
         None => {
@@ -1549,12 +1509,12 @@ fn plan_point_scan(
     let keys = relation::key_equalities(filters.filters);
     let lookup = storage::lookup(statement, &own, &keys, storage::KeyScope::Exact)?;
     let writes = if filters.projected_time == TimeProjection::Included || filters.times.is_some() {
-        let clock = statement.view.clock().map_err(error::external("timestamp"))?;
-        let state_start = *clock.blocks().start() - 1;
+        let clock = statement.client.open().clock.clone().map_err(error::remote("timestamp"))?;
+        let state_start = *clock.start() - 1;
         let narrowed_blocks =
             relation::block_bounds(filters.filters, "block", state_start..=at, UpperBound::Clamp);
         let narrowed_blocks = select_blocks(statement, narrowed_blocks, filters.times)?;
-        block::time::require(&statement.view, &narrowed_blocks, &narrowed_blocks)?;
+        block::time::require_span(&statement.client, &narrowed_blocks, &narrowed_blocks)?;
         if filters.times.is_some() || narrowed_blocks != (state_start..=at) {
             Some(narrowed_blocks)
         } else {
@@ -1574,16 +1534,17 @@ fn plan_changes_scan(
     projection: storage::Projection,
 ) -> Result<PlannedScan> {
     let (last, blocks) =
-        history_bounds(filters.filters, 0, statement.tables.head.header().number, upper);
+        history_bounds(filters.filters, 0, statement.client.open().head.number, upper);
     let declared = statement.storage_declarations(name, last)?;
     let mut charge = statement.declaration_charge()?;
     let (chain, _) = declared.point(name, last, &mut charge)?;
     let blocks = select_blocks(statement, blocks, filters.times)?;
     let kept: Vec<_> = statement
-        .view
-        .write_ranges(&statement.tables.head)
-        .into_iter()
-        .filter_map(|held| crate::preparation::overlap(held, &blocks))
+        .client
+        .open()
+        .writes
+        .iter()
+        .filter_map(|held| crate::preparation::overlap(held.clone(), &blocks))
         .collect();
     let mut runs = Vec::new();
     for part in &kept {
@@ -1652,7 +1613,7 @@ fn build_provider(
     if provider.schema().index_of("block").is_ok()
         && provider.schema().index_of("timestamp").is_err()
     {
-        Ok(Arc::new(block::time::column(provider, statement.view.clone(), writes)?))
+        Ok(Arc::new(block::time::projected(provider, Arc::clone(&statement.client), writes)?))
     } else {
         Ok(provider)
     }
@@ -1694,14 +1655,13 @@ fn build_fixed(
     name: &TableReference,
     fixed: Fixed,
 ) -> Result<Arc<dyn TableProvider>> {
-    let head = &statement.tables.head;
-    let blocks = 0..=head.header().number;
+    let head = statement.client.open().head.number;
+    let blocks = 0..=head;
     let table: Arc<dyn TableProvider> = match fixed {
-        Fixed::Runtimes => Arc::new(runtime::table(statement.preparation()?.as_ref())?),
+        Fixed::Runtimes => Arc::new(runtime::table(Arc::clone(&statement.client))?),
         Fixed::Metadata => Arc::new(crate::metadata::Metadata {
             name: name.clone(),
-            view: statement.view.clone(),
-            head: head.header().number,
+            client: Arc::clone(&statement.client),
         }),
     };
     let plan =
@@ -1717,12 +1677,7 @@ fn build_blocks(
     if blocks.is_empty() {
         return Ok(Arc::new(EmptyTable::new(block::fields())));
     }
-    let table = block::table(
-        statement.view.clone(),
-        statement.tables.head.clone(),
-        name.clone(),
-        blocks.clone(),
-    )?;
+    let table = block::provider(Arc::clone(&statement.client), name.clone(), blocks.clone())?;
     Ok(Arc::new(status::table(
         statement,
         table.logical_plan().clone(),
@@ -1784,18 +1739,16 @@ fn signer_postings(
     blocks: &RangeInclusive<u32>,
     signer: &(String, ScalarValue),
 ) -> Result<Vec<(RangeInclusive<u32>, Option<lookup::Request>)>> {
-    let Some(format) = ss58::format(statement.tables.store.chain().ss58_format()) else {
-        return Ok(Vec::new());
-    };
+    let Some(format) = format(&statement.client) else { return Ok(Vec::new()) };
     let Some(Some(text)) = signer.1.try_as_str() else { return Ok(Vec::new()) };
     let Ok(bytes) = format.decode(text) else { return Ok(Vec::new()) };
     let literal = ScalarValue::FixedSizeBinary(32, Some(Vec::from(bytes.as_slice())));
     let path = shukuzo_core::schema::declaration::account_path();
     let mut charge = statement.declaration_charge()?;
     let sources =
-        storage::Rows::timeline(&statement.view, Kind::Sources, "", "", blocks, &mut charge)?;
-    let indices = storage::Rows::timeline(
-        &statement.view,
+        storage::Rows::changes(&statement.client, Kind::Sources, "", "", blocks, &mut charge)?;
+    let indices = storage::Rows::changes(
+        &statement.client,
         Kind::Index,
         "",
         &format!("{path}"),
@@ -1885,16 +1838,12 @@ pub(crate) mod tests {
 
     impl Statement {
         /// A statement pinned directly for unit tests.
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the statement holds empty once cells populated by the fixture"
-        )]
         pub(crate) fn capture(
             tables: &Arc<Tables>,
             pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
         ) -> Self {
             let view = tables.store.read_view();
-            let client = crate::boundary::loopback(view.clone(), &tables.head, None)
+            let client = boundary::tests::connect(view, &tables.head)
                 .expect("pinned test statement opens a loopback boundary client");
             Self {
                 tables: Arc::clone(tables),
@@ -1902,8 +1851,6 @@ pub(crate) mod tests {
                 parameters: ParamValues::List(Vec::new()),
                 inputs: parking_lot::Mutex::new(Vec::new()),
                 fields: FieldOwners::default(),
-                preparation: OnceLock::new(),
-                view,
                 client,
                 declarations_only: false,
             }

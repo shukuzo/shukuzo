@@ -52,7 +52,7 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::{ReadView, Store};
 use sp_runtime::generic::BlockId;
 
-use crate::call::{Executor, Functions};
+use crate::call::Functions;
 use crate::error::SqlError;
 use crate::session::control::StatementControl;
 use crate::session::dialect::SqlDialect;
@@ -129,7 +129,6 @@ pub struct Session {
     control: Arc<StatementControl>,
     information_schema: bool,
     declared: Arc<Declaration>,
-    executor: Option<Arc<Executor>>,
     reuse: Option<state::Reuse>,
     follow_head: bool,
     runtimes: Arc<Runtimes>,
@@ -153,7 +152,6 @@ pub struct Head {
     catalog: String,
     /// The default schema the template names, which declarations register.
     naming: String,
-    executor: Option<Arc<Executor>>,
     /// The latest finalized head served. It only moves forward, so it holds no older head's.
     latest: parking_lot::Mutex<Option<Arc<Declaration>>>,
     /// Heads in one execution interval share its catalogue while a session holds it.
@@ -171,13 +169,18 @@ impl core::fmt::Debug for Head {
     clippy::disallowed_types,
     reason = "declarations are dropped with their last holder, which a head or session holds at its own time"
 )]
-type Runtimes = parking_lot::Mutex<
+type Catalogs = parking_lot::Mutex<
     HashMap<
         (u64, [Option<u32>; 2]),
         (Weak<MemoryCatalogProviderList>, Weak<Functions>),
         BuildHasherDefault<DefaultHasher>,
     >,
 >;
+
+struct Runtimes {
+    catalogs: Catalogs,
+    reads: crate::boundary::ReadGate,
+}
 
 /// A finalized head's tables and the declarations of its metadata.
 pub(crate) struct Declaration {
@@ -208,9 +211,11 @@ impl Head {
             runtime: OnceLock::default(),
             catalog,
             naming,
-            executor: None,
             latest: parking_lot::Mutex::default(),
-            runtimes: Arc::default(),
+            runtimes: Arc::new(Runtimes {
+                catalogs: Catalogs::default(),
+                reads: crate::boundary::ReadGate::new(core::num::NonZeroUsize::MIN),
+            }),
         }
     }
 
@@ -257,7 +262,6 @@ impl Head {
             control,
             information_schema: false,
             declared: Arc::clone(declared),
-            executor: self.executor.clone(),
             reuse: if idle { Some(state::Reuse::new(&self.idle_state, original)) } else { None },
             follow_head: false,
             runtimes: Arc::clone(&self.runtimes),
@@ -292,12 +296,6 @@ impl Head {
             return Ok(None);
         };
         self.read(&view, head).map(Some)
-    }
-
-    /// Sessions execute declared runtime APIs and view functions through this executor.
-    pub fn with_executor(mut self, executor: Arc<Executor>) -> Self {
-        self.executor = Some(executor);
-        self
     }
 
     fn build_state(&self, pool: Arc<dyn MemoryPool>) -> Result<SessionState, DataFusionError> {
@@ -397,16 +395,30 @@ fn declare(
     let declared = view
         .declaration_key(tables.head.header().number)
         .map_err(crate::error::external("declarations"))?;
-    let held =
-        runtimes.lock().get(&declared).map(|(list, calls)| (list.upgrade(), calls.upgrade()));
+    let held = runtimes
+        .catalogs
+        .lock()
+        .get(&declared)
+        .map(|(list, calls)| (list.upgrade(), calls.upgrade()));
     let (catalogs, functions) = match held {
         Some((Some(list), Some(calls))) => (list, calls),
         Some((None, _) | (_, None)) | None => {
-            let (catalogs, functions) =
-                tables::declare(default_catalog, naming, &tables, view, &declared)?;
+            let client = crate::boundary::loopback(
+                view.clone(),
+                Some(&BlockId::Hash(tables.head.hash())),
+                runtimes.reads.clone(),
+            )?;
+            let (catalogs, functions) = tables::declare(
+                default_catalog,
+                naming,
+                &tables.store,
+                &client,
+                runtimes.reads.clone(),
+                &declared,
+            )?;
             let catalogs = Arc::new(catalogs);
             let functions = Arc::new(functions);
-            let mut runtimes = runtimes.lock();
+            let mut runtimes = runtimes.catalogs.lock();
             let mut expired: Vec<_> = runtimes
                 .iter()
                 .filter(|(_, (list, _))| list.strong_count() == 0)
@@ -951,14 +963,17 @@ impl Session {
         let references = self.state.resolve_table_references(&statement)?;
         let catalog = &self.state.config_options().catalog;
         self.information_schema = discovery::requested(&references, &catalog.default_catalog);
-        let prepared = Arc::new(tables::Statement::try_new(
+        let prepared = Arc::new(tables::Statement::new(
             Arc::clone(&self.declared.tables),
-            view,
-            self.executor.clone(),
+            crate::boundary::loopback(
+                view,
+                Some(&BlockId::Hash(self.declared.tables.head.hash())),
+                self.runtimes.reads.clone(),
+            )?,
             parameters,
             &self.state,
             mode,
-        )?);
+        ));
         let listing = self.bind_calls(&mut statement, &prepared)?;
         let original_config = self.state.config().clone();
         let mut planning_config = original_config.clone().with_extension(Arc::clone(&prepared));
@@ -1000,8 +1015,14 @@ fn missing_call(
     let name = TableReference::partial(owner, member);
     let mut spans = Vec::new();
     for kind in [Kind::Storage, Kind::Api, Kind::View] {
-        let rows =
-            crate::storage::Rows::read(&prepared.view, kind, owner, member, head, &mut charge)?;
+        let rows = crate::storage::Rows::declarations(
+            &prepared.client,
+            kind,
+            owner,
+            member,
+            head,
+            &mut charge,
+        )?;
         if kind == Kind::Storage
             && matches!(rows.typed(&(head..=head)).next(), None | Some((_, _, Held::Untyped(None))))
         {

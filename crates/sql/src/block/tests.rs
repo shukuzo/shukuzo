@@ -171,7 +171,7 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
     let head = proven.blocks().last().unwrap();
     let view = store.read_view();
     let source = BlocksTable {
-        client: crate::boundary::loopback(view, head, None).unwrap(),
+        client: crate::boundary::tests::connect(view, head).unwrap(),
         name: "blocks".into(),
         range: 4093..=4093,
         columns: BlocksColumn::ALL.to_vec(),
@@ -218,7 +218,7 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
 fn selected_numbers_follow_the_reading_order_and_the_limit() {
     let (_directory, store, proven, _) = crate::history::tests::store(1, None);
     let head = proven.blocks().last().unwrap();
-    let client = crate::boundary::loopback(store.read_view(), head, None).unwrap();
+    let client = crate::boundary::tests::connect(store.read_view(), head).unwrap();
     let scan = |range, reverse| BlocksTable {
         client: Arc::clone(&client),
         name: "blocks".into(),

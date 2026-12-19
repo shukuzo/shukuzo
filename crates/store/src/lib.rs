@@ -123,7 +123,7 @@ pub use crate::file::File;
 pub use crate::pin::{Identity, Pin};
 #[cfg(any(test, feature = "testing"))]
 pub use crate::state::RowSource;
-pub use crate::state::backend::RawIter;
+pub use crate::state::backend::{RawIter, apply_trie, refuse};
 pub use crate::state::diff::TransitionKeys;
 pub use crate::state::versions::Versions;
 pub use crate::state::{BlockTrie, FlatStorage, Rows};

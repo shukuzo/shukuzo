@@ -37,11 +37,10 @@ use futures::TryStreamExt as _;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::limits::Depth;
-use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{Direction, History, Occurrence};
-use shukuzo_store::{ReadView, StoreError, file};
+use shukuzo_store::import::{Direction, Occurrence};
+use shukuzo_store::{StoreError, file};
 
-use crate::boundary::{self, Client, Handle};
+use crate::boundary::{Client, Handle};
 use crate::predicate::{self, Predicate};
 use crate::session::control::{BlockSet, StatementControl};
 use crate::tables::Statement;
@@ -162,15 +161,13 @@ fn change_boundaries(
 
 /// Batched D1 `AsOf` point lookup over `(key, block)` pairs, recording reads into `control`.
 pub(crate) fn as_of_pairs(
-    view: &ReadView,
-    head: &Finalized,
+    client: &Client,
     entry: &Entry,
     pairs: &[(Option<&[u8]>, u32)],
     provenance: shukuzo_store::availability::Provenance,
     admit: &mut Charge,
     control: Option<&StatementControl>,
 ) -> Result<Vec<Option<file::Row>>> {
-    let client = boundary::loopback(view.clone(), head, None)?;
     let mut keys = Vec::with_capacity(pairs.len());
     for &(key, block) in pairs {
         keys.push((key.map(Vec::from), block));
@@ -203,14 +200,6 @@ pub(crate) fn first(blocks: &RangeInclusive<u32>, direction: Direction) -> u32 {
         Direction::Forward => *blocks.start(),
         Direction::Reverse => *blocks.end(),
     }
-}
-
-pub(crate) fn coverage(
-    view: &ReadView,
-    blocks: &RangeInclusive<u32>,
-    direction: Direction,
-) -> RangeInclusive<u32> {
-    file_span(view.store().chain().blocks_per_file(), blocks, direction)
 }
 
 fn file_span(
@@ -252,7 +241,7 @@ impl Capture {
         Ok(Self { client: Arc::clone(client), id })
     }
 
-    fn entered(
+    pub(crate) fn entered(
         client: &Arc<Client>,
         entry: &Entry,
         blocks: &RangeInclusive<u32>,
@@ -284,38 +273,6 @@ impl Capture {
             .map_err(|error| error.into_error().context(relation))?;
         Ok(Self { client: Arc::clone(&self.client), id })
     }
-}
-
-/// Capture only the file the scan entered and stop at its first gap.
-pub(crate) fn capture(
-    view: &ReadView,
-    head: &Finalized,
-    entry: &Entry,
-    blocks: &RangeInclusive<u32>,
-    direction: Direction,
-    budget: Option<&Arc<Budget>>,
-    relation: &'static str,
-) -> Result<(History, RangeInclusive<u32>)> {
-    let span = coverage(view, blocks, direction);
-    let request = shukuzo_store::import::Requested {
-        entries: BTreeSet::from([entry.clone()]),
-        blocks: span.clone(),
-    };
-    let history = view.history(head, &[request], budget).map_err(error::external("tables"))?;
-    let span = extent(&history, entry, span, direction).map_err(error::external(relation))?;
-    Ok((history, span))
-}
-
-/// At a gap the store checks the block reached, in either direction.
-pub(crate) fn extent(
-    captured: &History,
-    entry: &Entry,
-    span: RangeInclusive<u32>,
-    direction: Direction,
-) -> Result<RangeInclusive<u32>, StoreError> {
-    let block = first(&span, direction);
-    let kept = captured.kept(entry, span)?;
-    Ok(kept.into_iter().find(|part| part.contains(&block)).unwrap_or(block..=block))
 }
 
 pub(crate) fn after(
@@ -407,10 +364,7 @@ pub(crate) fn point(
         selection: None,
         pool,
         ss58,
-        view: Some(Publication {
-            declarations: statement.view.clone(),
-            client: Arc::clone(&statement.client),
-        }),
+        client: Some(Arc::clone(&statement.client)),
     };
     LogicalPlanBuilder::scan(
         "point",
@@ -485,7 +439,7 @@ pub(crate) fn read(
     let typed = match relation {
         Relation::BodyPositions => None,
         Relation::Calls { name, schema: _ } => Some(bodies(
-            crate::storage::BodySource::new(&statement.view, name, None),
+            crate::storage::BodySource::new(&statement.client, name, None),
             Some(Arc::new(crate::calls::Read::default())),
             None,
         )),
@@ -535,10 +489,7 @@ fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result
         ss58: crate::ss58::format(
             statement.client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from),
         ),
-        view: Some(Publication {
-            declarations: statement.view.clone(),
-            client: Arc::clone(&statement.client),
-        }),
+        client: Some(Arc::clone(&statement.client)),
     });
     LogicalPlanBuilder::scan("history", datafusion::datasource::provider_as_source(source), None)?
         .build()
@@ -564,13 +515,7 @@ struct HistoryTable {
     /// The statement's pool, which admits the narrowed schema of a selection.
     pool: Arc<dyn MemoryPool>,
     ss58: Option<shukuzo_core::ss58::Format>,
-    view: Option<Publication>,
-}
-
-#[derive(Clone)]
-struct Publication {
-    declarations: ReadView,
-    client: Arc<Client>,
+    client: Option<Arc<Client>>,
 }
 
 /// One read of a scan, and the metadata that types its values where they are typed.
@@ -718,14 +663,14 @@ impl HistoryTable {
             }
         }
         let typed = inputs.iter().any(|input| input.typed.is_some());
-        let view = if time || typed { self.view.clone() } else { None };
+        let client = if time || typed { self.client.clone() } else { None };
         let source = Arc::new(Self {
             inputs,
             schema,
             selection: self.selection.clone(),
             pool: Arc::clone(&self.pool),
             ss58: self.ss58,
-            view,
+            client,
         });
         let properties = source.properties()?;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
@@ -778,17 +723,9 @@ impl HistoryTable {
         provenance: shukuzo_store::availability::Provenance,
     ) -> Result<Vec<Input>> {
         let mut inputs = Vec::with_capacity(self.inputs.len());
-        let has_time_filter = filters.iter().any(|filter| {
-            relation::span(filter, "timestamp", block::time::literal, session::STATEMENT).is_some()
-        });
-        let clock = if has_time_filter && let Some(view) = &self.view {
-            Some(view.declarations.clock().map_err(error::external("timestamp"))?)
-        } else {
-            None
-        };
         for original in &self.inputs {
             let mut input = original.clone();
-            if Self::narrow_input(&mut input, filters, clock.as_deref(), provenance)? {
+            if Self::narrow_input(&mut input, filters, self.client.as_deref(), provenance)? {
                 continue;
             }
             if let Some(runs) = input.calls() {
@@ -809,7 +746,7 @@ impl HistoryTable {
     fn narrow_input(
         input: &mut Input,
         filters: &[Expr],
-        clock: Option<&shukuzo_store::Clock>,
+        client: Option<&Client>,
         provenance: shukuzo_store::availability::Provenance,
     ) -> Result<bool> {
         let blocks = match &mut input.read {
@@ -834,10 +771,10 @@ impl HistoryTable {
             return Ok(false);
         }
         let mut selected = narrowed(blocks.clone(), filters);
-        if let Some(clock) = clock
+        if let Some(client) = client
             && !selected.is_empty()
         {
-            selected = narrow_by_time(clock, selected, filters)?;
+            selected = narrow_by_time(client, selected, filters)?;
         }
         *blocks = selected;
         Ok(blocks.is_empty())
@@ -938,9 +875,9 @@ impl HistoryTable {
         };
         let mut properties = crate::order::properties(&self.schema, order);
         if let Some(blocks) = blocks
-            && let Some(view) = &self.view
+            && let Some(view) = &self.client
         {
-            properties = block::time::ordered(properties, &view.declarations, &blocks)?;
+            properties = block::time::order(properties, view, &blocks)?;
         }
         Ok(Arc::new(properties))
     }
@@ -962,7 +899,7 @@ impl HistoryTable {
 }
 
 fn narrow_by_time(
-    clock: &shukuzo_store::Clock,
+    client: &Client,
     mut selected: RangeInclusive<u32>,
     filters: &[Expr],
 ) -> Result<RangeInclusive<u32>> {
@@ -971,7 +908,7 @@ fn narrow_by_time(
             relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
             && !selected.is_empty()
         {
-            selected = block::time::narrowed(clock, selected, &times, filter)?;
+            selected = block::time::select(client, selected, &times, filter)?;
         }
     }
     Ok(selected)

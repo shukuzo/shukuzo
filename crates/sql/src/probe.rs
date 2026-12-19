@@ -19,7 +19,7 @@ pub(crate) enum Site<'at> {
     /// An outer declaration read for a wire decoder.
     OuterRead { store: &'at shukuzo_store::Store },
     /// A function whose declaration is being resolved.
-    Resolve { store: &'at shukuzo_store::Store },
+    Resolve { control: &'at crate::session::control::StatementControl },
     /// A forward pass over a block's events value.
     EventsPassed {
         /// The value the pass decodes.
@@ -41,8 +41,8 @@ impl core::fmt::Debug for Site<'_> {
             Self::OuterRead { store } => {
                 f.debug_tuple("OuterRead").field(&core::ptr::from_ref(*store)).finish()
             }
-            Self::Resolve { store } => {
-                f.debug_tuple("Resolve").field(&core::ptr::from_ref(*store)).finish()
+            Self::Resolve { control } => {
+                f.debug_tuple("Resolve").field(&core::ptr::from_ref(*control)).finish()
             }
             Self::EventsPassed { value } => {
                 f.debug_struct("EventsPassed").field("bytes", &value.len()).finish()

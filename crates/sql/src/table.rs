@@ -10,9 +10,10 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use parity_scale_codec::Encode;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 
-use crate::tables::Tables;
+use crate::boundary::Open;
 
 pub(crate) const BATCH_BYTES: usize = shukuzo_store::import::BATCH_BYTES;
 
@@ -39,6 +40,14 @@ pub(crate) fn charge(memory: Arc<MemoryReservation>) -> Result<Charge> {
         .charge(0)
         .map_err(shukuzo_store::StoreError::from)
         .map_err(crate::error::external("SQL memory"))
+}
+
+/// Account for the encoded declaration payload while the reader retains it.
+pub(crate) fn retain<T: Encode>(value: &T, charge: &mut Charge) -> Result<()> {
+    charge
+        .grow(value.encoded_size())
+        .map_err(shukuzo_store::StoreError::from)
+        .map_err(crate::error::external("declarations"))
 }
 
 /// A query operator's reservation, which each allocation of a result it publishes takes a share
@@ -222,20 +231,14 @@ pub(crate) fn empty(schema: SchemaRef) -> Result<LogicalPlan> {
     .build()
 }
 
-pub(crate) fn chains(tables: &Tables) -> Result<MemTable> {
-    let chain = tables.store.chain();
-
-    let id: ArrayRef = Arc::new(StringArray::from(vec![chain.id()]));
+pub(crate) fn chains(chain: &Open) -> Result<MemTable> {
+    let id: ArrayRef = Arc::new(StringArray::from(vec![chain.id.as_str()]));
     let batch = RecordBatch::try_from_iter_with_nullable([
         ("id", id, false),
-        ("name", Arc::new(StringArray::from(vec![chain.name()])), false),
-        (
-            "ss58_format",
-            Arc::new(UInt16Array::from(vec![chain.ss58_format().map(u16::from)])),
-            true,
-        ),
-        ("token_symbol", Arc::new(StringArray::from(vec![chain.token_symbol()])), true),
-        ("token_decimals", Arc::new(UInt8Array::from(vec![chain.token_decimals()])), true),
+        ("name", Arc::new(StringArray::from(vec![chain.name.as_str()])), false),
+        ("ss58_format", Arc::new(UInt16Array::from(vec![chain.ss58_format])), true),
+        ("token_symbol", Arc::new(StringArray::from(vec![chain.token_symbol.as_deref()])), true),
+        ("token_decimals", Arc::new(UInt8Array::from(vec![chain.token_decimals])), true),
     ])?;
 
     MemTable::try_new(batch.schema(), vec![vec![batch]])

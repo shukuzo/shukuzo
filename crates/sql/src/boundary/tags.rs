@@ -1,20 +1,6 @@
 use parity_scale_codec::{Decode, Encode};
 use shukuzo_store::import::Occurrence;
 
-/// The exposed SQL name travels with the call so a failed batch names the exact invocation.
-#[derive(Debug, Decode, Encode)]
-pub enum Method {
-    /// A runtime API and its exported name.
-    Api {
-        /// SQL name.
-        name: String,
-        /// Runtime export.
-        export: String,
-    },
-    /// A view dispatched by the runtime's view API.
-    View(String),
-}
-
 /// Refusals whose block determines the reader's next step retain it on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub enum Failure {

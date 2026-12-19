@@ -645,7 +645,7 @@ async fn native_reads_partition_and_order() {
                     selection: None,
                     pool: Arc::clone(&session.state().runtime_env().memory_pool),
                     ss58: None,
-                    view: None,
+                    client: None,
                 })
             })
             .collect();

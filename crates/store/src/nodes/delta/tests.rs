@@ -64,7 +64,7 @@ fn delta_never_writes_shared_cache() {
     .unwrap();
     let mut independent = nodes.clone();
     let cache = SharedCache::new(u64::MAX, crate::SeedableRandomState::fixed());
-    cache.consolidate(nodes);
+    cache.consolidate(nodes, &shukuzo_core::memory::Charge::default()).unwrap();
     let cached = tests::snapshot(&cache);
     let delta =
         vec![(b"key".to_vec(), Some(b"new".to_vec())), (b"second".to_vec(), Some(vec![7; 64]))];
@@ -235,7 +235,7 @@ fn delta_holds_a_new_root_equal_to_a_removed_node() {
         "the parent's branch over the moved keys"
     );
     let mut nodes = Delta::over(
-        |hash: &sp_core::H256, _| Ok(crate::nodes::get(&parent, hash)),
+        |hash: &sp_core::H256, _| Ok(crate::nodes::get(&parent, hash).map(Vec::from)),
         crate::SeedableRandomState::fixed(),
     );
     let changes =

@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use hash_db::Prefix;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{self, Element, Entry, Key, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_core::traits::CallContext;
@@ -28,7 +29,6 @@ use crate::changes::Changes;
 use crate::code::{self, Selection};
 use crate::nodes::SharedCache;
 use crate::nodes::head::Source as _;
-use crate::nodes::stored::StoredRow;
 use crate::state::diff::TransitionKeys;
 use crate::state::held::{Branch, HeldBlocks};
 use crate::store::{Core, Reconstructed};
@@ -195,11 +195,7 @@ impl Lineage {
     }
 
     /// Restricts the selected generation to the blocks through the capture's end.
-    pub(crate) fn through(
-        &self,
-        end: u32,
-        charge: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Arc<Self>, StoreError> {
+    pub(crate) fn through(&self, end: u32, charge: &mut Charge) -> Result<Arc<Self>, StoreError> {
         let count = self.blocks.partition_point(|block| block.number() <= end);
         let mut blocks = Vec::new();
         charge.reserve(&mut blocks, count)?;
@@ -291,7 +287,7 @@ pub struct FlatStorage {
         clippy::disallowed_types,
         reason = "the first call that needs the merkle values of the base builds them for every reader"
     )]
-    merkle: OnceLock<MerkleValues>,
+    merkle: OnceLock<(MerkleValues, Charge)>,
     #[expect(
         clippy::disallowed_types,
         reason = "the first call that needs the code identity resolves it for every reader"
@@ -420,17 +416,6 @@ const _: fn() = || {
 /// The nibbles of an SDK node prefix.
 fn nibbles(prefix: &Prefix<'_>) -> usize {
     prefix.0.len() * 2 + usize::from(prefix.1.is_some())
-}
-
-/// `row` with the first `base` bytes of its key removed.
-fn without_base(row: StoragePair, base: usize) -> Result<StoredRow, StoreError> {
-    let (mut key, value) = row?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "every row of the element's range begins with the element's key, base bytes long"
-    )]
-    let _ = key.drain(..base);
-    Ok(StoredRow { key, value })
 }
 
 pub(crate) fn node_bounds(prefix: &Prefix<'_>) -> (Vec<u8>, Bound<Vec<u8>>) {
@@ -567,7 +552,10 @@ impl BlockTrie {
         cache: Arc<SharedCache>,
         runtimes: Arc<runtime::Cache>,
         reads: Option<Histogram>,
+        charge: &mut Charge,
     ) -> Result<Self, StoreError> {
+        let counters = 2 * size_of::<usize>();
+        charge.grow(size_of::<kept::Publication>() + counters)?;
         let FinalizedView { core, published, hold, at, root, merkle, code } = captured;
         let serving = match at {
             Some(block::Key { number, hash: _ }) => number,
@@ -575,6 +563,7 @@ impl BlockTrie {
         };
         let branch = match at {
             Some(at) if at.number < published.published.drained() => {
+                charge.grow(size_of::<Branch>() + size_of::<block::Key>() + 3 * counters)?;
                 Arc::new(Branch::drained(Arc::new(at), None))
             }
             Some(at) if at.number == published.published.drained() => {
@@ -585,7 +574,7 @@ impl BlockTrie {
         };
         #[expect(clippy::disallowed_types, reason = "the cell that the `merkle` field declares")]
         let merkle = match merkle {
-            Some(merkle) => OnceLock::from(merkle),
+            Some(merkle) => OnceLock::from((merkle, Charge::default())),
             None => OnceLock::new(),
         };
         #[expect(clippy::disallowed_types, reason = "the cell that the `code` field declares")]
@@ -594,12 +583,15 @@ impl BlockTrie {
             None => OnceLock::new(),
         };
         Ok(Self::over(FlatStorage {
-            publication: Arc::new(kept::Publication::held(
-                &core,
-                published,
-                hold.map(crate::store::Hold::captured),
-                serving,
-            )?),
+            publication: Arc::new(
+                kept::Publication::held(
+                    &core,
+                    published,
+                    hold.map(crate::store::Hold::captured),
+                    serving,
+                )?
+                .charged(charge.budget()),
+            ),
             at,
             root,
             merkle,
@@ -613,6 +605,98 @@ impl BlockTrie {
             reads: crate::metrics::ReadTiming::new(reads),
             cursor: ThreadLocal::new(),
         }))
+    }
+
+    /// Borrows the requested value directly from the captured layers.
+    pub fn read_value<T, F: FnMut(Option<&[u8]>) -> T>(
+        &self,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+        mut read: F,
+    ) -> Result<T, StoreError> {
+        self.flat().resolve(child, key, &mut |value| {
+            Ok(read(value.as_ref().map(|value| value.bytes.as_ref())))
+        })
+    }
+
+    /// Visits consecutive rows from the inclusive lower bound until the prefix ends or the reader stops.
+    pub fn visit_rows<F: FnMut(&[u8], &[u8]) -> ControlFlow<()>>(
+        &self,
+        child: Option<&ChildInfo>,
+        prefix: &[u8],
+        start: &[u8],
+        charge: &mut Charge,
+        mut visit: F,
+    ) -> Result<bool, StoreError> {
+        let first = prefix.max(start);
+        if !first.starts_with(prefix) {
+            return Ok(true);
+        }
+        charge.grow(prefix.len() + child.map(|info| info.storage_key().len()).unwrap_or(0))?;
+        let end = prefix_end(prefix, Vec::from);
+        let bounds = (
+            Bound::Included(first),
+            end.as_deref().map(Bound::Excluded).unwrap_or(Bound::Unbounded),
+        );
+        let flat = self.flat();
+        let mut rows = flat.pair_rows(child, &bounds, flat.branch())?;
+        // Bound: one live row per step until the upper bound or the reader's frame fills.
+        while let Some(result) = rows.with_next(|key, value| Ok(visit(key, value.bytes))) {
+            if result?.is_break() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads a node at a trie-relative prefix, checking its owner between bounded passes.
+    pub fn read_node(
+        &self,
+        child: Option<&ChildInfo>,
+        hash: &H256,
+        prefix: &Prefix<'_>,
+        charge: &mut Charge,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let flat = self.flat();
+        charge
+            .grow(4 * prefix.0.len() + child.map(|info| info.storage_key().len()).unwrap_or(0))?;
+        if let Some(head) = flat.head() {
+            let trie = match child {
+                Some(child) => {
+                    let Some(trie) = head.children.get(child.storage_key()) else {
+                        return Ok(None);
+                    };
+                    trie
+                }
+                None => &head.main,
+            };
+            let held = parking_lot::Mutex::new(charge.split(0));
+            let rows = TrieRows { state: flat, child, held: Some(&held) };
+            let node = trie.node(hash, prefix, &rows)?;
+            charge.absorb(held.into_inner());
+            return Ok(node);
+        }
+        if let Some(value) = flat.cache.read(hash, charge)? {
+            return Ok(Some(value));
+        }
+        let mut workspace = charge.split(0);
+        let mut pass = crate::import::Pass::default();
+        let mut lengths = (0, 0);
+        let result = flat.historical_node(child, hash, prefix, charge, &mut |key, value| {
+            pass.row(&workspace, key + value + 1)?;
+            if key > lengths.0 || value > lengths.1 {
+                lengths = (lengths.0.max(key), lengths.1.max(value));
+                workspace.resize(crate::verify::trie_workspace(
+                    lengths.0,
+                    lengths.1,
+                    usize::MAX,
+                )?)?;
+            }
+            Ok(())
+        })?;
+        // The rebuild workspace includes the returned encoded node until it is sent.
+        charge.absorb(workspace);
+        Ok(result)
     }
 
     pub(crate) fn flat(&self) -> &FlatStorage {
@@ -779,9 +863,17 @@ impl BlockTrie {
 pub(crate) struct TrieRows<'state> {
     state: &'state FlatStorage,
     child: Option<&'state ChildInfo>,
+    held: Option<&'state parking_lot::Mutex<Charge>>,
 }
 
 impl crate::nodes::head::Rows for TrieRows<'_> {
+    fn admit(&self, bytes: usize) -> Result<(), StoreError> {
+        if let Some(held) = self.held {
+            held.lock().grow(bytes)?;
+        }
+        Ok(())
+    }
+
     fn first(
         &self,
         path: &[u8],
@@ -793,12 +885,17 @@ impl crate::nodes::head::Rows for TrieRows<'_> {
         if crate::store::inverted(&bounds.0, &bounds.1) {
             return Ok(None);
         }
-        self.state.pair_rows(self.child, &bounds, self.state.branch())?.next_payload().transpose()
+        self.state
+            .pair_rows(self.child, &bounds, self.state.branch())?
+            .next_payload(|bytes| self.admit(bytes))
+            .transpose()
     }
 
     fn value(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {
         self.state.with_storage(self.child, key, &mut |value| {
-            value.map(|value| value.bytes.into_owned()).ok_or(StoreError::MissingRecord)
+            let value = value.ok_or(StoreError::MissingRecord)?;
+            self.admit(value.bytes.len())?;
+            Ok(value.bytes.into_owned())
         })
     }
 
@@ -813,7 +910,7 @@ impl crate::nodes::head::Source for FlatStorage {
     type Rows<'source> = TrieRows<'source>;
 
     fn rows<'source>(&'source self, child: Option<&'source ChildInfo>) -> TrieRows<'source> {
-        TrieRows { state: self, child }
+        TrieRows { state: self, child, held: None }
     }
 }
 
@@ -934,7 +1031,7 @@ impl FlatStorage {
     pub(crate) fn held_merkle(&self) -> Option<&MerkleValues> {
         match &self.unfinalized {
             Some(applied) => applied.merkle.get(),
-            None => self.merkle.get(),
+            None => self.merkle.get().map(|(values, _)| values),
         }
     }
 
@@ -971,9 +1068,17 @@ impl FlatStorage {
             if let Some(value) = self.cache.get(hash) {
                 return Ok(Some(value));
             }
-            return match child {
-                Some(child) => self.rebuilt(Some(child), hash, &position, 0),
-                None => self.historical_node(hash, prefix),
+            let value = self.historical_node(
+                child,
+                hash,
+                &position,
+                &mut Charge::default(),
+                &mut |_, _| Ok(()),
+            )?;
+            return if value.is_none() && child.is_none() {
+                self.keyspaced_node(hash, prefix)
+            } else {
+                Ok(value)
             };
         };
         if let Some(child) = child {
@@ -1055,7 +1160,7 @@ impl FlatStorage {
 
     /// The finalized block's merkle values, reconstructed on first use.
     fn held(&self) -> Result<&MerkleValues, StoreError> {
-        if let Some(held) = self.merkle.get() {
+        if let Some((held, _)) = self.merkle.get() {
             return Ok(held);
         }
         // reason: these are the values of the finalized state at `at`; a held chain's top is not
@@ -1068,24 +1173,28 @@ impl FlatStorage {
             .lock()
             .as_ref()
             .filter(|held| held.number == number && held.root == self.root)
-            .map(|held| held.values.clone());
-        let values = match last {
-            Some(values) => values,
+            .map(|held| (held.values.clone(), held.bytes));
+        let held = match last {
+            Some((values, bytes)) => {
+                (values, crate::import::charge(self.publication.budget(), bytes)?)
+            }
             None => {
-                let values = kept::reconstructed(
+                let held = kept::reconstructed(
                     &self.publication,
                     &self.chain.genesis_hash(),
                     number,
                     &self.root,
                 )?;
-                *slot.lock() =
-                    Some(Reconstructed { number, root: self.root, values: values.clone() });
-                values
+                *slot.lock() = Some(Reconstructed {
+                    bytes: held.1.bytes(),
+                    number,
+                    root: self.root,
+                    values: held.0.clone(),
+                });
+                held
             }
         };
-        // reason: a concurrent first use may have filled the slot; the losing values are
-        // released here.
-        Ok(self.merkle.get_or_init(|| values))
+        Ok(&self.merkle.get_or_init(|| held).0)
     }
 
     fn finalized_code(&self) -> Result<Option<H256>, StoreError> {
@@ -1105,11 +1214,17 @@ impl FlatStorage {
 
     /// Rebuilds a node of a state the store keeps no tries of from its own authenticated inputs:
     /// its merkle values and rows.
-    fn historical_node(
+    fn historical_node<F: FnMut(usize, usize) -> Result<(), StoreError>>(
         &self,
+        child: Option<&ChildInfo>,
         hash: &H256,
         prefix: &Prefix<'_>,
+        charge: &mut Charge,
+        row: &mut F,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        if child.is_some() {
+            return self.rebuilt(child, hash, prefix, 0, row);
+        }
         let merkle = self.held()?;
         let entry = Entry::of(prefix.0);
         let element = merkle.position(entry.bytes()).and_then(|index| merkle.elements().get(index));
@@ -1118,15 +1233,30 @@ impl FlatStorage {
             && value.as_ref() == hash.as_bytes()
         {
             return self.layered(self.layers(&self.branch), None, key, &mut |stored| {
-                Ok(stored.map(|stored| stored.bytes.into_owned()))
+                let Some(stored) = stored else { return Ok(None) };
+                charge.grow(stored.bytes.len())?;
+                Ok(Some(stored.bytes.into_owned()))
             });
         }
         // reason: only prefixes shorter than an entry id, outside the child prefix, name nodes
         // above the elements.
         if let Key::Short(_) = entry {
-            let nodes = crate::nodes::materialize(merkle, *self.cache.hasher())?;
-            let value = crate::nodes::get(&nodes, hash);
-            self.cache.consolidate(nodes);
+            if charge.budget().is_some() {
+                let count = merkle.elements().len();
+                charge.grow(
+                    crate::verify::retained(merkle.elements())?
+                        + crate::verify::trie_workspace(32, 0, count)?
+                        + count * 2 * size_of::<(H256, Vec<u8>, i32)>(),
+                )?;
+            }
+            let nodes = crate::nodes::materialize(merkle, *self.cache.hasher(), charge)?;
+            let value = if let Some(bytes) = crate::nodes::get(&nodes, hash) {
+                charge.grow(bytes.len())?;
+                Some(Vec::from(bytes))
+            } else {
+                None
+            };
+            self.cache.consolidate(nodes, charge)?;
             if value.is_some() {
                 return Ok(value);
             }
@@ -1134,31 +1264,31 @@ impl FlatStorage {
         if let Some(
             element @ (Element::Prefix { id: _, node: _ } | Element::ChildRoots { node: _ }),
         ) = element
-            && let Some(value) = self.rebuilt(None, hash, prefix, element.key().len())?
+            && let Some(value) = self.rebuilt(None, hash, prefix, element.key().len(), row)?
         {
             return Ok(Some(value));
         }
-        self.keyspaced_node(hash, prefix)
+        Ok(None)
     }
 
     /// The node at `hash` and `prefix` in `child`, or in the main trie if absent, rebuilt from
     /// the rows below `prefix` with their first `base` bytes, their element's key, left out.
-    fn rebuilt(
+    fn rebuilt<F: FnMut(usize, usize) -> Result<(), StoreError>>(
         &self,
         child: Option<&ChildInfo>,
         hash: &H256,
         prefix: &Prefix<'_>,
         base: usize,
+        visit: &mut F,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         // reason: a miss names its node's position; only the rows below it rebuild that node.
         let (start, end) = node_bounds(prefix);
-        let rows = self
-            .rows_of(
-                child,
-                &(Bound::Included(start.as_slice()), end.as_ref().map(Vec::as_slice)),
-                &self.branch,
-            )?
-            .map(|row| without_base(row, base));
+        let mut input = self.pair_rows(
+            child,
+            &(Bound::Included(start.as_slice()), end.as_ref().map(Vec::as_slice)),
+            &self.branch,
+        )?;
+        let rows = core::iter::from_fn(|| input.next_stored(base, visit));
         let depth = nibbles(prefix) - 2 * base;
         Ok(crate::nodes::read::rebuild(hash, depth, rows, Some(&self.cache))?.1)
     }
@@ -1185,7 +1315,9 @@ impl FlatStorage {
             if !root {
                 continue;
             }
-            if let Some(value) = self.rebuilt(Some(&child), hash, &(relative, prefix.1), 0)? {
+            if let Some(value) =
+                self.rebuilt(Some(&child), hash, &(relative, prefix.1), 0, &mut |_, _| Ok(()))?
+            {
                 return Ok(Some(value));
             }
         }
@@ -1345,7 +1477,14 @@ impl FlatStorage {
             let _ = self.position()?;
         }
         let layers = self.layers(branch);
-        kept::HistoryRows::of(&self.publication, &genesis, layers, entries, None, bounds)
+        kept::HistoryRows::of(
+            &self.publication,
+            &genesis,
+            layers,
+            entries,
+            self.publication.budget(),
+            bounds,
+        )
     }
 }
 

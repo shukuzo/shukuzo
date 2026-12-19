@@ -11,9 +11,11 @@ pub(crate) fn count(site: Site<'_>, amount: usize) {
             (Site::Request { socket }, Subject::Request(fd)) => socket.as_raw_fd() == *fd,
             (Site::EventsPassed { value }, Subject::Events(bytes)) => *value == bytes,
             (Site::BodyRead { store }, Subject::Body(owner))
-            | (Site::OuterRead { store }, Subject::Outer(owner))
-            | (Site::Resolve { store }, Subject::Function(owner)) => {
+            | (Site::OuterRead { store }, Subject::Outer(owner)) => {
                 core::ptr::eq(store, owner.as_ref())
+            }
+            (Site::Resolve { control }, Subject::Function(owner)) => {
+                core::ptr::eq(control, owner.as_ref())
             }
             _ => false,
         };
@@ -40,7 +42,7 @@ pub(crate) fn reach(site: Site<'_>) {
         | Site::EventsPassed { value: _ }
         | Site::BodyRead { store: _ }
         | Site::OuterRead { store: _ }
-        | Site::Resolve { store: _ } => {}
+        | Site::Resolve { control: _ } => {}
     }
 }
 
@@ -52,7 +54,7 @@ enum Subject {
     Events(Vec<u8>),
     Body(Arc<shukuzo_store::Store>),
     Outer(Arc<shukuzo_store::Store>),
-    Function(Arc<shukuzo_store::Store>),
+    Function(Arc<crate::session::control::StatementControl>),
 }
 
 struct Watched {
@@ -79,8 +81,8 @@ impl Watch {
         Self::start(Subject::Outer(Arc::clone(store)))
     }
 
-    pub(crate) fn functions(store: &Arc<shukuzo_store::Store>) -> Self {
-        Self::start(Subject::Function(Arc::clone(store)))
+    pub(crate) fn functions(control: &Arc<crate::session::control::StatementControl>) -> Self {
+        Self::start(Subject::Function(Arc::clone(control)))
     }
 
     pub(crate) fn passes(&self) -> usize {

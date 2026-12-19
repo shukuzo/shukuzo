@@ -728,13 +728,31 @@ impl MerkleValues {
         rows: Vec<(Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>)>,
         source_depth: F,
     ) -> Result<Self, MerkleError> {
+        self.try_apply(rows, source_depth, |_| Ok(()))
+    }
+
+    /// Applies ordered changes, checking each input's size before copying or decoding it.
+    #[expect(
+        clippy::type_complexity,
+        reason = "ordered changes keep the native key and optional flagged raw value in one owned batch"
+    )]
+    pub fn try_apply<
+        E: From<MerkleError>,
+        F: Fn(&[u8], usize) -> usize,
+        V: FnMut(usize) -> Result<(), E>,
+    >(
+        &self,
+        rows: Vec<(Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>)>,
+        source_depth: F,
+        mut visit: V,
+    ) -> Result<Self, E> {
         if rows.is_empty() {
             return Ok(self.clone());
         }
         if let Some(at) =
             rows.array_windows().position(|[left, right]| left.0.bytes() >= right.0.bytes())
         {
-            return Err(MerkleError::InvalidOrder { index: at + 1 });
+            return Err(E::from(MerkleError::InvalidOrder { index: at + 1 }));
         }
         let capacity = self.elements.len() + rows.len();
         let mut elements = Vec::with_capacity(capacity);
@@ -749,15 +767,24 @@ impl MerkleValues {
                     None => previous.next(),
                 };
                 if let Some((index, element)) = old {
-                    return Some(Ok((element.clone(), Some(index))));
+                    let bytes = element.key().len() + element.value().bytes.len() + 1;
+                    return Some(visit(bytes).map(|()| (element.clone(), Some(index))));
                 }
                 let (key, value) = changes.next()?;
+                let payload = value.as_ref().map(|stored| stored.bytes.len()).unwrap_or(0);
+                if let Err(stop) = visit(key.bytes().len() + 1 + payload) {
+                    return Some(Err(stop));
+                }
                 if !key.canonical() {
-                    return Some(Err(MerkleError::NonCanonicalKey));
+                    return Some(Err(E::from(MerkleError::NonCanonicalKey)));
                 }
                 let _: Option<_> = previous.next_if(|(_, element)| element.key() == key.bytes());
                 if let Some(value) = value {
-                    return Some(Element::decoded(key, value).map(|element| (element, None)));
+                    return Some(
+                        Element::decoded(key, value)
+                            .map(|element| (element, None))
+                            .map_err(E::from),
+                    );
                 }
             }
         });
@@ -804,13 +831,34 @@ impl MerkleValues {
 
     /// The block's state root, folded on first use.
     pub fn root(&self) -> H256 {
-        *self.root.get_or_init(|| self.fold(None))
+        *self.root.get_or_init(|| self.visit_nodes(None, |_| true))
     }
 
     /// Writes the main trie's nodes into `db` and returns the root, which later `root` calls reuse.
     pub fn materialize(&self, db: &mut dyn HashDB<BlakeTwo256, Vec<u8>>) -> H256 {
-        let root = self.fold(Some(db));
+        let root = self.visit_nodes(Some(db), |_| true);
         *self.root.get_or_init(|| root)
+    }
+
+    /// Folds the commitment, stopping before a refused element. A partial fold never
+    /// publishes a root. The caller discards any partial writes to its scratch database.
+    pub fn try_fold<'fold, E, V: FnMut(&Element) -> Result<(), E>>(
+        &'fold self,
+        db: Option<&'fold mut dyn HashDB<BlakeTwo256, Vec<u8>>>,
+        mut visit: V,
+    ) -> Result<H256, E> {
+        if db.is_none()
+            && let Some(root) = self.computed_root()
+        {
+            return Ok(root);
+        }
+        let mut status = Ok(());
+        let root = self.visit_nodes(db, |element| {
+            status = visit(element);
+            status.is_ok()
+        });
+        status?;
+        Ok(*self.root.get_or_init(|| root))
     }
 
     /// The SCALE rows of these values.
@@ -943,13 +991,18 @@ impl MerkleValues {
         self.elements.get(index).expect("an index names one element of these values")
     }
 
-    fn fold<'fold>(&'fold self, db: Option<&'fold mut dyn HashDB<BlakeTwo256, Vec<u8>>>) -> H256 {
+    fn visit_nodes<'fold, F: FnMut(&Element) -> bool>(
+        &'fold self,
+        db: Option<&'fold mut dyn HashDB<BlakeTwo256, Vec<u8>>>,
+        mut accept: F,
+    ) -> H256 {
         let mut substitution = Substitution { values: self, db, root: TrieRoot::default() };
         // reason: each placeholder value is its element's index, inline under either layout,
         // so every node holding a value names the element it stands for.
         trie_db::trie_visit::<LayoutV1<BlakeTwo256>, _, _, _, _>(
             self.elements
                 .iter()
+                .take_while(|element| accept(element))
                 .enumerate()
                 .map(|(index, element)| (element.key(), index.to_le_bytes())),
             &mut substitution,

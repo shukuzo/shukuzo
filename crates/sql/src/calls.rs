@@ -14,9 +14,9 @@ use shukuzo_core::extrinsic::table::CallWalk;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
 use shukuzo_core::schema::declaration::{Tree, Wire};
-use shukuzo_store::code::declared::{Definition, Held, Kind, References, Unread};
+use shukuzo_store::code;
+use shukuzo_store::code::declared::{Definition, Held, Kind, Unread};
 use shukuzo_store::import::Direction;
-use shukuzo_store::{ReadView, code};
 
 use crate::boundary::Client;
 use crate::errors::{Errors, ResolutionPoint};
@@ -84,10 +84,15 @@ impl Payload {
             return Err(DataFusionError::Internal(String::from("expected a call or event")));
         };
         let tree = Tree::Record(arm.root.fields.clone());
-        let needed = References::required(&[&tree], &arm.definitions);
-        let (_, loaded) = client
-            .outers_at(code::state(block).0, needed)
-            .map_err(|failure| failure.into_error().context("payload"))?;
+        let mut outer_charge = charge.split(0);
+        let (_, loaded) = storage::load_outers(
+            client,
+            code::state(block).0,
+            &[&tree],
+            &arm.definitions,
+            "payload",
+            &mut outer_charge,
+        )?;
         let binding = Binding {
             tree: &tree,
             definitions: &arm.definitions,
@@ -165,7 +170,6 @@ impl Arm {
     pub(crate) fn payload_field(
         &self,
         client: &Client,
-        view: &ReadView,
         kind: Kind,
         charge: &mut Charge,
     ) -> Result<FieldRef> {
@@ -178,13 +182,13 @@ impl Arm {
                 Ok(Arc::clone(selection.field()))
             }
             held @ (Held::Unread(_) | Held::Untyped(_)) => {
-                Err(self.failure(view, self.at, &held, charge)?)
+                Err(self.failure(client, self.at, &held, charge)?)
             }
             Held::Typed { declared: None, retained: _ } => Err(error::declared::absent(
                 &self.name,
                 self.at,
                 None,
-                self.rows(view, kind, charge)?
+                self.rows(client, kind, charge)?
                     .typed(&(0..=self.at))
                     .filter(|(_, _, held)| {
                         matches!(held, Held::Typed { declared: Some(_), retained: _ })
@@ -196,12 +200,12 @@ impl Arm {
 
     fn failure(
         &self,
-        view: &ReadView,
+        client: &Client,
         block: u32,
         held: &Held,
         charge: &mut Charge,
     ) -> Result<DataFusionError> {
-        error::declared::failed(view, block, &self.name, "a variant", held.reason(), charge)
+        error::declared::failure(client, block, &self.name, "a variant", held.reason(), charge)
     }
 
     fn read(&self, client: &Client, kind: Kind, block: u32) -> Result<Held> {
@@ -218,12 +222,12 @@ impl Arm {
 
     fn rows(
         &self,
-        view: &ReadView,
+        client: &Client,
         kind: Kind,
         charge: &mut Charge,
     ) -> Result<storage::Rows<Held>> {
-        storage::Rows::read(
-            view,
+        storage::Rows::declarations(
+            client,
             kind,
             self.name.schema().expect("an arm has a pallet"),
             self.name.table(),
@@ -252,7 +256,6 @@ fn mode(kind: Kind) -> FieldMode {
 /// All runs decode into the declared type of the FROM item.
 pub(crate) struct Runs {
     client: Arc<Client>,
-    view: ReadView,
     arm: Arm,
     kind: Kind,
     aligned: Selection,
@@ -282,7 +285,6 @@ struct Boundary {
 impl Runs {
     pub(crate) fn open(
         client: &Arc<Client>,
-        view: &ReadView,
         kind: Kind,
         arm: &Arm,
         blocks: &RangeInclusive<u32>,
@@ -290,8 +292,8 @@ impl Runs {
     ) -> Result<Self> {
         let mut scratch = charge.split(0);
         let range = *blocks.start()..=arm.at;
-        let changes = storage::Rows::timeline(
-            view,
+        let changes = storage::Rows::changes(
+            client,
             kind,
             arm.name.schema().expect("an arm has a pallet"),
             arm.name.table(),
@@ -304,13 +306,12 @@ impl Runs {
         let Ok(Some(target)) = latest.definition() else {
             unreachable!("the selected arm supplied the field")
         };
-        let format = ss58(client);
+        let format = crate::tables::format(client);
         let (aligned, owner) = payload_type(target, &mut scratch)?
             .finish(mode(kind))
             .map_err(error::external("payload"))?;
         let mut runs = Self {
             client: Arc::clone(client),
-            view: view.clone(),
             arm: arm.clone(),
             kind,
             aligned: aligned.with_ss58(format),
@@ -378,8 +379,8 @@ impl Runs {
         if self.indices(block).is_some() {
             return Ok(None);
         }
-        let run = error::declared::Rule::Call.enter(
-            &self.view,
+        let run = error::declared::Rule::Call.resolve(
+            &self.client,
             block,
             &self.arm.name,
             &mut charge.split(0),
@@ -390,7 +391,7 @@ impl Runs {
     pub(crate) fn check(&self, block: u32, charge: &mut Charge) -> Result<()> {
         if let Some(Span { blocks: _, indices: Err(reason) }) = self.span(block) {
             return Err(self.arm.failure(
-                &self.view,
+                &self.client,
                 block,
                 &Held::Unread(Arc::clone(reason)),
                 charge,
@@ -400,16 +401,16 @@ impl Runs {
             && block <= change.last
         {
             let mut scratch = charge.split(0);
-            if let Some(gap) = storage::Rows::gap(&self.view, &change.blocks, &mut scratch)? {
+            if let Some(gap) = storage::Rows::missing(&self.client, &change.blocks, &mut scratch)? {
                 let rule = if self.kind == Kind::Call {
                     error::declared::Rule::Call
                 } else {
                     error::declared::Rule::Events
                 };
-                let _ = rule.enter(&self.view, *gap.start(), &self.arm.name, &mut scratch)?;
+                let _ = rule.resolve(&self.client, *gap.start(), &self.arm.name, &mut scratch)?;
             }
-            let earlier = storage::runtime(&self.view, change.earlier, &mut scratch)?;
-            let selected = storage::runtime(&self.view, self.arm.at, &mut scratch)?;
+            let earlier = storage::runtime(&self.client, change.earlier, &mut scratch)?;
+            let selected = storage::runtime(&self.client, self.arm.at, &mut scratch)?;
             return Err(error::declared::payload(
                 &self.arm.name,
                 &change.member,
@@ -526,33 +527,18 @@ fn concatenate(field: &FieldRef, parts: &[ArrayRef], charge: &mut Charge) -> Res
     }
 }
 
-pub(crate) fn ss58(client: &Client) -> Option<shukuzo_core::ss58::Format> {
-    crate::ss58::format(client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from))
-}
-
-/// The envelope supplies the signer; only the call tree multiplies rows.
 pub(crate) fn fields(
-    view: &ReadView,
-    at: u32,
-    arm: Option<&Arm>,
-    charge: &mut Charge,
-) -> Result<SchemaRef> {
-    call_fields(crate::block::client(view.clone())?.as_ref(), view, at, arm, charge)
-}
-
-fn call_fields(
     client: &Client,
-    view: &ReadView,
     at: u32,
     arm: Option<&Arm>,
     charge: &mut Charge,
 ) -> Result<SchemaRef> {
-    let body = storage::body_fields(view, at, charge)?;
+    let body = storage::envelope_fields(client, at, charge)?;
     let DataType::Struct(members) = body.field_with_name("value")?.data_type() else {
         unreachable!("the envelope is a struct")
     };
     let (_, address) = members.find("address").expect("the envelope has an address");
-    let payload = arm.map(|arm| arm.payload_field(client, view, Kind::Call, charge)).transpose()?;
+    let payload = arm.map(|arm| arm.payload_field(client, Kind::Call, charge)).transpose()?;
     Ok(crate::block::time::fields(&schema(Arc::clone(address), payload)))
 }
 
@@ -586,16 +572,7 @@ impl Read {
     ) -> Result<Self> {
         let mut charge = statement.declaration_charge()?;
         let typed = arm
-            .map(|name| {
-                Runs::open(
-                    &statement.client,
-                    &statement.view,
-                    Kind::Call,
-                    name,
-                    blocks,
-                    &mut charge,
-                )
-            })
+            .map(|name| Runs::open(&statement.client, Kind::Call, name, blocks, &mut charge))
             .transpose()?;
         Ok(Self { typed })
     }
@@ -746,12 +723,7 @@ impl Source {
         };
         let value =
             runs.payload(block, selection, charge)?.expect("each input selects a declared call");
-        let errors = Errors::new(
-            runs.view.clone(),
-            ss58(&runs.client),
-            ResolutionPoint::Execution,
-            charge.split(0),
-        );
+        let errors = Errors::new(&runs.client, ResolutionPoint::Execution, charge.split(0));
         Ok((value, errors))
     }
 }
@@ -956,33 +928,5 @@ impl Expanded {
             column.push(label.expect("a scanned call has its label"));
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    impl Arm {
-        pub(crate) fn field(
-            &self,
-            view: &ReadView,
-            kind: Kind,
-            charge: &mut Charge,
-        ) -> Result<FieldRef> {
-            self.payload_field(crate::block::client(view.clone())?.as_ref(), view, kind, charge)
-        }
-    }
-
-    impl Runs {
-        pub(crate) fn try_new(
-            view: &ReadView,
-            kind: Kind,
-            arm: &Arm,
-            blocks: &RangeInclusive<u32>,
-            charge: &mut Charge,
-        ) -> Result<Self> {
-            Self::open(&crate::block::client(view.clone())?, view, kind, arm, blocks, charge)
-        }
     }
 }

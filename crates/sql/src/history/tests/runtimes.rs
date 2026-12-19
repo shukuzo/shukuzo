@@ -185,9 +185,9 @@ pub(crate) fn append_remaining(
     }
 }
 
-/// The runtime inventory from the same captured code history a statement gives its providers.
+/// The runtime inventory at the session head.
 fn inventory(tables: &crate::tables::Tables) -> datafusion::common::Result<runtime::Runtimes> {
-    runtime::table(tests::prepared(&tables.store, &tables.head).as_ref())
+    runtime::table(crate::boundary::tests::connect(tables.store.read_view(), &tables.head)?)
 }
 
 #[tokio::test]
@@ -208,9 +208,9 @@ async fn runtime_columns_are_lazy_and_captured() {
     // reason: block 2 is the first executed by the invalid code written at block 1.
     append(&store, &mut authority, &headers[2], &states[1], &states[2]);
     let newest = tests::session(&store, 64 << 20).await;
-    let error = newest.tables().code().err().unwrap();
-    assert!(shukuzo_core::error::report(&error).contains("runtime call failed"), "{error}");
-    assert!(shukuzo_core::error::report(&error).contains("block 2"), "{error}");
+    let error = newest.tables().code_error.as_deref().unwrap();
+    assert!(shukuzo_core::error::report(error).contains("runtime call failed"), "{error}");
+    assert!(shukuzo_core::error::report(error).contains("block 2"), "{error}");
     let control = tests::session(&store, 64 << 20).await;
     let typed_error =
         control.stream("SELECT value FROM Unknown.Entry", Vec::new()).await.err().unwrap();
@@ -673,10 +673,11 @@ async fn functions_read_prepared_code_by_hash() {
 
 fn metadata_context(store: &Arc<Store>, head: u32) -> SessionContext {
     let context = SessionContext::new();
+    let view = store.read_view();
+    let at = view.finalized(Some(&sp_runtime::generic::BlockId::Number(head))).unwrap().unwrap();
     let provider = crate::metadata::Metadata {
         name: datafusion::common::TableReference::bare("metadata"),
-        view: store.read_view(),
-        head,
+        client: crate::boundary::tests::connect(view, &at).unwrap(),
     };
     let _ = context.register_table("metadata", Arc::new(provider)).unwrap();
     context

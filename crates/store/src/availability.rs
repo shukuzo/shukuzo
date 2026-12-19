@@ -310,7 +310,7 @@ pub(crate) fn nonempty(blocks: &RangeInclusive<u32>) -> Result<(), StoreError> {
 }
 
 /// Refuses an empty requested block range or one past `last`.
-pub(crate) fn through(blocks: &RangeInclusive<u32>, last: u32) -> Result<(), StoreError> {
+pub fn through(blocks: &RangeInclusive<u32>, last: u32) -> Result<(), StoreError> {
     nonempty(blocks)?;
     if *blocks.end() > last {
         return Err(StoreError::MissingHistory { block: (*blocks.start()).max(last + 1) });

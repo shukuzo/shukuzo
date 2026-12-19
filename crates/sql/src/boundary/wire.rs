@@ -1,14 +1,21 @@
 //! A length-delimited request followed by one SCALE answer in bounded frames.
 
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode, Output};
-use shukuzo_core::memory::Charge;
+use rustix::net::{
+    self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags,
+};
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::scale;
 
 use crate::boundary::{self, Failure};
+
+const SPACE: usize = rustix::cmsg_space!(ScmRights(1));
 
 const PREFIX: usize = size_of::<u32>();
 const LAST: u32 = 1 << 31;
@@ -64,6 +71,41 @@ impl Wire {
         Self { socket, bytes: Vec::new() }
     }
 
+    pub(crate) fn open(
+        &mut self,
+        request: boundary::StateOpen,
+    ) -> Result<boundary::Opened, Failure> {
+        let have = request.have;
+        let mut opened: boundary::Opened = self.call(&boundary::Request::StateOpen(request))?;
+        if have == Some(opened.hash) {
+            return Ok(opened);
+        }
+        #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
+        let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let mut marker = [0];
+        let message = net::recvmsg(
+            &self.socket,
+            &mut [io::IoSliceMut::new(&mut marker)],
+            &mut control,
+            RecvFlags::empty(),
+        )?;
+        if message.bytes == 0 {
+            return Err(Failure::Closed);
+        }
+        if message.flags.contains(ReturnFlags::CTRUNC) {
+            return Err(Failure::Malformed);
+        }
+        let Some(RecvAncillaryMessage::ScmRights(mut rights)) = control.drain().next() else {
+            return Err(Failure::Malformed);
+        };
+        opened.form = Some(std::fs::File::from(rights.next().ok_or(Failure::Malformed)?));
+        if rights.next().is_some() {
+            return Err(Failure::Malformed);
+        }
+        Ok(opened)
+    }
+
     pub(crate) fn answer<T: Decode>(&mut self) -> Result<T, Failure> {
         self.bytes.clear();
         let mut failed = false;
@@ -117,6 +159,7 @@ impl Wire {
 
 /// SCALE's Output is infallible. Keep the first write error through the end of the value.
 pub(crate) struct Frames<S> {
+    pass: Arc<boundary::state::Pass>,
     socket: Arc<S>,
     stream: fn(&S) -> &UnixStream,
     bytes: Vec<u8>,
@@ -128,10 +171,54 @@ impl<S> Frames<S> {
     pub(crate) fn new(socket: Arc<S>, stream: fn(&S) -> &UnixStream) -> Self {
         let mut bytes = Vec::with_capacity(boundary::FRAME_BYTES);
         bytes.resize(PREFIX, 0);
-        Self { socket, stream, bytes, flags: 0, error: None }
+        Self { pass: Arc::default(), socket, stream, bytes, flags: 0, error: None }
+    }
+
+    pub(crate) fn begin(&self, gate: &boundary::ReadGate) {
+        self.pass.begin(gate);
+    }
+
+    pub(crate) fn pass(&self) -> Arc<boundary::state::Pass> {
+        Arc::clone(&self.pass)
+    }
+
+    pub(crate) fn budget<F: Fn() -> bool + Send + Sync + 'static>(
+        &self,
+        budget: Budget,
+        active: F,
+    ) -> Budget {
+        let pass = Arc::clone(&self.pass);
+        budget.while_active(move || pass.outside(&active))
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        result: &Result<boundary::Opened, Failure>,
+    ) -> Result<(), Failure> {
+        self.reply(result)?;
+        if let Ok(opened) = result
+            && let Some(file) = &opened.form
+        {
+            #[expect(
+                clippy::disallowed_types,
+                reason = "rustix takes uninitialized ancillary storage"
+            )]
+            let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
+            let rights = [file.as_fd()];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            assert!(control.push(SendAncillaryMessage::ScmRights(&rights)), "space for one form");
+            let socket = (self.stream)(&self.socket);
+            if net::sendmsg(socket, &[io::IoSlice::new(&[0])], &mut control, SendFlags::empty())?
+                != 1
+            {
+                return Err(Failure::Closed);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn reply<T: Encode>(&mut self, result: &Result<T, Failure>) -> Result<(), Failure> {
+        self.pass.end();
         match result {
             Ok(value) => value.encode_to(self),
             Err(Failure::Closed) => return Err(Failure::Closed),
@@ -157,8 +244,13 @@ impl<S> Frames<S> {
                 .expect("the frame length fits u32");
             *self.bytes.first_chunk_mut().expect("the frame starts with its length") =
                 (self.flags | count).to_le_bytes();
-            let mut socket = (self.stream)(&self.socket);
-            self.error = socket.write_all(&self.bytes).and_then(|()| socket.write_all(tail)).err();
+            self.error = self
+                .pass
+                .outside(|| {
+                    let mut socket = (self.stream)(&self.socket);
+                    socket.write_all(&self.bytes).and_then(|()| socket.write_all(tail))
+                })
+                .err();
         }
         self.flags = 0;
         self.bytes.truncate(PREFIX);

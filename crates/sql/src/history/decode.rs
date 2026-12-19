@@ -18,10 +18,10 @@ use shukuzo_core::schema::declaration::Tree;
 use shukuzo_core::storage::KeyBatch;
 use shukuzo_store::file::Version;
 use shukuzo_store::import::Direction;
-use shukuzo_store::{ReadView, StoreError, code, schema};
+use shukuzo_store::{StoreError, code, schema};
 
-use crate::boundary::{self, Client, Failure};
-use crate::history::{Declared, Publication, Typed};
+use crate::boundary::Client;
+use crate::history::{Declared, Typed};
 use crate::{calls, error, table};
 
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
@@ -45,7 +45,7 @@ pub(crate) struct Decoding<'shape> {
     /// the rows; `None` for history reads where each row resolves at its own `row.block`.
     pub point_block: Option<u32>,
     /// The pinned publication whose block clock supplies native `timestamp` columns.
-    pub view: Option<&'shape Publication>,
+    pub client: Option<&'shape Client>,
 }
 
 pub(crate) enum Recipe {
@@ -95,10 +95,10 @@ impl Recipe {
         match &typed.declared {
             Declared::Storage(storage) => {
                 let removed = typed.removed.is_some();
-                let view = &decoding.view.expect("a storage read pins a publication").declarations;
+                let client = decoding.client.expect("a storage read pins a publication");
                 let at = if removed { storage.first } else { block };
                 let mut scratch = charge.split(0);
-                let span = crate::storage::readable(view, &storage.name, at, &mut scratch)?;
+                let span = crate::storage::selection(client, &storage.name, at, &mut scratch)?;
                 let blocks = if removed { 0..=u32::MAX } else { span };
                 let predicate = decoding.scan.and_then(|scan| scan.predicate.as_ref());
                 let entry = storage.wire();
@@ -110,8 +110,8 @@ impl Recipe {
                 {
                     trees.push(&entry.root.value);
                 }
-                let (_, loaded) = crate::storage::outers(
-                    view,
+                let (_, loaded) = crate::storage::load_outers(
+                    client,
                     code::state(at).0,
                     &trees,
                     &entry.definitions,
@@ -158,7 +158,7 @@ impl Recipe {
     }
 }
 
-impl<'shape> Decoding<'shape> {
+impl Decoding<'_> {
     pub(crate) fn recipe(&mut self, typed: &Typed, block: u32) -> Result<Box<Recipe>> {
         let block = self.point_block.unwrap_or(block);
         if let Some(active) = self.active.take()
@@ -167,10 +167,6 @@ impl<'shape> Decoding<'shape> {
             return Ok(active);
         }
         Ok(Box::new(Recipe::open(typed, block, self)?))
-    }
-
-    fn client(&self) -> Option<&'shape Client> {
-        self.view.map(|view| view.client.as_ref())
     }
 }
 
@@ -390,7 +386,7 @@ fn compile_body(
     } else {
         (envelope_fields(target, read), filtered.map(|fields| envelope_fields(fields, read)))
     };
-    let view = &decoding.view.expect("a body read pins a publication").declarations;
+    let client = decoding.client.expect("a body read pins a publication");
     let envelope = declared.envelope();
     let mut trees: Vec<&Tree> = if read.is_some() { vec![&Tree::OuterCall] } else { Vec::new() };
     DeclaredBody::needed(&envelope.root, &output, &mut trees);
@@ -399,8 +395,8 @@ fn compile_body(
     }
     let operation = if read.is_some() { "calls" } else { "declarations" };
     let mut outer_charge = charge.split(0);
-    let (_, loaded) = crate::storage::outers(
-        view,
+    let (_, loaded) = crate::storage::load_outers(
+        client,
         code::state(block).0,
         &trees,
         &envelope.definitions,
@@ -494,35 +490,15 @@ fn chunk_end<T, F: Fn(&T) -> usize>(rows: &[T], at: usize, step: usize, bytes_of
     end
 }
 
-pub(crate) fn timestamp_column(
-    view: Option<&ReadView>,
-    blocks: &[u32],
-    admit: &mut Charge,
-) -> Result<ArrayRef> {
-    let Some(view) = view else {
-        return Err(DataFusionError::Internal(String::from(
-            "timestamp column requested without a read view",
-        )));
-    };
-    let Some(head) = view.finalized(None).map_err(error::external("timestamp"))? else {
-        return Err(Failure::MissingHead.into_error());
-    };
-    let client = boundary::loopback(view.clone(), &head, None)?;
-    timestamps(Some(&client), blocks, admit)
-}
-
-fn timestamps(view: Option<&Client>, blocks: &[u32], admit: &mut Charge) -> Result<ArrayRef> {
-    let Some(client) = view else {
+fn timestamps(client: Option<&Client>, blocks: &[u32], admit: &mut Charge) -> Result<ArrayRef> {
+    let Some(client) = client else {
         return Err(DataFusionError::Internal(String::from(
             "timestamp column requested without a client",
         )));
     };
     let bytes = blocks.len().saturating_mul(size_of::<i64>() + 1);
     admit.grow(bytes).map_err(StoreError::from).map_err(error::external("timestamp"))?;
-    let times = client
-        .gather(Vec::from(blocks))
-        .map_err(|error| error.into_error().context("timestamp"))?;
-    Ok(Arc::new(arrow::array::TimestampMillisecondArray::from(times).with_timezone("UTC")))
+    crate::block::time::gather(client, blocks.len(), blocks.iter().copied().map(Some))
 }
 
 impl DeclaredStorage {
@@ -546,7 +522,7 @@ impl DeclaredStorage {
         let mut matched = Vec::new();
         let mut filter_charge = admit.split(0);
         let rows = self.matching(rows, &mut matched, &mut filter_charge)?;
-        let client = decoding.client();
+        let client = decoding.client;
         let mut at = 0;
         // Bound: each pass advances `at` by at least one row until `at == rows.len()`.
         while at < rows.len() {
@@ -633,7 +609,7 @@ impl DeclaredStorage {
         prefix: &[u8],
         mut errors: Option<&mut crate::errors::Errors>,
         point_block: Option<u32>,
-        view: Option<&Client>,
+        client: Option<&Client>,
         admit: &mut Charge,
     ) -> Result<RecordBatch> {
         let mut window = admit.split(0);
@@ -666,7 +642,7 @@ impl DeclaredStorage {
             &keys,
             &blocks,
             decoded_value.as_ref().map(shukuzo_core::decode::Column::value),
-            view,
+            client,
             &mut window,
         )?;
         let batch = RecordBatch::try_new_with_options(
@@ -739,7 +715,7 @@ impl DeclaredStorage {
         keys: &KeyBatch<'_>,
         blocks: &[u32],
         decoded_value: Option<&ArrayRef>,
-        view: Option<&Client>,
+        client: Option<&Client>,
         window: &mut Charge,
     ) -> Result<Vec<ArrayRef>> {
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
@@ -749,7 +725,7 @@ impl DeclaredStorage {
                     Arc::clone(keys.column(index).expect("a selected key has a column"))
                 }
                 StorageColumn::Block => Arc::new(UInt32Array::from(Vec::from(blocks))),
-                StorageColumn::Timestamp => timestamps(view, blocks, window)?,
+                StorageColumn::Timestamp => timestamps(client, blocks, window)?,
                 StorageColumn::Value => match decoded_value {
                     Some(column) => Arc::clone(column),
                     None => arrow::array::new_null_array(
@@ -1076,7 +1052,7 @@ impl DeclaredBodyProjection {
                     Arc::new(UInt32Array::from_iter_values(rows.clone().map(|row| row.block)))
                 }
                 "timestamp" => {
-                    let time = timestamps(decoding.client(), blocks, window)?;
+                    let time = timestamps(decoding.client, blocks, window)?;
                     match &parents {
                         Some(parents) => arrow::compute::take(&time, parents, None)?,
                         None => time,
@@ -1284,7 +1260,7 @@ fn imported(
     let mut scratch = decoding.decoded.split(0);
     let mut selected = Vec::new();
     let rows = if let Some(predicate) = predicate {
-        let batch = raw_batch(rows, prefix, &predicate.schema, decoding.client(), &mut scratch)?;
+        let batch = raw_batch(rows, prefix, &predicate.schema, decoding.client, &mut scratch)?;
         scratch.reserve(&mut selected, rows.len()).map_err(error::external("history"))?;
         selected.extend_from_slice(rows);
         predicate.retain(&batch, &mut selected, &mut scratch)?;
@@ -1296,7 +1272,7 @@ fn imported(
         return Ok(());
     }
     let mut window = decoding.decoded.split(0);
-    let batch = raw_batch(rows, prefix, decoding.fields, decoding.client(), &mut window)?;
+    let batch = raw_batch(rows, prefix, decoding.fields, decoding.client, &mut window)?;
     let batch = schema::output::owned(batch, window).map_err(error::external("history"))?;
     push_sliced(&batch, decoding.batch_size, output);
     Ok(())
@@ -1306,7 +1282,7 @@ fn raw_batch(
     rows: &[Version<'_>],
     prefix: &[u8],
     fields: &SchemaRef,
-    view: Option<&Client>,
+    client: Option<&Client>,
     charge: &mut Charge,
 ) -> Result<RecordBatch> {
     let mut columns = Vec::with_capacity(fields.fields().len());
@@ -1320,9 +1296,9 @@ fn raw_batch(
         let column: ArrayRef = match field.name().as_str() {
             "block" => Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.block))),
             "timestamp" => {
-                if let Some(view) = view {
+                if let Some(client) = client {
                     let blocks: Vec<_> = rows.iter().map(|row| row.block).collect();
-                    timestamps(Some(view), &blocks, charge)?
+                    timestamps(Some(client), &blocks, charge)?
                 } else {
                     arrow::array::new_null_array(field.data_type(), rows.len())
                 }

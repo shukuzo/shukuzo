@@ -7,6 +7,10 @@ use super::*;
 pub(crate) const FIRST: u32 = 4094;
 pub(crate) const LAST: u32 = 4095;
 
+pub(crate) fn connect(view: ReadView, head: &Finalized) -> Result<Arc<Client>, DataFusionError> {
+    loopback(view, Some(&BlockId::Hash(head.hash())), ReadGate::new(core::num::NonZeroUsize::MIN))
+}
+
 macro_rules! sample {
     ($run:ident, $node:ident) => { drop($run($node)); };
     ($run:ident, $node:ident, $($binding:ident),+) => { $(let $binding = $run($node).unwrap();)+ };
@@ -24,8 +28,6 @@ macro_rules! sample {
     ($run:ident, $node:ident => bodies) => {
         assert_eq!($run($node).unwrap().0[0].as_deref(), Some(&[tests::extrinsic()][..]));
     };
-    ($run:ident, $node:ident => pins) => { assert_eq!($run($node).unwrap().len(), 2); };
-    ($run:ident, $node:ident => runtime) => { assert_eq!($run($node).unwrap(), [tests::large()]); };
 }
 
 pub(crate) use sample;
@@ -74,12 +76,12 @@ pub(crate) fn history() -> Vec<Requested> {
     vec![Requested { entries: BTreeSet::from([entry(), Entry::Extrinsics]), blocks: FIRST..=LAST }]
 }
 
-pub(crate) fn method() -> Method {
-    Method::Api { name: String::from("Test.large"), export: String::from("Test_large") }
+pub(crate) fn root() -> (Vec<u8>, Option<u8>) {
+    (Vec::new(), None)
 }
 
 pub(crate) fn pair(view: ReadView) -> (UnixStream, std::thread::JoinHandle<Result<(), Failure>>) {
-    socket_pair(Publication::capture(view, None, None).unwrap().unwrap())
+    socket_pair(publication(view))
 }
 
 fn socket_pair(
@@ -113,13 +115,13 @@ fn populated() -> (shukuzo_test_utils::directory::Scratch, Publication) {
         ("Core_version", version.encode()),
         ("Metadata_metadata", metadata.encode().encode()),
         ("AuraApi_slot_duration", 1000_u64.encode()),
-        ("Test_large", large()),
     ]);
     let states = (0..3_u32)
         .map(|block| {
             BTreeMap::from([
                 (Vec::from(sp_storage::well_known_keys::CODE), code.clone()),
                 (key(), block.encode()),
+                (Vec::from(b"large"), large()),
                 (name().prefix.to_vec(), block.encode()),
             ])
         })
@@ -127,17 +129,19 @@ fn populated() -> (shukuzo_test_utils::directory::Scratch, Publication) {
     let body = sp_runtime::OpaqueExtrinsic::from_bytes(&extrinsic()).unwrap();
     let (directory, store, _, _) =
         crate::history::tests::closed(states, [Vec::new(), vec![body], Vec::new()], Some(42), &[]);
-    let wasm = runtime::executor().for_state_machine();
-    let executor = Arc::new(
-        sc_service::LocalCallExecutor::new(
-            Arc::clone(&store),
-            wasm.clone(),
-            sc_service::ClientConfig::default(),
-            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
-        )
-        .unwrap(),
-    );
-    (directory, Publication::capture(store.read_view(), None, Some(executor)).unwrap().unwrap())
+    (directory, publication(store.read_view()))
+}
+
+fn publication(view: ReadView) -> Publication {
+    let forms: Arc<Forms> = Arc::new(|_, _| Ok(std::fs::File::open("Cargo.toml")?));
+    Publication::capture(
+        view,
+        None,
+        forms,
+        ReadGate::new(std::thread::available_parallelism().unwrap()),
+    )
+    .unwrap()
+    .unwrap()
 }
 
 #[test]
@@ -152,14 +156,17 @@ fn every_request_matches_the_captured_publication() {
         publication,
         Budget::try_new(CALL_BYTES).unwrap(),
         Arc::new(Mutex::new(Vec::new())),
+        Arc::default(),
     )
     .unwrap();
     compare(&client, &mut direct);
-    let error = client
-        .runtime_calls(method(), vec![(LAST, Vec::new()), (LAST + 1, Vec::new())])
-        .unwrap_err();
-    assert!(matches!(error, Failure::Status { .. }));
-    assert_eq!(client.runtime_calls(method(), inputs()).unwrap(), [large()]);
+    let _ = client.state_open(LAST + 1, None).unwrap_err();
+    let opened = client.state_open(LAST, None).unwrap();
+    assert!(opened.form.is_some());
+    let (rows, complete) =
+        client.state_page(opened.handle, None, Vec::from(b"large"), Vec::new(), 1).unwrap();
+    assert_eq!(rows.0, [(Vec::from(b"large"), large())]);
+    assert!(complete);
     drop(client);
     server.join().unwrap().unwrap();
 }
@@ -176,7 +183,7 @@ fn malformed_requests_release_all_captures() {
         let (socket, server) = pair(store.read_view());
         let client = Client::connect(socket).unwrap().unwrap();
         let _ = client.history(history()).unwrap();
-        let _ = client.pin(vec![4095]).unwrap();
+
         assert!(Arc::strong_count(&store) > baseline);
         let _ = client.wire.lock().call::<(), _>(&invalid).unwrap_err();
         assert_eq!(server.join().unwrap(), Err(expected));
@@ -277,10 +284,6 @@ pub(crate) fn digest() -> Vec<u8> {
     Occurrence::hash_prefix(&sp_core::hashing::blake2_256(&extrinsic())).as_slice().encode()
 }
 
-pub(crate) fn inputs() -> Calls {
-    vec![(4095, Vec::new())]
-}
-
 #[test]
 fn ten_thousand_scans_exhaust_only_their_own_call() {
     let (_directory, store, _, _) = crate::history::tests::store(8, None);
@@ -338,3 +341,5 @@ fn a_body_larger_than_a_frame_arrives_whole() {
     drop(client);
     server.join().unwrap().unwrap();
 }
+
+mod state;

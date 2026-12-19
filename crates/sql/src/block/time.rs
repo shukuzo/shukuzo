@@ -17,7 +17,7 @@ use datafusion::logical_expr::{self, ColumnarValue, Expr, LogicalPlanBuilder, Vo
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::PlanProperties;
-use shukuzo_store::{Clock, ReadView, StoreError};
+use shukuzo_store::{Clock, StoreError};
 
 use crate::boundary::{Client, Failure};
 use crate::error::{self, SqlError};
@@ -72,15 +72,6 @@ fn below(written: &dyn core::fmt::Display, from: u32, first: u32, end: u32) -> D
         "are headers whose time it cannot state",
         None,
     )
-}
-
-/// Refuse only the time the scan reached. The remedy names the whole requested interval.
-pub(crate) fn require(
-    view: &ReadView,
-    reached: &RangeInclusive<u32>,
-    requested: &RangeInclusive<u32>,
-) -> Result<()> {
-    require_span(crate::block::client(view.clone())?.as_ref(), reached, requested)
 }
 
 pub(crate) fn from(client: &Client) -> Result<u32> {
@@ -199,14 +190,6 @@ fn format_filter(expr: &Expr) -> String {
 }
 
 /// Only genesis has no time. A shorter duration can invert adjacent slot starts.
-pub(crate) fn ordered(
-    properties: PlanProperties,
-    view: &ReadView,
-    blocks: &RangeInclusive<u32>,
-) -> Result<PlanProperties> {
-    order(properties, crate::block::client(view.clone())?.as_ref(), blocks)
-}
-
 pub(crate) fn order(
     properties: PlanProperties,
     client: &Client,
@@ -236,60 +219,13 @@ pub(crate) fn order(
     Ok(properties.with_eq_properties(orders))
 }
 
-pub(crate) fn narrowed(
-    clock: &Clock,
-    blocks: RangeInclusive<u32>,
-    times: &Span<i128>,
-    written: &dyn core::fmt::Display,
-) -> Result<RangeInclusive<u32>> {
-    narrow(
-        blocks,
-        times,
-        written,
-        *clock.blocks().start(),
-        |block| clock.at(block).map_err(error::external("timestamp")),
-        |range| clock.require(&range).map_err(error::external("timestamp")),
-        |range, ms| {
-            clock.first(range, |at| i128::from(at) >= ms).map_err(error::external("timestamp"))
-        },
-    )
-}
-
 pub(crate) fn select(
     client: &Client,
     blocks: RangeInclusive<u32>,
     times: &Span<i128>,
     written: &dyn core::fmt::Display,
 ) -> Result<RangeInclusive<u32>> {
-    narrow(
-        blocks,
-        times,
-        written,
-        from(client)?,
-        |block| {
-            let Some(Some(time)) = client.gather(vec![block]).map_err(timestamp)?.pop() else {
-                unreachable!("a timed block has a slot start")
-            };
-            Ok(time)
-        },
-        |range| client.require_time(range).map_err(timestamp),
-        |range, ms| client.first_time(range, ms).map_err(timestamp),
-    )
-}
-
-fn narrow<
-    At: FnOnce(u32) -> Result<i64>,
-    Require: FnOnce(RangeInclusive<u32>) -> Result<()>,
-    Cut: FnMut(RangeInclusive<u32>, i128) -> Result<u32>,
->(
-    blocks: RangeInclusive<u32>,
-    times: &Span<i128>,
-    written: &dyn core::fmt::Display,
-    from: u32,
-    at: At,
-    require: Require,
-    mut cut: Cut,
-) -> Result<RangeInclusive<u32>> {
+    let from = from(client)?;
     let end = *blocks.end();
     if blocks.is_empty() || end == 0 {
         return Ok(RangeInclusive::new(1, 0));
@@ -299,7 +235,10 @@ fn narrow<
         if from > end {
             return Err(below(written, from, first, end));
         }
-        let held = i128::from(at(from)?) * MILLIS;
+        let Some(Some(time)) = client.gather(vec![from]).map_err(timestamp)?.pop() else {
+            unreachable!("a timed block has a slot start")
+        };
+        let held = i128::from(time) * MILLIS;
         match times.low {
             Bound::Included(value) | Bound::Excluded(value) if value >= held => {}
             Bound::Included(_) | Bound::Excluded(_) | Bound::Unbounded => {
@@ -308,16 +247,20 @@ fn narrow<
         }
     }
     let timed = first.max(from)..=end;
-    require(timed.clone())?;
+    client.require_time(timed.clone()).map_err(timestamp)?;
     let start = match times.low {
         Bound::Unbounded => *timed.start(),
-        Bound::Included(time) => cut(timed, ceiling(time))?,
-        Bound::Excluded(time) => cut(timed, floor(time) + 1)?,
+        Bound::Included(time) => client.first_time(timed, ceiling(time)).map_err(timestamp)?,
+        Bound::Excluded(time) => client.first_time(timed, floor(time) + 1).map_err(timestamp)?,
     };
     let after = match times.high {
         Bound::Unbounded => end + 1,
-        Bound::Included(time) => cut(start..=end, floor(time) + 1)?,
-        Bound::Excluded(time) => cut(start..=end, ceiling(time))?,
+        Bound::Included(time) => {
+            client.first_time(start..=end, floor(time) + 1).map_err(timestamp)?
+        }
+        Bound::Excluded(time) => {
+            client.first_time(start..=end, ceiling(time)).map_err(timestamp)?
+        }
     };
     Ok(start..=after - 1)
 }
@@ -331,34 +274,11 @@ fn ceiling(nanos: i128) -> i128 {
     floor(nanos) + i128::from(remainder != 0)
 }
 
-pub(crate) fn array<I: Iterator<Item = Option<u32>>>(
-    clock: &Clock,
-    count: usize,
-    blocks: I,
-) -> Result<ArrayRef, StoreError> {
-    build(count, blocks, |batch, times| clock.gather(&batch, |time| times.append_option(time)))
-}
-
 pub(crate) fn gather<I: Iterator<Item = Option<u32>>>(
     client: &Client,
     count: usize,
-    blocks: I,
-) -> Result<ArrayRef> {
-    build(count, blocks, |batch, times| {
-        times.extend(client.gather(batch).map_err(timestamp)?);
-        Ok(())
-    })
-}
-
-fn build<
-    I: Iterator<Item = Option<u32>>,
-    E,
-    F: FnMut(Vec<u32>, &mut TimestampMillisecondBuilder) -> Result<(), E>,
->(
-    count: usize,
     mut blocks: I,
-    mut append: F,
-) -> Result<ArrayRef, E> {
+) -> Result<ArrayRef> {
     let mut times = TimestampMillisecondBuilder::with_capacity(count);
     // Bound: consumes a finite block iterator in fixed-size chunks.
     loop {
@@ -367,7 +287,7 @@ fn build<
         if batch.is_empty() {
             break;
         }
-        append(batch, &mut times)?;
+        times.extend(client.gather(batch).map_err(timestamp)?);
     }
     Ok(Arc::new(times.finish().with_timezone("UTC")))
 }
@@ -385,15 +305,7 @@ pub(crate) fn fields(schema: &SchemaRef) -> SchemaRef {
 }
 
 /// A projection lets the planner drop the gather entirely when time is unused.
-pub(crate) fn column(
-    table: Arc<dyn TableProvider>,
-    view: ReadView,
-    writes: Option<RangeInclusive<u32>>,
-) -> Result<ViewTable> {
-    projected(table, crate::block::client(view)?, writes)
-}
-
-fn projected(
+pub(crate) fn projected(
     table: Arc<dyn TableProvider>,
     client: Arc<Client>,
     writes: Option<RangeInclusive<u32>>,

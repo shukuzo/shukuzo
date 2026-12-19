@@ -26,6 +26,7 @@ pub struct ReadView {
     store: Arc<Store>,
     published: Arc<Committed>,
     pin_floor: Option<u32>,
+    prepared: Option<Arc<store::Lease>>,
 }
 
 impl fmt::Debug for ReadView {
@@ -44,6 +45,7 @@ impl ReadView {
             store: Arc::clone(store),
             published: store.core.published.load_full(),
             pin_floor: store.pin_floor(),
+            prepared: None,
         }
     }
 
@@ -97,7 +99,6 @@ impl ReadView {
     pub fn finalized(&self, at: Option<&BlockId<Block>>) -> Result<Option<Finalized>, StoreError> {
         let store = &self.store;
         let published = &self.published;
-        let committed = published.published.committed.map(|head| head.number());
         let authorities = Arc::clone(&published.published.authorities);
         let head = published.published.finalized().map(|head| head.number());
         // reason: KEY_LOOKUP keeps every authenticated header, including closed blocks.
@@ -129,13 +130,7 @@ impl ReadView {
             return Ok(Some(header.clone()));
         }
         let appended = published.published.appended;
-        let source = finality::capture(
-            &store.chain().genesis_hash(),
-            published.blocks()?,
-            &published.published.catalogue,
-            number,
-            committed,
-        )?;
+        let source = self.header_source(number)?;
         let header = source
             .map(|source| source.finalized(number, u64::from(appended)))
             .transpose()?
@@ -536,6 +531,36 @@ impl ReadView {
         self.published.published.require_states(blocks, head)
     }
 
+    /// Holds one finalized runtime state through this publication and charges its readers to the call.
+    pub fn call_state(
+        &self,
+        head: &Finalized,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<crate::BlockTrie, StoreError> {
+        self.require_state_range(head, &(block..=block))?;
+        let hold = Hold::Read(self.store.core.lease(block));
+        let mut working = charge.split(0);
+        let row;
+        let (header, hash) = if block == head.header().number {
+            (head.header(), head.hash())
+        } else if block == 0 {
+            (self.store.chain().genesis(), self.store.chain().genesis_hash())
+        } else {
+            let source = self.header_source(block)?.ok_or(StoreError::MissingHeader { block })?;
+            row = source.row(block, None, charge.budget(), &mut working)?;
+            (&row.header, H256::from(sp_core::hashing::blake2_256(&row.encoded)))
+        };
+        self.store.state_with_hash(
+            &self.published,
+            header,
+            &hash,
+            hold,
+            |metrics| &metrics.historical,
+            charge,
+        )
+    }
+
     /// A point's availability and sources in this publication.
     pub fn require_point(
         &self,
@@ -647,6 +672,34 @@ impl ReadView {
             max_bytes,
             provenance,
             admit,
+        )
+    }
+
+    /// A prepared reader can outlive pruning before its first poll. One lease on the
+    /// earliest requested state keeps every later one.
+    pub fn hold_state_range(
+        &mut self,
+        head: &Finalized,
+        blocks: &RangeInclusive<u32>,
+    ) -> Result<(), StoreError> {
+        self.require_state_range(head, blocks)?;
+        let first = *blocks.start();
+        if self.store.pruning().states.is_some()
+            && !blocks.is_empty()
+            && self.prepared.as_ref().is_none_or(|held| first < held.number())
+        {
+            self.prepared = Some(Arc::new(self.store.core.lease(first)));
+        }
+        Ok(())
+    }
+
+    fn header_source(&self, number: u32) -> Result<Option<finality::Source<'_>>, StoreError> {
+        finality::capture(
+            &self.store.chain().genesis_hash(),
+            self.published.blocks()?,
+            &self.published.published.catalogue,
+            number,
+            self.published.published.committed.map(|head| head.number()),
         )
     }
 

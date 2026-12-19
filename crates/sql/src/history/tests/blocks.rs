@@ -45,7 +45,11 @@ pub(crate) fn table(
     blocks: RangeInclusive<u32>,
 ) -> datafusion::common::Result<datafusion::catalog::view::ViewTable> {
     let view = session.tables().store.read_view();
-    block::table(view, session.tables().head.clone(), "blocks".into(), blocks)
+    block::provider(
+        crate::boundary::tests::connect(view, &session.tables().head)?,
+        "blocks".into(),
+        blocks,
+    )
 }
 
 /// `result` failed with the store error of `kind` that `expected` accepts.
@@ -237,7 +241,7 @@ async fn block_columns_are_lazy() {
     }
     let prepared = tests::prepared(&store, &session.tables().head);
     for (block, code) in [(0, &old), (1, &invalid)] {
-        let source = prepared.source().source(block).unwrap().1.unwrap();
+        let source = prepared.source(block).unwrap().1.unwrap();
         assert_eq!(source.stored_hash(), BlakeTwo256::hash(code));
     }
     let (old_hash, invalid_hash) = (headers[0].hash(), headers[1].hash());
@@ -1135,8 +1139,13 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     );
 }
 
-fn proof_at(statement: &crate::tables::Statement, block: u32) -> Option<Vec<u8>> {
-    let rows = statement.view.blocks(&statement.tables.head, block..=block, None).unwrap();
+fn proof_at(
+    view: &shukuzo_store::ReadView,
+    statement: &crate::tables::Statement,
+    block: u32,
+) -> Option<Vec<u8>> {
+    assert_eq!(view.revision(), statement.client.open().revision);
+    let rows = view.blocks(&statement.tables.head, block..=block, None).unwrap();
     let mut headers = rows.headers(
         block..=block,
         Direction::Forward,
@@ -1176,8 +1185,8 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
         .unwrap();
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let entries = BTreeSet::from([Entry::Extrinsics]);
-    let captured = statement
-        .view
+    let view = store.read_view();
+    let captured = view
         .history(
             &session.tables().head,
             &[shukuzo_store::import::Requested { entries: entries.clone(), blocks: 254..=254 }],
@@ -1187,7 +1196,7 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
     assert!(
         captured.blocks().bodies(254..=254, &mut Default::default()).unwrap().contains_key(&254)
     );
-    assert_eq!(proof_at(&statement, 254), None);
+    assert_eq!(proof_at(&view, &statement, 254), None);
     let available = captured.rows(&entries, 254..=254, None).unwrap();
     assert!(available.as_slice().iter().any(|row| row.available.contains(&Entry::Extrinsics)));
 
@@ -1220,9 +1229,9 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
         .unwrap();
     assert_eq!(second, first);
     assert_eq!(captured.rows(&entries, 254..=254, None).unwrap(), available);
-    assert_eq!(proof_at(&statement, 254), None);
+    assert_eq!(proof_at(&view, &statement, 254), None);
     let (_, fresh) = session.prepare(sql, Vec::new(), false).await.unwrap();
-    assert_eq!(proof_at(&fresh, 254), Some(proof));
+    assert_eq!(proof_at(&store.read_view(), &fresh, 254), Some(proof));
 }
 
 #[tokio::test]
@@ -1317,8 +1326,8 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
         .unwrap();
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let entries = BTreeSet::from([Entry::Extrinsics]);
-    let captured = statement
-        .view
+    let view = store.read_view();
+    let captured = view
         .history(
             &session.tables().head,
             &[shukuzo_store::import::Requested { entries: entries.clone(), blocks: 4094..=4094 }],
@@ -1328,7 +1337,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     assert!(
         captured.blocks().bodies(4094..=4094, &mut Default::default()).unwrap().contains_key(&4094)
     );
-    assert_eq!(proof_at(&statement, 4094), None);
+    assert_eq!(proof_at(&view, &statement, 4094), None);
     let available = captured.rows(&entries, 4094..=4094, None).unwrap();
 
     assert!(shukuzo_store::testing::close_gap_blocks(&store, 4094..=4095).unwrap());
@@ -1384,9 +1393,9 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
         .unwrap();
     assert_eq!(second, first);
     assert_eq!(captured.rows(&entries, 4094..=4094, None).unwrap(), available);
-    assert_eq!(proof_at(&statement, 4094), None);
+    assert_eq!(proof_at(&view, &statement, 4094), None);
     let (_, fresh) = session.prepare(sql, Vec::new(), false).await.unwrap();
-    assert_eq!(proof_at(&fresh, 4094), Some(proof));
+    assert_eq!(proof_at(&store.read_view(), &fresh, 4094), Some(proof));
 }
 
 #[tokio::test]
@@ -1605,7 +1614,7 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
                 assert_eq!(rows.num_rows(), blocks.len());
                 for (row, &block) in blocks.iter().enumerate() {
                     let number = u32::try_from(block).unwrap();
-                    let source = prepared.source().source(number).unwrap().1.unwrap();
+                    let source = prepared.source(number).unwrap().1.unwrap();
                     assert_eq!(source.stored_hash(), stored(block));
                     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(row), number);
                     assert_eq!(

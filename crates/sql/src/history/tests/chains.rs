@@ -54,8 +54,9 @@ async fn preserve_accepted_input() {
         let session =
             Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let context = tests::context(&session);
+        let client = crate::boundary::tests::connect(store.read_view(), &head).unwrap();
         let _ = context
-            .register_table("chains", Arc::new(table::chains(session.tables()).unwrap()))
+            .register_table("chains", Arc::new(table::chains(client.open()).unwrap()))
             .unwrap();
         let rows = context.sql("SELECT * FROM chains").await.unwrap().collect().await.unwrap();
         assert_eq!(rows.len(), 1);

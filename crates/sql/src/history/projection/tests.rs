@@ -102,7 +102,7 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
         selection: Some((Arc::new(selected), None, fields())),
         pool: Arc::clone(&pool),
         ss58: None,
-        view: None,
+        client: None,
     });
     let plan = Arc::new(Scan {
         properties: source.properties().unwrap(),

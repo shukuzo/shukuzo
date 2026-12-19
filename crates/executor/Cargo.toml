@@ -10,6 +10,9 @@ publish.workspace = true
 doctest = false
 bench = false
 
+[features]
+testing = []
+
 [dependencies]
 shukuzo-allocator.workspace = true
 hex = { workspace = true, features = ["std"] }

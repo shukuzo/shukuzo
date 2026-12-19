@@ -3,6 +3,8 @@
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
+use datafusion::common::DataFusionError;
+use parity_scale_codec::Encode as _;
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::{self, ErrorResolver, Program, ResolvedError, ValueMode};
 use shukuzo_core::memory::{Charge, MemoryError};
@@ -11,7 +13,9 @@ use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::code::declared::{
     Definition, ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, UnreadError,
 };
-use shukuzo_store::{ReadView, StoreError, code};
+use shukuzo_store::{StoreError, code};
+
+use crate::boundary::{Client, Failure};
 
 type Payload = Option<(Program, Arc<FieldOwner>)>;
 
@@ -34,7 +38,7 @@ pub(crate) enum ResolutionPoint {
 /// Resolves SDK `ModuleError` bytes at each row's block, caching the active
 /// `Kind::Error` table across blocks in the same unchanged error interval.
 pub(crate) struct Errors {
-    view: ReadView,
+    client: Arc<Client>,
     ss58: Option<shukuzo_core::ss58::Format>,
     point: ResolutionPoint,
     cached: Option<Cached>,
@@ -42,14 +46,14 @@ pub(crate) struct Errors {
 }
 
 impl Errors {
-    /// Creates a resolver pinned to `view` and `ss58`, charging cached error tables to `charge`.
-    pub(crate) const fn new(
-        view: ReadView,
-        ss58: Option<shukuzo_core::ss58::Format>,
-        point: ResolutionPoint,
-        charge: Charge,
-    ) -> Self {
-        Self { view, ss58, point, cached: None, charge }
+    pub(crate) fn new(client: &Arc<Client>, point: ResolutionPoint, charge: Charge) -> Self {
+        Self {
+            client: Arc::clone(client),
+            ss58: crate::tables::format(client),
+            point,
+            cached: None,
+            charge,
+        }
     }
 
     pub(crate) fn as_resolver(&mut self) -> &mut dyn ErrorResolver {
@@ -65,10 +69,12 @@ impl Errors {
         if reload {
             self.cached = None;
             let mut charge = self.charge.split(0);
-            let ErrorsAt { states, state: declarations } = self
-                .view
-                .errors_at(state, &mut charge)
-                .map_err(|error| store_refusal(block, error))?;
+            let ErrorsAt { states, state: declarations } = match self.client.errors_at(state) {
+                Ok(errors) => errors,
+                Err(Failure::Limit) => return Err(DecodeError::Memory(MemoryError::Exhausted)),
+                Err(failure) => return Err(invalid_module(block, &failure.into_error())),
+            };
+            charge.grow(declarations.encoded_size()).map_err(DecodeError::Memory)?;
             self.cached = Some(Cached { states, declarations, compiled: Vec::new(), charge });
         }
         Ok(self.cached.as_mut().expect("cached error table was loaded"))
@@ -230,6 +236,13 @@ fn compile_arm(
     let program = Program::declared(&binding, &selection.with_ss58(ss58), charge)
         .map_err(|error| alignment_refusal(block, &arm.pallet, &arm.name, error))?;
     Ok(Some((program, owner)))
+}
+
+fn invalid_module(block: u32, failure: &DataFusionError) -> DecodeError {
+    DecodeError::InvalidModule {
+        block,
+        reason: format!("{}", crate::wording(failure)).into_boxed_str(),
+    }
 }
 
 fn store_refusal(block: u32, error: StoreError) -> DecodeError {

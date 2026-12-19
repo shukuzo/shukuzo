@@ -62,16 +62,16 @@ fn encode(
 }
 
 impl Server {
-    pub(crate) async fn assert_pin_refusal(
+    pub(crate) async fn assert_state_refusal(
         store: Arc<shukuzo_store::Store>,
         refusal: DataFusionError,
-        expected: tonic::Code,
+        block: u32,
     ) {
         let mut head = Head::new(store);
         let failure = Arc::new(refusal);
         head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
             logical_expr::create_udf(
-                "pin_block",
+                "read_state",
                 Vec::new(),
                 DataType::UInt32,
                 Volatility::Volatile,
@@ -80,11 +80,14 @@ impl Server {
         ));
         let server =
             Self::new(Arc::new(head), 64 << 20, 1 << 30, None, tokio::runtime::Handle::current());
-        let ticket = tickets(&server, "SELECT pin_block()", 1).await.pop().unwrap();
+        let ticket = tickets(&server, "SELECT read_state()", 1).await.pop().unwrap();
         let batches = server.do_get(Request::new(ticket)).await.unwrap().into_inner();
         let status = batches.try_collect::<Vec<_>>().await.unwrap_err();
-        assert_eq!(status.code(), expected, "{status}");
-        assert!(status.message().contains("client refused to pin the block"), "{status}");
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert!(
+            status.message().contains(&format!("no history is kept at block {block}")),
+            "{status}"
+        );
     }
 
     fn with_ipc_options(mut self, ipc_options: IpcWriteOptions) -> Self {

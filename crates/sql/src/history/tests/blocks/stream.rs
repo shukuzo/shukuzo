@@ -207,7 +207,12 @@ async fn header_scans_grow_per_batch_and_file() {
             )
             .build(),
     );
-    let blocks = block::table(view, head.clone(), "blocks".into(), scanned).unwrap();
+    let blocks = block::provider(
+        crate::boundary::tests::connect(view, head).unwrap(),
+        "blocks".into(),
+        scanned,
+    )
+    .unwrap();
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
     let batches =
         context.sql("SELECT block, hash FROM blocks").await.unwrap().collect().await.unwrap();

@@ -663,7 +663,7 @@ fn client<
     spawn: Box<dyn SpawnNamed>,
 ) -> Result<Arc<ClientOf<B, Executor>>, sc_service::Error> {
     let chain = store.chain();
-    let wasm = chain.executor().for_state_machine();
+    let wasm = chain.executor().clone();
     let client_config = client_config(config, chain);
     let extensions = ExecutionExtensions::new(None, Arc::new(wasm.clone()));
     let call_executor =

@@ -279,30 +279,7 @@ fn the_queue_imports_aura_and_babe_while_every_offchain_instance_is_busy() {
         config.executor.max_runtime_instances = 2;
         let (store, genesis) = node::store(&config, &command, &input).unwrap();
         let mut service = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
-        let client = Arc::clone(&service.parts.client);
-        let hash = parent.hash();
-        let (entered, busy) = tokio::sync::oneshot::channel();
-        let (release, resume) = std::sync::mpsc::sync_channel(1);
-        let call = tokio::task::spawn_blocking(move || {
-            let mut extensions = client.execution_extensions().extensions(hash, 0);
-            extensions.register(shukuzo_executor::OutputAdmission::new(move |bytes| {
-                entered.send(()).unwrap();
-                if resume.recv_timeout(wait::ANSWER).is_ok() { Some(bytes.to_vec()) } else { None }
-            }));
-            client
-                .executor()
-                .contextual_call(
-                    hash,
-                    "Core_version",
-                    &[],
-                    &sp_state_machine::OverlayedChanges::default().into(),
-                    &None,
-                    CallContext::Offchain,
-                    &extensions.into(),
-                )
-                .unwrap()
-        });
-        tokio::time::timeout(wait::ANSWER, busy).await.unwrap().unwrap();
+        let busy = store.chain().executor().occupy_offchain();
         let blocks = [first, second, third].map(|header| (header, None));
         let imported = queue::import(
             &mut service.task_manager,
@@ -312,8 +289,7 @@ fn the_queue_imports_aura_and_babe_while_every_offchain_instance_is_busy() {
         )
         .await;
         assert_eq!(service.parts.client.info().best_hash, blocks[2].0.hash(), "{imported:?}");
-        release.send(()).unwrap();
-        assert_eq!(call.await.unwrap(), store.chain().code().version().encode());
+        drop(busy);
         close(service).await;
     });
 }

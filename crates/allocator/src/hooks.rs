@@ -394,14 +394,7 @@ pub(crate) fn hold<T, F: FnOnce() -> T>(attempt: F) -> T {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
-enum Direction {
-    Both,
-    DownOnly,
-}
-
-#[cfg(target_os = "linux")]
-fn settle_inner(want: usize, direction: Direction) -> bool {
+pub(crate) fn settle(want: usize) -> bool {
     // reason: single-threaded process reads its own grant descriptor.
     let grants_fd = crate::GRANTS.load(Ordering::Relaxed);
     if grants_fd < 0_i32 {
@@ -431,7 +424,7 @@ fn settle_inner(want: usize, direction: Direction) -> bool {
     let target = wanted.max(floor);
     // SAFETY: store_grants owns grants_fd and close_grants clears GRANTS before closing it.
     let socket = unsafe { BorrowedFd::borrow_raw(grants_fd) };
-    if matches!(direction, Direction::Both) && current < target {
+    if current < target {
         return settle_up(socket, current, needed, target);
     }
     let ceiling = sum.saturating_add(head.saturating_mul(2));
@@ -441,11 +434,6 @@ fn settle_inner(want: usize, direction: Direction) -> bool {
         settle_down_to(socket, target);
     }
     true
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn settle(want: usize) -> bool {
-    settle_inner(want, Direction::Both)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -485,7 +473,7 @@ unsafe extern "C" fn extent_alloc(
     // SAFETY: forwards jemalloc's arena-0 extent allocation request to its default hook.
     let mapped = unsafe { alloc_fn(default, new_addr, size, alignment, zero, commit, arena_ind) };
     if new_addr.is_null() && mapped.is_null() {
-        let _ = settle_inner(0, Direction::DownOnly);
+        let _ = settle(0);
     }
     mapped
 }

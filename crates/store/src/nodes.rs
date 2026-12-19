@@ -14,22 +14,23 @@ use sp_trie::MemoryDB;
 /// memory-db and sp-trie give it without `std`. Unkeyed, a block writing chosen values could
 /// cluster this table, which no capacity bounds.
 pub(crate) type Table = MemoryDB<BlakeTwo256, crate::SeedableRandomState>;
-pub(crate) fn get<S: core::hash::BuildHasher + Default>(
-    nodes: &MemoryDB<BlakeTwo256, S>,
+pub(crate) fn get<'nodes, S: core::hash::BuildHasher + Default>(
+    nodes: &'nodes MemoryDB<BlakeTwo256, S>,
     hash: &H256,
-) -> Option<Vec<u8>> {
+) -> Option<&'nodes [u8]> {
     nodes
         .raw(hash, hash_db::EMPTY_PREFIX)
         .filter(|(_, count)| *count > 0_i32)
-        .map(|(node, _)| node.clone())
+        .map(|(node, _)| node.as_slice())
 }
 
 pub(crate) fn materialize(
     merkle: &shukuzo_core::merkle::MerkleValues,
     hasher: crate::SeedableRandomState,
+    charge: &shukuzo_core::memory::Charge,
 ) -> Result<Table, crate::StoreError> {
     let mut nodes = delta::Delta::over(|_: &H256, _| Ok(None), hasher);
-    let root = merkle.materialize(&mut nodes);
+    let root = crate::verify::fold(merkle, Some(&mut nodes), charge)?;
     let _ = nodes.finish(Ok(root))?;
     Ok(nodes.into_table())
 }
@@ -58,7 +59,19 @@ impl SharedCache {
     }
 
     pub(crate) fn get(&self, hash: &H256) -> Option<Vec<u8>> {
-        self.shard(hash)?.lock().get(hash).cloned()
+        self.with_node(hash, |bytes| Vec::from(bytes))
+    }
+
+    pub(crate) fn read(
+        &self,
+        hash: &H256,
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Option<Vec<u8>>, crate::StoreError> {
+        self.with_node(hash, |node| {
+            charge.grow(node.len())?;
+            Ok(Vec::from(node))
+        })
+        .transpose()
     }
 
     /// The node bytes the shards' eviction counts, as `cache::Bytes` estimates them.
@@ -82,16 +95,25 @@ impl SharedCache {
     pub(crate) fn consolidate<S: core::hash::BuildHasher + Default>(
         &self,
         mut incoming: MemoryDB<BlakeTwo256, S>,
-    ) {
+        charge: &shukuzo_core::memory::Charge,
+    ) -> Result<(), crate::StoreError> {
+        let mut pass = crate::import::Pass::default();
         #[expect(
             clippy::iter_over_hash_type,
             reason = "each node enters a cache whose recency order no result depends on"
         )]
         for (hash, (value, count)) in incoming.drain() {
+            pass.row(charge, H256::len_bytes() + value.len())?;
             if count > 0_i32 {
                 self.insert(&hash, value);
             }
         }
+        Ok(())
+    }
+
+    fn with_node<T, F: FnOnce(&[u8]) -> T>(&self, hash: &H256, read: F) -> Option<T> {
+        let mut nodes = self.shard(hash)?.lock();
+        Some(read(nodes.get(hash)?))
     }
 
     fn shard(&self, hash: &H256) -> Option<&Shard> {

@@ -1002,7 +1002,7 @@ pub(crate) mod tests {
                 cache.insert(&file, Role::Payload, 0, value.len() as u32, number, &value);
                 let mut incoming = sp_trie::MemoryDB::<BlakeTwo256>::default();
                 let _ = incoming.insert(hash_db::EMPTY_PREFIX, &value);
-                nodes.consolidate(incoming);
+                nodes.consolidate(incoming, &shukuzo_core::memory::Charge::default()).unwrap();
                 let block = [0; 32];
                 values.insert(&block, None, &value[..4], Some(&StorageBytes::inline(&value)));
                 assert!(

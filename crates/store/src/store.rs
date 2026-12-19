@@ -415,6 +415,7 @@ fn changes(kind: &Kind) -> bool {
 
 /// The finalized block's merkle values with the block and root they were checked against.
 pub(crate) struct Reconstructed {
+    pub bytes: usize,
     pub number: u32,
     pub root: H256,
     pub values: MerkleValues,
@@ -3894,6 +3895,7 @@ impl Store {
             Arc::clone(&self.nodes),
             Arc::clone(&self.runtimes),
             self.reads(|metrics| &metrics.head),
+            &mut shukuzo_core::memory::Charge::default(),
         )
     }
 
@@ -3905,7 +3907,14 @@ impl Store {
         hold: Hold,
         reads: fn(&Metrics) -> &Histogram,
     ) -> Result<BlockTrie, StoreError> {
-        self.state_with_hash(published, header, &header.hash(), hold, reads)
+        self.state_with_hash(
+            published,
+            header,
+            &header.hash(),
+            hold,
+            reads,
+            &mut shukuzo_core::memory::Charge::default(),
+        )
     }
 
     pub(crate) fn state_with_hash(
@@ -3915,6 +3924,7 @@ impl Store {
         hash: &H256,
         hold: Hold,
         reads: fn(&Metrics) -> &Histogram,
+        charge: &mut shukuzo_core::memory::Charge,
     ) -> Result<BlockTrie, StoreError> {
         let merkle =
             if published.published.committed == Some(CommittedHead::new(header.number, hash)) {
@@ -3936,6 +3946,7 @@ impl Store {
             Arc::clone(&self.nodes),
             Arc::clone(&self.runtimes),
             self.reads(reads),
+            charge,
         )
     }
 
@@ -4685,6 +4696,7 @@ impl Store {
             Arc::clone(&self.nodes),
             Arc::clone(&self.runtimes),
             self.reads(|metrics| &metrics.head),
+            &mut shukuzo_core::memory::Charge::default(),
         )
     }
 
@@ -5608,6 +5620,7 @@ impl Store {
             Arc::clone(&self.nodes),
             Arc::clone(&self.runtimes),
             self.reads(|metrics| &metrics.head),
+            &mut shukuzo_core::memory::Charge::default(),
         )
     }
 

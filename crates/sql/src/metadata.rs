@@ -1,6 +1,7 @@
 //! The declarations of a pinned chain, one row per uninterrupted run.
 
 use core::fmt;
+use core::num::NonZeroU32;
 use core::ops::{RangeBounds, RangeInclusive};
 use std::sync::Arc;
 
@@ -18,19 +19,19 @@ use scale_info::TypeDefPrimitive;
 use shukuzo_core::decode;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::Binding;
+use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{FieldMode, Shape};
 use shukuzo_core::schema::declaration::{Fields, Tree};
 use shukuzo_kernel::limits::Depth;
-use shukuzo_store::code::declared::{
-    Definition, DefinitionRun, Definitions, Kind, Method, ValueUse,
-};
-use shukuzo_store::{ReadView, code};
+use shukuzo_store::code;
+use shukuzo_store::code::declared::{Definition, Kind, Method, References, ValueUse};
 
+use crate::boundary::{Client, Handle, LayoutRequest};
 use crate::errors::Errors;
 use crate::relation::{self, Exact, Fixed, UpperBound};
 use crate::session::execution::reader::Reader;
-use crate::{error, export, preparation, session, ss58, storage, table};
+use crate::{error, export, preparation, session, storage, table};
 
 const KINDS: [(Kind, &str); 7] = [
     (Kind::Storage, "entry"),
@@ -61,8 +62,7 @@ pub(crate) fn fields() -> SchemaRef {
 #[derive(Debug)]
 pub(crate) struct Metadata {
     pub name: TableReference,
-    pub view: ReadView,
-    pub head: u32,
+    pub client: Arc<Client>,
 }
 
 fn kind_span(filter: &Expr) -> Option<(relation::Span<&str>, Exact)> {
@@ -128,11 +128,11 @@ impl TableProvider for Metadata {
                 kinds.retain(|(_, label)| RangeBounds::<&str>::contains(&bounds, label));
             }
         }
-        let blocks = 0..=self.head;
+        let head = self.client.open().head.number;
+        let blocks = 0..=head;
         let scan = Scan {
             name: self.name.clone(),
-            view: self.view.clone(),
-            head: self.head,
+            client: Arc::clone(&self.client),
             schema,
             kinds,
             first: relation::block_bounds(
@@ -143,15 +143,14 @@ impl TableProvider for Metadata {
             ),
             last: relation::block_bounds(filters, "last_block", blocks, UpperBound::Clamp),
         };
-        Ok(Arc::new(Reader::new(Fixed::Metadata, 0..=self.head, Arc::new(scan), limit)))
+        Ok(Arc::new(Reader::new(Fixed::Metadata, 0..=head, Arc::new(scan), limit)))
     }
 }
 
 #[derive(Debug, Clone)]
 struct Scan {
     name: TableReference,
-    view: ReadView,
-    head: u32,
+    client: Arc<Client>,
     schema: SchemaRef,
     kinds: Vec<(Kind, &'static str)>,
     first: RangeInclusive<u32>,
@@ -168,43 +167,21 @@ impl PartitionStream for Scan {
         table::stream("metadata", Arc::clone(&self.schema), ctx, move |pending| {
             let mut workspace = table::charge(Arc::new(pending.new_empty()))?;
             let mut available = Vec::new();
-            let mut unread = None;
-            scan.view
-                .visit_runtimes(&(0..=scan.head), &mut workspace, |run, _owner| {
-                    if run.resolution.is_err() {
-                        unread = Some(*run.blocks.start());
-                        return Ok(false);
-                    }
-                    include(&mut available, code::parents(&run.blocks));
-                    Ok(true)
-                })
-                .map_err(error::external("metadata"))?;
-            if let Some(block) = unread {
-                return Err(error::declared::failed(
-                    &scan.view,
-                    block,
-                    &scan.name,
-                    "metadata",
-                    None,
-                    &mut workspace,
-                )?);
+            let head = scan.client.open().head.number;
+            let runs = scan.client.runtime_runs(0..=head).map_err(error::remote("metadata"))?;
+            for run in runs {
+                if run.resolution.is_err() {
+                    return Err(error::declared::failed_run(&run, &scan.name, "metadata", None));
+                }
+                include(&mut available, code::parents(&run.blocks));
             }
-            if let Some(run) = scan
-                .view
-                .post_state_runtime(scan.head, &mut workspace)
-                .map_err(error::external("metadata"))?
+            if let Some(run) =
+                scan.client.post_state_runtime(head).map_err(error::remote("metadata"))?
             {
                 if run.resolution.is_err() {
-                    return Err(error::declared::failed_post_state(
-                        &scan.view,
-                        scan.head,
-                        &scan.name,
-                        "metadata",
-                        None,
-                        &mut workspace,
-                    )?);
+                    return Err(error::declared::failed_run(&run, &scan.name, "metadata", None));
                 }
-                include(&mut available, scan.head..=scan.head);
+                include(&mut available, head..=head);
             }
             let kinds = core::mem::take(&mut scan.kinds);
             Ok(kinds
@@ -233,6 +210,23 @@ impl Scan {
         available: &[RangeInclusive<u32>],
         workspace: &mut Charge,
     ) -> Result<RecordBatch> {
+        let through = storage::Rows::through(kind, self.client.open().head.number);
+        let id = self.client.definitions(kind, through).map_err(error::remote("metadata"))?;
+        let batch = self.read(id, kind, label, available, workspace);
+        let release = self.client.release(id).map_err(error::remote("metadata"));
+        let rows = batch?;
+        release?;
+        Ok(rows)
+    }
+
+    fn read(
+        &self,
+        id: Handle,
+        kind: Kind,
+        label: &'static str,
+        available: &[RangeInclusive<u32>],
+        workspace: &mut Charge,
+    ) -> Result<RecordBatch> {
         let mut batch = StructBuilder::from_fields(self.schema.fields().clone(), 0);
         let values = matches!(kind, Kind::Constant | Kind::Storage);
         let detail = values
@@ -242,52 +236,93 @@ impl Scan {
                     "pallet_index" | "index" | "arguments" | "type" | "description"
                 )
             });
-        let failed = if storage::Rows::post_state(kind) {
-            error::declared::failed_post_state
-        } else {
-            error::declared::failed
-        };
-        let through = storage::Rows::through(kind, self.head);
-        let mut rows =
-            Definitions::try_new(&self.view, kind, through).map_err(error::external("metadata"))?;
-        // Bound: each pass reads one name change through the pinned state.
+        let limit = NonZeroU32::new(64).expect("a page holds declarations");
+        let capacity = usize::try_from(limit.get()).expect("the page size fits usize");
+        // Bound: every nonempty page advances the node's cursor through the pinned state.
         loop {
-            let mut charge = workspace.split(0);
-            let Some(run) = rows.next_run(&mut charge).map_err(error::external("metadata"))? else {
+            let page =
+                self.client.next_definitions(id, limit).map_err(error::remote("metadata"))?;
+            if page.0.is_empty() {
                 break;
-            };
-            for window in available {
-                let Some(states) = preparation::overlap(run.states().clone(), window) else {
+            }
+            let mut charge = workspace.split(0);
+            table::retain(&page, &mut charge)?;
+            let mut pending = Vec::new();
+            let windows =
+                page.0.iter().flat_map(|run| available.iter().map(move |window| (run, window)));
+            for (run, window) in windows {
+                let Some(states) = preparation::overlap(run.states.clone(), window) else {
                     continue;
                 };
-                let (pallet, name) = run.name();
-                let dot = if name.is_empty() { "" } else { "." };
                 let blocks = if storage::Rows::post_state(kind) {
                     states.clone()
                 } else {
                     storage::Rows::first_block(*states.start())
-                        ..=states.end().saturating_add(1).min(self.head)
+                        ..=states.end().saturating_add(1).min(self.client.open().head.number)
                 };
-                let row = Row { label, pallet, name, blocks };
-                if let Some(reason) = run.reason() {
-                    return Err(failed(
-                        &self.view,
-                        *row.blocks.start(),
-                        &format_args!("{} {pallet}{dot}{name}", self.name),
-                        label,
-                        Some(reason),
-                        &mut charge,
-                    )?);
-                }
+                let row = Row { label, pallet: &run.pallet, name: &run.member, blocks };
+                let definition = match &run.value {
+                    Ok(definition) => definition,
+                    Err(reason) => return Err(row.unread(self, kind, reason, &mut charge)?),
+                };
                 let split = values && states.start() != states.end();
                 if !detail {
                     row.append(self, &mut batch, &Description::default(), None);
-                } else if row.matches(self) || (split && row.can_match(self)) {
-                    row.emit(self, &rows, &run, states, &mut batch, &mut charge.split(0))?;
+                    continue;
+                }
+                if !(row.matches(self) || split && row.can_match(self)) {
+                    continue;
+                }
+                let description = Description::new(definition);
+                if !values {
+                    row.append(self, &mut batch, &description, None);
+                    continue;
+                }
+                pending.push(Pending::new(self, row, description, states));
+                if pending.len() == capacity {
+                    self.emit(id, core::mem::take(&mut pending), &mut batch, &mut charge)?;
+                }
+            }
+            self.emit(id, pending, &mut batch, &mut charge)?;
+        }
+        Ok(RecordBatch::from(batch.finish()))
+    }
+
+    fn emit(
+        &self,
+        id: Handle,
+        mut rows: Vec<Pending<'_>>,
+        batch: &mut StructBuilder,
+        charge: &mut Charge,
+    ) -> Result<()> {
+        let mut values = charge.split(0);
+        // Bound: each round advances every pending value past its next outer change.
+        while rows.iter().any(|row| row.step.is_some()) {
+            let requests: Vec<_> = rows.iter().filter_map(Pending::request).collect();
+            let replies = if requests.is_empty() {
+                Vec::new()
+            } else {
+                self.client.layouts(id, requests).map_err(error::remote("metadata"))?
+            };
+            let mut held = charge.split(0);
+            table::retain(&replies, &mut held)?;
+            let mut layouts = replies.into_iter();
+            for row in &mut rows {
+                let Some(step) = row.step.take() else { continue };
+                let layout = if step.needed.calls || step.needed.events {
+                    layouts.next().expect("one layout per request")
+                } else {
+                    Some((*step.states.end(), [None, None]))
+                };
+                if let Some((last, outer)) = layout {
+                    row.advance(self, &step, last, &outer, &mut values)?;
                 }
             }
         }
-        Ok(RecordBatch::from(batch.finish()))
+        for row in rows {
+            row.append(self, batch);
+        }
+        Ok(())
     }
 }
 
@@ -315,6 +350,23 @@ struct Encoded<'declaration> {
     tree: &'declaration Tree,
     definitions: &'declaration [Tree],
     bytes: &'declaration [u8],
+}
+
+impl Encoded<'_> {
+    fn layout(&self, usage: ValueUse, states: RangeInclusive<u32>) -> Option<LayoutRequest> {
+        // An empty list or absent option encodes no element whose outer can change its text.
+        let empty = self.bytes == [0]
+            && matches!(self.tree, Tree::List { length: None, element: _ } | Tree::Option(_));
+        if usage == ValueUse::OnChange && (empty || states.start() == states.end()) {
+            return None;
+        }
+        let needed = References::required(&[self.tree], self.definitions);
+        if usage == ValueUse::OnChange && !needed.calls && !needed.events {
+            return None;
+        }
+        let states = if empty { *states.start()..=*states.start() } else { states };
+        Some(LayoutRequest { needed, states, usage })
+    }
 }
 
 impl<'declaration> Description<'declaration> {
@@ -374,80 +426,114 @@ impl<'declaration> Description<'declaration> {
     }
 }
 
-impl Row<'_> {
-    fn emit(
-        mut self,
+struct Pending<'declaration> {
+    row: Row<'declaration>,
+    description: Description<'declaration>,
+    step: Option<LayoutRequest>,
+    values: Vec<(u32, String)>,
+}
+
+impl<'declaration> Pending<'declaration> {
+    fn new(
         scan: &Scan,
-        rows: &Definitions,
-        run: &DefinitionRun,
+        row: Row<'declaration>,
+        description: Description<'declaration>,
         states: RangeInclusive<u32>,
-        batch: &mut StructBuilder,
+    ) -> Self {
+        let usage = if scan.schema.column_with_name("value").is_some() && row.matches(scan) {
+            ValueUse::Always
+        } else {
+            ValueUse::OnChange
+        };
+        let step = description.value.as_ref().and_then(|item| item.layout(usage, states));
+        Self { row, description, step, values: Vec::new() }
+    }
+
+    fn request(&self) -> Option<LayoutRequest> {
+        let step = self.step.as_ref()?;
+        let needed = step.needed;
+        if !needed.calls && !needed.events {
+            return None;
+        }
+        Some(LayoutRequest { needed, states: step.states.clone(), usage: step.usage })
+    }
+
+    fn advance(
+        &mut self,
+        scan: &Scan,
+        step: &LayoutRequest,
+        last: u32,
+        outer: &[Option<Stored>; 2],
         charge: &mut Charge,
     ) -> Result<()> {
-        let definition = run.definition(charge).map_err(error::external("metadata"))?;
-        let description = Description::new(&definition);
-        let Some(item) = &description.value else {
-            self.append(scan, batch, &description, None);
-            return Ok(());
+        let item = self.description.value.as_ref().expect("only encoded values need layouts");
+        let binding = Binding {
+            tree: item.tree,
+            definitions: item.definitions,
+            outer: outer.each_ref().map(Option::as_ref),
         };
-        let render = scan.schema.column_with_name("value").is_some() && self.matches(scan);
-        // An empty list or absent option encodes no element whose outer can change its text.
-        let empty = item.bytes == [0]
-            && matches!(item.tree, Tree::List { length: None, element: _ } | Tree::Option(_));
-        if !render && (empty || states.start() == states.end()) {
-            self.append(scan, batch, &description, None);
-            return Ok(());
+        let block = storage::Rows::first_block(*step.states.start());
+        let text = Row::value(&binding, item.bytes, block, &scan.client, &mut charge.split(0))
+            .map_err(|failure| {
+                failure.context(format!(
+                    "{}.{} at blocks {} to {}",
+                    self.row.pallet,
+                    self.row.name,
+                    block,
+                    self.row.blocks.end()
+                ))
+            })?;
+        if self.values.last().is_none_or(|(_, previous)| *previous != text) {
+            charge.grow(text.capacity()).map_err(error::external("metadata"))?;
+            charge.reserve(&mut self.values, 1).map_err(error::external("metadata"))?;
+            self.values.push((block, text));
         }
-        let mut first = *states.start();
-        let mut value: Option<String> = None;
-        // Bound: each step advances past a change to an outer used by this value.
-        loop {
-            let mut scratch = charge.split(0);
-            let Some((last, outer)) = rows
-                .value_layout(
-                    item.tree,
-                    item.definitions,
-                    &(first..=*states.end()),
-                    if render || value.is_some() { ValueUse::Always } else { ValueUse::OnChange },
-                    &mut scratch,
-                )
-                .map_err(error::external("metadata"))?
-            else {
-                break;
-            };
-            let binding = Binding {
-                tree: item.tree,
-                definitions: item.definitions,
-                outer: outer.each_ref().map(Option::as_ref),
-            };
-            let block = storage::Rows::first_block(first);
-            let text = Self::value(&binding, item.bytes, block, &scan.view, &mut scratch).map_err(
-                |failure| {
-                    failure.context(format!(
-                        "{}.{} at blocks {} to {}",
-                        self.pallet,
-                        self.name,
-                        block,
-                        self.blocks.end()
-                    ))
-                },
-            )?;
-            if let Some(previous) = &value
-                && previous != &text
-            {
-                let end = *self.blocks.end();
-                self.blocks = *self.blocks.start()..=block - 1;
-                self.append(scan, batch, &description, value.as_deref());
-                self.blocks = block..=end;
-            }
-            value = Some(text);
-            if last == *states.end() || empty {
-                break;
-            }
-            first = last + 1;
+        if last < *step.states.end() {
+            self.step = Some(LayoutRequest {
+                needed: step.needed,
+                states: last + 1..=*step.states.end(),
+                usage: ValueUse::Always,
+            });
         }
-        self.append(scan, batch, &description, value.as_deref());
         Ok(())
+    }
+
+    fn append(mut self, scan: &Scan, batch: &mut StructBuilder) {
+        let mut values = self.values.into_iter();
+        let mut value = values.next().map(|(_, text)| text);
+        let end = *self.row.blocks.end();
+        for (block, text) in values {
+            self.row.blocks = *self.row.blocks.start()..=block - 1;
+            self.row.append(scan, batch, &self.description, value.as_deref());
+            self.row.blocks = block..=end;
+            value = Some(text);
+        }
+        self.row.append(scan, batch, &self.description, value.as_deref());
+    }
+}
+
+impl Row<'_> {
+    fn unread(
+        &self,
+        scan: &Scan,
+        kind: Kind,
+        reason: &code::declared::Unread,
+        charge: &mut Charge,
+    ) -> Result<DataFusionError> {
+        let failed = if storage::Rows::post_state(kind) {
+            error::declared::failed_post_state
+        } else {
+            error::declared::failure
+        };
+        let dot = if self.name.is_empty() { "" } else { "." };
+        failed(
+            &scan.client,
+            *self.blocks.start(),
+            &format_args!("{} {}{dot}{}", scan.name, self.pallet, self.name),
+            self.label,
+            Some(reason),
+            charge,
+        )
     }
 
     fn can_match(&self, scan: &Scan) -> bool {
@@ -504,21 +590,17 @@ impl Row<'_> {
         binding: &Binding<'_>,
         bytes: &[u8],
         block: u32,
-        view: &ReadView,
+        client: &Arc<Client>,
         charge: &mut Charge,
     ) -> Result<String> {
         let (selection, _owner) = Shape::bound_reserved("value", binding.tree, charge)
             .and_then(|shape| shape.finish(FieldMode::Public))
             .map_err(error::external("metadata"))?;
-        let format = ss58::format(view.store().chain().ss58_format());
+        let format = crate::tables::format(client);
         let program = Program::declared(binding, &selection.with_ss58(format), charge)
             .map_err(error::external("metadata"))?;
-        let mut errors = Errors::new(
-            view.clone(),
-            format,
-            crate::errors::ResolutionPoint::Execution,
-            charge.split(0),
-        );
+        let mut errors =
+            Errors::new(client, crate::errors::ResolutionPoint::Execution, charge.split(0));
         let resolver = Some((block, errors.as_resolver()));
         let (builder, rest) = program
             .decoder(1, charge)

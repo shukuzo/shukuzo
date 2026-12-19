@@ -218,7 +218,6 @@ impl Session {
             control: Arc::clone(&self.control),
             information_schema: false,
             declared: Arc::clone(&self.declared),
-            executor: self.executor.clone(),
             reuse: None,
             follow_head: false,
             runtimes: Arc::clone(&self.runtimes),

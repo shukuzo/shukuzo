@@ -8,9 +8,9 @@ use datafusion::common::{DataFusionError, Result, TableReference};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Column, FieldMode, Shape};
 use shukuzo_core::schema::declaration::{Tree, Wire};
-use shukuzo_store::ReadView;
 use shukuzo_store::code::declared::{Definition, Held, Kind};
 
+use crate::boundary::Client;
 use crate::tables::Statement;
 use crate::{error, storage};
 
@@ -66,7 +66,7 @@ impl Aligned {
 
     pub(crate) fn require(
         &self,
-        view: &ReadView,
+        client: &Client,
         block: u32,
         source: Option<&BodySource>,
         charge: &mut Charge,
@@ -75,23 +75,23 @@ impl Aligned {
         let mut scratch = charge.split(0);
         let change = match boundary {
             Boundary::Unread { span, name } if block <= *span.end() => {
-                let _ = storage::declared::readable(view, name, *span.start(), &mut scratch)?;
+                let _ = storage::declared::selection(client, name, *span.start(), &mut scratch)?;
                 return Ok(());
             }
             Boundary::Change(change) if block < change.first => change,
             Boundary::Change(_) | Boundary::Unread { span: _, name: _ } => return Ok(()),
         };
         if let Some(source) = source
-            && let Some(span) = storage::Rows::gap(
-                view,
+            && let Some(span) = storage::Rows::missing(
+                client,
                 &(change.earlier.max(*change.blocks.start())..=change.later),
                 &mut scratch,
             )?
         {
             let _ = source.open(*span.start(), &mut scratch)?;
         }
-        let earlier = runtime(view, change.earlier, &mut scratch)?;
-        let later = runtime(view, change.later, &mut scratch)?;
+        let earlier = runtime(client, change.earlier, &mut scratch)?;
+        let later = runtime(client, change.later, &mut scratch)?;
         Err(changed(
             &change.column,
             &change.member,
@@ -452,44 +452,48 @@ fn column_charge(statement: Option<&Statement>) -> Result<Charge> {
 }
 
 pub(crate) fn runtime(
-    view: &ReadView,
+    client: &Client,
     block: u32,
     charge: &mut Charge,
 ) -> Result<shukuzo_store::code::declared::Run> {
-    view.runtime_runs(&(block..=block), charge)
-        .and_then(|mut runs| runs.pop().ok_or(shukuzo_store::StoreError::RecordMismatch))
-        .map_err(error::external("runtime"))
+    let Some(run) = client.runtime_runs(block..=block).map_err(error::remote("runtime"))?.pop()
+    else {
+        return Err(error::external("runtime")(shukuzo_store::StoreError::RecordMismatch));
+    };
+    crate::table::retain(&run, charge)?;
+    Ok(run)
 }
 
 #[derive(Clone)]
 pub(crate) struct BodySource {
-    view: ReadView,
+    client: Arc<Client>,
     name: Arc<TableReference>,
     columns: Option<&'static str>,
 }
 
 impl BodySource {
     pub(crate) fn new(
-        view: &ReadView,
+        client: &Arc<Client>,
         name: &TableReference,
         columns: Option<&'static str>,
     ) -> Self {
-        Self { view: view.clone(), name: Arc::new(name.clone()), columns }
+        Self { client: Arc::clone(client), name: Arc::new(name.clone()), columns }
     }
 
     pub(crate) fn open(&self, block: u32, charge: &mut Charge) -> Result<Arc<BodyDeclaration>> {
         let mut scratch = charge.split(0);
         let mut allocation = charge.split(0);
+        let client = &self.client;
         let call = if self.columns.is_none() {
-            Some(error::declared::Rule::Call.enter(&self.view, block, &self.name, &mut scratch)?)
+            Some(error::declared::Rule::Call.resolve(client, block, &self.name, &mut scratch)?)
         } else {
             None
         };
         let definition =
-            BodyDeclaration::resolve(&self.view, block, &self.name, self.columns, &mut allocation)?;
+            BodyDeclaration::resolve(client, block, &self.name, self.columns, &mut allocation)?;
         let blocks = match call {
             Some(run) => run.blocks,
-            None => self.view.selection(block).map_err(error::external("runtime"))?.0,
+            None => client.selection(block).map_err(error::remote("runtime"))?.0,
         };
         let mut declared = BodyDeclaration { blocks, definition, charge: allocation };
         declared
@@ -515,20 +519,21 @@ impl BodyDeclaration {
     }
 
     fn resolve(
-        view: &ReadView,
+        client: &Client,
         first: u32,
         name: &dyn core::fmt::Display,
         columns: Option<&str>,
         charge: &mut Charge,
     ) -> Result<Arc<Definition>> {
-        crate::probe::count(crate::probe::Site::BodyRead { store: view.store() }, 1);
-        let mut rows =
-            view.extensions(&(first..=first), charge).map_err(error::external("declarations"))?;
+        let mut rows = client
+            .declaration_runs(Kind::Extension, String::new(), String::new(), first..=first)
+            .map_err(error::remote("declarations"))?;
+        crate::table::retain(&rows, charge)?;
         let (_, held) = rows.pop().expect("one declaration outcome at a point");
         if let Some(written) = columns
             && !matches!(held, Held::Typed { declared: Some(_), retained: _ })
         {
-            return Err(error::declared::envelope(view, first, written, &held, charge)?);
+            return Err(error::declared::envelope(client, first, written, &held)?);
         }
         let definition = match held {
             Held::Typed { declared: Some((definition, _)), retained: _ } => definition,
@@ -538,8 +543,8 @@ impl BodyDeclaration {
                 )));
             }
             Held::Unread(_) | Held::Untyped(Some(_)) => {
-                return Err(error::declared::failed(
-                    view,
+                return Err(error::declared::failure(
+                    client,
                     first,
                     name,
                     "an envelope",
@@ -558,12 +563,17 @@ impl BodyDeclaration {
 }
 
 /// The session block gives the envelope its declared types. Positions do not need an envelope.
-pub(crate) fn body_fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<SchemaRef> {
-    let mut scratch = charge.split(0);
+pub(crate) fn envelope_fields(
+    client: &Client,
+    head: u32,
+    charge: &mut Charge,
+) -> Result<SchemaRef> {
     let blocks = head..=head;
-    let rows = view
-        .timeline(Kind::Extension, "", "", &blocks, &mut scratch)
-        .map_err(error::external("tables"))?;
+    let rows = client
+        .timeline(Kind::Extension, String::new(), String::new(), blocks.clone())
+        .map_err(error::remote("tables"))?;
+    let mut scratch = charge.split(0);
+    crate::table::retain(&rows, &mut scratch)?;
     let aligned = align_bodies(None, &blocks, &rows, &Projection::default(), None, charge)?;
     Ok(aligned.fields())
 }
@@ -578,10 +588,12 @@ pub(crate) fn bodies(
 ) -> Result<(Aligned, BodySource)> {
     let mut charge = statement.declaration_charge()?;
     let rows = if projection.uses("address") || projection.uses("extensions") {
-        statement
-            .view
-            .timeline(Kind::Extension, "", "", blocks, &mut charge)
-            .map_err(error::external("declarations"))?
+        let rows = statement
+            .client
+            .timeline(Kind::Extension, String::new(), String::new(), blocks.clone())
+            .map_err(error::remote("declarations"))?;
+        crate::table::retain(&rows, &mut charge)?;
+        rows
     } else {
         Vec::new()
     };
@@ -591,7 +603,7 @@ pub(crate) fn bodies(
     let mut fields = crate::table::charge(Arc::new(memory))?;
     let aligned =
         align_bodies(Some((statement, name)), blocks, &rows, projection, calls, &mut fields)?;
-    Ok((aligned, BodySource::new(&statement.view, name, columns)))
+    Ok((aligned, BodySource::new(&statement.client, name, columns)))
 }
 
 struct Envelope<'row> {

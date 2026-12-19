@@ -90,8 +90,9 @@ impl fmt::Debug for BlockTrie {
     }
 }
 
-/// Unwinds with `message` from a root the SDK's infallible root methods cannot return. The SDK's
-/// `Ext` forces an abort around them, so a root that fails on a failed read or a damaged row
+/// Unwinds with `message` from a root the SDK's infallible root methods cannot return.
+///
+/// The SDK's `Ext` forces an abort around them, so a root that fails on a failed read or a damaged row
 /// would end the process under the node's panic hook; returning the parent root instead would
 /// match a header whose expected root is unchanged (SUBSTRATE.md section 14). This unwinds to the SDK's
 /// host-function boundary, which reports `AbortedDueToTrap` to the Wasm executor and refuses
@@ -100,52 +101,38 @@ impl fmt::Debug for BlockTrie {
     clippy::panic,
     reason = "the unwind is the refusal: it must reach the SDK's host-function boundary"
 )]
-pub(crate) fn refuse(message: &str) -> ! {
+pub fn refuse(message: &str) -> ! {
     let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
     panic!("{message}")
 }
 
-impl BlockTrie {
-    /// One SDK trie update supplies both the root and its prefixed transaction records.
-    pub(crate) fn apply(
-        &self,
-        child: Option<&ChildInfo>,
-        changes: &[(&[u8], Option<&[u8]>)],
-        version: StateVersion,
-    ) -> Result<(H256, BackendTransaction<BlakeTwo256>), StoreError> {
-        match child {
-            None => {
-                let (root, transaction, _) = crate::nodes::update::main_root(
-                    self.trie.root(),
-                    changes,
-                    version,
-                    &|hash: &H256, prefix: Prefix<'_>| self.flat().node(None, hash, &prefix),
-                )?;
-                Ok((root, transaction))
-            }
-            Some(child) => {
-                let mut nodes = Delta::prefixed(|hash: &H256, prefix: Prefix<'_>| {
-                    self.flat().node(Some(child), hash, &prefix)
-                });
-                let root = match self.flat().child_root(child)? {
-                    Some(root) => root,
-                    None => merkle::EMPTY_TRIE_ROOT,
-                };
-                let root = match version {
-                    StateVersion::V0 => nodes.apply_child::<sp_trie::LayoutV0<BlakeTwo256>>(
-                        child.keyspace(),
-                        &root,
-                        changes,
-                    ),
-                    StateVersion::V1 => {
-                        nodes.apply_child::<LayoutV1<BlakeTwo256>>(child.keyspace(), &root, changes)
-                    }
-                }?;
-                Ok((root, nodes.into_table()))
-            }
+/// Applies a main or child delta to a root, reading unchanged nodes at their SDK prefixes.
+pub fn apply_trie<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync>(
+    root: &H256,
+    child: Option<&ChildInfo>,
+    mut changes: Vec<(&[u8], Option<&[u8]>)>,
+    version: StateVersion,
+    read: F,
+) -> Result<(H256, BackendTransaction<BlakeTwo256>), StoreError> {
+    crate::unfinalized::normalize(&mut changes, core::mem::swap);
+    let Some(child) = child else {
+        let (root, transaction, _) =
+            crate::nodes::update::main_root(root, &changes, version, &read)?;
+        return Ok((root, transaction));
+    };
+    let mut nodes = Delta::prefixed(read);
+    let root = match version {
+        StateVersion::V0 => {
+            nodes.apply_child::<sp_trie::LayoutV0<BlakeTwo256>>(child.keyspace(), root, &changes)
         }
-    }
+        StateVersion::V1 => {
+            nodes.apply_child::<LayoutV1<BlakeTwo256>>(child.keyspace(), root, &changes)
+        }
+    }?;
+    Ok((root, nodes.into_table()))
+}
 
+impl BlockTrie {
     pub(crate) fn compute_root(
         &self,
         previous: Option<crate::nodes::update::TrieUpdate>,
@@ -264,7 +251,7 @@ impl FlatStorage {
             &self.chain.genesis_hash(),
             layers,
             &crate::state::kept::Target { child, key },
-            &mut shukuzo_core::memory::Charge::default(),
+            &mut crate::import::charge(self.publication.budget(), 0)?,
             receive,
         )
     }
@@ -461,13 +448,13 @@ impl Backend<BlakeTwo256> for BlockTrie {
         delta: impl Iterator<Item = (&'changes [u8], Option<&'changes [u8]>)>,
         state_version: StateVersion,
     ) -> (H256, BackendTransaction<BlakeTwo256>) {
-        let mut delta: Vec<_> = delta.collect();
-        crate::unfinalized::normalize(&mut delta, core::mem::swap);
-
-        let (root, transaction) = match self.apply(None, &delta, state_version) {
-            Ok(result) => result,
-            Err(error) => refuse(&format!("storage_root: {}", error::report(&error))),
-        };
+        let (root, transaction) =
+            match apply_trie(self.root(), None, delta.collect(), state_version, |hash, prefix| {
+                self.flat().node(None, hash, &prefix)
+            }) {
+                Ok(result) => result,
+                Err(error) => refuse(&format!("storage_root: {}", error::report(&error))),
+            };
         (root, transaction)
     }
 
@@ -478,10 +465,16 @@ impl Backend<BlakeTwo256> for BlockTrie {
         state_version: StateVersion,
     ) -> (H256, bool, BackendTransaction<BlakeTwo256>) {
         let empty = merkle::EMPTY_TRIE_ROOT;
-        let mut delta: Vec<_> = delta.collect();
-        crate::unfinalized::normalize(&mut delta, core::mem::swap);
-
-        let (root, transaction) = match self.apply(Some(child_info), &delta, state_version) {
+        let updated = self.flat().child_root(child_info).and_then(|root| {
+            apply_trie(
+                &root.unwrap_or(empty),
+                Some(child_info),
+                delta.collect(),
+                state_version,
+                |hash, prefix| self.flat().node(Some(child_info), hash, &prefix),
+            )
+        });
+        let (root, transaction) = match updated {
             Ok(result) => result,
             Err(error) => refuse(&format!(
                 "child_storage_root: update entry {:?}: {}",

@@ -2090,6 +2090,7 @@ pub(crate) fn state(store: &Store) -> Result<BlockTrie, StoreError> {
         Arc::clone(&store.nodes),
         Arc::clone(&store.runtimes),
         None,
+        &mut shukuzo_core::memory::Charge::default(),
     )
 }
 
@@ -3279,6 +3280,7 @@ fn capture_state(store: &Store, root: H256) -> BlockTrie {
         Arc::clone(&store.nodes),
         Arc::clone(&store.runtimes),
         None,
+        &mut shukuzo_core::memory::Charge::default(),
     )
     .unwrap()
 }

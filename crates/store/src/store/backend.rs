@@ -1091,6 +1091,7 @@ impl Store {
             Arc::clone(&self.nodes),
             Arc::clone(&self.runtimes),
             self.reads(|metrics| &metrics.historical),
+            &mut shukuzo_core::memory::Charge::default(),
         )
     }
 

@@ -4,25 +4,17 @@ use std::sync::Arc;
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use datafusion::common::DataFusionError;
 use frame_metadata::v15;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use sc_client_api::blockchain::Error;
 use shukuzo_core::merkle::StorageBytes;
-use shukuzo_store::ErrorKind;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::{generated, history, runtime, spec};
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::{StateVersion, Storage, well_known_keys};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
-use crate::call;
-use crate::error::SqlError;
-
-/// A block below the recorded first kept block and a block the store never held both refuse a
-/// pin as unavailable history, which Flight reports as `NotFound`.
 #[tokio::test]
-async fn refused_pins_are_unavailable() {
+async fn unavailable_state_reaches_flight() {
     let top = BTreeMap::from([(
         well_known_keys::CODE.to_vec(),
         runtime::metadata_code(1, 1, runtime::empty_metadata()),
@@ -59,33 +51,10 @@ async fn refused_pins_are_unavailable() {
     let second = authority.advance(core::slice::from_ref(&next), None).unwrap().unwrap();
     shukuzo_store::testing::commit_empty(&store, &second).unwrap();
     store.record_first_kept_test(second.header().number).unwrap();
-    for (source, kind, code) in [
-        (
-            store.pin_block(genesis.hash()).unwrap_err(),
-            ErrorKind::Unavailable,
-            tonic::Code::NotFound,
-        ),
-        (
-            store.pin_block(sp_core::H256::repeat_byte(0xAB)).unwrap_err(),
-            ErrorKind::Unavailable,
-            tonic::Code::NotFound,
-        ),
-        (Error::Backend("database read failed".into()), ErrorKind::Backend, tonic::Code::Internal),
-    ] {
-        let variant = core::mem::discriminant(&source);
-        let message = source.to_string();
-        let refusal = call::pinned(source);
-        let DataFusionError::External(error) = &refusal else {
-            panic!("pin refusal lost its store error");
-        };
-        let error = error.downcast_ref::<SqlError>().unwrap();
-        assert_eq!(error.kind(), kind);
-        let SqlError::PinBlock(source) = error else {
-            panic!("pin refusal is not a pin failure: {error:?}");
-        };
-        assert_eq!(core::mem::discriminant(&**source), variant);
-        assert_eq!(source.to_string(), message);
-        crate::flight::Server::assert_pin_refusal(Arc::clone(&store), refusal, code).await;
+    let client = crate::boundary::tests::connect(store.read_view(), &second).unwrap();
+    for block in [0, 2] {
+        let refusal = client.require_state_range(block..=block).unwrap_err().into_error();
+        crate::flight::Server::assert_state_refusal(Arc::clone(&store), refusal, block).await;
     }
 }
 
@@ -169,7 +138,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     assert!(store.have_state_at(next.hash(), 3));
     assert_eq!(before.client.open().latest, at);
     assert_eq!(before.client.open().revision, revision);
-    let error = before.client.pin(vec![3]).unwrap_err().into_error();
+    let error = before.client.require_state_range(3..=3).unwrap_err().into_error();
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("no history is kept at block 3"), "{report}");
 
@@ -179,7 +148,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let after = crate::tables::Statement::capture(&tables, &pool);
     assert_eq!(after.client.open().latest, (3, next.hash()));
     assert!(after.client.open().revision > revision);
-    assert_eq!(after.client.pin(vec![3]).unwrap(), [next.hash()]);
+    after.client.require_state_range(3..=3).unwrap();
 }
 
 #[test]

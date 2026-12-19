@@ -27,6 +27,26 @@ pub fn check(charge: &Charge) -> Result<(), StoreError> {
     if charge.active() { Ok(()) } else { Err(StoreError::QueryClosed) }
 }
 
+/// Bytes of input a serving thread may process before returning its place.
+pub const PASS_BYTES: usize = 64 << 10;
+
+#[derive(Default)]
+pub(crate) struct Pass(usize);
+
+impl Pass {
+    pub(crate) fn row(&mut self, charge: &Charge, bytes: usize) -> Result<(), StoreError> {
+        if charge.budget().is_none() {
+            return Ok(());
+        }
+        if bytes > self.0 {
+            check(charge)?;
+            self.0 = PASS_BYTES;
+        }
+        self.0 = self.0.saturating_sub(bytes);
+        Ok(())
+    }
+}
+
 /// Check a reader between bounded batches of rows.
 pub fn check_batch(charge: &Charge, row: usize) -> Result<(), StoreError> {
     if row.is_multiple_of(file::raw::paged::ROWS) {

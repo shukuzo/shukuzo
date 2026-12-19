@@ -7,9 +7,10 @@ use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::declaration::{Tree, Wire};
-use shukuzo_store::code::declared::{Definition, Held, Kind, Runtime, Storage, Unread};
-use shukuzo_store::{ReadView, code};
+use shukuzo_store::code;
+use shukuzo_store::code::declared::{Definition, Held, Kind, References, Runtime, Storage, Unread};
 
+use crate::boundary::Client;
 use crate::error;
 
 /// One change of a storage name, before binding the executing runtime's outers.
@@ -93,17 +94,23 @@ impl Rows<Held> {
 
     /// The rows of the `kind` name `pallet`.`member` as the runtimes typing the blocks through
     /// `head` declare it.
-    pub(crate) fn read(
-        view: &ReadView,
+    pub(crate) fn declarations(
+        client: &Client,
         kind: Kind,
         pallet: &str,
         member: &str,
         head: u32,
         charge: &mut Charge,
     ) -> Result<Self> {
-        let mut rows = view
-            .declarations(kind, pallet, member, Self::through(kind, head), charge)
-            .map_err(error::external("declarations"))?;
+        let mut rows = client
+            .declarations(
+                kind,
+                String::from(pallet),
+                String::from(member),
+                Self::through(kind, head),
+            )
+            .map_err(error::remote("declarations"))?;
+        crate::table::retain(&rows, charge)?;
         if !Self::post_state(kind) {
             for (state, _) in &mut rows {
                 *state = Self::first_block(*state);
@@ -115,13 +122,13 @@ impl Rows<Held> {
 
 impl Rows<code::declared::Row> {
     /// The newest stretch of blocks without a readable runtime, including a missing prefix.
-    pub(crate) fn gap(
-        view: &ReadView,
+    pub(crate) fn missing(
+        client: &Client,
         blocks: &RangeInclusive<u32>,
         charge: &mut Charge,
     ) -> Result<Option<RangeInclusive<u32>>> {
         let mut scratch = charge.split(0);
-        let sources = Self::timeline(view, Kind::Sources, "", "", blocks, &mut scratch)?;
+        let sources = Self::changes(client, Kind::Sources, "", "", blocks, &mut scratch)?;
         let mut end = *blocks.end();
         for (_, span, row) in sources.typed(blocks).rev() {
             if !matches!(row.definition(), Ok(Some(_))) {
@@ -135,17 +142,18 @@ impl Rows<code::declared::Row> {
         Ok(Some(*blocks.start()..=end))
     }
 
-    pub(crate) fn timeline(
-        view: &ReadView,
+    pub(crate) fn changes(
+        client: &Client,
         kind: Kind,
         pallet: &str,
         member: &str,
         blocks: &RangeInclusive<u32>,
         charge: &mut Charge,
     ) -> Result<Self> {
-        let changes = view
-            .timeline(kind, pallet, member, blocks, charge)
-            .map_err(error::external("declarations"))?;
+        let changes = client
+            .timeline(kind, String::from(pallet), String::from(member), blocks.clone())
+            .map_err(error::remote("declarations"))?;
+        crate::table::retain(&changes, charge)?;
         let mut rows = Vec::new();
         charge.reserve(&mut rows, changes.len()).map_err(error::external("declarations"))?;
         for change in changes {
@@ -208,24 +216,25 @@ impl Row {
 
 /// A storage name's rows of the declaration history, each declaration loaded.
 pub(crate) struct Declared {
-    view: ReadView,
+    client: Arc<Client>,
     session_head: u32,
     rows: Rows<Row>,
 }
 
 impl Declared {
     /// The history of `name` as the runtimes typing the blocks through `head` declare it.
-    pub(crate) fn read(
-        view: &ReadView,
+    pub(crate) fn load(
+        client: Arc<Client>,
         name: &TableReference,
         head: u32,
         mut charge: Charge,
     ) -> Result<Self> {
         let mut rows = Vec::new();
         if let Some(pallet) = name.schema() {
-            let changes = view
-                .timeline(Kind::Storage, pallet, name.table(), &(0..=head), &mut charge)
-                .map_err(error::external("declarations"))?;
+            let changes = client
+                .timeline(Kind::Storage, String::from(pallet), String::from(name.table()), 0..=head)
+                .map_err(error::remote("declarations"))?;
+            crate::table::retain(&changes, &mut charge)?;
             charge
                 .reserve(&mut rows, changes.len() + 1)
                 .map_err(error::external("declarations"))?;
@@ -241,7 +250,11 @@ impl Declared {
         } else {
             rows.push((0, Row::Untyped));
         }
-        Ok(Self { view: view.clone(), session_head: head, rows: Rows(rows) })
+        Ok(Self { client, session_head: head, rows: Rows(rows) })
+    }
+
+    pub(crate) const fn client(&self) -> &Arc<Client> {
+        &self.client
     }
 
     /// The history through the selected block and the declaration that types that block.
@@ -257,7 +270,7 @@ impl Declared {
             };
             let through = 0..=self.session_head;
             let held =
-                Rows::timeline(&self.view, Kind::Storage, pallet, name.table(), &through, charge)?;
+                Rows::changes(&self.client, Kind::Storage, pallet, name.table(), &through, charge)?;
             let spans = held
                 .typed(&through)
                 .filter(|(_, _, row)| matches!(row.definition(), Ok(Some(_))))
@@ -281,7 +294,7 @@ impl Declared {
         block: u32,
         charge: &mut Charge,
     ) -> Result<Option<Arc<Declaration>>> {
-        let _ = readable(&self.view, name, block, charge)?;
+        let _ = selection(&self.client, name, block, charge)?;
         match self.rows.typed(&(block..=block)).next() {
             Some((_, _, Row::Typed { declared, retained: _ })) => Ok(declared.clone()),
             Some((_, _, Row::Unread(reason))) => {
@@ -338,7 +351,7 @@ impl Declared {
         reason: Option<&Unread>,
         charge: &mut Charge,
     ) -> Result<DataFusionError> {
-        error::declared::failed(&self.view, block, name, "a storage entry", reason, charge)
+        error::declared::failure(&self.client, block, name, "a storage entry", reason, charge)
     }
 
     /// The declaration that last had `prefix` before the row at `index` retained it.
@@ -367,10 +380,10 @@ impl Declared {
             };
             let through = *self.rows.interval(index).start() - 1;
             let last = *self.rows.interval(position).end();
-            let missing = Rows::gap(&self.view, &(last..=through), charge)?;
+            let missing = Rows::missing(&self.client, &(last..=through), charge)?;
             if let Some(gap) = missing {
                 let (blocks, runtime) =
-                    self.view.selection(*gap.end()).map_err(error::external("declarations"))?;
+                    self.client.selection(*gap.end()).map_err(error::remote("declarations"))?;
                 if matches!(runtime, Runtime::Missing) {
                     return Err(missing_owner(name, *blocks.start()));
                 }
@@ -391,35 +404,32 @@ fn missing_owner(name: &TableReference, first: u32) -> DataFusionError {
 type Outer = Option<Stored>;
 
 /// Reads only the outer declarations reachable from `trees` at source state `state`.
-pub(crate) fn outers(
-    view: &ReadView,
+pub(crate) fn load_outers(
+    client: &Client,
     state: u32,
     trees: &[&Tree],
     definitions: &[Tree],
     operation: &'static str,
     charge: &mut Charge,
 ) -> Result<(RangeInclusive<u32>, [Outer; 2])> {
-    let (states, loaded) =
-        view.outers_at(state, trees, definitions, charge).map_err(error::external(operation))?;
-    let count = loaded.iter().flatten().count();
-    if count > 0 {
-        crate::probe::count(crate::probe::Site::OuterRead { store: view.store() }, count);
-    }
-    Ok((states, loaded))
+    let needed = References::required(trees, definitions);
+    let result = client.outers_at(state, needed).map_err(error::remote(operation))?;
+    crate::table::retain(&result.1, charge)?;
+    Ok(result)
 }
 
-pub(crate) fn readable(
-    view: &ReadView,
+pub(crate) fn selection(
+    client: &Client,
     name: &TableReference,
     block: u32,
     charge: &mut Charge,
 ) -> Result<RangeInclusive<u32>> {
-    let (blocks, runtime) = view.selection(block).map_err(error::external("declarations"))?;
+    let (blocks, runtime) = client.selection(block).map_err(error::remote("declarations"))?;
     match runtime {
         Runtime::Read(_) => Ok(blocks),
         Runtime::Missing => Err(unknown(name, block)),
         Runtime::Unread(_) => {
-            Err(error::declared::failed(view, block, name, "a storage entry", None, charge)?)
+            Err(error::declared::failure(client, block, name, "a storage entry", None, charge)?)
         }
     }
 }

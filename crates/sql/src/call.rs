@@ -14,24 +14,20 @@ use datafusion::logical_expr::{
     ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use parity_scale_codec::{Compact, Decode, DecodeAll as _};
-use sc_client_api::CallExecutor;
-use sc_client_api::backend::Backend as _;
-use shukuzo_core::block::Block;
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::memory::Charge;
+use shukuzo_executor::Worker;
 use shukuzo_store::code::declared::Kind;
-use shukuzo_store::finality::Finalized;
-use shukuzo_store::{ErrorKind, ReadView, Store, StoreError, schema};
-use sp_core::H256;
-use sp_runtime::generic::BlockId;
+use shukuzo_store::{ErrorKind, StoreError, schema};
+use shukuzo_wasm_form::FormFile;
 
-use crate::boundary::{Client, Failure, Method};
+use crate::boundary::{Calls, Client, Failure};
 use crate::error::{self, SqlError};
 use crate::session::control::StatementControl;
 use crate::{block, storage, table};
 
 mod declared;
-pub(crate) mod output;
+
 #[cfg(test)]
 mod tests;
 
@@ -99,8 +95,7 @@ impl<'plan> Bindings<'plan> {
     fn scope(&mut self) -> Arc<Scope> {
         Arc::clone(self.scope.get_or_insert_with(|| {
             Arc::new(Scope {
-                view: self.statement.view.clone(),
-                head: self.statement.tables.head.clone(),
+                runtime: parking_lot::Mutex::new(Runtime::new(&self.statement.client)),
                 client: Arc::clone(&self.statement.client),
                 control: Arc::clone(self.control),
             })
@@ -229,10 +224,11 @@ impl Functions {
         }
     }
 
-    pub(crate) fn methods(&mut self, view: &ReadView, head: u32) -> Result<()> {
+    pub(crate) fn methods(&mut self, client: &Client) -> Result<()> {
+        let head = client.open().head.number;
         for (kind, function) in [(Kind::Api, Function::Api), (Kind::View, Function::View)] {
             let at = storage::Rows::through(kind, head);
-            let names = view.declared_names(kind, at..=at).map_err(error::external("calls"))?;
+            let names = client.declared_names(kind, at..=at).map_err(error::remote("calls"))?;
             for (owner, members) in names {
                 self.declare(function, &owner, &members);
             }
@@ -242,8 +238,7 @@ impl Functions {
 }
 
 struct Scope {
-    view: ReadView,
-    head: Finalized,
+    runtime: parking_lot::Mutex<Runtime>,
     client: Arc<Client>,
     control: Arc<StatementControl>,
 }
@@ -319,7 +314,7 @@ fn describe_target(name: &str, target: &Target) -> (Signature, Documentation, Fi
 }
 
 fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
-    crate::probe::count(crate::probe::Site::Resolve { store: scope.view.store() }, 1);
+    crate::probe::count(crate::probe::Site::Resolve { control: &scope.control }, 1);
     let head = scope.client.open().head.number;
     if let Some(other) = descriptor.conflict {
         return Err(DataFusionError::Plan(format!(
@@ -332,13 +327,16 @@ fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
     match descriptor.function {
         Function::Entry => {
             let name = &descriptor.entry;
-            let history = storage::Declared::read(&scope.view, name, head, scope.charge()?)?;
+            let history =
+                storage::Declared::load(Arc::clone(&scope.client), name, head, scope.charge()?)?;
             let (chain, current) = history.point(name, head, &mut scope.charge()?)?;
             let columns = storage::chain_shape(None, name, head, &chain)?;
             Ok(Target::Entry { history, columns, current })
         }
         Function::Api | Function::View => {
-            declared::Methods::read(scope, descriptor).map(Box::new).map(Target::Method)
+            declared::Methods::read(Arc::clone(&scope.client), descriptor, scope.charge()?)
+                .map(Box::new)
+                .map(Target::Method)
         }
     }
 }
@@ -508,7 +506,6 @@ impl ScalarUDFImpl for Callable {
     }
 
     fn simplify(&self, args: Vec<Expr>, _info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        // A prepared reader can outlive pruning before its first poll.
         if let Target::Method(methods) = self.target()? {
             let scope = &self.0.scope;
             let block = match args.get(methods.inputs().len()..) {
@@ -523,7 +520,7 @@ impl ScalarUDFImpl for Callable {
                 _ => None,
             };
             if let Some(block) = block {
-                let _ = scope.client.pin(vec![block]).map_err(Failure::into_error)?;
+                scope.client.require_state_range(block..=block).map_err(Failure::into_error)?;
             }
         }
         Ok(ExprSimplifyResult::Original(args))
@@ -542,8 +539,6 @@ impl ScalarUDFImpl for Callable {
                 let scope = &self.0.scope;
                 storage::Reader {
                     name: &self.0.descriptor.entry,
-                    view: &scope.view,
-                    head: &scope.head,
                     control: &scope.control,
                     history,
                     columns,
@@ -628,76 +623,6 @@ impl Decode for ViewFunctionDispatchError {
     }
 }
 
-/// The executing node's call executor, also used by `state_call`.
-pub(crate) type Executor =
-    dyn CallExecutor<Block, Error = sc_executor::error::Error, Backend = Store> + Send + Sync;
-
-/// Holds the range's lowest finalized state. Pruning preserves states above the lowest pin.
-#[clippy::has_significant_drop]
-pub(crate) struct Pin {
-    store: Arc<Store>,
-    hash: H256,
-    block: u32,
-}
-
-impl Pin {
-    pub(crate) fn at(
-        slot: &parking_lot::Mutex<Option<Self>>,
-        view: &ReadView,
-        head: &Finalized,
-        block: u32,
-    ) -> Result<H256> {
-        let mut held = slot.lock();
-        if let Some(pin) = held.as_ref() {
-            if block == pin.block {
-                return Ok(pin.hash);
-            }
-            if block > pin.block && block <= head.header().number {
-                drop(held);
-                return hash_at(view, block);
-            }
-        }
-        let pin = Self::try_new(view, head, block)?;
-        let hash = pin.hash;
-        *held = Some(pin);
-        Ok(hash)
-    }
-
-    fn try_new(view: &ReadView, head: &Finalized, first: u32) -> Result<Self> {
-        view.require_state_range(head, &(first..=first))
-            .map_err(error::external("runtime call state coverage"))?;
-        let hash = hash_at(view, first)?;
-        let store = Arc::clone(view.store());
-        store.pin_block(hash).map_err(pinned)?;
-        Ok(Self { store, hash, block: first })
-    }
-}
-
-fn hash_at(view: &ReadView, block: u32) -> Result<H256> {
-    let finalized =
-        view.finalized(Some(&BlockId::Number(block))).map_err(error::external("runtime call"))?;
-    finalized_hash(finalized.as_ref(), block)
-}
-impl Drop for Pin {
-    fn drop(&mut self) {
-        self.store.unpin_block(self.hash);
-    }
-}
-
-fn finalized_hash(kept: Option<&Finalized>, block: u32) -> Result<H256> {
-    let Some(kept) = kept else {
-        return Err(DataFusionError::Execution(format!("block {block} is not kept")));
-    };
-    Ok(kept.hash())
-}
-
-/// A refused pin: `sc-client-db` refuses a block whose state it does not hold with
-/// `UnknownBlock`, which SHUKUZO section 11 reports as unavailable history, and any other refusal
-/// is the store failing (see [`SqlError::kind`]).
-fn pinned(error: sc_client_api::blockchain::Error) -> DataFusionError {
-    DataFusionError::External(Box::new(SqlError::PinBlock(Box::new(error))))
-}
-
 fn unwrap_view<'output>(name: &str, mut output: &'output [u8]) -> Result<&'output [u8]> {
     let invalid = error::external("view function");
     match u8::decode(&mut output).map_err(invalid)? {
@@ -745,48 +670,79 @@ impl fmt::Display for Descriptor {
 }
 
 impl Descriptor {
-    fn method(&self) -> Method {
-        let name = String::from(self.name.as_ref());
+    fn method(&self) -> String {
         match self.function {
-            Function::Api => Method::Api {
-                name,
-                export: frame_decode::runtime_apis::encode_runtime_api_name(
-                    self.entry.schema().expect("a method has an owner"),
-                    self.entry.table(),
-                ),
-            },
-            Function::View => Method::View(name),
+            Function::Api => frame_decode::runtime_apis::encode_runtime_api_name(
+                self.entry.schema().expect("a method has an owner"),
+                self.entry.table(),
+            ),
+            Function::View => String::from("RuntimeViewFunction_execute_view_function"),
             Function::Entry => unreachable!("storage does not call the executor"),
         }
     }
 }
 
-pub(crate) fn require_view(
-    executor: &Executor,
-    view: &ReadView,
-    at: &(H256, u32),
-    name: &str,
-    charge: &mut Charge,
-) -> Result<()> {
-    let (hash, block) = *at;
-    if CallExecutor::runtime_version(executor, hash)
-        .map_err(error::external("view function"))?
-        .api_version(&sp_core::hashing::blake2_64(b"RuntimeViewFunction"))
-        .is_some()
-    {
-        return Ok(());
+struct Runtime {
+    calls: Calls,
+    worker: Option<Worker>,
+}
+
+impl Runtime {
+    fn new(client: &Arc<Client>) -> Self {
+        Self { calls: Calls::new(Arc::clone(client)), worker: None }
     }
-    let Some(run) =
-        view.post_state_runtime(block, charge).map_err(error::external("view function"))?
-    else {
-        return Err(error::external("view function")(StoreError::RecordMismatch));
-    };
-    Err(DataFusionError::Plan(format!(
-        "The runtime at block {block} (spec {}, blocks {} to {}) declares no view function {name}.",
-        run.spec,
-        run.blocks.start(),
-        run.blocks.end(),
-    )))
+
+    fn invoke(
+        &mut self,
+        client: &Client,
+        request: &Descriptor,
+        block: u32,
+        method: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>> {
+        let have = self.worker.as_ref().map(|worker| worker.head().0);
+        let mut remote = self.calls.begin(block, have).map_err(Failure::into_error)?;
+        if matches!(request.function, Function::View)
+            && remote
+                .opened()
+                .version
+                .0
+                .api_version(&sp_core::hashing::blake2_64(b"RuntimeViewFunction"))
+                .is_none()
+        {
+            let Some(run) =
+                client.post_state_runtime(block).map_err(error::remote("view function"))?
+            else {
+                return Err(error::external("view function")(StoreError::RecordMismatch));
+            };
+            return Err(DataFusionError::Plan(format!(
+                "The runtime at block {block} (spec {}, blocks {} to {}) declares no view function {}.",
+                run.spec,
+                run.blocks.start(),
+                run.blocks.end(),
+                request.name,
+            )));
+        }
+        if let Some(file) = remote.take_form() {
+            let hash = &remote.opened().hash;
+            // SAFETY: this private statement socket receives only immutable forms from Store::worker_form.
+            let form = unsafe { FormFile::received(file) };
+            if let Some(worker) = &mut self.worker {
+                worker.replace(hash, form).map_err(error::external("runtime call"))?;
+            } else {
+                self.worker =
+                    Some(Worker::in_process(hash, form).map_err(error::external("runtime call"))?);
+            }
+        }
+        let worker = self.worker.as_ref().expect("the node supplies every missing form");
+        let mut overlay = sp_state_machine::OverlayedChanges::default();
+        let mut extensions = sp_externalities::Extensions::default();
+        extensions.register(Worker::version_reader());
+        let mut ext = sp_state_machine::Ext::new(&mut overlay, &remote, Some(&mut extensions));
+        worker
+            .call(worker.head().1, &mut ext, method, input)
+            .map_err(error::external("runtime call"))
+    }
 }
 
 fn values(
@@ -796,9 +752,7 @@ fn values(
     inputs: &[ColumnarValue],
     points: &UInt32Array,
 ) -> Result<ArrayRef> {
-    if !scope.client.open().executor {
-        return Err(DataFusionError::Plan(format!("{request} needs the node's runtime executor")));
-    }
+    let method = request.method();
     let MemoryLimit::Finite(limit) = scope.control.pool().memory_limit() else {
         return Err(DataFusionError::Internal(String::from(
             "runtime calls require a finite query memory limit",
@@ -817,12 +771,12 @@ fn values(
             continue;
         };
         let mut input_charge = workspace.split(0);
-        let encoded = methods.input(scope, inputs, row, block, &mut input_charge);
-        // The node pins each invocation. Even a skipped input must report unavailable state first.
+        let encoded = methods.input(inputs, row, block, &mut input_charge);
+        // Even a skipped input must report unavailable state first.
         if !matches!(encoded, Ok(Some(_))) {
-            let _ = scope
+            scope
                 .client
-                .pin(vec![block])
+                .require_state_range(block..=block)
                 .map_err(Failure::into_error)
                 .map_err(|error| error.context(format!("{request} at block {block}")))?;
         }
@@ -830,13 +784,12 @@ fn values(
             outputs.push(None);
             continue;
         };
-        let returns = scope
-            .client
-            .runtime_calls(request.method(), vec![(block, input)])
-            .map_err(Failure::into_error)?;
-        let Ok([output]) = <[_; 1]>::try_from(returns) else {
-            return Err(Failure::Malformed.into_error());
-        };
+        let output = scope
+            .runtime
+            .lock()
+            .invoke(&scope.client, request, block, &method, &input)
+            .map_err(|error| error.context(format!("{request} at block {block}")))?;
+        drop(input);
         drop(input_charge);
         if let Err(error) = workspace.grow(output.capacity()) {
             let failure = error::external("runtime call decode")(StoreError::from(error));
@@ -854,24 +807,21 @@ fn decode(
     methods: &declared::Methods,
     request: &Descriptor,
     scope: &Scope,
-    outputs: Vec<Option<(u32, usize, output::Output)>>,
+    outputs: Vec<Option<(u32, usize, Vec<u8>)>>,
     held: Charge,
     mut charge: Charge,
 ) -> Result<ArrayRef> {
     let mut workspace = charge.split(0);
     let mut errors = if methods.uses_errors() {
         Some(crate::errors::Errors::new(
-            scope.view.clone(),
-            crate::ss58::format(
-                scope.client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from),
-            ),
+            &scope.client,
             crate::errors::ResolutionPoint::Post,
             workspace.split(0),
         ))
     } else {
         None
     };
-    let programs = methods.programs(scope, &outputs, &mut workspace)?;
+    let programs = methods.programs(&outputs, &mut workspace)?;
     let Some((first_span, first_index, first)) = programs.first() else {
         let rows = outputs.len();
         drop((outputs, held));

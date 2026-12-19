@@ -14,9 +14,13 @@ use crate::{CallError, Failure, Guest, Linked, MissingImports, Worker, form};
 impl Worker {
     /// Initializes the zygote's only thread and links the head before any worker forks.
     pub fn try_new(hash: &[u8; form::HASH_BYTES], file: FormFile) -> Result<Self, WasmError> {
-        let linker = initialize()?;
-        let head = (*hash, attach(&linker, file)?);
-        Ok(Self { linker, head })
+        initialize_thread()?;
+        Self::link_head(hash, file, crate::config().macos_use_mach_ports(false))
+    }
+
+    /// Links the first form when the process already has its own thread pool.
+    pub fn in_process(hash: &[u8; form::HASH_BYTES], file: FormFile) -> Result<Self, WasmError> {
+        Self::link_head(hash, file, &mut crate::config())
     }
 
     /// The extension available to a worker without a compiler.
@@ -48,7 +52,7 @@ impl Worker {
         );
         let result = sc_executor::with_externalities_safe(
             ext,
-            AssertUnwindSafe(|| crate::invoke(&form.0, method, input, None)),
+            AssertUnwindSafe(|| crate::invoke(&form.0, method, input)),
         );
         #[expect(
             clippy::let_underscore_must_use,
@@ -60,17 +64,38 @@ impl Worker {
             Err(error) => Err(Failure::of(CallError::Unwind(Box::new(error)), method)),
         }
     }
+
+    /// Keeps only the current form between calls in a statement.
+    pub fn replace(
+        &mut self,
+        hash: &[u8; form::HASH_BYTES],
+        file: FormFile,
+    ) -> Result<(), WasmError> {
+        self.head = (*hash, self.link(file)?);
+        Ok(())
+    }
+
+    fn link_head(
+        hash: &[u8; form::HASH_BYTES],
+        file: FormFile,
+        config: &mut wasmtime::Config,
+    ) -> Result<Self, WasmError> {
+        let linker = initialize(config)?;
+        let head = (*hash, attach(&linker, file)?);
+        Ok(Self { linker, head })
+    }
 }
 
-fn initialize() -> Result<Linker<Bound<Guest, Growing>>, WasmError> {
+fn initialize_thread() -> Result<(), WasmError> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .use_current_thread()
         .build_global()
-        .map_err(|error| WasmError::Other(format!("cannot initialize worker thread: {error}")))?;
-    let mut config = crate::config();
-    let _ = config.enable_compiler(false).macos_use_mach_ports(false);
-    let engine = crate::engine(&config)?;
+        .map_err(|error| WasmError::Other(format!("cannot initialize worker thread: {error}")))
+}
+
+fn initialize(config: &mut wasmtime::Config) -> Result<Linker<Bound<Guest, Growing>>, WasmError> {
+    let engine = crate::engine(config.enable_compiler(false))?;
     Engine::tls_eager_initialize();
     crate::linker(&engine)
 }
@@ -106,7 +131,9 @@ mod tests {
     #[test]
     fn the_worker_engine_has_no_compiler() {
         shukuzo_test_utils::process::alone(|| {
-            let linker = crate::worker::initialize().unwrap();
+            crate::worker::initialize_thread().unwrap();
+            let linker =
+                crate::worker::initialize(crate::config().macos_use_mach_ports(false)).unwrap();
             let error = wasmtime::Module::new(linker.engine(), crate::PROBE).unwrap_err();
             assert!(format!("{error}").contains("compiler"), "{error:#}");
             assert_eq!(rayon::current_num_threads(), 1);

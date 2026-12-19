@@ -67,15 +67,13 @@ async fn null_arguments_follow_the_method_declaration() {
     let mut charge = methods.charge().unwrap();
     let null = ColumnarValue::Scalar(ScalarValue::Null);
     let limit = ColumnarValue::Scalar(ScalarValue::UInt32(Some(50)));
-    let mut input =
-        |args: &[ColumnarValue]| methods.input(&binding.0.scope, args, 0, 0, &mut charge).unwrap();
+    let mut input = |args: &[ColumnarValue]| methods.input(args, 0, 0, &mut charge).unwrap();
     assert!(input(&[limit.clone(), null.clone(), limit.clone()]).is_none());
     let (_, bytes) =
         input(&[null.clone(), limit, null.clone()]).expect("optional NULL calls the method");
     assert_eq!(bytes, (None::<u32>, 50_u32, None::<u32>).encode());
     let bad = ColumnarValue::Scalar(ScalarValue::Utf8(Some(String::from("bad"))));
-    let error =
-        methods.input(&binding.0.scope, &[null.clone(), bad, null], 0, 1, &mut charge).unwrap_err();
+    let error = methods.input(&[null.clone(), bad, null], 0, 1, &mut charge).unwrap_err();
     assert!(crate::wording(&error).to_string().starts_with("block 1 (spec 2):"), "{error}");
 
     let hash = Tree::Option(Box::new(Tree::Bytes(Some(32))));
@@ -202,14 +200,13 @@ async fn absent_method_names_the_requested_block_and_every_declaration() {
     let function = method(&session, "SELECT Api.foo()").await;
     let binding = function.inner().downcast_ref::<Callable>().unwrap();
     let Target::Method(methods) = binding.target().unwrap() else { panic!("expected a method") };
-    let view = &binding.0.scope.view;
-    assert_eq!(methods.index(view, 0).unwrap(), 0);
-    let error = methods.index(view, 1).unwrap_err();
+    assert_eq!(methods.index(0).unwrap(), 0);
+    let error = methods.index(1).unwrap_err();
     assert_eq!(
         crate::wording(&error).to_string(),
         "runtime API Api.foo is not declared at block 1. It is declared over blocks 0 to 0, 3 to 3."
     );
-    let error = methods.index(view, 2).unwrap_err();
+    let error = methods.index(2).unwrap_err();
     assert_eq!(
         crate::wording(&error).to_string(),
         "runtime API Api.foo is not declared at block 2: the runtime's metadata there declares no runtime API. It is declared over blocks 0 to 0, 3 to 3."
@@ -265,7 +262,7 @@ async fn routines_resolve_matching_names() {
         [("routines", "routine_name", 1), ("parameters", "specific_name", 2)]
     {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
-        let reads = crate::probe::tests::Watch::functions(&store);
+        let reads = crate::probe::tests::Watch::functions(session.control());
         let sql = format!(
             "SELECT {column} FROM information_schema.{table} WHERE {column} LIKE 'Api.on%'"
         );

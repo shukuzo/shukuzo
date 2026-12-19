@@ -60,7 +60,10 @@
 //! # }
 //! ```
 
-#![forbid(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "UNSAFE-2 entry 1: receive native Wasmtime forms on the private statement socket"
+)]
 #![deny(missing_docs, missing_debug_implementations)]
 #![expect(
     clippy::pub_use,

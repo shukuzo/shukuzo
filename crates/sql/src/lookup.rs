@@ -9,9 +9,8 @@ use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::declared::{Definition, Held, Kind};
-use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{self, Direction, Occurrence};
-use shukuzo_store::{ReadView, StoreError, file};
+use shukuzo_store::{StoreError, file};
 
 use crate::boundary::{self, Client, Failure};
 use crate::history::{self, Capture};
@@ -19,6 +18,7 @@ use crate::session::control::StatementControl;
 use crate::tables::Statement;
 use crate::{error, relation};
 
+const MAX_POSTINGS: NonZeroU32 = NonZeroU32::new(file::PAGE_ROWS).expect("a page holds postings");
 pub(crate) struct Prepared {
     request: Arc<Request>,
     query: Arc<Budget>,
@@ -28,7 +28,7 @@ pub(crate) struct Prepared {
 }
 
 pub(crate) struct Request {
-    client: Result<Arc<Client>, Arc<DataFusionError>>,
+    client: Arc<Client>,
     occurrence: Occurrence,
     typed: Option<(Entry, ScalarValue)>,
 }
@@ -41,19 +41,14 @@ impl Request {
         value: &ScalarValue,
     ) -> Self {
         Self {
-            client: Ok(Arc::clone(&statement.client)),
+            client: Arc::clone(&statement.client),
             occurrence,
             typed: Some((entry.clone(), value.clone())),
         }
     }
 
-    pub(crate) fn direct(view: &ReadView, head: &Finalized, occurrence: Occurrence) -> Arc<Self> {
-        let client = boundary::loopback(view.clone(), head, None).map_err(Arc::new);
-        Arc::new(Self { client, occurrence, typed: None })
-    }
-
     pub(crate) fn member(client: &Arc<Client>, occurrence: Occurrence) -> Arc<Self> {
-        Arc::new(Self { client: Ok(Arc::clone(client)), occurrence, typed: None })
+        Arc::new(Self { client: Arc::clone(client), occurrence, typed: None })
     }
 
     pub(crate) fn prepare(
@@ -70,10 +65,6 @@ impl Request {
             remaining: Some(blocks),
             refusal: None,
         })
-    }
-
-    fn client(&self) -> Result<&Arc<Client>> {
-        self.client.as_ref().map_err(|error| DataFusionError::Shared(Arc::clone(error)))
     }
 
     fn source_name(&self) -> &'static str {
@@ -95,7 +86,7 @@ impl Prepared {
         let Some((entry, _)) = &self.request.typed else { return Ok(remaining.clone()) };
         let file = self
             .request
-            .client()?
+            .client
             .index_span(entry.clone(), self.request.occurrence, block)
             .map_err(failure)?;
         Ok(crate::preparation::overlap(file, remaining).expect("the file holds the next block"))
@@ -133,7 +124,7 @@ impl Prepared {
             let at = history::first(remaining, self.direction);
             let encoding = self
                 .request
-                .client()?
+                .client
                 .lookup_encoding_run(entry.clone(), self.request.occurrence, at)
                 .map_err(failure)?;
             run = crate::preparation::overlap(run, &encoding)
@@ -200,7 +191,7 @@ impl Prepared {
         };
         let occurrence = request.occurrence;
         let at = history::first(&blocks, direction);
-        let client = request.client()?;
+        let client = &request.client;
         let file = client.index_span(entry.clone(), occurrence, at).map_err(failure)?;
         blocks = crate::preparation::overlap(file, &blocks).expect("the file holds the next block");
         if let Some(source) = source {
@@ -367,9 +358,7 @@ impl<T> GroupedCursor<T> {
         // Bound: consumes one block's occurrences from the finite cursor.
         loop {
             if self.pending.as_slice().is_empty() {
-                const LIMIT: NonZeroU32 =
-                    NonZeroU32::new(file::PAGE_ROWS).expect("a page holds postings");
-                self.pending = self.cursor.rows(LIMIT, &mut self.held)?.into_iter();
+                self.pending = self.cursor.rows(MAX_POSTINGS, &mut self.held)?.into_iter();
             }
             let Some((matched, continues)) = self.pending.next() else { break };
             let row = locate(&matched, self.cursor.prefix())?;
@@ -446,7 +435,7 @@ fn literal(value: &ScalarValue, field: &Field, charge: &mut Charge) -> Result<Ar
 }
 
 fn unindexed(request: &Request, block: u32) -> Result<DataFusionError> {
-    let client = request.client()?;
+    let client = &request.client;
     let head = client.open().head.number;
     let (entry, _) = request.typed.as_ref().expect("only a typed index can be undeclared");
     let occurrence = request.occurrence;

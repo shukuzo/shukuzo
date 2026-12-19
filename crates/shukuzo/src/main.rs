@@ -24,7 +24,7 @@ use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures::TryStreamExt as _;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
-use sc_client_api::{ExecutorProvider as _, HeaderBackend as _};
+use sc_client_api::HeaderBackend as _;
 use sc_network::multiaddr::Protocol;
 use sc_service::{Configuration, RpcHandlers, TaskManager};
 use shukuzo_core::block::Block;
@@ -645,12 +645,10 @@ fn output<
 fn flight_head(
     config: &Configuration,
     store: &Arc<Store>,
-    partial: &service::Service,
 ) -> Result<(Arc<Head>, Option<shukuzo_sql::flight::Metrics>), CommandError> {
     let metrics =
         config.prometheus_registry().map(shukuzo_sql::flight::Metrics::register).transpose()?;
-    let head = Head::new(Arc::clone(store))
-        .with_executor(Arc::new(partial.parts.client.executor().clone()));
+    let head = Head::new(Arc::clone(store));
     Ok((Arc::new(head), metrics))
 }
 
@@ -746,7 +744,7 @@ async fn serve(
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
     let flight = if let Some(sockets) = flight {
-        Some((sockets, flight_head(&configured, &store, &partial)?))
+        Some((sockets, flight_head(&configured, &store)?))
     } else {
         None
     };

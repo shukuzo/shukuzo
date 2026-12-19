@@ -177,20 +177,14 @@ async fn session(store: &Arc<Store>, bytes: usize) -> Session {
     .unwrap()
 }
 
-/// The code capture a statement at `head` makes, which its code-reading providers share.
 fn prepared(
     store: &Arc<Store>,
     head: &shukuzo_store::finality::Finalized,
-) -> Arc<crate::preparation::Preparation> {
-    Arc::new(
-        crate::preparation::Preparation::within(
-            store.read_view(),
-            head,
-            0..=head.header().number,
-            None,
-        )
-        .unwrap(),
-    )
+) -> shukuzo_store::code::Capture {
+    store
+        .read_view()
+        .code_history(head, 0..=head.header().number, sp_core::traits::CallContext::Offchain, None)
+        .unwrap()
 }
 
 fn statement(session: &Session) -> crate::tables::Statement {
@@ -397,8 +391,8 @@ fn fields(
                             pallet.as_str(),
                             member.as_str(),
                         );
-                        let declared = crate::storage::Declared::read(
-                            &view,
+                        let declared = crate::storage::Declared::load(
+                            crate::boundary::tests::connect(view.clone(), &tables.head).unwrap(),
                             &name,
                             *blocks.end(),
                             shukuzo_core::memory::Charge::default(),
@@ -415,8 +409,8 @@ fn fields(
             shukuzo_store::schema::raw("suffix", "value")
         }
         Entry::Main(_) => shukuzo_store::schema::raw("suffix", "value"),
-        Entry::Extrinsics => crate::storage::body_fields(
-            &view,
+        Entry::Extrinsics => crate::storage::envelope_fields(
+            &crate::boundary::tests::connect(view.clone(), &tables.head).unwrap(),
             *blocks.end(),
             &mut shukuzo_core::memory::Charge::default(),
         )
@@ -857,7 +851,7 @@ async fn dropped_stream_stops_producer() {
         selection: None,
         pool: Arc::clone(&pool),
         ss58: None,
-        view: None,
+        client: None,
     };
     let mut stream = PartitionStream::execute(&source, context.task_ctx());
     drop(source);
@@ -1900,8 +1894,8 @@ async fn typed_point(
             }) {
                 let name =
                     datafusion::common::TableReference::partial(pallet.as_str(), member.as_str());
-                let declared = crate::storage::Declared::read(
-                    &view,
+                let declared = crate::storage::Declared::load(
+                    statement(session).client,
                     &name,
                     block,
                     shukuzo_core::memory::Charge::default(),
@@ -2031,7 +2025,7 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
             ss58: None,
             errors: None,
             point_block: None,
-            view: None,
+            client: None,
         },
     )
     .unwrap();
@@ -2063,8 +2057,9 @@ async fn typed_output_releases_finished_decoder_workspace() {
         closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[]);
     let name = datafusion::common::TableReference::partial("Ledger", "Value");
     let mut charge = shukuzo_core::memory::Charge::default();
-    let declared = crate::storage::Declared::read(
-        &store.read_view(),
+    let declared = crate::storage::Declared::load(
+        crate::boundary::tests::connect(store.read_view(), store.authority_set().head().unwrap())
+            .unwrap(),
         &name,
         4093,
         shukuzo_core::memory::Charge::default(),
@@ -2107,15 +2102,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
                     ss58: None,
                     errors: None,
                     point_block: Some(4093),
-                    view: Some(&history::Publication {
-                        declarations: store.read_view(),
-                        client: crate::boundary::loopback(
-                            store.read_view(),
-                            store.authority_set().head().unwrap(),
-                            None,
-                        )
-                        .unwrap(),
-                    }),
+                    client: Some(declared.client()),
                 },
             )?;
             let mut exported = 0;
@@ -2290,7 +2277,7 @@ fn recipe(
         ss58: source.ss58,
         errors: None,
         point_block: None,
-        view: source.view.as_ref(),
+        client: source.client.as_deref(),
     };
     decoding.recipe(typed, block).unwrap()
 }
@@ -2320,21 +2307,20 @@ fn test_typed(
             let mut charge = shukuzo_core::memory::Charge::default();
             let (through, _) = shukuzo_store::code::state(*blocks.end());
             let names = statement
-                .view
+                .client
                 .declared_names(shukuzo_store::code::declared::Kind::Storage, 0..=through)
-                .map_err(crate::error::external("history"))?;
+                .map_err(crate::error::remote("history"))?;
             for (pallet, members) in names {
                 for member in members {
                     let rows = statement
-                        .view
+                        .client
                         .declarations(
                             shukuzo_store::code::declared::Kind::Storage,
-                            &pallet,
-                            &member,
+                            pallet.clone(),
+                            member.clone(),
                             through,
-                            &mut charge,
                         )
-                        .map_err(crate::error::external("history"))?;
+                        .map_err(crate::error::remote("history"))?;
                     let matching = rows.iter().any(|(_, held)| {
                         matches!(
                             held,
@@ -2353,8 +2339,8 @@ fn test_typed(
                             pallet.as_str(),
                             member.as_str(),
                         );
-                        let declared = crate::storage::Declared::read(
-                            &statement.view,
+                        let declared = crate::storage::Declared::load(
+                            Arc::clone(&statement.client),
                             &name,
                             *blocks.end(),
                             shukuzo_core::memory::Charge::default(),
@@ -2377,7 +2363,7 @@ fn test_typed(
             }
             Ok(Some(history::bodies(
                 crate::storage::BodySource::new(
-                    &statement.view,
+                    &statement.client,
                     &datafusion::common::TableReference::bare("extrinsics"),
                     Some("address and extensions"),
                 ),

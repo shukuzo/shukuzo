@@ -16,6 +16,8 @@ parking_lot.workspace = true
 datafusion = { workspace = true, features = ["sql", "nested_expressions", "encoding_expressions", "datetime_expressions", "recursive_protection"] }
 shukuzo-core = { path = "../core" }
 shukuzo-executor.workspace = true
+shukuzo-wasm-form.workspace = true
+sp-externalities.workspace = true
 shukuzo-kernel.workspace = true
 shukuzo-store = { path = "../store" }
 arrow.workspace = true
@@ -29,6 +31,10 @@ arrow-json.workspace = true
 parquet = { workspace = true, features = ["arrow", "zstd"] }
 futures = { workspace = true, features = ["std", "executor"] }
 tokio = { workspace = true, features = ["rt", "sync"] }
+rustix = { workspace = true, features = ["fs", "net", "std"] }
+sp-state-machine.workspace = true
+sp-storage.workspace = true
+sp-trie.workspace = true
 sp-core = { workspace = true, features = ["serde"] }
 sp-runtime.workspace = true
 parity-scale-codec = { workspace = true, features = ["derive"] }
@@ -49,13 +55,11 @@ shukuzo-test-utils.workspace = true
 shukuzo-store = { path = "../store", features = ["testing"] }
 sc-consensus-grandpa = { workspace = true }
 redb.workspace = true
-sp-storage.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 scale-info = { workspace = true, features = ["derive"] }
 frame-metadata = { workspace = true, features = ["legacy"] }
 sp-runtime = { workspace = true, features = ["serde"] }
-sp-trie.workspace = true
 sp-crypto-hashing.workspace = true
 
 [lints]

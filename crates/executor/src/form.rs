@@ -158,8 +158,21 @@ enum Outcome {
 impl PendingForm {
     /// Waits outside the read gate until this caller's deadline.
     pub fn open(&self, deadline: Instant) -> Result<FormFile, Arc<WasmError>> {
+        self.receive(Some(deadline))
+    }
+
+    /// Waits for a form on a local connection without a deadline.
+    pub fn wait(&self) -> Result<FormFile, Arc<WasmError>> {
+        self.receive(None)
+    }
+
+    fn receive(&self, deadline: Option<Instant>) -> Result<FormFile, Arc<WasmError>> {
         let mut state = self.0.state.lock();
-        let _ = self.0.ready.wait_while_until(&mut state, |result| result.is_none(), deadline);
+        if let Some(deadline) = deadline {
+            let _ = self.0.ready.wait_while_until(&mut state, |result| result.is_none(), deadline);
+        } else {
+            self.0.ready.wait_while(&mut state, |result| result.is_none());
+        }
         match &*state {
             Some(Outcome::Ready) => {}
             Some(Outcome::Refused(error) | Outcome::Failed(error)) => {

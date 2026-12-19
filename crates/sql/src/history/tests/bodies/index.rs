@@ -809,8 +809,7 @@ fn records_with<
     };
     let mut source = charge.split(0);
     let mut rows = crate::history::as_of_pairs(
-        reader.view(),
-        reader.head(),
+        reader.client(),
         &run.source(),
         &[(Some(prefix.bytes()), block)],
         shukuzo_store::availability::Provenance::Applied,
