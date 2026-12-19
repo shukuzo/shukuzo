@@ -9578,6 +9578,7 @@ dependencies = [
  "sp-trie",
  "sp-version",
  "sp-wasm-interface",
+ "tokio",
  "tracing",
  "wasm-encoder 0.261.0",
  "wasmparser 0.261.0",

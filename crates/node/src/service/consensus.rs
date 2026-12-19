@@ -1,6 +1,7 @@
 //! The live importer, gated by the store's next hard fork, and the order in which the voter stops.
 
 use core::ops::ControlFlow;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -93,6 +94,44 @@ impl Consensus {
             pinning: Arc::clone(&self.pinning),
         }
     }
+
+    fn engines(&self) -> Cow<'_, Engines> {
+        match &self.received {
+            Some(target) => Cow::Owned(self.engines.receiving(target.clone())),
+            None => Cow::Borrowed(&self.engines),
+        }
+    }
+
+    async fn import(
+        &self,
+        block: BlockImportParams<Block>,
+    ) -> Result<ImportResult, sp_consensus::Error> {
+        let with_state = block.with_state();
+        let imported = self.engines().import_block(block).await;
+        if let Ok(ImportResult::Imported(aux)) = &imported
+            && (with_state || aux.is_new_best)
+        {
+            let previous = Arc::clone(&*self.published.borrow());
+            let selected = if with_state {
+                self.engines.restore(&self.store)
+            } else {
+                self.engines.selected(&previous)
+            };
+            let selected = selected.map_err(|failure| {
+                sp_consensus::Error::ClientImport(format!(
+                    "{}",
+                    crate::service::engines::client_error(failure)
+                ))
+            })?;
+            if !Arc::ptr_eq(&selected, &previous) {
+                let _ = self.published.send_replace(selected);
+            }
+        }
+        // reason: a fork this import makes ready ends the run before the reply, whatever the
+        // import's result; a failed read refuses the next import.
+        held(&self.store).map(|_held| ()).unwrap_or(());
+        imported
+    }
 }
 
 /// Whether an earlier authority enactment holds the store's next hard fork. A fork ready to cross
@@ -138,34 +177,7 @@ impl BlockImport<Block> for Consensus {
         admitted(&self.store)
             .await
             .map_err(|failure| sp_consensus::Error::ClientImport(format!("{failure}")))?;
-        let with_state = block.with_state();
-        let imported = match &self.received {
-            Some(target) => self.engines.receiving(target.clone()).import_block(block).await,
-            None => self.engines.import_block(block).await,
-        };
-        if let Ok(ImportResult::Imported(aux)) = &imported
-            && (with_state || aux.is_new_best)
-        {
-            let previous = Arc::clone(&*self.published.borrow());
-            let selected = if with_state {
-                self.engines.restore(&self.store)
-            } else {
-                self.engines.selected(&previous)
-            };
-            let selected = selected.map_err(|failure| {
-                sp_consensus::Error::ClientImport(format!(
-                    "{}",
-                    crate::service::engines::client_error(failure)
-                ))
-            })?;
-            if !Arc::ptr_eq(&selected, &previous) {
-                let _ = self.published.send_replace(selected);
-            }
-        }
-        // reason: a fork this import makes ready ends the run before the reply, whatever the
-        // import's result; a failed read refuses the next import.
-        held(&self.store).map(|_held| ()).unwrap_or(());
-        imported
+        shukuzo_executor::importing(self.import(block)).await
     }
 }
 
@@ -176,10 +188,7 @@ impl Verifier<Block> for Consensus {
         block: BlockImportParams<Block>,
         // plainstyle-allow(erased-error): the SDK's `Verifier::verify` returns a `String` error.
     ) -> Result<BlockImportParams<Block>, String> {
-        match &self.received {
-            Some(target) => self.engines.receiving(target.clone()).verify(block).await,
-            None => self.engines.verify(block).await,
-        }
+        shukuzo_executor::importing(self.engines().verify(block)).await
     }
 }
 

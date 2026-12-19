@@ -328,12 +328,23 @@ struct Runtime {
     version: Option<RuntimeVersion>,
 }
 
-/// The engine's pooling slots: a call takes one before it instantiates, and waits while all are
-/// taken (`runtime.rs:109-131`).
+tokio::task_local! {
+    static IMPORT: ();
+}
+
+/// Let verification and import use the on-chain reserve. The SDK calls runtime APIs with
+/// off-chain heaps even during consensus checks, so admission must leave their context intact.
+pub async fn importing<F: Future>(work: F) -> F::Output {
+    IMPORT.scope((), work).await
+}
+
+/// The engine's pooling slots (`runtime.rs:109-131`). A lone slot is shared. In larger pools
+/// the last slot is reserved for on-chain calls and block import.
 struct Instances {
     count: u32,
     taken: Mutex<u32>,
-    released: Condvar,
+    onchain: Condvar,
+    offchain: Condvar,
 }
 
 /// Reasons a runtime call fails. The SDK's error for each, which `CodeExecutor` returns, is
@@ -539,7 +550,8 @@ impl Executor {
                 instances: Instances {
                     count: instances.get(),
                     taken: Mutex::new(0),
-                    released: Condvar::new(),
+                    onchain: Condvar::new(),
+                    offchain: Condvar::new(),
                 },
                 heap_pages,
             }),
@@ -677,20 +689,27 @@ impl Executor {
 
     fn contextual_call(
         &self,
-        ext: &mut dyn Externalities,
+        mut ext: &mut dyn Externalities,
         runtime_code: &RuntimeCode<'_>,
         method: &str,
         data: &[u8],
         context: CallContext,
     ) -> Result<Vec<u8>, CallError> {
         tracing::trace!(target: "executor", %method, "Executing function");
-        self.execute(
+        let admission = if self.output_admission {
+            ext.extension::<OutputAdmission>().and_then(|output| output.0.take())
+        } else {
+            None
+        };
+        let heap_pages = self.context_heap_pages(runtime_code, context);
+        let runtime = self.runtime(ext, runtime_code, heap_pages)?;
+        match sc_executor::with_externalities_safe(
             ext,
-            runtime_code,
-            self.context_heap_pages(runtime_code, context),
-            method,
-            data,
-        )
+            AssertUnwindSafe(|| runtime.call(&self.shared, method, data, context, admission)),
+        ) {
+            Ok(result) => result,
+            Err(unwound) => Err(CallError::Unwind(Box::new(unwound))),
+        }
     }
 
     /// `uncached_call`, failing with this crate's error.
@@ -788,30 +807,6 @@ impl Executor {
         drop(preparing);
         result
     }
-
-    /// `method` of `runtime_code`'s runtime with `heap_pages`, run in an externalities scope.
-    fn execute(
-        &self,
-        mut ext: &mut dyn Externalities,
-        runtime_code: &RuntimeCode<'_>,
-        heap_pages: u32,
-        method: &str,
-        data: &[u8],
-    ) -> Result<Vec<u8>, CallError> {
-        let admission = if self.output_admission {
-            ext.extension::<OutputAdmission>().and_then(|output| output.0.take())
-        } else {
-            None
-        };
-        let runtime = self.runtime(ext, runtime_code, heap_pages)?;
-        match sc_executor::with_externalities_safe(
-            ext,
-            AssertUnwindSafe(|| runtime.call(&self.shared, method, data, admission)),
-        ) {
-            Ok(result) => result,
-            Err(unwound) => Err(CallError::Unwind(Box::new(unwound))),
-        }
-    }
 }
 
 impl Runtime {
@@ -854,7 +849,7 @@ impl Runtime {
         let blob = RuntimeBlob::uncompress_if_needed(&code)?;
         let version = sc_executor::read_embedded_version(&blob)?;
         let binary = sized(blob, heap_pages)?;
-        count(Site::Created(&binary), 1);
+        count(&Site::Created(&binary), 1);
         let module = match &form {
             Some((form, hash)) => {
                 tracing::info!(
@@ -868,9 +863,12 @@ impl Runtime {
         let instance_pre = instance_pre(&shared.linker, &module, MissingImports::Reject)?;
         let mut runtime = Self { instance_pre, version };
         if runtime.version.is_none() {
+            // Preparation is shared with import even when a query reaches this code first.
             let Ok(answer) = sc_executor::with_externalities_safe(
                 ext,
-                AssertUnwindSafe(|| runtime.call(shared, "Core_version", &[], None)),
+                AssertUnwindSafe(|| {
+                    runtime.call(shared, "Core_version", &[], CallContext::Onchain, None)
+                }),
             ) else {
                 return Err(Refused::Wasm(WasmError::Instantiation(String::from(
                     "panic in call to get runtime version",
@@ -898,19 +896,30 @@ impl Runtime {
         shared: &Shared,
         method: &str,
         data: &[u8],
+        context: CallContext,
         admission: Option<AdmitOutput>,
     ) -> Result<Vec<u8>, CallError> {
-        let _slot_guard = shared.instances.take();
+        let _slot_guard = shared.instances.take(context);
         invoke(&self.instance_pre, method, data, admission)
     }
 }
 
 impl Instances {
-    fn take(&self) -> Slot<'_> {
+    fn offchain_limit(&self) -> u32 {
+        (self.count - 1).max(1)
+    }
+
+    fn take(&self, context: CallContext) -> Slot<'_> {
+        let (limit, released) = if context == CallContext::Onchain || IMPORT.try_get().is_ok() {
+            (self.count, &self.onchain)
+        } else {
+            (self.offchain_limit(), &self.offchain)
+        };
         let mut taken = self.taken.lock();
         // Bound: consume one slot release notification per pass until a slot is free.
-        while *taken >= self.count {
-            self.released.wait(&mut taken);
+        while *taken >= limit {
+            count(&Site::Waiting, 1);
+            released.wait(&mut taken);
         }
         *taken += 1;
         Slot(self)
@@ -919,8 +928,14 @@ impl Instances {
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        *self.0.taken.lock() -= 1;
-        let _ = self.0.released.notify_one();
+        let offchain_available = {
+            let mut taken = self.0.taken.lock();
+            *taken -= 1;
+            *taken < self.0.offchain_limit()
+        };
+        if !self.0.onchain.notify_one() && offchain_available {
+            let _ = self.0.offchain.notify_one();
+        }
     }
 }
 
@@ -1404,7 +1419,7 @@ fn refused_free(result: Result<(), HostError>) -> wasmtime::Result<()> {
 /// refused allocation panics with sp-io's message, which the panic hook reports, and the panic's
 /// message is the trap's.
 fn malloc(mut caller: Caller<'_, Bound<Guest>>, size: u32) -> wasmtime::Result<u32> {
-    count(Site::HostCall, 1);
+    count(&Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
         || {
@@ -1421,7 +1436,7 @@ fn malloc(mut caller: Caller<'_, Bound<Guest>>, size: u32) -> wasmtime::Result<u
 
 /// sp-io's `Allocator::free`, as [`malloc`] is its `malloc`.
 fn free(mut caller: Caller<'_, Bound<Guest>>, pointer: u32) -> wasmtime::Result<()> {
-    count(Site::HostCall, 1);
+    count(&Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "free_version_1"),
         || {
@@ -1688,7 +1703,7 @@ fn traced_host_call<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> wasmtime::Re
 /// sp-runtime-interface's macros): an error's text is the trap's, and so is a panic's message after
 /// the SDK's prefix.
 fn host_call<R, F: FnOnce() -> Result<R, HostError>>(call: F) -> wasmtime::Result<R> {
-    count(Site::HostCall, 1);
+    count(&Site::HostCall, 1);
     catch_host_call(call)
 }
 
@@ -1902,7 +1917,7 @@ fn reuse_restores_memory(config: &wasmtime::Config) -> Result<bool, WasmError> {
     let _ = probe.memory_init_cow(true);
     let _ = probe.allocation_strategy(pooling(1));
     let engine = engine(&probe)?;
-    count(Site::Created(&PROBE), 1);
+    count(&Site::Created(&PROBE), 1);
     let module = Module::new(&engine, PROBE).map_err(|error| format_module_error(&error))?;
     {
         let mut store = Store::new(&engine, ());
@@ -1946,11 +1961,13 @@ enum Site<'at> {
     Created(&'at [u8]),
     /// A specialized host function entered.
     HostCall,
+    /// A call waiting for a pooling slot.
+    Waiting,
 }
 
 /// Adds `amount` to the count of `site` on this thread, for the tests that count the executor's
 /// work.
-fn count(site: Site<'_>, amount: usize) {
+fn count(site: &Site<'_>, amount: usize) {
     cfg_select! {
         test => tests::count(site, amount),
         _ => {

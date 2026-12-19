@@ -242,12 +242,7 @@ pub(crate) fn justify(header: &Header, seed: &[u8; 32], set: u64) -> Vec<u8> {
     .encode_with_legacy()
 }
 
-/// One queue imports a chain authored under Aura and then under BABE: each header's pre-runtime
-/// digest selects its engine, so only the BABE blocks carry BABE's block weight.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn digest_selects_engine() {
-    let first = aura(&generated::genesis(), 1, Vec::new());
-    let second = aura(&first, 2, Vec::new());
+fn first_babe(parent: &Header) -> Header {
     let descriptor = NextEpochDescriptor {
         authorities: vec![(
             sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED).public(),
@@ -255,14 +250,81 @@ async fn digest_selects_engine() {
         )],
         randomness: [0; 32],
     };
-    let third = babe(
-        &second,
+    babe(
+        parent,
         3,
         vec![DigestItem::Consensus(
             sp_consensus_babe::BABE_ENGINE_ID,
             sp_consensus_babe::ConsensusLog::NextEpochData(descriptor).encode(),
         )],
-    );
+    )
+}
+
+#[test]
+fn the_queue_imports_aura_and_babe_while_every_offchain_instance_is_busy() {
+    run(async |[directory]| {
+        let old = generated::before_babe(&generated::code());
+        let (parent, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), old)]);
+        let first = child(
+            &parent,
+            generated::genesis().state_root,
+            sp_consensus_aura::AURA_ENGINE_ID,
+            sp_consensus_babe::Slot::from(1_u64).encode(),
+            vec![DigestItem::RuntimeEnvironmentUpdated],
+        );
+        let second = aura(&first, 2, Vec::new());
+        let third = first_babe(&second);
+        let (mut config, command) =
+            node::configuration(&input, directory.path(), &["--sync=full"], 32);
+        config.executor.max_runtime_instances = 2;
+        let (store, genesis) = node::store(&config, &command, &input).unwrap();
+        let mut service = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
+        let client = Arc::clone(&service.parts.client);
+        let hash = parent.hash();
+        let (entered, busy) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::sync_channel(1);
+        let call = tokio::task::spawn_blocking(move || {
+            let mut extensions = client.execution_extensions().extensions(hash, 0);
+            extensions.register(shukuzo_executor::OutputAdmission::new(move |_| {
+                entered.send(()).unwrap();
+                resume.recv_timeout(wait::ANSWER).is_ok()
+            }));
+            client
+                .executor()
+                .contextual_call(
+                    hash,
+                    "Core_version",
+                    &[],
+                    &sp_state_machine::OverlayedChanges::default().into(),
+                    &None,
+                    CallContext::Offchain,
+                    &extensions.into(),
+                )
+                .unwrap()
+        });
+        tokio::time::timeout(wait::ANSWER, busy).await.unwrap().unwrap();
+        let blocks = [first, second, third].map(|header| (header, None));
+        let imported = queue::import(
+            &mut service.task_manager,
+            &mut service.parts.import_queue,
+            BlockOrigin::NetworkBroadcast,
+            incoming(&blocks),
+        )
+        .await;
+        assert_eq!(service.parts.client.info().best_hash, blocks[2].0.hash(), "{imported:?}");
+        release.send(()).unwrap();
+        assert_eq!(call.await.unwrap(), store.chain().code().version().encode());
+        close(service).await;
+    });
+}
+
+/// One queue imports a chain authored under Aura and then under BABE: each header's pre-runtime
+/// digest selects its engine, so only the BABE blocks carry BABE's block weight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_selects_engine() {
+    let first = aura(&generated::genesis(), 1, Vec::new());
+    let second = aura(&first, 2, Vec::new());
+    let third = first_babe(&second);
     let fourth = babe(&third, 4, Vec::new());
     let headers = [first, second, third, fourth];
     let blocks = headers.clone().map(|header| (header, None));

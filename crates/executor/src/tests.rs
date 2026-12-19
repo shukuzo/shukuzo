@@ -35,17 +35,24 @@ std::thread_local! {
     /// Specialized host wrappers entered by runtime calls on this test thread.
     #[expect(clippy::disallowed_types, reason = "a per-thread count read by its own hot-path test")]
     static HOST_CALLS: Cell<usize> = const { Cell::new(0) };
+    #[expect(clippy::disallowed_types, reason = "the first slot wait on this test thread")]
+    static WAITING: Cell<Option<SyncSender<()>>> = const { Cell::new(None) };
 }
 
 /// Adds `amount` to the count of `site` on this thread.
-pub(crate) fn count(site: Site<'_>, amount: usize) {
-    match site {
+pub(crate) fn count(site: &Site<'_>, amount: usize) {
+    match *site {
         Site::Created(binary) => MODULES.with(|counts| {
             let mut held = counts.take();
             *held.entry(sp_crypto_hashing::blake2_256(binary)).or_default() += amount;
             counts.set(held);
         }),
         Site::HostCall => HOST_CALLS.set(HOST_CALLS.get() + amount),
+        Site::Waiting => {
+            if let Some(waiting) = WAITING.take() {
+                waiting.send(()).unwrap();
+            }
+        }
     }
 }
 
@@ -164,7 +171,9 @@ fn runtime_cache_hits_allocate_nothing() {
     let (_, instance) = shukuzo_test_utils::allocations::counted(|| {
         sc_executor::with_externalities_safe(
             &mut ext,
-            AssertUnwindSafe(|| runtime.call(&executor.shared, "empty", &[], None)),
+            AssertUnwindSafe(|| {
+                runtime.call(&executor.shared, "empty", &[], CallContext::Offchain, None)
+            }),
         )
         .expect("externalities scope")
         .expect("instance call")
@@ -809,8 +818,50 @@ fn recovery_host_errors_answer_as_the_sdk() {
     }
 }
 
-/// Longest wait for a worker to enter or finish preparation.
+/// Longest wait for a worker to enter or finish a call.
 const DEADLINE: Duration = Duration::from_secs(10);
+
+#[test]
+fn offchain_calls_leave_the_last_instance_for_onchain_calls() {
+    let two = NonZeroU32::new(2).unwrap();
+    let executor = Executor::try_new(2, two, two, None).unwrap().for_state_machine();
+    let warm = tagged(1);
+    let cold = tagged(2);
+    let call = |wasm: &[u8], mut ext: BasicExternalities, context| {
+        let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
+        executor.call(&mut ext, &code(&fetcher), "empty", &[], context).0.unwrap()
+    };
+    for wasm in [&warm, &cold] {
+        std::thread::scope(|scope| {
+            let (entered, busy) = mpsc::sync_channel(1);
+            let (release, resume) = mpsc::sync_channel(1);
+            let held = std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let mut ext = BasicExternalities::default();
+                    ext.register_extension(crate::OutputAdmission::new(move |_| {
+                        entered.send(()).unwrap();
+                        resume.recv_timeout(DEADLINE).is_ok()
+                    }));
+                    call(&warm, ext, CallContext::Offchain)
+                })
+                .unwrap();
+            busy.recv_timeout(DEADLINE).unwrap();
+            let (waiting, queued) = mpsc::sync_channel(1);
+            let next = std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    WAITING.set(Some(waiting));
+                    call(wasm, BasicExternalities::default(), CallContext::Offchain)
+                })
+                .unwrap();
+            queued.recv_timeout(DEADLINE).expect("the second off-chain call waits");
+            assert_eq!(call(wasm, BasicExternalities::default(), CallContext::Onchain), b"");
+            assert!(!next.is_finished());
+            release.send(()).unwrap();
+            assert_eq!(held.join().unwrap(), b"");
+            assert_eq!(next.join().unwrap(), b"");
+        });
+    }
+}
 
 struct Fetch {
     wasm: Vec<u8>,

@@ -34,6 +34,7 @@ cumulus-primitives-proof-size-hostfunction = { workspace = true, features = ["st
 parity-scale-codec.workspace = true
 schnellru.workspace = true
 parking_lot.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
