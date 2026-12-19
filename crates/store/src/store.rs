@@ -3628,9 +3628,13 @@ impl Store {
             Durability::Flushed,
         )?;
         *self.overlay.write() = overlay;
+        let code = committed.code;
         self.install_tree(update, committed, None);
         self.progress.notify();
         drop(writing);
+        if let HeadCode::Recorded(Some(identity)) = code {
+            self.runtimes.warm(&identity, None);
+        }
         Ok(proven)
     }
 

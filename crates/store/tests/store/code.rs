@@ -3199,22 +3199,23 @@ mod written;
 mod events;
 mod executing;
 
-/// Every module installed by the executor, one file per compilation.
+/// Each fixed form publishes its version after linking. Worker forms have no sidecar.
 fn modules(cache: &Path) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(cache)
         .unwrap()
         .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
         .map(|entry| entry.unwrap().path())
-        .filter(|file| file.extension().is_some_and(|ext| ext == "cwasm"))
+        .filter(|file| file.extension().is_some_and(|ext| ext == "version"))
+        .map(|file| file.with_extension("cwasm"))
         .collect()
 }
 
-/// The modules compiled into `cache` since it was last cleared.
+/// The fixed modules compiled into `cache` since it was last cleared.
 fn compiled(cache: &Path) -> usize {
     modules(cache).len()
 }
 
-/// Removes the compiled modules `cache` keeps, so the next creation of any module compiles it.
+/// Removes the fixed modules so their next creation compiles them.
 fn cleared(cache: &Path) {
     for file in modules(cache) {
         std::fs::remove_file(file.with_extension("version")).unwrap();
@@ -3319,6 +3320,7 @@ fn kept_code_hashes_do_not_execute_runtime() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "the deadline only fails a stalled compiler")]
 fn the_open_keeps_only_held_forms() {
     let genesis = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
     let later = runtime(2804, "heap_change");
@@ -3336,10 +3338,10 @@ fn the_open_keeps_only_held_forms() {
     drop(store);
     let cache = shukuzo_test_utils::directory::scratch();
     let reopen = || {
-        drop(
-            open_over(directory.path(), &document, None, &compiling(cache.path()), 64 << 20)
-                .unwrap(),
-        )
+        let executor = compiling(cache.path());
+        let store = open_over(directory.path(), &document, None, &executor, 64 << 20).unwrap();
+        let form = store.worker_form(&BlakeTwo256::hash(&later).0).unwrap();
+        drop(form.open(std::time::Instant::now() + core::time::Duration::from_secs(30)).unwrap());
     };
     reopen();
     let paths = |at: &Path| {
@@ -3360,7 +3362,16 @@ fn the_open_keeps_only_held_forms() {
             assert!(expected.insert(name.with_extension(ext)));
         }
     }
+    let worker = engine.join(format!("{:x}-d{pages}.cwasm", BlakeTwo256::hash(&later)));
+    assert!(expected.insert(worker.clone()));
     assert_eq!(paths(&engine), expected);
+
+    // An unreadable worker form does not prevent opening the execution state.
+    std::fs::remove_file(&worker).unwrap();
+    std::os::unix::fs::symlink(&worker, &worker).unwrap();
+    let executor = compiling(cache.path());
+    let store = open_over(directory.path(), &document, None, &executor, 64 << 20).unwrap();
+    assert!(store.worker_form(&BlakeTwo256::hash(&later).0).is_err());
 }
 
 /// A runtime that fits under the heap set in storage but not the default.

@@ -24,7 +24,7 @@ use tonic::server::NamedService;
 use tonic::transport::server::Connected;
 
 /// Concurrent HTTP/2 streams per Flight connection.
-const STREAMS: usize = 64;
+pub const STREAMS: usize = 64;
 /// The refusal when a stream does not fit the shared input budget.
 const INPUT_FULL: &str = "Flight input memory is full";
 

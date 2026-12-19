@@ -1,4 +1,4 @@
-//! Static-heap freeing-bump allocator matching `sc-allocator`'s consensus policy bit-for-bit.
+//! Freeing-bump allocator matching `sc-allocator`'s consensus policy bit-for-bit.
 //!
 //! Each allocation is rounded up to a power of two in `8..=33_554_432` bytes (orders `0..23`)
 //! and preceded in linear memory by an 8-byte little-endian header:
@@ -37,7 +37,7 @@ const READ_OUT_OF_BOUNDS: &str = "read out of heap bounds";
 const WRITE_OUT_OF_BOUNDS: &str = "write out of heap bounds";
 const OVERFLOWED: &str = "the bumper overflowed the address space";
 
-/// Freeing-bump allocator operating directly on a fixed-size linear memory slice.
+/// Freeing-bump allocator operating directly on a linear memory slice.
 pub(crate) struct HeapAllocator {
     bumper: u32,
     free_lists: [u32; ORDERS],
@@ -63,6 +63,15 @@ impl HeapAllocator {
     /// Whether an allocation overflowed the bumper.
     pub(crate) const fn overflowed(&self) -> bool {
         self.overflowed
+    }
+
+    /// The end of a fresh bump. A free-list link never authorizes growth.
+    pub(crate) fn required_end(&self, size: WordSize) -> u64 {
+        let Ok(order) = order_of(size) else { return 0 };
+        if self.poisoned || self.free_lists.get(to_usize(order)) != Some(&NIL) {
+            return 0;
+        }
+        u64::from(self.bumper) + u64::from(order_bytes(order) + HEADER_BYTES)
     }
 
     /// Allocates `size` bytes from `memory`, returning the payload pointer after the 8-byte header.

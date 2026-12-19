@@ -21,6 +21,7 @@ sc-network.workspace = true
 rustyline.workspace = true
 foldhash = { workspace = true, features = ["std"] }
 shukuzo-allocator.workspace = true
+shukuzo-workers = { path = "../workers" }
 shukuzo-flight = { path = "../flight" }
 shukuzo-node = { path = "../node" }
 shukuzo-core = { path = "../core" }

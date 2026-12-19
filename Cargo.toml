@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["vendor/redb"]
 members = [
     "crates/allocator",
+    "crates/workers",
     "crates/wasm-form",
     "crates/wasm-memory",
     "crates/kernel",
@@ -43,6 +44,7 @@ rust-version = "1.100.0"
 publish = false
 
 [workspace.dependencies]
+libc = { version = "=0.2.190", default-features = false }
 signal-hook = { version = "=0.3.18", default-features = false }
 nix = { version = "=0.31.3", default-features = false }
 rpds = { version = "=1.2.1" }
@@ -179,6 +181,7 @@ sc-tracing = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c1
 sp-panic-handler = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 serde = { version = "=1.0.228", default-features = false }
 serde_json = { version = "=1.0.145", default-features = false }
+tikv-jemalloc-sys = { version = "=0.5.4", default-features = false, features = ["unprefixed_malloc_on_supported_platforms"] }
 tikv-jemallocator = { version = "=0.5.4", features = ["unprefixed_malloc_on_supported_platforms"] }
 hex = { version = "=0.4.3", default-features = false }
 rustc-hex = { version = "=2.1.0", default-features = false }

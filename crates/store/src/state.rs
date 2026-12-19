@@ -657,7 +657,7 @@ impl BlockTrie {
     /// Prepares the code `identity` that a child's `changes` write over this state.
     pub(crate) fn prepare_written(
         &self,
-        changes: &Changes,
+        changes: &Arc<Changes>,
         identity: &H256,
     ) -> Result<(), StoreError> {
         let flat = self.flat();

@@ -11,9 +11,12 @@ doctest = false
 bench = false
 
 [dependencies]
+shukuzo-allocator.workspace = true
 hex = { workspace = true, features = ["std"] }
 wasm-encoder.workspace = true
 wasmparser.workspace = true
+rayon.workspace = true
+sp-maybe-compressed-blob.workspace = true
 rustc-demangle.workspace = true
 wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "pooling-allocator", "profiling", "runtime"] }
 shukuzo-wasm-form.workspace = true
@@ -38,6 +41,8 @@ tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true, features = ["registry"] }
+log.workspace = true
 shukuzo-test-utils.workspace = true
 frame-benchmarking = { workspace = true, features = ["std"] }
 sp-runtime = { workspace = true, features = ["std"] }
@@ -47,6 +52,13 @@ sp-trie.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 zstd.workspace = true
 wat.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+shukuzo-workers = { path = "../workers" }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "worker"
+harness = false

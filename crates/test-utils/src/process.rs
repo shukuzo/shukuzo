@@ -7,6 +7,17 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
+/// The calling thread's alternate signal stack, in bytes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn signal_stack_bytes() -> std::io::Result<usize> {
+    let mut stack = nix::libc::stack_t { ss_sp: core::ptr::null_mut(), ss_flags: 0, ss_size: 0 };
+    // SAFETY: a null first argument only queries the stack, writing to the local value.
+    if unsafe { nix::libc::sigaltstack(core::ptr::null(), &raw mut stack) } != 0_i32 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stack.ss_size)
+}
+
 /// The variable naming the test a child process of the test binary runs alone.
 const ALONE: &str = "SHUKUZO_TEST_ALONE";
 

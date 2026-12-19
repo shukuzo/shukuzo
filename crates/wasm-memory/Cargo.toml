@@ -11,6 +11,7 @@ doctest = false
 bench = false
 
 [dependencies]
+shukuzo-allocator.workspace = true
 wasmtime = { workspace = true, features = ["runtime"] }
 
 [dev-dependencies]

@@ -616,9 +616,12 @@ pub(crate) fn prepare_blob(
     pages: Option<u64>,
 ) -> Result<(), StoreError> {
     let (number, identity) = at;
-    prepare_at(chain, number, |replacement| match replacement {
-        Some(code) => runtimes.prepare(&H256(code.hash()), code.blob(), pages),
-        None => runtimes.prepare(identity, blob, pages),
+    prepare_at(chain, number, |replacement| {
+        let Some(code) = replacement else { return runtimes.prepare(identity, blob, pages) };
+        let hash = H256(code.hash());
+        let version = runtimes.prepare(&hash, code.blob(), pages)?;
+        runtimes.warm(&hash, None);
+        Ok(version)
     })
 }
 
@@ -627,7 +630,7 @@ pub(crate) fn prepare_written(
     chain: &Chain,
     runtimes: &runtime::Cache,
     parent: &FlatStorage,
-    changes: &crate::changes::Changes,
+    changes: &Arc<crate::changes::Changes>,
     identity: &H256,
 ) -> Result<(), StoreError> {
     // reason: a changed code identity names the block's own write of `:code`.
@@ -641,7 +644,9 @@ pub(crate) fn prepare_written(
                 .map(|value| value.bytes.as_slice()),
         ),
     };
-    prepare_blob(chain, runtimes, (changes.number(), identity), bytes, pages)
+    prepare_blob(chain, runtimes, (changes.number(), identity), bytes, pages)?;
+    runtimes.warm(identity, Some(changes));
+    Ok(())
 }
 
 /// Prepares the code held by the head, if any.
@@ -656,7 +661,9 @@ pub(crate) fn prepare_held(
     let pages = heap_pages(
         state.get(None, well_known_keys::HEAP_PAGES)?.as_ref().map(|value| value.bytes.as_slice()),
     );
-    prepare_blob(chain, runtimes, (number, &identity), &bytes, pages)
+    prepare_blob(chain, runtimes, (number, &identity), &bytes, pages)?;
+    runtimes.warm(&identity, None);
+    Ok(())
 }
 
 /// A state's `:heappages` value as the SDK's `BackendRuntimeCode` reads it

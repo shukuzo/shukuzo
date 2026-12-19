@@ -100,15 +100,12 @@ fn code<'a>(fetcher: &'a WrappedRuntimeCode<'a>) -> RuntimeCode<'a> {
 #[test]
 fn host_bounds_errors_allocate_only_their_message() {
     let engine = wasmtime::Engine::default();
-    let mut store = wasmtime::Store::new(&engine, ());
-    let memory = wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(1, Some(1)))
-        .expect("linear memory");
-    let mut heap = crate::allocator::HeapAllocator::new(0);
-    let mut panic_message = None;
-    let mut context = crate::HostCall {
-        heap: Some((memory.data_mut(&mut store), &mut heap)),
-        panic_message: &mut panic_message,
-    };
+    let module = wasmtime::Module::new(&engine, crate::PROBE).unwrap();
+    let pre = crate::linker::<crate::FixedView>(&engine).unwrap().instantiate_pre(&module).unwrap();
+    let mut store =
+        crate::BoundStore::instantiate(&pre, "memory", crate::Guest::default()).unwrap();
+    store.data_mut().heap = Some(crate::allocator::HeapAllocator::new(0));
+    let mut context = crate::HostCall(store.context());
     let (read, read_calls) = shukuzo_test_utils::allocations::counted(|| {
         context
             .read_memory_into(sp_wasm_interface::Pointer::new(u32::MAX), &mut [0; 2])
@@ -195,7 +192,8 @@ fn tagged(tag: u32) -> Vec<u8> {
 fn made(wasm: &[u8]) -> usize {
     let blob = sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(wasm)
         .expect("a runtime the executor prepares is a blob");
-    let binary = crate::sized(blob, 2).expect("a runtime the executor prepares is sized");
+    let binary = crate::sized(blob, crate::Heap::Fixed(2))
+        .expect("a runtime the executor prepares is sized");
     MODULES.with(|counts| {
         let held = counts.take();
         let count = held.get(&sp_crypto_hashing::blake2_256(&binary)).copied().unwrap_or(0);
@@ -1091,10 +1089,94 @@ fn an_incomplete_form_is_rebuilt() {
 fn the_recorded_binary_matches_the_form() {
     let code = shukuzo_test_utils::vectors::protected("shapes/finney/runtime.code");
     let blob = sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(&code).unwrap();
-    let mut binary = crate::sized(blob, 60_000).unwrap();
+    let mut binary = crate::sized(blob, crate::Heap::Fixed(60_000)).unwrap();
     binary.push(crate::form::FORM);
     assert_eq!(
         hex::encode(sp_crypto_hashing::blake2_256(&binary)),
         "574afbf7fa344912aca9ddd592fd120cee720a39cc9b4ceb3b1e4cb2366dc5f9"
     );
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "the deadline only fails a stalled compiler")]
+fn worker_memory_ceiling_fits_the_reservation() {
+    let config = crate::compiler();
+    let engine = crate::engine(&config).unwrap();
+    let executor = Executor::try_new(60_000, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
+    for initial in [1, 5536, 5537] {
+        let wasm =
+            wat::parse_str(format!(r#"(module (memory (export "memory") {initial}))"#)).unwrap();
+        let form = executor
+            .worker_form(&sp_crypto_hashing::blake2_256(&wasm), move || Ok(Arc::from(wasm)))
+            .unwrap();
+        let file = form.open(Instant::now() + Duration::from_secs(30));
+        if initial == 5537 {
+            assert!(file.is_err());
+            continue;
+        }
+        let module = file.unwrap().link(&engine).unwrap();
+        let wasmtime::ExternType::Memory(memory) = module.get_export("memory").unwrap() else {
+            panic!("missing memory")
+        };
+        assert_eq!(memory.minimum(), initial);
+        assert_eq!(memory.maximum(), Some(initial + 60_000));
+        assert!(memory.maximum().unwrap() * memory.page_size() <= engine.get_memory_reservation());
+    }
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "the deadline detects a blocked shutdown")]
+fn stopping_only_finishes_the_running_compile() {
+    let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
+    let (started, running) = mpsc::sync_channel(1);
+    let (release, wait) = mpsc::sync_channel(1);
+    let first = executor
+        .worker_form(&[1; 32], move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(DEADLINE).unwrap();
+            Ok(Arc::from(tagged(1)))
+        })
+        .unwrap();
+    running.recv_timeout(DEADLINE).unwrap();
+    let queued = executor.worker_form(&[2; 32], || panic!("loaded queued code")).unwrap();
+    std::thread::scope(|scope| {
+        let stop = std::thread::Builder::new().spawn_scoped(scope, move || drop(executor)).unwrap();
+        let Err(error) = queued.open(Instant::now() + DEADLINE) else {
+            panic!("compiled queued code")
+        };
+        assert!(
+            matches!(&*error, sc_executor::error::WasmError::Other(message) if message == "runtime compiler stopped")
+        );
+        assert!(!stop.is_finished());
+        release.send(()).unwrap();
+        stop.join().unwrap();
+    });
+    drop(first.open(Instant::now()).unwrap());
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "the deadline only fails a stalled compiler")]
+fn a_failed_install_can_be_requested_again() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let cache = directory.path().join("cache");
+    let executor = opened(&cache);
+    let wasm = tagged(3);
+    let hash = sp_crypto_hashing::blake2_256(&wasm);
+    let blocked = cache.clone();
+    let first = executor
+        .worker_form(&hash, move || {
+            std::fs::write(blocked, []).unwrap();
+            Ok(Arc::from(wasm))
+        })
+        .unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    let Err(error) = first.open(deadline) else { panic!("installed through a file") };
+    assert!(
+        matches!(&*error, sc_executor::error::WasmError::Other(message) if message.contains("cannot access compiled runtime"))
+    );
+    std::fs::remove_file(cache).unwrap();
+    let next = executor.worker_form(&hash, || Ok(Arc::from(tagged(3)))).unwrap();
+    drop(next.open(deadline).unwrap());
+    let Err(old) = first.open(deadline) else { panic!("the first result changed") };
+    assert!(Arc::ptr_eq(&error, &old));
 }

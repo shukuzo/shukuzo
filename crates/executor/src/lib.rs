@@ -14,6 +14,7 @@ mod form;
 )]
 mod host;
 mod wide_multiply;
+mod worker;
 
 use core::any::TypeId;
 use core::fmt;
@@ -36,7 +37,7 @@ use sc_executor_common::util;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use schnellru::{ByLength, LruMap};
 use shukuzo_wasm_form::Directory;
-use shukuzo_wasm_memory::{Bound, FixedStore, InstantiateError};
+use shukuzo_wasm_memory::{Access, Bound, BoundStore, FixedView, Growing, InstantiateError, View};
 use sp_core::traits::{
     CallContext, CodeExecutor, Externalities, ExternalitiesExt as _, FetchRuntimeCode as _,
     ReadRuntimeVersion, RuntimeCode,
@@ -139,10 +140,25 @@ pub struct Walk<'engine> {
     kept: BTreeSet<String>,
 }
 
+/// The engine and host functions inherited from the zygote.
+pub struct Worker {
+    linker: Linker<Bound<Guest, Growing>>,
+    head: ([u8; form::HASH_BYTES], Linked),
+}
+
+/// A runtime ready for calls in this worker.
+pub struct Linked(InstancePre<Bound<Guest, Growing>>);
+
+/// One shared completion per authenticated code, including a refusal.
+#[derive(Clone)]
+pub struct PendingForm(Arc<form::Completion>);
+
 struct Shared {
     /// One engine for every runtime: under a static heap no engine value depends on the runtime.
-    linker: Linker<Bound<Guest>>,
-    directory: Option<Directory>,
+    linker: Linker<Bound<Guest, FixedView>>,
+    directory: Option<Arc<Directory>>,
+    worker: Engine,
+    forms: Mutex<form::Forms>,
     /// The legacy version read's engine: the same values, with one pooling slot.
     uncached: wasmtime::Config,
     runtimes: Mutex<Runtimes>,
@@ -324,7 +340,7 @@ struct Prepared {
 }
 
 struct Runtime {
-    instance_pre: InstancePre<Bound<Guest>>,
+    instance_pre: InstancePre<Bound<Guest, FixedView>>,
     version: Option<RuntimeVersion>,
 }
 
@@ -483,11 +499,27 @@ struct Guest {
     panic_message: Option<String>,
 }
 
-/// One host call's context: the memory's bytes and the heap, borrowed from the caller together
-/// once, so no access within the call borrows the store again; no heap exists in a start function.
-struct HostCall<'caller> {
-    heap: Option<(&'caller mut [u8], &'caller mut HeapAllocator)>,
-    panic_message: &'caller mut Option<String>,
+/// One host borrow. A growth ends before any slice of the new extent is taken.
+struct HostCall<'caller, V: View>(Access<'caller, Guest, V>);
+
+fn config() -> wasmtime::Config {
+    let mut config = wasmtime::Config::new();
+    let _ = config.memory_reservation(u64::try_from(MEMORY_BYTES).expect("wasm32 fits in u64"));
+    let _ = config.max_wasm_stack(NATIVE_STACK);
+    let _ = config.wasm_features(WasmFeatures::all(), false);
+    let _ = config.wasm_features(WASM_FEATURES, true);
+    // RuntimeBlob admits chain input before the executor lowers known integer products.
+    let _ = config.wasm_wide_arithmetic(true);
+    let _ = config.memory_guaranteed_dense_image_size(u64::MAX);
+
+    config
+}
+
+fn compiler() -> wasmtime::Config {
+    let mut config = config();
+    let _ = config.cranelift_opt_level(OptLevel::SpeedAndSize);
+    let _ = config.cranelift_nan_canonicalization(false);
+    config
 }
 
 impl Executor {
@@ -501,9 +533,7 @@ impl Executor {
     ) -> Result<Self, WasmError> {
         // sc-executor-wasmtime's `common_config` (`runtime.rs:232-330`) before the choice of pooling
         // and copy-on-write initialization.
-        let mut config = wasmtime::Config::new();
-        let _ = config.cranelift_opt_level(OptLevel::SpeedAndSize);
-        let _ = config.cranelift_nan_canonicalization(false);
+        let mut config = compiler();
         #[expect(
             clippy::disallowed_methods,
             reason = "the SDK reads this variable in the same builder, and every caller of `Executor::try_new` expects that"
@@ -517,12 +547,6 @@ impl Executor {
                 )));
             }
         });
-        let _ = config.max_wasm_stack(NATIVE_STACK);
-        let _ = config.wasm_features(WasmFeatures::all(), false);
-        let _ = config.wasm_features(WASM_FEATURES, true);
-        // RuntimeBlob admits chain input before the executor lowers known integer products.
-        let _ = config.wasm_wide_arithmetic(true);
-        let _ = config.memory_guaranteed_dense_image_size(u64::MAX);
         let copy_on_write = reuse_restores_memory(&config)?;
         if !copy_on_write {
             tracing::warn!(
@@ -533,11 +557,14 @@ impl Executor {
         let mut uncached = config.clone();
         let _ = uncached.allocation_strategy(pooling(1));
         let _ = config.allocation_strategy(pooling(instances.get()));
+        let worker = engine(compiler().parallel_compilation(false))?;
         let engine = engine(&config)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 linker: linker(&engine)?,
-                directory: cache_path.map(|path| form::directory(path, &engine)),
+                directory: cache_path.map(|path| Arc::new(form::directory(path, &engine, &worker))),
+                worker,
+                forms: Mutex::default(),
                 uncached,
                 runtimes: Mutex::new(Runtimes {
                     ready: LruMap::with_hasher(
@@ -557,6 +584,15 @@ impl Executor {
             }),
             output_admission: false,
         })
+    }
+
+    /// Queues an authenticated runtime once, leaving the caller free to release its read permit.
+    pub fn worker_form<F: FnOnce() -> Result<Arc<[u8]>, WasmError> + Send + 'static>(
+        &self,
+        hash: &[u8; form::HASH_BYTES],
+        load: F,
+    ) -> Result<PendingForm, WasmError> {
+        self.shared.forms.lock().submit(&self.shared, hash, load)
     }
 
     /// Starts the importing store's walk of its compiled runtimes.
@@ -722,11 +758,11 @@ impl Executor {
         call_data: &[u8],
     ) -> Result<Vec<u8>, CallError> {
         let engine = engine(&self.shared.uncached).map_err(CallError::CreateModule)?;
-        let binary =
-            sized(runtime_blob, self.shared.heap_pages).map_err(CallError::CreateModule)?;
+        let binary = sized(runtime_blob, Heap::Fixed(self.shared.heap_pages))
+            .map_err(CallError::CreateModule)?;
         let module = Module::new(&engine, binary)
             .map_err(|error| CallError::CreateModule(format_module_error(&error)))?;
-        let linker = linker(&engine).map_err(CallError::CreateModule)?;
+        let linker = linker::<FixedView>(&engine).map_err(CallError::CreateModule)?;
         let instance_pre = instance_pre(&linker, &module, missing)
             .map_err(|refused| CallError::CreateModule(refused.wasm()))?;
         match sc_executor::with_externalities_safe(
@@ -790,18 +826,12 @@ impl Executor {
             reason = "the SDK's preparation event states its duration (`wasm_runtime.rs:247-267`)"
         )]
         let milliseconds = time.elapsed().as_millis();
-        match &result {
-            Ok(runtime) => tracing::debug!(
+        if let Ok(runtime) = &result {
+            tracing::debug!(
                 target: "wasm-runtime",
                 "Prepared new runtime version {:?} in {milliseconds} ms.",
                 runtime.version,
-            ),
-            Err(Refused::Imports(imports)) => {
-                tracing::warn!(target: "wasm-runtime", ?imports, "Cannot create a runtime");
-            }
-            Err(Refused::Wasm(error)) => {
-                tracing::warn!(target: "wasm-runtime", error = ?error, "Cannot create a runtime");
-            }
+            );
         }
         let result = self.shared.runtimes.lock().settle(id, &prepared, result);
         drop(preparing);
@@ -848,14 +878,16 @@ impl Runtime {
         };
         let blob = RuntimeBlob::uncompress_if_needed(&code)?;
         let version = sc_executor::read_embedded_version(&blob)?;
-        let binary = sized(blob, heap_pages)?;
+        let binary = sized(blob, Heap::Fixed(heap_pages))?;
         count(&Site::Created(&binary), 1);
         let module = match &form {
             Some((form, hash)) => {
-                tracing::info!(
-                    name: "compile_runtime", target: "shukuzo::executor",
-                    { heap_pages }, "Compiling runtime {hash:#x}"
-                );
+                if shared.forms.lock().announce(&hash.0) {
+                    tracing::info!(
+                        name: "compile_runtime", target: "shukuzo::executor",
+                        { heap_pages }, "Compiling runtime {hash:#x}"
+                    );
+                }
                 form.compile(engine, &binary)?
             }
             None => Module::new(engine, binary).map_err(|error| format_module_error(&error))?,
@@ -940,13 +972,13 @@ impl Drop for Slot<'_> {
 }
 
 /// One call of `method` with `data` in a new instance (`runtime.rs:163-176,679-742`).
-fn invoke(
-    instance_pre: &InstancePre<Bound<Guest>>,
+fn invoke<V: View>(
+    instance_pre: &InstancePre<Bound<Guest, V>>,
     method: &str,
     data: &[u8],
     admission: Option<AdmitOutput>,
 ) -> Result<Vec<u8>, CallError> {
-    let mut store = match FixedStore::instantiate(instance_pre, "memory", Guest::default()) {
+    let mut store = match BoundStore::instantiate(instance_pre, "memory", Guest::default()) {
         Ok(store) => store,
         Err(InstantiateError::Instantiate(error)) => return Err(CallError::Instantiate(error)),
         Err(InstantiateError::MissingMemory) => return Err(CallError::MissingMemory),
@@ -971,10 +1003,11 @@ fn invoke(
     };
     // reason: the SDK reads `__heap_base` as `heap_base as u32` (`instance_wrapper.rs:182`).
     let mut allocator = HeapAllocator::new(heap_base.cast_unsigned());
-    let bytes = store.memory_mut();
     let Ok(length) = WordSize::try_from(data.len()) else {
         return Err(CallError::InputTooLarge);
     };
+    V::grow(&mut store.context(), |_| allocator.required_end(length));
+    let bytes = store.memory_mut();
     let allocated = allocator.allocate(bytes, length);
     // reason: the SDK places the input before its host state holds the allocator, so an overflowing
     // bump panics there as Rust's own overflow (`freeing_bump.rs:561`, `runtime.rs:686`).
@@ -1008,8 +1041,8 @@ fn invoke(
 }
 
 /// Calls `entry` once and asserts the allocator did not overflow during it.
-fn call_entry(
-    store: &mut FixedStore<Guest>,
+fn call_entry<V: View>(
+    store: &mut BoundStore<Guest, V>,
     entry: &wasmtime::TypedFunc<(u32, u32), u64>,
     input: (u32, u32),
 ) -> Result<u64, CallError> {
@@ -1025,7 +1058,7 @@ fn call_entry(
 }
 
 /// The error a trapped call answers with: the runtime's panic message when it registered one.
-fn trapped(store: &mut FixedStore<Guest>, trap: &wasmtime::Error) -> CallError {
+fn trapped<V: View>(store: &mut BoundStore<Guest, V>, trap: &wasmtime::Error) -> CallError {
     let backtrace = trap
         .downcast_ref::<wasmtime::WasmBacktrace>()
         .map(|backtrace| Backtrace { backtrace_string: format_backtrace(backtrace) });
@@ -1132,29 +1165,70 @@ fn function_imports(module: &Module) -> Result<BTreeMap<&str, FuncType>, WasmErr
     Ok(pending)
 }
 
-/// The binary a module is created from: `blob` with its memory exported and sized for a static
-/// heap of `heap_pages`.
-fn sized(mut blob: RuntimeBlob, heap_pages: u32) -> Result<Vec<u8>, WasmError> {
+#[derive(Clone, Copy)]
+enum Heap {
+    Fixed(u32),
+    Growable(u32),
+}
+
+fn sized(mut blob: RuntimeBlob, heap: Heap) -> Result<Vec<u8>, WasmError> {
     blob.convert_memory_import_into_export()?;
-    blob.setup_memory_according_to_heap_alloc_strategy(HeapAllocStrategy::Static {
-        extra_pages: heap_pages,
+    blob.setup_memory_according_to_heap_alloc_strategy(match heap {
+        Heap::Fixed(extra_pages) => HeapAllocStrategy::Static { extra_pages },
+        Heap::Growable(max) => HeapAllocStrategy::Dynamic { maximum_pages: Some(max) },
     })?;
     let mut binary = blob.serialize();
     wide_multiply::lower(&mut binary);
     Ok(binary)
 }
 
-fn linker(engine: &Engine) -> Result<Linker<Bound<Guest>>, WasmError> {
+fn linker<V: View>(engine: &Engine) -> Result<Linker<Bound<Guest, V>>, WasmError> {
     let mut linker = Linker::new(engine);
     for function in HostFunctions::host_functions() {
         let name = function.name();
-        let own = SPECIALIZED
-            .iter()
-            .find(|(specialized, _)| *specialized == name)
-            .map(|(_, register)| register);
-        let registered = match own {
-            Some(register) => register(&mut linker, name),
-            None => register_dynamic(engine, &mut linker, function),
+        let registered = match name {
+            "ext_allocator_malloc_version_1" => linker.func_wrap("env", name, malloc).map(drop),
+            "ext_allocator_free_version_1" => linker.func_wrap("env", name, free).map(drop),
+            "ext_hashing_keccak_256_version_1" => {
+                linker.func_wrap("env", name, keccak_256).map(drop)
+            }
+            "ext_hashing_keccak_512_version_1" => {
+                linker.func_wrap("env", name, keccak_512).map(drop)
+            }
+            "ext_hashing_sha2_256_version_1" => linker.func_wrap("env", name, sha2_256).map(drop),
+            "ext_hashing_blake2_128_version_1" => {
+                linker.func_wrap("env", name, blake2_128).map(drop)
+            }
+            "ext_hashing_blake2_256_version_1" => {
+                linker.func_wrap("env", name, blake2_256).map(drop)
+            }
+            "ext_hashing_twox_64_version_1" => linker.func_wrap("env", name, twox_64).map(drop),
+            "ext_hashing_twox_128_version_1" => linker.func_wrap("env", name, twox_128).map(drop),
+            "ext_hashing_twox_256_version_1" => linker.func_wrap("env", name, twox_256).map(drop),
+            "ext_crypto_ed25519_verify_version_1" => {
+                linker.func_wrap("env", name, ed25519_verify_version_1).map(drop)
+            }
+            "ext_crypto_sr25519_verify_version_1" => {
+                linker.func_wrap("env", name, sr25519_verify_version_1).map(drop)
+            }
+            "ext_crypto_sr25519_verify_version_2" => {
+                linker.func_wrap("env", name, sr25519_verify_version_2).map(drop)
+            }
+            "ext_crypto_ecdsa_verify_version_1" => {
+                linker.func_wrap("env", name, ecdsa_verify_version_1).map(drop)
+            }
+            "ext_crypto_ecdsa_verify_version_2" => {
+                linker.func_wrap("env", name, ecdsa_verify_version_2).map(drop)
+            }
+            "ext_crypto_secp256k1_ecdsa_recover_version_2" => {
+                linker.func_wrap("env", name, secp256k1_ecdsa_recover_version_2).map(drop)
+            }
+            "ext_crypto_secp256k1_ecdsa_recover_compressed_version_2" => linker
+                .func_wrap("env", name, secp256k1_ecdsa_recover_compressed_version_2)
+                .map(drop),
+            "ext_storage_get_version_1" => linker.func_wrap("env", name, storage_get).map(drop),
+            "ext_storage_set_version_1" => linker.func_wrap("env", name, storage_set).map(drop),
+            _ => register_dynamic(engine, &mut linker, function),
         };
         registered.map_err(|error| register_error(name, &error))?;
     }
@@ -1166,11 +1240,11 @@ fn preinstantiate_error(error: &wasmtime::Error) -> Refused {
 }
 
 /// Report the SDK's ordered refusals only when Wasmtime cannot resolve the imports.
-fn instance_pre(
-    linker: &Linker<Bound<Guest>>,
+fn instance_pre<V: View>(
+    linker: &Linker<Bound<Guest, V>>,
     module: &Module,
     missing_imports: MissingImports,
-) -> Result<InstancePre<Bound<Guest>>, Refused> {
+) -> Result<InstancePre<Bound<Guest, V>>, Refused> {
     let failure = match linker.instantiate_pre(module) {
         Ok(instance) => return Ok(instance),
         Err(error) => error,
@@ -1224,68 +1298,6 @@ fn format_module_error(error: &wasmtime::Error) -> WasmError {
     WasmError::Other(format!("cannot create module: {rendered}"))
 }
 
-/// The SDK host functions this executor specializes, each with the registration of its own
-/// implementation.
-type Register = fn(&mut Linker<Bound<Guest>>, &str) -> wasmtime::Result<()>;
-
-const SPECIALIZED: [(&str, Register); 19] = [
-    ("ext_allocator_malloc_version_1", |linker, name| {
-        linker.func_wrap("env", name, malloc).map(drop)
-    }),
-    ("ext_allocator_free_version_1", |linker, name| linker.func_wrap("env", name, free).map(drop)),
-    ("ext_hashing_keccak_256_version_1", |linker, name| {
-        linker.func_wrap("env", name, keccak_256).map(drop)
-    }),
-    ("ext_hashing_keccak_512_version_1", |linker, name| {
-        linker.func_wrap("env", name, keccak_512).map(drop)
-    }),
-    ("ext_hashing_sha2_256_version_1", |linker, name| {
-        linker.func_wrap("env", name, sha2_256).map(drop)
-    }),
-    ("ext_hashing_blake2_128_version_1", |linker, name| {
-        linker.func_wrap("env", name, blake2_128).map(drop)
-    }),
-    ("ext_hashing_blake2_256_version_1", |linker, name| {
-        linker.func_wrap("env", name, blake2_256).map(drop)
-    }),
-    ("ext_hashing_twox_64_version_1", |linker, name| {
-        linker.func_wrap("env", name, twox_64).map(drop)
-    }),
-    ("ext_hashing_twox_128_version_1", |linker, name| {
-        linker.func_wrap("env", name, twox_128).map(drop)
-    }),
-    ("ext_hashing_twox_256_version_1", |linker, name| {
-        linker.func_wrap("env", name, twox_256).map(drop)
-    }),
-    ("ext_crypto_ed25519_verify_version_1", |linker, name| {
-        linker.func_wrap("env", name, ed25519_verify_version_1).map(drop)
-    }),
-    ("ext_crypto_sr25519_verify_version_1", |linker, name| {
-        linker.func_wrap("env", name, sr25519_verify_version_1).map(drop)
-    }),
-    ("ext_crypto_sr25519_verify_version_2", |linker, name| {
-        linker.func_wrap("env", name, sr25519_verify_version_2).map(drop)
-    }),
-    ("ext_crypto_ecdsa_verify_version_1", |linker, name| {
-        linker.func_wrap("env", name, ecdsa_verify_version_1).map(drop)
-    }),
-    ("ext_crypto_ecdsa_verify_version_2", |linker, name| {
-        linker.func_wrap("env", name, ecdsa_verify_version_2).map(drop)
-    }),
-    ("ext_crypto_secp256k1_ecdsa_recover_version_2", |linker, name| {
-        linker.func_wrap("env", name, secp256k1_ecdsa_recover_version_2).map(drop)
-    }),
-    ("ext_crypto_secp256k1_ecdsa_recover_compressed_version_2", |linker, name| {
-        linker.func_wrap("env", name, secp256k1_ecdsa_recover_compressed_version_2).map(drop)
-    }),
-    ("ext_storage_get_version_1", |linker, name| {
-        linker.func_wrap("env", name, storage_get).map(drop)
-    }),
-    ("ext_storage_set_version_1", |linker, name| {
-        linker.func_wrap("env", name, storage_set).map(drop)
-    }),
-];
-
 fn register_error(fn_name: &str, error: &wasmtime::Error) -> WasmError {
     WasmError::Other(format!(
         "failed to register host function '{fn_name}' with the WASM linker: {error:#}"
@@ -1325,9 +1337,9 @@ fn from_interface_value(value: Value) -> Val {
     }
 }
 
-fn register_dynamic(
+fn register_dynamic<V: View>(
     engine: &Engine,
-    linker: &mut Linker<Bound<Guest>>,
+    linker: &mut Linker<Bound<Guest, V>>,
     function: &'static dyn Function,
 ) -> wasmtime::Result<()> {
     let signature = function.signature();
@@ -1350,13 +1362,13 @@ fn register_dynamic(
 /// The most arguments a dynamically registered host function is called with.
 const HOST_ARGUMENTS: usize = 16;
 
-fn dynamic_host_call(
+fn dynamic_host_call<V: View>(
     function: &'static dyn Function,
-    caller: &mut Caller<'_, Bound<Guest>>,
+    caller: &mut Caller<'_, Bound<Guest, V>>,
     params: &[Val],
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
-    let mut context = HostCall::of(caller);
+    let mut context = HostCall(Access::new(caller));
     let returned = catch_host_panic(|| {
         let mut converted = [Value::I32(0); HOST_ARGUMENTS];
         let count = params.len();
@@ -1380,14 +1392,6 @@ fn dynamic_host_call(
         *slot = from_interface_value(value);
     }
     Ok(())
-}
-
-/// Borrows linear memory and the heap directly from `caller` without touching `panic_message`.
-fn borrow_heap<'caller>(
-    caller: &'caller mut Caller<'_, Bound<Guest>>,
-) -> Option<(&'caller mut [u8], &'caller mut HeapAllocator)> {
-    let (bytes, state) = shukuzo_wasm_memory::memory_and_data_mut(caller);
-    Some((bytes?, state.heap.as_mut()?))
 }
 
 /// Preserves sp-io's panic hook and trap text when [`malloc`] fails.
@@ -1418,43 +1422,33 @@ fn refused_free(result: Result<(), HostError>) -> wasmtime::Result<()> {
 /// sp-io's `Allocator::malloc` as its generated host function runs it, within the same span: a
 /// refused allocation panics with sp-io's message, which the panic hook reports, and the panic's
 /// message is the trap's.
-fn malloc(mut caller: Caller<'_, Bound<Guest>>, size: u32) -> wasmtime::Result<u32> {
+fn malloc<V: View>(mut caller: Caller<'_, Bound<Guest, V>>, size: u32) -> wasmtime::Result<u32> {
     count(&Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
-        || {
-            let Some((bytes, heap)) = borrow_heap(&mut caller) else {
-                return refused_malloc(Err(HostError::MissingHeap));
-            };
-            match heap.allocate(bytes, size) {
-                Ok(pointer) => Ok(u32::from(pointer)),
-                Err(error) => refused_malloc(Err(HostError::Allocate(error))),
-            }
+        || match HostCall(Access::new(&mut caller)).allocate(size) {
+            Ok(pointer) => Ok(u32::from(pointer)),
+            Err(error) => refused_malloc(Err(error)),
         },
     )
 }
 
 /// sp-io's `Allocator::free`, as [`malloc`] is its `malloc`.
-fn free(mut caller: Caller<'_, Bound<Guest>>, pointer: u32) -> wasmtime::Result<()> {
+fn free<V: View>(mut caller: Caller<'_, Bound<Guest, V>>, pointer: u32) -> wasmtime::Result<()> {
     count(&Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "free_version_1"),
-        || {
-            let Some((bytes, heap)) = borrow_heap(&mut caller) else {
-                return refused_free(Err(HostError::MissingHeap));
-            };
-            match heap.deallocate(bytes, Pointer::new(pointer)) {
-                Ok(()) => Ok(()),
-                Err(error) => refused_free(Err(HostError::Deallocate(error))),
-            }
+        || match HostCall(Access::new(&mut caller)).deallocate(Pointer::new(pointer)) {
+            Ok(()) => Ok(()),
+            Err(error) => refused_free(Err(error)),
         },
     )
 }
 
 macro_rules! hashing {
     ($($hash:ident),+ $(,)?) => {$(
-        fn $hash(mut caller: Caller<'_, Bound<Guest>>, data: u64) -> wasmtime::Result<u32> {
-            let mut context = HostCall::of(&mut caller);
+        fn $hash<V: View>(mut caller: Caller<'_, Bound<Guest, V>>, data: u64) -> wasmtime::Result<u32> {
+            let mut context = HostCall(Access::new(&mut caller));
             host_call(|| {
                 let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(data);
                 let digest = {
@@ -1480,13 +1474,13 @@ hashing!(keccak_256, keccak_512, sha2_256, blake2_128, blake2_256, twox_64, twox
 
 macro_rules! verification {
     ($function:ident, $method:literal, $public_arg:literal, $scheme:ident, $signature_len:literal, $public_len:literal, $verify:path) => {
-        fn $function(
-            mut caller: Caller<'_, Bound<Guest>>,
+        fn $function<V: View>(
+            mut caller: Caller<'_, Bound<Guest, V>>,
             signature: u32,
             message: u64,
             public: u32,
         ) -> wasmtime::Result<u32> {
-            let context = HostCall::of(&mut caller);
+            let context = HostCall(Access::new(&mut caller));
             host_call(|| {
                 let error = |source, name| argument(source, name, $method, "Crypto");
                 let signature = context
@@ -1579,12 +1573,12 @@ verification!(
 
 macro_rules! recovery {
     ($function:ident, $method:ident) => {
-        fn $function(
-            mut caller: Caller<'_, Bound<Guest>>,
+        fn $function<V: View>(
+            mut caller: Caller<'_, Bound<Guest, V>>,
             signature: u32,
             message: u32,
         ) -> wasmtime::Result<u64> {
-            let mut context = HostCall::of(&mut caller);
+            let mut context = HostCall(Access::new(&mut caller));
             host_call(|| {
                 let error = |source, name| argument(source, name, stringify!($method), "Crypto");
                 let signature = context
@@ -1607,8 +1601,11 @@ macro_rules! recovery {
 recovery!(secp256k1_ecdsa_recover_version_2, secp256k1_ecdsa_recover);
 recovery!(secp256k1_ecdsa_recover_compressed_version_2, secp256k1_ecdsa_recover_compressed);
 
-fn storage_get(mut caller: Caller<'_, Bound<Guest>>, key: u64) -> wasmtime::Result<u64> {
-    let mut context = HostCall::of(&mut caller);
+fn storage_get<V: View>(
+    mut caller: Caller<'_, Bound<Guest, V>>,
+    key: u64,
+) -> wasmtime::Result<u64> {
+    let mut context = HostCall(Access::new(&mut caller));
     host_call(|| {
         let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(key);
         let length = usize::try_from(length).expect("a usize holds every u32 length");
@@ -1632,8 +1629,12 @@ fn storage_get(mut caller: Caller<'_, Bound<Guest>>, key: u64) -> wasmtime::Resu
     })
 }
 
-fn storage_set(mut caller: Caller<'_, Bound<Guest>>, key: u64, value: u64) -> wasmtime::Result<()> {
-    let context = HostCall::of(&mut caller);
+fn storage_set<V: View>(
+    mut caller: Caller<'_, Bound<Guest, V>>,
+    key: u64,
+    value: u64,
+) -> wasmtime::Result<()> {
+    let context = HostCall(Access::new(&mut caller));
     host_call(|| {
         let (key_pointer, key_length) = sp_runtime_interface::unpack_ptr_and_len(key);
         let key_length = usize::try_from(key_length).expect("a usize holds every u32 length");
@@ -1740,27 +1741,19 @@ fn host_panic(message: Option<&str>) -> wasmtime::Error {
     }
 }
 
-impl<'caller> HostCall<'caller> {
+impl<V: View> HostCall<'_, V> {
     #[inline]
-    fn of(caller: &'caller mut Caller<'_, Bound<Guest>>) -> Self {
-        let (bytes, state) = shukuzo_wasm_memory::memory_and_data_mut(caller);
-        let heap = match (bytes, state.heap.as_mut()) {
-            (Some(bytes), Some(heap)) => Some((bytes, heap)),
-            _ => None,
-        };
-        HostCall { heap, panic_message: &mut state.panic_message }
-    }
-}
-
-impl HostCall<'_> {
     fn heap(&mut self) -> Result<(&mut [u8], &mut HeapAllocator), HostError> {
-        let (bytes, heap) = self.heap.as_mut().ok_or(HostError::MissingHeap)?;
-        Ok((bytes, heap))
+        let (bytes, state) = V::parts(&mut self.0);
+        Ok((
+            bytes.ok_or(HostError::MissingHeap)?,
+            state.heap.as_mut().ok_or(HostError::MissingHeap)?,
+        ))
     }
 
     #[inline]
     fn read(&self, address: Pointer<u8>, length: usize) -> Result<&[u8], HostError> {
-        let bytes: &[u8] = self.heap.as_ref().ok_or(HostError::MissingHeap)?.0;
+        let bytes = V::read(&self.0).ok_or(HostError::MissingHeap)?;
         let slice = util::checked_range(usize::from(address), length, bytes.len())
             .and_then(|range| bytes.get(range))
             .ok_or(HostError::InvalidReadRange)?;
@@ -1792,6 +1785,9 @@ impl HostCall<'_> {
 
     #[inline]
     fn allocate(&mut self, size: WordSize) -> Result<Pointer<u8>, HostError> {
+        V::grow(&mut self.0, |state| {
+            state.heap.as_ref().map(|heap| heap.required_end(size)).unwrap_or(0)
+        });
         let (bytes, heap) = self.heap()?;
         heap.allocate(bytes, size).map_err(HostError::Allocate)
     }
@@ -1803,7 +1799,7 @@ impl HostCall<'_> {
     }
 }
 
-impl FunctionContext for HostCall<'_> {
+impl<V: View> FunctionContext for HostCall<'_, V> {
     /// The default method's answer, without filling the buffer before copying into it.
     // plainstyle-allow(erased-error): `FunctionContext` declares `String` errors.
     fn read_memory(&self, address: Pointer<u8>, size: WordSize) -> Result<Vec<u8>, String> {
@@ -1835,7 +1831,7 @@ impl FunctionContext for HostCall<'_> {
     }
 
     fn register_panic_error_message(&mut self, message: &str) {
-        *self.panic_message = Some(String::from(message));
+        self.0.data_mut().panic_message = Some(String::from(message));
     }
 }
 
@@ -1876,16 +1872,21 @@ impl ReadRuntimeVersion for Executor {
         ext: &mut dyn Externalities,
         // plainstyle-allow(erased-error): `ReadRuntimeVersion` declares `String` errors.
     ) -> Result<Vec<u8>, String> {
-        let blob = RuntimeBlob::uncompress_if_needed(wasm_code)
-            .map_err(|error| format!("Failed to create runtime blob: {error:?}"))?;
-        if let Some(version) = sc_executor::read_embedded_version(&blob)
-            .map_err(|error| format!("Failed to read the static section: {error:?}"))?
-        {
+        let (blob, version) = embedded(wasm_code)?;
+        if let Some(version) = version {
             return Ok(version.encode());
         }
         self.uncached(blob, ext, MissingImports::Stub, "Core_version", &[])
             .map_err(|failure| format!("{}", sdk(failure, "Core_version")))
     }
+}
+
+fn embedded(wasm_code: &[u8]) -> sp_wasm_interface::Result<(RuntimeBlob, Option<RuntimeVersion>)> {
+    let blob = RuntimeBlob::uncompress_if_needed(wasm_code)
+        .map_err(|error| format!("Failed to create runtime blob: {error:?}"))?;
+    let version = sc_executor::read_embedded_version(&blob)
+        .map_err(|error| format!("Failed to read the static section: {error:?}"))?;
+    Ok((blob, version))
 }
 
 fn pooling(count: u32) -> InstanceAllocationStrategy {

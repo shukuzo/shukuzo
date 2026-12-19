@@ -283,6 +283,28 @@ impl From<StoreError> for CommandError {
 fn main() -> ExitCode {
     #[expect(
         clippy::disallowed_methods,
+        reason = "the inherited control socket selects the process role before CLI startup"
+    )]
+    if std::env::var_os(shukuzo_workers::zygote::SOCKET).is_some_and(|fd| fd == "0") {
+        return match shukuzo_workers::zygote::run(
+            |_| Ok(()),
+            |(), mut socket| io::Read::read_exact(&mut socket, &mut [0]),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the zygote inherits the node's standard error"
+                )]
+                let mut stderr = io::stderr();
+                // reason: there is no logger or other error channel before the node starts.
+                writeln!(stderr, "query zygote: {error}").unwrap_or(());
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[expect(
+        clippy::disallowed_methods,
         reason = "the binary owns the clock: the node's uptime and a query's time are read from it"
     )]
     let clock = Instant::now;

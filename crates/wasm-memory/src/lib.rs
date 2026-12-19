@@ -1,19 +1,21 @@
-//! Store-bound view of one fixed-size Wasmtime linear memory.
+//! Store-bound view of one Wasmtime linear memory.
 //!
 //! # Soundness invariant
 //!
-//! `Bound<T>` has private fields, no public constructor, `Default`, or `Clone`, and is
-//! `!Send + !Sync` (from `NonNull<u8>`). `FixedStore<T>` owns `wasmtime::Store<Bound<T>>`
-//! privately, performs one top-level instantiation, and never exposes `Store`, `&mut Bound<T>`,
-//! `AsContextMut`, or `into_data`. Callers use Wasmtime's `Linker`, `InstancePre`, and `Caller`
-//! directly over `Bound<T>`. Host closures receive `Caller<'_, Bound<T>>` by value and are
-//! `'static` (`wasmtime-50.0.3/src/runtime/linker.rs:413,540`, `func.rs:377,1887`), so although
-//! `Caller` exposes `&mut Bound<T>` and `AsContextMut`, safe code cannot hold two `&mut Bound<T>`
-//! simultaneously to swap views across stores, construct a `Bound<T>`, or move one out past store
-//! drop. `FixedStore` offers no second instantiation. A host function can still use its `Caller`'s
-//! `AsContextMut` to grow a memory (it fails at the declared maximum) or to instantiate again (the
-//! view stays on the first instance's memory, which lives until the store drops,
-//! `store.rs:141-143`); neither invalidates the view.
+//! Only `FixedView` caches a raw view. A growing store keeps a Wasmtime memory handle and
+//! borrows its current slice anew after growth.
+//!
+//! With a fixed view, `Bound` is `!Send + !Sync` (from `NonNull<u8>`). Its fields are private
+//! and it has no public constructor, `Default`, or `Clone`. `BoundStore` owns the Wasmtime
+//! store privately, performs one top-level instantiation, and never exposes the store, its
+//! payload by mutable reference, `AsContextMut`, or `into_data`.
+//!
+//! Host closures receive `Caller` by value and are `'static` (wasmtime-50.0.3, linker.rs:413,540,
+//! func.rs:377,1887). Although `Caller` exposes `&mut Bound` and `AsContextMut`, safe code cannot
+//! hold two mutable payloads simultaneously to swap views across stores, construct a payload,
+//! or move one out past store drop. A host function can still try to grow memory (it fails at
+//! the declared maximum) or instantiate again (the view stays on the first instance's memory,
+//! which lives until store drop, store.rs:141-143). Neither invalidates the view.
 //!
 //! # Measured basis
 //!
@@ -33,11 +35,11 @@
 use core::ptr::NonNull;
 
 use wasmtime::{
-    Caller, Extern, Func, Global, Instance, InstancePre, Memory, Store, TypedFunc, Val, WasmParams,
-    WasmResults,
+    AsContextMut as _, Caller, Extern, Func, Global, Instance, InstancePre, Memory, Store,
+    StoreContextMut, TypedFunc, Val, WasmParams, WasmResults,
 };
 
-/// Failure while creating a [`FixedStore`] and binding its fixed-size linear memory.
+/// Failure while creating a [`BoundStore`] and binding its linear memory.
 #[derive(Debug)]
 pub enum InstantiateError {
     /// Wasmtime failed to instantiate the module.
@@ -50,35 +52,40 @@ pub enum InstantiateError {
     MissingMemory,
 }
 
-/// Cached raw base pointer and byte length of the store's single bound fixed-size linear memory.
+/// Cached raw base pointer and byte length of the store's single bound linear memory.
 #[derive(Clone, Copy)]
-struct FixedView {
+struct RawView {
     base: NonNull<u8>,
     len: usize,
 }
 
+/// The cached view of an immovable memory.
+#[derive(Default)]
+pub struct FixedView(Option<RawView>);
+
 /// Opaque Wasmtime store payload pairing caller state `T` with its store-bound linear memory view.
-pub struct Bound<T> {
-    view: Option<FixedView>,
+pub struct Bound<T, V> {
+    view: V,
     data: T,
 }
 
-/// Wasmtime [`Store`] bound at construction to one instance and its fixed-size linear memory.
-pub struct FixedStore<T: 'static> {
-    store: Store<Bound<T>>,
+/// Wasmtime [`Store`] bound at construction to one instance and its linear memory.
+pub struct BoundStore<T: 'static, V: View> {
+    store: Store<Bound<T, V>>,
     instance: Instance,
     memory: Memory,
 }
 
-impl<T: 'static> FixedStore<T> {
-    /// Instantiates `pre` once in a fresh store and binds its exported fixed-size linear memory
+impl<T: 'static, V: View> BoundStore<T, V> {
+    /// Instantiates `pre` once in a fresh store and binds its exported linear memory
     /// `memory_export`.
     pub fn instantiate(
-        pre: &InstancePre<Bound<T>>,
+        pre: &InstancePre<Bound<T, V>>,
         memory_export: &str,
         data: T,
     ) -> Result<Self, InstantiateError> {
-        let mut store = Store::new(pre.module().engine(), Bound { view: None, data });
+        let mut store = Store::new(pre.module().engine(), Bound { view: V::default(), data });
+        V::configure(&mut store);
         let instance = pre.instantiate(&mut store).map_err(InstantiateError::Instantiate)?;
         let Some(export) = instance.get_export(&mut store, memory_export) else {
             return Err(InstantiateError::MissingMemory);
@@ -86,14 +93,7 @@ impl<T: 'static> FixedStore<T> {
         let Some(memory) = export.into_memory() else {
             return Err(InstantiateError::InvalidMemory);
         };
-        let memory_type = memory.ty(&store);
-        if memory_type.maximum() != Some(memory_type.minimum()) {
-            return Err(InstantiateError::MemoryNotFixed);
-        }
-        let len = memory.data_size(&store);
-        let base = NonNull::new(memory.data_ptr(&store))
-            .expect("VMMemoryDefinition::base is a NonZeroUsize VmPtr");
-        store.data_mut().view = Some(FixedView { base, len });
+        V::bind(&mut store, &memory)?;
         Ok(Self { store, instance, memory })
     }
 
@@ -121,6 +121,11 @@ impl<T: 'static> FixedStore<T> {
     #[must_use]
     pub fn memory(&self) -> &[u8] {
         self.memory.data(&self.store)
+    }
+
+    /// Borrows the same context a host function receives, for the input allocation.
+    pub fn context(&mut self) -> Access<'_, T, V> {
+        Access(self.store.as_context_mut())
     }
 
     /// Returns a mutable reference to the store's caller state.
@@ -159,32 +164,177 @@ impl<T: 'static> FixedStore<T> {
     }
 }
 
-/// Returns the bound fixed-size linear memory slice (or `None` during a start function before
-/// memory binds) together with a mutable reference to the store's caller state `T`.
-#[inline]
-pub fn memory_and_data_mut<'caller, T: 'static>(
-    caller: &'caller mut Caller<'_, Bound<T>>,
-) -> (Option<&'caller mut [u8]>, &'caller mut T) {
-    let bound = caller.data_mut();
-    let bytes = match bound.view {
-        Some(view) => {
-            // SAFETY: by the crate-level soundness invariant, `view` was bound in this store and
-            // cannot outlive it (`wasmtime-50.0.3/src/runtime/store.rs:141-143,2496-2541`,
-            // `vm/instance/allocator/pooling.rs:674-700`). `Extern::into_memory()` rejects shared
-            // memories (`externals.rs:134-137`), `Memory::limit_new` allocates `minimum` bytes
-            // (`vm/memory.rs:299-373`), and `FixedStore::instantiate` checked
-            // `maximum == Some(minimum)`, so `LocalMemory::grow` is a no-op for `delta_pages == 0`
-            // (`vm/memory.rs:615-617`) and rejects every `delta_pages > 0` before touching the
-            // allocation (`vm/memory.rs:668-672`). `view.base` came from `Memory::data_ptr`
-            // (`memory.rs:479-484`), returning `VmPtr`'s non-null exposed-provenance pointer
-            // (`vm/provenance.rs:91-93,111-119`), linear memory is disjoint from
-            // `StoreInner<Bound<T>>` (`memory.rs:449-468`, `store.rs:238-271,472,1404-1416`), and
-            // `&mut Caller` prevents concurrent guest execution or overlapping host borrows.
-            Some(unsafe { core::slice::from_raw_parts_mut(view.base.as_ptr(), view.len) })
+/// A host borrow that keeps the store and its bound view together.
+pub struct Access<'borrow, T: 'static, V: 'static>(StoreContextMut<'borrow, Bound<T, V>>);
+
+impl<'borrow, T: 'static, V: View> Access<'borrow, T, V> {
+    /// Borrows the caller for one host function.
+    #[inline]
+    pub fn new(caller: &'borrow mut Caller<'_, Bound<T, V>>) -> Self {
+        Self(caller.as_context_mut())
+    }
+
+    /// Caller state alone.
+    #[inline]
+    pub fn data(&self) -> &T {
+        &self.0.data().data
+    }
+
+    /// Mutable caller state alone.
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut T {
+        &mut self.0.data_mut().data
+    }
+}
+
+/// The instance's linear memory policy.
+pub trait View: Default + Sized + 'static {
+    /// Installs any limits before instantiation.
+    fn configure<T: 'static>(store: &mut Store<Bound<T, Self>>);
+
+    /// Binds the exported memory once, after the start function.
+    fn bind<T: 'static>(
+        store: &mut Store<Bound<T, Self>>,
+        memory: &Memory,
+    ) -> Result<(), InstantiateError>;
+
+    /// The bound bytes, absent during the start function.
+    fn read<'borrow, T>(access: &'borrow Access<'_, T, Self>) -> Option<&'borrow [u8]>;
+
+    /// Borrows the bytes and caller state together.
+    fn parts<'borrow, T>(
+        access: &'borrow mut Access<'_, T, Self>,
+    ) -> (Option<&'borrow mut [u8]>, &'borrow mut T);
+
+    /// Makes a new bump allocation accessible up to the module's limit.
+    fn grow<T, F: FnOnce(&T) -> u64>(access: &mut Access<'_, T, Self>, end: F);
+}
+
+impl View for FixedView {
+    fn configure<T: 'static>(_: &mut Store<Bound<T, Self>>) {}
+
+    fn bind<T: 'static>(
+        store: &mut Store<Bound<T, Self>>,
+        memory: &Memory,
+    ) -> Result<(), InstantiateError> {
+        let memory_type = memory.ty(&*store);
+        if memory_type.maximum() != Some(memory_type.minimum()) {
+            return Err(InstantiateError::MemoryNotFixed);
         }
-        None => None,
-    };
-    (bytes, &mut bound.data)
+        let len = memory.data_size(&*store);
+        let base = NonNull::new(memory.data_ptr(&*store))
+            .expect("VMMemoryDefinition::base is a NonZeroUsize VmPtr");
+        store.data_mut().view.0 = Some(RawView { base, len });
+
+        Ok(())
+    }
+
+    #[inline]
+    fn read<'borrow, T>(access: &'borrow Access<'_, T, Self>) -> Option<&'borrow [u8]> {
+        let view = access.0.data().view.0?;
+        // SAFETY: the same fixed allocation as in parts, shared for the duration of this borrow.
+        Some(unsafe { core::slice::from_raw_parts(view.base.as_ptr(), view.len) })
+    }
+
+    #[inline]
+    fn parts<'borrow, T>(
+        access: &'borrow mut Access<'_, T, Self>,
+    ) -> (Option<&'borrow mut [u8]>, &'borrow mut T) {
+        let bound = access.0.data_mut();
+        let bytes = match bound.view.0 {
+            Some(view) => {
+                // SAFETY: by the crate invariant, `view` was bound in this store and
+                // cannot outlive it (`wasmtime-50.0.3/src/runtime/store.rs:141-143,2496-2541`,
+                // `vm/instance/allocator/pooling.rs:674-700`). `into_memory()` rejects shared
+                // memories (`externals.rs:134-137`), `Memory::limit_new` allocates `minimum` bytes
+                // (`vm/memory.rs:299-373`), and `BoundStore::instantiate` checked
+                // `maximum == Some(minimum)`, so `LocalMemory::grow` is a no-op at zero
+                // (`vm/memory.rs:615-617`) and rejects every `delta_pages > 0` before touching the
+                // allocation (`vm/memory.rs:668-672`). `view.base` came from `Memory::data_ptr`
+                // (`memory.rs:479-484`), returning `VmPtr`'s non-null exposed-provenance pointer
+                // (`vm/provenance.rs:91-93,111-119`), linear memory is disjoint from
+                // `StoreInner` (`memory.rs:449-468`, `store.rs:238-271,472,1404-1416`), and
+                // `&mut Caller` prevents concurrent guest execution or overlapping host borrows.
+                Some(unsafe { core::slice::from_raw_parts_mut(view.base.as_ptr(), view.len) })
+            }
+            None => None,
+        };
+        (bytes, &mut bound.data)
+    }
+
+    #[inline]
+    fn grow<T, F: FnOnce(&T) -> u64>(_: &mut Access<'_, T, Self>, _: F) {}
+}
+
+/// Only an allocation by the host can raise the limit after creation.
+#[derive(Default)]
+pub struct Growing {
+    memory: Option<Memory>,
+    heap_end: Option<usize>,
+}
+
+impl wasmtime::ResourceLimiter for Growing {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let end = self.heap_end.get_or_insert(desired);
+        Ok(desired <= *end && shukuzo_allocator::settle(desired - current))
+    }
+
+    fn table_growing(&mut self, _: usize, _: usize, _: Option<usize>) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
+impl View for Growing {
+    fn configure<T: 'static>(store: &mut Store<Bound<T, Self>>) {
+        store.limiter(|bound| &mut bound.view);
+    }
+
+    fn bind<T: 'static>(
+        store: &mut Store<Bound<T, Self>>,
+        memory: &Memory,
+    ) -> Result<(), InstantiateError> {
+        store.data_mut().view.memory = Some(*memory);
+        Ok(())
+    }
+
+    fn read<'borrow, T>(access: &'borrow Access<'_, T, Self>) -> Option<&'borrow [u8]> {
+        Some(access.0.data().view.memory?.data(&access.0))
+    }
+
+    fn parts<'borrow, T>(
+        access: &'borrow mut Access<'_, T, Self>,
+    ) -> (Option<&'borrow mut [u8]>, &'borrow mut T) {
+        let Some(memory) = access.0.data().view.memory else { return (None, access.data_mut()) };
+        let (bytes, bound) = memory.data_and_store_mut(&mut access.0);
+        (Some(bytes), &mut bound.data)
+    }
+
+    fn grow<T, F: FnOnce(&T) -> u64>(access: &mut Access<'_, T, Self>, end: F) {
+        let Some(memory) = access.0.data().view.memory else { return };
+        let end = end(access.data());
+        let Some(current) = access.0.data().view.heap_end else { return };
+        let bytes = u64::try_from(current).expect("a slice length fits in u64");
+        if end <= bytes {
+            return;
+        }
+        let page =
+            core::num::NonZeroU64::new(memory.page_size(&access.0)).expect("a page has bytes");
+        let pages = end.div_ceil(page.get());
+        if memory.ty(&access.0).maximum().is_none_or(|max| pages > max) {
+            return;
+        }
+        let limit = usize::try_from(pages * page.get()).expect("wasm32 memory fits the host");
+        access.0.data_mut().view.heap_end = Some(limit);
+        if memory.grow(&mut access.0, pages - bytes / page).is_err() {
+            // The allocator reports out of space from the unchanged slice.
+            access.0.data_mut().view.heap_end = Some(current);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -193,7 +343,34 @@ mod tests {
 
     use wasmtime::{Caller, Engine, Linker, Module};
 
-    use crate::{Bound, FixedStore, InstantiateError, memory_and_data_mut};
+    use crate::{Access, Bound, BoundStore, FixedView, InstantiateError, View as _};
+
+    #[test]
+    fn only_the_host_extends_the_original_allocation() {
+        let engine = Engine::default();
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1 3)
+            (func (export "grow") (result i32) (memory.grow (i32.const 1))))"#,
+        )
+        .unwrap();
+        let module = Module::new(&engine, wasm).unwrap();
+        let pre =
+            Linker::<Bound<(), crate::Growing>>::new(&engine).instantiate_pre(&module).unwrap();
+        let mut store = BoundStore::instantiate(&pre, "memory", ()).unwrap();
+        let grow = store.export("grow").unwrap().into_func().unwrap();
+        let grow = store.func_typed::<(), i32>(grow).unwrap();
+        let base = store.memory().as_ptr();
+        for (end, pages) in [(0, 1), (65537, 2), (196608, 3), (196609, 3)] {
+            crate::Growing::grow(&mut store.context(), |()| end);
+            assert_eq!(store.call(&grow, ()).unwrap(), -1);
+            let mut access = store.context();
+            let (bytes, ()) = crate::Growing::parts(&mut access);
+            let bytes = bytes.unwrap();
+            assert_eq!(bytes.len(), pages * 65536);
+            assert_eq!(bytes.as_ptr(), base);
+        }
+    }
 
     #[test]
     fn instantiate_rejects_growable_memory() {
@@ -202,9 +379,10 @@ mod tests {
             ["(module (memory (export \"memory\") 1))", "(module (memory (export \"memory\") 1 2))"]
         {
             let module = Module::new(&engine, wat::parse_str(wat_src).expect("wat")).expect("mod");
-            let pre = Linker::<Bound<()>>::new(&engine).instantiate_pre(&module).expect("pre");
+            let pre =
+                Linker::<Bound<(), FixedView>>::new(&engine).instantiate_pre(&module).expect("pre");
             assert_matches!(
-                FixedStore::instantiate(&pre, "memory", ()).map(drop),
+                BoundStore::instantiate(&pre, "memory", ()).map(drop),
                 Err(InstantiateError::MemoryNotFixed),
                 "{wat_src}"
             );
@@ -215,9 +393,10 @@ mod tests {
     fn instantiate_rejects_missing_or_non_memory_export() {
         let engine = Engine::default();
         let missing = Module::new(&engine, wat::parse_str("(module)").expect("wat")).expect("mod");
-        let pre = Linker::<Bound<()>>::new(&engine).instantiate_pre(&missing).expect("pre");
+        let pre =
+            Linker::<Bound<(), FixedView>>::new(&engine).instantiate_pre(&missing).expect("pre");
         assert_matches!(
-            FixedStore::instantiate(&pre, "memory", ()).map(drop),
+            BoundStore::instantiate(&pre, "memory", ()).map(drop),
             Err(InstantiateError::MissingMemory)
         );
 
@@ -226,9 +405,10 @@ mod tests {
             wat::parse_str("(module (global (export \"memory\") i32 (i32.const 0)))").expect("wat"),
         )
         .expect("mod");
-        let pre = Linker::<Bound<()>>::new(&engine).instantiate_pre(&wrong).expect("pre");
+        let pre =
+            Linker::<Bound<(), FixedView>>::new(&engine).instantiate_pre(&wrong).expect("pre");
         assert_matches!(
-            FixedStore::instantiate(&pre, "memory", ()).map(drop),
+            BoundStore::instantiate(&pre, "memory", ()).map(drop),
             Err(InstantiateError::InvalidMemory)
         );
     }
@@ -251,24 +431,29 @@ mod tests {
         )
         .expect("wat");
         let module = Module::new(&engine, wasm).expect("module");
-        let mut linker = Linker::<Bound<u32>>::new(&engine);
+        let mut linker = Linker::<Bound<u32, FixedView>>::new(&engine);
         let _ = linker
-            .func_wrap("env", "touch", |mut caller: Caller<'_, Bound<u32>>, offset: u32| {
-                let (bytes, seen) = memory_and_data_mut(&mut caller);
-                let bytes = bytes.expect("bound memory");
-                let at = usize::try_from(offset).expect("offset fits usize");
-                let slot = bytes
-                    .get_mut(at..)
-                    .and_then(<[u8]>::first_chunk_mut::<4>)
-                    .expect("four bytes in bounds");
-                assert_eq!(*slot, [0x11, 0x22, 0x33, 0x44]);
-                *slot = [0xAA, 0xBB, 0xCC, 0xDD];
-                *seen += 1;
-                i32::try_from(bytes.len()).expect("len fits i32")
-            })
+            .func_wrap(
+                "env",
+                "touch",
+                |mut caller: Caller<'_, Bound<u32, FixedView>>, offset: u32| {
+                    let mut access = Access::new(&mut caller);
+                    let (bytes, seen) = FixedView::parts(&mut access);
+                    let bytes = bytes.expect("bound memory");
+                    let at = usize::try_from(offset).expect("offset fits usize");
+                    let slot = bytes
+                        .get_mut(at..)
+                        .and_then(<[u8]>::first_chunk_mut::<4>)
+                        .expect("four bytes in bounds");
+                    assert_eq!(*slot, [0x11, 0x22, 0x33, 0x44]);
+                    *slot = [0xAA, 0xBB, 0xCC, 0xDD];
+                    *seen += 1;
+                    i32::try_from(bytes.len()).expect("len fits i32")
+                },
+            )
             .expect("wrap");
         let pre = linker.instantiate_pre(&module).expect("pre");
-        let mut store = FixedStore::instantiate(&pre, "memory", 0_u32).expect("store");
+        let mut store = BoundStore::instantiate(&pre, "memory", 0_u32).expect("store");
         *store
             .memory_mut()
             .get_mut(16..)
@@ -299,15 +484,20 @@ mod tests {
             ))
             .expect("wat");
             let module = Module::new(&engine, wasm).expect("module");
-            let mut linker = Linker::<Bound<Probes>>::new(&engine);
+            let mut linker = Linker::<Bound<Probes, FixedView>>::new(&engine);
             let _ = linker
-                .func_wrap("env", "probe", |mut caller: Caller<'_, Bound<Probes>>, tag: u32| {
-                    let (bytes, seen) = memory_and_data_mut(&mut caller);
-                    seen.push((tag, bytes.map(|memory| memory.len())));
-                })
+                .func_wrap(
+                    "env",
+                    "probe",
+                    |mut caller: Caller<'_, Bound<Probes, FixedView>>, tag: u32| {
+                        let mut access = Access::new(&mut caller);
+                        let (bytes, seen) = FixedView::parts(&mut access);
+                        seen.push((tag, bytes.map(|memory| memory.len())));
+                    },
+                )
                 .expect("wrap");
             let pre = linker.instantiate_pre(&module).expect("pre");
-            let mut store = FixedStore::instantiate(&pre, "memory", Vec::new()).expect("store");
+            let mut store = BoundStore::instantiate(&pre, "memory", Vec::new()).expect("store");
             let run = store.export("run").and_then(wasmtime::Extern::into_func).expect("run");
             let run = store.func_typed::<(), ()>(run).expect("typed");
             store.call(&run, ()).expect("call");

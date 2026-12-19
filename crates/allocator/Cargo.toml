@@ -10,7 +10,12 @@ publish.workspace = true
 test = false
 doctest = false
 
+[dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs", "net", "param", "process", "std"] }
+tikv-jemalloc-sys.workspace = true
 tikv-jemallocator.workspace = true
 
 [lints]

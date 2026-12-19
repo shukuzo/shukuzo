@@ -1419,6 +1419,8 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
+        let form = store.worker_form(&store.chain().code().hash()).unwrap();
+        drop(form.open(std::time::Instant::now() + WAIT).unwrap());
         let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
         assert_eq!(partial.parts.client.info().genesis_hash, store.chain().genesis().hash());
         assert_eq!(partial.parts.client.info().finalized_number, 0);
@@ -1611,7 +1613,9 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         assert_eq!(now, states[2], "{pass}: the child's last state is the cache it leaves");
         assert!(cache.is_dir(), "the executor directory is kept");
         assert!(now.values().all(|(_, _, _, bytes)| *bytes > 0));
-        assert_eq!(now.len(), 3, "one compiled module for genesis and each substitute");
+        assert_eq!(now.len(), 4, "fixed genesis and substitutes, plus the head's worker form");
+        let suffix = format!("-d{}.cwasm", service::HEAP_PAGES);
+        assert_eq!(now.keys().filter(|path| path.ends_with(&suffix)).count(), 1);
         if pass == "second" {
             assert!(
                 kept.keys().all(|name| now.contains_key(name)),
@@ -1640,7 +1644,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
                 now.len(),
                 "the first process writes each module"
             );
-            assert_eq!(compiles, now.len(), "the first process compiles each runtime once");
+            assert_eq!(compiles, now.len(), "the first process compiles each form once");
         }
         kept = now;
     }

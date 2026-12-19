@@ -492,8 +492,17 @@ pub(crate) fn runtime(
     hash: &[u8; HASH_BYTES],
     facts: Option<Arc<crate::runtime::Prepared>>,
 ) -> Result<Arc<Code>, StoreError> {
+    let content = content(store, hash)?;
+    match content {
+        Content::Code(code) => Ok(code),
+        Content::Blob(blob) => store.runtimes().code_with(hash, || Ok(blob.bytes()), || Ok(facts)),
+    }
+}
+
+/// Fetches one authenticated blob without preparing or executing the runtime.
+pub(crate) fn content(store: &Store, hash: &[u8; HASH_BYTES]) -> Result<Content, StoreError> {
     if let Some(code) = store.runtimes().cached(hash) {
-        return Ok(code);
+        return Ok(Content::Code(code));
     }
     let substitute = store
         .chain()
@@ -502,7 +511,7 @@ pub(crate) fn runtime(
         .map(|(_, code)| code)
         .find(|code| code.hash() == *hash);
     if let Some(code) = substitute {
-        return Ok(store.runtimes().attach(code));
+        return Ok(Content::Code(store.runtimes().attach(code)));
     }
     let Some(head) = store.head() else { return Err(StoreError::MissingCode { block: 0 }) };
     let head = head.0;
@@ -517,11 +526,7 @@ pub(crate) fn runtime(
         None => head,
     };
     let _lease_guard = store.core().lease(point);
-    let content = blob(store, point, &H256::from(*hash))?;
-    match content {
-        Content::Code(code) => Ok(store.runtimes().attach(&code)),
-        Content::Blob(blob) => store.runtimes().code_with(hash, || Ok(blob.bytes()), || Ok(facts)),
-    }
+    blob(store, point, &H256::from(*hash))
 }
 
 /// Whether the authenticated runtime of every producing predecessor lacked the Ethereum API.

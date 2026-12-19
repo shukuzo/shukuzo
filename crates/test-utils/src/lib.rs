@@ -3,7 +3,7 @@
 
 #![expect(
     unsafe_code,
-    reason = "this crate wraps the allocator seam of the standard library and the kernel's perf_event_open"
+    reason = "this crate wraps the standard allocator, perf_event_open and sigaltstack"
 )]
 
 // The dependency only selects how the SDK oracle's Wasmtime takes traps; see Cargo.toml.

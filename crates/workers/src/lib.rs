@@ -1,0 +1,10 @@
+//! Single-use statement workers, forked before calls arrive.
+
+#![expect(
+    unsafe_code,
+    reason = "UNSAFE-2 entry 1: fork a single-threaded process, probe a mapping and exit a child"
+)]
+
+mod control;
+pub mod pool;
+pub mod zygote;

@@ -11,12 +11,13 @@ use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
+use sc_executor::error::WasmError;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use schnellru::{ByLength, LruMap};
 use serde_json::value::RawValue;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::scale::{self, ScaleError};
-use shukuzo_executor::Executor;
+use shukuzo_executor::{Executor, PendingForm};
 use sp_core::H256;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
@@ -25,6 +26,7 @@ use sp_version::RuntimeVersion;
 use crate::chain::Spec;
 use crate::code::declared::compile::{self, Names};
 use crate::code::declared::{Duration, Resolution, Unread};
+use crate::code::history::Content;
 use crate::{Store, StoreError};
 
 /// The length of a BLAKE2-256 digest in bytes: a code hash and a metadata identity.
@@ -662,6 +664,11 @@ impl Store {
         Ok(prepared.metadata()?.map(|metadata| (prepared.version.clone(), metadata.identity())))
     }
 
+    /// Queues the worker form of an authenticated code without retaining its bytes.
+    pub fn worker_form(&self, hash: &[u8; DIGEST_BYTES]) -> Result<PendingForm, WasmError> {
+        self.runtimes().worker_form(hash, None)
+    }
+
     /// The version named by an authenticated code hash, from its facts or its kept storage value.
     pub fn runtime_version(&self, hash: &[u8; DIGEST_BYTES]) -> Result<RuntimeVersion, StoreError> {
         match self.runtimes().version(hash)? {
@@ -1014,6 +1021,13 @@ impl Cache {
         Ok(names)
     }
 
+    /// Import depends only on the execution form.
+    pub(crate) fn warm(&self, hash: &H256, written: Option<&Arc<crate::changes::Changes>>) {
+        if let Err(error) = self.worker_form(&hash.0, written) {
+            log::warn!("Cannot queue runtime {hash:#x}: {error}");
+        }
+    }
+
     /// Returns the version the executor prepared for this blob and heap without consulting
     /// the store's runtime records. A state enters the store only once its code is prepared.
     pub(crate) fn prepare(
@@ -1031,6 +1045,34 @@ impl Cache {
                 heap_pages,
             },
         )
+    }
+
+    /// A block under import still owns its write. After it drains, history supplies the bytes.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "queued reads keep neither a block nor its store alive"
+    )]
+    fn worker_form(
+        &self,
+        hash: &[u8; DIGEST_BYTES],
+        written: Option<&Arc<crate::changes::Changes>>,
+    ) -> Result<PendingForm, WasmError> {
+        let store = Weak::clone(&self.store);
+        let changes = written.map(Arc::downgrade);
+        let identity = *hash;
+        self.executor.worker_form(hash, move || {
+            if let Some(changes) = changes.and_then(|value| value.upgrade()) {
+                return crate::code::history::written_code(&changes)
+                    .map(Arc::from)
+                    .ok_or(WasmError::CodeNotFound);
+            }
+            let store = store.upgrade().ok_or(WasmError::CodeNotFound)?;
+            match crate::code::history::content(&store, &identity) {
+                Ok(Content::Code(code)) => Ok(Arc::clone(&code.blob)),
+                Ok(Content::Blob(blob)) => Ok(Arc::from(blob.bytes())),
+                Err(error) => Err(WasmError::Other(format!("cannot read runtime: {error}"))),
+            }
+        })
     }
 
     fn insert(&self, code: Code) -> Arc<Code> {
