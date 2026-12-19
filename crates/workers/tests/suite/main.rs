@@ -64,6 +64,24 @@ impl CBuffer {
         // SAFETY: self.ptr points to self.len writable bytes obtained from libc::malloc.
         let _ = unsafe { libc::memset(self.ptr, i32::from(byte), self.len) };
     }
+
+    #[cfg(target_os = "linux")]
+    fn addr(&self) -> usize {
+        self.ptr as usize
+    }
+
+    #[cfg(target_os = "linux")]
+    fn grow_in_place(&mut self, len: usize) -> bool {
+        let old = self.ptr;
+        // SAFETY: self.ptr was obtained from libc::malloc/realloc and is live.
+        let grown = unsafe { libc::realloc(self.ptr, len) };
+        if grown.is_null() {
+            return false;
+        }
+        self.ptr = grown;
+        self.len = len;
+        grown == old
+    }
 }
 
 impl Drop for CBuffer {
@@ -122,7 +140,11 @@ fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         b'W' => linux::walk_128g(socket),
         #[cfg(target_os = "linux")]
-        b'T' => linux::tight_past_4g(),
+        b'S' => linux::walk_small_6g(socket),
+        #[cfg(target_os = "linux")]
+        b'T' => linux::walk_exact_need(socket),
+        #[cfg(target_os = "linux")]
+        b'K' => linux::hold_exact_need(socket),
         #[cfg(target_os = "linux")]
         b'H' => linux::hold_pool(socket),
         #[cfg(target_os = "linux")]
@@ -314,7 +336,7 @@ fn main() {
         linux::node_death();
         linux::pre_fork_burst();
         linux::check_walk_128g();
-        linux::check_tight_past_4g();
+        linux::check_small_6g();
     }
     // A descriptor left open across exec must not reach a worker.
     let inherited = std::fs::File::open("/dev/null").unwrap();

@@ -128,17 +128,17 @@ const NICE_STEP: libc::c_int = 10;
 
 #[cfg(target_os = "linux")]
 fn current_nice() -> libc::c_int {
-    // SAFETY: __errno_location returns this thread's errno slot; getpriority(PRIO_PROCESS, 0)
-    // reads the calling thread's nice value and signals errors via errno when returning -1.
-    unsafe {
-        *libc::__errno_location() = 0;
-        let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
-        assert!(
-            nice != -1_i32 || io::Error::last_os_error().raw_os_error() == Some(0_i32),
-            "a thread can read its own priority"
-        );
-        nice
-    }
+    // SAFETY: __errno_location returns a valid pointer to this thread's errno slot.
+    let errno = unsafe { libc::__errno_location() };
+    // SAFETY: errno points to this thread's writable errno slot.
+    unsafe { *errno = 0_i32 };
+    // SAFETY: PRIO_PROCESS with id zero reads the calling thread's nice value.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    assert!(
+        nice != -1_i32 || io::Error::last_os_error().raw_os_error() == Some(0_i32),
+        "a thread can read its own priority"
+    );
+    nice
 }
 
 /// Relative background scheduling weight captured from the node thread.
@@ -163,18 +163,17 @@ pub const fn capture_background() -> Background {
     Background
 }
 
-/// Lowers the calling thread to `weight` without raising its priority.
+/// Lowers the calling thread to `weight`.
 #[cfg(target_os = "linux")]
 pub fn background(weight: Background) -> io::Result<()> {
-    let target = weight.0.max(current_nice());
     // SAFETY: PRIO_PROCESS with id zero sets the calling thread's nice value on Linux.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, target) } != 0_i32 {
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, weight.0) } != 0_i32 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-/// Lowers the calling thread to `weight` without raising its priority.
+/// Lowers the calling thread to `weight`.
 #[cfg(target_os = "macos")]
 pub fn background(_weight: Background) -> io::Result<()> {
     // SAFETY: the background class accepts relative priority zero for the calling thread.
@@ -186,10 +185,10 @@ pub fn background(_weight: Background) -> io::Result<()> {
     Ok(())
 }
 
-/// Lowers the calling thread to `weight` without raising its priority.
+/// Lowers the calling thread to `weight`.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub const fn background(_weight: Background) -> io::Result<()> {
-    Ok(())
+pub fn background(_weight: Background) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(test)]
@@ -221,7 +220,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn background_applies_relative_nice_without_raising_priority() {
+    fn background_applies_relative_nice() {
         let initial = crate::current_nice();
         let captured = crate::capture_background();
         #[expect(

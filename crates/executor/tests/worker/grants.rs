@@ -140,7 +140,8 @@ fn observe(request: &Request, stage: &str) -> (usize, usize) {
     socket.read_exact(&mut data).unwrap();
     let soft = usize::from_le_bytes(data);
     eprintln!("{stage}: count={count} soft={soft}");
-    assert!(count <= soft && soft < count + 2 * shukuzo_allocator::HEAD_BYTES);
+    let head = shukuzo_allocator::head_bytes(count).unwrap();
+    assert!(count <= soft && soft < count + 2 * head);
     socket.write_all(b"+").unwrap();
     (count, soft)
 }

@@ -122,6 +122,29 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
     assert_settle_bounds(initial, 0);
     let after = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
     assert_eq!(after, initial, "unmap must lower soft RLIMIT_DATA back to initial");
+    // An in-place realloc expansion through a hinted mapping must not inflate reserve_bytes.
+    let reserve_before = shukuzo_allocator::reserve_bytes();
+    let first = crate::CBuffer::allocate(48 << 20).expect("first 48 MiB buffer");
+    let second = crate::CBuffer::allocate(48 << 20).expect("second 48 MiB buffer");
+    let (mut low, high) =
+        if first.addr() < second.addr() { (first, second) } else { (second, first) };
+    drop(high);
+    assert!(low.grow_in_place(96 << 20), "48 MiB to 96 MiB realloc must expand in place");
+    assert!(shukuzo_allocator::settle(0), "post-realloc settle must succeed");
+    assert_eq!(
+        shukuzo_allocator::reserve_bytes(),
+        reserve_before,
+        "in-place realloc expansion must not be recorded as a base block"
+    );
+    let realloc_limit =
+        usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    assert!(realloc_limit > initial, "96 MiB in-place realloc must trigger a grant");
+    drop(low);
+    assert_eq!(
+        usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap(),
+        initial,
+        "dropping reallocated buffer must restore soft RLIMIT_DATA"
+    );
     // Exercise the public granted() primitive directly over a raw anonymous mapping.
     let direct = 80 << 20;
     assert!(!shukuzo_allocator::settle(crate::BUDGET.query_memory));
@@ -205,6 +228,8 @@ const WALK_STEPS: usize = 8192;
 
 pub(crate) fn walk_128g(mut socket: UnixStream) {
     let initial = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    // Large allocations carry one hooked `sz_large_pad` page for cache-oblivious alignment.
+    let extent_bytes = WALK_CHUNK_BYTES + rustix::param::page_size();
     let mut blocks: Vec<crate::CBuffer> = Vec::with_capacity(WALK_STEPS);
     let mut max_rise = 0_usize;
     let mut head_at_max = 0_usize;
@@ -215,15 +240,17 @@ pub(crate) fn walk_128g(mut socket: UnixStream) {
     for step in 0..WALK_STEPS {
         let before = shukuzo_allocator::data_bytes().unwrap();
         let head = shukuzo_allocator::head_bytes(before).unwrap();
+        let reserve = shukuzo_allocator::reserve_bytes();
         let block = crate::CBuffer::allocate(WALK_CHUNK_BYTES)
             .unwrap_or_else(|| panic!("128 GiB C malloc failed at step {step}"));
         let after = shukuzo_allocator::data_bytes().unwrap();
-        let non_hook = after.saturating_sub(before).saturating_sub(WALK_CHUNK_BYTES);
-        assert!(
-            non_hook <= head / 2,
-            "unhooked rise {non_hook} exceeded reserve {} at step {step} (count {before})",
-            head / 2
-        );
+        let non_hook = after.saturating_sub(before).saturating_sub(extent_bytes);
+        if non_hook > 0 {
+            assert!(
+                non_hook + shukuzo_allocator::GRANT_BYTES <= reserve,
+                "unhooked rise {non_hook} plus alignment exceeded reserve {reserve} at step {step} (count {before})"
+            );
+        }
         if non_hook > max_rise {
             max_rise = non_hook;
             head_at_max = head;
@@ -258,11 +285,127 @@ pub(crate) fn walk_128g(mut socket: UnixStream) {
     socket.read_exact(&mut [0]).unwrap();
 }
 
-pub(crate) fn tight_past_4g() {
-    let mut blocks: Vec<Vec<u8>> = Vec::new();
-    for _ in 0..1024 {
-        blocks.push(Vec::with_capacity(WALK_CHUNK_BYTES));
-        let _ = hint::black_box(&blocks);
+const SMALL_OBJECT_BYTES: usize = 64;
+const SMALL_BATCH_OBJECTS: usize = 16_384;
+const SMALL_BATCH_BYTES: usize = SMALL_OBJECT_BYTES * SMALL_BATCH_OBJECTS;
+const SMALL_WALK_TARGET: usize = 6 << 30;
+
+pub(crate) fn walk_small_6g(mut socket: UnixStream) {
+    let initial = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let mut max_rise = 0_usize;
+    let mut reserve_at_max = 0_usize;
+    let mut count_at_max = 0_usize;
+    let mut batch = 0_usize;
+    // Bound: each batch allocates 1 MiB of 64-byte objects until writable data reaches 6 GiB.
+    while shukuzo_allocator::data_bytes().unwrap() < SMALL_WALK_TARGET {
+        let before = shukuzo_allocator::data_bytes().unwrap();
+        let reserve = shukuzo_allocator::reserve_bytes();
+        for _ in 0..SMALL_BATCH_OBJECTS {
+            // SAFETY: libc::malloc accepts any size; this worker exits at the end of the call.
+            let raw = unsafe { libc::malloc(SMALL_OBJECT_BYTES) };
+            assert!(!raw.is_null(), "64-byte malloc failed at batch {batch} (count {before})");
+            let _ = hint::black_box(raw);
+        }
+        let after = shukuzo_allocator::data_bytes().unwrap();
+        let non_hook = after.saturating_sub(before).saturating_sub(SMALL_BATCH_BYTES);
+        if non_hook > 0 {
+            assert!(
+                non_hook + shukuzo_allocator::GRANT_BYTES <= reserve,
+                "64-byte unhooked rise {non_hook} plus alignment exceeded reserve {reserve} at batch {batch} (count {before})"
+            );
+        }
+        if non_hook > max_rise {
+            max_rise = non_hook;
+            reserve_at_max = reserve;
+            count_at_max = before;
+        }
+        if batch.is_multiple_of(256) {
+            assert_settle_bounds(initial, 0);
+        }
+        batch += 1;
+    }
+    let final_count = shukuzo_allocator::data_bytes().unwrap();
+    let final_reserve = shukuzo_allocator::reserve_bytes();
+    assert!(final_count >= SMALL_WALK_TARGET, "small walk count {final_count} below 6 GiB");
+    assert!(
+        max_rise >= (20 << 20),
+        "64-byte walk did not cross a 20 MiB+ base block (max_rise={max_rise})"
+    );
+    assert_settle_bounds(initial, 0);
+    assert_single_thread();
+    let figures = [max_rise, reserve_at_max, count_at_max, final_reserve];
+    for value in figures {
+        socket.write_all(&u64::try_from(value).unwrap().to_le_bytes()).unwrap();
+    }
+    socket.read_exact(&mut [0]).unwrap();
+}
+
+pub(crate) fn hold_exact_need(mut socket: UnixStream) {
+    let mut big = Vec::with_capacity(512);
+    let mut small = Vec::with_capacity(32);
+    // Bound: fills the remaining pool with 8 MiB then 2 MiB chunks until C malloc returns null.
+    while let Some(chunk) = crate::CBuffer::allocate(8 << 20) {
+        big.push(chunk);
+    }
+    // Bound: drains the remaining < 8 MiB slack in 2 MiB steps until C malloc returns null.
+    while let Some(chunk) = crate::CBuffer::allocate(2 << 20) {
+        small.push(chunk);
+    }
+    socket.write_all(b"H").unwrap();
+    let mut command = [0];
+    // Bound: pops one 8 MiB chunk per supervisor request until told to exit.
+    while socket.read_exact(&mut command).is_ok() && command[0] == b'-' {
+        drop(big.pop());
+        socket.write_all(b"-").unwrap();
+    }
+    drop((small, big));
+}
+
+pub(crate) fn walk_exact_need(mut socket: UnixStream) {
+    // Phase 1: allocate 64-byte objects until block 12 (32 MiB) raises reserve to 42 MiB.
+    // Bound: 32 MiB base block is reached well below 6 GiB of 64-byte objects.
+    while shukuzo_allocator::reserve_bytes() < (42 << 20) {
+        for _ in 0..SMALL_BATCH_OBJECTS {
+            let block = Box::<[u8; SMALL_OBJECT_BYTES]>::new_uninit();
+            let _ = hint::black_box(Box::leak(block));
+        }
+    }
+    assert_eq!(shukuzo_allocator::reserve_bytes(), 42 << 20);
+    socket.write_all(b"R").unwrap();
+    let mut command = [0];
+    socket.read_exact(&mut command).unwrap();
+    assert_eq!(command[0], b'D');
+    // Drain any remaining Phase-1 head slack down to exact-need reserve before stepping.
+    // Bound: at most one head (84 MiB) of slack exists above count + reserve.
+    loop {
+        let count = shukuzo_allocator::data_bytes().unwrap();
+        let soft = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+        if soft.saturating_sub(count) <= (44 << 20) {
+            break;
+        }
+        for _ in 0..SMALL_BATCH_OBJECTS {
+            let block = Box::<[u8; SMALL_OBJECT_BYTES]>::new_uninit();
+            let _ = hint::black_box(Box::leak(block));
+        }
+    }
+    socket.write_all(b"D").unwrap();
+    // Phase 2: step 32 MiB per turn while the holder keeps free_pool below walker's head (84 MiB).
+    // Bound: crossing the 40 MiB block takes at most 1 GiB (32 turns) from block 12.
+    while socket.read_exact(&mut command).is_ok() && command[0] == b'+' {
+        for _ in 0..32 {
+            let count = shukuzo_allocator::data_bytes().unwrap();
+            let soft =
+                usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+            assert!(
+                soft.saturating_sub(count) <= (44 << 20),
+                "walker received a head grant instead of exact-need: count={count} soft={soft}"
+            );
+            for _ in 0..SMALL_BATCH_OBJECTS {
+                let block = Box::<[u8; SMALL_OBJECT_BYTES]>::new_uninit();
+                let _ = hint::black_box(Box::leak(block));
+            }
+        }
+        socket.write_all(b"+").unwrap();
     }
 }
 
@@ -485,15 +628,14 @@ pub(crate) fn check_walk_128g() {
     });
 }
 
-pub(crate) fn check_tight_past_4g() {
-    // Cross the fourth base block under a 6 GiB budget where exact-need grants are forced.
+pub(crate) fn check_small_6g() {
     let limits = Limits {
-        query_memory: 6 << 30,
+        query_memory: 7 << 30,
         query_bytes: 64 << 20,
         stack_bytes: 8 << 20,
         call_bytes: 32 << 20,
         cpus: NonZero::new(1).unwrap(),
-        pre_fork: 1,
+        pre_fork: 2,
     };
     let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
     let mut output = Vec::new();
@@ -501,18 +643,81 @@ pub(crate) fn check_tight_past_4g() {
         let test = async {
             let baseline = measure_free_for(&pool, 1, &limits).await;
             let (call, _, _) = crate::take(&pool, 1).await;
-            call.request.socket().write_all(b"T").unwrap();
+            call.request.socket().write_all(b"S").unwrap();
+            let request = Arc::clone(&call.request);
+            let figures = tokio::task::spawn_blocking(move || {
+                let mut raw = [0_u8; 32];
+                request.socket().read_exact(&mut raw).unwrap();
+                let mut parsed = [0_u64; 4];
+                for (index, slot) in parsed.iter_mut().enumerate() {
+                    let chunk = &raw[index * 8..(index + 1) * 8];
+                    *slot = u64::from_le_bytes(chunk.try_into().unwrap());
+                }
+                parsed
+            })
+            .await
+            .unwrap();
+            call.request.socket().write_all(b"x").unwrap();
             let ending = call.status.await.unwrap();
-            assert_eq!(ending.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
-            let Some(refusal) = ending.refusal else {
-                panic!("6 GiB tight exhaustion must carry refusal figures: {ending:?}");
+            assert!(ending.status.success());
+            assert!(ending.refusal.is_none());
+            drop(call.request);
+            assert_eq!(measure_free_for(&pool, 1, &limits).await, baseline);
+            println!(
+                "6 GiB 64-byte walk: max non-hook rise {} bytes against reserve {} bytes (at count {} bytes); final reserve {} bytes",
+                figures[0], figures[1], figures[2], figures[3]
+            );
+            // Force exact-need grants across the 40 MiB base block using a holder in the same pool.
+            let (walker, _, _) = crate::take(&pool, 1).await;
+            let (holder, holder_pid, _) = crate::take(&pool, 1).await;
+            walker.request.socket().write_all(b"T").unwrap();
+            assert_eq!(reply(&walker).await, Some(b'R'));
+            holder.request.socket().write_all(b"K").unwrap();
+            assert_eq!(reply(&holder).await, Some(b'H'));
+            walker.request.socket().write_all(b"D").unwrap();
+            assert_eq!(reply(&walker).await, Some(b'D'));
+            let mut exhausted_on_block = false;
+            for _ in 0..48 {
+                let before_drop = proc_soft_data_limit(holder_pid);
+                for _ in 0..10 {
+                    holder.request.socket().write_all(b"-").unwrap();
+                    assert_eq!(reply(&holder).await, Some(b'-'));
+                    if proc_soft_data_limit(holder_pid) < before_drop {
+                        break;
+                    }
+                }
+                walker.request.socket().write_all(b"+").unwrap();
+                match reply(&walker).await {
+                    Some(b'+') => {}
+                    None => {
+                        exhausted_on_block = true;
+                        break;
+                    }
+                    other => panic!("unexpected exact-need walker reply {other:?}"),
+                }
+            }
+            assert!(exhausted_on_block, "walker did not hit the 40 MiB block within 48 turns");
+            let exhausted = walker.status.await.unwrap();
+            assert_eq!(exhausted.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
+            let Some(refusal) = exhausted.refusal else {
+                panic!("exact-need 40 MiB block must carry refusal figures: {exhausted:?}");
             };
             assert_eq!(refusal.query_memory, limits.query_memory);
+            // Mapping the 40 MiB block raises count by 40 MiB and reserve by 10 MiB, so the
+            // refused follow-up ask is ~48 MiB (versus 2 MiB if stopped before the block),
+            // while free_bytes < 42 MiB proves the 84 MiB head grant could not fit.
             assert!(
-                refusal.limit_bytes >= (5 << 30),
-                "tight walk stopped before crossing 5 GiB: {refusal:?}"
+                refusal.asked_bytes >= (40 << 20),
+                "asked {} below 40 MiB block; walker stopped before mapping it: {refusal:?}",
+                refusal.asked_bytes
             );
-            drop(call.request);
+            assert!(
+                refusal.free_bytes < (42 << 20),
+                "free_bytes {} was not below the 42 MiB exact-need threshold: {refusal:?}",
+                refusal.free_bytes
+            );
+            drop(walker.request);
+            crate::finish(holder).await;
             assert_eq!(measure_free_for(&pool, 1, &limits).await, baseline);
             drop(pool);
         };
@@ -546,7 +751,7 @@ async fn measure_free_for(pool: &Pool<u8>, key: u8, limits: &Limits) -> usize {
     let max_workers = limits.cpus.get() * pool::PER_CORE;
     let expected_children = 1 + limits.pre_fork.min(max_workers - 1);
     let (call, _, parent) = crate::take(pool, key).await;
-    for _ in 0..100 {
+    for _ in 0..500 {
         if children(parent).len() >= expected_children {
             break;
         }

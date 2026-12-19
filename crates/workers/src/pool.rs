@@ -37,7 +37,7 @@ pub const fn charge(bytes: usize) -> Option<usize> {
 pub struct Limits {
     /// Total bytes reserved for queries.
     pub query_memory: usize,
-    /// Guaranteed writable memory per admitted statement.
+    /// Initial writable memory floor per admitted statement (including allocator metadata reserve).
     pub query_bytes: usize,
     /// Main stack per worker.
     pub stack_bytes: usize,

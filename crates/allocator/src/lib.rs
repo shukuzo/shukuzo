@@ -53,14 +53,29 @@ pub const GRANT_BYTES: usize = 2 << 20;
 pub const HEAD_BYTES: usize = 32 << 20;
 
 /// Denominator for proportional headroom (`count / 128`) above [`HEAD_BYTES`].
-pub const HEAD_DIVISOR: usize = 128;
+const HEAD_DIVISOR: usize = 128;
+
+/// Reserve kept above `count + want` for jemalloc's next unhooked `base` block and alignment.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn reserve_bytes() -> usize {
+    // reason: single-threaded process reads its largest observed base block.
+    next_base_reserve(BASE_BLOCK.load(Ordering::Relaxed))
+}
+
+/// Reserve kept above `count + want` for unhooked allocator metadata.
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub const fn reserve_bytes() -> usize {
+    0
+}
 
 /// Headroom kept above `count` for unhooked mappings, rounded up to [`GRANT_BYTES`].
 #[must_use]
-pub const fn head_bytes(count: usize) -> Option<usize> {
+pub fn head_bytes(count: usize) -> Option<usize> {
+    let doubled = reserve_bytes().checked_mul(2)?;
     let scaled = count / HEAD_DIVISOR;
-    let raw = if scaled > HEAD_BYTES { scaled } else { HEAD_BYTES };
-    raw.checked_next_multiple_of(GRANT_BYTES)
+    HEAD_BYTES.max(scaled).max(doubled).checked_next_multiple_of(GRANT_BYTES)
 }
 
 /// Grant socket operation requesting a higher soft writable memory limit.
@@ -159,6 +174,45 @@ const STATM_BYTES: usize = 128;
 const STATM_DATA_FIELD: usize = 5;
 
 #[cfg(target_os = "linux")]
+/// Jemalloc's `base` allocator maps blocks in 2 MiB huge-page multiples (`base.c:46-47`).
+const HUGEPAGE_BYTES: usize = 2 << 20;
+
+#[cfg(target_os = "linux")]
+/// Largest `b0` block jemalloc can already hold before [`install`] when `VmData` is below 12 MiB.
+const INITIAL_BASE_BLOCK: usize = 4 << 20;
+
+#[cfg(target_os = "linux")]
+/// Upper bound on jemalloc's next `b0` block plus its 2 MiB alignment over-map (`base.c:258-289`).
+const fn next_base_reserve(last_block: usize) -> usize {
+    let quarter = last_block / 4;
+    let step = if quarter > HUGEPAGE_BYTES { quarter } else { HUGEPAGE_BYTES };
+    let with_align = last_block.saturating_add(step).saturating_add(HUGEPAGE_BYTES);
+    match with_align.checked_next_multiple_of(GRANT_BYTES) {
+        Some(rounded) => rounded,
+        None => usize::MAX,
+    }
+}
+
+#[cfg(target_os = "linux")]
+const fn initial_base_block(data: usize) -> usize {
+    if data < 12 << 20 { INITIAL_BASE_BLOCK } else { (data / 4).saturating_add(INITIAL_BASE_BLOCK) }
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "standalone largest observed unhooked jemalloc base block of the single-threaded process"
+)]
+static BASE_BLOCK: AtomicUsize = AtomicUsize::new(INITIAL_BASE_BLOCK);
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "standalone expected writable data bytes after accounted mappings"
+)]
+static TRACKED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
     reason = "standalone /proc/self/statm descriptor owned by the single-threaded process"
@@ -252,7 +306,7 @@ pub fn data_bytes() -> Option<usize> {
     if raw < 0_i32 {
         return None;
     }
-    // SAFETY: connect owns the descriptor until freeze on the same thread.
+    // SAFETY: open_statm owns the descriptor until freeze on the same thread.
     let fd = unsafe { BorrowedFd::borrow_raw(raw) };
     let mut buffer = [0_u8; STATM_BYTES];
     let read = rustix::io::retry_on_intr(|| rustix::io::pread(fd, &mut buffer, 0)).ok()?;
@@ -310,7 +364,12 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
     FLOOR_BYTES.store(floor, Ordering::Relaxed);
     // reason: the initial kernel limit is in force before the first grant.
     SOFT_BYTES.store(floor, Ordering::Relaxed);
-    connect(grants)
+    let current = open_statm()?;
+    // reason: single-threaded setup bounds the largest base block before enabling grants.
+    BASE_BLOCK.store(initial_base_block(current), Ordering::Relaxed);
+    // reason: publish the socket after setting the floor and tracking state.
+    GRANTS.store(grants.into_raw_fd(), Ordering::Relaxed);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -318,17 +377,23 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
 pub fn arm(grants: UnixStream) -> io::Result<()> {
     // reason: the zygote set the worker floor before fork.
     apply_limit(FLOOR_BYTES.load(Ordering::Relaxed))?;
-    connect(grants)
+    let _ = open_statm()?;
+    // reason: publish the socket after setting the floor and tracking state.
+    GRANTS.store(grants.into_raw_fd(), Ordering::Relaxed);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn connect(grants: UnixStream) -> io::Result<()> {
+fn open_statm() -> io::Result<usize> {
     let statm = fs::open(c"/proc/self/statm", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
     // reason: the zygote and its children each open their own statm.
     STATM.store(statm.into_raw_fd(), Ordering::Relaxed);
-    // reason: publish the socket after setting the floor.
-    GRANTS.store(grants.into_raw_fd(), Ordering::Relaxed);
-    Ok(())
+    let Some(current) = data_bytes() else {
+        return Err(Error::other("cannot read /proc/self/statm"));
+    };
+    // reason: single-threaded process records its starting data count before enabling grants.
+    TRACKED_BYTES.store(current, Ordering::Relaxed);
+    Ok(current)
 }
 
 #[cfg(target_os = "linux")]
@@ -350,7 +415,7 @@ pub fn freeze() -> io::Result<usize> {
         // reason: stop using both descriptors before forking.
         let fd = descriptor.swap(-1, Ordering::Relaxed);
         if fd >= 0_i32 {
-            // SAFETY: connect transferred ownership of the descriptor to this process.
+            // SAFETY: install, arm, or open_statm transferred ownership of the descriptor to this process.
             drop(unsafe { OwnedFd::from_raw_fd(fd) });
         }
     }
@@ -360,6 +425,8 @@ pub fn freeze() -> io::Result<usize> {
     };
     // reason: each child inherits the frozen image and its own query allowance.
     FLOOR_BYTES.store(floor, Ordering::Relaxed);
+    // reason: workers start from the frozen image count.
+    TRACKED_BYTES.store(image, Ordering::Relaxed);
     apply_limit(image)?;
     Ok(image)
 }
@@ -455,40 +522,62 @@ pub fn granted<T, E, F: FnOnce() -> Result<T, E>>(bytes: usize, attempt: F) -> R
 }
 
 #[cfg(target_os = "linux")]
-/// Ask for the kernel count plus the next mapping, or release unused headroom.
-pub fn settle(want: usize) -> bool {
+enum Settlement {
+    Inactive,
+    Refused,
+    Settled(usize),
+}
+
+#[cfg(target_os = "linux")]
+fn observe_base_rise(count: usize, expected: usize) {
+    let rise = count.saturating_sub(expected);
+    if rise >= HUGEPAGE_BYTES {
+        // reason: single-threaded process tracks the largest unhooked jemalloc base block.
+        let _ = BASE_BLOCK.fetch_max(rise, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn settle_inner(want: usize) -> Settlement {
     // reason: single-threaded process reads its own grant descriptor.
     let grants_fd = GRANTS.load(Ordering::Relaxed);
     if grants_fd < 0_i32 {
-        return true;
+        return Settlement::Inactive;
     }
     let Some(count) = data_bytes() else { exit_grant() };
-    let Some(sum) = count.checked_add(want) else { return false };
-    let Some(head) = head_bytes(count) else { return false };
-    // Keep half the scaled headroom after any mapping for unhooked allocator metadata.
-    let reserve = if want == 0 { 0 } else { head / 2 };
-    let Some(minimum) = sum.checked_add(reserve) else { return false };
-    // reason: single-threaded process reads its own floor limit.
-    let floor = FLOOR_BYTES.load(Ordering::Relaxed);
     // reason: single-threaded process reads its own current soft limit.
     let current = SOFT_BYTES.load(Ordering::Relaxed);
-    if current >= minimum && (want != 0 || current == floor) {
-        return true;
+    // Any jemalloc `base` mapping runs under `RLIMIT_DATA`, so `count > current` can only come
+    // from an external mapping (such as `MAP_FIXED` over `PROT_NONE`), never a `base` block.
+    if count <= current {
+        // reason: single-threaded process compares statm against accounted mappings.
+        observe_base_rise(count, TRACKED_BYTES.load(Ordering::Relaxed));
     }
-    let Some(min_rounded) = minimum.checked_next_multiple_of(GRANT_BYTES) else { return false };
+    let Some(sum) = count.checked_add(want) else { return Settlement::Refused };
+    let Some(head) = head_bytes(count) else { return Settlement::Refused };
+    let reserve = if want == 0 { 0 } else { reserve_bytes() };
+    let Some(minimum) = sum.checked_add(reserve) else { return Settlement::Refused };
+    // reason: single-threaded process reads its own floor limit.
+    let floor = FLOOR_BYTES.load(Ordering::Relaxed);
+    if current >= minimum && (want != 0 || current == floor) {
+        return Settlement::Settled(count);
+    }
+    let Some(min_rounded) = minimum.checked_next_multiple_of(GRANT_BYTES) else {
+        return Settlement::Refused;
+    };
     let Some(wanted) =
         sum.checked_next_multiple_of(GRANT_BYTES).and_then(|rounded| rounded.checked_add(head))
     else {
-        return false;
+        return Settlement::Refused;
     };
     let needed = min_rounded.max(floor);
     let target = wanted.max(floor);
-    // SAFETY: connect owns the socket until freeze on the same thread.
+    // SAFETY: install or arm owns the socket until freeze on the same thread.
     let socket = unsafe { BorrowedFd::borrow_raw(grants_fd) };
     if current < needed {
         let Some(granted) = exchange(socket, OP_UP, needed, target) else { exit_grant() };
         if granted == 0 {
-            return false;
+            return Settlement::Refused;
         }
         if apply_limit(granted).is_err() {
             exit_grant();
@@ -496,17 +585,43 @@ pub fn settle(want: usize) -> bool {
     } else if current > target && current >= sum.saturating_add(head.saturating_mul(2)) {
         // reason: a nested free cannot return the grant of a mapping still in progress.
         if IN_FLIGHT.load(Ordering::Relaxed) != 0 {
-            return true;
+            return Settlement::Settled(count);
         }
         if apply_limit(target).is_err() || exchange(socket, OP_DOWN, target, 0).is_none() {
             exit_grant();
         }
     }
-    true
+    Settlement::Settled(count)
 }
 
 #[cfg(target_os = "linux")]
-/// Arena-0 extent allocation hook settling before fresh mappings and passing `new_addr` through.
+fn update_tracked(count: usize, added: usize) {
+    // reason: single-threaded process checks whether an outer granted mapping is in progress.
+    let base = if IN_FLIGHT.load(Ordering::Relaxed) == 0 {
+        count
+    } else {
+        // reason: single-threaded process keeps outer in-flight mapping bytes accounted.
+        TRACKED_BYTES.load(Ordering::Relaxed).max(count)
+    };
+    // reason: single-threaded process publishes updated accounted bytes.
+    TRACKED_BYTES.store(base.saturating_add(added), Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+/// Ask for the kernel count plus the next mapping, or release unused headroom.
+pub fn settle(want: usize) -> bool {
+    match settle_inner(want) {
+        Settlement::Inactive => true,
+        Settlement::Refused => false,
+        Settlement::Settled(count) => {
+            update_tracked(count, want);
+            true
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Arena-0 extent allocation hook settling and accounting every mapping it forwards.
 ///
 /// # Safety
 ///
@@ -525,19 +640,26 @@ unsafe extern "C" fn extent_alloc(
     let default = DEFAULT_HOOKS.load(Ordering::Relaxed);
     // SAFETY: jemalloc's default extent_hooks_t lives for the process lifetime.
     let Some(alloc_fn) = (unsafe { (*default).alloc }) else { return ptr::null_mut() };
-    if new_addr.is_null() {
+    let extra = if new_addr.is_null() {
         // reason: single-threaded process reads its cached page size.
-        let page = PAGE_BYTES.load(Ordering::Relaxed);
-        let extra = alignment.saturating_sub(page);
-        let Some(want) = size.checked_add(extra) else { return ptr::null_mut() };
-        if !settle(want) {
-            return ptr::null_mut();
-        }
-    }
+        alignment.saturating_sub(PAGE_BYTES.load(Ordering::Relaxed))
+    } else {
+        0
+    };
+    let Some(want) = size.checked_add(extra) else { return ptr::null_mut() };
+    let settled = match settle_inner(want) {
+        Settlement::Refused => return ptr::null_mut(),
+        Settlement::Inactive => None,
+        Settlement::Settled(count) => Some(count),
+    };
     // SAFETY: forwards jemalloc's arena-0 extent allocation request to its default hook.
     let mapped = unsafe { alloc_fn(default, new_addr, size, alignment, zero, commit, arena_ind) };
-    if new_addr.is_null() && mapped.is_null() {
-        let _ = settle(0);
+    if let Some(count) = settled {
+        let added = if mapped.is_null() { 0 } else { size };
+        update_tracked(count, added);
+        if mapped.is_null() {
+            let _ = settle(0);
+        }
     }
     mapped
 }
@@ -565,6 +687,12 @@ unsafe extern "C" fn extent_dalloc(
     if opted_out {
         return true;
     }
-    let _ = settle(0);
+    // reason: single-threaded process subtracts the unmapped extent before observing base rises.
+    let previous = TRACKED_BYTES.load(Ordering::Relaxed);
+    // reason: single-threaded process records the unmapped extent size.
+    TRACKED_BYTES.store(previous.saturating_sub(size), Ordering::Relaxed);
+    if let Settlement::Settled(count) = settle_inner(0) {
+        update_tracked(count, 0);
+    }
     false
 }
