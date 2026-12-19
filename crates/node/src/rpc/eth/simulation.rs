@@ -109,7 +109,7 @@ impl Simulation {
                 .await
         })?;
         let names: Vec<_> = module.method_names().collect();
-        Ok(crate::rpc::answer::self_admitted(module.remove_context(), &names))
+        Ok(crate::rpc::answer::pool_exempt(module.remove_context(), &names))
     }
 
     pub(crate) async fn permits(&self, ext: &Extensions) -> Result<Permits, RpcError> {
@@ -164,21 +164,30 @@ impl Simulation {
             (None, None)
         };
         // Bound: re-elect only after a full-output pause.
-        let (prefix, weight) = loop {
+        let (prefix, runtime, weight) = loop {
             let prefix = match &key {
                 Some(key) => self.calls.memo.pending_prefix(key).await,
                 None => None,
             };
-            let Some(connection) = connection else { break (prefix, self.try_weight()?) };
+            let Some(connection) = connection else {
+                let runtime = self.try_runtime()?;
+                break (prefix, runtime, self.try_weight()?);
+            };
+            let Some(runtime) = connection.take_unpaused(self.calls.memo.runtime_slots()).await
+            else {
+                drop(prefix);
+                connection.ready().await;
+                continue;
+            };
             if let Some(weight) = connection.take_pool().await {
-                break (prefix, weight);
+                break (prefix, runtime, weight);
             }
-            drop(prefix);
+            drop((runtime, prefix));
             connection.ready().await;
         };
         let calls = self.calls.clone();
         tokio::task::spawn_blocking(move || {
-            let _permits_guard = (slot, weight);
+            let _permits_guard = (slot, runtime, weight);
             let mut state = Execution::try_new(&calls, captured)?;
             if let Some((ready, timestamp, shield)) = ready {
                 prepare_pending(&mut state, &calls, prefix, &ready, timestamp, shield)?;
@@ -187,6 +196,13 @@ impl Simulation {
         })
         .await
         .map_err(|cause| RpcError::Call(crate::rpc::memo::Failure::Join(Arc::new(cause))))?
+    }
+
+    fn try_runtime(&self) -> Result<tokio::sync::OwnedSemaphorePermit, RpcError> {
+        let Ok(permit) = Arc::clone(self.calls.memo.runtime_slots()).try_acquire_owned() else {
+            return Err(RpcError::Call(crate::rpc::memo::Failure::Busy));
+        };
+        Ok(permit)
     }
 
     fn try_weight(&self) -> Result<tokio::sync::OwnedSemaphorePermit, RpcError> {

@@ -24,6 +24,8 @@ pub(crate) fn module(partial: &Service, store: &Arc<Store>) -> RpcModule<()> {
         Arc::clone(store),
         partial.parts.keystore_container.keystore(),
         partial.parts.consensus.state(),
+        Arc::new(tokio::sync::Semaphore::new(2)),
+        Arc::new(tokio::sync::Semaphore::new(7)),
     );
     let _ = module.extensions_mut().insert(sc_rpc_api::DenyUnsafe::No);
     module

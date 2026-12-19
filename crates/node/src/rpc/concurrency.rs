@@ -4,7 +4,7 @@ use std::sync::Arc;
 use jsonrpsee::Extensions;
 use jsonrpsee::core::server::MethodCallback;
 use parking_lot::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use crate::rpc::RpcError;
@@ -17,22 +17,11 @@ pub(crate) async fn owned_permit(semaphore: &Arc<Semaphore>) -> OwnedSemaphorePe
 }
 pub(crate) type Permits = Arc<(Option<OwnedSemaphorePermit>, OwnedSemaphorePermit)>;
 
-/// Whether dispatch or the method acquires serving permits.
+/// Whether dispatch acquires a serving-pool permit for the call.
 #[derive(Clone, Copy)]
 pub(crate) enum Admission {
     Pool,
-    Method,
-}
-
-/// How a call answered where it arrived is admitted.
-#[derive(Debug)]
-pub(crate) enum Immediate<'pool> {
-    /// Admission waits.
-    Deferred,
-    /// The call is admitted without permits.
     Exempt,
-    /// The call holds this pool weight while it runs.
-    Weight(SemaphorePermit<'pool>),
 }
 
 /// The connection's running and waiting calls occupy its supplied slots, the SDK's
@@ -88,33 +77,47 @@ impl Connection {
         Some(Arc::new((Some(call), work)))
     }
 
-    /// The pool weight a batch's point read holds while it answers in place. It is taken at
-    /// once where the pool has room: a waiting acquisition spends the task's cooperative budget,
-    /// once per element of the batch.
-    pub(crate) async fn weight(&self) -> OwnedSemaphorePermit {
-        // Bound: retry after each full-output pause until pool weight is acquired.
+    /// Acquires a connection slot, an off-chain runtime slot, and serving-pool weight in order,
+    /// returning `None` on full output so waiting for a runtime slot never holds a pool permit.
+    pub(crate) async fn acquire_runtime_unpaused(
+        &self,
+        runtime: &Arc<Semaphore>,
+    ) -> Option<(OwnedSemaphorePermit, Permits)> {
+        if self.live_pause().is_some_and(|paused| *paused.borrow()) {
+            return None;
+        }
+        let call = self.slot().await;
+        let runtime = self.take_unpaused(runtime).await?;
+        let work = self.take_pool().await?;
+        Some((runtime, Arc::new((Some(call), work))))
+    }
+
+    /// Like `acquire_runtime_unpaused`, retrying after each full-output pause until all permits
+    /// are acquired.
+    pub(crate) async fn acquire_runtime(
+        &self,
+        runtime: &Arc<Semaphore>,
+    ) -> (OwnedSemaphorePermit, Permits) {
+        // Bound: retry after each full-output pause until slot, runtime, and pool permits are acquired.
         loop {
-            if let Some(work) = self.take_pool().await {
-                return work;
+            if let Some(permits) = self.acquire_runtime_unpaused(runtime).await {
+                return permits;
             }
             self.ready().await;
         }
     }
 
-    /// The permits a call of `callback` holds while it runs. Methods that admit their own
-    /// work and unsubscriptions take none here. Queueing an unsubscription behind the work it
-    /// cancels would prevent release.
-    /// A waiting callback holds a connection slot, except a subscription waiting on the root. A
-    /// `Sync` callback answered immediately holds pool weight only (`admit_now`), as a batch's
-    /// point read does (`weight`); a single point read answered in place uses neither
-    /// (`Calls::point`).
+    /// The permits a call of `callback` holds while it runs. Pool-exempt methods, `Sync`
+    /// callbacks and unsubscriptions take none here: `Sync` callbacks run on the bounded serving
+    /// threads without touching the serving pool FIFO, and queueing an unsubscription behind the
+    /// work it cancels would prevent release.
     pub(crate) async fn admit(
         &self,
         callback: &MethodCallback,
         admission: Admission,
     ) -> Option<Permits> {
-        if matches!(admission, Admission::Method)
-            || matches!(callback, MethodCallback::Unsubscription(_))
+        if matches!(admission, Admission::Exempt)
+            || matches!(callback, MethodCallback::Sync(_) | MethodCallback::Unsubscription(_))
         {
             self.ready().await;
             return None;
@@ -122,43 +125,31 @@ impl Connection {
         Some(self.acquire().await)
     }
 
-    /// `admit` without waiting, for a call answered where it arrived: the pool weight it holds
-    /// while it runs, borrowed from the pool; `None` where admission waits.
-    pub(crate) fn admit_now(
-        &self,
-        callback: &MethodCallback,
-        admission: Admission,
-    ) -> Immediate<'_> {
-        if matches!(admission, Admission::Method)
-            || matches!(callback, MethodCallback::Unsubscription(_))
-        {
-            return Immediate::Exempt;
-        }
-        if !matches!(callback, MethodCallback::Sync(_)) {
-            return Immediate::Deferred;
-        }
-        match self.pool.try_acquire() {
-            Ok(work) => Immediate::Weight(work),
-            Err(_) => Immediate::Deferred,
-        }
-    }
-
     /// Acquires pool weight unless output is (or becomes) full, dropping out of the FIFO queue
     /// immediately on full output; a gone sender is treated as never full.
     pub(crate) async fn take_pool(&self) -> Option<OwnedSemaphorePermit> {
+        self.take_unpaused(&self.pool).await
+    }
+
+    /// Acquires one permit from `semaphore` unless output is (or becomes) full, dropping out of
+    /// the FIFO queue immediately on full output; a gone sender is treated as never full.
+    pub(crate) async fn take_unpaused(
+        &self,
+        semaphore: &Arc<Semaphore>,
+    ) -> Option<OwnedSemaphorePermit> {
         if self.live_pause().is_some_and(|paused| *paused.borrow()) {
             return None;
         }
-        if let Ok(work) = Arc::clone(&self.pool).try_acquire_owned() {
-            return Some(work);
+        if let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() {
+            return Some(permit);
         }
-        let work = owned_permit(&self.pool);
-        let Some(paused) = self.live_pause() else { return Some(work.await) };
+        let waiting = owned_permit(semaphore);
+        let Some(paused) = self.live_pause() else { return Some(waiting.await) };
         let mut paused = paused.clone();
         tokio::select! {
             biased;
             Ok(_) = paused.wait_for(|full| *full) => None,
-            permit = work => Some(permit),
+            permit = waiting => Some(permit),
         }
     }
 
@@ -214,6 +205,23 @@ impl Subscription {
     }
 }
 
+/// Admits a pool-exempt async handler that executes the runtime: acquires an off-chain runtime
+/// slot before a serving-pool permit so waiting for an executor instance never holds pool weight.
+pub(crate) async fn admit_runtime(
+    extensions: &Extensions,
+    pool: &Arc<Semaphore>,
+    runtime: &Arc<Semaphore>,
+) -> (OwnedSemaphorePermit, Permits) {
+    match extensions.get::<Connection>() {
+        Some(connection) => connection.acquire_runtime(runtime).await,
+        None => {
+            let runtime = owned_permit(runtime).await;
+            let work = owned_permit(pool).await;
+            (runtime, Arc::new((None, work)))
+        }
+    }
+}
+
 /// Admits the synchronous reads a subscription performs between waiting for events and
 /// executing a separately admitted runtime call.
 pub(crate) async fn subscription_read<T, F: FnOnce() -> Result<T, RpcError>>(
@@ -233,7 +241,7 @@ mod tests {
     use jsonrpsee::core::server::Methods;
     use tokio::sync::Semaphore;
 
-    use crate::rpc::concurrency::{self, Admission, Connection, Immediate};
+    use crate::rpc::concurrency::{self, Admission, Connection};
 
     const CAPACITY: usize = 3;
 
@@ -303,33 +311,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn waiting_sync_calls_use_the_connection_slots() {
+    async fn sync_calls_never_queue_behind_the_serving_pool() {
         let methods = methods();
         let read = methods.method("read").unwrap();
         let pool = Arc::new(Semaphore::new(1));
         let held = Arc::clone(&pool).acquire_owned().await.unwrap();
         let connection = Connection::new(Arc::clone(&pool), 1);
-        let mut waiting = Box::pin(connection.admit(read, Admission::Pool));
-        assert!(futures::poll!(waiting.as_mut()).is_pending());
-        assert_eq!(connection.calls.available_permits(), 0);
-        let mut excess = Box::pin(connection.admit(read, Admission::Pool));
+        let slot = connection.slot().await;
         assert!(
-            futures::poll!(excess.as_mut()).is_pending(),
-            "a waiting Sync call holds a connection slot"
+            shukuzo_test_utils::wait::completed(
+                "a Sync call is admitted while the pool and connection slots are full",
+                connection.admit(read, Admission::Pool),
+            )
+            .await
+            .is_none()
         );
-        drop(excess);
-        assert_eq!(connection.calls.available_permits(), 0);
-        tokio::time::advance(2 * concurrency::TARGET).await;
-        assert!(futures::poll!(waiting.as_mut()).is_pending());
-        drop(waiting);
-        assert_eq!(connection.calls.available_permits(), 1);
-        drop(held);
-        drop(
-            tokio::time::timeout(3 * concurrency::TARGET, connection.admit(read, Admission::Pool))
-                .await
-                .unwrap()
-                .unwrap(),
-        );
+        drop((slot, held));
         assert_eq!(connection.calls.available_permits(), 1);
         assert_eq!(pool.available_permits(), 1);
     }
@@ -444,13 +441,9 @@ mod tests {
         );
         drop(excess);
         assert_eq!(pool.available_permits(), 2);
-        let Immediate::Weight(sync) = connection.admit_now(read, Admission::Pool) else {
-            panic!("an inline Sync call holds pool weight")
-        };
-        assert_eq!(sync.num_permits(), 1, "pool weight only");
-        assert_eq!(pool.available_permits(), 1);
-        assert!(matches!(connection.admit_now(unsub, Admission::Pool), Immediate::Exempt));
-        assert!(matches!(connection.admit_now(work, Admission::Pool), Immediate::Deferred));
+        assert!(connection.admit(read, Admission::Pool).await.is_none());
+        assert_eq!(pool.available_permits(), 2);
+        assert!(connection.admit(unsub, Admission::Pool).await.is_none());
         drop(one);
         let three = shukuzo_test_utils::wait::completed(
             "the third RPC call is admitted",
@@ -458,7 +451,7 @@ mod tests {
         )
         .await
         .unwrap();
-        drop((two, three, sync));
+        drop((two, three));
         assert_eq!(pool.available_permits(), 4);
     }
 
@@ -470,12 +463,12 @@ mod tests {
         let mut module = module();
         let mut replacement = RpcModule::new(());
         let _ = replacement.register_async_method("work", async |_, _, _| "memo").unwrap();
-        crate::rpc::replace(&mut module, crate::rpc::answer::self_admitted(replacement, &["work"]))
+        crate::rpc::replace(&mut module, crate::rpc::answer::pool_exempt(replacement, &["work"]))
             .unwrap();
-        let self_admitted =
-            module.extensions_mut().remove::<crate::rpc::answer::SelfAdmitted>().unwrap().0;
+        let pool_exempt =
+            module.extensions_mut().remove::<crate::rpc::answer::PoolExempt>().unwrap().0;
         let admission =
-            |name| if self_admitted.contains(name) { Admission::Method } else { Admission::Pool };
+            |name| if pool_exempt.contains(name) { Admission::Exempt } else { Admission::Pool };
         let methods = Methods::from(module);
         let (work, again, read) = (
             methods.method("work").unwrap(),
@@ -512,8 +505,14 @@ mod tests {
             .await
             .is_none()
         );
-        assert!(matches!(connection.admit_now(again, admission("again")), Immediate::Exempt));
-        assert!(matches!(connection.admit_now(read, admission("read")), Immediate::Deferred));
+        assert!(
+            shukuzo_test_utils::wait::completed(
+                "a Sync call is admitted while the pool is held",
+                connection.admit(read, admission("read")),
+            )
+            .await
+            .is_none()
+        );
         drop((held, calls));
     }
 
@@ -615,5 +614,35 @@ mod tests {
             shukuzo_test_utils::wait::completed("closed pause watch acquires", waiting).await;
         drop(permits);
         assert_eq!(pool.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn runtime_slot_waiters_never_hold_serving_pool_permits() {
+        let pool = Arc::new(Semaphore::new(4));
+        let runtime = Arc::new(Semaphore::new(2));
+        let connection = Connection::new(Arc::clone(&pool), 8);
+        let first = connection.acquire_runtime(&runtime).await;
+        let second = connection.acquire_runtime(&runtime).await;
+        assert_eq!(runtime.available_permits(), 0);
+        assert_eq!(pool.available_permits(), 2);
+
+        let mut third = Box::pin(connection.acquire_runtime(&runtime));
+        let mut fourth = Box::pin(connection.acquire_runtime(&runtime));
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        assert!(futures::poll!(fourth.as_mut()).is_pending());
+        // Waiting runtime calls must not consume the remaining serving-pool permits.
+        assert_eq!(pool.available_permits(), 2);
+        let other_connection = Connection::new(Arc::clone(&pool), 2);
+        let non_runtime_one = other_connection.acquire().await;
+        let non_runtime_two = other_connection.acquire().await;
+        assert_eq!(pool.available_permits(), 0);
+
+        drop((non_runtime_one, non_runtime_two, first, second));
+        let third = shukuzo_test_utils::wait::completed("third runtime call admitted", third).await;
+        let fourth =
+            shukuzo_test_utils::wait::completed("fourth runtime call admitted", fourth).await;
+        drop((third, fourth));
+        assert_eq!(runtime.available_permits(), 2);
+        assert_eq!(pool.available_permits(), 4);
     }
 }

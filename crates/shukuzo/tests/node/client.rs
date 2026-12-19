@@ -1778,7 +1778,7 @@ fn runtime_calls_share_the_head_cache_across_upgrades() {
         let (mut config, command) =
             node::configuration(&document, directory.path(), &["--sync=full"], 32);
         assert_eq!(config.executor.runtime_cache_size, 16);
-        assert_eq!(config.executor.max_runtime_instances, 64);
+        assert_eq!(config.executor.max_runtime_instances, 8);
         config.executor.runtime_cache_size = 2;
         let (store, storage) = node::store(&config, &command, &document).unwrap();
         let mut service =

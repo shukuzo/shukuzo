@@ -118,7 +118,6 @@ pub const DECIDED: &[Decided] = &[
     accepted("pool-type", Takes::Value),
     accepted("rpc-disable-batch-requests", Takes::Flag),
     accepted("rpc-max-batch-request-len", Takes::Value),
-    accepted("rpc-max-connections", Takes::Value),
     accepted("rpc-max-request-size", Takes::Value),
     accepted("rpc-max-response-size", Takes::Value),
     accepted("rpc-max-subscriptions-per-connection", Takes::Value),
@@ -184,6 +183,8 @@ Options:
       --rpc-external              Serve JSON-RPC and Flight SQL on every interface, not localhost
                                   alone; put a proxy in front
       --rpc-methods <METHOD SET>  JSON-RPC methods to expose: auto, safe or unsafe [default: auto]
+      --rpc-max-connections <COUNT>
+                                  Maximum JSON-RPC connections per listener [default: 100]
       --enable-warp-sync-checkpoint-rpc
                                   Export GRANDPA recovery checkpoints over JSON-RPC
       --rpc-cors <ORIGINS>        Allowed browser origins, comma-separated, or all [default:
@@ -765,6 +766,7 @@ struct Root {
     blocks: Option<pruning::Mode>,
     rpc_external: Option<()>,
     rpc_methods: Option<RpcMethods>,
+    rpc_max_connections: Option<NonZeroU32>,
     warp_sync_checkpoint_rpc: Option<()>,
     cors: Option<Cors>,
     rate_limit: Option<NonZeroU32>,
@@ -912,6 +914,11 @@ impl Root {
                     Cors::Listed(value.split(',').map(String::from).collect())
                 };
                 reader.once(&mut self.cors, &option, cors)?;
+            }
+            "rpc-max-connections" => {
+                let value = reader.value(&option, inline)?;
+                let limit = reader.parsed(&option, value, "a positive number")?;
+                reader.once(&mut self.rpc_max_connections, &option, limit)?;
             }
             "rpc-rate-limit" => {
                 let value = reader.value(&option, inline)?;
@@ -1068,10 +1075,7 @@ impl Root {
     fn run(self, reader: &Reader<'_>) -> Result<Run, UsageError> {
         let (ports, private_ip) = (self.ports(reader)?, self.private_ip(reader)?);
         let dev = self.dev.is_some();
-        let dev_key = match self.key {
-            None if dev => Some("Alice"),
-            key => key,
-        };
+        let dev_key = if dev && self.key.is_none() { Some("Alice") } else { self.key };
         let base = match (self.base, self.tmp) {
             (Some(_), Some(())) => {
                 return Err(
@@ -1083,38 +1087,36 @@ impl Root {
             (None, None) if dev => Directory::Temporary,
             (None, None) => Directory::Default,
         };
-        let node_key = node_key(self.node_key_file, self.node_key, reader)?;
-        let password = password(self.password, self.password_filename, reader)?;
+        let (node_key, password) = (
+            node_key(self.node_key_file, self.node_key, reader)?,
+            password(self.password, self.password_filename, reader)?,
+        );
+        let rpc_max_connections = self
+            .rpc_max_connections
+            .map(NonZeroU32::get)
+            .unwrap_or(Run::DEFAULT.rpc_max_connections);
         Ok(Run {
             chain: self.chain.unwrap_or(if dev { Chain::Dev } else { Chain::Finney }),
             base,
             pruning: pruning::Retention { states: self.states, blocks: self.blocks },
             rpc: exposed(self.rpc_external),
             rpc_methods: self.rpc_methods.unwrap_or(Run::DEFAULT.rpc_methods),
+            rpc_max_connections,
             warp_sync_checkpoint_rpc: self.warp_sync_checkpoint_rpc,
-            cors: match self.cors {
-                None if dev => Some(Cors::All),
-                cors => cors,
-            },
+            cors: if dev && self.cors.is_none() { Some(Cors::All) } else { self.cors },
             rate_limit: RateLimit {
                 calls_per_minute: self.rate_limit,
                 whitelisted_ips: self.rate_limit_whitelisted_ips,
                 trust_proxy_headers: self.rate_limit_trust_proxy_headers.is_some(),
             },
             prometheus: exposed(self.prometheus_external),
-            metrics: match self.no_prometheus {
-                Some(()) => Metrics::Off,
-                None => Metrics::Served,
-            },
+            metrics: if self.no_prometheus.is_some() { Metrics::Off } else { Metrics::Served },
             ports,
             listen: self.listen,
             public: self.public,
             bootnodes: self.bootnodes,
             reserved: self.reserved,
-            peers: match self.reserved_only {
-                Some(()) => Peers::Reserved,
-                None => Peers::Any,
-            },
+            peers: if self.reserved_only.is_some() { Peers::Reserved } else { Peers::Any },
             node_key,
             keystore: Keystore { path: self.keystore_path, password },
             sync: self.sync,

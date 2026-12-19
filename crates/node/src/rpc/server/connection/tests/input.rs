@@ -159,11 +159,12 @@ async fn point_refusals_borrow_escaped_request_ids() {
     escaped.extend_from_slice(br#"\u0061","method":"point","params":[]}"#);
     let mut allocations = Vec::new();
     for body in [&plain, &escaped] {
-        let mut output = Vec::with_capacity(TEST_ID_BYTES + 1024);
         let before = shukuzo_test_utils::allocations::thread().unwrap();
-        assert!(matches!(calls.inline(Shape::Single, body, None, &mut output), Inline::Written(0)));
+        let Inline::Answered(Some(answer)) = calls.inline(Shape::Single, body, None) else {
+            panic!("the point refusal answers inline");
+        };
         let used = shukuzo_test_utils::allocations::thread().unwrap().since(before);
-        assert_eq!(output, expected);
+        assert_eq!(answer.into_bytes().as_ref(), expected.as_slice());
         allocations.push(used);
     }
     // Escaping adds exactly one decoded field allocation. Refusal serialization borrows it,

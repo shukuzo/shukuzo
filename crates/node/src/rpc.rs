@@ -37,6 +37,7 @@ use parity_scale_codec::Encode as _;
 use sc_client_api::{AuxStore as _, ExecutorProvider as _, HeaderBackend as _};
 use sc_network::multiaddr::Protocol;
 use sc_rpc::utils::Subscription;
+use sc_rpc_api::author::AuthorApiServer as _;
 use sc_rpc_api::state::Error;
 use sc_rpc_api::{DenyUnsafe, chain};
 use sc_rpc_spec_v2::archive;
@@ -54,11 +55,13 @@ use sp_api::{ApiExt as _, ProvideRuntimeApi as _};
 use sp_blockchain::{CachedHeaderMetadata, HeaderMetadata as _};
 use sp_consensus_grandpa::{GrandpaApi as _, PqGrandpaConsensusApi};
 use sp_core::H256;
+use sp_core::crypto::AccountId32;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_core::traits::{CallContext, RuntimeCode, SpawnNamed, WrappedRuntimeCode};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs, OverlayedChanges, StateMachine};
 use sp_storage::ChildInfo;
+use substrate_frame_rpc_system::SystemApiServer as _;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::service::consensus::ConsensusMode;
@@ -405,7 +408,14 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         .prometheus_registry()
         .map(sc_rpc_spec_v2::transaction::TransactionMetrics::new)
         .transpose()?;
-    let memo = Arc::new(memo::Memo::new(memo::CALL_MEMO_BYTES, Arc::clone(&serving), hasher));
+    let runtime_slots =
+        Arc::new(tokio::sync::Semaphore::new(backend.chain().executor().offchain_limit()));
+    let memo = Arc::new(memo::Memo::new(
+        memo::CALL_MEMO_BYTES,
+        Arc::clone(&serving),
+        Arc::clone(&runtime_slots),
+        hasher,
+    ));
     if let Some(registry) = config.prometheus_registry() {
         memo::occupancy(registry, &memo)?;
     }
@@ -418,6 +428,8 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         Arc::clone(&backend),
         Arc::clone(&keystore),
         consensus.clone(),
+        Arc::clone(&serving),
+        Arc::clone(&runtime_slots),
     );
     let mut module = replaced(
         sc_service::gen_rpc_module(
@@ -443,6 +455,38 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     module
         .merge(crate::informant::rpc::module(status.clone()).map_err(application)?)
         .map_err(application)?;
+    replace(
+        &mut module,
+        blocking_runtime_methods(
+            Arc::clone(&client),
+            Arc::clone(&transaction_pool),
+            Arc::<dyn sp_keystore::Keystore>::clone(&keystore),
+            Arc::new(task_manager.spawn_handle()),
+            Arc::clone(&serving),
+            Arc::clone(&runtime_slots),
+        )
+        .map_err(application)?,
+    )
+    .map_err(application)?;
+    // reason: these async status/control methods query the network actor or status watch without
+    // touching the store, proof generator or runtime executor, so they never queue behind heavy
+    // calls in the node-wide serving pool.
+    module = answer::pool_exempt(
+        module,
+        &[
+            "shukuzo_status",
+            "system_health",
+            "system_localPeerId",
+            "system_localListenAddresses",
+            "system_peers",
+            "system_unstable_networkState",
+            "system_addReservedPeer",
+            "system_removeReservedPeer",
+            "system_reservedPeers",
+            "system_nodeRoles",
+            "system_syncState",
+        ],
+    );
     let calls = RuntimeCalls {
         client: Arc::clone(&client),
         memo: Arc::clone(&memo),
@@ -533,7 +577,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     )
     .map_err(sc_service::Error::Application)?;
     let listen_addresses = server.listen_addrs().iter().map(listen_address).collect();
-    let _ = in_memory.extensions_mut().remove::<answer::SelfAdmitted>();
+    let _ = in_memory.extensions_mut().remove::<answer::PoolExempt>();
     let _ = in_memory.extensions_mut().insert(internal_filters);
     let _ = in_memory.extensions_mut().insert(DenyUnsafe::No);
     let handlers = RpcHandlers::new(Arc::new(in_memory), listen_addresses);
@@ -597,15 +641,15 @@ fn replaced(
         query_storage_module(QueryStorage { client: Arc::clone(client), store: Arc::clone(store) })
             .map_err(application)?,
         kept_block_module(bodies.clone()).map_err(application)?,
-        answer::self_admitted(
+        answer::pool_exempt(
             state_metadata_module(calls.clone()).map_err(application)?,
             &["state_call"],
         ),
-        answer::self_admitted(
+        answer::pool_exempt(
             payment::register(calls.clone()).map_err(application)?,
             &["payment_queryInfo", "payment_queryFeeDetails"],
         ),
-        answer::self_admitted(
+        answer::pool_exempt(
             subtensor::register(calls.clone()).map_err(application)?,
             &subtensor::names().collect::<Vec<_>>(),
         ),
@@ -618,10 +662,7 @@ fn replaced(
     }
     let archive_replacements = [
         archive_body_module(bodies).map_err(application)?,
-        answer::self_admitted(
-            archive_call_module(calls).map_err(application)?,
-            &["archive_v1_call"],
-        ),
+        answer::pool_exempt(archive_call_module(calls).map_err(application)?, &["archive_v1_call"]),
         storage_diff_module(StorageDiff { client: Arc::clone(client), executor })
             .map_err(application)?,
     ];
@@ -640,9 +681,9 @@ pub(crate) fn replace(
     mut replacement: RpcModule<()>,
 ) -> Result<(), RegisterMethodError> {
     let names: Vec<_> = replacement.method_names().collect();
-    let mut self_admitted = match replacement.extensions_mut().remove::<answer::SelfAdmitted>() {
-        Some(self_admitted) => self_admitted,
-        None => answer::SelfAdmitted::default(),
+    let mut pool_exempt = match replacement.extensions_mut().remove::<answer::PoolExempt>() {
+        Some(pool_exempt) => pool_exempt,
+        None => answer::PoolExempt::default(),
     };
     for name in names {
         let Some(replaced) = module.method(name).map(handler) else { continue };
@@ -652,25 +693,180 @@ pub(crate) fn replace(
             .collect();
         for alias in aliases {
             let _ = module.remove_method(alias);
-            if let Some(kept) = module.extensions_mut().get_mut::<answer::SelfAdmitted>() {
+            if let Some(kept) = module.extensions_mut().get_mut::<answer::PoolExempt>() {
                 let _ = kept.0.remove(alias);
             }
             if replacement.method(alias).is_some() {
                 continue;
             }
             replacement.register_alias(alias, name)?;
-            if self_admitted.0.contains(name) {
-                let _ = self_admitted.0.insert(alias);
+            if pool_exempt.0.contains(name) {
+                let _ = pool_exempt.0.insert(alias);
             }
         }
     }
     module.merge(replacement)?;
-    module
-        .extensions_mut()
-        .get_or_insert_default::<answer::SelfAdmitted>()
-        .0
-        .extend(self_admitted.0);
+    module.extensions_mut().get_or_insert_default::<answer::PoolExempt>().0.extend(pool_exempt.0);
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct AccountParams {
+    account: AccountId32,
+}
+
+#[derive(Deserialize)]
+struct DryRunParams {
+    extrinsic: sp_core::Bytes,
+    at: Option<H256>,
+}
+
+#[derive(Deserialize)]
+struct SessionKeysParams {
+    session_keys: sp_core::Bytes,
+}
+
+#[derive(Deserialize)]
+struct RemoveExtrinsicParams {
+    bytes_or_hash: Vec<sc_rpc_api::author::hash::ExtrinsicOrHash<H256>>,
+}
+
+struct BlockingRuntime {
+    system: substrate_frame_rpc_system::System<TransactionPool, Client, Block>,
+    author: sc_rpc::author::Author<TransactionPool, Client>,
+    serving: Arc<tokio::sync::Semaphore>,
+    runtime: Arc<tokio::sync::Semaphore>,
+}
+
+impl BlockingRuntime {
+    async fn run<T: Send + 'static, F: FnOnce(&Self) -> Result<T, RpcError> + Send + 'static>(
+        self: &Arc<Self>,
+        ext: &Extensions,
+        work: F,
+    ) -> Result<T, RpcError> {
+        let permits = concurrency::admit_runtime(ext, &self.serving, &self.runtime).await;
+        let context = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permits_guard = permits;
+            work(&context)
+        })
+        .await
+        .map_err(RpcError::Task)?
+    }
+
+    fn register_system(module: &mut RpcModule<Self>) -> Result<(), RegisterMethodError> {
+        let _ = module.register_async_method(
+            "system_accountNextIndex",
+            async |params, context, ext| {
+                let AccountParams { account } = parameters(&params, |sequence| {
+                    Ok(AccountParams { account: sequence.next().map_err(Box::new)? })
+                })
+                .map_err(RpcError::Refuse)?;
+                context
+                    .run(&ext, move |runtime| {
+                        // reason: `System::nonce` has no `.await` points; it executes `account_nonce` inline.
+                        futures::executor::block_on(runtime.system.nonce(account))
+                            .map_err(|error| RpcError::Refuse(Box::new(error)))
+                    })
+                    .await
+            },
+        )?;
+        module.register_alias("account_nextIndex", "system_accountNextIndex")?;
+        let _ = module.register_async_method("system_dryRun", async |params, context, ext| {
+            let DryRunParams { extrinsic, at } = parameters(&params, |sequence| {
+                Ok(DryRunParams {
+                    extrinsic: sequence.next().map_err(Box::new)?,
+                    at: sequence.optional_next().map_err(Box::new)?,
+                })
+            })
+            .map_err(RpcError::Refuse)?;
+            let ext_for_work = ext.clone();
+            context
+                .run(&ext, move |runtime| {
+                    // reason: `System::dry_run` has no `.await` points; it executes `apply_extrinsic` inline.
+                    futures::executor::block_on(runtime.system.dry_run(
+                        &ext_for_work,
+                        extrinsic,
+                        at,
+                    ))
+                    .map_err(|error| RpcError::Refuse(Box::new(error)))
+                })
+                .await
+        })?;
+        module.register_alias("system_dryRunAt", "system_dryRun")?;
+        Ok(())
+    }
+
+    fn register_author(module: &mut RpcModule<Self>) -> Result<(), RegisterMethodError> {
+        let _ = module.register_async_method("author_rotateKeys", async |_, context, ext| {
+            let ext_for_work = ext.clone();
+            context
+                .run(&ext, move |runtime| {
+                    runtime
+                        .author
+                        .rotate_keys(&ext_for_work)
+                        .map_err(|error| RpcError::Refuse(Box::new(ErrorObjectOwned::from(error))))
+                })
+                .await
+        })?;
+        let _ = module.register_async_method(
+            "author_hasSessionKeys",
+            async |params, context, ext| {
+                let SessionKeysParams { session_keys } = parameters(&params, |sequence| {
+                    Ok(SessionKeysParams { session_keys: sequence.next().map_err(Box::new)? })
+                })
+                .map_err(RpcError::Refuse)?;
+                let ext_for_work = ext.clone();
+                context
+                    .run(&ext, move |runtime| {
+                        runtime.author.has_session_keys(&ext_for_work, session_keys).map_err(
+                            |error| RpcError::Refuse(Box::new(ErrorObjectOwned::from(error))),
+                        )
+                    })
+                    .await
+            },
+        )?;
+        let _ =
+            module.register_blocking_method("author_removeExtrinsic", |params, context, ext| {
+                let RemoveExtrinsicParams { bytes_or_hash } = parameters(&params, |sequence| {
+                    Ok(RemoveExtrinsicParams { bytes_or_hash: sequence.next().map_err(Box::new)? })
+                })
+                .map_err(RpcError::Refuse)?;
+                context
+                    .author
+                    .remove_extrinsic(&ext, bytes_or_hash)
+                    .map_err(|error| RpcError::Refuse(Box::new(ErrorObjectOwned::from(error))))
+            })?;
+        Ok(())
+    }
+}
+
+/// SDK methods that call the runtime or block on the transaction pool worker directly on the
+/// caller's thread (`system_accountNextIndex`, `system_dryRun`, `author_rotateKeys`,
+/// `author_hasSessionKeys`, `author_removeExtrinsic`): the four runtime-calling methods are
+/// pool-exempt async methods that acquire an off-chain runtime slot before a serving-pool permit
+/// and run on a blocking thread, while `author_removeExtrinsic` uses normal pool admission on a
+/// blocking thread.
+fn blocking_runtime_methods(
+    client: Arc<Client>,
+    pool: Arc<TransactionPool>,
+    keystore: sp_keystore::KeystorePtr,
+    spawner: sc_rpc::SubscriptionTaskExecutor,
+    serving: Arc<tokio::sync::Semaphore>,
+    runtime: Arc<tokio::sync::Semaphore>,
+) -> Result<RpcModule<()>, RegisterMethodError> {
+    let context = BlockingRuntime {
+        system: substrate_frame_rpc_system::System::new(Arc::clone(&client), Arc::clone(&pool)),
+        author: sc_rpc::author::Author::new(client, pool, keystore, spawner),
+        serving,
+        runtime,
+    };
+    let mut module = RpcModule::new(context);
+    BlockingRuntime::register_system(&mut module)?;
+    BlockingRuntime::register_author(&mut module)?;
+    let pool_exempt: Vec<_> =
+        module.method_names().filter(|name| *name != "author_removeExtrinsic").collect();
+    Ok(answer::pool_exempt(module.remove_context(), &pool_exempt))
 }
 
 /// The address of the handler a method name reaches: names registered as aliases of one

@@ -1636,21 +1636,21 @@ async fn session(
     .await
 }
 
-/// The server holds the connection limit its configuration states: a node accepts 1,000 WebSocket
-/// sessions under the node's own limit of 10,000, and refuses the sixth under a limit of 5.
+/// The server holds the connection limit its configuration states: a node accepts 100 WebSocket
+/// sessions and refuses the 101st under the default limit of 100, accepts 150 and refuses the
+/// 151st under `--rpc-max-connections=150`, and refuses the sixth under `--rpc-max-connections=5`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rpc_limits_apply() {
-    for limit in [1_000, 5] {
+    for configured_limit in [None, Some(150), Some(5)] {
+        let limit = configured_limit.unwrap_or(cli::RPC_MAX_CONNECTIONS);
         let directory = shukuzo_test_utils::directory::scratch();
         let document = document(genesis());
-        let (mut config, command) =
-            node::configuration(&document, directory.path(), &["--sync=full"], 32);
-        if limit == 5 {
-            config.rpc.max_connections = 5;
-            for endpoint in config.rpc.addr.iter_mut().flatten() {
-                endpoint.max_connections = 5;
-            }
+        let flag = configured_limit.map(|value| format!("--rpc-max-connections={value}"));
+        let mut arguments = vec!["--sync=full"];
+        if let Some(flag) = flag.as_deref() {
+            arguments.push(flag);
         }
+        let (config, command) = node::configuration(&document, directory.path(), &arguments, 32);
         let node = configured(config, command, &document);
         let mut held = Vec::new();
         for number in 1..=limit {
@@ -1659,9 +1659,7 @@ async fn rpc_limits_apply() {
                 Err(error) => panic!("limit {limit}: session {number}: {error}"),
             }
         }
-        if limit == 5 {
-            assert!(session(&node).await.is_err(), "limit {limit}: session 6 accepted");
-        }
+        assert!(session(&node).await.is_err(), "limit {limit}: session {} accepted", limit + 1);
         drop(held);
         node.shutdown().await;
     }

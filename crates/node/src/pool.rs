@@ -36,7 +36,6 @@ use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionSource, TransactionTag, TransactionValidityError,
 };
 use substrate_prometheus_endpoint::{Counter, PrometheusError, Registry, U64};
-use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::pool::validation::Valid;
@@ -554,13 +553,6 @@ impl TransactionPool {
     fn synchronous<T, F: FnOnce(SyncSender<T>) -> Command>(&self, command: F) -> Option<T> {
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         let command = command(reply);
-        let rpc_thread = Handle::try_current()
-            .is_ok_and(|runtime| matches!(runtime.runtime_flavor(), RuntimeFlavor::CurrentThread));
-        if rpc_thread {
-            // reason: the RPC serving thread has its own runtime; the pool runs on the node's.
-            futures::executor::block_on(self.commands.send(command)).ok()?;
-            return answer.recv().ok();
-        }
         // reason: a node runtime worker hands its other tasks, including the pool, to another
         // worker while the SDK's synchronous call waits.
         tokio::task::block_in_place(|| {

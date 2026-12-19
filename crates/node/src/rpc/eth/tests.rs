@@ -147,6 +147,7 @@ pub(crate) fn native(listening: bool) -> Native {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         1 << 20,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let calls = RuntimeCalls {

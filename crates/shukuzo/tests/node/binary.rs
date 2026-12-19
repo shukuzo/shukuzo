@@ -59,7 +59,8 @@ fn limited(
         "shukuzo_node::listener=debug",
         LOOPBACK,
     ]);
-    started(shell, chain, Some(base), &["--no-prometheus", "--flight-port=0"])
+    let max_connections = format!("--rpc-max-connections={limit}");
+    started(shell, chain, Some(base), &["--no-prometheus", "--flight-port=0", &max_connections])
 }
 
 /// The first address after an announcement's `prefix`.

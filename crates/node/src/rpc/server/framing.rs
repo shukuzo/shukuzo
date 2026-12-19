@@ -164,32 +164,19 @@ pub(crate) enum HostFilter {
     On,
 }
 
-/// The reusable output head of a 200 JSON answer, cleared at each request head.
-#[derive(Default)]
-pub(crate) struct Last {
-    pub answer: Vec<u8>,
-}
-
-impl Last {
-    /// Reads the head of the request at the start of `buffer`, drains it and returns the request
-    /// whose body follows, or `None` when the head is incomplete; its Host is kept where `filter`
-    /// is on, as the Host filter reads it. Request header allocations end with the request.
-    pub(crate) fn head(
-        &mut self,
-        buffer: &mut Vec<u8>,
-        filter: HostFilter,
-    ) -> Result<Option<Pending>, Refusal> {
-        let Some((consumed, mut pending)) = parse(buffer, filter)? else { return Ok(None) };
-        pending.header_bytes = consumed;
-        self.answer.clear();
-        assert!(consumed <= buffer.len());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the assertion above keeps the head within the buffer"
-        )]
-        let _ = buffer.drain(..consumed);
-        Ok(Some(pending))
-    }
+/// Reads the head of the request at the start of `buffer`, drains it and returns the request
+/// whose body follows, or `None` when the head is incomplete; its Host is kept where `filter`
+/// is on, as the Host filter reads it. Request header allocations end with the request.
+pub(crate) fn head(buffer: &mut Vec<u8>, filter: HostFilter) -> Result<Option<Pending>, Refusal> {
+    let Some((consumed, mut pending)) = parse(buffer, filter)? else { return Ok(None) };
+    pending.header_bytes = consumed;
+    assert!(consumed <= buffer.len());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the assertion above keeps the head within the buffer"
+    )]
+    let _ = buffer.drain(..consumed);
+    Ok(Some(pending))
 }
 
 /// The request whose head starts `buffer`, and the head's length in bytes; `None` when the head

@@ -101,7 +101,7 @@ pub(crate) struct Shared {
     input: Arc<Budget>,
     answers: Arc<Budget>,
     answer_slots: Arc<Semaphore>,
-    self_admitted: Arc<crate::rpc::answer::SelfAdmitted>,
+    pool_exempt: Arc<crate::rpc::answer::PoolExempt>,
     ids: Arc<dyn IdProvider>,
     node: tokio::runtime::Handle,
     /// The next `ConnectionId`.
@@ -435,9 +435,9 @@ pub(crate) fn start(
             )));
         }
     }
-    let self_admitted = match module.extensions_mut().remove::<crate::rpc::answer::SelfAdmitted>() {
-        Some(self_admitted) => self_admitted,
-        None => crate::rpc::answer::SelfAdmitted::default(),
+    let pool_exempt = match module.extensions_mut().remove::<crate::rpc::answer::PoolExempt>() {
+        Some(pool_exempt) => pool_exempt,
+        None => crate::rpc::answer::PoolExempt::default(),
     };
     let methods = Arc::new(Methods::from(module));
     let metrics = match registry {
@@ -458,7 +458,7 @@ pub(crate) fn start(
         input,
         answers: answers()?,
         answer_slots: Arc::new(Semaphore::new(answer_slots(&endpoints))),
-        self_admitted: Arc::new(self_admitted),
+        pool_exempt: Arc::new(pool_exempt),
         ids,
         node: runtime.clone(),
         connections,
@@ -713,7 +713,6 @@ fn serve(
                     methods: accepted.methods,
                     peer: accepted.peer,
                     stop: stopping.clone(),
-                    last: framing::Last::default(),
                     parking: idle::Parking::default(),
                     socket: accepted.socket,
                     stream: accepted.stream,

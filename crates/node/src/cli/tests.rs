@@ -357,13 +357,13 @@ async fn a_bare_command_line_configures_the_derived_values() {
         sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: false }
     ));
     assert!(!config.network.allow_non_globals_in_dht);
-    assert_eq!(config.executor.max_runtime_instances, 64);
+    assert_eq!(config.executor.max_runtime_instances, 8);
     assert_eq!(config.executor.runtime_cache_size, 16);
     assert_eq!(config.rpc.max_connections, cli::RPC_MAX_CONNECTIONS);
     assert_eq!(config.rpc.max_subs_per_conn, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION);
     assert_eq!(
         (cli::RPC_MAX_CONNECTIONS, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION),
-        (10_000, 10_000)
+        (100, 10_000)
     );
     assert_eq!(config.rpc.max_request_size, cli::RPC_MAX_REQUEST_MEGABYTES);
     assert!(config.rpc.rate_limit.is_none());
@@ -419,6 +419,8 @@ async fn listeners_follow_the_line() {
         "--rpc-external",
         "--rpc-methods",
         "safe",
+        "--rpc-max-connections",
+        "250",
         "--rpc-cors",
         "http://a.example,http://b.example",
         "--rpc-rate-limit",
@@ -438,12 +440,14 @@ async fn listeners_follow_the_line() {
         "192.168.1.0/24".parse::<IpNetwork>().unwrap(),
     ];
     assert!(matches!(custom.rpc.methods, RpcMethods::Safe));
+    assert_eq!(custom.rpc.max_connections, 250);
     assert_eq!(custom.rpc.cors, expected_cors);
     assert_eq!(custom.rpc.rate_limit, NonZeroU32::new(12));
     assert_eq!(custom.rpc.rate_limit_whitelisted_ips, expected_whitelist);
     assert!(custom.rpc.rate_limit_trust_proxy_headers);
     for endpoint in custom.rpc.addr.as_ref().unwrap() {
         assert!(matches!(endpoint.rpc_methods, RpcMethods::Safe));
+        assert_eq!(endpoint.max_connections, 250);
         assert_eq!(endpoint.cors, expected_cors);
         assert_eq!(endpoint.rate_limit, NonZeroU32::new(12));
         assert_eq!(endpoint.rate_limit_whitelisted_ips, expected_whitelist);

@@ -728,7 +728,7 @@ fn dispatch<'calls>(
         return;
     };
     if !writer.full() {
-        let inline = calls.inline(shape, body, limiter, writer.bytes());
+        let inline = calls.inline(shape, body, limiter);
         if answered_inline(writer, inline) {
             remove(read.bytes_mut(), 0..length);
             return;
@@ -838,24 +838,12 @@ fn hold<'calls, Call: Future<Output = Option<Reply>> + 'calls, Make: FnOnce() ->
 /// Queues an answer made in place as a text frame: whether the call was answered.
 fn answered_inline(writer: &mut crate::rpc::server::connection::Output, inline: Inline) -> bool {
     match inline {
-        Inline::Answered(answer) => queue(writer, answer),
-        Inline::Written(at) => {
-            let bytes = writer.bytes();
-            let length = bytes.len() - at;
-            let (header, size) = header(TEXT, length);
-            bytes.extend_from_slice(header.get(..size).expect("a header size is within its bytes"));
-            let written = bytes.get_mut(at..).expect("the written answer lies in the output");
-            // reason: the frame's header, written after the payload whose length it gives, moves
-            // before it.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the written answer ends with the size header bytes just appended"
-            )]
-            written.rotate_right(size);
+        Inline::Answered(answer) => {
+            queue(writer, answer);
+            true
         }
-        Inline::Deferred => return false,
+        Inline::Deferred => false,
     }
-    true
 }
 
 /// Queues a call's answer as a text frame and then honours its completion sender
@@ -1360,7 +1348,7 @@ mod tests {
         module: RpcModule<()>,
         mut entries: crate::rpc::server::Entries,
         answers: Arc<shukuzo_core::memory::Budget>,
-        self_admitted: &[&'static str],
+        pool_exempt: &[&'static str],
     ) -> (
         TcpStream,
         connection::tests::Owner,
@@ -1373,6 +1361,7 @@ mod tests {
         entries.push((
             "fill",
             crate::rpc::server::Entry::Point(Arc::new(move |_, output, _| {
+                output.reserve_exact(FILL_BYTES + 3);
                 output.push(b'"');
                 output.resize(output.len() + FILL_BYTES, b'x');
                 output.push(b'"');
@@ -1392,8 +1381,8 @@ mod tests {
         shared.pool = Arc::new(tokio::sync::Semaphore::new(1));
         shared.answers = answers;
         shared.entries = Arc::new(entries);
-        shared.self_admitted =
-            Arc::new(crate::rpc::answer::SelfAdmitted(self_admitted.iter().copied().collect()));
+        shared.pool_exempt =
+            Arc::new(crate::rpc::answer::PoolExempt(pool_exempt.iter().copied().collect()));
         connection.methods = Arc::new(jsonrpsee::core::server::Methods::from(module));
         connection
             .read
@@ -1434,8 +1423,10 @@ mod tests {
             crate::rpc::answer::Rendering::Native,
         );
         let answers = Arc::new(
-            shukuzo_core::memory::Budget::try_new(allowance + 17 * crate::rpc::answer::SMALL_BYTES)
-                .unwrap(),
+            shukuzo_core::memory::Budget::try_new(
+                allowance + FILL_BYTES + 17 * crate::rpc::answer::SMALL_BYTES,
+            )
+            .unwrap(),
         );
         let entered = Arc::new(tokio::sync::Notify::new());
         let (release, gate) = futures::channel::oneshot::channel::<()>();
@@ -1510,8 +1501,10 @@ mod tests {
             crate::rpc::answer::Rendering::Native,
         );
         let answers = Arc::new(
-            shukuzo_core::memory::Budget::try_new(allowance + 32 * crate::rpc::answer::SMALL_BYTES)
-                .unwrap(),
+            shukuzo_core::memory::Budget::try_new(
+                allowance + FILL_BYTES + 32 * crate::rpc::answer::SMALL_BYTES,
+            )
+            .unwrap(),
         );
         let primer_accepted = Arc::new(tokio::sync::Notify::new());
         let fill_channel = Arc::new(tokio::sync::Notify::new());
@@ -1620,8 +1613,10 @@ mod tests {
             crate::rpc::answer::Rendering::Native,
         );
         let answers = Arc::new(
-            shukuzo_core::memory::Budget::try_new(allowance + 32 * crate::rpc::answer::SMALL_BYTES)
-                .unwrap(),
+            shukuzo_core::memory::Budget::try_new(
+                allowance + FILL_BYTES + 32 * crate::rpc::answer::SMALL_BYTES,
+            )
+            .unwrap(),
         );
         let entered = Arc::new(tokio::sync::Notify::new());
         let (release, gate) = futures::channel::oneshot::channel::<()>();

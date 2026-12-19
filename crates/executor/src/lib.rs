@@ -567,6 +567,12 @@ impl Executor {
         self.shared.forms.lock().submit(&self.shared, hash, load)
     }
 
+    /// Concurrent off-chain calls the executor admits, leaving one instance reserved for on-chain work.
+    pub fn offchain_limit(&self) -> usize {
+        usize::try_from(self.shared.instances.offchain_limit())
+            .expect("instance count fits in usize")
+    }
+
     /// Starts the importing store's walk of its compiled runtimes.
     pub fn walk(&self) -> Option<Walk<'_>> {
         self.shared.directory.as_ref().map(|directory| Walk {

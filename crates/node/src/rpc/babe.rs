@@ -15,6 +15,7 @@ use sp_consensus_babe::digests::PreDigest;
 use sp_consensus_babe::{AuthorityId, BabeApi as _, Slot};
 use sp_core::crypto::{ByteArray as _, key_types};
 use sp_keystore::KeystorePtr;
+use tokio::sync::Semaphore;
 
 use crate::rpc::RpcError;
 use crate::service::Client;
@@ -60,15 +61,18 @@ pub(crate) fn module(
     backend: Arc<Store>,
     keystore: KeystorePtr,
     state: tokio::sync::watch::Receiver<Arc<ConsensusMode>>,
+    pool: Arc<Semaphore>,
+    runtime: Arc<Semaphore>,
 ) -> RpcModule<()> {
-    let babe = Babe { client, select_chain: LongestChain::new(backend), keystore, state };
+    let babe =
+        Babe { client, select_chain: LongestChain::new(backend), keystore, state, pool, runtime };
     let mut module = RpcModule::new(babe);
     let _ = module
         .register_async_method("babe_epochAuthorship", async |_, context, ext| {
             context.epoch_authorship(&ext).await
         })
         .expect("the method name is registered once on a new module");
-    module.remove_context()
+    crate::rpc::answer::pool_exempt(module.remove_context(), &["babe_epochAuthorship"])
 }
 
 #[derive(Clone)]
@@ -77,6 +81,8 @@ struct Babe {
     select_chain: LongestChain<Store, Block>,
     keystore: KeystorePtr,
     state: tokio::sync::watch::Receiver<Arc<ConsensusMode>>,
+    pool: Arc<Semaphore>,
+    runtime: Arc<Semaphore>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -102,7 +108,7 @@ impl Babe {
             .await
             .map_err(|error| BabeError::SelectChain(Box::new(error)))?;
         let babe = self.clone();
-        let permits = ext.get::<crate::rpc::concurrency::Permits>().cloned();
+        let permits = crate::rpc::concurrency::admit_runtime(ext, &self.pool, &self.runtime).await;
         // reason: a cancelled call retains its admission until the signing work ends.
         crate::blocking::run(move || {
             let _permits_guard = permits;

@@ -379,7 +379,7 @@ impl Native {
     }
 }
 
-/// A merge must carry the module's self-admitted methods (`crate::rpc::replace`).
+/// A merge must carry the module's pool-exempt methods (`crate::rpc::replace`).
 pub(crate) fn module(
     context: &Arc<simulation::Simulation>,
     network: Arc<dyn NetworkService>,
@@ -390,9 +390,9 @@ pub(crate) fn module(
     let client = Arc::clone(&context.calls.client);
     let mut module = context.module()?;
     let read = read::module(Arc::clone(context))?;
-    let self_admitted: Vec<_> = read.method_names().collect();
+    let pool_exempt: Vec<_> = read.method_names().collect();
     module.merge(read)?;
-    let mut module = rpc::answer::self_admitted(module, &self_admitted);
+    let mut module = rpc::answer::pool_exempt(module, &pool_exempt);
     module.merge(read::stored(Arc::clone(context), clock)?)?;
     module.merge(stateless_module()?)?;
     let peers: Arc<dyn NetworkPeers + Send + Sync> = Arc::<dyn NetworkService>::clone(&network);

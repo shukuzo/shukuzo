@@ -93,7 +93,6 @@ impl Listener {
             methods: accepted.methods,
             peer: accepted.peer,
             stop: self.stop.subscribe(),
-            last: framing::Last::default(),
             parking: crate::rpc::server::idle::Parking::default(),
             socket: accepted.socket,
             open: accepted.open,
@@ -368,7 +367,7 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
     let mut pending = loop {
         assert!(matches!(connection.fill(maximum).await, Filled::More));
         if let Some(pending) =
-            connection.last.head(connection.read.bytes_mut(), framing::HostFilter::Off).unwrap()
+            framing::head(connection.read.bytes_mut(), framing::HostFilter::Off).unwrap()
         {
             break pending;
         }

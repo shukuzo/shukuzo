@@ -71,8 +71,11 @@ pub const USAGE: u8 = 2;
 /// 0, a failure's 1, a usage error's 2 and an interrupted command's 130.
 pub const REPAIRED: u8 = 3;
 
-/// The JSON-RPC connections each listener holds, with eviction at the limit.
-pub const RPC_MAX_CONNECTIONS: u32 = 10_000;
+/// The default JSON-RPC connections each listener holds: Substrate's default (sc-cli
+/// `RPC_DEFAULT_MAX_CONNECTIONS`).
+///
+/// `--rpc-max-connections` raises or lowers it, with eviction at the limit.
+pub const RPC_MAX_CONNECTIONS: u32 = 100;
 
 /// The subscriptions each JSON-RPC connection holds.
 pub const RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 10_000;
@@ -109,8 +112,9 @@ const KADEMLIA_REPLICATION: NonZeroUsize = NonZeroUsize::new(20).unwrap();
 /// The SDK's database cache, in MiB, which the configuration states and the store does not read.
 const SDK_DATABASE_CACHE: usize = 1024;
 
-/// The SDK's limit for concurrent calls of one runtime.
-const HEAD_INSTANCES: usize = 64;
+/// Concurrent runtime calls admitted across all runtimes, matching sc-cli's default per-runtime
+/// count (`RuntimeParams`, 8), with one slot reserved for on-chain work.
+const HEAD_INSTANCES: usize = 8;
 /// Linked runtimes kept by the executor, matching the store's code bound.
 const RUNTIME_CACHE: u8 = {
     let [runtimes @ 1..=u8::MAX, 0, 0, 0] = shukuzo_store::runtime::RUNTIMES.to_le_bytes() else {
@@ -304,6 +308,7 @@ pub struct Run {
     /// Who may read the chain from this node: JSON-RPC and Flight SQL.
     pub rpc: Interfaces,
     pub rpc_methods: RpcMethods,
+    pub rpc_max_connections: u32,
     pub warp_sync_checkpoint_rpc: Option<()>,
     pub cors: Option<Cors>,
     pub rate_limit: RateLimit,
@@ -341,6 +346,7 @@ impl Run {
         pruning: pruning::Retention { states: None, blocks: None },
         rpc: Interfaces::Localhost,
         rpc_methods: RpcMethods::Auto,
+        rpc_max_connections: RPC_MAX_CONNECTIONS,
         warp_sync_checkpoint_rpc: None,
         cors: None,
         rate_limit: RateLimit {
@@ -699,8 +705,9 @@ pub fn base_path(base: Option<&PathBuf>) -> BasePath {
 ///
 /// Every value the command line does not state is the node's own: the SDK's peer slots and
 /// transport, warp sync for a live chain and full sync for a local or development
-/// one (`service::new_full` follows in full over a store holding finalized state), the JSON-RPC limits of `RPC_MAX_CONNECTIONS` with the
-/// largest answer the shared answer allowance holds, and the SDK's runtime limits.
+/// one (`service::new_full` follows in full over a store holding finalized state), the configured
+/// JSON-RPC connection limit with the largest answer the shared answer allowance holds, and the
+/// SDK's runtime limits.
 pub fn configuration(
     run: &Run,
     spec: Box<dyn ChainSpec>,
@@ -916,7 +923,7 @@ fn rpc(run: &Run) -> RpcConfiguration {
     let first = RpcEndpoint {
         listen_addr: SocketAddr::new(IpAddr::from(ipv4), port),
         batch_config: RpcBatchRequestConfig::Unlimited,
-        max_connections: RPC_MAX_CONNECTIONS,
+        max_connections: run.rpc_max_connections,
         max_payload_in_mb: RPC_MAX_REQUEST_MEGABYTES,
         max_payload_out_mb: max_response_size,
         max_subscriptions_per_connection: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
@@ -936,7 +943,7 @@ fn rpc(run: &Run) -> RpcConfiguration {
     RpcConfiguration {
         addr: Some(vec![first, second]),
         methods: run.rpc_methods,
-        max_connections: RPC_MAX_CONNECTIONS,
+        max_connections: run.rpc_max_connections,
         cors,
         max_request_size: RPC_MAX_REQUEST_MEGABYTES,
         max_response_size,

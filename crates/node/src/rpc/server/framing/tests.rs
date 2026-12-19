@@ -1,4 +1,4 @@
-use crate::rpc::server::framing::{HostFilter, Last, Method, Path, Refusal};
+use crate::rpc::server::framing::{self, HostFilter, Method, Path, Refusal};
 
 const MAX: usize = 64;
 
@@ -10,7 +10,7 @@ fn queued_request_boundary_uses_the_body_framing_without_changing_bytes() {
         b"GET / HTTP/1.1\r\nConnection: upgrade\r\n\r\n",
     ] {
         for step in 1..=request.len() {
-            let mut queued = crate::rpc::server::framing::Queued::default();
+            let mut queued = framing::Queued::default();
             let mut received = Vec::new();
             for piece in request.chunks(step) {
                 received.extend_from_slice(piece);
@@ -26,7 +26,7 @@ fn queued_request_boundary_uses_the_body_framing_without_changing_bytes() {
 
 /// Frames `stream` fed whole and one byte at a time: the head and the body, which both feedings
 /// agree on, and what the whole feeding leaves after them.
-fn framed(stream: &[u8]) -> Result<(crate::rpc::server::framing::Head, Vec<u8>, Vec<u8>), Refusal> {
+fn framed(stream: &[u8]) -> Result<(framing::Head, Vec<u8>, Vec<u8>), Refusal> {
     let whole = frame(stream, stream.len());
     let bytewise = frame(stream, 1);
     assert_eq!(
@@ -37,14 +37,11 @@ fn framed(stream: &[u8]) -> Result<(crate::rpc::server::framing::Head, Vec<u8>, 
     whole
 }
 
-fn frame(
-    stream: &[u8],
-    step: usize,
-) -> Result<(crate::rpc::server::framing::Head, Vec<u8>, Vec<u8>), Refusal> {
+fn frame(stream: &[u8], step: usize) -> Result<(framing::Head, Vec<u8>, Vec<u8>), Refusal> {
     let mut buffer = Vec::new();
     let mut pieces = stream.chunks(step);
     let mut pending = loop {
-        match Last::default().head(&mut buffer, HostFilter::On)? {
+        match framing::head(&mut buffer, HostFilter::On)? {
             Some(pending) => break pending,
             None => buffer.extend_from_slice(pieces.next().expect("a complete head")),
         }
@@ -111,7 +108,7 @@ fn ambiguous_framing_is_refused() {
         (b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX", Refusal::Body),
     ] {
         let mut buffer = stream.to_vec();
-        let refused = match Last::default().head(&mut buffer, HostFilter::On) {
+        let refused = match framing::head(&mut buffer, HostFilter::On) {
             Err(refusal) => refusal,
             Ok(pending) => {
                 let mut pending = pending.expect("a complete head");
@@ -131,13 +128,13 @@ fn chunk_extensions_are_bounded_per_body() {
         "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;{extension}\r\na\r\n1;{extension}\r\nb\r\n0\r\n\r\n"
     );
     let mut buffer = stream.into_bytes();
-    let mut pending = Last::default().head(&mut buffer, HostFilter::On).unwrap().unwrap();
+    let mut pending = framing::head(&mut buffer, HostFilter::On).unwrap().unwrap();
     assert_eq!(pending.body(&mut buffer, MAX).unwrap_err(), Refusal::Body);
     let stream = format!(
         "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;{extension}\r\na\r\n0\r\n\r\n"
     );
     let mut buffer = stream.into_bytes();
-    let mut pending = Last::default().head(&mut buffer, HostFilter::On).unwrap().unwrap();
+    let mut pending = framing::head(&mut buffer, HostFilter::On).unwrap().unwrap();
     let body = pending.body(&mut buffer, MAX).unwrap().unwrap();
     assert_eq!(body.bytes(&buffer), b"a");
 }
@@ -145,14 +142,14 @@ fn chunk_extensions_are_bounded_per_body() {
 #[test]
 fn oversized_heads_are_refused_before_they_complete() {
     let mut buffer = b"GET / HTTP/1.1\r\n".to_vec();
-    buffer.resize(crate::rpc::server::framing::HEAD_BYTES + 1, b'a');
-    let refusal = Last::default().head(&mut buffer, HostFilter::On).unwrap_err();
+    buffer.resize(framing::HEAD_BYTES + 1, b'a');
+    let refusal = framing::head(&mut buffer, HostFilter::On).unwrap_err();
     assert_eq!(refusal, Refusal::HeadTooLarge);
     let mut lines = b"GET / HTTP/1.1\r\n".to_vec();
-    for index in 0..=crate::rpc::server::framing::HEADERS {
+    for index in 0..=framing::HEADERS {
         lines.extend_from_slice(format!("x-{index}: 1\r\n").as_bytes());
     }
     lines.extend_from_slice(b"\r\n");
-    let refusal = Last::default().head(&mut lines, HostFilter::On).unwrap_err();
+    let refusal = framing::head(&mut lines, HostFilter::On).unwrap_err();
     assert_eq!(refusal, Refusal::HeadTooLarge);
 }

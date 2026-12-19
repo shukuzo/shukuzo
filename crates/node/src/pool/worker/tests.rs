@@ -898,14 +898,10 @@ async fn reported_transactions_leave_as_they_leave_the_sdk_pool() {
     };
     let sdk_removed = theirs.report_invalid(Some(base), report());
     let rpc_pool = Arc::clone(&own);
-    let removed = within(tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async { rpc_pool.report_invalid(Some(base), report()) })
-    }))
-    .await
-    .unwrap();
+    let removed =
+        within(tokio::task::spawn_blocking(move || rpc_pool.report_invalid(Some(base), report())))
+            .await
+            .unwrap();
     assert_eq!(sdk_removed.iter().map(|taken| *taken.hash()).collect::<Vec<_>>(), [hash(37)]);
     assert_eq!(removed.iter().map(|taken| *taken.hash()).collect::<Vec<_>>(), [hash(37)]);
     best(&own, base).await;

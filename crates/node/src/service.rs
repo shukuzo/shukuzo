@@ -54,9 +54,7 @@ use shukuzo_store::genesis::Rooted;
 use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
-use sp_core::crypto::AccountId32;
 use sp_core::traits::{SpawnEssentialNamed, SpawnNamed};
-use substrate_frame_rpc_system::{System, SystemApiServer};
 use substrate_prometheus_endpoint::PrometheusError;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 
@@ -1277,22 +1275,16 @@ fn new_full(
         .boxed(),
     );
     let (name, role) = (config.network.node_name.clone(), config.role);
-    let rpc_builder = {
-        let (client, transaction_pool) = (Arc::clone(&client), Arc::clone(&transaction_pool));
-        Box::new(move |_| {
-            let mut module = SystemApiServer::<H256, AccountId32, u32>::into_rpc(System::new(
-                Arc::clone(&client),
-                Arc::clone(&transaction_pool),
-            ));
-            crate::rpc::pq_author::register(&mut module, Arc::clone(&keys))?;
-            if let Some(sink) = &manual {
-                module
-                    .merge(ManualSeal::new(sink.clone()).into_rpc())
-                    .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
-            }
-            Ok(module)
-        })
-    };
+    let rpc_builder = Box::new(move |_| {
+        let mut module = jsonrpsee::RpcModule::new(());
+        crate::rpc::pq_author::register(&mut module, Arc::clone(&keys))?;
+        if let Some(sink) = &manual {
+            module
+                .merge(ManualSeal::new(sink.clone()).into_rpc())
+                .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+        }
+        Ok(module)
+    });
     let informant_trigger = match sealing {
         Some(crate::cli::Sealing::Manual | crate::cli::Sealing::Instant) => {
             crate::informant::Trigger::OnDemand

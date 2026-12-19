@@ -113,8 +113,7 @@ fn proxy_headers_validate_every_stanza_without_retaining_the_collection() {
         bytes.extend_from_slice(b",for=_x");
     }
     bytes.extend_from_slice(b",for=192.0.2.7\r\n\r\n");
-    let pending =
-        framing::Last::default().head(&mut bytes, framing::HostFilter::Off).unwrap().unwrap();
+    let pending = framing::head(&mut bytes, framing::HostFilter::Off).unwrap().unwrap();
     let measured = shukuzo_test_utils::allocations::peak(1);
     assert_eq!(proxy_address(&pending.head), Some("192.0.2.7".parse().unwrap()));
     assert!(measured.bytes() <= 128, "proxy parsing retained {} bytes", measured.bytes());
@@ -129,11 +128,7 @@ fn proxy_headers_validate_every_stanza_without_retaining_the_collection() {
             "192.0.2.7,198.51.100.1",
         ] {
             let mut input = format!("GET / HTTP/1.1\r\n{name}: {text}\r\n\r\n").into_bytes();
-            let head = framing::Last::default()
-                .head(&mut input, framing::HostFilter::Off)
-                .unwrap()
-                .unwrap()
-                .head;
+            let head = framing::head(&mut input, framing::HostFilter::Off).unwrap().unwrap().head;
             let parsed = if forwarded {
                 forwarded_header_value::ForwardedHeaderValue::from_forwarded(text)
             } else {
@@ -1165,12 +1160,16 @@ async fn executions_holding_every_permit_delay_no_point_read() {
     }
     assert_eq!(answered, POINT_CHEAP);
     assert_eq!(points.load(Ordering::Relaxed), POINT_CHEAP);
-    let mut batch = Box::pin(ask(br#"[{"jsonrpc":"2.0","id":3,"method":"point"}]"#));
+    let batch = serde_json::from_slice::<Value>(
+        ask(br#"[{"jsonrpc":"2.0","id":3,"method":"point"}]"#).await.body(),
+    )
+    .unwrap();
+    assert_eq!(batch[0]["result"], "point", "{batch}");
+    assert_eq!(points.load(Ordering::Relaxed), POINT_CHEAP + 1);
     let mut waiting = Box::pin(ask(br#"{"jsonrpc":"2.0","id":4,"method":"other"}"#));
     tokio::time::timeout(
         Duration::from_secs(3),
         core::future::poll_fn(|context| {
-            assert!(Future::poll(batch.as_mut(), context).is_pending());
             assert!(Future::poll(waiting.as_mut(), context).is_pending());
             let started = registry
                 .gather()
@@ -1192,24 +1191,104 @@ async fn executions_holding_every_permit_delay_no_point_read() {
     .await
     .unwrap();
     assert_eq!(ran.load(Ordering::Relaxed), 0, "work waits for serving capacity");
-    assert_eq!(
-        points.load(Ordering::Relaxed),
-        POINT_CHEAP,
-        "a batch's point read waits for capacity"
-    );
     for _ in 0..POINT_PARALLELISM {
         release.send(()).unwrap();
     }
-    let (batch, answer) =
-        tokio::time::timeout(Duration::from_secs(3), futures::future::join(batch, waiting))
-            .await
-            .unwrap();
-    let batch: Value = serde_json::from_slice(batch.body()).unwrap();
-    assert_eq!(batch[0]["result"], "point", "{batch}");
+    let answer = tokio::time::timeout(Duration::from_secs(3), waiting).await.unwrap();
     let answer: Value = serde_json::from_slice(answer.body()).unwrap();
     assert_eq!(answer["result"], "ran", "{answer}");
     assert_eq!(ran.load(Ordering::Relaxed), 1);
-    assert_eq!(points.load(Ordering::Relaxed), POINT_CHEAP + 1);
+    let every = wait::completed(
+        "every execution returns its RPC permit",
+        Arc::clone(&pool).acquire_many_owned(POINT_PARALLELISM as u32),
+    )
+    .await
+    .unwrap();
+    drop(every);
+    drop(executions);
+    let stopped = server.handle().clone();
+    drop(server);
+    wait::completed("the RPC server stops", stopped.stopped()).await;
+}
+
+#[tokio::test]
+async fn executions_holding_every_permit_delay_no_sync_or_status_call() {
+    let config = RpcConfiguration { max_connections: 64, ..configuration() };
+    let (started, mut ready) = mpsc::channel(POINT_PARALLELISM);
+    let (release, held) = std::sync::mpsc::sync_channel(POINT_PARALLELISM);
+    let held = Arc::new(parking_lot::Mutex::new(held));
+    let mut module = RpcModule::new(());
+    let _ = module
+        .register_blocking_method("held", move |_, _, _| {
+            started.try_send(()).unwrap();
+            wait::receive("the held RPC method is released", &held.lock()).unwrap();
+            "done"
+        })
+        .unwrap();
+    let _ = module.register_method("system_name", |_, _, _| "shukuzo").unwrap();
+    let _ = module
+        .register_async_method(
+            "system_health",
+            async |_, _, _| json!({"peers": 0, "isSyncing": false, "shouldHavePeers": false}),
+        )
+        .unwrap();
+    let module = crate::rpc::answer::pool_exempt(module, &["system_health"]);
+    let pool = Arc::new(Semaphore::new(POINT_PARALLELISM));
+    let (server, _methods) = start(
+        &Weak::new(),
+        bind(&config, NonZero::<usize>::MIN).unwrap(),
+        None,
+        &tokio::runtime::Handle::current(),
+        module,
+        Vec::new(),
+        None,
+        Arc::clone(&pool),
+        sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let address = server.listen_addrs()[0];
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"held"}"#;
+    let mut executions = Vec::new();
+    for _ in 0..POINT_PARALLELISM {
+        let mut socket =
+            wait::completed("the RPC socket connects", TcpStream::connect(address)).await.unwrap();
+        written(
+            &mut socket,
+            format!(
+                "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        wait::completed("the RPC method has entered", ready.recv()).await.unwrap();
+        executions.push(socket);
+    }
+    assert_eq!(pool.available_permits(), 0);
+    let host = address.to_string();
+    let name = http(
+        address,
+        http::Method::POST,
+        "/",
+        &host,
+        Bytes::from_static(br#"{"jsonrpc":"2.0","id":2,"method":"system_name"}"#),
+    )
+    .await;
+    assert_eq!(serde_json::from_slice::<Value>(name.body()).unwrap()["result"], "shukuzo");
+    let health = http(
+        address,
+        http::Method::POST,
+        "/",
+        &host,
+        Bytes::from_static(br#"{"jsonrpc":"2.0","id":3,"method":"system_health"}"#),
+    )
+    .await;
+    assert_eq!(serde_json::from_slice::<Value>(health.body()).unwrap()["result"]["peers"], 0);
+    let probe = http(address, http::Method::GET, "/health", &host, Bytes::new()).await;
+    assert_eq!(probe.status(), http::StatusCode::OK);
+    for _ in 0..POINT_PARALLELISM {
+        release.send(()).unwrap();
+    }
     let every = wait::completed(
         "every execution returns its RPC permit",
         Arc::clone(&pool).acquire_many_owned(POINT_PARALLELISM as u32),
@@ -1399,7 +1478,7 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
         bind(&configuration(), NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
-        crate::rpc::answer::self_admitted(module, &["state_call"]),
+        crate::rpc::answer::pool_exempt(module, &["state_call"]),
         Vec::new(),
         None,
         Arc::new(Semaphore::new(WS_PARALLELISM)),
@@ -1537,7 +1616,7 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
         input: input().unwrap(),
         answers: answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
-        self_admitted: Arc::default(),
+        pool_exempt: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
         connections: AtomicUsize::new(0),
@@ -1584,7 +1663,6 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
             methods: Arc::clone(&methods),
             peer,
             stop: stopping.clone(),
-            last: framing::Last::default(),
             parking: idle::Parking::default(),
             socket: endpoint.sockets.admit().unwrap(),
             open: Open(Arc::new(AtomicUsize::new(1))),

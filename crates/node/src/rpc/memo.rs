@@ -11,7 +11,7 @@ use sp_core::H256;
 use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
 use substrate_prometheus_endpoint::{Gauge, PrometheusError, Registry, U64};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use crate::rpc::answer::Response;
@@ -207,6 +207,7 @@ impl Limiter<Arc<Key>, bytes::Bytes> for Bytes {
 pub(crate) struct Memo {
     entries: Mutex<Entries>,
     pool: Arc<Semaphore>,
+    runtime: Arc<Semaphore>,
     pending: pending::Prefix,
     /// The executions the memo ran, which the tests read to prove a kept answer runs nothing.
     counts: crate::Counted,
@@ -357,7 +358,12 @@ impl Collector for Occupancy {
 }
 
 impl Memo {
-    pub(crate) fn new(capacity: usize, pool: Arc<Semaphore>, hasher: SeedableRandomState) -> Self {
+    pub(crate) fn new(
+        capacity: usize,
+        pool: Arc<Semaphore>,
+        runtime: Arc<Semaphore>,
+        hasher: SeedableRandomState,
+    ) -> Self {
         #[expect(clippy::disallowed_types, reason = "the count that `Bytes::payload` declares")]
         let payload = Arc::new(AtomicUsize::new(0));
         Self {
@@ -366,9 +372,15 @@ impl Memo {
                 running: HashMap::with_hasher(hasher),
             }),
             pool,
+            runtime,
             pending: pending::Prefix::default(),
             counts: crate::Counted::default(),
         }
+    }
+
+    /// Off-chain runtime execution permits shared by runtime-executing RPC paths.
+    pub(crate) fn runtime_slots(&self) -> &Arc<Semaphore> {
+        &self.runtime
     }
 
     pub(crate) async fn pending_prefix(&self, key: &PendingKey) -> Option<PendingPrefix> {
@@ -493,16 +505,17 @@ impl Memo {
         let mut running = producer?;
         let permits = match response {
             Some(Output::Json(response) | Output::Scale(response)) => {
-                response.connection().acquire_unpaused().await?
+                response.connection().acquire_runtime_unpaused(&self.runtime).await?
             }
             Some(Output::Subscription(subscription)) => self.admit_subscription(subscription).await,
-            None => match tokio::time::timeout(
-                concurrency::TARGET,
-                concurrency::owned_permit(&self.pool),
-            )
+            None => match tokio::time::timeout(concurrency::TARGET, async {
+                let runtime = concurrency::owned_permit(&self.runtime).await;
+                let permit = concurrency::owned_permit(&self.pool).await;
+                (runtime, Arc::new((None, permit)))
+            })
             .await
             {
-                Ok(permit) => Arc::new((None, permit)),
+                Ok(permits) => permits,
                 Err(_) => {
                     running.finish(Outcome::Answer(Err(Failure::Busy)));
                     return None;
@@ -558,11 +571,15 @@ impl Memo {
         }));
         Some(queued)
     }
-    async fn admit_subscription(&self, subscription: &Subscription) -> Permits {
+    async fn admit_subscription(
+        &self,
+        subscription: &Subscription,
+    ) -> (OwnedSemaphorePermit, Permits) {
         let since = Instant::now();
+        let runtime = concurrency::owned_permit(&self.runtime).await;
         let permit = concurrency::owned_permit(&self.pool).await;
         subscription.exclude_wait(since.elapsed());
-        Arc::new((None, permit))
+        (runtime, Arc::new((None, permit)))
     }
 }
 
@@ -696,6 +713,7 @@ mod tests {
         let memo = Arc::new(Memo::new(
             memo::CALL_MEMO_BYTES,
             Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
         let key = || Key { block: H256::zero(), method: "panic".to_owned(), arguments: Vec::new() };
@@ -727,6 +745,7 @@ mod tests {
     async fn a_subscription_produces_its_answer_when_the_shared_call_is_refused() {
         let memo = Arc::new(Memo::new(
             memo::CALL_MEMO_BYTES,
+            Arc::new(tokio::sync::Semaphore::new(1)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
@@ -761,6 +780,7 @@ mod tests {
             let response = response(1 << 20, &Id::Number(1));
             let memo = Arc::new(Memo::new(
                 memo::CALL_MEMO_BYTES,
+                Arc::new(tokio::sync::Semaphore::new(1)),
                 Arc::new(tokio::sync::Semaphore::new(1)),
                 shukuzo_store::SeedableRandomState::fixed(),
             ));
@@ -805,6 +825,7 @@ mod tests {
         let response = response(MAX_RESPONSE_BYTES, &id);
         let memo = Arc::new(Memo::new(
             MAX_RESPONSE_BYTES,
+            Arc::new(tokio::sync::Semaphore::new(1)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
@@ -858,6 +879,7 @@ mod tests {
                     let memo = Arc::new(Memo::new(
                         memo::CALL_MEMO_BYTES,
                         Arc::new(tokio::sync::Semaphore::new(1)),
+                        Arc::new(tokio::sync::Semaphore::new(1)),
                         shukuzo_store::SeedableRandomState::fixed(),
                     ));
                     let key = |method: &str| Key {
@@ -891,6 +913,7 @@ mod tests {
         let source = bytes::Bytes::from(vec![7; 3000]);
         let memo = Memo::new(
             8192,
+            Arc::new(tokio::sync::Semaphore::new(1)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         );
@@ -938,6 +961,7 @@ mod tests {
         let length = 8 << 20;
         let memo = Arc::new(Memo::new(
             memo::CALL_MEMO_BYTES,
+            Arc::new(tokio::sync::Semaphore::new(1)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));

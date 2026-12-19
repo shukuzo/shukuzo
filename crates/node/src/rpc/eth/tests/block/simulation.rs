@@ -89,7 +89,7 @@ fn call(overrides: Value) -> Value {
 #[tokio::test]
 async fn the_merged_ethereum_module_leaves_admission_to_both_simulations() {
     let mut node = tests::native(false);
-    let methods = node.module.extensions_mut().get::<crate::rpc::answer::SelfAdmitted>().unwrap();
+    let methods = node.module.extensions_mut().get::<crate::rpc::answer::PoolExempt>().unwrap();
     for name in ["eth_call", "eth_estimateGas"] {
         assert!(methods.0.contains(name), "{name}");
     }

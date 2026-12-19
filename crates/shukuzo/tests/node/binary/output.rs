@@ -533,13 +533,13 @@ const _: () = assert!(STOP.as_secs() < BANNER.as_secs());
 fn stop_during_start_is_named() {
     let (_directory, chain, base) = chain();
     let extra =
-        ["--no-prometheus", "--rpc-max-connections", "5", "--db-cache", "1", "--db-cache", "2"];
+        ["--no-prometheus", "--rpc-max-request-size", "5", "--db-cache", "1", "--db-cache", "2"];
     let (running, lines) = binary::node_with(&chain, Some(&base), &extra, 32);
     let deadline = wait::Deadline::new(BANNER);
     // reason: the logger writes the first byte: no-effect options are its first event, once.
     let decided = binary::line(&lines, &deadline, "the no-effect options", &[]);
     assert!(
-        decided.ends_with(" Ignoring options with no effect: --rpc-max-connections, --db-cache"),
+        decided.ends_with(" Ignoring options with no effect: --rpc-max-request-size, --db-cache"),
         "{decided}"
     );
     let seen = vec![decided];

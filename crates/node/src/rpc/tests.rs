@@ -128,6 +128,7 @@ fn memo(bytes: usize) -> Arc<crate::rpc::memo::Memo> {
     Arc::new(crate::rpc::memo::Memo::new(
         bytes,
         Arc::new(tokio::sync::Semaphore::new(4)),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ))
 }
@@ -411,7 +412,8 @@ fn memo_hits_refuse_oversized_answers_without_copying() {
                 let memo = Arc::new(crate::rpc::memo::Memo::new(
                     crate::rpc::memo::CALL_MEMO_BYTES,
                     Arc::clone(&pool),
-shukuzo_store::SeedableRandomState::fixed() ,
+                    Arc::new(tokio::sync::Semaphore::new(7)),
+                    shukuzo_store::SeedableRandomState::fixed(),
                 ));
                 drop(
                     memo.call(crate::rpc::memo::Key {
@@ -441,7 +443,7 @@ shukuzo_store::SeedableRandomState::fixed() ,
                     crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
                     None,
                     &runtime,
-                    crate::rpc::answer::self_admitted(module, &["state_call"]),
+                    crate::rpc::answer::pool_exempt(module, &["state_call"]),
                     Vec::new(),
                     None,
                     Arc::clone(&pool),
@@ -540,6 +542,7 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         MAX_RESPONSE_BYTES,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let account = sp_core::H160::zero();
@@ -640,6 +643,7 @@ async fn memo_abandoned_before_start_retries_once() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         8192,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let mut first =
@@ -781,6 +785,7 @@ async fn memo_cross_rpc_single_flight() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
@@ -897,6 +902,7 @@ fn memo_abandoned_in_blocking_queue_retries_once() {
         let memo = Arc::new(crate::rpc::memo::Memo::new(
             8192,
             Arc::clone(&pool),
+            Arc::new(tokio::sync::Semaphore::new(7)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
         let mut first =
@@ -961,6 +967,7 @@ async fn memo_busy_and_join_failure_are_outer_errors() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         8192,
         pool,
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let busy = wait::completed(
@@ -1053,6 +1060,7 @@ async fn storage_diff_resumes_and_sends_every_sdk_event() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let served = wait::completed(
@@ -1143,6 +1151,7 @@ async fn memo_executes_a_large_answer_once() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::new(tokio::sync::Semaphore::new(1)),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let renders = Arc::new(AtomicUsize::new(0));
@@ -1178,6 +1187,7 @@ async fn memo_waiters_do_not_take_permits() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let producer = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
@@ -1227,6 +1237,7 @@ async fn memo_waiters_apply_their_own_response_allowances() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         1 << 20,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let response = |maximum| {
@@ -1298,6 +1309,7 @@ async fn archive_call_writes_the_memo_answer() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::new(tokio::sync::Semaphore::new(1)),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let rpc = crate::rpc::RuntimeCalls { client, memo, store: Arc::clone(&store) };
@@ -1653,6 +1665,7 @@ async fn replaced_methods_take_their_sdk_aliases() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
@@ -1761,6 +1774,7 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
@@ -1850,6 +1864,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         1 << 20,
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let served =

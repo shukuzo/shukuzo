@@ -109,7 +109,7 @@ pub(crate) fn module(
         filters.leases.uninstall(id(&params)?)
     })?;
     polls(&mut module)?;
-    Ok(crate::rpc::answer::self_admitted(module.remove_context(), &["eth_getFilterChanges"]))
+    Ok(crate::rpc::answer::pool_exempt(module.remove_context(), &["eth_getFilterChanges"]))
 }
 
 fn polls(module: &mut RpcModule<Filters>) -> Result<(), RegisterMethodError> {

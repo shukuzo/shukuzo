@@ -49,16 +49,17 @@ pub(crate) type Producer = dyn Fn(Params<'_>, &Extensions, &mut Writer<&[Extensi
     + Send
     + Sync;
 
-/// The methods that acquire their own serving permits.
+/// The methods that dispatch runs without acquiring a serving-pool permit, either because they
+/// admit their own work or because they only query in-memory or actor state.
 #[derive(Clone, Default)]
-pub(crate) struct SelfAdmitted(pub HashSet<&'static str, BuildHasherDefault<DefaultHasher>>);
+pub(crate) struct PoolExempt(pub HashSet<&'static str, BuildHasherDefault<DefaultHasher>>);
 
-/// Marks the methods of `module` that acquire their own serving permits.
-pub(crate) fn self_admitted(mut module: RpcModule<()>, names: &[&'static str]) -> RpcModule<()> {
+/// Marks the methods of `module` that dispatch runs without acquiring a serving-pool permit.
+pub(crate) fn pool_exempt(mut module: RpcModule<()>, names: &[&'static str]) -> RpcModule<()> {
     for name in names {
-        let _ = module.method(name).expect("every self-admitted method is declared by the module");
+        let _ = module.method(name).expect("every pool-exempt method is declared by the module");
     }
-    module.extensions_mut().get_or_insert_default::<SelfAdmitted>().0.extend(names);
+    module.extensions_mut().get_or_insert_default::<PoolExempt>().0.extend(names);
     module
 }
 

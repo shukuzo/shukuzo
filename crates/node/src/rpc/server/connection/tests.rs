@@ -62,7 +62,7 @@ fn shared() -> Arc<Shared> {
         input: crate::rpc::server::input().unwrap(),
         answers: crate::rpc::server::answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
-        self_admitted: Arc::default(),
+        pool_exempt: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(crate::rpc::server::ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
         connections: AtomicUsize::new(0),
@@ -90,7 +90,6 @@ pub(crate) fn connection(
             methods: Arc::new(Methods::from(RpcModule::new(()))),
             peer,
             stop: stopping,
-            last: framing::Last::default(),
             parking: crate::rpc::server::idle::Parking::default(),
             socket,
             open: Open(Arc::clone(&open)),
@@ -437,7 +436,7 @@ async fn pipelined_input_overflow_cancels_before_allocating_past_its_limit() {
 
 #[test]
 fn default_input_completion_fits_the_shared_ceiling() {
-    assert_eq!(crate::cli::RPC_MAX_CONNECTIONS, 10_000);
+    assert_eq!(crate::cli::RPC_MAX_CONNECTIONS, 100);
     assert_eq!(crate::cli::RPC_MAX_REQUEST_MEGABYTES, 15);
     let maximum = crate::cli::RPC_MAX_REQUEST_MEGABYTES as usize
         * crate::rpc::server::MEGABYTE as usize
@@ -687,8 +686,7 @@ async fn request_target_length_refuses_only_beyond_the_limit_with_http_414() {
     for length in [65_533, 65_534] {
         let target = format!("/{}", "x".repeat(length - 1));
         let mut buffer = format!("GET {target} HTTP/1.1\r\n\r\n").into_bytes();
-        let pending =
-            framing::Last::default().head(&mut buffer, framing::HostFilter::On).unwrap().unwrap();
+        let pending = framing::head(&mut buffer, framing::HostFilter::On).unwrap().unwrap();
         assert_eq!(pending.head.method, Some(framing::Method::Get));
         assert_eq!(pending.head.path, framing::Path::Rpc);
         assert_eq!(buffer, b"");
@@ -697,8 +695,7 @@ async fn request_target_length_refuses_only_beyond_the_limit_with_http_414() {
     for length in [65_535, 65_536] {
         let target = format!("/{}", "x".repeat(length - 1));
         let mut buffer = format!("GET {target} HTTP/1.1\r\n\r\n").into_bytes();
-        let refusal =
-            framing::Last::default().head(&mut buffer, framing::HostFilter::On).unwrap_err();
+        let refusal = framing::head(&mut buffer, framing::HostFilter::On).unwrap_err();
         assert_eq!(refusal, framing::Refusal::TargetTooLong);
         connection.refuse(refusal);
         assert_eq!(

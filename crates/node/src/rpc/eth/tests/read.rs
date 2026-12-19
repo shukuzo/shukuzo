@@ -432,7 +432,7 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
         crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap(),
         None,
         &handle,
-        crate::rpc::answer::self_admitted(node.module.clone(), &names),
+        crate::rpc::answer::pool_exempt(node.module.clone(), &names),
         Vec::new(),
         None,
         Arc::clone(&node.pool),

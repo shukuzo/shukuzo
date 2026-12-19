@@ -132,7 +132,7 @@ fn block_list(hashes: Vec<Option<H256>>, limit: usize, output: &mut Vec<u8>) {
 /// `state_getStorage` as sc-rpc's `FullState::storage` answers it (`state_full.rs:246-254`):
 /// the value at the block named, or at `client`'s best, read from `store`.
 fn storage(client: Arc<Client>, store: Arc<Store>) -> Point {
-    Arc::new(move |params, output, _| {
+    Arc::new(move |params, output, limit| {
         let StorageParams { key, hash } = crate::rpc::parameters(&params, |sequence| {
             Ok(StorageParams {
                 key: sequence.next().map_err(Box::new)?,
@@ -146,7 +146,16 @@ fn storage(client: Arc<Client>, store: Arc<Store>) -> Point {
         match store.value(&hash, &key.0).map_err(|error| {
             crate::rpc::state_error(Error::Client(Box::new(sp_blockchain::Error::from(error))))
         })? {
-            Some(value) => bytes(&value, output),
+            Some(value) => {
+                // reason: reserve the exact hex string and closing brace so pushing them never
+                // doubles a multi-megabyte storage answer's buffer before it is charged.
+                if let Some(needed) = value.len().checked_mul(2).and_then(|hex| hex.checked_add(5))
+                    && output.len().saturating_add(needed) <= limit
+                {
+                    output.reserve_exact(needed);
+                }
+                bytes(&value, output);
+            }
             None => output.extend_from_slice(b"null"),
         }
         Ok(())

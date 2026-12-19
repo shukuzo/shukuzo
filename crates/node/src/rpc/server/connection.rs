@@ -275,7 +275,6 @@ pub(crate) struct Connection {
     pub methods: Arc<Methods>,
     pub peer: SocketAddr,
     pub stop: watch::Receiver<bool>,
-    pub last: framing::Last,
     pub parking: Parking,
     /// The socket's place, taken at accept, and its first-request deadline.
     pub socket: crate::sockets::Socket,
@@ -295,10 +294,9 @@ enum Next {
     Upgrade(Box<Option<Limiter>>),
 }
 
-/// A JSON-RPC answer: a response, or a point entry's answer written to the output from an offset.
+/// A JSON-RPC answer: a response, or an invalid body.
 enum Answer {
     Response(Option<call::Reply>),
-    Written(usize),
     /// The body is neither a single call nor a batch.
     Invalid,
 }
@@ -347,7 +345,7 @@ impl Connection {
             connection,
             answers: Arc::clone(&self.shared.answers),
             answer_slots: Arc::clone(&self.shared.answer_slots),
-            self_admitted: Arc::clone(&self.shared.self_admitted),
+            pool_exempt: Arc::clone(&self.shared.pool_exempt),
             id,
             max_response: self.endpoint.max_response,
             batch: self.endpoint.batch,
@@ -385,7 +383,7 @@ impl Connection {
                 break;
             }
             let filter = if self.endpoint.hosts { HostFilter::On } else { HostFilter::Off };
-            let mut pending = match self.last.head(self.read.bytes_mut(), filter) {
+            let mut pending = match framing::head(self.read.bytes_mut(), filter) {
                 Ok(Some(pending)) => pending,
                 Ok(None) => match self.fill(self.endpoint.input_limit()).await {
                     Filled::More => continue,
@@ -561,7 +559,6 @@ impl Connection {
                 };
                 self.json(&pending, http::StatusCode::OK, Chunk::from(reply), next)
             }
-            Answer::Written(at) => self.written(&pending, at, next),
         }
     }
 
@@ -666,11 +663,7 @@ impl Connection {
         let inline = {
             let input = body.bytes(self.read.bytes());
             call::shape(input).map(|(shape, bytes)| {
-                (
-                    shape,
-                    input.len() - bytes.len(),
-                    calls.inline(shape, bytes, limiter, self.output.bytes()),
-                )
+                (shape, input.len() - bytes.len(), calls.inline(shape, bytes, limiter))
             })
         };
         match inline {
@@ -712,40 +705,7 @@ impl Connection {
                 consume(&mut self.read, body.buffered());
                 Some(Answer::Response(answer))
             }
-            Some((_, _, call::Inline::Written(at))) => {
-                consume(&mut self.read, body.buffered());
-                Some(Answer::Written(at))
-            }
         }
-    }
-
-    /// Queues the head of an answer written in place from `at`, before the answer.
-    fn written(&mut self, pending: &Pending, at: usize, next: Next) -> Next {
-        let output = self.output.bytes();
-        let length = output.len() - at;
-        let end = output.len();
-        let template = &mut self.last.answer;
-        if template.is_empty() {
-            framing::status(template, http::StatusCode::OK, pending.head.version());
-            framing::header(template, "content-type", JSON);
-            self.endpoint.cors(&pending.head, template, CorsHeaders::Appended);
-            if let Some(connection) = connection(&pending.head, &next) {
-                framing::header(template, "connection", connection.as_bytes());
-            }
-            template.extend_from_slice(b"content-length: ");
-        }
-        output.extend_from_slice(template);
-        framing::length_end(output, length);
-        // reason: the head, written after the answer whose length it gives, moves before it.
-        let head = output.len() - end;
-        let written = output.get_mut(at..).expect("the answer starts within the output");
-        assert!(head <= written.len());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the assertion above bounds the distance by the slice's length"
-        )]
-        written.rotate_right(head);
-        next
     }
 
     /// The health proxy's answers (`middleware/node_health.rs:78-156`), outside CORS.
