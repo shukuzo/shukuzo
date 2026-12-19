@@ -391,14 +391,14 @@ fn output_admission_sees_the_validated_length_once() {
         let mut ext = BasicExternalities::default();
         let observed = Arc::new(Mutex::new(None));
         let witness = Arc::clone(&observed);
-        ext.register_extension(OutputAdmission::new(move |len| {
-            *witness.lock() = Some(len);
-            admit
+        ext.register_extension(OutputAdmission::new(move |bytes| {
+            *witness.lock() = Some(Vec::from(bytes));
+            if admit { Some(Vec::new()) } else { None }
         }));
         let result = executor.call(&mut ext, &code, "echo", input, CallContext::Offchain).0;
-        assert_eq!(*observed.lock(), Some(expected.len()));
+        assert_eq!(observed.lock().as_deref(), Some(expected.as_slice()));
         if admit {
-            assert_eq!(result.unwrap(), expected);
+            assert_eq!(result.unwrap(), Vec::<u8>::new());
         } else {
             assert_matches!(
                 result,

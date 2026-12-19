@@ -1856,14 +1856,19 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
         (well_known_keys::CODE.to_vec(), code.clone()),
         (event_key.clone(), Vec::<AccountRecord>::new().encode()),
     ]);
-    let corrupt =
-        BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (event_key, vec![0xFF, 0xFF])]);
+    let corrupt = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), code),
+        (event_key, vec![0xFF; 512 << 10]),
+    ]);
     let (_corrupt_dir, corrupt_store, _, _) = tests::closed(
         vec![valid.clone(), corrupt, valid],
         [Vec::new(), Vec::new(), Vec::new()],
         None,
         &[],
     );
+    let small = tests::session(&corrupt_store, 256 << 10).await;
+    tests::refused_growth(&small, "SELECT block, event FROM events WHERE block >= 4093", "events")
+        .await;
     let head = Head::new(Arc::clone(&corrupt_store));
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     for limit in ["", " LIMIT 1"] {
@@ -2644,6 +2649,31 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
     let last = first + u32::try_from(STREAMED_BLOCKS).unwrap() - 1;
     let budget = 5 * crate::table::BATCH_BYTES;
     let mut session = tests::session(&store, budget).await;
+    let (socket, server) = crate::boundary::tests::pair(store.read_view());
+    let requests = crate::probe::tests::Watch::requests(&socket);
+    {
+        let client = Arc::new(crate::boundary::Client::connect(socket).unwrap().unwrap());
+        let range = first..=first + 1;
+        let mut prepared = crate::lookup::Request::member(&client, Occurrence::Calls)
+            .prepare(
+                range.clone(),
+                shukuzo_store::import::Direction::Forward,
+                &session.state().runtime_env().memory_pool,
+            )
+            .unwrap();
+        let tags = accounts::LargeCall::Ledger(accounts::LargeLedger::Store(Vec::new())).encode();
+        let mut groups = prepared
+            .enter(range.clone(), Some(Entry::Extrinsics), Some(&tags[..2]), None)
+            .unwrap()
+            .grouped();
+        let before = requests.passes();
+        for block in range {
+            let group = groups.next_group(|row, _| Ok((row.block, ()))).unwrap().unwrap();
+            assert_eq!((group.block, group.rows.len()), (block, STREAMED_PER_BLOCK));
+        }
+        assert_eq!(requests.passes(), before + 1);
+    }
+    server.join().unwrap().unwrap();
     let count = tests::rows(
         &mut session,
         &format!("SELECT count(*) FROM calls.Ledger.Store WHERE block BETWEEN {first} AND {last}"),
@@ -2653,6 +2683,14 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
         count.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
         i64::try_from(STREAMED_BLOCKS * STREAMED_PER_BLOCK).unwrap()
     );
+
+    let small = tests::session(&store, payload_len * 2).await;
+    tests::refused_growth(
+        &small,
+        &format!("SELECT extrinsic FROM calls.Ledger.Store WHERE block = {first}"),
+        "indexed body",
+    )
+    .await;
 
     let mut forward = Vec::with_capacity(STREAMED_BLOCKS * STREAMED_PER_BLOCK);
     for block in first..=last {

@@ -79,9 +79,7 @@ impl Projection {
             } => (entry, None),
             Read::Point {
                 entry,
-                view: _,
-                head: _,
-                sources: _,
+                client: _,
                 block,
                 blocks: _,
                 prefix: _,
@@ -133,7 +131,7 @@ impl Projection {
                 history::Declared::Bodies { source: body, calls: _ } => Some(body),
                 history::Declared::Storage(_) => None,
             };
-            aligned.require(view, block, body, &mut self.output)?;
+            aligned.require(&view.declarations, block, body, &mut self.output)?;
         }
         if !matches!(
             input.read,
@@ -246,9 +244,7 @@ impl Projection {
             } => entry,
             Read::Point {
                 entry: _,
-                view: _,
-                head: _,
-                sources: _,
+                client: _,
                 block: _,
                 blocks: _,
                 prefix: _,
@@ -329,8 +325,7 @@ impl Projection {
     /// being read or they have ended.
     fn owned(&mut self, bound: NonZeroUsize) -> Result<bool> {
         let Some(native::Source::Owned(rows)) = &mut self.rows else { return Ok(false) };
-        let Some(next) = rows.next() else { return Ok(false) };
-        let (index, native) = next?;
+        let Some((index, native)) = rows.advance()? else { return Ok(false) };
         let versions: core::result::Result<Vec<_>, _> = native.iter().map(Row::version).collect();
         let versions = versions.map_err(crate::error::external("history"))?;
         self.decoder = Some(self.decoded(index, &versions, bound)?);
@@ -434,7 +429,7 @@ pub(crate) fn batches(
         .any(|input| input.typed.as_deref().is_some_and(history::Typed::uses_errors));
     let errors = if uses_errors && let Some(view) = &source.view {
         Some(crate::errors::Errors::new(
-            view.clone(),
+            view.declarations.clone(),
             source.ss58,
             crate::errors::ResolutionPoint::Execution,
             output.split(0),

@@ -65,8 +65,11 @@ pub(crate) struct Tables {
 }
 
 /// The head's execution code: its hash and declared pallet/storage entry names.
-pub(crate) struct HeadCode {
+#[derive(Debug, parity_scale_codec::Decode, parity_scale_codec::Encode)]
+pub struct HeadCode {
+    /// Hash of the code that executed this head.
     pub hash: [u8; CODE_HASH_BYTES],
+    /// Pallets and their declared storage entries.
     pub pallets: Vec<(String, Vec<String>)>,
 }
 
@@ -86,12 +89,16 @@ pub(crate) struct Statement {
     pub preparation: OnceLock<Arc<Preparation>>,
     /// The publication that owns the inputs while planning and result status choose them.
     pub view: ReadView,
+    /// Statement boundary client serving node-owned reads for this statement.
+    pub client: Arc<crate::boundary::Client>,
     pub declarations_only: bool,
 }
 
 impl fmt::Debug for Statement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Statement").field("head", &self.tables.head.hash()).finish_non_exhaustive()
+        f.debug_struct("Statement")
+            .field("head", &self.client.open().head.hash())
+            .finish_non_exhaustive()
     }
 }
 
@@ -633,14 +640,16 @@ impl Statement {
         clippy::disallowed_types,
         reason = "the statement starts with empty once cells populated during materialization"
     )]
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         tables: Arc<Tables>,
         view: ReadView,
+        executor: Option<Arc<call::Executor>>,
         parameters: ParamValues,
         state: &SessionState,
         relations: Relations,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let client = crate::boundary::loopback(view.clone(), &tables.head, executor)?;
+        Ok(Self {
             tables,
             pool: Arc::clone(&state.runtime_env().memory_pool),
             parameters,
@@ -648,8 +657,9 @@ impl Statement {
             fields: FieldOwners::default(),
             preparation: OnceLock::new(),
             view,
+            client,
             declarations_only: relations == Relations::Declared,
-        }
+        })
     }
 
     pub(crate) fn storage_declarations(
@@ -1884,6 +1894,8 @@ pub(crate) mod tests {
             pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
         ) -> Self {
             let view = tables.store.read_view();
+            let client = crate::boundary::loopback(view.clone(), &tables.head, None)
+                .expect("pinned test statement opens a loopback boundary client");
             Self {
                 tables: Arc::clone(tables),
                 pool: Arc::clone(pool),
@@ -1892,6 +1904,7 @@ pub(crate) mod tests {
                 fields: FieldOwners::default(),
                 preparation: OnceLock::new(),
                 view,
+                client,
                 declarations_only: false,
             }
         }

@@ -25,12 +25,13 @@ use shukuzo_store::{ErrorKind, ReadView, Store, StoreError, schema};
 use sp_core::H256;
 use sp_runtime::generic::BlockId;
 
+use crate::boundary::{Client, Failure, Method};
 use crate::error::{self, SqlError};
 use crate::session::control::StatementControl;
 use crate::{block, storage, table};
 
 mod declared;
-mod output;
+pub(crate) mod output;
 #[cfg(test)]
 mod tests;
 
@@ -42,7 +43,7 @@ pub(crate) enum Function {
 }
 
 impl Function {
-    const fn kind(self) -> &'static str {
+    pub(crate) const fn kind(self) -> &'static str {
         match self {
             Self::Entry => "entry",
             Self::Api => "runtime API",
@@ -62,12 +63,11 @@ struct Descriptor {
 #[derive(Default)]
 pub(crate) struct Functions(BTreeMap<Arc<str>, Arc<Descriptor>>);
 
-/// The names used by a statement share one view, pin and charge owner.
+/// The names used by a statement share its client and charge owner.
 pub(crate) struct Bindings<'plan> {
     functions: &'plan Arc<Functions>,
     state: &'plan mut SessionState,
     statement: &'plan crate::tables::Statement,
-    executor: Option<&'plan Arc<Executor>>,
     control: &'plan Arc<StatementControl>,
     names: Option<&'plan mut Vec<Arc<str>>>,
     scope: Option<Arc<Scope>>,
@@ -79,10 +79,9 @@ impl<'plan> Bindings<'plan> {
         state: &'plan mut SessionState,
         statement: &'plan crate::tables::Statement,
         control: &'plan Arc<StatementControl>,
-        executor: Option<&'plan Arc<Executor>>,
         names: Option<&'plan mut Vec<Arc<str>>>,
     ) -> Self {
-        Self { functions, state, statement, executor, control, names, scope: None }
+        Self { functions, state, statement, control, names, scope: None }
     }
 
     pub(crate) fn listing(&mut self) -> Arc<Listing> {
@@ -102,8 +101,7 @@ impl<'plan> Bindings<'plan> {
             Arc::new(Scope {
                 view: self.statement.view.clone(),
                 head: self.statement.tables.head.clone(),
-                pin: parking_lot::Mutex::new(None),
-                executor: self.executor.cloned(),
+                client: Arc::clone(&self.statement.client),
                 control: Arc::clone(self.control),
             })
         }))
@@ -246,8 +244,7 @@ impl Functions {
 struct Scope {
     view: ReadView,
     head: Finalized,
-    pin: parking_lot::Mutex<Option<Pin>>,
-    executor: Option<Arc<Executor>>,
+    client: Arc<Client>,
     control: Arc<StatementControl>,
 }
 
@@ -323,27 +320,21 @@ fn describe_target(name: &str, target: &Target) -> (Signature, Documentation, Fi
 
 fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
     crate::probe::count(crate::probe::Site::Resolve { store: scope.view.store() }, 1);
+    let head = scope.client.open().head.number;
     if let Some(other) = descriptor.conflict {
         return Err(DataFusionError::Plan(format!(
-            "{} names both a {} and a {} at block {}",
+            "{} names both a {} and a {} at block {head}",
             descriptor.name,
             descriptor.function.kind(),
-            other.kind(),
-            scope.head.header().number
+            other.kind()
         )));
     }
     match descriptor.function {
         Function::Entry => {
             let name = &descriptor.entry;
-            let history = storage::Declared::read(
-                &scope.view,
-                name,
-                scope.head.header().number,
-                scope.charge()?,
-            )?;
-            let (chain, current) =
-                history.point(name, scope.head.header().number, &mut scope.charge()?)?;
-            let columns = storage::chain_shape(None, name, scope.head.header().number, &chain)?;
+            let history = storage::Declared::read(&scope.view, name, head, scope.charge()?)?;
+            let (chain, current) = history.point(name, head, &mut scope.charge()?)?;
+            let columns = storage::chain_shape(None, name, head, &chain)?;
             Ok(Target::Entry { history, columns, current })
         }
         Function::Api | Function::View => {
@@ -381,53 +372,87 @@ impl Scope {
         table::charge(Arc::new(memory))
     }
 
-    fn at(&self, clock: &shukuzo_store::Clock, time: &ScalarValue) -> Result<u32> {
-        let at = block::time::instant(time).expect("the signature requires a timestamp");
-        block::time::resolve(clock, self.head.header().number, at, &format!("{time}"))
+    fn clock(&self) -> Result<()> {
+        if let Err(error) = &self.client.open().clock {
+            return Err(timestamp_error(error.clone()));
+        }
+        Ok(())
+    }
+
+    fn at(&self, time: &ScalarValue) -> Result<Option<u32>> {
+        self.clock()?;
+        if time.is_null() {
+            return Ok(None);
+        }
+        let blocks = self.client.resolve(vec![instant(time)]).map_err(Failure::into_error)?;
+        let [block] = blocks.as_slice() else { return Err(Failure::Malformed.into_error()) };
+        Ok(Some(*block))
     }
 
     fn points(&self, point: &[ColumnarValue], rows: usize) -> Result<UInt32Array> {
         match point {
-            [] => Ok(UInt32Array::from_value(self.head.header().number, rows)),
+            [] => Ok(UInt32Array::from_value(self.client.open().head.number, rows)),
             [block] => Ok(block
                 .cast_to(&DataType::UInt32, None)?
                 .into_array(rows)?
                 .as_primitive::<UInt32Type>()
                 .clone()),
-            [_, time] => {
-                let clock = self.view.clock().map_err(error::external("timestamp"))?;
-                let times = time.to_array(rows)?;
-                let mut blocks = UInt32Array::builder(rows);
-                for row in 0..rows {
-                    if times.is_null(row) {
-                        blocks.append_null();
-                        continue;
-                    }
-                    let instant = ScalarValue::try_from_array(&times, row)?;
-                    blocks.append_value(self.at(&clock, &instant)?);
-                }
-                Ok(blocks.finish())
-            }
+            [_, ColumnarValue::Scalar(time)] => match self.at(time)? {
+                Some(block) => Ok(UInt32Array::from_value(block, rows)),
+                None => Ok(UInt32Array::new_null(rows)),
+            },
+            [_, ColumnarValue::Array(times)] => self.timestamps(times),
             _ => unreachable!("the signature admits one block or timestamp"),
         }
     }
 
-    fn pin(&self, block: u32) -> Result<H256> {
-        let mut held = self.pin.lock();
-        if let Some(pin) = held.as_ref() {
-            if block == pin.block {
-                return Ok(pin.hash);
+    fn timestamps(&self, times: &ArrayRef) -> Result<UInt32Array> {
+        self.clock()?;
+        let mut blocks = UInt32Array::builder(times.len());
+        for start in (0..times.len()).step_by(TIMES) {
+            let end = (start + TIMES).min(times.len());
+            let mut instants = Vec::with_capacity(end - start);
+            for row in start..end {
+                if times.is_valid(row) {
+                    instants.push(instant(&ScalarValue::try_from_array(times, row)?));
+                }
             }
-            if block > pin.block && block <= self.head.header().number {
-                drop(held);
-                return hash_at(&self.view, block);
+            let count = instants.len();
+            if count == 0 {
+                blocks.append_nulls(end - start);
+                continue;
+            }
+            let resolved = self.client.resolve(instants).map_err(Failure::into_error)?;
+            if resolved.len() != count {
+                return Err(Failure::Malformed.into_error());
+            }
+            if count == end - start {
+                blocks.append_slice(&resolved);
+                continue;
+            }
+            let mut values = resolved.into_iter();
+            for row in start..end {
+                if times.is_valid(row) {
+                    blocks.append_option(values.next());
+                } else {
+                    blocks.append_null();
+                }
             }
         }
-        let pin = Pin::try_new(&self.view, &self.head, block)?;
-        let hash = pin.hash;
-        *held = Some(pin);
-        Ok(hash)
+        Ok(blocks.finish())
     }
+}
+
+/// Each instant carries an i128 and a length-prefixed decimal i64. Leave room for the envelope.
+const TIMES: usize = crate::boundary::MAX_REQUEST_BYTES / 64;
+
+fn timestamp_error(error: Failure) -> DataFusionError {
+    error.into_error().context("timestamp")
+}
+
+fn instant(time: &ScalarValue) -> (i128, String) {
+    let at = block::time::instant(time).expect("the signature requires a timestamp");
+    (at, format!("{time}"))
 }
 
 impl ScalarUDFImpl for Callable {
@@ -487,21 +512,18 @@ impl ScalarUDFImpl for Callable {
         if let Target::Method(methods) = self.target()? {
             let scope = &self.0.scope;
             let block = match args.get(methods.inputs().len()..) {
-                Some([]) => Some(scope.head.header().number),
+                Some([]) => Some(scope.client.open().head.number),
                 Some([Expr::Literal(block, _)]) => {
                     let ScalarValue::UInt32(point) = block.cast_to(&DataType::UInt32)? else {
                         unreachable!("a block is an unsigned 32-bit integer")
                     };
                     point
                 }
-                Some([_, Expr::Literal(time, _)]) if !time.is_null() => {
-                    let clock = scope.view.clock().map_err(error::external("timestamp"))?;
-                    Some(scope.at(&clock, time)?)
-                }
+                Some([_, Expr::Literal(time, _)]) if !time.is_null() => scope.at(time)?,
                 _ => None,
             };
             if let Some(block) = block {
-                let _ = scope.pin(block)?;
+                let _ = scope.client.pin(vec![block]).map_err(Failure::into_error)?;
             }
         }
         Ok(ExprSimplifyResult::Original(args))
@@ -612,13 +634,35 @@ pub(crate) type Executor =
 
 /// Holds the range's lowest finalized state. Pruning preserves states above the lowest pin.
 #[clippy::has_significant_drop]
-struct Pin {
+pub(crate) struct Pin {
     store: Arc<Store>,
     hash: H256,
     block: u32,
 }
 
 impl Pin {
+    pub(crate) fn at(
+        slot: &parking_lot::Mutex<Option<Self>>,
+        view: &ReadView,
+        head: &Finalized,
+        block: u32,
+    ) -> Result<H256> {
+        let mut held = slot.lock();
+        if let Some(pin) = held.as_ref() {
+            if block == pin.block {
+                return Ok(pin.hash);
+            }
+            if block > pin.block && block <= head.header().number {
+                drop(held);
+                return hash_at(view, block);
+            }
+        }
+        let pin = Self::try_new(view, head, block)?;
+        let hash = pin.hash;
+        *held = Some(pin);
+        Ok(hash)
+    }
+
     fn try_new(view: &ReadView, head: &Finalized, first: u32) -> Result<Self> {
         view.require_state_range(head, &(first..=first))
             .map_err(error::external("runtime call state coverage"))?;
@@ -701,16 +745,48 @@ impl fmt::Display for Descriptor {
 }
 
 impl Descriptor {
-    fn export(&self) -> String {
+    fn method(&self) -> Method {
+        let name = String::from(self.name.as_ref());
         match self.function {
-            Function::Api => frame_decode::runtime_apis::encode_runtime_api_name(
-                self.entry.schema().expect("a method has an owner"),
-                self.entry.table(),
-            ),
-            Function::View => String::from(frame_decode::view_functions::RUNTIME_API_NAME),
+            Function::Api => Method::Api {
+                name,
+                export: frame_decode::runtime_apis::encode_runtime_api_name(
+                    self.entry.schema().expect("a method has an owner"),
+                    self.entry.table(),
+                ),
+            },
+            Function::View => Method::View(name),
             Function::Entry => unreachable!("storage does not call the executor"),
         }
     }
+}
+
+pub(crate) fn require_view(
+    executor: &Executor,
+    view: &ReadView,
+    at: &(H256, u32),
+    name: &str,
+    charge: &mut Charge,
+) -> Result<()> {
+    let (hash, block) = *at;
+    if CallExecutor::runtime_version(executor, hash)
+        .map_err(error::external("view function"))?
+        .api_version(&sp_core::hashing::blake2_64(b"RuntimeViewFunction"))
+        .is_some()
+    {
+        return Ok(());
+    }
+    let Some(run) =
+        view.post_state_runtime(block, charge).map_err(error::external("view function"))?
+    else {
+        return Err(error::external("view function")(StoreError::RecordMismatch));
+    };
+    Err(DataFusionError::Plan(format!(
+        "The runtime at block {block} (spec {}, blocks {} to {}) declares no view function {name}.",
+        run.spec,
+        run.blocks.start(),
+        run.blocks.end(),
+    )))
 }
 
 fn values(
@@ -720,15 +796,14 @@ fn values(
     inputs: &[ColumnarValue],
     points: &UInt32Array,
 ) -> Result<ArrayRef> {
-    let Some(executor) = &scope.executor else {
+    if !scope.client.open().executor {
         return Err(DataFusionError::Plan(format!("{request} needs the node's runtime executor")));
-    };
+    }
     let MemoryLimit::Finite(limit) = scope.control.pool().memory_limit() else {
         return Err(DataFusionError::Internal(String::from(
             "runtime calls require a finite query memory limit",
         )));
     };
-    let export = request.export();
     let mut charge = methods.charge()?;
     let mut workspace = charge.split(0);
     let mut outputs = Vec::new();
@@ -742,47 +817,36 @@ fn values(
             continue;
         };
         let mut input_charge = workspace.split(0);
-        let hash = scope
-            .pin(block)
-            .map_err(|error| error.context(format!("{request} at block {block}")))?;
-        let Some((index, input)) = methods.input(scope, inputs, row, block, &mut input_charge)?
-        else {
+        let encoded = methods.input(scope, inputs, row, block, &mut input_charge);
+        // The node pins each invocation. Even a skipped input must report unavailable state first.
+        if !matches!(encoded, Ok(Some(_))) {
+            let _ = scope
+                .client
+                .pin(vec![block])
+                .map_err(Failure::into_error)
+                .map_err(|error| error.context(format!("{request} at block {block}")))?;
+        }
+        let Some((index, input)) = encoded? else {
             outputs.push(None);
             continue;
         };
-        if matches!(request.function, Function::View)
-            && CallExecutor::runtime_version(executor.as_ref(), hash)
-                .map_err(error::external("view function"))?
-                .api_version(&sp_core::hashing::blake2_64(b"RuntimeViewFunction"))
-                .is_none()
-        {
-            let Some(run) = scope
-                .view
-                .post_state_runtime(block, &mut input_charge)
-                .map_err(error::external("view function"))?
-            else {
-                return Err(error::external("view function")(StoreError::RecordMismatch));
-            };
-            return Err(DataFusionError::Plan(format!(
-                "The runtime at block {block} (spec {}, blocks {} to {}) declares no view function {}.",
-                run.spec,
-                run.blocks.start(),
-                run.blocks.end(),
-                request.name
-            )));
+        let returns = scope
+            .client
+            .runtime_calls(request.method(), vec![(block, input)])
+            .map_err(Failure::into_error)?;
+        let Ok([output]) = <[_; 1]>::try_from(returns) else {
+            return Err(Failure::Malformed.into_error());
+        };
+        drop(input_charge);
+        if let Err(error) = workspace.grow(output.capacity()) {
+            let failure = error::external("runtime call decode")(StoreError::from(error));
+            return Err(result_size(failure, output.len(), limit)
+                .context(format!("{request} at block {block}")));
         }
-        let output = output::call(
-            executor.as_ref(),
-            &(hash, block),
-            &(&export, &input),
-            workspace.split(0),
-            limit,
-        )
-        .map_err(|error| error.context(format!("{request} at block {block}")))?;
-        bytes += output.bytes().len();
+        bytes += output.len();
         outputs.push(Some((block, index, output)));
     }
-    decode(methods, request, scope, outputs, charge)
+    decode(methods, request, scope, outputs, workspace, charge)
         .map_err(|error| result_size(error, bytes, limit))
 }
 
@@ -791,13 +855,16 @@ fn decode(
     request: &Descriptor,
     scope: &Scope,
     outputs: Vec<Option<(u32, usize, output::Output)>>,
+    held: Charge,
     mut charge: Charge,
 ) -> Result<ArrayRef> {
     let mut workspace = charge.split(0);
     let mut errors = if methods.uses_errors() {
         Some(crate::errors::Errors::new(
             scope.view.clone(),
-            crate::ss58::format(scope.view.store().chain().ss58_format()),
+            crate::ss58::format(
+                scope.client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from),
+            ),
             crate::errors::ResolutionPoint::Post,
             workspace.split(0),
         ))
@@ -806,7 +873,9 @@ fn decode(
     };
     let programs = methods.programs(scope, &outputs, &mut workspace)?;
     let Some((first_span, first_index, first)) = programs.first() else {
-        let empty = arrow::array::new_null_array(methods.field().data_type(), outputs.len());
+        let rows = outputs.len();
+        drop((outputs, held));
+        let empty = arrow::array::new_null_array(methods.field().data_type(), rows);
         return schema::output::array(&empty, charge)
             .map_err(error::external("runtime call result"));
     };
@@ -818,9 +887,9 @@ fn decode(
             continue;
         };
         let value = if matches!(request.function, Function::View) {
-            unwrap_view(&request.name, output.bytes())?
+            unwrap_view(&request.name, output)?
         } else {
-            output.bytes()
+            output.as_slice()
         };
         let resolver = errors.as_mut().map(|errors| (*block, errors.as_resolver()));
         if *index != active.1 || !active.0.contains(block) {
@@ -844,6 +913,6 @@ fn decode(
         builder = next;
     }
     let column = builder.finish(&mut charge).map_err(invalid_result)?;
-    drop(outputs);
+    drop((outputs, held));
     schema::output::array(column.value(), charge).map_err(error::external("runtime call result"))
 }

@@ -15,7 +15,7 @@ pub(crate) mod compile;
 pub(crate) mod definition;
 pub(crate) mod reader;
 
-pub use definition::{Arm, Constant, Definition, Domain, Hashers, Method, Storage};
+pub use definition::{Arm, Constant, Definition, Domain, Hashers, Method, References, Storage};
 use parity_scale_codec::{Decode, Encode};
 pub use reader::{
     DefinitionRun, Definitions, ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, EventRecord,
@@ -74,7 +74,7 @@ type Table<'transaction> =
     redb::Table<'transaction, ((u8, &'static str), (&'static str, u32)), &'static [u8]>;
 
 /// What a declared name is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
 pub enum Kind {
     /// A storage entry of a pallet.
     Storage,
@@ -142,7 +142,7 @@ impl Kind {
 }
 
 /// A reader's decoder for a declaration, resolved against the code in force at its state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub enum Held {
     /// The runtimes from this state on answer for their metadata.
     Typed {
@@ -261,7 +261,7 @@ impl Outcomes {
 pub type Resolution = Result<Outcomes, Unread>;
 
 /// The structural facts of a code and the full interval of blocks it executed.
-#[derive(Debug)]
+#[derive(Debug, Decode, Encode)]
 pub struct Run {
     /// The first and last block typed by this selection, including genesis for state zero.
     pub blocks: core::ops::RangeInclusive<u32>,
@@ -637,11 +637,13 @@ pub(crate) fn names<
     table: &Table,
     kind: Kind,
     states: core::ops::RangeInclusive<u32>,
+    charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
     let mut names = BTreeMap::<String, BTreeSet<String>>::new();
     // Missing and unread runtimes leave the preceding name steps in place.
     let mut from = None;
     for selection in selections(table, states.clone())?.rev() {
+        crate::import::check(charge)?;
         let (state, runtime) = selection?;
         if matches!(runtime, Runtime::Read(_)) {
             from = Some(state.max(*states.start()));
@@ -652,7 +654,9 @@ pub(crate) fn names<
     }
     let Some(from) = from else { return Ok(names) };
     let (first, end) = (kind.tag(), kind.tag().saturating_add(1));
-    for row in table.range(((first, ""), ("", 0))..((end, ""), ("", 0)))? {
+    let rows = table.range(((first, ""), ("", 0))..((end, ""), ("", 0)))?;
+    for (position, row) in rows.enumerate() {
+        crate::import::check_batch(charge, position)?;
         let (key, value) = row?;
         let ((_, pallet), (member, block)) = key.value();
         if pallet.is_empty() || block > *states.end() {
@@ -663,7 +667,18 @@ pub(crate) fn names<
         }
         // The leading Option tag records presence even when the type is unreadable.
         if Option::<()>::decode(&mut value.value())?.is_some() {
-            let _ = names.entry(String::from(pallet)).or_default().insert(String::from(member));
+            if !names.contains_key(pallet) {
+                charge.grow(
+                    crate::availability::tree_bytes::<(String, BTreeSet<String>)>(1)?
+                        + pallet.len(),
+                )?;
+                let _ = names.insert(String::from(pallet), BTreeSet::new());
+            }
+            let entries = names.get_mut(pallet).expect("the pallet was just inserted");
+            if !entries.contains(member) {
+                charge.grow(crate::availability::tree_bytes::<String>(1)? + member.len())?;
+                let _ = entries.insert(String::from(member));
+            }
         } else if block <= from
             && let Some(entries) = names.get_mut(pallet)
         {
@@ -709,7 +724,7 @@ pub(crate) fn selections<
 }
 
 /// An uninterrupted interval executed by one code, even if its metadata is unreadable.
-#[derive(Debug)]
+#[derive(Debug, Decode, Encode)]
 pub struct Execution {
     /// The blocks the code executed, including genesis for state zero.
     pub blocks: core::ops::RangeInclusive<u32>,

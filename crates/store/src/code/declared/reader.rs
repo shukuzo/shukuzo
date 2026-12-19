@@ -1,11 +1,12 @@
 //! Resolves each name in the selection that types the source state.
 
 use core::fmt;
-use core::iter::Peekable;
+use core::iter::{Enumerate, Peekable};
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use parity_scale_codec::{Decode, Encode};
 use scale_info::Path;
 use scale_info::form::PortableForm;
 use shukuzo_core::decode::DecodeError;
@@ -43,7 +44,7 @@ fn required(layout: &Outer, kind: OuterEnum) -> Result<&Stored, StoreError> {
 }
 
 /// A declaration with the symbolic children used by this runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct Resolved {
     definition: Arc<Definition>,
     outer: [Outer; 2],
@@ -149,7 +150,7 @@ impl<'tree> EventRecord<'tree> {
 }
 
 /// A former prefix of this name, still present in storage after the declaration changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct Retained {
     /// The physical entry.
     pub prefix: [u8; code::HASH_BYTES],
@@ -185,7 +186,7 @@ fn retained(
 }
 
 /// A name's own change point. Outer declarations belong to the runtime that reads the value.
-#[derive(Debug)]
+#[derive(Debug, Decode, Encode)]
 pub struct Row {
     state: u32,
     definition: Result<Option<Arc<Definition>>, Arc<Unread>>,
@@ -276,6 +277,7 @@ pub(crate) fn steps(
         first += 1;
     }
     for item in table.range((name, (member, first))..=(name, (member, last)))? {
+        crate::import::check(charge)?;
         let (key, value) = item?;
         let state = key.value().1.1;
         let row = stored(kind, state, value.value(), charge, scratch)?;
@@ -398,6 +400,7 @@ pub(crate) fn read(
         history::push(&mut rows, (0, Held::Untyped(None)), charge)?;
     }
     for selection in selected {
+        crate::import::check(charge)?;
         let (state, runtime) = selection?;
         let Some(held) = step_held(state, &runtime, &names, &family, &rows, charge)? else {
             continue;
@@ -457,16 +460,9 @@ fn step_held(
 pub(crate) fn outers_at(
     read: &redb::ReadTransaction,
     state: u32,
-    trees: &[&Tree],
-    definitions: &[Tree],
+    needed: References,
     charge: &mut Charge,
 ) -> Result<(RangeInclusive<u32>, [Layout; 2]), StoreError> {
-    let mut needed = References::default();
-    for tree in trees {
-        let each = References::reachable(tree, definitions);
-        needed.calls |= each.calls;
-        needed.events |= each.events;
-    }
     if !needed.calls && !needed.events {
         return Ok((0..=u32::MAX, [None, None]));
     }
@@ -535,7 +531,7 @@ type DeclarationsWriteTable<'read> =
     redb::Table<'read, ((u8, &'static str), (&'static str, u32)), &'static [u8]>;
 
 /// When the caller needs a value's outer bindings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub enum ValueUse {
     /// Render a projected value or compare it with the preceding value.
     Always,
@@ -546,7 +542,7 @@ pub enum ValueUse {
 /// The declaration changes of one kind, in pallet, member and source-state order.
 pub struct Definitions {
     table: DeclarationsTable,
-    rows: Peekable<NameRows>,
+    rows: Peekable<Enumerate<NameRows>>,
     through: u32,
 }
 
@@ -556,7 +552,7 @@ impl Definitions {
         let table = view.committed().read.open_table(code::declared::DECLARATIONS)?;
         let first = ((kind.tag(), ""), ("", 0));
         let end = ((kind.tag() + 1, ""), ("", 0));
-        let rows = table.range(first..end)?.peekable();
+        let rows = table.range(first..end)?.enumerate().peekable();
         Ok(Self { table, rows, through })
     }
 
@@ -569,7 +565,17 @@ impl Definitions {
         usage: ValueUse,
         charge: &mut Charge,
     ) -> Result<Option<(u32, [Layout; 2])>, StoreError> {
-        let needed = References::reachable(tree, definitions);
+        self.layout(References::reachable(tree, definitions), states, usage, charge)
+    }
+
+    /// Resolves a value's reachable references through their next change.
+    pub fn layout(
+        &self,
+        needed: References,
+        states: &RangeInclusive<u32>,
+        usage: ValueUse,
+        charge: &mut Charge,
+    ) -> Result<Option<(u32, [Layout; 2])>, StoreError> {
         let (state, end) = (*states.start(), *states.end());
         if !needed.calls && !needed.events {
             return Ok((usage == ValueUse::Always).then_some((end, [None, None])));
@@ -592,7 +598,9 @@ impl Definitions {
     pub fn next_run(&mut self, charge: &mut Charge) -> Result<Option<DefinitionRun>, StoreError> {
         // Bound: consume at least one name row on each pass.
         loop {
-            let Some((key, value)) = self.rows.next().transpose()? else { return Ok(None) };
+            let Some((position, row)) = self.rows.next() else { return Ok(None) };
+            crate::import::check_batch(charge, position)?;
+            let (key, value) = row?;
             let (owner, (member, state)) = key.value();
             if owner.1.is_empty() || state > self.through {
                 continue;
@@ -608,7 +616,7 @@ impl Definitions {
             let (encoded, _) = value.value().split_at(value.value().len() - rest.len());
             let mut end = self.through;
             // Bound: consume only repeated steps of this name.
-            while let Some(Ok((next, bytes))) = self.rows.peek() {
+            while let Some((offset, Ok((next, bytes)))) = self.rows.peek() {
                 let (pallet, (name, at)) = next.value();
                 if pallet != owner || name != member || at > end {
                     break;
@@ -617,6 +625,7 @@ impl Definitions {
                     end = at - 1;
                     break;
                 }
+                crate::import::check_batch(charge, *offset)?;
                 let _ = self.rows.next();
             }
             return Ok(Some(DefinitionRun { key, step, states: state..=end }));
@@ -1245,7 +1254,7 @@ pub(crate) fn identities(
 }
 
 /// One declared pallet error arm active at a source state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Decode, Encode)]
 pub struct ErrorArm {
     /// The declaring pallet's name.
     pub pallet: String,
@@ -1256,7 +1265,7 @@ pub struct ErrorArm {
 }
 
 /// The lookup result for one `(pallet_index, error_index)` pair at a source state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Decode, Encode)]
 pub enum ErrorEntry {
     /// A unique declared error arm for this index pair.
     One(ErrorArm),
@@ -1265,7 +1274,7 @@ pub enum ErrorEntry {
 }
 
 /// An unread `Kind::Error` declaration retained for a source-state interval.
-#[derive(Debug)]
+#[derive(Debug, Decode, Encode)]
 pub struct UnreadError {
     /// The pallet name of the unread error declaration.
     pub pallet: String,
@@ -1278,7 +1287,7 @@ pub struct UnreadError {
 const _: () = assert!(size_of::<UnreadError>() <= 64, "unread error stays within one cache line");
 
 /// The error declarations active across one unchanged source-state interval.
-#[derive(Debug)]
+#[derive(Debug, Decode, Encode)]
 pub enum ErrorDeclarations {
     /// The runtime at this interval is typed; each active `Kind::Error` arm is indexed by
     /// `[pallet_index, error_index]`, and any unread error declarations are retained.
@@ -1294,7 +1303,7 @@ pub enum ErrorDeclarations {
 
 /// All `Kind::Error` declarations holding at a source state, together with the exact source-state
 /// interval over which both the selected runtime and every error row remain unchanged.
-#[derive(Debug)]
+#[derive(Debug, Decode, Encode)]
 pub struct ErrorsAt {
     /// The source-state interval over which `state` holds unchanged.
     pub states: RangeInclusive<u32>,
@@ -1322,12 +1331,16 @@ impl ErrorCollector<'_> {
         let row = stored(Kind::Error, at, &bytes, charge, &mut scratch)?;
         match row.definition {
             Err(reason) => {
-                charge.grow(size_of::<UnreadError>() + pallet.len() + member.len())?;
-                self.unread.push(UnreadError {
-                    pallet: String::from(pallet),
-                    member: String::from(member),
-                    reason,
-                });
+                charge.grow(pallet.len() + member.len())?;
+                history::push(
+                    &mut self.unread,
+                    UnreadError {
+                        pallet: String::from(pallet),
+                        member: String::from(member),
+                        reason,
+                    },
+                    charge,
+                )?;
             }
             Ok(None) => {}
             Ok(Some(definition)) => {
@@ -1367,16 +1380,21 @@ impl ErrorCollector<'_> {
                 }));
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
+                charge.grow(pallet.len() + member.len() + 1)?;
                 let label = format!("{pallet}.{member}");
-                charge.grow(size_of::<String>() + label.len())?;
                 match slot.get_mut() {
                     ErrorEntry::One(existing) => {
+                        charge.grow(
+                            2 * size_of::<String>()
+                                + existing.pallet.len()
+                                + existing.name.len()
+                                + 1,
+                        )?;
                         let first = format!("{}.{}", existing.pallet, existing.name);
-                        charge.grow(2 * size_of::<String>() + first.len())?;
                         *slot.get_mut() = ErrorEntry::Ambiguous(vec![first, label]);
                     }
                     ErrorEntry::Ambiguous(names) => {
-                        names.push(label);
+                        history::push(names, label, charge)?;
                     }
                 }
             }
@@ -1431,8 +1449,11 @@ pub(crate) fn errors_at(
     let start = (Kind::Error.tag(), "");
     let end = (Kind::Error.tag() + 1, "");
     let mut current: Option<(String, String)> = None;
-    let mut latest: Option<(u32, Vec<u8>)> = None;
-    for item in redb::ReadableTable::range(table, (start, ("", 0))..(end, ("", 0)))? {
+    let mut latest = None;
+    let (mut names, mut bytes) = (charge.split(0), charge.split(0));
+    let rows = table.range((start, ("", 0))..(end, ("", 0)))?;
+    for (position, item) in rows.enumerate() {
+        crate::import::check_batch(charge, position)?;
         let (key, value) = item?;
         let ((_, pallet), (member, at)) = key.value();
         if current
@@ -1442,12 +1463,14 @@ pub(crate) fn errors_at(
             if let Some((prev_pallet, prev_member)) = current.take() {
                 collector.finish_group(&prev_pallet, &prev_member, latest.take(), charge)?;
             }
+            names.resize(pallet.len() + member.len())?;
             current = Some((String::from(pallet), String::from(member)));
-            latest = None;
         }
         if at <= state {
             valid_from = valid_from.max(at);
-            latest = Some((at, value.value().to_vec()));
+            drop(latest.take());
+            bytes.resize(value.value().len())?;
+            latest = Some((at, Vec::from(value.value())));
         } else {
             valid_until = valid_until.min(at - 1);
         }

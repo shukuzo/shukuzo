@@ -1,3 +1,4 @@
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -40,6 +41,7 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, History, Occurrence};
 use shukuzo_store::{ReadView, StoreError, file};
 
+use crate::boundary::{self, Client, Handle};
 use crate::predicate::{self, Predicate};
 use crate::session::control::{BlockSet, StatementControl};
 use crate::tables::Statement;
@@ -50,7 +52,6 @@ mod decode;
 mod native;
 mod projection;
 
-pub(crate) use decode::timestamp_column;
 pub(crate) use native::{KeyWrite, KeyWriteSpec, KeyWrites, key_writes};
 pub(crate) use projection::ValuePaths;
 
@@ -63,10 +64,7 @@ pub(crate) fn changes(
     aligned: &Arc<crate::storage::Aligned>,
     selected: &Arc<crate::storage::Declaration>,
 ) -> Result<ViewTable> {
-    let source = Source::Pinned {
-        view: statement.view.clone(),
-        head: Arc::new(statement.tables.head.clone()),
-    };
+    let source = Source::Pinned(Arc::clone(&statement.client));
     let mut entries = BTreeSet::new();
     let mut reads = change_boundaries(&source, kept, &blocks, aligned, selected);
     let mut leading = Vec::with_capacity(keys.len());
@@ -172,9 +170,19 @@ pub(crate) fn as_of_pairs(
     admit: &mut Charge,
     control: Option<&StatementControl>,
 ) -> Result<Vec<Option<file::Row>>> {
-    let (rows, reads) = view
-        .point_pairs(head, entry, pairs, provenance, admit)
-        .map_err(error::external("point"))?;
+    let client = boundary::loopback(view.clone(), head, None)?;
+    let mut keys = Vec::with_capacity(pairs.len());
+    for &(key, block) in pairs {
+        keys.push((key.map(Vec::from), block));
+    }
+    let (rows, reads) = client
+        .point_pairs(entry.clone(), keys, provenance)
+        .map_err(|error| error.into_error().context("point"))?;
+    let mut held = rows.capacity() * size_of::<Option<file::Row>>();
+    for row in rows.iter().flatten() {
+        held += row.capacity();
+    }
+    admit.grow(held).map_err(StoreError::from).map_err(error::external("point"))?;
     if let Some(control) = control {
         let mut bytes: u64 = 0;
         for read in reads {
@@ -184,6 +192,10 @@ pub(crate) fn as_of_pairs(
         control.record_blocks(rows.iter().flatten().map(|row| row.block));
     }
     Ok(rows)
+}
+
+pub(crate) fn row_limit(bound: NonZeroUsize) -> NonZeroU32 {
+    NonZeroU32::try_from(bound).unwrap_or(NonZeroU32::MAX)
 }
 
 pub(crate) fn first(blocks: &RangeInclusive<u32>, direction: Direction) -> u32 {
@@ -198,11 +210,79 @@ pub(crate) fn coverage(
     blocks: &RangeInclusive<u32>,
     direction: Direction,
 ) -> RangeInclusive<u32> {
-    let width = view.store().chain().blocks_per_file();
+    file_span(view.store().chain().blocks_per_file(), blocks, direction)
+}
+
+fn file_span(
+    width: u32,
+    blocks: &RangeInclusive<u32>,
+    direction: Direction,
+) -> RangeInclusive<u32> {
     let (first, last) = (*blocks.start(), *blocks.end());
     match direction {
         Direction::Forward => first..=last.min((first / width * width).saturating_add(width - 1)),
         Direction::Reverse => first.max(last / width * width)..=last,
+    }
+}
+
+/// A node reader held until the last consumer of its deliveries drops it.
+#[clippy::has_significant_drop]
+pub(crate) struct Capture {
+    pub client: Arc<Client>,
+    pub id: Handle,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let (Ok(()) | Err(_)) = self.client.release(self.id);
+    }
+}
+
+impl Capture {
+    pub(crate) fn history(
+        client: &Arc<Client>,
+        entry: &Entry,
+        blocks: RangeInclusive<u32>,
+        operation: &'static str,
+    ) -> Result<Self> {
+        let input =
+            shukuzo_store::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks };
+        let id =
+            client.history(vec![input]).map_err(|error| error.into_error().context(operation))?;
+        Ok(Self { client: Arc::clone(client), id })
+    }
+
+    fn entered(
+        client: &Arc<Client>,
+        entry: &Entry,
+        blocks: &RangeInclusive<u32>,
+        direction: Direction,
+        relation: &'static str,
+    ) -> Result<(Self, RangeInclusive<u32>)> {
+        let span = file_span(client.open().blocks_per_file, blocks, direction);
+        let block = first(&span, direction);
+        let captured = Self::history(client, entry, span.clone(), "tables")?;
+        let kept = client
+            .kept(captured.id, entry.clone(), span)
+            .map_err(|error| error.into_error().context(relation))?;
+        let covered =
+            kept.0.into_iter().find(|part| part.contains(&block)).unwrap_or(block..=block);
+        Ok((captured, covered))
+    }
+
+    fn scan(
+        &self,
+        kind: file::Storage,
+        blocks: RangeInclusive<u32>,
+        direction: Direction,
+        prefix: Option<Vec<u8>>,
+        relation: &'static str,
+    ) -> Result<Self> {
+        let id = self
+            .client
+            .scan(self.id, kind, blocks, direction, prefix)
+            .map_err(|error| error.into_error().context(relation))?;
+        Ok(Self { client: Arc::clone(&self.client), id })
     }
 }
 
@@ -300,20 +380,19 @@ pub(crate) fn point(
         None => entry_prefix(&entry),
     };
     let pool = Arc::clone(&statement.pool);
-    let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
-    let head = Arc::new(statement.tables.head.clone());
-    let sources = statement
-        .view
-        .require_point(&statement.tables.head, &entry, block)
-        .map_err(error::external("storage"))?;
+    let ss58 = crate::ss58::format(
+        statement.client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from),
+    );
+    let _ = statement
+        .client
+        .require_point(entry.clone(), block)
+        .map_err(|error| error.into_error().context("storage"))?;
     let inputs = query(&pool)?
         .charge(POINT_BYTES)
         .map_err(StoreError::from)
         .map_err(error::external("point"))?;
     let read = Read::Point {
-        view: statement.view.clone(),
-        head: Arc::clone(&head),
-        sources: if exact { Some(Arc::new(sources)) } else { None },
+        client: Arc::clone(&statement.client),
         entry,
         block,
         blocks: 0..=block,
@@ -328,7 +407,10 @@ pub(crate) fn point(
         selection: None,
         pool,
         ss58,
-        view: Some(statement.view.clone()),
+        view: Some(Publication {
+            declarations: statement.view.clone(),
+            client: Arc::clone(&statement.client),
+        }),
     };
     LogicalPlanBuilder::scan(
         "point",
@@ -414,13 +496,12 @@ pub(crate) fn read(
     if postings.is_empty() {
         postings.push((blocks, None));
     }
-    let head = Arc::new(statement.tables.head.clone());
     let mut inputs = Vec::with_capacity(postings.len());
     for (span, request) in postings {
         let read = match request {
             Some(request) => Read::Indexed { postings: Arc::new(request), blocks: span },
             None => Read::Range {
-                source: Source::Pinned { view: statement.view.clone(), head: Arc::clone(&head) },
+                source: Source::Pinned(Arc::clone(&statement.client)),
                 kind: file::Storage::Changes(Entry::Extrinsics),
                 blocks: span,
             },
@@ -451,8 +532,13 @@ fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result
         schema: Arc::clone(schema),
         selection: None,
         pool: Arc::clone(&statement.pool),
-        ss58: crate::ss58::format(statement.tables.store.chain().ss58_format()),
-        view: Some(statement.view.clone()),
+        ss58: crate::ss58::format(
+            statement.client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from),
+        ),
+        view: Some(Publication {
+            declarations: statement.view.clone(),
+            client: Arc::clone(&statement.client),
+        }),
     });
     LogicalPlanBuilder::scan("history", datafusion::datasource::provider_as_source(source), None)?
         .build()
@@ -460,12 +546,9 @@ fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result
 
 #[derive(Clone)]
 enum Source {
-    Pinned {
-        view: ReadView,
-        head: Arc<Finalized>,
-    },
+    Pinned(Arc<Client>),
     #[cfg(test)]
-    Captured(Arc<History>),
+    Captured(Arc<Capture>),
 }
 
 const HISTORY_TABLE_BYTES: usize = size_of::<HistoryTable>() + 2 * size_of::<usize>();
@@ -481,7 +564,13 @@ struct HistoryTable {
     /// The statement's pool, which admits the narrowed schema of a selection.
     pool: Arc<dyn MemoryPool>,
     ss58: Option<shukuzo_core::ss58::Format>,
-    view: Option<ReadView>,
+    view: Option<Publication>,
+}
+
+#[derive(Clone)]
+struct Publication {
+    declarations: ReadView,
+    client: Arc<Client>,
 }
 
 /// One read of a scan, and the metadata that types its values where they are typed.
@@ -504,11 +593,7 @@ enum Read {
     },
     Point {
         /// The pinned publication used on poll for bounded `AsOf` scans and exact lookups.
-        view: ReadView,
-        head: Arc<Finalized>,
-        /// The store's proof that it keeps the entry at the block and its read of one key there,
-        /// where planning read one key.
-        sources: Option<Arc<shukuzo_store::availability::Sources>>,
+        client: Arc<Client>,
         entry: Entry,
         block: u32,
         blocks: RangeInclusive<u32>,
@@ -697,7 +782,7 @@ impl HistoryTable {
             relation::span(filter, "timestamp", block::time::literal, session::STATEMENT).is_some()
         });
         let clock = if has_time_filter && let Some(view) = &self.view {
-            Some(view.clock().map_err(error::external("timestamp"))?)
+            Some(view.declarations.clock().map_err(error::external("timestamp"))?)
         } else {
             None
         };
@@ -733,9 +818,7 @@ impl HistoryTable {
             | Read::Indexed { blocks, postings: _ } => blocks,
             Read::Point {
                 blocks,
-                view: _,
-                head: _,
-                sources: _,
+                client: _,
                 entry: _,
                 block: _,
                 prefix: _,
@@ -857,7 +940,7 @@ impl HistoryTable {
         if let Some(blocks) = blocks
             && let Some(view) = &self.view
         {
-            properties = block::time::ordered(properties, view, &blocks)?;
+            properties = block::time::ordered(properties, &view.declarations, &blocks)?;
         }
         Ok(Arc::new(properties))
     }
@@ -1105,9 +1188,7 @@ impl DisplayAs for Scan {
                     typed: _,
                     read:
                         Read::Point {
-                            view: _,
-                            head: _,
-                            sources: _,
+                            client: _,
                             entry: _,
                             block: _,
                             blocks: _,
@@ -1488,13 +1569,13 @@ fn is_value_column(expr: &Expr) -> bool {
 impl Input {
     fn seek(&mut self, occurrence: Occurrence) {
         if let Read::Range {
-            source: Source::Pinned { view, head },
+            source: Source::Pinned(client),
             kind: file::Storage::Changes(Entry::Extrinsics),
             blocks,
         } = &self.read
         {
             self.read = Read::Indexed {
-                postings: crate::lookup::Request::direct(view, head, occurrence),
+                postings: crate::lookup::Request::member(client, occurrence),
                 blocks: blocks.clone(),
             };
         }
@@ -1547,9 +1628,7 @@ impl Input {
         if let Read::Point {
             block,
             exact,
-            view: _,
-            head: _,
-            sources: _,
+            client: _,
             entry: _,
             blocks: _,
             prefix: _,
@@ -1574,9 +1653,7 @@ impl Input {
             | Read::Range { blocks, source: _, kind: _ }
             | Read::Indexed { blocks, postings: _ } => Some(blocks),
             Read::Point {
-                view: _,
-                head: _,
-                sources: _,
+                client: _,
                 entry: _,
                 block: _,
                 blocks: _,

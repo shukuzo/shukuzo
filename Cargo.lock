@@ -9864,6 +9864,7 @@ dependencies = [
  "sc-client-api",
  "sc-consensus-grandpa",
  "sc-executor",
+ "sc-service",
  "scale-info",
  "serde_json",
  "shukuzo-core",

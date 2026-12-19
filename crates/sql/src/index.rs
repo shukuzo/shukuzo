@@ -1,3 +1,4 @@
+use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -110,7 +111,8 @@ impl Relation {
         let request = Arc::clone(&self.request);
         let predicate = self.predicate.clone();
         let pool = Arc::clone(context.memory_pool());
-        let batch_rows = context.session_config().batch_size().max(1);
+        let batch_rows =
+            NonZeroUsize::new(context.session_config().batch_size()).unwrap_or(NonZeroUsize::MIN);
         let control = context.session_config().get_extension::<StatementControl>();
         crate::table::stream("indexed storage keys", Arc::clone(&schema), context, move |_output| {
             let prepared = request.prepare(blocks, direction, &pool)?;
@@ -136,7 +138,7 @@ struct KeyBatches {
     schema: SchemaRef,
     predicate: Option<Arc<Predicate>>,
     admit: Charge,
-    batch_rows: usize,
+    batch_rows: NonZeroUsize,
     remaining: usize,
 }
 
@@ -144,28 +146,14 @@ impl KeyBatches {
     fn advance(&mut self) -> Result<Option<RecordBatch>> {
         // Bound: each pass consumes a run or at least one posting.
         loop {
-            if self.remaining == 0 {
-                return Ok(None);
-            }
+            let Some(remaining) = NonZeroUsize::new(self.remaining) else { return Ok(None) };
             if self.cursor.is_none() {
                 self.cursor = self.prepared.keys(self.control.clone())?;
             }
             let Some(cursor) = self.cursor.as_mut() else { return Ok(None) };
-            let mut rows = Vec::new();
             let mut scratch = self.admit.split(0);
-            let mut bytes = 0;
-            let limit = self.batch_rows.min(self.remaining);
-            // Bound: each pass consumes a posting up to the byte or row limit.
-            while rows.len() < limit && bytes < crate::table::BATCH_BYTES {
-                let Some(matched) = cursor.next_row() else { break };
-                let matched = matched?;
-                bytes += matched.charge.bytes();
-                if rows.len() == rows.capacity() {
-                    let extra = rows.len().max(1);
-                    scratch.reserve(&mut rows, extra).map_err(lookup::memory)?;
-                }
-                rows.push(matched);
-            }
+            let limit = crate::history::row_limit(self.batch_rows.min(remaining));
+            let mut rows = cursor.rows(limit, &mut scratch)?;
             if rows.is_empty() {
                 self.cursor = None;
                 continue;
@@ -197,7 +185,7 @@ impl Iterator for KeyBatches {
 
 fn batch(
     cursor: &mut lookup::PostingCursor,
-    rows: &[lookup::MatchedRow],
+    rows: &[(shukuzo_store::file::Row, bool)],
     schema: &SchemaRef,
     admit: &mut Charge,
 ) -> Result<RecordBatch> {
@@ -216,8 +204,7 @@ fn batch(
     admit
         .grow(4 * (rows.len() + 1) * schema.fields().len() * size_of::<i32>())
         .map_err(lookup::memory)?;
-    for matched in rows {
-        let row = &matched.row;
+    for (row, _) in rows {
         if block_column {
             blocks.append_value(row.block);
         }
@@ -248,10 +235,7 @@ fn batch(
         }
         if named {
             let state = row.block.saturating_sub(u32::from(!present));
-            let Some((pallet, name)) = cursor
-                .source_name(state, key.bytes())
-                .map_err(crate::error::external("index key name"))?
-            else {
+            let Some((pallet, name)) = cursor.source_name(state, key.bytes())? else {
                 return Err(DataFusionError::Execution(format!(
                     "index source {source:?} has no storage name at block {}",
                     row.block

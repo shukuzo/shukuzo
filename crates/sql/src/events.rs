@@ -31,9 +31,10 @@ use shukuzo_core::schema::{OuterEnum, SchemaError};
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::code::declared::{EventRecord, Kind, Outcomes, Resolved, StorageName};
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{Direction, History, Occurrence};
+use shukuzo_store::import::{Direction, Occurrence};
 use shukuzo_store::{ErrorKind, ReadView, StoreError, schema};
 
+use crate::boundary::Client;
 use crate::calls::{self, Selected};
 use crate::lookup::{self, Request};
 use crate::predicate::{self, Predicate};
@@ -41,8 +42,6 @@ use crate::session::control::StatementControl;
 use crate::tables::Statement;
 use crate::{block, error, history, relation, session, status, storage, table};
 
-/// Scratch budget slots per run during event reader preparation.
-const REQUIRE_SCRATCH_LEN: usize = 12;
 /// Maximum same-run block groups resolved in one batched `AsOf` pair lookup.
 const INDEXED_PAIR_BATCH_LEN: usize = 64;
 /// Maximum stored event-entry writes pulled per `KeyWrites` cursor delivery.
@@ -93,6 +92,7 @@ pub(crate) struct Witness {
 
 /// Event source changes in the statement's pinned publication.
 pub(crate) struct Reader {
+    client: Arc<Client>,
     view: ReadView,
     head: Finalized,
     blocks: RangeInclusive<u32>,
@@ -115,20 +115,6 @@ pub(crate) struct RecordScan {
     allocation: Charge,
 }
 
-fn require(
-    history: &History,
-    entry: Entry,
-    blocks: RangeInclusive<u32>,
-    allocation: &mut Charge,
-) -> Result<()> {
-    let mut scratch = allocation.split(0);
-    scratch
-        .grow(REQUIRE_SCRATCH_LEN * (size_of::<Entry>() + 2 * size_of::<usize>()))
-        .map_err(StoreError::from)
-        .map_err(at_block(*blocks.start()))?;
-    history.require(&BTreeSet::from([entry]), blocks, None).map_err(error::external("events"))
-}
-
 impl Reader {
     pub(crate) fn open(
         statement: &Statement,
@@ -147,6 +133,7 @@ impl Reader {
         let written = format!("{written}");
         allocation.grow(size_of::<Self>() + written.len()).map_err(memory)?;
         Ok(Self {
+            client: Arc::clone(&statement.client),
             view: statement.view.clone(),
             head: statement.tables.head.clone(),
             blocks,
@@ -355,8 +342,8 @@ impl Run {
     }
 
     pub(crate) fn scan(&self, reader: &Reader, charge: &mut Charge) -> Result<RecordScan> {
-        let mut allocation = charge.split(0);
-        let storage = self.storage(&reader.view, &mut allocation)?;
+        let allocation = charge.split(0);
+        let storage = self.storage(&reader.client)?;
         RecordScan::try_new(storage, self.selected, allocation)
             .map_err(|failure| run_error(*self.blocks.start(), *self.blocks.end(), failure))
     }
@@ -388,9 +375,12 @@ impl Run {
         Self { blocks, name, selected: Selected::All }
     }
 
-    fn storage(&self, view: &ReadView, charge: &mut Charge) -> Result<Resolved> {
+    fn storage(&self, client: &Client) -> Result<Resolved> {
         let first = *self.blocks.start();
-        view.storage_at(&self.name, first, charge).map_err(at_block(first))
+        client.storage_at(self.name.clone(), first).map_err(|failure| match failure {
+            Failure::Limit | Failure::Closed => failure.into_error().context("events"),
+            other => other.into_error().context(format!("events at block {first}")),
+        })
     }
 }
 
@@ -455,17 +445,27 @@ pub(crate) fn fields(
     arm: Option<&calls::Arm>,
     charge: &mut Charge,
 ) -> Result<SchemaRef> {
+    event_fields(block::client(view.clone())?.as_ref(), view, head, arm, charge)
+}
+
+fn event_fields(
+    client: &Client,
+    view: &ReadView,
+    head: u32,
+    arm: Option<&calls::Arm>,
+    charge: &mut Charge,
+) -> Result<SchemaRef> {
     let mut scratch = charge.split(0);
     let blocks = head..=head;
-    let sources = view
-        .timeline(Kind::Sources, "", "", &blocks, &mut scratch)
-        .map_err(error::external("events"))?;
+    let sources = client
+        .timeline(Kind::Sources, String::new(), String::new(), blocks.clone())
+        .map_err(|failure| failure.into_error().context("events"))?;
     let Some(source) = sources.last().and_then(|row| row.sources().0) else {
         return Ok(base_schema());
     };
-    let rows = view
-        .timeline(Kind::Storage, &source.pallet, &source.name, &blocks, &mut scratch)
-        .map_err(error::external("events"))?;
+    let rows = client
+        .timeline(Kind::Storage, source.pallet.clone(), source.name.clone(), blocks)
+        .map_err(|failure| failure.into_error().context("events"))?;
     let Some(Ok(Some(definition))) =
         rows.last().map(shukuzo_store::code::declared::Row::definition)
     else {
@@ -477,7 +477,8 @@ pub(crate) fn fields(
     let (selection, _owner) = Shape::bound("record", record.tree, &mut scratch)
         .and_then(|shape| shape.finish(FieldMode::Public))
         .map_err(error::external("events"))?;
-    let payload = arm.map(|arm| arm.field(view, Kind::Event, charge)).transpose()?;
+    let payload =
+        arm.map(|arm| arm.payload_field(client, view, Kind::Event, charge)).transpose()?;
     schema_of(&selection, direct, payload)
 }
 
@@ -512,7 +513,8 @@ pub(crate) fn ordinary(
 ) -> Result<ViewTable> {
     let reader = Reader::open(statement, blocks.clone(), written)?;
     let typed = match arm {
-        Some(arm) => Some(calls::Runs::try_new(
+        Some(arm) => Some(calls::Runs::open(
+            &statement.client,
             &statement.view,
             Kind::Event,
             arm,
@@ -549,8 +551,13 @@ pub(crate) fn indexed(
 ) -> Result<ViewTable> {
     if blocks.is_empty() {
         let mut charge = statement.declaration_charge()?;
-        let empty =
-            fields(&statement.view, statement.tables.head.header().number, None, &mut charge)?;
+        let empty = event_fields(
+            &statement.client,
+            &statement.view,
+            statement.client.open().head.number,
+            None,
+            &mut charge,
+        )?;
         return Ok(ViewTable::new(table::empty(empty)?, None));
     }
     let reader = Reader::open(statement, blocks.clone(), &written)?;
@@ -645,7 +652,7 @@ impl Input {
         }
         if let Some(direct) = direct {
             let shape = fold.finish(start, &mut scratch).map_err(error::external("events"))?;
-            let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
+            let ss58 = calls::ss58(&statement.client);
             let (selection, owner) =
                 shape.finish(FieldMode::Public).map_err(error::external("events"))?;
             statement.retain_field(owner);
@@ -903,12 +910,13 @@ impl TableProvider for EventsTable {
                 Arc::clone(selection.field());
             projected_schema = Arc::new(Schema::new(fields));
         }
-        let selected = narrow_event_blocks(&self.input.reader.view, self.blocks.clone(), filters)?;
+        let selected =
+            narrow_event_blocks(&self.input.reader.client, self.blocks.clone(), filters)?;
         if selected.is_empty() {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
         let order = crate::order::properties(&projected_schema, &["block", "event"]);
-        let properties = Arc::new(block::time::ordered(order, &self.input.reader.view, &selected)?);
+        let properties = Arc::new(block::time::order(order, &self.input.reader.client, &selected)?);
         let name = match self.mode {
             ScanMode::Ordinary => calls::Name::parse(filters.iter()),
             ScanMode::Indexed(_) => None,
@@ -941,7 +949,7 @@ impl TableProvider for EventsTable {
 }
 
 fn narrow_event_blocks(
-    view: &ReadView,
+    client: &Client,
     mut selected: RangeInclusive<u32>,
     filters: &[Expr],
 ) -> Result<RangeInclusive<u32>> {
@@ -955,8 +963,7 @@ fn narrow_event_blocks(
             relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
             && !selected.is_empty()
         {
-            let clock = view.clock().map_err(error::external("timestamp"))?;
-            selected = block::time::narrowed(&clock, selected, &times, filter)?;
+            selected = block::time::select(client, selected, &times, filter)?;
         }
     }
     Ok(selected)
@@ -1154,7 +1161,7 @@ impl EventsScan {
         let mut scratch = admit.split(0);
         let mut run = self.input.enter(block, self.indexed_rule(), &mut scratch)?;
         if let Some(name) = &self.name {
-            let storage = run.storage(&self.input.reader.view, &mut scratch)?;
+            let storage = run.storage(&self.input.reader.client)?;
             let outer = storage.outer(OuterEnum::Event).map_err(at_block(block))?;
             if !outer.has_pallets() {
                 return Err(run_error(
@@ -1222,15 +1229,11 @@ impl EventsScan {
                     window.grow(batch.num_rows() * size_of::<u32>()).map_err(memory)?;
                     Arc::new(UInt32Array::from(vec![block; batch.num_rows()]))
                 }
-                "timestamp" => {
-                    let mut scratch = window.split(0);
-                    scratch.grow(batch.num_rows() * size_of::<u32>()).map_err(memory)?;
-                    history::timestamp_column(
-                        Some(&self.input.reader.view),
-                        &vec![block; batch.num_rows()],
-                        &mut window,
-                    )?
-                }
+                "timestamp" => timestamps(
+                    &self.input.reader.client,
+                    core::iter::repeat_n(Some(block), batch.num_rows()),
+                    &mut window,
+                )?,
                 _ => continue,
             };
             *columns.get_mut(position).expect("one output per projected source") =
@@ -1264,10 +1267,10 @@ impl EventsScan {
         } else {
             None
         };
-        let view = &self.input.reader.view;
+        let reader = &self.input.reader;
         let errors = crate::errors::Errors::new(
-            view.clone(),
-            crate::ss58::format(view.store().chain().ss58_format()),
+            reader.view.clone(),
+            calls::ss58(&reader.client),
             crate::errors::ResolutionPoint::Execution,
             charge.split(0),
         );
@@ -1651,8 +1654,17 @@ impl EventsStream {
             self.admit.budget(),
             "events",
         )?;
-        reader.view.require_state_range(&reader.head, &span).map_err(error::external("events"))?;
-        require(&captured, entry.clone(), span.clone(), &mut self.admit)?;
+        reader
+            .client
+            .require_state_range(span.clone())
+            .map_err(|failure| failure.into_error().context("events"))?;
+        let (_, refusal) = reader
+            .client
+            .kept_extent(entry.clone(), span.clone(), Direction::Forward)
+            .map_err(|failure| failure.into_error().context("events"))?;
+        if let Some(failure) = refusal {
+            return Err(failure.into_error().context("events"));
+        }
         self.remaining = history::after(&range, &span, self.scan.direction);
         let first = *span.start();
         let last = *span.end();
@@ -1772,6 +1784,16 @@ impl<'input> Candidates<'input> {
     }
 }
 
+fn timestamps<I: ExactSizeIterator<Item = Option<u32>>>(
+    client: &Client,
+    blocks: I,
+    charge: &mut Charge,
+) -> Result<ArrayRef> {
+    let count = blocks.len();
+    charge.grow(count * (size_of::<i64>() + 1)).map_err(error::external("timestamp"))?;
+    block::time::gather(client, count, blocks)
+}
+
 impl Decoding {
     fn block(
         &mut self,
@@ -1796,7 +1818,7 @@ impl Decoding {
         if let Some((predicate, programs)) = &self.predicate {
             let mut scratch = admit.split(0);
             let batch = programs.decode(
-                &scan.input.reader.view,
+                &scan.input.reader.client,
                 &self.outer,
                 &predicate.schema,
                 &candidates.rows,
@@ -1813,7 +1835,7 @@ impl Decoding {
             candidates.rows.truncate(limit);
         }
         let batch = self.output.decode(
-            &scan.input.reader.view,
+            &scan.input.reader.client,
             &self.outer,
             &scan.output.schema,
             &candidates.rows,
@@ -1852,7 +1874,7 @@ impl Programs {
 
     fn decode(
         &self,
-        view: &ReadView,
+        client: &Client,
         outer: &Stored,
         schema: &SchemaRef,
         rows: &[(u32, Record<'_>)],
@@ -1872,11 +1894,7 @@ impl Programs {
                     Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.0)))
                 }
                 Source::Timestamp => {
-                    let mut scratch = window.split(0);
-                    let mut blocks = Vec::new();
-                    scratch.reserve(&mut blocks, rows.len()).map_err(memory)?;
-                    blocks.extend(rows.iter().map(|row| row.0));
-                    history::timestamp_column(Some(view), &blocks, window)?
+                    timestamps(client, rows.iter().map(|row| Some(row.0)), window)?
                 }
                 Source::Index => {
                     window.grow(rows.len() * size_of::<u32>()).map_err(memory)?;

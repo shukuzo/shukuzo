@@ -2,6 +2,8 @@ use core::num::NonZeroU32;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use arrow::array::AsArray as _;
+use arrow::datatypes::UInt32Type;
 use datafusion::common::DataFusionError;
 use frame_metadata::v15;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -14,7 +16,7 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_storage::{StateVersion, Storage, well_known_keys};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
-use crate::call::{self, Pin};
+use crate::call;
 use crate::error::SqlError;
 
 /// A block below the recorded first kept block and a block the store never held both refuse a
@@ -144,15 +146,15 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
 
     let view = store.read_view();
     let head = view.finalized(None).unwrap().unwrap();
-    let at = view.head();
+    let at = view.head().unwrap();
     let revision = view.revision();
-    assert_eq!(at, Some((2, headers[2].hash())));
+    assert_eq!(at, (2, headers[2].hash()));
     assert!(!store.have_state_at(headers[0].hash(), 0));
     let tables = Arc::new(crate::tables::Tables::new(&view, head));
     let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(16 << 20));
     let before = crate::tables::Statement::capture(&tables, &pool);
-    assert_eq!(before.view.revision(), revision);
+    assert_eq!(before.client.open().revision, revision);
     let next = history::child(&headers[2], root);
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, headers[2].hash()).unwrap();
@@ -165,11 +167,9 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     assert_eq!(store.head(), Some((3, next.hash())));
     assert!(store.revision() > revision);
     assert!(store.have_state_at(next.hash(), 3));
-    assert_eq!(before.view.head(), at);
-    assert_eq!(before.view.revision(), revision);
-    let error = Pin::try_new(&before.view, &before.tables.head, 3)
-        .err()
-        .expect("the old statement cannot use newly held state");
+    assert_eq!(before.client.open().latest, at);
+    assert_eq!(before.client.open().revision, revision);
+    let error = before.client.pin(vec![3]).unwrap_err().into_error();
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("no history is kept at block 3"), "{report}");
 
@@ -177,10 +177,25 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let tables =
         Arc::new(crate::tables::Tables::new(&view, view.finalized(None).unwrap().unwrap()));
     let after = crate::tables::Statement::capture(&tables, &pool);
-    assert_eq!(after.view.head(), Some((3, next.hash())));
-    assert!(after.view.revision() > revision);
-    let pin = Pin::try_new(&after.view, &after.tables.head, 3).unwrap();
-    assert_eq!(pin.hash, next.hash());
+    assert_eq!(after.client.open().latest, (3, next.hash()));
+    assert!(after.client.open().revision > revision);
+    assert_eq!(after.client.pin(vec![3]).unwrap(), [next.hash()]);
+}
+
+#[test]
+fn timestamp_arguments_keep_null_rows_in_place() {
+    let (_directory, store) = crate::history::tests::genesis_store_at(2, 3);
+    let head = crate::session::Head::new(store);
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let sql = "SELECT Ledger.Map(1, timestamp => CASE WHEN block = 2 THEN NULL ELSE timestamp END)
+               FROM blocks WHERE block >= 1 ORDER BY block";
+    let mut rows = session.execute(sql, Vec::new()).unwrap();
+    let batch = rows.next().unwrap().unwrap();
+    assert_eq!(
+        batch.column(0).as_primitive::<UInt32Type>().iter().collect::<Vec<_>>(),
+        [Some(3), None, Some(7)]
+    );
+    assert!(rows.next().is_none());
 }
 
 #[tokio::test]

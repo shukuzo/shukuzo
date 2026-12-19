@@ -50,14 +50,14 @@ use wasmtime::{
     OptLevel, PoolingAllocationConfig, ProfilingStrategy, Store, Val, ValType, WasmFeatures,
 };
 
-type AdmitOutput = Box<dyn FnOnce(usize) -> bool + Send>;
+type AdmitOutput = Box<dyn FnOnce(&[u8]) -> Option<Vec<u8>> + Send>;
 
-/// A caller's one-shot reservation before the native executor copies a validated return.
+/// A caller's one-shot consumer of a validated return in instance memory.
 pub struct OutputAdmission(Option<AdmitOutput>);
 
 impl OutputAdmission {
-    /// Returns an extension that reserves the encoded length, or refuses the call.
-    pub fn new<F: FnOnce(usize) -> bool + Send + 'static>(admit: F) -> Self {
+    /// The consumer supplies the SDK result, or refuses the call.
+    pub fn new<F: FnOnce(&[u8]) -> Option<Vec<u8>> + Send + 'static>(admit: F) -> Self {
         Self(Some(Box::new(admit)))
     }
 }
@@ -1001,10 +1001,10 @@ fn invoke(
     else {
         return Err(CallError::InvalidOutputRange);
     };
-    if admission.is_some_and(|admit| !admit(output_length)) {
-        return Err(CallError::OutputRefused);
+    match admission {
+        Some(consume) => consume(slice).ok_or(CallError::OutputRefused),
+        None => Ok(Box::<[u8]>::from(slice).into_vec()),
     }
-    Ok(Box::<[u8]>::from(slice).into_vec())
 }
 
 /// Calls `entry` once and asserts the allocator did not overflow during it.

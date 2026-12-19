@@ -50,12 +50,16 @@ async fn reader_preserves_pool_and_logical_lease() {
     assert_eq!(files.len(), 1);
     let schema = shukuzo_store::schema::raw("key", "value");
     let block = schema.index_of("block").unwrap();
-    let remaining = file::READ_BYTES / 2;
+    // Leave less than one delivery's version slots in the worker.
+    let remaining = shukuzo_store::schema::batch_rows(&schema) * size_of::<file::Version<'_>>() / 2;
     let source = history::HistoryTable {
         inputs: vec![history::Input {
             typed: None,
             read: history::Read::Range {
-                source: history::Source::Captured(Arc::new(captured)),
+                source: history::Source::Captured(tests::captured(
+                    &tests::statement(&session),
+                    &entry,
+                )),
                 kind: files.remove(0).0,
                 blocks: 4093..=4093,
             },
@@ -103,7 +107,7 @@ async fn reader_preserves_pool_and_logical_lease() {
     drop(context);
     drop(session);
     drop(store);
-    assert!(owner.upgrade().is_none());
+    assert!(owner.upgrade().is_some());
     drop(native);
     assert!(owner.upgrade().is_none());
     assert_eq!(pool.reserved(), 0);

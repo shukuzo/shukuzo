@@ -7,12 +7,33 @@ use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::array::{BinaryBuilder, BooleanBuilder, RecordBatch, UInt32Builder};
+use rustix::event::{self, PollFd, PollFlags, Timespec};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
 #[cfg(any(test, feature = "testing"))]
 use crate::pin::Pin;
 use crate::{StoreError, file, schema};
+
+/// A synchronous reader waits for one answer at a time. EOF or another request
+/// before the answer has been delivered ends its read.
+pub fn waiting<F: std::os::fd::AsFd>(reader: &F) -> bool {
+    let mut readers = [PollFd::new(reader, PollFlags::IN)];
+    rustix::io::retry_on_intr(|| event::poll(&mut readers, Some(&Timespec::default()))) == Ok(0)
+}
+
+/// Check that the reader still wants the next pass.
+pub fn check(charge: &Charge) -> Result<(), StoreError> {
+    if charge.active() { Ok(()) } else { Err(StoreError::QueryClosed) }
+}
+
+/// Check a reader between bounded batches of rows.
+pub fn check_batch(charge: &Charge, row: usize) -> Result<(), StoreError> {
+    if row.is_multiple_of(file::raw::paged::ROWS) {
+        check(charge)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn same(left: Option<&Arc<Budget>>, right: Option<&Arc<Budget>>) -> bool {
     match (left, right) {
@@ -41,7 +62,7 @@ pub use crate::import::history::point::Rows;
 pub use crate::import::history::{History, LookupMetadata, Requested, indexed_from, keys_after};
 pub use crate::import::index::LookupEncoding;
 pub use crate::import::index::identity::Occurrence;
-pub use crate::import::index::prepare::{Candidates, Index};
+pub use crate::import::index::prepare::{Candidates, Index, LookupDeclarations};
 
 /// A storage row.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

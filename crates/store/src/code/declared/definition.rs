@@ -123,7 +123,7 @@ pub struct Domain {
 const VIEW_ID_BYTES: usize = 32;
 
 /// A successful declaration in the captured name history.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub enum Definition {
     /// A storage entry, including its physical prefix.
     Storage {
@@ -250,14 +250,30 @@ const DEPTH: u16 = 3 * scale::MAX_DEPTH + 2;
 /// The levels one body of a stored declaration may nest, root included.
 pub(crate) const WALK: Depth = Depth(DEPTH + 1);
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct References {
+/// Symbolic children reachable from a set of local type trees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Decode, Encode)]
+pub struct References {
+    /// References an outer call.
     pub calls: bool,
+    /// References an outer event.
     pub events: bool,
+    /// References a dispatch error.
     pub errors: bool,
 }
 
 impl References {
+    /// The outer declarations a reader needs to bind these trees.
+    pub fn required(trees: &[&Tree], definitions: &[Tree]) -> Self {
+        let mut needed = Self::default();
+        for tree in trees {
+            let each = Self::reachable(tree, definitions);
+            needed.calls |= each.calls;
+            needed.events |= each.events;
+            needed.errors |= each.errors;
+        }
+        needed
+    }
+
     pub(crate) fn reachable(tree: &Tree, definitions: &[Tree]) -> Self {
         let mut references = Self::default();
         let mut visited = vec![false; definitions.len()];

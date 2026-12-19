@@ -10,6 +10,7 @@ use std::sync::Arc;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use rustix::fs::OFlags;
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Charge;
 use sp_consensus_aura::sr25519::AuthoritySignature;
 use sp_consensus_babe::digests::CompatibleDigestItem as _;
 use sp_runtime::DigestItem;
@@ -152,7 +153,8 @@ pub struct Clock {
     file: Arc<File>,
     from: u32,
     head: u32,
-    runs: Vec<Run>,
+    runs: Arc<[Run]>,
+    charge: Charge,
 }
 
 #[derive(Debug)]
@@ -189,7 +191,8 @@ impl Clock {
             let table = current.read.open_table(crate::runtime::DURATIONS)?;
             let mut low = from;
             let mut code = None;
-            for selection in declared::selections(&selected, 0..=crate::code::state(head).0)? {
+            let selections = declared::selections(&selected, 0..=crate::code::state(head).0)?;
+            for selection in selections {
                 let (state, held) = selection?;
                 if let Some(code) = code
                     && low <= state
@@ -212,12 +215,29 @@ impl Clock {
                 runs.push(Run { blocks: low..=head, code });
             }
         }
-        Ok(Self { file: Arc::clone(&store.core.slots.file), from, head, runs })
+        Ok(Self {
+            file: Arc::clone(&store.core.slots.file),
+            from,
+            head,
+            runs: Arc::from(runs),
+            charge: Charge::default(),
+        })
     }
 
     /// The blocks with a slot in this publication.
     pub fn blocks(&self) -> RangeInclusive<u32> {
         self.from..=self.head
+    }
+
+    /// A reader holds its own reservation and checks its lifetime between probes.
+    pub fn reader(&self, charge: Charge) -> Self {
+        Self {
+            file: Arc::clone(&self.file),
+            from: self.from,
+            head: self.head,
+            runs: Arc::clone(&self.runs),
+            charge,
+        }
     }
 
     /// Refuses the first block whose executing code gives no unique duration.
@@ -227,7 +247,8 @@ impl Clock {
             return Ok(());
         }
         let at = self.runs.partition_point(|run| *run.blocks.end() < start);
-        for run in self.runs.iter().skip(at) {
+        for (position, run) in self.runs.iter().skip(at).enumerate() {
+            crate::import::check_batch(&self.charge, position)?;
             if start < *run.blocks.start() {
                 return Err(self.missing(start));
             }
@@ -263,7 +284,8 @@ impl Clock {
         // Slots increase within a run. Only a shorter duration can invert their products.
         let at = self.runs.partition_point(|run| *run.blocks.end() < *blocks.start());
         let mut previous = None;
-        for run in self.runs.iter().skip(at) {
+        for (position, run) in self.runs.iter().skip(at).enumerate() {
+            crate::import::check_batch(&self.charge, position)?;
             let first = *run.blocks.start();
             if first > *blocks.end() {
                 break;
@@ -294,6 +316,7 @@ impl Clock {
         let mut upper = blocks.end().checked_add(1).ok_or(StoreError::InvalidRange)?;
         // Bound: each probe halves the remaining block range.
         while lower < upper {
+            crate::import::check(&self.charge)?;
             let middle = lower.midpoint(upper);
             if test(self.at(middle)?) {
                 upper = middle;
@@ -308,9 +331,25 @@ impl Clock {
     /// Genesis is the only block without a time.
     pub fn gather<F: FnMut(Option<i64>)>(
         &self,
-        mut blocks: &[u32],
+        blocks: &[u32],
         mut append: F,
     ) -> Result<(), StoreError> {
+        let (pages, rest) = blocks.as_chunks::<BATCH>();
+        for page in pages {
+            self.gather_page(page, &mut append)?;
+        }
+        if !rest.is_empty() {
+            self.gather_page(rest, &mut append)?;
+        }
+        Ok(())
+    }
+
+    fn gather_page<F: FnMut(Option<i64>)>(
+        &self,
+        mut blocks: &[u32],
+        append: &mut F,
+    ) -> Result<(), StoreError> {
+        crate::import::check(&self.charge)?;
         let mut page = [0; BATCH * BYTES];
         let capacity = u32::try_from(BATCH).expect("1024 slots fit u32");
         // Bound: each batch consumes at least one input block.

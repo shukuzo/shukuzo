@@ -67,6 +67,7 @@
     reason = "the query client uses the session's parser without depending on DataFusion"
 )]
 mod block;
+pub mod boundary;
 mod call;
 mod calls;
 mod error;

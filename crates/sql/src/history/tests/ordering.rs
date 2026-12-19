@@ -22,18 +22,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
     let (_directory, store, _, _) = tests::store(8, None);
     let session = tests::session(&store, 64 << 20).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let captured = Arc::new(
-        store
-            .history(
-                &session.tables().head,
-                &[shukuzo_store::import::Requested {
-                    entries: std::collections::BTreeSet::from([entry.clone()]),
-                    blocks: 4093..=4095,
-                }],
-                None,
-            )
-            .unwrap(),
-    );
+    let captured = tests::captured(&tests::statement(&session), &entry);
     let input = |blocks| history::Input {
         typed: None,
         read: history::Read::Range {

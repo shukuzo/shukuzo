@@ -1,3 +1,4 @@
+use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -9,24 +10,25 @@ use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::declared::{Definition, Held, Kind};
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{self, Direction, Index, Occurrence};
+use shukuzo_store::import::{self, Direction, Occurrence};
 use shukuzo_store::{ReadView, StoreError, file};
 
+use crate::boundary::{self, Client, Failure};
+use crate::history::{self, Capture};
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{error, history, relation};
+use crate::{error, relation};
 
 pub(crate) struct Prepared {
     request: Arc<Request>,
     query: Arc<Budget>,
     direction: Direction,
     remaining: Option<RangeInclusive<u32>>,
-    refusal: Option<StoreError>,
+    refusal: Option<Failure>,
 }
 
 pub(crate) struct Request {
-    view: ReadView,
-    head: Finalized,
+    client: Result<Arc<Client>, Arc<DataFusionError>>,
     occurrence: Occurrence,
     typed: Option<(Entry, ScalarValue)>,
 }
@@ -39,15 +41,19 @@ impl Request {
         value: &ScalarValue,
     ) -> Self {
         Self {
-            view: statement.view.clone(),
-            head: statement.tables.head.clone(),
+            client: Ok(Arc::clone(&statement.client)),
             occurrence,
             typed: Some((entry.clone(), value.clone())),
         }
     }
 
     pub(crate) fn direct(view: &ReadView, head: &Finalized, occurrence: Occurrence) -> Arc<Self> {
-        Arc::new(Self { view: view.clone(), head: head.clone(), occurrence, typed: None })
+        let client = boundary::loopback(view.clone(), head, None).map_err(Arc::new);
+        Arc::new(Self { client, occurrence, typed: None })
+    }
+
+    pub(crate) fn member(client: &Arc<Client>, occurrence: Occurrence) -> Arc<Self> {
+        Arc::new(Self { client: Ok(Arc::clone(client)), occurrence, typed: None })
     }
 
     pub(crate) fn prepare(
@@ -66,6 +72,10 @@ impl Request {
         })
     }
 
+    fn client(&self) -> Result<&Arc<Client>> {
+        self.client.as_ref().map_err(|error| DataFusionError::Shared(Arc::clone(error)))
+    }
+
     fn source_name(&self) -> &'static str {
         match self.occurrence {
             Occurrence::Signers | Occurrence::Hashes | Occurrence::Calls => "extrinsics",
@@ -76,14 +86,6 @@ impl Request {
 }
 
 impl Prepared {
-    pub(crate) fn view(&self) -> &ReadView {
-        &self.request.view
-    }
-
-    pub(crate) fn head(&self) -> &Finalized {
-        &self.request.head
-    }
-
     pub(crate) fn charge(&self) -> Result<Charge> {
         self.query.charge(0).map_err(memory)
     }
@@ -93,9 +95,9 @@ impl Prepared {
         let Some((entry, _)) = &self.request.typed else { return Ok(remaining.clone()) };
         let file = self
             .request
-            .view
-            .index_span(entry, self.request.occurrence, block)
-            .map_err(error::external("lookup"))?;
+            .client()?
+            .index_span(entry.clone(), self.request.occurrence, block)
+            .map_err(failure)?;
         Ok(crate::preparation::overlap(file, remaining).expect("the file holds the next block"))
     }
 
@@ -125,38 +127,35 @@ impl Prepared {
         member: Option<&[u8]>,
         control: Option<Arc<StatementControl>>,
     ) -> Result<PostingCursor> {
-        if self.request.typed.is_some()
+        if let Some((entry, _)) = &self.request.typed
             && let Some(remaining) = &self.remaining
         {
             let at = history::first(remaining, self.direction);
-            let encoding = self.encoding_run(at)?;
+            let encoding = self
+                .request
+                .client()?
+                .lookup_encoding_run(entry.clone(), self.request.occurrence, at)
+                .map_err(failure)?;
             run = crate::preparation::overlap(run, &encoding)
                 .expect("the encoding run meets this scan");
         }
-        let index = self.advance(run, source)?;
-        let blocks = index.blocks();
+        let (index, blocks) = self.advance(run, source)?;
         let mut scan = self.query.charge(size_of::<PostingCursor>()).map_err(memory)?;
-        let first = *blocks.start();
         let request = &self.request;
         let prefix = match &request.typed {
-            Some((_, value)) => {
-                encode(&index, value, request.view.store().chain().ss58_format(), first, &mut scan)?
-            }
+            Some((_, value)) => encode(&index, value, *blocks.start(), &mut scan)?,
             None => {
                 let member = member.expect("a direct lookup enters with its member");
                 scan.grow(member.encoded_size()).map_err(memory)?;
                 member.encode()
             }
         };
-        let cursor = index
-            .cursor_in(blocks, &prefix, self.direction, usize::MAX, &scan)
-            .map_err(error::external("lookup"))?;
+        index.client.seek(index.id, prefix.clone(), self.direction).map_err(failure)?;
         Ok(PostingCursor {
             direction: self.direction,
             index,
-            first,
+            blocks,
             prefix,
-            cursor,
             counted: 0,
             names: None,
             previous: None,
@@ -165,41 +164,25 @@ impl Prepared {
         })
     }
 
-    fn encoding_run(&self, block: u32) -> Result<RangeInclusive<u32>> {
-        match &self.request.typed {
-            Some((entry, _)) => {
-                let mut charge = self.charge()?;
-                self.request
-                    .view
-                    .lookup_encoding_run(
-                        &self.request.head,
-                        entry,
-                        self.request.occurrence,
-                        block,
-                        &mut charge,
-                    )
-                    .map_err(error::external("lookup"))
-            }
-            None => Ok(0..=self.request.head.header().number),
-        }
-    }
-
-    fn advance(&mut self, run: RangeInclusive<u32>, source: Option<Entry>) -> Result<Arc<Index>> {
+    fn advance(
+        &mut self,
+        run: RangeInclusive<u32>,
+        source: Option<Entry>,
+    ) -> Result<(Capture, RangeInclusive<u32>)> {
         let remaining = self.remaining.take().expect("the lookup has another block");
         let span = crate::preparation::overlap(run, &remaining).expect("the run meets this scan");
-        let index = self.capture(span, source)?;
-        self.remaining = history::after(&remaining, &index.blocks(), self.direction);
-        Ok(index)
+        let (index, blocks) = self.capture(span, source)?;
+        self.remaining = history::after(&remaining, &blocks, self.direction);
+        Ok((index, blocks))
     }
 
     fn require(&mut self) -> Result<()> {
         let Some(error) = self.refusal.take() else { return Ok(()) };
-        if let StoreError::MissingParentState { block } | StoreError::UnknownIndex { block } = error
-        {
-            return Err(unindexed(&self.request, &self.query, block)?);
+        if let Failure::MissingParent(block) | Failure::UnknownIndex(block) = error {
+            return Err(unindexed(&self.request, block)?);
         }
-        if let StoreError::MissingHistory { block: _ } = error {
-            return Err(error::external(self.request.source_name())(error));
+        if let Failure::MissingHistory(_) = error {
+            return Err(error.into_error().context(self.request.source_name()));
         }
         Err(failure(error))
     }
@@ -208,7 +191,7 @@ impl Prepared {
         &mut self,
         mut blocks: RangeInclusive<u32>,
         source: Option<Entry>,
-    ) -> Result<Arc<Index>> {
+    ) -> Result<(Capture, RangeInclusive<u32>)> {
         let direction = self.direction;
         let request = &self.request;
         let entry = match &request.typed {
@@ -217,77 +200,60 @@ impl Prepared {
         };
         let occurrence = request.occurrence;
         let at = history::first(&blocks, direction);
-        let file =
-            request.view.index_span(&entry, occurrence, at).map_err(error::external("lookup"))?;
+        let client = request.client()?;
+        let file = client.index_span(entry.clone(), occurrence, at).map_err(failure)?;
         blocks = crate::preparation::overlap(file, &blocks).expect("the file holds the next block");
-        let query = &self.query;
         if let Some(source) = source {
             let name = request.source_name();
-            let (span, refusal) = request
-                .view
-                .kept_extent(&request.head, &source, blocks, direction)
-                .map_err(error::external(name))?;
+            let (span, refusal) = client
+                .kept_extent(source, blocks, direction)
+                .map_err(|error| error.into_error().context(name))?;
             if let Some(error) = refusal {
                 self.refusal = Some(error);
             }
             blocks = span;
         }
         if occurrence == Occurrence::Keys && direction == Direction::Reverse {
-            match request.view.first_history_point() {
+            match client.open().first.clone() {
                 Ok(parent) if parent != 0 && blocks.contains(&parent) && parent < *blocks.end() => {
-                    self.refusal = Some(StoreError::MissingParentState { block: parent });
+                    self.refusal = Some(Failure::MissingParent(parent));
                     blocks = import::keys_after(parent)..=*blocks.end();
                 }
-                Ok(_) | Err(StoreError::MissingHead) => {}
-                Err(error) => return Err(error::external("lookup")(error)),
+                Ok(_) | Err(Failure::MissingHead) => {}
+                Err(error) => return Err(failure(error)),
             }
         }
-        let (index, refusal) = match request.view.prepare_lookup(
-            &request.head,
-            entry,
-            occurrence,
-            blocks,
-            direction,
-            query,
-        ) {
-            Ok(prepared) => prepared,
-            Err(StoreError::MissingParentState { block }) if occurrence == Occurrence::Keys => {
-                return Err(unindexed(request, query, block)?);
-            }
-            Err(StoreError::UnknownIndex { block }) if request.typed.is_some() => {
-                return Err(unindexed(request, query, block)?);
-            }
-            Err(error) => return Err(failure(error)),
-        };
+        let boundary::Lookup { id, blocks, refusal } =
+            match client.prepare_lookup(entry, occurrence, blocks, direction) {
+                Ok(prepared) => prepared,
+                Err(Failure::MissingParent(block)) if occurrence == Occurrence::Keys => {
+                    return Err(unindexed(request, block)?);
+                }
+                Err(Failure::UnknownIndex(block)) if request.typed.is_some() => {
+                    return Err(unindexed(request, block)?);
+                }
+                Err(error) => return Err(failure(error)),
+            };
         if let Some(error) = refusal {
             self.refusal = Some(error);
         }
-        Ok(Arc::new(index))
+        Ok((Capture { client: Arc::clone(client), id }, blocks))
     }
 }
 
-fn failure(error: StoreError) -> DataFusionError {
-    if matches!(
-        error,
-        StoreError::MissingIndexRows { index: _, block: _ } | StoreError::KeysPending { block: _ }
-    ) {
-        return error::converted(error);
+fn failure(error: Failure) -> DataFusionError {
+    if matches!(error, Failure::MissingIndexRows { index: _, block: _ } | Failure::KeysPending(_)) {
+        return error.into_error();
     }
-    error::external("lookup")(error)
-}
-
-pub(crate) struct MatchedRow {
-    pub row: file::Row,
-    pub charge: Charge,
+    error.into_error().context("lookup")
 }
 
 /// One seek in the runtime the scan has entered.
 pub(crate) struct PostingCursor {
     direction: Direction,
-    index: Arc<Index>,
-    first: u32,
+    index: Capture,
+    blocks: RangeInclusive<u32>,
     prefix: Vec<u8>,
-    cursor: import::Candidates,
     counted: u64,
     names: Option<(RangeInclusive<u32>, Arc<Definition>, Charge)>,
     previous: Option<(Arc<Definition>, Charge)>,
@@ -296,6 +262,10 @@ pub(crate) struct PostingCursor {
 }
 
 impl PostingCursor {
+    pub(crate) fn source(&self) -> (Arc<Client>, RangeInclusive<u32>) {
+        (Arc::clone(&self.index.client), self.blocks.clone())
+    }
+
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.prefix
     }
@@ -304,15 +274,20 @@ impl PostingCursor {
         &mut self,
         block: u32,
         prefix: &[u8],
-    ) -> Result<Option<(&str, &str)>, StoreError> {
-        let first = self.first;
+    ) -> Result<Option<(&str, &str)>> {
+        let first = *self.blocks.start();
         // Removals at the boundary can interleave with additions throughout its first block.
         let previous = block < first;
         if self.names.as_ref().is_none_or(|(range, _, _)| !range.contains(&block))
             && !(previous && self.previous.is_some())
         {
             let mut charge = self.scan.split(0);
-            let (range, index) = self.index.source_names(block, &mut charge)?;
+            let (range, index) = self
+                .index
+                .client
+                .source_names(self.index.id, block)
+                .map_err(|error| error.into_error().context("index key name"))?;
+            charge.grow(index.encoded_size()).map_err(memory)?;
             if previous {
                 self.previous = Some((index, charge));
             } else {
@@ -333,23 +308,34 @@ impl PostingCursor {
             .map(|(name, _)| (name.pallet.as_str(), name.name.as_str())))
     }
 
-    pub(crate) fn next_row(&mut self) -> Option<Result<MatchedRow>> {
-        let found = self.cursor.advance(&self.index, &self.scan);
-        let total = self.cursor.read_bytes();
+    pub(crate) fn rows(
+        &mut self,
+        limit: NonZeroU32,
+        charge: &mut Charge,
+    ) -> Result<Vec<(file::Row, bool)>> {
+        let (batch, total) = self.index.client.postings(self.index.id, limit).map_err(failure)?;
         if let Some(control) = &self.control {
             control.add_bytes_fetched(total.saturating_sub(self.counted));
         }
         self.counted = total;
-        Some(
-            found?
-                .map(|(row, charge)| MatchedRow { row, charge })
-                .map_err(error::external("lookup")),
-        )
+        let mut bytes = batch.0.capacity() * size_of::<(file::Row, bool)>();
+        for (row, _) in &batch.0 {
+            bytes += row.capacity();
+        }
+        charge.resize(bytes).map_err(memory)?;
+        Ok(batch.0)
     }
 
     pub(crate) fn grouped<T>(mut self) -> GroupedCursor<T> {
         let charge = self.scan.split(0);
-        GroupedCursor { cursor: self, rows: Vec::new(), charge }
+        let held = self.scan.split(0);
+        GroupedCursor {
+            cursor: self,
+            pending: Vec::new().into_iter(),
+            held,
+            rows: Vec::new(),
+            charge,
+        }
     }
 }
 
@@ -362,6 +348,8 @@ pub(crate) struct Group<'cursor, T> {
 /// Reads one block's deduplicated occurrences from a member walk.
 pub(crate) struct GroupedCursor<T> {
     cursor: PostingCursor,
+    pending: std::vec::IntoIter<(file::Row, bool)>,
+    held: Charge,
     rows: Vec<(u32, T)>,
     charge: Charge,
 }
@@ -377,15 +365,20 @@ impl<T> GroupedCursor<T> {
     ) -> Result<Option<Group<'_, T>>> {
         self.rows.clear();
         // Bound: consumes one block's occurrences from the finite cursor.
-        while let Some(found) = self.cursor.next_row() {
-            let matched = found?;
-            let row = locate(&matched.row, self.cursor.prefix())?;
+        loop {
+            if self.pending.as_slice().is_empty() {
+                const LIMIT: NonZeroU32 =
+                    NonZeroU32::new(file::PAGE_ROWS).expect("a page holds postings");
+                self.pending = self.cursor.rows(LIMIT, &mut self.held)?.into_iter();
+            }
+            let Some((matched, continues)) = self.pending.next() else { break };
+            let row = locate(&matched, self.cursor.prefix())?;
             if self.rows.len() == self.rows.capacity() {
                 let additional = self.rows.capacity().max(1);
                 self.charge.reserve(&mut self.rows, additional).map_err(memory)?;
             }
             self.rows.push(row);
-            if !self.cursor.cursor.continues() {
+            if !continues {
                 break;
             }
         }
@@ -410,17 +403,20 @@ fn invalid_source() -> DataFusionError {
 }
 
 fn encode(
-    index: &Index,
+    index: &Capture,
     value: &ScalarValue,
-    format: Option<sp_core::crypto::Ss58AddressFormat>,
     block: u32,
     charge: &mut Charge,
 ) -> Result<Vec<u8>> {
     let mut scratch = charge.split(0);
-    let encoding = index.encoding(block, &mut scratch).map_err(error::external("lookup"))?;
+    let declarations = index.client.encoding(index.id, block).map_err(failure)?;
+    scratch.grow(declarations.encoded_size()).map_err(memory)?;
+    let encoding = declarations.encoding(&mut scratch).map_err(error::external("lookup"))?;
     let typed = literal(value, encoding.field(), &mut scratch)
         .map_err(|error| error.context(format!("invalid lookup value at block {block}")))?;
-    let ss58 = crate::ss58::format(format);
+    let ss58 = crate::ss58::format(
+        index.client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from),
+    );
     let [_, Some(prefix)] =
         encoding.prefixes(typed.as_ref(), 0, ss58, charge).map_err(error::external("lookup"))?
     else {
@@ -449,19 +445,18 @@ fn literal(value: &ScalarValue, field: &Field, charge: &mut Charge) -> Result<Ar
     Ok(array)
 }
 
-fn unindexed(request: &Request, query: &Arc<Budget>, block: u32) -> Result<DataFusionError> {
-    let head = request.head.header().number;
+fn unindexed(request: &Request, block: u32) -> Result<DataFusionError> {
+    let client = request.client()?;
+    let head = client.open().head.number;
     let (entry, _) = request.typed.as_ref().expect("only a typed index can be undeclared");
     let occurrence = request.occurrence;
     let Entry::Index(path) = entry else {
         return Err(error::external("lookup")(StoreError::InvalidSource));
     };
-    let mut charge = query.charge(0).map_err(memory)?;
     let (through, _) = shukuzo_store::code::state(head);
-    let rows = request
-        .view
-        .declarations(Kind::Index, "", &format!("{path}"), through, &mut charge)
-        .map_err(error::external("lookup"))?;
+    let rows = client
+        .declarations(Kind::Index, String::new(), format!("{path}"), through)
+        .map_err(failure)?;
     let mut start = None;
     for (position, (state, held)) in rows.iter().enumerate() {
         let first = if *state == 0 { 0 } else { state.saturating_add(1) };
@@ -492,13 +487,12 @@ fn unindexed(request: &Request, query: &Arc<Budget>, block: u32) -> Result<DataF
         }
     }
     let covered = match start {
-        Some(first) => import::indexed_from(&request.view, &request.head, entry, occurrence, first)
-            .map_err(error::external("lookup"))?,
+        Some(first) => client.indexed_from(entry.clone(), occurrence, first).map_err(failure)?,
         None => None,
     };
     let cause = if occurrence == Occurrence::Keys
         && block != 0
-        && block <= request.view.first_history_point().map_err(error::external("lookup"))?
+        && block <= client.open().first.clone().map_err(failure)?
     {
         format!("keys at block {block} have no typed parent state")
     } else {

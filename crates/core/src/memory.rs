@@ -80,6 +80,7 @@ pub struct Budget {
     limit: usize,
     used: Mutex<usize>,
     backing: Option<Backing>,
+    active: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     released: Event,
     /// Charges parked until released bytes admit them.
     waiting: Mutex<usize>,
@@ -95,6 +96,7 @@ impl Budget {
             limit,
             used: Mutex::new(0),
             backing: None,
+            active: None,
             released: Event::new(),
             waiting: Mutex::new(0),
         })
@@ -133,6 +135,11 @@ impl Budget {
         Ok(budget)
     }
 
+    /// Whether the owner still wants the next pass.
+    pub fn active(&self) -> bool {
+        self.active.as_ref().is_none_or(|active| active())
+    }
+
     /// The byte limit, before any other applicable reservation.
     pub const fn limit(&self) -> usize {
         self.limit
@@ -168,6 +175,12 @@ impl Budget {
         let used = self.used.get_mut();
         *used = Self::next(self.limit, self.backing.as_ref(), *used, bytes)?;
         Ok(())
+    }
+
+    /// Stops work between bounded passes when its owner has gone away.
+    pub fn while_active<F: Fn() -> bool + Send + Sync + 'static>(mut self, active: F) -> Self {
+        self.active = Some(Box::new(active));
+        self
     }
 
     fn watch_wait(&self) -> Waiting<'_> {
@@ -297,6 +310,11 @@ impl Charge {
     /// The budget whose bytes this charge holds, if it has one.
     pub const fn budget(&self) -> Option<&Arc<Budget>> {
         self.budget.as_ref()
+    }
+
+    /// Whether the owner still wants the next pass.
+    pub fn active(&self) -> bool {
+        self.budget.as_ref().is_none_or(|budget| budget.active())
     }
 
     /// The bytes held by this charge.

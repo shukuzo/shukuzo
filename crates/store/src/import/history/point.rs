@@ -2899,41 +2899,44 @@ pub(crate) fn key_write_ranges(
     let clipped = *blocks.start()..=end;
     let facts = &published.published;
     let blocks_per_file = core.chain.blocks_per_file();
-    let mut ranges = Vec::new();
-    push_snapshot(facts, entry, &clipped, 0, &mut ranges);
+    let mut ranges = Ranges { values: Vec::new(), charge: admit.split(0) };
+    push_snapshot(facts, entry, &clipped, 0, &mut ranges)?;
     if let Some(first) = facts.complete {
-        push_snapshot(facts, entry, &clipped, first, &mut ranges);
+        push_snapshot(facts, entry, &clipped, first, &mut ranges)?;
     }
     if let Some(found) =
         flat::<crate::state::flat::Found>(published, &EntryKey { entry, key }, admit)?
     {
         let history = found.history();
-        push_clipped(&mut ranges, history.block..=history.block, &clipped);
+        push_clipped(&mut ranges, history.block..=history.block, &clipped)?;
         for run in history.runs() {
+            crate::import::check(admit)?;
             let first_block = (*run.start()).saturating_mul(blocks_per_file);
             let last_block =
                 (*run.end()).saturating_add(1).saturating_mul(blocks_per_file).saturating_sub(1);
-            push_clipped(&mut ranges, first_block..=last_block, &clipped);
+            push_clipped(&mut ranges, first_block..=last_block, &clipped)?;
         }
     }
     for index in facts.indexes.values() {
+        crate::import::check(admit)?;
         let (first_block, last_block) = index.blocks();
         let start = first_block.max(*clipped.start());
         let stop = last_block.min(*clipped.end());
         if start <= stop && index.place(entry, key, stop).is_some() {
-            ranges.push(start..=stop);
+            ranges.push(start..=stop)?;
         }
     }
     let first_unapplied = facts.view.applied / blocks_per_file;
     let last_range = *clipped.end() / blocks_per_file;
     if first_unapplied <= last_range {
         for file in facts.catalogue.sources(entry, first_unapplied..=last_range) {
+            crate::import::check(admit)?;
             let ((_, from), kept) = file.row();
             let file_end = *kept.record().range.blocks().end();
             if (facts.view.applied == 0 || file_end > facts.view.applied)
                 && crate::state::index::covering(&facts.indexes, *from).is_none()
             {
-                push_clipped(&mut ranges, kept.record().range.blocks().clone(), &clipped);
+                push_clipped(&mut ranges, kept.record().range.blocks().clone(), &clipped)?;
             }
         }
     }
@@ -2943,10 +2946,22 @@ pub(crate) fn key_write_ranges(
         let open_start = facts.view.applied.saturating_add(1).max(*clipped.start());
         let open_end = place.number().min(*clipped.end());
         if open_start <= open_end {
-            ranges.push(open_start..=open_end);
+            ranges.push(open_start..=open_end)?;
         }
     }
-    Ok(coalesce_ranges(ranges))
+    admit.absorb(ranges.charge);
+    Ok(coalesce_ranges(ranges.values))
+}
+
+struct Ranges {
+    values: Vec<RangeInclusive<u32>>,
+    charge: shukuzo_core::memory::Charge,
+}
+
+impl Ranges {
+    fn push(&mut self, range: RangeInclusive<u32>) -> Result<(), StoreError> {
+        crate::code::history::push(&mut self.values, range, &mut self.charge)
+    }
 }
 
 fn push_snapshot(
@@ -2954,41 +2969,41 @@ fn push_snapshot(
     entry: &Entry,
     clipped: &RangeInclusive<u32>,
     at: u32,
-    ranges: &mut Vec<RangeInclusive<u32>>,
-) {
+    ranges: &mut Ranges,
+) -> Result<(), StoreError> {
     if clipped.contains(&at)
         && facts.catalogue.get(&(Kind::Storage(Storage::Snapshot(entry.clone())), at)).is_some()
     {
-        ranges.push(at..=at);
+        ranges.push(at..=at)?;
     }
+    Ok(())
 }
 
 fn push_clipped(
-    ranges: &mut Vec<RangeInclusive<u32>>,
+    ranges: &mut Ranges,
     candidate: RangeInclusive<u32>,
     clipped: &RangeInclusive<u32>,
-) {
+) -> Result<(), StoreError> {
     let start = (*candidate.start()).max(*clipped.start());
     let end = (*candidate.end()).min(*clipped.end());
     if start <= end {
-        ranges.push(start..=end);
+        ranges.push(start..=end)?;
     }
+    Ok(())
 }
 
 fn coalesce_ranges(mut ranges: Vec<RangeInclusive<u32>>) -> Vec<RangeInclusive<u32>> {
     ranges.sort_unstable_by_key(|range| (*range.start(), *range.end()));
-    let mut merged: Vec<RangeInclusive<u32>> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if *range.start() <= last.end().saturating_add(1) => {
-                if *range.end() > *last.end() {
-                    *last = *last.start()..=*range.end();
-                }
-            }
-            Some(_) | None => merged.push(range),
-        }
+    ranges.dedup_by(merge);
+    ranges
+}
+
+fn merge(next: &mut RangeInclusive<u32>, last: &mut RangeInclusive<u32>) -> bool {
+    if *next.start() > last.end().saturating_add(1) {
+        return false;
     }
-    merged
+    *last = *last.start()..=(*last.end()).max(*next.end());
+    true
 }
 
 /// One pending key version awaiting resolution from a closed range file or snapshot.
@@ -3068,19 +3083,30 @@ pub(crate) fn pairs(
     if pairs.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
+    let mut workspace = admit.split(0);
+    workspace.grow(crate::availability::tree_bytes::<(&[u8], Vec<(usize, u32)>)>(pairs.len())?)?;
+    workspace.grow(crate::availability::tree_bytes::<(u32, Vec<PendingKey>)>(pairs.len())?)?;
+    workspace.grow(pairs.len() * (2 * size_of::<PendingKey>() + 2 * size_of::<(usize, u32)>()))?;
     let mut by_key: BTreeMap<&[u8], Vec<(usize, u32)>> = BTreeMap::new();
     for (slot, &(key, block)) in pairs.iter().enumerate() {
+        crate::import::check_batch(admit, slot)?;
         if let Some(key) = key {
+            workspace.grow(key.len())?;
             push_grouped(&mut by_key, key, (slot, block));
         }
     }
-    let mut resolved: Vec<Option<file::Row>> = vec![None; pairs.len()];
+    let mut resolved = Vec::new();
+    admit.reserve(&mut resolved, pairs.len())?;
+    resolved.resize_with(pairs.len(), || None);
     let mut pending = PendingBatch::default();
     let mut stats = Reads::new();
     let mut scratch = admit.split(0);
+    let mut position = 0;
     for (key, requests) in by_key {
         let mut flat_loaded = FlatCache::Unloaded;
         for (slot, block) in requests {
+            crate::import::check_batch(admit, position)?;
+            position += 1;
             classify_pair(
                 core,
                 published,
@@ -3311,6 +3337,7 @@ fn queue_from_flat(
         }
         return Ok(());
     }
+    admit.grow(history.ranges.len())?;
     queue_historical_history(
         &history,
         key,
@@ -3374,6 +3401,7 @@ fn resolve_pending_indexed(
 ) -> Result<(), StoreError> {
     let chain = core.chain.genesis_hash();
     for (segment, items) in by_segment {
+        crate::import::check(admit)?;
         let key_id = (Kind::Storage(Storage::Changes(entry.clone())), segment);
         let Some(((kind, _), kept)) = catalogue.row(&key_id) else {
             return Err(StoreError::MissingSegment { block: segment });
@@ -3398,6 +3426,7 @@ fn resolve_pending_indexed(
                 *target = Some(row);
             }
         }
+        admit.grow(size_of::<FileReads>())?;
         counted(&mut Some(stats), &kept.record().file, reader.reads())?;
     }
     Ok(())
@@ -3439,6 +3468,7 @@ fn resolve_pending_ranges(
     let blocks_per_file = core.chain.blocks_per_file();
     // Bound: each pass pops the highest pending file range and only requeues strictly lower ranges.
     while let Some((range, mut items)) = by_range.pop_last() {
+        crate::import::check(admit)?;
         scan_range_files(core, catalogue, entry, range, &mut items, admit, stats)?;
         for item in items {
             settle_range_item(item, range, blocks_per_file, &mut by_range, by_snapshot, resolved)?;
@@ -3499,6 +3529,7 @@ fn scan_range_files(
 ) -> Result<(), StoreError> {
     let chain = core.chain.genesis_hash();
     for file in sources(catalogue, entry, range).rev() {
+        crate::import::check(admit)?;
         let ((kind, from), kept) = file.row();
         let file_end = *kept.record().range.blocks().end();
         let wanted = items.iter().any(|item| {
@@ -3522,6 +3553,7 @@ fn scan_range_files(
                 && !region.excludes(&item.key)
         });
         if !matching {
+            admit.grow(size_of::<FileReads>())?;
             counted(&mut Some(stats), &kept.record().file, &opening)?;
             continue;
         }
@@ -3547,6 +3579,7 @@ fn scan_range_files(
                 item.best = Some((written, row));
             }
         }
+        admit.grow(size_of::<FileReads>())?;
         counted(&mut Some(stats), &kept.record().file, reader.reads())?;
     }
     Ok(())
@@ -3563,6 +3596,7 @@ fn resolve_pending_snapshots(
 ) -> Result<(), StoreError> {
     let chain = core.chain.genesis_hash();
     for (snap_block, items) in by_snapshot {
+        crate::import::check(admit)?;
         let Some(Catalogued { key: (kind, _), held }) =
             crate::import::history::exact_snapshot(catalogue, entry, snap_block)
         else {
@@ -3590,6 +3624,7 @@ fn resolve_pending_snapshots(
                 *target = Some(row);
             }
         }
+        admit.grow(size_of::<FileReads>())?;
         counted(&mut Some(stats), &held.record().file, reader.reads())?;
     }
     Ok(())

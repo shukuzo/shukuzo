@@ -904,7 +904,6 @@ impl Session {
             &mut self.state,
             prepared,
             &self.control,
-            self.executor.as_ref(),
             self.reuse.as_mut().map(state::Reuse::names),
         );
         let listing = if self.information_schema
@@ -952,13 +951,14 @@ impl Session {
         let references = self.state.resolve_table_references(&statement)?;
         let catalog = &self.state.config_options().catalog;
         self.information_schema = discovery::requested(&references, &catalog.default_catalog);
-        let prepared = Arc::new(tables::Statement::new(
+        let prepared = Arc::new(tables::Statement::try_new(
             Arc::clone(&self.declared.tables),
             view,
+            self.executor.clone(),
             parameters,
             &self.state,
             mode,
-        ));
+        )?);
         let listing = self.bind_calls(&mut statement, &prepared)?;
         let original_config = self.state.config().clone();
         let mut planning_config = original_config.clone().with_extension(Arc::clone(&prepared));

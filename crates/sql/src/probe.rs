@@ -7,6 +7,8 @@ use datafusion::execution::config::SessionConfig;
 /// inspects.
 #[derive(Clone, Copy)]
 pub(crate) enum Site<'at> {
+    /// A complete request written to the node.
+    Request { socket: &'at std::os::unix::net::UnixStream },
     /// A statement about to capture its history.
     BeforeHistory {
         /// The session that plans the statement.
@@ -28,6 +30,7 @@ pub(crate) enum Site<'at> {
 impl core::fmt::Debug for Site<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Request { socket } => f.debug_tuple("Request").field(socket).finish(),
             Self::BeforeHistory { config } => f
                 .debug_struct("BeforeHistory")
                 .field("config", &core::ptr::from_ref(*config))

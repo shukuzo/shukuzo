@@ -30,10 +30,13 @@ use datafusion::physical_plan::{
     SortOrderPushdownResult,
 };
 use either::Either;
+use parity_scale_codec::{Compact, Decode};
 use shukuzo_core::decode::program::bytes;
 use shukuzo_core::memory::Charge;
-use shukuzo_store::{ReadView, import};
+use shukuzo_store::{ReadView, StoreError, import};
+use sp_core::H256;
 
+use crate::boundary::{self, Client, Failure, Handle};
 use crate::predicate::{self, Predicate};
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
@@ -127,7 +130,7 @@ impl BlocksColumn {
             Self::Header => size_of::<i32>(),
             Self::Timestamp => size_of::<i64>() + 1,
             Self::Hash | Self::ParentHash | Self::StateRoot | Self::ExtrinsicsRoot => {
-                size_of::<sp_core::H256>()
+                size_of::<H256>()
             }
         }
     }
@@ -141,6 +144,13 @@ pub(crate) fn fields() -> SchemaRef {
     Arc::new(Schema::new(Vec::from(BlocksColumn::ALL.map(BlocksColumn::field))))
 }
 
+pub(crate) fn client(view: ReadView) -> Result<Arc<Client>> {
+    let Some(head) = view.finalized(None).map_err(crate::error::external("tables"))? else {
+        return Err(Failure::MissingHead.into_error());
+    };
+    boundary::loopback(view, &head, None)
+}
+
 pub(crate) fn table(
     view: ReadView,
     head: shukuzo_store::finality::Finalized,
@@ -149,9 +159,18 @@ pub(crate) fn table(
 ) -> Result<ViewTable> {
     shukuzo_store::availability::requested(&blocks, &head)
         .map_err(crate::error::external("blocks"))?;
+    let client = boundary::loopback(view, &head, None)?;
+    drop(head);
+    provider(client, name, blocks)
+}
+
+fn provider(
+    client: Arc<Client>,
+    name: datafusion::common::TableReference,
+    blocks: RangeInclusive<u32>,
+) -> Result<ViewTable> {
     let source = BlocksTable {
-        view,
-        head,
+        client,
         name,
         range: blocks,
         columns: Vec::from(BlocksColumn::ALL),
@@ -169,8 +188,7 @@ pub(crate) fn table(
 
 #[derive(Debug, Clone)]
 pub(crate) struct BlocksTable {
-    view: ReadView,
-    head: shukuzo_store::finality::Finalized,
+    client: Arc<Client>,
     name: datafusion::common::TableReference,
     /// The blocks selected by the pushed filters.
     range: RangeInclusive<u32>,
@@ -229,13 +247,12 @@ impl TableProvider for BlocksTable {
             return Ok(Arc::new(EmptyExec::new(schema)));
         }
         let properties = Arc::new(
-            time::ordered(crate::order::properties(&schema, &["block"]), &self.view, &range)?
+            time::order(crate::order::properties(&schema, &["block"]), &self.client, &range)?
                 .with_scheduling_type(SchedulingType::Cooperative),
         );
         Ok(Arc::new(Scan {
             source: Self {
-                view: self.view.clone(),
-                head: self.head.clone(),
+                client: Arc::clone(&self.client),
                 name: self.name.clone(),
                 range,
                 columns,
@@ -381,28 +398,47 @@ impl ExecutionPlan for Scan {
     }
 }
 
+#[clippy::has_significant_drop]
+struct Capture {
+    client: Arc<Client>,
+    id: Handle,
+    file: RangeInclusive<u32>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let (Ok(()) | Err(_)) = self.client.release(self.id);
+    }
+}
+
+// The node validated the entire header. Only the fixed fields before the digest are projected.
+#[derive(Decode)]
+struct Header {
+    parent_hash: H256,
+    number: Compact<u32>,
+    state_root: H256,
+    extrinsics_root: H256,
+}
+
 struct Headers<'batch> {
     context: &'batch TaskContext,
     file: &'batch RangeInclusive<u32>,
-    source: &'batch mut Option<(RangeInclusive<u32>, Arc<import::Blocks>)>,
+    source: &'batch mut Option<Capture>,
     memory: &'batch MemoryReservation,
     counters: Option<&'batch [Count; COUNTERS]>,
     control: Option<&'batch StatementControl>,
-    held: Option<Vec<shukuzo_store::finality::Row>>,
+    held: Vec<Vec<u8>>,
 }
 
 impl Headers<'_> {
-    fn record(&self, reads: &shukuzo_store::file::Reads) {
+    fn record(&self, reads: &[u64; COUNTERS]) {
         if let Some(control) = self.control {
-            control.add_bytes_fetched(reads.requested_bytes);
+            let &[bytes, _, _] = reads;
+            control.add_bytes_fetched(bytes);
         }
         if let Some(counters) = self.counters {
             // reason: both arrays carry the three header counters in the same order.
-            for (counter, amount) in counters.iter().zip([
-                reads.requested_bytes,
-                reads.unit_decodes,
-                reads.logical_decodes,
-            ]) {
+            for (counter, &amount) in counters.iter().zip(reads) {
                 counter.add(usize::try_from(amount).expect("a byte count fits the address space"));
             }
         }
@@ -421,9 +457,11 @@ impl BlocksTable {
                 && let Some((hash, _)) = relation::hash_equality(filter, "hash", session::STATEMENT)
             {
                 range = match self
-                    .view
-                    .finalized_number(&hash)
-                    .map_err(crate::error::external("blocks"))?
+                    .client
+                    .numbers(vec![hash])
+                    .map_err(|failure| failure.into_error().context("blocks"))?
+                    .pop()
+                    .expect("one answer for the requested hash")
                 {
                     Some(number) if range.contains(&number) => number..=number,
                     Some(_) | None => RangeInclusive::new(1, 0),
@@ -444,12 +482,7 @@ impl BlocksTable {
                 relation::span(filter, "timestamp", time::literal, session::STATEMENT)
                 && !range.is_empty()
             {
-                range = time::narrowed(
-                    self.view.clock().map_err(crate::error::external("timestamp"))?.as_ref(),
-                    range,
-                    &times,
-                    filter,
-                )?;
+                range = time::select(&self.client, range, &times, filter)?;
             }
         }
         Ok(range)
@@ -478,17 +511,14 @@ impl BlocksTable {
                 .map(|column| column.width())
                 .sum::<usize>();
             let step = batch_size.min(table::BATCH_BYTES / width.max(1));
-            let mut from = source.view.lowest_number().unwrap_or(1);
+            let mut from = source.client.open().lowest.unwrap_or(1);
             if source.columns.contains(&BlocksColumn::Timestamp)
                 || filter_columns.contains(&BlocksColumn::Timestamp)
             {
-                let clock = source.view.clock().map_err(crate::error::external("timestamp"))?;
-                from = from.max(*clock.blocks().start());
+                from = from.max(time::from(&source.client)?);
             }
             let mut remaining = source.selected(None);
             let mut left = source.limit.unwrap_or(usize::MAX);
-            let retain = filter_columns.iter().copied().any(BlocksColumn::needs_header)
-                && source.columns.iter().copied().any(BlocksColumn::needs_header);
             let mut condition = match predicate {
                 Some(predicate) => Some((predicate, table::charge(Arc::new(memory.new_empty()))?)),
                 None => None,
@@ -507,7 +537,7 @@ impl BlocksTable {
                     memory: &memory,
                     counters: counters.as_ref(),
                     control: control.as_deref(),
-                    held: if retain { Some(Vec::new()) } else { None },
+                    held: Vec::new(),
                 };
                 let batch = source.filtered(&range, &filter_columns, &mut condition, &mut input);
                 if let Ok(batch) = &batch {
@@ -528,7 +558,7 @@ impl BlocksTable {
         if self.columns.contains(&BlocksColumn::Timestamp)
             || columns.contains(&BlocksColumn::Timestamp)
         {
-            time::require(&self.view, range, &self.range)?;
+            time::require_span(&self.client, range, &self.range)?;
         }
         self.require(range)?;
         let mut rows = Vec::new();
@@ -566,7 +596,7 @@ impl BlocksTable {
 
     fn kept(&self, range: &RangeInclusive<u32>) -> bool {
         *range.end() == 0
-            || self.view.lowest_number().is_some_and(|from| (*range.start()).max(1) >= from)
+            || self.client.open().lowest.is_some_and(|from| (*range.start()).max(1) >= from)
     }
 
     fn next_batch(
@@ -577,8 +607,11 @@ impl BlocksTable {
     ) -> Option<(RangeInclusive<u32>, RangeInclusive<u32>)> {
         let range = remaining.take()?;
         let direction = self.direction();
-        let mut file = history::coverage(&self.view, &range, direction);
-        let at = history::first(&file, direction);
+        let width = self.client.open().blocks_per_file;
+        let at = history::first(&range, direction);
+        let start = at / width * width;
+        let mut file =
+            (*range.start()).max(start)..=(*range.end()).min(start.saturating_add(width - 1));
         let span = u32::try_from(step - 1).expect("one batch fits u32");
         let batch = if self.reverse {
             if from <= at && from > 1 {
@@ -605,8 +638,8 @@ impl BlocksTable {
     fn require(&self, range: &RangeInclusive<u32>) -> Result<()> {
         if !self.kept(range) {
             let name = &self.name;
-            let head = self.head.header().number;
-            if let Some(from) = self.view.lowest_number()
+            let head = self.client.open().head.number;
+            if let Some(from) = self.client.open().lowest
                 && from <= head
             {
                 let message = format!("{name}: this node keeps blocks {from} to {head}.");
@@ -614,11 +647,9 @@ impl BlocksTable {
                     message.into_boxed_str(),
                 )));
             }
-            return Err(crate::error::external("blocks")(
-                shukuzo_store::StoreError::MissingHeader {
-                    block: if self.reverse { *range.end() } else { *range.start() },
-                },
-            ));
+            return Err(crate::error::external("blocks")(StoreError::MissingHeader {
+                block: if self.reverse { *range.end() } else { *range.start() },
+            }));
         }
         Ok(())
     }
@@ -652,17 +683,7 @@ impl BlocksTable {
             }
         }
         if !hashes.is_empty() || headers.is_some() {
-            let mut reads = shukuzo_store::file::Reads::default();
-            let scanned = self.read_headers(
-                range,
-                selected,
-                input,
-                &mut hashes,
-                headers.as_mut(),
-                &mut reads,
-            );
-            input.record(&reads);
-            scanned?;
+            self.read_headers(range, selected, input, &mut hashes, headers.as_mut())?;
         }
         let mut hashes = hashes.into_iter();
         let mut columns = Vec::with_capacity(fields.len());
@@ -673,12 +694,9 @@ impl BlocksTable {
                     Arc::new(builder.finish())
                 }
                 BlocksColumn::Block => Arc::new(UInt32Array::from_iter_values(numbers.clone())),
-                BlocksColumn::Timestamp => time::array(
-                    self.view.clock().map_err(crate::error::external("timestamp"))?.as_ref(),
-                    rows,
-                    numbers.clone().map(Some),
-                )
-                .map_err(crate::error::external("timestamp"))?,
+                BlocksColumn::Timestamp => {
+                    time::gather(&self.client, rows, numbers.clone().map(Some))?
+                }
                 BlocksColumn::Hash
                 | BlocksColumn::ParentHash
                 | BlocksColumn::StateRoot
@@ -704,13 +722,53 @@ impl BlocksTable {
         input: &mut Headers<'_>,
         hashes: &mut [(BlocksColumn, FixedSizeBinaryBuilder)],
         mut headers: Option<&mut (BinaryBuilder, Charge)>,
-        reads: &mut shukuzo_store::file::Reads,
     ) -> Result<()> {
-        if selected.is_none_or(|rows| !rows.is_empty())
-            && !input.source.as_ref().is_some_and(|(covered, _)| {
-                covered.contains(range.start()) && covered.contains(range.end())
-            })
-        {
+        let ranges = match selected {
+            None => Either::Left(core::iter::once(range.clone())),
+            Some([]) => return Ok(()),
+            Some(rows) => Either::Right(
+                rows.chunk_by(|left, right| left.abs_diff(*right) == 1).map(group_span),
+            ),
+        };
+        let saved = !input.held.is_empty();
+        if !saved {
+            self.fetch(input, ranges.clone().collect())?;
+        }
+        let mut offset = 0;
+        for span in ranges {
+            let mut previous = None;
+            for required in self.numbers(span.clone()) {
+                let index = if saved { self.offset(range, required) } else { offset };
+                let Some(encoded) = input.held.get(index) else { return Err(missing(required)) };
+                let row = Header::decode(&mut encoded.as_slice())
+                    .map_err(crate::error::external("block"))?;
+                if row.number.0 != required {
+                    return Err(missing(required));
+                }
+                if let Some((builder, charge)) = &mut headers {
+                    bytes::append(builder, encoded, charge)
+                        .map_err(crate::error::external("block"))?;
+                }
+                for (column, builder) in &mut *hashes {
+                    self.append_hash(*column, builder, &row, encoded, &span, previous.as_ref())?;
+                }
+                previous = Some(row.parent_hash);
+                offset += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn offset(&self, range: &RangeInclusive<u32>, required: u32) -> usize {
+        let distance = if self.reverse { range.end() - required } else { required - range.start() };
+        usize::try_from(distance).expect("a batch fits usize")
+    }
+
+    fn fetch(&self, input: &mut Headers<'_>, ranges: Vec<RangeInclusive<u32>>) -> Result<()> {
+        if input.source.as_ref().is_none_or(|capture| {
+            !capture.file.contains(input.file.start()) || !capture.file.contains(input.file.end())
+        }) {
+            *input.source = None;
             let request = import::Requested {
                 entries: std::collections::BTreeSet::new(),
                 blocks: input.file.clone(),
@@ -718,99 +776,27 @@ impl BlocksTable {
             crate::probe::reach(crate::probe::Site::BeforeHistory {
                 config: input.context.session_config(),
             });
-            let query = history::query(input.context.memory_pool())?;
-            let history = self
-                .view
-                .history(&self.head, &[request], Some(&query))
-                .map_err(crate::error::external("tables"))?;
-            *input.source = Some((input.file.clone(), history.blocks()));
+            let id = self
+                .client
+                .history(vec![request])
+                .map_err(|failure| failure.into_error().context("tables"))?;
+            *input.source =
+                Some(Capture { client: Arc::clone(&self.client), id, file: input.file.clone() });
         }
-        let Some(rows) = selected else {
-            return self.headers(range, range, input, hashes, headers, reads);
-        };
-        for group in rows.chunk_by(|left, right| left.abs_diff(*right) == 1) {
-            let first = *group.first().expect("a group is nonempty");
-            let last = *group.last().expect("a group is nonempty");
-            let span = first.min(last)..=first.max(last);
-            self.headers(&span, range, input, hashes, headers.as_deref_mut(), reads)?;
-        }
-        Ok(())
-    }
-
-    fn headers(
-        &self,
-        range: &RangeInclusive<u32>,
-        entire: &RangeInclusive<u32>,
-        input: &mut Headers<'_>,
-        hashes: &mut [(BlocksColumn, FixedSizeBinaryBuilder)],
-        mut headers: Option<&mut (BinaryBuilder, Charge)>,
-        reads: &mut shukuzo_store::file::Reads,
-    ) -> Result<()> {
-        let memory = input.memory;
-        let mut steps = if input.held.as_ref().is_some_and(|rows| !rows.is_empty()) {
-            None
-        } else {
-            if let Some(control) = input.control {
+        let capture = input.source.as_ref().expect("the file has captured its headers");
+        if let Some(control) = input.control {
+            for range in &ranges {
                 control.record_range(range.clone());
             }
-            if let Some(held) = &mut input.held {
-                memory.try_grow(count(range) * size_of::<shukuzo_store::finality::Row>())?;
-                held.reserve(count(range));
-            }
-            let (_, source) = input.source.as_ref().expect("the file has captured its headers");
-            Some(source.headers(
-                range.clone(),
-                self.direction(),
-                import::HeaderProof::Omit,
-                Some(reads),
-            ))
-        };
-        let mut previous = None;
-        let mut largest = 0;
-        for required in self.numbers(range.clone()) {
-            let fresh;
-            let row = if let Some(steps) = &mut steps {
-                let (row, held) = match steps.next() {
-                    Some(Ok(pair)) if pair.0.header.number == required => pair,
-                    Some(Ok(_)) | None => {
-                        return Err(crate::error::external("block")(
-                            shukuzo_store::StoreError::MissingHeader { block: required },
-                        ));
-                    }
-                    Some(Err(error)) => return Err(crate::error::external("block")(error)),
-                };
-                if input.held.is_none() && held.bytes() > largest {
-                    memory.try_grow(held.bytes() - largest)?;
-                    largest = held.bytes();
-                }
-                if let Some(saved) = &mut input.held {
-                    memory.try_grow(held.bytes())?;
-                    saved.push(row);
-                    saved.last().expect("the row just pushed")
-                } else {
-                    fresh = row;
-                    &fresh
-                }
-            } else {
-                let offset =
-                    if self.reverse { entire.end() - required } else { required - entire.start() };
-                input
-                    .held
-                    .as_ref()
-                    .expect("the predicate saved its headers")
-                    .get(usize::try_from(offset).expect("a batch fits usize"))
-                    .expect("the predicate read every header")
-            };
-            if let Some((builder, charge)) = &mut headers {
-                bytes::append(builder, &row.encoded, charge)
-                    .map_err(crate::error::external("block"))?;
-            }
-            for (column, builder) in &mut *hashes {
-                self.append_hash(*column, builder, row, range, previous.as_ref())?;
-            }
-            previous = Some(row.header.parent_hash);
         }
-        memory.shrink(largest);
+        let (rows, (requested, payloads, decodes)) = self
+            .client
+            .headers(capture.id, ranges, self.direction())
+            .map_err(|failure| failure.into_error().context("block"))?;
+        input.record(&[requested, payloads, decodes]);
+        let bytes = rows.0.iter().map(Vec::capacity).sum::<usize>();
+        input.memory.try_grow(rows.0.capacity() * size_of::<Vec<u8>>() + bytes)?;
+        input.held = rows.0;
         Ok(())
     }
 
@@ -818,28 +804,27 @@ impl BlocksTable {
         &self,
         column: BlocksColumn,
         builder: &mut FixedSizeBinaryBuilder,
-        row: &shukuzo_store::finality::Row,
+        row: &Header,
+        encoded: &[u8],
         range: &RangeInclusive<u32>,
-        previous: Option<&sp_core::H256>,
+        previous: Option<&H256>,
     ) -> Result<()> {
-        let required = row.header.number;
+        let required = row.number.0;
         match column {
             BlocksColumn::Hash => {
                 // Each child supplies its parent's hash. Only the newest row needs hashing.
                 if !self.reverse && required != *range.start() {
-                    builder.append_value(row.header.parent_hash.as_bytes())?;
+                    builder.append_value(row.parent_hash.as_bytes())?;
                 }
                 if required == *range.end() {
-                    builder.append_value(sp_core::hashing::blake2_256(&row.encoded))?;
+                    builder.append_value(sp_core::hashing::blake2_256(encoded))?;
                 } else if self.reverse {
                     builder.append_value(previous.expect("the child was read first").as_bytes())?;
                 }
             }
-            BlocksColumn::ParentHash => builder.append_value(row.header.parent_hash.as_bytes())?,
-            BlocksColumn::StateRoot => builder.append_value(row.header.state_root.as_bytes())?,
-            BlocksColumn::ExtrinsicsRoot => {
-                builder.append_value(row.header.extrinsics_root.as_bytes())?
-            }
+            BlocksColumn::ParentHash => builder.append_value(row.parent_hash.as_bytes())?,
+            BlocksColumn::StateRoot => builder.append_value(row.state_root.as_bytes())?,
+            BlocksColumn::ExtrinsicsRoot => builder.append_value(row.extrinsics_root.as_bytes())?,
             BlocksColumn::Timestamp | BlocksColumn::Block | BlocksColumn::Header => {
                 unreachable!("only hash columns have hash builders")
             }
@@ -847,6 +832,16 @@ impl BlocksTable {
 
         Ok(())
     }
+}
+
+fn group_span(group: &[u32]) -> RangeInclusive<u32> {
+    let first = *group.first().expect("a group is nonempty");
+    let last = *group.last().expect("a group is nonempty");
+    first.min(last)..=first.max(last)
+}
+
+fn missing(block: u32) -> DataFusionError {
+    crate::error::external("block")(StoreError::MissingHeader { block })
 }
 
 pub(crate) fn physical_bounds(

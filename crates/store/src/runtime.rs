@@ -415,12 +415,23 @@ pub(crate) struct RuntimeRow<T> {
 /// The `Core` API version whose runtime version has every field.
 const COMPLETE: u32 = 4;
 
+/// A recorded version includes every field even for runtimes predating that field.
+#[derive(Debug, parity_scale_codec::Encode)]
+pub struct RecordedVersion(pub RuntimeVersion);
+
+impl Decode for RecordedVersion {
+    fn decode<I: parity_scale_codec::Input>(
+        input: &mut I,
+    ) -> Result<Self, parity_scale_codec::Error> {
+        RuntimeVersion::decode_with_version_hint(input, Some(COMPLETE)).map(Self)
+    }
+}
+
 impl<T: Decode> Decode for RuntimeRow<T> {
     fn decode<I: parity_scale_codec::Input>(
         input: &mut I,
     ) -> Result<Self, parity_scale_codec::Error> {
-        // A row holds every field even if the code declares an earlier Core API.
-        let version = RuntimeVersion::decode_with_version_hint(input, Some(COMPLETE))?;
+        let RecordedVersion(version) = RecordedVersion::decode(input)?;
         let selected = Decode::decode(input)?;
         let aura = Decode::decode(input)?;
         Ok(Self { version, selected, aura })

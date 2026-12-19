@@ -46,7 +46,7 @@ shukuzo-core = { path = "../core" }
 shukuzo-executor.workspace = true
 shukuzo-kernel.workspace = true
 redb = { workspace = true }
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 either = { workspace = true }
 sp-core = { workspace = true, features = ["serde"] }
 sp-panic-handler = { workspace = true }

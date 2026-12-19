@@ -13,23 +13,22 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::Entry;
-use shukuzo_store::file::{Kind, Row, Storage, Version};
+use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_store::file::{Row, Storage, Version};
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{Blocks, Direction, History, cursor};
+use shukuzo_store::import::{Direction, History, cursor};
 use shukuzo_store::{ReadView, StoreError, schema};
 
-use crate::history::{self, Input, Read, Scan, Typed};
+use crate::boundary::{self, Client, Failure};
+use crate::history::{self, Capture, Input, Read, Scan, Typed};
 use crate::session::control::StatementControl;
 use crate::{error, lookup};
 
 /// Number of read counters of a scan: bytes, payloads, metadata and cached reads.
 pub(crate) const READ_COUNTERS: usize = 4;
 
-pub(crate) type Rows = Box<dyn Iterator<Item = Result<(usize, Vec<Row>)>> + Send>;
-
 pub(crate) enum Source {
-    Owned(Rows),
+    Owned(Box<PointRows>),
     File(Box<FileRows>),
     Indexed(Box<IndexedRows>),
 }
@@ -64,9 +63,8 @@ pub(crate) fn add_reads(
 
 pub(crate) struct FileRows {
     index: usize,
-    workspace: Charge,
     memory: MemoryReservation,
-    cursor: cursor::Rows,
+    cursor: Capture,
     delivery: Delivery,
     counted: [u64; READ_COUNTERS],
     last_block: Option<u32>,
@@ -94,18 +92,15 @@ impl FileRows {
     }
 
     pub(crate) fn count_versions(&mut self, bound: NonZeroUsize) -> Result<Option<usize>> {
-        let retained = self.cursor.retained_output_bytes().map_err(error::external("history"))?;
-        self.memory.try_resize(retained)?;
-        let count = self.cursor.count_storage(
-            &mut self.workspace,
-            &|bytes| reserve(&self.memory, bytes),
-            None,
-            bound,
-        );
-        self.count_reads()?;
-        let count = count.map_err(error::external("history"))?;
-        let remaining = self.cursor.retained_output_bytes().map_err(error::external("history"))?;
-        self.memory.try_resize(remaining)?;
+        let (count, reads) = self
+            .cursor
+            .client
+            .count_storage(self.cursor.id, history::row_limit(bound))
+            .map_err(|error| error.into_error().context("history"))?;
+        self.count_reads(reads)?;
+        let Ok(count) = count.map(usize::try_from).transpose() else {
+            return Err(exhausted("row count"));
+        };
         if let Some(count) = count
             && let Some(counters) = &self.delivery.counters
         {
@@ -123,37 +118,37 @@ impl FileRows {
     ) -> Result<Option<T>> {
         // Bound: each pass consumes one cursor delivery until the cursor ends or receive answers.
         loop {
-            let retained =
-                self.cursor.retained_output_bytes().map_err(error::external("history"))?;
-            self.memory.try_resize(retained)?;
-            let mut result = Ok(None);
-            let (memory, delivery, last_block) =
-                (&self.memory, &self.delivery, &mut self.last_block);
-            let continued = self.cursor.visit(
-                &mut self.workspace,
-                &|bytes| reserve(memory, bytes),
-                None,
-                bound,
-                &mut |rows, read| {
-                    result = delivery.deliver(rows, read, memory, last_block, &mut receive);
-                    if result.is_err() { Err(StoreError::QueryClosed) } else { Ok(()) }
-                },
-            );
-            self.count_reads()?;
-            let batch = result?;
-            if !continued.map_err(error::external("history"))? || batch.is_some() {
+            let (rows, progress) = self
+                .cursor
+                .client
+                .visit(self.cursor.id, history::row_limit(bound))
+                .map_err(|error| error.into_error().context("history"))?;
+            self.count_reads(progress.reads)?;
+            if !progress.continued {
+                return Ok(None);
+            }
+            let Ok(read) = usize::try_from(progress.read) else {
+                return Err(exhausted("row count"));
+            };
+            let batch = self.delivery.deliver(
+                &rows.0,
+                read,
+                &self.memory,
+                &mut self.last_block,
+                &mut receive,
+            )?;
+            if batch.is_some() {
                 return Ok(batch);
             }
         }
     }
 
-    fn count_reads(&mut self) -> Result<()> {
+    fn count_reads(&mut self, reads: Reads) -> Result<()> {
         if self.delivery.counters.is_none() && self.delivery.control.is_none() {
             return Ok(());
         }
         let mut totals = [0; READ_COUNTERS];
-        for cursor::FileReads { file: _, bytes, payloads, metadata, cached } in self.cursor.reads()
-        {
+        for cursor::FileReads { file: _, bytes, payloads, metadata, cached } in reads {
             // reason: both sides hold four values.
             for (total, value) in totals.iter_mut().zip([bytes, payloads, metadata, cached]) {
                 *total += value;
@@ -180,7 +175,7 @@ impl Delivery {
     /// is left. `read` is the rows the cursor's passes read for it.
     fn deliver<'row, T, Receive: FnMut(&[Version<'row>]) -> Result<Option<T>>>(
         &self,
-        rows: &mut dyn Iterator<Item = core::result::Result<Version<'row>, StoreError>>,
+        rows: &'row [boundary::scan::Version<Vec<u8>>],
         read: usize,
         memory: &MemoryReservation,
         last_block: &mut Option<u32>,
@@ -209,19 +204,26 @@ impl Delivery {
     }
 }
 
-/// One delivery's versions, checked, in a list whose slots the returned reservation holds.
 fn held<'row>(
-    rows: &mut dyn Iterator<Item = core::result::Result<Version<'row>, StoreError>>,
+    rows: &'row [boundary::scan::Version<Vec<u8>>],
     memory: &MemoryReservation,
 ) -> Result<(Vec<Version<'row>>, MemoryReservation)> {
-    // Every source provides a finite upper bound for one synchronous delivery.
-    let (_, cap) = rows.size_hint();
-    let Some(cap) = cap else { return Err(exhausted("unbounded storage delivery")) };
-    let slots = memory.new_empty();
-    slots.try_grow(cap * size_of::<Version<'_>>())?;
-    let mut versions = Vec::with_capacity(cap);
+    let mut bytes = size_of_val(rows) + rows.len() * size_of::<Version<'_>>();
     for row in rows {
-        versions.push(row.map_err(error::external("history"))?);
+        bytes += row.key.capacity();
+        if let Some((_, value)) = &row.value {
+            bytes += value.capacity();
+        }
+    }
+    let slots = memory.new_empty();
+    slots.try_grow(bytes)?;
+    let mut versions = Vec::with_capacity(rows.len());
+    for row in rows {
+        let value = row
+            .value
+            .as_ref()
+            .map(|(hashed, value)| StorageBytes { hashed: *hashed, bytes: value.as_slice() });
+        versions.push(Version { key: &row.key, block: row.block, value });
     }
     Ok((versions, slots))
 }
@@ -243,9 +245,9 @@ fn undeclared(versions: &[Version<'_>], removed: Option<&str>) -> Result<()> {
 /// The extrinsics a run's postings name, in the order its scan reads blocks.
 pub(crate) struct IndexedRows {
     index: usize,
-    view: ReadView,
-    head: Finalized,
-    bodies: Option<Blocks>,
+    client: Arc<Client>,
+    blocks: RangeInclusive<u32>,
+    bodies: Option<Capture>,
     cursor: lookup::GroupedCursor<u32>,
     counters: Option<Counters>,
     control: Option<Arc<StatementControl>>,
@@ -289,19 +291,27 @@ impl IndexedRows {
             values: Vec::new(),
             charge,
         };
-        let mut body_reads = shukuzo_store::file::Reads::default();
+        let mut body_reads = 0;
         // Bound: consumes one block's postings per pass until the row or byte limit is reached.
         while let Some(lookup::Group { block, rows }) = self.cursor.next_group(position)? {
-            if self.bodies.as_ref().is_none_or(|bodies| !bodies.blocks().contains(&block)) {
-                self.bodies = Some(
-                    self.view
-                        .blocks(&self.head, block..=block, batch.charge.budget())
-                        .map_err(error::external("indexed body"))?,
-                );
-            }
-            let bodies = self.bodies.as_ref().expect("body source opened for matched block");
-            let metrics = self.control.as_ref().map(|_| &mut body_reads);
-            read_indexed_group(bodies, block, rows, direction, metrics, &mut batch)?;
+            let bodies = match &self.bodies {
+                Some(bodies) => bodies,
+                None => self.bodies.insert(Capture::history(
+                    &self.client,
+                    &Entry::Extrinsics,
+                    self.blocks.clone(),
+                    "indexed body",
+                )?),
+            };
+            let (mut values, bytes) = self
+                .client
+                .bodies(bodies.id, vec![block])
+                .map_err(|error| error.into_error().context("indexed body"))?;
+            body_reads += bytes;
+            let Some(Some(body)) = values.pop() else {
+                return Err(error::external("indexed body")(StoreError::MissingHistory { block }));
+            };
+            read_indexed_group(&body, block, rows, direction, &mut batch)?;
             if batch.ordinals.len() >= bound.get()
                 || batch.values.len() >= crate::table::BATCH_BYTES
             {
@@ -317,7 +327,7 @@ impl IndexedRows {
         }
         if let Some(control) = &self.control {
             control.record_blocks(batch.blocks.iter().copied());
-            control.add_bytes_fetched(body_reads.requested_bytes);
+            control.add_bytes_fetched(body_reads);
         }
         batch.charge.grow(rows.div_ceil(8)).map_err(lookup::memory)?;
         let encoded = BinaryArray::new(
@@ -360,28 +370,18 @@ fn ordered_group(group: &[(u32, u32)], direction: Direction) -> impl Iterator<It
 }
 
 fn read_indexed_group(
-    bodies: &Blocks,
+    body: &[Vec<u8>],
     block: u32,
     group: &[(u32, u32)],
     direction: Direction,
-    reads: Option<&mut shukuzo_store::file::Reads>,
     batch: &mut IndexedBatch<'_>,
 ) -> Result<()> {
     let mut scratch = batch.charge.split(0);
-    let read = bodies
-        .bodies_batch(
-            block..=block,
-            Direction::Forward,
-            NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
-            &mut scratch,
-            None,
-            reads,
-        )
-        .map_err(error::external("indexed body"))?;
-    let Some(body) = read.and_then(|(_, mut map)| map.remove(&block)) else {
-        return Err(error::external("indexed body")(StoreError::MissingHistory { block }));
-    };
+    let mut held = size_of_val(body);
+    for value in body {
+        held += value.capacity();
+    }
+    scratch.grow(held).map_err(StoreError::from).map_err(error::external("indexed body"))?;
     let mut group_bytes: usize = 0;
     for &(_, ordinal) in ordered_group(group, direction) {
         let found = usize::try_from(ordinal).ok().and_then(|at| body.get(at));
@@ -433,10 +433,6 @@ fn position(row: &Row, prefix: &[u8]) -> Result<(u32, u32)> {
     Ok((row.block, ordinal))
 }
 
-fn reserve(memory: &MemoryReservation, bytes: usize) -> core::result::Result<(), StoreError> {
-    memory.try_resize(bytes).map_err(|error| StoreError::MemoryAdmission(Box::new(error)))
-}
-
 fn require_writes(rows: &[Row], first: u32) -> Result<()> {
     // The imported state writes every value at its own block.
     if rows
@@ -450,11 +446,15 @@ fn require_writes(rows: &[Row], first: u32) -> Result<()> {
     Ok(())
 }
 
-struct PointRows<I> {
+enum PointSource {
+    Exact(Option<(Vec<Row>, Reads)>),
+    Prefix(Capture),
+}
+
+pub(crate) struct PointRows {
     index: usize,
-    #[expect(dead_code, reason = "holds the point rows against the query budget")]
     charge: Charge,
-    rows: I,
+    rows: PointSource,
     blocks: Option<RangeInclusive<u32>>,
     first_write: Option<u32>,
     metrics: Option<ExecutionPlanMetricsSet>,
@@ -462,28 +462,27 @@ struct PointRows<I> {
     control: Option<Arc<StatementControl>>,
 }
 
-impl<I: Iterator<Item = (Result<Vec<Row>, StoreError>, Reads)>> PointRows<I> {
-    fn count_reads(&self, reads: Reads) -> Result<()> {
-        for cursor::FileReads { file, bytes, payloads, metadata, cached } in reads {
-            if let Some(control) = &self.control {
-                control.add_bytes_fetched(bytes);
-            }
-            if let Some(metrics) = &self.metrics {
-                MetricBuilder::new(metrics).counter(format!("file=[[{}]]", file.name()), 0).add(1);
-            }
-            if let Some(counters) = &self.counters {
-                add_reads(&counters.reads, &[bytes, payloads, metadata, cached])?;
-            }
-        }
-        Ok(())
-    }
-
-    fn advance(&mut self) -> Result<Option<(usize, Vec<Row>)>> {
+impl PointRows {
+    pub(crate) fn advance(&mut self) -> Result<Option<(usize, Vec<Row>)>> {
         // Bound: each pass consumes one point-row batch from the finite iterator until it ends.
         loop {
-            let Some((rows, reads)) = self.rows.next() else { return Ok(None) };
+            let next = match &mut self.rows {
+                PointSource::Exact(item) => item.take(),
+                PointSource::Prefix(cursor) => cursor
+                    .client
+                    .next_point(cursor.id)
+                    .map_err(|error| error.into_error().context("point"))?,
+            };
+            let Some((mut rows, reads)) = next else { return Ok(None) };
+            let mut bytes = rows.capacity() * size_of::<Row>();
+            for row in &rows {
+                bytes += row.capacity();
+            }
+            self.charge
+                .resize(bytes)
+                .map_err(StoreError::from)
+                .map_err(error::external("point"))?;
             self.count_reads(reads)?;
-            let mut rows = rows.map_err(error::external("point"))?;
             if let Some(counters) = &self.counters {
                 counters.rows.add(rows.len());
             }
@@ -505,13 +504,20 @@ impl<I: Iterator<Item = (Result<Vec<Row>, StoreError>, Reads)>> PointRows<I> {
             }
         }
     }
-}
 
-impl<I: Iterator<Item = (Result<Vec<Row>, StoreError>, Reads)>> Iterator for PointRows<I> {
-    type Item = Result<(usize, Vec<Row>)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.advance().transpose()
+    fn count_reads(&self, reads: Reads) -> Result<()> {
+        for cursor::FileReads { file, bytes, payloads, metadata, cached } in reads {
+            if let Some(control) = &self.control {
+                control.add_bytes_fetched(bytes);
+            }
+            if let Some(metrics) = &self.metrics {
+                MetricBuilder::new(metrics).counter(format!("file=[[{}]]", file.name()), 0).add(1);
+            }
+            if let Some(counters) = &self.counters {
+                add_reads(&counters.reads, &[bytes, payloads, metadata, cached])?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -545,83 +551,63 @@ pub(crate) fn rows(
         Read::Range { source: history::Source::Captured(view), kind, blocks } => {
             file_rows(&FileInput { index, view, kind, typed }, blocks, admitting, reading).map(Some)
         }
-        Read::Range { source: history::Source::Pinned { view, head }, kind, blocks } => {
+        Read::Range { source: history::Source::Pinned(client), kind, blocks } => {
             let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
             let range = remaining.take();
             let range = range.as_ref().unwrap_or(blocks);
-            let query = history::query(reading.context.memory_pool())?;
             crate::probe::reach(crate::probe::Site::BeforeHistory {
                 config: reading.context.session_config(),
             });
             let relation =
                 if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
-            let (captured, span) =
-                history::capture(view, head, entry, range, direction, Some(&query), relation)?;
+            let (captured, span) = Capture::entered(client, entry, range, direction, relation)?;
             *remaining = history::after(range, &span, direction);
-            if !has_writes(view, head, typed, &span, &query)? {
-                captured
-                    .require(&BTreeSet::from([entry.clone()]), span, None)
-                    .map_err(error::external("history"))?;
+            if !has_writes(client, typed, &span)? {
+                client
+                    .require(captured.id, BTreeSet::from([entry.clone()]), span)
+                    .map_err(|error| error.into_error().context("history"))?;
                 return Ok(None);
             }
             file_rows(&FileInput { index, view: &captured, kind, typed }, &span, admitting, reading)
                 .map(Some)
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
-        Read::Point {
-            view,
-            head,
-            sources,
-            entry,
-            block,
-            blocks,
-            prefix,
-            exact,
-            provenance,
-            inputs: _,
-        } => point_rows(
-            index,
-            view,
-            head,
-            sources.as_ref(),
-            &PointKey {
-                entry,
-                block: *block,
-                blocks,
-                prefix,
-                exact: *exact,
-                known_only: typed.is_some(),
-                provenance: *provenance,
-            },
-            reading,
-        )
-        .map(|rows| Some(Source::Owned(rows))),
+        Read::Point { client, entry, block, blocks, prefix, exact, provenance, inputs: _ } => {
+            point_rows(
+                index,
+                client,
+                &PointKey {
+                    entry,
+                    block: *block,
+                    blocks,
+                    prefix,
+                    exact: *exact,
+                    known_only: typed.is_some(),
+                    provenance: *provenance,
+                },
+                reading,
+            )
+            .map(|rows| Some(Source::Owned(rows)))
+        }
     }
 }
 
-fn has_writes(
-    view: &ReadView,
-    head: &Finalized,
-    typed: Option<&Typed>,
-    span: &RangeInclusive<u32>,
-    query: &Arc<shukuzo_core::memory::Budget>,
-) -> Result<bool> {
+fn has_writes(client: &Client, typed: Option<&Typed>, span: &RangeInclusive<u32>) -> Result<bool> {
     let Some(typed) = typed else { return Ok(true) };
     let history::Declared::Storage(declared) = &typed.declared else { return Ok(true) };
     if typed.keys.len() < declared.hasher_count() {
         return Ok(true);
     }
     let key = history::slot(&declared.entry, &typed.prefix);
-    let mut charge = query.charge(0).map_err(lookup::memory)?;
-    let ranges = view
-        .key_write_ranges(head, &declared.entry, &key, span, &mut charge)
-        .map_err(error::external("history"))?;
+    let ranges = client
+        .key_write_ranges(declared.entry.clone(), key, span.clone())
+        .map_err(|error| error.into_error().context("history"))?;
     Ok(!ranges.is_empty())
 }
 
 struct FileInput<'input> {
     index: usize,
-    view: &'input History,
+    view: &'input Capture,
     kind: &'input Storage,
     typed: Option<&'input Typed>,
 }
@@ -646,17 +632,11 @@ fn file_rows(
     let Reading { context, scan, counters, batch_size: _ } = reading;
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     let memory = MemoryConsumer::new("history input").register(context.memory_pool());
+    memory.try_grow(size_of::<FileRows>())?;
     let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
-    let mut cursor = view
-        .scan(&Kind::Storage(kind.clone()), blocks.clone())
-        .map_err(error::external(relation))?;
     let direction = scan.map(|scan| scan.reverse).unwrap_or(Direction::Forward);
-    cursor.select_reverse(direction).map_err(error::external("history"))?;
-    if let Some(typed) = typed {
-        let mut prefix = history::entry_prefix(entry);
-        prefix.extend_from_slice(&typed.prefix);
-        cursor.restrict_prefix(prefix).map_err(error::external("history"))?;
-    }
+    let prefix = typed.map(|typed| history::slot(entry, &typed.prefix));
+    let cursor = view.scan(kind.clone(), blocks.clone(), direction, prefix, relation)?;
     // reason: the call to `Scan::execute` installs the scan and its counters together.
     let decoded = match (scan, counters.as_ref()) {
         (Some(scan), Some(counters)) => {
@@ -673,7 +653,6 @@ fn file_rows(
     let control = context.session_config().get_extension::<StatementControl>();
     let reader = Box::new(FileRows {
         index,
-        workspace: crate::table::charge(Arc::new(memory.new_empty()))?,
         memory,
         cursor,
         delivery: Delivery {
@@ -700,14 +679,13 @@ pub(crate) fn indexed_rows(
 ) -> Result<Source> {
     let Reading { context, scan: _, counters, batch_size: _ } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
-    let view = postings.view().clone();
-    let head = postings.head().clone();
     let cursor =
         postings.enter(blocks.clone(), Some(Entry::Extrinsics), member, control.clone())?;
+    let (client, covered) = cursor.source();
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
-        view,
-        head,
+        client,
+        blocks: covered,
         bodies: None,
         cursor: cursor.grouped(),
         counters,
@@ -715,76 +693,42 @@ pub(crate) fn indexed_rows(
     })))
 }
 
-fn point_first_write(
-    key: &PointKey<'_>,
-    sources: Option<&Arc<shukuzo_store::availability::Sources>>,
-    view: &ReadView,
-) -> Result<Option<u32>> {
-    if !key.known_only
-        || !matches!(key.provenance, shukuzo_store::availability::Provenance::Reported)
-    {
-        return Ok(None);
-    }
-    let state = match sources {
-        Some(sources) => sources.starting_state(),
-        None => view.starting_state(),
-    };
-    state.map(Some).map_err(error::external("point"))
-}
-
 fn point_rows(
     index: usize,
-    view: &ReadView,
-    head: &Finalized,
-    sources: Option<&Arc<shukuzo_store::availability::Sources>>,
+    client: &Arc<Client>,
     key: &PointKey<'_>,
     reading: Reading<'_>,
-) -> Result<Rows> {
+) -> Result<Box<PointRows>> {
     let PointKey { entry, block, blocks, prefix, exact, provenance, known_only: _ } = *key;
     let Reading { context, scan, counters, batch_size } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
     let memory =
         Arc::new(MemoryConsumer::new("point native inputs").register(context.memory_pool()));
-    let mut charge = crate::table::charge(memory)?;
-    let first_write = point_first_write(key, sources, view)?;
-    let rows = match sources {
-        Some(sources) => {
-            let (row, reads) = sources.row(prefix, provenance, &mut charge);
-            either::Either::Left(core::iter::once((row.map(Vec::from_iter), reads)))
-        }
-        None if exact => {
-            let result = view.point_pairs(
-                head,
-                entry,
-                &[(Some(prefix.as_slice()), block)],
-                provenance,
-                &mut charge,
-            );
-            let item = match result {
-                Ok((mut found, reads)) => {
-                    let row = match found.pop() {
-                        Some(Some(row)) => Some(row),
-                        Some(None) | None => None,
-                    };
-                    (Ok(row.into_iter().collect()), reads)
-                }
-                Err(error) => (Err(error), Vec::new()),
-            };
-            either::Either::Left(core::iter::once(item))
-        }
-        None => either::Either::Right(
-            view.as_of_rows(
-                head,
+    let charge = crate::table::charge(memory)?;
+    let first_write = if key.known_only
+        && matches!(provenance, shukuzo_store::availability::Provenance::Reported)
+    {
+        Some(client.open().starting_state.clone().map_err(Failure::into_error)?)
+    } else {
+        None
+    };
+    let rows = if exact {
+        let (mut found, reads) = client
+            .point_pairs(entry.clone(), vec![(Some(prefix.clone()), block)], provenance)
+            .map_err(|error| error.into_error().context("point"))?;
+        let row = found.pop().expect("one answer for the requested key");
+        PointSource::Exact(Some((Vec::from_iter(row), reads)))
+    } else {
+        let id = client
+            .as_of_rows(
                 entry.clone(),
                 block,
                 prefix.clone(),
-                batch_size.get(),
-                crate::table::BATCH_BYTES,
+                history::row_limit(batch_size),
                 provenance,
-                charge.split(0),
             )
-            .map_err(error::external("point"))?,
-        ),
+            .map_err(|error| error.into_error().context("point"))?;
+        PointSource::Prefix(Capture { client: Arc::clone(client), id })
     };
     let filter_blocks = if matches!(provenance, shukuzo_store::availability::Provenance::Reported) {
         Some(blocks.clone())
@@ -806,14 +750,12 @@ fn point_rows(
 /// Streams stored writes and removals of one key across D1 sub-spans in `Forward` or `Reverse`
 /// order, counting bytes and distinct blocks once into `StatementControl`.
 pub(crate) struct KeyWrites {
-    captured: Arc<History>,
+    client: Arc<Client>,
     entry: Entry,
     key: Vec<u8>,
     direction: Direction,
     spans: Vec<RangeInclusive<u32>>,
-    cursor: Option<cursor::Rows>,
-    workspace: Charge,
-    memory: MemoryReservation,
+    cursor: Option<Capture>,
     control: Option<Arc<StatementControl>>,
     counted_bytes: u64,
 }
@@ -830,31 +772,29 @@ pub(crate) struct KeyWriteSpec<'spec> {
 pub(crate) fn key_writes(
     view: &ReadView,
     head: &Finalized,
-    captured: Arc<History>,
+    _captured: Arc<History>,
     spec: KeyWriteSpec<'_>,
-    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    _pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     control: Option<Arc<StatementControl>>,
 ) -> Result<KeyWrites> {
-    let memory = MemoryConsumer::new("key writes").register(pool);
-    let mut workspace = crate::table::charge(Arc::new(memory.new_empty()))?;
+    let client = boundary::loopback(view.clone(), head, None)?;
     let mut spans = if spec.blocks.is_empty() {
         Vec::new()
     } else {
-        view.key_write_ranges(head, &spec.entry, spec.key, spec.blocks, &mut workspace)
-            .map_err(error::external("events"))?
+        client
+            .key_write_ranges(spec.entry.clone(), Vec::from(spec.key), spec.blocks.clone())
+            .map_err(|error| error.into_error().context("events"))?
     };
     if spec.direction == Direction::Forward {
         spans.reverse();
     }
     Ok(KeyWrites {
-        captured,
+        client,
         entry: spec.entry,
         key: Vec::from(spec.key),
         direction: spec.direction,
         spans,
         cursor: None,
-        workspace,
-        memory,
         control,
         counted_bytes: 0,
     })
@@ -878,44 +818,41 @@ impl KeyWrites {
         loop {
             if self.cursor.is_none() {
                 let Some(span) = self.spans.pop() else { return Ok(None) };
-                let kind = Kind::Storage(Storage::Changes(self.entry.clone()));
-                let mut cursor =
-                    self.captured.scan(&kind, span).map_err(error::external("events"))?;
-                cursor.select_reverse(self.direction).map_err(error::external("events"))?;
-                cursor.restrict_prefix(self.key.clone()).map_err(error::external("events"))?;
+                let captured = Capture::history(&self.client, &self.entry, span.clone(), "events")?;
+                let cursor = captured.scan(
+                    Storage::Changes(self.entry.clone()),
+                    span,
+                    self.direction,
+                    Some(self.key.clone()),
+                    "events",
+                )?;
                 self.counted_bytes = 0;
                 self.cursor = Some(cursor);
             }
             let Some(cursor) = self.cursor.as_mut() else { return Ok(None) };
-            let retained = cursor.retained_output_bytes().map_err(error::external("events"))?;
-            self.memory.try_resize(retained)?;
-            let mut batch: Vec<KeyWrite> = Vec::new();
-            let mut failure: Option<DataFusionError> = None;
-            let key = self.key.as_slice();
-            let memory = &self.memory;
-            let continued = cursor.visit(
-                &mut self.workspace,
-                &|bytes| reserve(memory, bytes),
-                None,
-                bound,
-                &mut |rows, _| match collect_key_writes(rows, key, admit, &mut batch) {
-                    Ok(()) => Ok(()),
-                    Err(error) => {
-                        failure = Some(error);
-                        Err(StoreError::QueryClosed)
-                    }
-                },
-            );
-            self.count_bytes();
+            let (rows, progress) = cursor
+                .client
+                .visit(cursor.id, history::row_limit(bound))
+                .map_err(|error| error.into_error().context("events"))?;
+            self.count_bytes(progress.reads);
+            let mut batch = Vec::new();
+            for row in rows.0 {
+                if row.key != self.key {
+                    continue;
+                }
+                let bytes = row.value.map(|(_, bytes)| bytes);
+                let mut held = size_of::<KeyWrite>();
+                if let Some(value) = &bytes {
+                    held += value.capacity();
+                }
+                admit.grow(held).map_err(StoreError::from).map_err(error::external("events"))?;
+                batch.push(KeyWrite { block: row.block, bytes });
+            }
             if let Some(control) = &self.control {
                 control.record_blocks(batch.iter().map(|write| write.block));
             }
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            if !continued.map_err(error::external("events"))? {
+            if !progress.continued {
                 self.cursor = None;
-                self.memory.try_resize(0)?;
             }
             if !batch.is_empty() {
                 return Ok(Some(batch));
@@ -923,42 +860,16 @@ impl KeyWrites {
         }
     }
 
-    fn count_bytes(&mut self) {
+    fn count_bytes(&mut self, reads: Reads) {
         let Some(control) = &self.control else { return };
-        let Some(cursor) = &self.cursor else { return };
         let mut total: u64 = 0;
-        for cursor::FileReads { file: _, bytes, payloads: _, metadata: _, cached: _ } in
-            cursor.reads()
-        {
+        for cursor::FileReads { file: _, bytes, payloads: _, metadata: _, cached: _ } in reads {
             total = total.saturating_add(bytes);
         }
         let delta = total.saturating_sub(self.counted_bytes);
         self.counted_bytes = total;
         control.add_bytes_fetched(delta);
     }
-}
-
-fn collect_key_writes(
-    rows: &mut dyn Iterator<Item = core::result::Result<Version<'_>, StoreError>>,
-    key: &[u8],
-    admit: &mut Charge,
-    output: &mut Vec<KeyWrite>,
-) -> Result<()> {
-    for row in rows {
-        let row = row.map_err(error::external("events"))?;
-        if row.key != key {
-            continue;
-        }
-        let payload = row.value.map(|stored| stored.bytes);
-        let payload_bytes = match payload {
-            Some(bytes) => bytes.len(),
-            None => 0,
-        };
-        let bytes = size_of::<KeyWrite>() + payload_bytes;
-        admit.grow(bytes).map_err(StoreError::from).map_err(error::external("events"))?;
-        output.push(KeyWrite { block: row.block, bytes: payload.map(Vec::from) });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

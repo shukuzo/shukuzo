@@ -1,4 +1,5 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::os::fd::{AsRawFd as _, RawFd};
 use std::sync::Arc;
 
 use crate::probe::Site;
@@ -7,6 +8,7 @@ use crate::probe::Site;
 pub(crate) fn count(site: Site<'_>, amount: usize) {
     for watched in WATCHED.lock().iter() {
         let matches = match (site, &watched.subject) {
+            (Site::Request { socket }, Subject::Request(fd)) => socket.as_raw_fd() == *fd,
             (Site::EventsPassed { value }, Subject::Events(bytes)) => *value == bytes,
             (Site::BodyRead { store }, Subject::Body(owner))
             | (Site::OuterRead { store }, Subject::Outer(owner))
@@ -34,7 +36,8 @@ pub(crate) fn reach(site: Site<'_>) {
             }
             crate::tables::tests::before_history(config);
         }
-        Site::EventsPassed { value: _ }
+        Site::Request { socket: _ }
+        | Site::EventsPassed { value: _ }
         | Site::BodyRead { store: _ }
         | Site::OuterRead { store: _ }
         | Site::Resolve { store: _ } => {}
@@ -45,6 +48,7 @@ pub(crate) fn reach(site: Site<'_>) {
 static WATCHED: parking_lot::Mutex<Vec<Arc<Watched>>> = parking_lot::Mutex::new(Vec::new());
 
 enum Subject {
+    Request(RawFd),
     Events(Vec<u8>),
     Body(Arc<shukuzo_store::Store>),
     Outer(Arc<shukuzo_store::Store>),
@@ -59,6 +63,10 @@ struct Watched {
 pub(crate) struct Watch(Arc<Watched>);
 
 impl Watch {
+    pub(crate) fn requests(socket: &std::os::unix::net::UnixStream) -> Self {
+        Self::start(Subject::Request(socket.as_raw_fd()))
+    }
+
     pub(crate) fn new(value: Vec<u8>) -> Self {
         Self::start(Subject::Events(value))
     }

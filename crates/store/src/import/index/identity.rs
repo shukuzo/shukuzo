@@ -6,22 +6,14 @@ use crate::StoreError;
 /// The number of leading digest bytes in a stored extrinsic hash member.
 const HASH_PREFIX_BYTES: usize = 6;
 
-/// One kind of occurrence a lookup region can certify.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Occurrence {
-    /// Values in event payloads.
-    Events,
-    /// Values in reversible storage key parts.
-    Keys,
-    /// Accounts that signed extrinsics.
-    Signers,
-    /// Hash prefixes of encoded extrinsics.
-    Hashes,
-    /// The pallet and variant of a call in an extrinsic.
-    Calls,
-    /// The pallet and variant of a direct event in a record.
-    EventNames,
-}
+#[expect(
+    clippy::as_conversions,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod tags;
+pub use tags::Occurrence;
 
 impl Occurrence {
     pub(crate) const TYPED: [Self; 3] = [Self::Events, Self::Keys, Self::Signers];

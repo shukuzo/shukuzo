@@ -130,6 +130,15 @@ impl Index {
         lookup_encoding(&self.published, &self.entry, self.coverage.occurrence, block, charge)
     }
 
+    /// The declarations a reader needs to encode its literal at this block.
+    pub fn declarations(
+        &self,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<LookupDeclarations, StoreError> {
+        lookup_declarations(&self.published, &self.entry, self.coverage.occurrence, block, charge)
+    }
+
     /// Opens an owned cursor over one occurrence kind and covered interval, borrowing the index
     /// only during each advance.
     pub fn cursor_in(
@@ -418,6 +427,7 @@ impl Candidates {
     ) -> Result<Option<(file::Row, Charge)>, StoreError> {
         // Bound: each pass consumes one row from the active piece or opens one of the finite pieces.
         loop {
+            crate::import::check_batch(admission, self.left)?;
             if let Some((cursor, _held)) = &mut self.items {
                 let mut output = index.workspace(admission, 0)?;
                 let decoded = cursor.next(
@@ -453,6 +463,7 @@ impl Candidates {
                 ));
                 continue;
             }
+            crate::import::check(admission)?;
             if !self.open_piece(index, admission)? {
                 return Ok(None);
             }
@@ -648,8 +659,43 @@ pub(crate) fn lookup_encoding(
     block: u32,
     charge: &mut Charge,
 ) -> Result<LookupEncoding, StoreError> {
-    let Entry::Index(path) = entry else { return Err(StoreError::InvalidSource) };
     let mut scratch = charge.split(0);
+    lookup_declarations(published, entry, occurrence, block, &mut scratch)?.encoding(charge)
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod tags;
+pub use tags::LookupDeclarations;
+
+impl LookupDeclarations {
+    /// Builds the encoder where the literal is bound.
+    pub fn encoding(&self, charge: &mut Charge) -> Result<LookupEncoding, StoreError> {
+        let Self::Domain { current, previous } = self else {
+            return LookupEncoding::try_new(&TypeDomain::account(charge)?, None, charge);
+        };
+        let current = TypeDomain::try_new(current, charge)?;
+        let predecessor = match previous {
+            Some(older) => TypeDomain::available(older, charge)?,
+            None => None,
+        };
+        LookupEncoding::try_new(&current, predecessor.as_ref(), charge)
+    }
+}
+
+fn lookup_declarations(
+    published: &Committed,
+    entry: &Entry,
+    occurrence: Occurrence,
+    block: u32,
+    charge: &mut Charge,
+) -> Result<LookupDeclarations, StoreError> {
+    let Entry::Index(path) = entry else { return Err(StoreError::InvalidSource) };
     let table = published.read.open_table(declared::DECLARATIONS)?;
     let (state, _) = code::state(block);
     let Some((run_state, declared::Runtime::Read(hash))) =
@@ -658,41 +704,35 @@ pub(crate) fn lookup_encoding(
         return Err(StoreError::MissingMetadata { block });
     };
     if occurrence == Occurrence::Signers {
-        let has = with_point(published, state, &hash, &mut scratch, |point, working| {
+        let has = with_point(published, state, &hash, charge, |point, working| {
             Ok(point.signer(working)?.is_some())
         })?;
         if !has {
             return Err(StoreError::MissingMetadata { block });
         }
-        return LookupEncoding::try_new(&TypeDomain::account(charge)?, None, charge);
+        return Ok(LookupDeclarations::Account);
     }
-    let declared = with_point(published, state, &hash, &mut scratch, |point, working| {
+    let declared = with_point(published, state, &hash, charge, |point, working| {
         let index = point.index(path, working)?.ok_or(StoreError::MissingMetadata { block })?;
         if occurrence == Occurrence::Events && point.event_source()?.is_none() {
             return Err(StoreError::UnsupportedMetadata);
         }
         Ok(index)
     })?;
-    let current = TypeDomain::try_new(&declared, charge)?;
-    let predecessor = if occurrence == Occurrence::Keys
+    let previous = if occurrence == Occurrence::Keys
         && block > 0
         && run_state == state
         && let Some(prev_state) = run_state.checked_sub(1)
         && let Some((_, declared::Runtime::Read(prev_hash))) =
             declared::selections(&table, 0..=prev_state)?.next_back().transpose()?
     {
-        let older =
-            with_point(published, prev_state, &prev_hash, &mut scratch, |point, working| {
-                point.index(path, working)
-            })?;
-        match older {
-            Some(older) => TypeDomain::available(&older, charge)?,
-            None => None,
-        }
+        with_point(published, prev_state, &prev_hash, charge, |point, working| {
+            point.index(path, working)
+        })?
     } else {
         None
     };
-    LookupEncoding::try_new(&current, predecessor.as_ref(), charge)
+    Ok(LookupDeclarations::Domain { current: declared, previous: previous.map(Box::new) })
 }
 
 pub(crate) fn span_in(
@@ -1047,6 +1087,7 @@ fn cover(
     });
     // Bound: each pass consumes an entire file or the open tail.
     while let Some(from) = next.filter(|from| blocks.contains(from)) {
+        crate::import::check(charge)?;
         if let Some(open) = coverage.open.filter(|open| from >= *open) {
             match capture_open(latest, coverage, open, *blocks.end(), direction, charge) {
                 Ok(None) if direction == Direction::Forward => return Ok(None),

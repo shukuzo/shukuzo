@@ -6,6 +6,7 @@ use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use parity_scale_codec::{Decode, Encode};
 use shukuzo_core::merkle::{Entry, Key};
 use sp_storage::well_known_keys;
 
@@ -114,7 +115,7 @@ pub struct LookupMetadata {
 }
 
 /// The entries one input of a capture reads and the blocks it reads them at.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct Requested {
     /// The entries read.
     pub entries: BTreeSet<Entry>,
@@ -131,6 +132,7 @@ fn select(
     let mut blocks = *first.start()..=(*first.end()).min(head.header().number);
     let mut entries = Vec::new();
     for Requested { entries: requested, blocks: range } in inputs {
+        crate::import::check(charge)?;
         availability::nonempty(range)?;
         if *range.start() > head.header().number {
             return Err(StoreError::MissingHistory { block: *range.start() });
@@ -580,21 +582,33 @@ impl History {
         entry: &Entry,
         blocks: RangeInclusive<u32>,
     ) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
+        let mut kept = Vec::new();
+        self.visit_kept(entry, blocks, |range| kept.push(range))?;
+        Ok(kept)
+    }
+
+    /// Visits each disjoint interval without accumulating the reader's result.
+    pub fn visit_kept<Visit: FnMut(RangeInclusive<u32>)>(
+        &self,
+        entry: &Entry,
+        blocks: RangeInclusive<u32>,
+        mut visit: Visit,
+    ) -> Result<(), StoreError> {
         availability::requested(&blocks, &self.head)?;
         if !matches!(entry, Entry::Extrinsics) {
-            return self
-                .held(entry, &blocks, Provenance::Applied)
-                .map(|part| part.map(|part| part.blocks))
-                .collect();
+            for part in self.held(entry, &blocks, Provenance::Applied) {
+                visit(part?.blocks);
+            }
+            return Ok(());
         }
         let first = (*blocks.start()).max(*self.blocks.start());
         let held = self.sources.published.served_from(first)..=*blocks.end();
         if held.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let requested = BTreeSet::from([Entry::Extrinsics]);
         let rows = self.windowed(&requested, held.clone(), &requested, self.budget.as_ref())?;
-        let mut kept: Vec<RangeInclusive<u32>> = Vec::new();
+        let mut pending: Option<RangeInclusive<u32>> = None;
         for (position, availability::Row { at: from, available, absent: _ }) in
             rows.as_slice().iter().enumerate()
         {
@@ -606,14 +620,22 @@ impl History {
                 Some(next) => next.at - 1,
                 None => *held.end(),
             };
-            match kept.last_mut() {
+            match pending.as_mut() {
                 Some(last) if last.end().checked_add(1) == Some(*from) => {
                     *last = *last.start()..=to;
                 }
-                _ => kept.extend(within(*from..=to, &blocks)),
+                _ => {
+                    if let Some(range) = pending.take() {
+                        visit(range);
+                    }
+                    pending = within(*from..=to, &blocks);
+                }
             }
         }
-        Ok(kept)
+        if let Some(range) = pending {
+            visit(range);
+        }
+        Ok(())
     }
 
     /// Projects storage availability once over the blocks the capture was asked for, using only

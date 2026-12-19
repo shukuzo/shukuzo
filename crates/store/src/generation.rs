@@ -9,14 +9,14 @@ use shukuzo_core::merkle::{self, StorageBytes};
 use crate::StoreError;
 use crate::changes::Changes;
 
-/// Which way a read walks its rows or blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    /// In ascending order.
-    Forward,
-    /// In descending order.
-    Reverse,
-}
+#[expect(
+    clippy::as_conversions,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod tags;
+pub use tags::Direction;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum KeyRef<'key> {

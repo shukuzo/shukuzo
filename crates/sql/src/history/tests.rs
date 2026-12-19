@@ -197,16 +197,23 @@ fn statement(session: &Session) -> crate::tables::Statement {
     crate::tables::Statement::capture(session.tables(), &session.state().runtime_env().memory_pool)
 }
 
-fn captured(
-    statement: &crate::tables::Statement,
-    entry: &Entry,
-) -> Arc<shukuzo_store::import::History> {
-    let input = shukuzo_store::import::Requested {
-        entries: BTreeSet::from([entry.clone()]),
-        blocks: 0..=statement.tables.head.header().number,
-    };
-    let query = history::query(&statement.pool).unwrap();
-    Arc::new(statement.view.history(&statement.tables.head, &[input], Some(&query)).unwrap())
+fn captured(statement: &crate::tables::Statement, entry: &Entry) -> Arc<history::Capture> {
+    Arc::new(
+        history::Capture::history(
+            &statement.client,
+            entry,
+            0..=statement.client.open().head.number,
+            "tables",
+        )
+        .unwrap(),
+    )
+}
+
+async fn refused_growth(session: &Session, sql: &str, operation: &str) {
+    let error = first_error(session, sql).await;
+    let status = tonic::Status::from(crate::wording(&error));
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+    assert!(status.message().contains(&format!("{operation}: ")), "{status}");
 }
 
 /// Preparation and opening the stream succeed, then its first poll refuses the read.
@@ -803,7 +810,7 @@ async fn history_stream_owns_core_and_memory() {
     drop(context);
     drop(session);
     drop(store);
-    assert!(store_owner.upgrade().is_none());
+    assert!(store_owner.upgrade().is_some());
     let mut rows = 0;
     while let Some(batch) = stream.next().await {
         rows += batch.unwrap().num_rows();
@@ -829,7 +836,12 @@ async fn dropped_stream_stops_producer() {
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
     let context = context(&session);
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let history = captured(&statement(&session), &Entry::Main(Entry::of(&[7; 32]).into_owned()));
+    let (socket, server) = crate::boundary::tests::pair(store.read_view());
+    let requests = crate::probe::tests::Watch::requests(&socket);
+    let client = Arc::new(crate::boundary::Client::connect(socket).unwrap().unwrap());
+    let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
+    let history =
+        Arc::new(history::Capture::history(&client, &entry, 4093..=4095, "tables").unwrap());
     let owner = Arc::downgrade(&history);
     let schema = shukuzo_store::schema::raw("key", "value");
     let source = history::HistoryTable {
@@ -837,7 +849,7 @@ async fn dropped_stream_stops_producer() {
             typed: None,
             read: history::Read::Range {
                 source: history::Source::Captured(history),
-                kind: file::Storage::Changes(Entry::Main(Entry::of(&[7; 32]).into_owned())),
+                kind: file::Storage::Changes(entry),
                 blocks: 4093..=4095,
             },
         }],
@@ -854,8 +866,13 @@ async fn dropped_stream_stops_producer() {
     drop(first);
     assert!(pool.reserved() > 0);
     assert!(owner.upgrade().is_some());
+    let before = requests.passes();
     drop(stream);
     assert!(owner.upgrade().is_none());
+    // The abandoned scan and its history close while the statement is still open.
+    assert_eq!(requests.passes(), before + 2);
+    drop(client);
+    server.join().unwrap().unwrap();
     assert_eq!(pool.reserved(), 0);
 }
 
@@ -1939,26 +1956,24 @@ async fn open_change_replacements_fit_the_retained_working_set() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn closed_change_predecessors_are_charged_to_the_query_pool() {
+async fn closed_change_counts_leave_predecessors_on_the_node() {
+    let value_bytes = 512 << 10;
     let states = (0..3_u8)
         .map(|block| {
-            let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), ledger_map())]);
-            for key in 0..CHANGED_KEYS {
-                let _ = state.insert(blob(key), vec![block + 1; CHANGED_VALUE_BYTES].encode());
-            }
-            state
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), ledger_map()),
+                (blob(0), vec![block + 1; value_bytes].encode()),
+            ])
         })
         .collect();
     let (directory, store, _, _) = closed(states, Default::default(), None, &[]);
-    let payload_bytes = usize::try_from(CHANGED_KEYS).unwrap() * CHANGED_VALUE_BYTES;
-    let error = bounded_changes(&store, payload_bytes * 25 / 16).await.unwrap_err();
-    assert!(matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)), "{error}");
-    let batches = bounded_changes(&store, payload_bytes * 8).await.unwrap();
-    // reason: blocks 4094 and 4095 each write every key.
-    assert_eq!(
-        batches[0].column(0).as_primitive::<Int64Type>().value(0),
-        2 * i64::from(CHANGED_KEYS)
-    );
+    // The worker cannot hold even one version. Only the count crosses the socket.
+    let limit = value_bytes / 2;
+    let batches = bounded_changes(&store, limit).await.unwrap();
+    assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), 2);
+    let reader = session(&store, limit).await;
+    refused_growth(&reader, "SELECT value FROM Ledger.Blobs VERSION AS OF 4094", "point").await;
+    drop(reader);
     drop(Arc::into_inner(store).unwrap());
     drop(directory);
 }
@@ -2092,7 +2107,15 @@ async fn typed_output_releases_finished_decoder_workspace() {
                     ss58: None,
                     errors: None,
                     point_block: Some(4093),
-                    view: Some(&store.read_view()),
+                    view: Some(&history::Publication {
+                        declarations: store.read_view(),
+                        client: crate::boundary::loopback(
+                            store.read_view(),
+                            store.authority_set().head().unwrap(),
+                            None,
+                        )
+                        .unwrap(),
+                    }),
                 },
             )?;
             let mut exported = 0;
@@ -2223,8 +2246,9 @@ fn fixture_read(
 )> {
     let captured = captured(statement, entry);
     captured
-        .require(&BTreeSet::from([entry.clone()]), blocks.clone(), None)
-        .map_err(crate::error::external("history"))?;
+        .client
+        .require(captured.id, BTreeSet::from([entry.clone()]), blocks.clone())
+        .map_err(|error| error.into_error().context("history"))?;
     let start = from.max(*blocks.start());
     if start <= *blocks.end() {
         if start == 0 {

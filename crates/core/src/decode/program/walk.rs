@@ -45,7 +45,8 @@ pub(crate) struct Graph {
 #[derive(Debug, PartialEq, Eq)]
 struct StoredWalks {
     peer: Option<OuterEnum>,
-    graph: Box<[u8]>,
+    wire: Box<[u8]>,
+    graph_start: usize,
     text: String,
     labels: Box<[Span]>,
     arm_tags: Box<[u8]>,
@@ -131,6 +132,22 @@ pub fn encode<F: FnMut(Binding<'_>) -> Result<Aliases, AlignmentError>>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stored(Arc<StoredWalks>);
 
+impl Encode for Stored {
+    fn encode_to<O: parity_scale_codec::Output + ?Sized>(&self, dest: &mut O) {
+        self.0.wire.as_ref().encode_to(dest);
+    }
+}
+
+impl Decode for Stored {
+    fn decode<I: parity_scale_codec::Input>(
+        input: &mut I,
+    ) -> Result<Self, parity_scale_codec::Error> {
+        let bytes = Vec::<u8>::decode(input)?;
+        Self::read(&bytes, &mut Charge::default())
+            .map_err(|_error| parity_scale_codec::Error::from("invalid stored outer"))
+    }
+}
+
 impl Stored {
     /// Decodes a stored outer declaration's header and builds its UTF-8-checked label table once.
     pub fn read(bytes: &[u8], charge: &mut Charge) -> Result<Self, DecodeError> {
@@ -168,11 +185,12 @@ impl Stored {
             *slot = Some((label_id(&text, name, &mut labels)?, arms));
         }
         let peer = peer.map(|other| if other { OuterEnum::Event } else { OuterEnum::Call });
-        let graph = Box::<[u8]>::from(rest);
+        let graph_start = bytes.len() - rest.len();
+        let wire = Box::<[u8]>::from(bytes);
         let held = size_of::<StoredWalks>()
             + 2 * size_of::<usize>()
             + size_of::<[PalletSlot; TAGS]>()
-            + graph.len()
+            + wire.len()
             + text.capacity()
             + labels.len() * size_of::<Span>()
             + arm_tags.len();
@@ -180,7 +198,8 @@ impl Stored {
         admission::reserve(charge, held)?;
         Ok(Self(Arc::new(StoredWalks {
             peer,
-            graph,
+            wire,
+            graph_start,
             text,
             labels: labels.into_boxed_slice(),
             arm_tags: arm_tags.into_boxed_slice(),
@@ -238,7 +257,7 @@ impl Stored {
 
     pub(crate) fn decode_graph(&self, charge: &mut Charge) -> Result<Graph, AlignmentError> {
         crate::scale::decode_all_with(
-            &self.0.graph,
+            self.0.wire.get(self.0.graph_start..).expect("the header ends before the graph"),
             |count| charge.grow(count).map_err(AlignmentError::Memory),
             |_error| bad(),
         )

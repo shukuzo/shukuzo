@@ -309,6 +309,30 @@ pub struct Row {
     seed: bool,
 }
 
+impl Encode for Row {
+    fn encode_to<O: parity_scale_codec::Output + ?Sized>(&self, dest: &mut O) {
+        let end = u64::try_from(self.key_end).expect("a key length fits u64");
+        self.bytes.encode_to(dest);
+        end.encode_to(dest);
+        self.block.encode_to(dest);
+        self.seed.encode_to(dest);
+    }
+}
+
+impl parity_scale_codec::Decode for Row {
+    fn decode<I: parity_scale_codec::Input>(
+        input: &mut I,
+    ) -> Result<Self, parity_scale_codec::Error> {
+        let bytes = Vec::<u8>::decode(input)?;
+        let key_end =
+            usize::try_from(u64::decode(input)?).map_err(|_error| "key length overflow")?;
+        if key_end > bytes.len() {
+            return Err(parity_scale_codec::Error::from("key extends past row"));
+        }
+        Ok(Self { bytes, key_end, block: u32::decode(input)?, seed: bool::decode(input)? })
+    }
+}
+
 impl PartialEq for Row {
     fn eq(&self, other: &Self) -> bool {
         self.block == other.block && self.key_end == other.key_end && self.bytes == other.bytes

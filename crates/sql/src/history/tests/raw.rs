@@ -628,7 +628,7 @@ async fn native_reads_partition_and_order() {
         let count = files.len();
         let partition_rows: Vec<usize> =
             read.iter().map(|batches| batches.iter().map(RecordBatch::num_rows).sum()).collect();
-        let captured = Arc::new(captured);
+        let captured = tests::captured(&tests::statement(&session), &entry);
         let partitions = files
             .into_iter()
             .map(|(kind, blocks)| -> Arc<dyn PartitionStream> {

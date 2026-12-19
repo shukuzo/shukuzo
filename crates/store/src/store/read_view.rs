@@ -262,13 +262,17 @@ impl ReadView {
         definitions: &[Tree],
         charge: &mut Charge,
     ) -> Result<(RangeInclusive<u32>, [Outer; 2]), StoreError> {
-        crate::code::declared::reader::outers_at(
-            &self.published.read,
-            state,
-            trees,
-            definitions,
-            charge,
-        )
+        self.outers(state, crate::code::declared::References::required(trees, definitions), charge)
+    }
+
+    /// Resolves reachable outer declarations and the interval where they stay unchanged.
+    pub fn outers(
+        &self,
+        state: u32,
+        needed: crate::code::declared::References,
+        charge: &mut Charge,
+    ) -> Result<(RangeInclusive<u32>, [Outer; 2]), StoreError> {
+        crate::code::declared::reader::outers_at(&self.published.read, state, needed, charge)
     }
 
     /// The declarations of `pallet`.`member` at source states `0..=through`, in order.
@@ -355,8 +359,18 @@ impl ReadView {
         kind: crate::code::declared::Kind,
         states: RangeInclusive<u32>,
     ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
+        self.names(kind, states, &mut Charge::default())
+    }
+
+    /// Names held by a reader's account while it builds its catalogue.
+    pub fn names(
+        &self,
+        kind: crate::code::declared::Kind,
+        states: RangeInclusive<u32>,
+        charge: &mut Charge,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
-        crate::code::declared::names(&table, kind, states)
+        crate::code::declared::names(&table, kind, states, charge)
     }
 
     /// All `Kind::Error` declarations holding at source state `state` and their unchanged interval.
@@ -578,8 +592,11 @@ impl ReadView {
         provenance: availability::Provenance,
         admit: &mut Charge,
     ) -> Result<(Vec<Option<crate::file::Row>>, Vec<import::cursor::FileReads>), StoreError> {
+        let mut scratch = admit.split(0);
+        scratch.grow(availability::tree_bytes::<u32>(pairs.len())?)?;
         let mut checked = BTreeSet::new();
-        for &(key, block) in pairs {
+        for (position, &(key, block)) in pairs.iter().enumerate() {
+            import::check_batch(admit, position)?;
             if let Some(key) = key
                 && matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key))
             {
@@ -589,6 +606,8 @@ impl ReadView {
                 let _ = self.require_point(head, entry, block)?;
             }
         }
+        drop(checked);
+        drop(scratch);
         import::history::point::pairs(
             &self.store.core,
             &self.published,

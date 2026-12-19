@@ -5,6 +5,7 @@ use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
+use parity_scale_codec::{Decode, Encode};
 use redb::ReadTransaction;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
@@ -35,7 +36,7 @@ fn follows<T: Ord + ?Sized>(next: &T, previous: &T, direction: Direction) -> boo
 }
 
 /// What one file has served a cursor so far.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub struct FileReads {
     /// The file read.
     pub file: crate::File,
@@ -242,7 +243,12 @@ impl Rows {
 
     /// Per file read: the bytes, payloads, metadata and cache hits read so far.
     pub fn reads(&self) -> core::iter::Copied<core::slice::Iter<'_, FileReads>> {
-        self.reads.iter().copied()
+        self.counters().iter().copied()
+    }
+
+    /// The counters in file order, borrowed for the duration of a delivery.
+    pub fn counters(&self) -> &[FileReads] {
+        &self.reads
     }
 
     /// The portion of `visit`'s output reservation kept after its delivery ends:

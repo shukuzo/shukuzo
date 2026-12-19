@@ -234,7 +234,7 @@ impl core::fmt::Debug for Rows {
 }
 
 /// One insertion can allocate one eleven-slot B-tree node and its twelve child edges.
-pub(crate) fn tree_bytes<T>(count: usize) -> Result<usize, StoreError> {
+pub fn tree_bytes<T>(count: usize) -> Result<usize, StoreError> {
     let Some(bytes) = size_of::<T>()
         .checked_mul(11)
         .and_then(|bytes| bytes.checked_add(16 * size_of::<usize>()))
@@ -348,14 +348,14 @@ impl core::fmt::Debug for Sources {
     }
 }
 
-/// Which write a point read reports for a flat row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Provenance {
-    /// The write the publication applied.
-    Applied,
-    /// The version's recorded block, checked against the first held write by a typed read.
-    Reported,
-}
+#[expect(
+    clippy::as_conversions,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod tags;
+pub use tags::Provenance;
 
 impl Sources {
     /// The imported state supplies each value at its own block.

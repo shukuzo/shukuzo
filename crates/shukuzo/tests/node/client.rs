@@ -1163,6 +1163,10 @@ async fn runtime_call_set_follows_upgrades() {
             Err("no history is kept at block 100001"),
         ),
         (
+            "SELECT AccountNonceApi.account_nonce(X'00', block => block + 100000) FROM blocks WHERE block = 1".to_owned(),
+            Err("no history is kept at block 100001"),
+        ),
+        (
             "SELECT Core.version(block => NULL) IS NULL".to_owned(),
             Ok("true".to_owned()),
         ),
@@ -2119,7 +2123,7 @@ fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         value: StorageBytes::hashed(code),
     };
     shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
-    let wasm = runtime::executor();
+    let wasm = runtime::executor().for_state_machine();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
             Arc::clone(&store),
@@ -2476,7 +2480,7 @@ fn call_series_uses_post_state_and_maps_arguments_by_name() {
         ((true, 9_u32).encode(), vec![1_u8]),
     );
     let (_directory, store, headers) = series_store([first, second, third]);
-    let wasm = runtime::executor();
+    let wasm = runtime::executor().for_state_machine();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
             Arc::clone(&store),
@@ -2616,7 +2620,7 @@ fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         vec![(headers[1].clone(), Vec::new()), (headers[0].clone(), Vec::new())],
     )
     .unwrap();
-    let wasm = runtime::executor();
+    let wasm = runtime::executor().for_state_machine();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
             Arc::clone(&store),
@@ -2880,7 +2884,7 @@ fn runtime_call_resolves_module_error_against_post_state() {
                 .unwrap();
         }
     }
-    let wasm = runtime::executor();
+    let wasm = runtime::executor().for_state_machine();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
             Arc::clone(&store),

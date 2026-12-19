@@ -838,9 +838,13 @@ fn offchain_calls_leave_the_last_instance_for_onchain_calls() {
             let held = std::thread::Builder::new()
                 .spawn_scoped(scope, || {
                     let mut ext = BasicExternalities::default();
-                    ext.register_extension(crate::OutputAdmission::new(move |_| {
+                    ext.register_extension(crate::OutputAdmission::new(move |bytes| {
                         entered.send(()).unwrap();
-                        resume.recv_timeout(DEADLINE).is_ok()
+                        if resume.recv_timeout(DEADLINE).is_ok() {
+                            Some(bytes.to_vec())
+                        } else {
+                            None
+                        }
                     }));
                     call(&warm, ext, CallContext::Offchain)
                 })

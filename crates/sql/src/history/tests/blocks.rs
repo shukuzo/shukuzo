@@ -506,18 +506,10 @@ async fn preserve_closed_bodies() {
                 );
             }
             let error = context.sql(sql).await.unwrap().collect().await.unwrap_err();
-            assert!(
-                matches!(
-                    error.find_root(),
-                    DataFusionError::External(error)
-                        if matches!(
-                            error.downcast_ref::<shukuzo_store::StoreError>(),
-                            Some(error @ shukuzo_store::StoreError::MalformedFile { file: found })
-                                if error.kind() == ErrorKind::Damaged && *found == file
-                        )
-                ),
-                "{error}"
-            );
+            let status = tonic::Status::from(crate::wording(&error));
+            assert_eq!(status.code(), tonic::Code::Internal, "{status}");
+            let fact = crate::error::store_fact(&shukuzo_store::StoreError::MalformedFile { file });
+            assert!(status.message().contains(&fact), "{status}");
             std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
                 .unwrap();
             assert_eq!(runtimes::collect(&context, sql).await, expected);
@@ -803,10 +795,10 @@ async fn number_filter_reads_only_its_source() {
             .collect()
             .await
             .unwrap_err();
-        assert!(
-            matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error) if error.kind() == ErrorKind::Damaged)),
-            "{error}"
-        );
+        let status = tonic::Status::from(crate::wording(&error));
+        assert_eq!(status.code(), tonic::Code::Internal, "{status}");
+        let fact = crate::error::store_fact(&shukuzo_store::StoreError::MalformedFile { file });
+        assert!(status.message().contains(&fact), "{status}");
         // reason: every number of the range has a held header, so the numbers alone read none,
         // the damaged page included.
         let numbers = format!("SELECT block FROM blocks WHERE block BETWEEN {first} AND 1025");

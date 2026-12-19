@@ -285,9 +285,9 @@ fn the_queue_imports_aura_and_babe_while_every_offchain_instance_is_busy() {
         let (release, resume) = std::sync::mpsc::sync_channel(1);
         let call = tokio::task::spawn_blocking(move || {
             let mut extensions = client.execution_extensions().extensions(hash, 0);
-            extensions.register(shukuzo_executor::OutputAdmission::new(move |_| {
+            extensions.register(shukuzo_executor::OutputAdmission::new(move |bytes| {
                 entered.send(()).unwrap();
-                resume.recv_timeout(wait::ANSWER).is_ok()
+                if resume.recv_timeout(wait::ANSWER).is_ok() { Some(bytes.to_vec()) } else { None }
             }));
             client
                 .executor()
