@@ -5,15 +5,41 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use datafusion::common::runtime::JoinSetTracer;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryPool;
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt as _};
 use parking_lot::Mutex;
+
+/// The three measurements of a completed statement, in Flight wire order.
+///
+/// Bytes fetched are spans of the store's closed files asked for by this statement;
+/// peak bytes are the worker's mapped high-water mark from the allocator hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cost {
+    pub blocks: u64,
+    pub bytes: u64,
+    pub peak: u64,
+}
+
+impl Cost {
+    pub(crate) fn measured(control: &StatementControl) -> Self {
+        Self {
+            blocks: control.blocks_read(),
+            bytes: control.bytes_fetched(),
+            peak: u64::try_from(shukuzo_allocator::peak_bytes()).expect("peak bytes fit in u64"),
+        }
+    }
+}
+
+impl fmt::Display for Cost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { blocks, bytes, peak } = self;
+        write!(f, "{blocks} blocks read, {bytes} bytes fetched, {peak} bytes held")
+    }
+}
 
 /// Disjoint, non-adjacent inclusive block intervals holding the distinct blocks one statement read.
 #[derive(Default)]
@@ -71,15 +97,15 @@ impl BlockSet {
     }
 }
 
-/// One statement's per-request scope: actual read counts and the selected memory pool.
-pub struct StatementControl {
+/// One statement's per-request scope: actual read counts.
+#[derive(Default)]
+pub(crate) struct StatementControl {
     blocks: Mutex<BlockSet>,
     #[expect(
         clippy::disallowed_types,
         reason = "concurrent operators share one statement's total of bytes fetched"
     )]
     bytes_fetched: AtomicU64,
-    pool: Arc<dyn MemoryPool>,
 }
 
 impl fmt::Debug for StatementControl {
@@ -92,22 +118,9 @@ impl fmt::Debug for StatementControl {
 }
 
 impl StatementControl {
-    /// A fresh statement scope bound to `pool` with zero read counts.
-    pub fn new(pool: Arc<dyn MemoryPool>) -> Self {
-        Self {
-            blocks: Mutex::new(BlockSet::default()),
-            #[expect(
-                clippy::disallowed_types,
-                reason = "matches the `bytes_fetched` counter declared on this type"
-            )]
-            bytes_fetched: AtomicU64::new(0),
-            pool,
-        }
-    }
-
     /// Records every block in `range` as read by an operator of this statement; duplicates count
     /// once.
-    pub fn record_range(&self, range: RangeInclusive<u32>) {
+    pub(crate) fn record_range(&self, range: RangeInclusive<u32>) {
         if !range.is_empty() {
             self.blocks.lock().insert_range(range);
         }
@@ -115,7 +128,7 @@ impl StatementControl {
 
     /// Records every block yielded by `blocks` as read by an operator of this statement; duplicates
     /// count once across all operators, deliveries and slices.
-    pub fn record_blocks<I: IntoIterator<Item = u32>>(&self, blocks: I) {
+    pub(crate) fn record_blocks<I: IntoIterator<Item = u32>>(&self, blocks: I) {
         let mut iter = blocks.into_iter();
         let Some(first) = iter.next() else { return };
         let mut set = self.blocks.lock();
@@ -139,7 +152,7 @@ impl StatementControl {
     }
 
     /// Adds `bytes` fetched from closed files by one operator.
-    pub fn add_bytes_fetched(&self, bytes: u64) {
+    pub(crate) fn add_bytes_fetched(&self, bytes: u64) {
         if bytes != 0 {
             // reason: read counters are pure totals read after stream completion.
             let _ = self.bytes_fetched.fetch_add(bytes, Ordering::Relaxed);
@@ -147,19 +160,14 @@ impl StatementControl {
     }
 
     /// The total distinct blocks whose data this statement actually read.
-    pub fn blocks_read(&self) -> u64 {
+    pub(crate) fn blocks_read(&self) -> u64 {
         self.blocks.lock().count
     }
 
     /// The bytes this statement requested from closed files, excluding cache hits.
-    pub fn bytes_fetched(&self) -> u64 {
+    pub(crate) fn bytes_fetched(&self) -> u64 {
         // reason: read counters are pure totals synchronized by stream completion.
         self.bytes_fetched.load(Ordering::Relaxed)
-    }
-
-    /// The memory pool selected for this statement.
-    pub const fn pool(&self) -> &Arc<dyn MemoryPool> {
-        &self.pool
     }
 }
 
@@ -244,12 +252,8 @@ impl JoinSetTracer for Unwinding {
     }
 }
 
-/// Installs the SDK's panic hook, naming `version` in its report, and the `Unwinding` tracer.
-///
-/// The hook ends the process on a panic; the tracer lets a panic in a task `DataFusion` spawns
-/// unwind into the statement awaiting it, which `contained` ends.
-pub fn install_panic_handler(version: &str) {
-    sp_panic_handler::set("", version);
+/// Installs the `Unwinding` tracer for tasks `DataFusion` spawns in a worker.
+pub(crate) fn install_tracer() {
     // reason: the tracer is set only here, so an earlier call already set this one.
     datafusion::common::runtime::set_join_set_tracer(&Unwinding).unwrap_or(());
 }

@@ -1,12 +1,14 @@
 //! The single-threaded parent declares once. Only it signals and reaps its children.
 
-#[cfg(target_os = "linux")]
+use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::fs::File;
 use std::io::{self, Error, ErrorKind, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::net::UnixStream;
 
+use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet};
 use rustix::event::{self, PollFd, PollFlags};
 use rustix::fs::{self, Dir, Mode, OFlags};
 use rustix::io::Errno;
@@ -23,6 +25,9 @@ use crate::control::{self, Command};
 /// The inherited control socket occupies standard input in the new process.
 pub const SOCKET: &str = "SHUKUZO_ZYGOTE_FD";
 
+/// Exit status reserved for a worker whose stack hit the kernel guard page.
+pub const EXIT_STACK: i32 = 76;
+
 pub(crate) const QUERY: &str = "SHUKUZO_QUERY_BYTES";
 pub(crate) const STACK: &str = "SHUKUZO_QUERY_STACK";
 pub(crate) const BUDGET: &str = "SHUKUZO_QUERY_BUDGET";
@@ -32,6 +37,121 @@ const EXIT_SETUP: i32 = 71;
 
 /// Each slot can contribute one pending child notification.
 const NOTIFICATIONS: usize = 256;
+
+/// Alternate signal stack size for recognizing stack guard-page faults.
+const ALT_STACK_BYTES: usize = 256 << 10;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "cached once on the single-threaded zygote for async-signal-safe fault checks"
+)]
+static PAGE_BYTES: AtomicUsize = AtomicUsize::new(4096);
+
+fn extract_sp(uc: &libc::ucontext_t) -> Option<usize> {
+    cfg_select! {
+        all(target_os = "linux", target_arch = "x86_64") => {
+            let index = usize::try_from(libc::REG_RSP).ok()?;
+            let reg = *uc.uc_mcontext.gregs.get(index)?;
+            usize::try_from(u64::from_ne_bytes(reg.to_ne_bytes())).ok()
+        }
+        all(target_os = "linux", target_arch = "aarch64") => {
+            usize::try_from(uc.uc_mcontext.sp).ok()
+        }
+        all(target_vendor = "apple", target_arch = "aarch64") => {
+            // SAFETY: `uc_mcontext` is non-null in a valid Darwin `ucontext_t`.
+            let mcontext = unsafe { &*uc.uc_mcontext };
+            usize::try_from(mcontext.__ss.__sp).ok()
+        }
+        all(target_vendor = "apple", target_arch = "x86_64") => {
+            // SAFETY: `uc_mcontext` is non-null in a valid Darwin `ucontext_t`.
+            let mcontext = unsafe { &*uc.uc_mcontext };
+            usize::try_from(mcontext.__ss.__rsp).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Checks whether a signal delivered with `info` and `context` hit the stack guard page.
+///
+/// # Safety
+///
+/// `info` and `context` must be the pointers supplied by the kernel for `SA_SIGINFO` delivery.
+unsafe fn is_stack_guard_fault(info: *const libc::siginfo_t, context: *const c_void) -> bool {
+    if info.is_null() || context.is_null() {
+        return false;
+    }
+    // SAFETY: the kernel passes a valid `siginfo_t` for `SA_SIGINFO` delivery.
+    let info_ref = unsafe { &*info };
+    // SAFETY: `si_addr` is valid for `SIGSEGV` and `SIGBUS` signal info records.
+    let addr = unsafe { info_ref.si_addr() }.addr();
+    // SAFETY: the kernel supplies a valid `ucontext_t` for `SA_SIGINFO` delivery.
+    let uc = unsafe { &*context.cast::<libc::ucontext_t>() };
+    let Some(sp) = extract_sp(uc) else { return false };
+    // reason: cached once before installing the handler on the single-threaded process.
+    let page = PAGE_BYTES.load(Ordering::Relaxed);
+    addr.abs_diff(sp) <= page
+}
+
+extern "C" fn stack_fault(signum: libc::c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
+    // SAFETY: `info` and `context` are supplied directly by the kernel for `SA_SIGINFO`.
+    if unsafe { is_stack_guard_fault(info.cast_const(), context.cast_const()) } {
+        // SAFETY: `_exit` is async-signal-safe and exits without touching the main stack.
+        unsafe { libc::_exit(EXIT_STACK) }
+    }
+    let Ok(sig) = signal::Signal::try_from(signum) else {
+        // SAFETY: `_exit` is async-signal-safe; an unknown signal cannot be reset to default.
+        unsafe { libc::_exit(EXIT_SETUP) }
+    };
+    let default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+    // SAFETY: restoring `SIG_DFL` is async-signal-safe; returning re-executes the faulting
+    // instruction so the kernel terminates the worker with the original signal.
+    if unsafe { signal::sigaction(sig, &default) }.is_err() {
+        // SAFETY: `_exit` avoids re-entering this handler if resetting `SIG_DFL` fails.
+        unsafe { libc::_exit(EXIT_SETUP) }
+    }
+}
+
+fn arm_altstack(buffer: &mut [u8]) -> io::Result<()> {
+    let stack = libc::stack_t {
+        ss_sp: buffer.as_mut_ptr().cast::<c_void>(),
+        ss_flags: 0,
+        ss_size: buffer.len(),
+    };
+    // SAFETY: `buffer` is owned writable storage kept alive until `_exit`.
+    if unsafe { libc::sigaltstack(&raw const stack, ptr::null_mut()) } != 0_i32 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+fn install_bus_handler(action: SigAction) -> io::Result<()> {
+    // SAFETY: the Darwin kernel raises `SIGBUS` on stack guard-page faults.
+    let _ = unsafe { signal::sigaction(signal::Signal::SIGBUS, &action) }.map_err(Error::from)?;
+    Ok(())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn install_bus_handler(_action: SigAction) -> io::Result<()> {
+    Ok(())
+}
+
+fn install_stack_handler() -> io::Result<Box<[u8]>> {
+    // reason: cached once on the single-threaded zygote before any signal handler runs.
+    PAGE_BYTES.store(rustix::param::page_size(), Ordering::Relaxed);
+    let mut buffer = vec![0_u8; ALT_STACK_BYTES].into_boxed_slice();
+    arm_altstack(&mut buffer)?;
+    let action = SigAction::new(
+        SigHandler::SigAction(stack_fault),
+        SaFlags::SA_SIGINFO | SaFlags::SA_ONSTACK,
+        SigSet::empty(),
+    );
+    // SAFETY: `stack_fault` is async-signal-safe and runs on the installed alternate stack;
+    // installed before Wasmtime so Wasmtime chains non-Wasm faults to it.
+    let _ = unsafe { signal::sigaction(signal::Signal::SIGSEGV, &action) }.map_err(Error::from)?;
+    install_bus_handler(action)?;
+    Ok(buffer)
+}
 
 #[cfg(target_os = "linux")]
 fn limit(resource: Resource, soft: usize, hard: usize) -> io::Result<()> {
@@ -150,8 +270,8 @@ fn write_node(node: &mut UnixStream, bytes: &[u8]) -> io::Result<bool> {
     }
 }
 
-fn declare<T>(
-    load: fn(UnixStream) -> io::Result<T>,
+fn declare<T, E: core::fmt::Display>(
+    load: fn(UnixStream) -> Result<T, E>,
     socket: UnixStream,
     grants: UnixStream,
 ) -> io::Result<T> {
@@ -163,11 +283,11 @@ fn declare<T>(
             limit(Resource::Stack, stack, stack)?;
             probe(query)?;
             shukuzo_allocator::install(grants, query)?;
-            load(socket)
+            load(socket).map_err(|error| Error::other(format!("{error}")))
         }
         _ => {
             drop(grants);
-            load(socket)
+            load(socket).map_err(|error| Error::other(format!("{error}")))
         }
     }
 }
@@ -199,9 +319,15 @@ fn admit(grants: UnixStream) -> io::Result<bool> {
     }
 }
 
-fn prepare_child(parent: Pid, exits_write: RawFd, grants: UnixStream) -> io::Result<bool> {
+fn prepare_child(
+    parent: Pid,
+    exits_write: RawFd,
+    altstack: &mut [u8],
+    grants: UnixStream,
+) -> io::Result<bool> {
     redirect_output()?;
     isolate_child(parent)?;
+    arm_altstack(altstack)?;
     // SAFETY: reset SIGCHLD before closing the child's self-pipe descriptor.
     let _ = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // SAFETY: only the child closes its inherited copy of this descriptor.
@@ -213,6 +339,7 @@ struct Children {
     node: UnixStream,
     exits: UnixStream,
     exits_write: RawFd,
+    altstack: Box<[u8]>,
     slots: Vec<Option<Pid>>,
 }
 
@@ -242,17 +369,17 @@ impl Children {
         }
     }
 
-    fn child<T>(
-        self,
+    fn child<T, E>(
+        mut self,
         parent: Pid,
         socket: UnixStream,
         grants: UnixStream,
         declaration: T,
-        serve: fn(T, UnixStream) -> io::Result<()>,
+        serve: fn(T, UnixStream) -> Result<(), E>,
     ) -> ! {
         drop(self.node);
         drop(self.exits);
-        let status = match prepare_child(parent, self.exits_write, grants) {
+        let status = match prepare_child(parent, self.exits_write, &mut self.altstack, grants) {
             Ok(true) => i32::from(serve(declaration, socket).is_err()),
             Ok(false) => 0_i32,
             Err(_) => EXIT_SETUP,
@@ -261,10 +388,10 @@ impl Children {
         unsafe { libc::_exit(status) }
     }
 
-    fn run<T>(
+    fn run<T, E>(
         mut self,
         declaration: T,
-        serve: fn(T, UnixStream) -> io::Result<()>,
+        serve: fn(T, UnixStream) -> Result<(), E>,
     ) -> io::Result<()> {
         let parent = process::getpid();
         // Bound: each turn consumes a command or child notifications up to control EOF.
@@ -314,9 +441,9 @@ impl Children {
 
 /// Enter from the fresh executable before argument parsing. Loading must leave the process
 /// single-threaded with no open connection. Each worker owns its copy of the declaration.
-pub fn run<T>(
-    load: fn(UnixStream) -> io::Result<T>,
-    serve: fn(T, UnixStream) -> io::Result<()>,
+pub fn run<T, E: core::fmt::Display>(
+    load: fn(UnixStream) -> Result<T, E>,
+    serve: fn(T, UnixStream) -> Result<(), E>,
 ) -> io::Result<()> {
     close_inherited()?;
     let mut node = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
@@ -325,6 +452,7 @@ pub fn run<T>(
     else {
         return Err(Error::from(ErrorKind::InvalidData));
     };
+    let altstack = install_stack_handler()?;
     let declaration = declare(load, declaration_socket, grants)?;
     let (exits, write) = UnixStream::pair()?;
     let exits_write = write.as_raw_fd();
@@ -333,5 +461,5 @@ pub fn run<T>(
     if !ready(&mut node)? {
         return Ok(());
     }
-    Children { node, exits, exits_write, slots }.run(declaration, serve)
+    Children { node, exits, exits_write, altstack, slots }.run(declaration, serve)
 }

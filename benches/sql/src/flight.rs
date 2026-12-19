@@ -13,11 +13,10 @@ use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
 use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
-use shukuzo_sql::flight::Server;
-use shukuzo_sql::session::Head;
 use tonic::Request;
 
-use crate::{memory, query, small};
+use crate::query::{self, Head};
+use crate::small;
 
 const ITERATIONS: u32 = 16;
 
@@ -26,13 +25,7 @@ pub(crate) fn run() {
     let head = store.finalized(None).unwrap().unwrap();
     let owner = Arc::new(Head::new(store));
     let runtime = query::runtime();
-    let server = Server::new(
-        Arc::clone(&owner),
-        memory::QUERY_BYTES,
-        1 << 30,
-        None,
-        runtime.handle().clone(),
-    );
+    let server = owner.server();
     let served = |sql: &str| {
         runtime.block_on(async {
             let descriptor = FlightDescriptor::new_cmd(

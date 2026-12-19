@@ -5,8 +5,6 @@
 //! are shared, with metrics disabled. These paths read no relation and have no storage place.
 //! Rejected transaction queries are decoded but never parsed as SQL. Varying opaque bodies of
 //! unknown actions and malformed protobufs also checks paths that need not read every byte.
-use std::sync::Arc;
-
 use arrow::datatypes::Schema;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{
@@ -17,10 +15,10 @@ use arrow_flight::{Action, ActionType, Criteria, Empty, FlightDescriptor, Ticket
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_sql::flight::Server;
-use shukuzo_sql::session::Head;
 use tonic::{Code, Request, Response, Status};
 
-use crate::{memory, query, small};
+use crate::query::{self, Head};
+use crate::small;
 
 const ITERATIONS: u32 = 64;
 
@@ -80,17 +78,9 @@ impl Calls {
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
+    let owner = Head::new(store);
     let runtime = query::runtime();
-    let calls = Calls {
-        server: Server::new(
-            Arc::new(Head::new(store)),
-            memory::QUERY_BYTES,
-            1 << 30,
-            None,
-            runtime.handle().clone(),
-        ),
-        runtime,
-    };
+    let calls = Calls { server: owner.server(), runtime };
     let listed = |request| {
         calls.runtime.block_on(async {
             calls

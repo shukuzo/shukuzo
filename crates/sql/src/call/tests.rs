@@ -1,6 +1,5 @@
 use core::num::NonZeroU32;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
@@ -54,7 +53,12 @@ async fn unavailable_state_reaches_flight() {
     let client = crate::boundary::tests::connect(store.read_view(), &second).unwrap();
     for block in [0, 2] {
         let refusal = client.require_state_range(block..=block).unwrap_err().into_error();
-        crate::flight::Server::assert_state_refusal(Arc::clone(&store), refusal, block).await;
+        let status = tonic::Status::from(crate::error::wording(&refusal));
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert!(
+            status.message().contains(&format!("no history is kept at block {block}")),
+            "{status}"
+        );
     }
 }
 
@@ -119,10 +123,8 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let revision = view.revision();
     assert_eq!(at, (2, headers[2].hash()));
     assert!(!store.have_state_at(headers[0].hash(), 0));
-    let tables = Arc::new(crate::tables::Tables::new(&view, head));
-    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-        Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(16 << 20));
-    let before = crate::tables::Statement::capture(&tables, &pool);
+    let before =
+        crate::tables::Statement::capture(crate::boundary::tests::connect(view, &head).unwrap());
     assert_eq!(before.client.open().revision, revision);
     let next = history::child(&headers[2], root);
     let mut operation = store.begin_operation().unwrap();
@@ -143,9 +145,9 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     assert!(report.contains("no history is kept at block 3"), "{report}");
 
     let view = store.read_view();
-    let tables =
-        Arc::new(crate::tables::Tables::new(&view, view.finalized(None).unwrap().unwrap()));
-    let after = crate::tables::Statement::capture(&tables, &pool);
+    let head = view.finalized(None).unwrap().unwrap();
+    let after =
+        crate::tables::Statement::capture(crate::boundary::tests::connect(view, &head).unwrap());
     assert_eq!(after.client.open().latest, (3, next.hash()));
     assert!(after.client.open().revision > revision);
     after.client.require_state_range(3..=3).unwrap();
@@ -154,7 +156,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
 #[test]
 fn timestamp_arguments_keep_null_rows_in_place() {
     let (_directory, store) = crate::history::tests::genesis_store_at(2, 3);
-    let head = crate::session::Head::new(store);
+    let head = crate::session::tests::Head::new(store);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let sql = "SELECT Ledger.Map(1, timestamp => CASE WHEN block = 2 THEN NULL ELSE timestamp END)
                FROM blocks WHERE block >= 1 ORDER BY block";
@@ -234,7 +236,7 @@ async fn unread_post_state_api_reports_its_own_spec_and_interval() {
         false,
     );
 
-    let owner = crate::session::Head::new(store);
+    let owner = crate::session::tests::Head::new(store);
     let session = owner.session(None, 64 << 20).unwrap().unwrap();
     let error = session
         .prepare("SELECT Foo.bar(1, block => 4094)", Vec::new(), false)
@@ -250,7 +252,7 @@ async fn unread_post_state_api_reports_its_own_spec_and_interval() {
 #[tokio::test]
 async fn a_statement_resolves_only_the_names_it_uses() {
     let (_directory, store) = crate::history::tests::genesis_store(2);
-    let head = crate::session::Head::new(store);
+    let head = crate::session::tests::Head::new(store);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     assert!(!session.state().scalar_functions().contains_key("Ledger.Map"));
     let rows = tokio::task::spawn_blocking(move || {
@@ -270,7 +272,7 @@ async fn a_statement_resolves_only_the_names_it_uses() {
 #[tokio::test]
 async fn quoted_declared_function_name_does_not_report_missing_declaration() {
     let (_directory, store) = crate::history::tests::genesis_store(2);
-    let head = crate::session::Head::new(store);
+    let head = crate::session::tests::Head::new(store);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let error = session
         .prepare("SELECT \"Ledger\".\"Map\"(1)", Vec::new(), false)

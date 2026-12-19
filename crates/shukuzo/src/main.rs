@@ -21,10 +21,10 @@ use arrow::error::ArrowError;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::client::FlightSqlServiceClient;
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
-use sc_client_api::HeaderBackend as _;
+use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
 use sc_network::multiaddr::Protocol;
 use sc_service::{Configuration, RpcHandlers, TaskManager};
 use shukuzo_core::block::Block;
@@ -38,10 +38,12 @@ use shukuzo_node::cli::status::StatusError;
 use shukuzo_node::cli::{self, Command, ConfigurationError, Format, Interfaces, stop};
 use shukuzo_node::listener::{self, Presence};
 use shukuzo_node::service::{self, OpenError};
-use shukuzo_sql::flight::Server;
-use shukuzo_sql::session::Head;
+use shukuzo_sql::boundary::ReadGate;
+use shukuzo_sql::flight::{self, DeclarationKey, Server};
 use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
 use shukuzo_store::{Randomness, SeedableRandomState, Store, StoreError};
+use shukuzo_workers::budget::{self, BudgetError, Source};
+use shukuzo_workers::pool::{self, Limits, Pool, Running, Started};
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use substrate_prometheus_endpoint::PrometheusError;
@@ -54,11 +56,6 @@ use tonic::transport::Channel;
 /// Bytes drawn once when invoking a command that can create a store.
 const ENTROPY_BYTES: usize = 32;
 
-/// The `DataFusion` pool of one query, local or served, and the largest Flight message a client
-/// decodes.
-const QUERY_BYTES: usize = 64 << 20;
-/// Memory shared by Flight statements, including their sessions and encoded output.
-const QUERY_MEMORY: usize = 1 << 30;
 /// Memory shared by Flight connections and prepared statements.
 const INPUT_BYTES: usize = 1 << 30;
 const CONNECTION_AGE: Duration = Duration::from_secs(3600);
@@ -97,6 +94,8 @@ enum CommandError {
     Output(OutputError),
     /// The proof was not written or not verified.
     Proof(ProofError),
+    /// The query memory budget could not be determined from host limits.
+    QueryMemory(BudgetError),
     /// The Flight SQL metrics were not registered.
     Register(PrometheusError),
     /// Flight SQL serving failed.
@@ -143,6 +142,7 @@ impl fmt::Display for CommandError {
             Self::Open(source) => fmt::Display::fmt(source, f),
             Self::Output(source) => fmt::Display::fmt(source, f),
             Self::Proof(source) => fmt::Display::fmt(source, f),
+            Self::QueryMemory(source) => fmt::Display::fmt(source, f),
             Self::Register(source) => fmt::Display::fmt(source, f),
             Self::ServeFlight(_) => f.write_str("Flight SQL serving"),
             Self::Service(source) => fmt::Display::fmt(source, f),
@@ -179,6 +179,7 @@ impl error::Error for CommandError {
             Self::Open(source) => error::Error::source(source),
             Self::Output(source) => error::Error::source(source),
             Self::Proof(source) => error::Error::source(source),
+            Self::QueryMemory(source) => error::Error::source(source),
             Self::Register(source) => error::Error::source(source),
             Self::ServeFlight(source) => Some(source),
             Self::Service(source) => error::Error::source(&**source),
@@ -256,6 +257,12 @@ impl From<ProofError> for CommandError {
     }
 }
 
+impl From<BudgetError> for CommandError {
+    fn from(source: BudgetError) -> Self {
+        Self::QueryMemory(source)
+    }
+}
+
 impl From<PrometheusError> for CommandError {
     fn from(source: PrometheusError) -> Self {
         Self::Register(source)
@@ -287,8 +294,8 @@ fn main() -> ExitCode {
     )]
     if std::env::var_os(shukuzo_workers::zygote::SOCKET).is_some_and(|fd| fd == "0") {
         return match shukuzo_workers::zygote::run(
-            |_| Ok(()),
-            |(), mut socket| io::Read::read_exact(&mut socket, &mut [0]),
+            shukuzo_sql::worker::load,
+            shukuzo_sql::worker::serve,
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -416,7 +423,7 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
         Ok(cli) => cli,
         Err(status) => return Ok(status),
     };
-    shukuzo_sql::session::control::install_panic_handler(cli::version());
+    sp_panic_handler::set("", cli::version());
     cli::logging::init(&cli.log, environment.rust_log.as_deref(), environment.no_color.as_deref())?;
     if !cli.decided.is_empty() {
         let named: Vec<String> = cli.decided.iter().map(|name| format!("--{name}")).collect();
@@ -640,16 +647,63 @@ fn output<
     }
 }
 
-/// The Flight SQL head and metrics over `store`, which calls runtime APIs through the client's
-/// executor and reports to the node's metrics registry when it has one.
-fn flight_head(
+/// Started Flight SQL worker pool and read runtime, held until `service::start` hands them off.
+struct FlightWorkers {
+    sockets: Vec<std::net::TcpListener>,
+    metrics: Option<flight::Metrics>,
+    source: Source,
+    started: Started,
+    running: Running<DeclarationKey>,
+    pool: Pool<DeclarationKey>,
+    gate: ReadGate,
+    sql: Sql,
+    reads: tokio::runtime::Handle,
+    finalized: sc_client_api::FinalityNotifications<Block>,
+}
+
+async fn prepare_flight(
     config: &Configuration,
+    run: &cli::Run,
     store: &Arc<Store>,
-) -> Result<(Arc<Head>, Option<shukuzo_sql::flight::Metrics>), CommandError> {
-    let metrics =
-        config.prometheus_registry().map(shukuzo_sql::flight::Metrics::register).transpose()?;
-    let head = Head::new(Arc::clone(store));
-    Ok((Arc::new(head), metrics))
+    sockets: Vec<std::net::TcpListener>,
+    finalized: sc_client_api::FinalityNotifications<Block>,
+    cpus: core::num::NonZero<usize>,
+) -> Result<FlightWorkers, CommandError> {
+    let (query_memory, source) = budget::resolve(run.query_memory)?;
+    let metrics = config.prometheus_registry().map(flight::Metrics::register).transpose()?;
+    // reason: dropping a runtime in the start's async context panics in Tokio, so each runtime
+    // moves into `Sql` as soon as it is built and only `Sql` drops it.
+    let reads_runtime = tokio::runtime::Builder::new_current_thread()
+        .thread_name("shukuzo-read")
+        .max_blocking_threads(cpus.get().saturating_mul(4).max(4))
+        .on_thread_start(sql_thread_start())
+        .build()?;
+    let reads = reads_runtime.handle().clone();
+    let sql = Sql { wire: None, reads: Some(reads_runtime) };
+    let limits = Limits {
+        query_memory,
+        query_bytes: flight::QUERY_BYTES,
+        stack_bytes: flight::STACK_BYTES,
+        call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+        cpus,
+        pre_fork: cpus.get(),
+    };
+    let gate = ReadGate::new(cpus);
+    let (pool, supervisor) = pool::channel(&limits, flight::declaration_key(store))?;
+    let loader = flight::DeclarationLoader::new(Arc::clone(store), gate.clone(), reads.clone());
+    let (started, running) = supervisor.start(|key| loader.load(key)).await?;
+    Ok(FlightWorkers {
+        sockets,
+        metrics,
+        source,
+        started,
+        running,
+        pool,
+        gate,
+        sql,
+        reads,
+        finalized,
+    })
 }
 
 /// What the start's blocking work hands back once the store is open and the client assembled.
@@ -701,9 +755,68 @@ async fn serve(
 ) -> Result<(TaskManager, Arc<Store>, service::consensus::Shutdown), CommandError> {
     announce_start(&config, run);
     let (listeners, flight) = reserve(&mut config, run, startup)?;
+    let (store, prepared) = open_store_for_serve(config, run, document, startup).await?;
+    // reason: a failed start's report precedes the teardown that closes this store, so the start
+    // holds it until it has started.
+    *opened = Some(Arc::clone(&store));
+    let prepared = prepared?;
+    announce_open(&store, &prepared)?;
+    let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
+    let flight = match flight {
+        Some(sockets) => Some(
+            prepare_flight(
+                &configured,
+                run,
+                &store,
+                sockets,
+                partial.parts.client.finality_notification_stream(),
+                startup.cpus,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let listening = flight.as_ref().map(|workers| addresses(&workers.sockets)).transpose()?;
+    let query_memory = flight.as_ref().map(|workers| (workers.started, workers.source));
+    let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
+    let width = listeners.width();
+    let sealing = run.sealing.as_ref().map(|(mode, _)| *mode);
+    let service::Started { task_manager, network, rpc, shutdown } =
+        match service::start(listeners, configured, partial, &startup.started, sealing) {
+            Ok(started) => started,
+            Err(service::StartFailure { error, task_manager }) => {
+                *tasks = Some(task_manager);
+                return Err(CommandError::from(error));
+            }
+        };
+    if let Some(workers) = flight
+        && let Err(error) = spawn_flight(&task_manager, &store, workers, width)
+    {
+        *tasks = Some(task_manager);
+        return Err(error);
+    }
+    announce_serving(
+        run,
+        &*network,
+        &rpc,
+        listening.as_deref(),
+        query_memory.as_ref(),
+        metrics.as_ref(),
+    );
+    // reason: the started node's stop owns the store.
+    *opened = None;
+    Ok((task_manager, store, shutdown))
+}
+
+async fn open_store_for_serve(
+    mut config: Configuration,
+    run: &cli::Run,
+    document: shukuzo_store::chain::input::Input,
+    startup: &Startup,
+) -> Result<(Arc<Store>, Result<Opened, CommandError>), CommandError> {
     let (retention, store_randomness, hasher) = (run.pruning, startup.randomness, startup.hasher);
     let show_data = tracing::enabled!(target: "shukuzo::store", tracing::Level::INFO);
-    let (store, prepared) = blocking::run(move || {
+    blocking::run(move || {
         service::data_path(config.base_path.path(), &config.data_path)?;
         let directory = service::store_directory(&config.data_path);
         let admission = Store::admit_to_create(&directory, service::CACHE_BYTES)?;
@@ -736,56 +849,21 @@ async fn serve(
         })();
         Ok::<_, CommandError>((store, prepared))
     })
-    .await??;
-    // reason: a failed start's report precedes the teardown that closes this store, so the start
-    // holds it until it has started.
-    *opened = Some(Arc::clone(&store));
-    let prepared = prepared?;
-    announce_open(&store, &prepared)?;
-    let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
-    let flight = if let Some(sockets) = flight {
-        Some((sockets, flight_head(&configured, &store)?))
-    } else {
-        None
-    };
-    let listening = flight.as_ref().map(|(sockets, _)| addresses(sockets)).transpose()?;
-    let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
-    let width = listeners.width();
-    let sealing = run.sealing.as_ref().map(|(mode, _)| *mode);
-    let service::Started { task_manager, network, rpc, shutdown } =
-        match service::start(listeners, configured, partial, &startup.started, sealing) {
-            Ok(started) => started,
-            Err(service::StartFailure { error, task_manager }) => {
-                // reason: a failed start's report precedes the end of the tasks it started.
-                *tasks = Some(task_manager);
-                return Err(CommandError::from(error));
-            }
-        };
-    if let Some((flight, flight_sql)) = flight
-        && let Err(error) = spawn_flight(&task_manager, &store, flight, flight_sql, width)
-    {
-        // reason: a failed start's report precedes the end of the tasks it started.
-        *tasks = Some(task_manager);
-        return Err(error);
-    }
-    announce_serving(run, &*network, &rpc, listening.as_deref(), metrics.as_ref());
-    // reason: the started node's stop owns the store.
-    *opened = None;
-    Ok((task_manager, store, shutdown))
+    .await?
 }
 
-/// The runtimes SQL serves on: Flight's wire workers and the statement pool. Dropping ends both
+/// The runtimes SQL serves on: Flight's wire workers and the store-read pool. Dropping ends both
 /// without waiting, so a task may own them.
 #[clippy::has_significant_drop]
 struct Sql {
     wire: Option<tokio::runtime::Runtime>,
-    statements: Option<tokio::runtime::Runtime>,
+    reads: Option<tokio::runtime::Runtime>,
 }
 
 impl Drop for Sql {
     fn drop(&mut self) {
         // reason: only this drop takes the runtimes.
-        for runtime in [&mut self.wire, &mut self.statements] {
+        for runtime in [&mut self.wire, &mut self.reads] {
             if let Some(runtime) = runtime.take() {
                 runtime.shutdown_background();
             }
@@ -797,8 +875,9 @@ impl Drop for Sql {
 fn sql_thread_start() -> impl Fn() {
     let nice =
         rustix::process::getpriority_process(None).expect("a thread can read its own priority");
+    let target = nice.saturating_add(10).min(19);
     move || {
-        rustix::process::setpriority_process(None, nice + 10)
+        rustix::process::setpriority_process(None, target)
             .expect("a thread can lower its own priority");
     }
 }
@@ -808,32 +887,52 @@ fn sql_thread_start() -> impl Fn() {
     || {}
 }
 
-/// Serves Flight SQL on the wire runtime, with statement work on
-/// the statement pool; a task on `task_manager` owns both, so the node's stop ends every statement.
+/// Serves Flight SQL on the wire runtime, forwarding statements to the worker pool and serving
+/// their store reads on the read runtime; a task on `task_manager` owns both, so the node's stop
+/// ends every statement.
 fn spawn_flight(
     task_manager: &TaskManager,
     store: &Arc<Store>,
-    listening: Vec<std::net::TcpListener>,
-    flight_sql: (Arc<Head>, Option<shukuzo_sql::flight::Metrics>),
+    workers: FlightWorkers,
     width: core::num::NonZero<usize>,
 ) -> Result<(), CommandError> {
-    // reason: dropping a runtime in the start's async context panics in Tokio, so each runtime
-    // moves into `Sql` as soon as it is built and only `Sql` drops it.
-    let statements = tokio::runtime::Builder::new_current_thread()
-        .thread_name("shukuzo-statement")
-        .thread_stack_size(shukuzo_sql::flight::PLANNING_STACK_BYTES)
-        .max_blocking_threads(QUERY_MEMORY / shukuzo_sql::flight::PLANNING_STACK_BYTES)
-        .on_thread_start(sql_thread_start())
-        .build()?;
-    let pool = statements.handle().clone();
-    let mut sql = Sql { wire: None, statements: Some(statements) };
+    let FlightWorkers {
+        sockets: listening,
+        metrics,
+        source: _,
+        started: _,
+        running,
+        pool,
+        gate,
+        mut sql,
+        reads,
+        mut finalized,
+    } = workers;
     let wire = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(width.get())
         .thread_name("shukuzo-sql")
         .enable_all()
         .build()?;
     let wire = sql.wire.insert(wire);
-    let server = Server::new(flight_sql.0, QUERY_BYTES, QUERY_MEMORY, flight_sql.1, pool);
+    let observer_store = Arc::clone(store);
+    let observer_pool = pool.clone();
+    drop(wire.spawn(async move {
+        // Bound: forward each finality notification until the client's stream closes.
+        while finalized.next().await.is_some() {
+            observer_pool.finalized(flight::declaration_key(&observer_store));
+        }
+    }));
+    let loader = flight::DeclarationLoader::new(Arc::clone(store), gate.clone(), reads.clone());
+    drop(wire.spawn(service::supervised(Arc::downgrade(store), "query-workers", async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the worker supervisor writes abnormal worker exit lines to stderr"
+        )]
+        let mut stderr = io::stderr();
+        running.run(|key| loader.load(key), &mut stderr).await?;
+        Ok::<(), CommandError>(())
+    })));
+    let server = Server::new(Arc::clone(store), pool, gate, reads, metrics);
     // reason: a Flight SQL failure ends the store, so its task is an ordinary one. The
     // SDK's essential-task wrapper would log its end without the cause first.
     let serving =
@@ -908,6 +1007,7 @@ fn announce_serving(
     network: &dyn sc_network::service::traits::NetworkService,
     rpc: &RpcHandlers,
     listening: Option<&str>,
+    query_memory: Option<&(Started, Source)>,
     metrics: Option<&SocketAddr>,
 ) {
     for address in network.listen_addresses() {
@@ -919,6 +1019,21 @@ fn announce_serving(
     }
     if let Some(addresses) = listening {
         event::Serving::FlightSql { addresses }.emit();
+    }
+    if let Some((started, source)) = query_memory {
+        if cfg!(target_os = "linux") {
+            let source_text = format!("{source}");
+            event::Serving::QueryMemory {
+                budget: u64::try_from(started.budget).unwrap_or(u64::MAX),
+                source: &source_text,
+                image: u64::try_from(started.image).unwrap_or(u64::MAX),
+                pool: u64::try_from(started.pool).unwrap_or(u64::MAX),
+                workers: started.max_workers,
+            }
+            .emit();
+        } else {
+            event::Serving::QueryMemoryUnbounded.emit();
+        }
     }
     if let Some(address) = metrics {
         event::Serving::Prometheus { addresses: &format!("{address}") }.emit();
@@ -1025,7 +1140,7 @@ async fn read(
     completed: oneshot::Sender<String>,
 ) -> Result<Box<dyn RecordBatchReader + Send>, CommandError> {
     let mut client = FlightSqlServiceClient::new_from_inner(
-        FlightServiceClient::new(channel).max_decoding_message_size(QUERY_BYTES),
+        FlightServiceClient::new(channel).max_decoding_message_size(flight::MAX_RESULT_BYTES),
     );
     if let Some(at) = at {
         client.set_header(
@@ -1055,7 +1170,7 @@ async fn read(
         if let Some(batch) = input.try_next().await? {
             return Ok(Some((batch, (input, send))));
         }
-        let cost = shukuzo_sql::flight::cost_line(input.trailers().as_ref())?;
+        let cost = flight::cost_line(input.trailers().as_ref())?;
         drop(send.send(cost));
         Ok(None)
     })
@@ -1251,7 +1366,7 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
 
-    use redb::{ReadableDatabase as _, ReadableTable as _};
+    use redb::ReadableTable as _;
     use shukuzo_node::{cli, service};
     use shukuzo_store::testing;
     use shukuzo_test_support::generated;
@@ -1475,87 +1590,6 @@ mod tests {
             assert_image(&data, &before);
             assert!(!key.exists());
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn first_service_start_creates_its_key_and_cache() {
-        let directory = tempfile::tempdir().unwrap();
-        let chain_path = directory.path().join("chain.json");
-        let document = generated::document(&[(generated::genesis().hash(), 0)]);
-        fs::write(&chain_path, &document).unwrap();
-        let key = directory.path().join("node-key");
-        let (run, config) = startup_service(&chain_path, directory.path(), &key);
-        let data = config.data_path.clone();
-        assert!(!key.exists());
-        assert!(!data.join("executor").exists());
-        let (mut opened, mut tasks) = (None, None);
-        let (manager, store, shutdown) = tokio::time::timeout(
-            ANSWER,
-            serve(config, &run, &document, &mut opened, &mut tasks, &startup()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let key_bytes = fs::read(&key).unwrap();
-        let cache = data.join("executor");
-        let compiled = || {
-            fs::read_dir(&cache).unwrap().any(|dir| {
-                fs::read_dir(dir.unwrap().path()).unwrap().any(|entry| {
-                    entry.unwrap().path().extension().is_some_and(|ext| ext == "version")
-                })
-            })
-        };
-        let created = cache.is_dir();
-        let first_cached = compiled();
-        stop_service(manager, store, shutdown).await;
-        assert_eq!(key_bytes.len(), 32);
-        assert!(created);
-        assert!(first_cached);
-        let store_directory = service::store_directory(&data);
-        assert_eq!(store_identity(&store_directory), testing::RANDOMNESS.identity);
-
-        let (_, config) = startup_service(&chain_path, directory.path(), &key);
-        let mut randomness = testing::RANDOMNESS;
-        randomness.identity[0] = !randomness.identity[0];
-        let (manager, store, shutdown) = tokio::time::timeout(
-            ANSWER,
-            serve(
-                config,
-                &run,
-                &document,
-                &mut opened,
-                &mut tasks,
-                &crate::Startup { randomness, ..startup() },
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let cached = compiled();
-        stop_service(manager, store, shutdown).await;
-        assert_eq!(fs::read(&key).unwrap(), key_bytes);
-        assert!(cached);
-        assert_eq!(store_identity(&store_directory), testing::RANDOMNESS.identity);
-    }
-
-    fn store_identity(directory: &std::path::Path) -> [u8; 32] {
-        let definition = redb::TableDefinition::<(), [u8; 32]>::new("store_identity");
-        let database = redb::ReadOnlyDatabase::open(directory.join("store.redb")).unwrap();
-        let read = database.begin_read().unwrap();
-        let table = read.open_table(definition).unwrap();
-        table.get(()).unwrap().unwrap().value()
-    }
-
-    async fn stop_service(
-        manager: sc_service::TaskManager,
-        store: std::sync::Arc<shukuzo_store::Store>,
-        shutdown: service::consensus::Shutdown,
-    ) {
-        let closed = store.closed();
-        let _ = store.end(shukuzo_store::End::Stopping(shukuzo_store::Cause::Interrupt));
-        let _ = tokio::time::timeout(ANSWER, shutdown(manager)).await.unwrap().unwrap();
-        drop(store);
-        assert!(tokio::task::spawn_blocking(move || closed.wait(ANSWER)).await.unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

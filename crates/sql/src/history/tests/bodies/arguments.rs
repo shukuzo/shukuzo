@@ -217,14 +217,14 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
         session.prepare(sql, vec![ScalarValue::Binary(Some(vec![7; 31])).into()], false).await;
     let error = short.expect_err("a wrong-width binary key must be refused");
     assert_eq!(
-        crate::wording(&error).to_string(),
+        crate::error::wording(&error).to_string(),
         "Byte slice does not have the same length as FixedSizeBinaryBuilder value lengths"
     );
     let account_binary = session
         .prepare("SELECT value FROM Ledger.Accounts WHERE key_0 = X'0707'", Vec::new(), false)
         .await;
     let error = account_binary.expect_err("raw binary must not bind an account key");
-    assert_eq!(crate::wording(&error).to_string(), "argument cannot convert Binary to Utf8");
+    assert_eq!(crate::error::wording(&error).to_string(), "argument cannot convert Binary to Utf8");
     let text = session
         .prepare(sql, vec![ScalarValue::Utf8(Some(String::from("text"))).into()], false)
         .await;

@@ -361,7 +361,7 @@ mod tests {
         let grow = store.export("grow").unwrap().into_func().unwrap();
         let grow = store.func_typed::<(), i32>(grow).unwrap();
         let base = store.memory().as_ptr();
-        for (end, pages) in [(0, 1), (65537, 2), (196608, 3), (196609, 3)] {
+        for (end, pages) in [(0, 1), (65537, 2), (196_608, 3), (196_609, 3)] {
             crate::Growing::grow(&mut store.context(), |()| end);
             assert_eq!(store.call(&grow, ()).unwrap(), -1);
             let mut access = store.context();

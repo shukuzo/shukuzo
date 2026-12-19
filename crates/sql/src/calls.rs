@@ -182,7 +182,7 @@ impl Arm {
                 Ok(Arc::clone(selection.field()))
             }
             held @ (Held::Unread(_) | Held::Untyped(_)) => {
-                Err(self.failure(client, self.at, &held, charge)?)
+                Err(self.failure(client, self.at, &held)?)
             }
             Held::Typed { declared: None, retained: _ } => Err(error::declared::absent(
                 &self.name,
@@ -198,14 +198,8 @@ impl Arm {
         }
     }
 
-    fn failure(
-        &self,
-        client: &Client,
-        block: u32,
-        held: &Held,
-        charge: &mut Charge,
-    ) -> Result<DataFusionError> {
-        error::declared::failure(client, block, &self.name, "a variant", held.reason(), charge)
+    fn failure(&self, client: &Client, block: u32, held: &Held) -> Result<DataFusionError> {
+        error::declared::failure(client, block, &self.name, "a variant", held.reason())
     }
 
     fn read(&self, client: &Client, kind: Kind, block: u32) -> Result<Held> {
@@ -379,12 +373,7 @@ impl Runs {
         if self.indices(block).is_some() {
             return Ok(None);
         }
-        let run = error::declared::Rule::Call.resolve(
-            &self.client,
-            block,
-            &self.arm.name,
-            &mut charge.split(0),
-        )?;
+        let run = error::declared::Rule::Call.resolve(&self.client, block, &self.arm.name)?;
         Ok(Some(run.blocks))
     }
 
@@ -394,7 +383,6 @@ impl Runs {
                 &self.client,
                 block,
                 &Held::Unread(Arc::clone(reason)),
-                charge,
             )?);
         }
         if let Some(change) = &self.boundary
@@ -407,7 +395,7 @@ impl Runs {
                 } else {
                     error::declared::Rule::Events
                 };
-                let _ = rule.resolve(&self.client, *gap.start(), &self.arm.name, &mut scratch)?;
+                let _ = rule.resolve(&self.client, *gap.start(), &self.arm.name)?;
             }
             let earlier = storage::runtime(&self.client, change.earlier, &mut scratch)?;
             let selected = storage::runtime(&self.client, self.arm.at, &mut scratch)?;
@@ -570,7 +558,7 @@ impl Read {
         arm: Option<&Arm>,
         blocks: &RangeInclusive<u32>,
     ) -> Result<Self> {
-        let mut charge = statement.declaration_charge()?;
+        let mut charge = Charge::default();
         let typed = arm
             .map(|name| Runs::open(&statement.client, Kind::Call, name, blocks, &mut charge))
             .transpose()?;

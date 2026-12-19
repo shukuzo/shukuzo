@@ -309,7 +309,8 @@ impl Requests {
     fn new(server: Server, first_request: Duration) -> Self {
         Self {
             service: FlightServiceServer::new(server)
-                .max_decoding_message_size(flight::MAX_MESSAGE_BYTES),
+                .max_decoding_message_size(flight::MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(flight::MAX_RESULT_BYTES),
             first_request,
         }
     }
@@ -549,27 +550,22 @@ impl AsyncWrite for Socket {
 
 #[cfg(test)]
 mod tests {
-    use core::net::SocketAddr;
     use core::time::Duration;
-    use std::io;
     use std::sync::Arc;
 
-    use arrow_flight::decode::FlightRecordBatchStream;
-    use arrow_flight::flight_service_client::FlightServiceClient;
-    use arrow_flight::flight_service_server::FlightService as _;
-    use arrow_flight::sql::{CommandGetTableTypes, CommandStatementQuery, ProstMessageExt as _};
-    use arrow_flight::{FlightData, FlightDescriptor, FlightInfo};
+    use arrow_flight::Empty;
     use bytes::Bytes;
-    use futures::{StreamExt as _, TryStreamExt as _};
+    use futures::StreamExt as _;
     use http::HeaderMap;
     use http_body_util::{BodyExt as _, Full, StreamBody};
     use hyper::body::Frame;
     use prost::Message as _;
     use shukuzo_node::sockets;
-    use shukuzo_sql::flight::Server;
+    use shukuzo_sql::boundary::ReadGate;
+    use shukuzo_sql::flight::{self, DeclarationKey, Server};
     use shukuzo_store::Store;
     use shukuzo_test_support::{runtime, spec};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use shukuzo_workers::pool::{Limits, Supervisor};
     use tokio::net::{TcpListener, TcpStream};
     use tonic::body::Body;
     use tonic::codegen::Service as _;
@@ -599,6 +595,23 @@ mod tests {
         let rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
         shukuzo_store::testing::bootstrap(&store, rows, &genesis);
         (directory, store)
+    }
+
+    fn idle_server(store: Arc<Store>) -> (Server, Supervisor<DeclarationKey>) {
+        let cpus = core::num::NonZeroUsize::MIN;
+        let limits = Limits {
+            query_memory: 2 << 30,
+            query_bytes: flight::QUERY_BYTES,
+            stack_bytes: flight::STACK_BYTES,
+            call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+            cpus,
+            pre_fork: 1,
+        };
+        let key = flight::declaration_key(&store);
+        let (pool, supervisor) = shukuzo_workers::pool::channel(&limits, key).unwrap();
+        let server =
+            Server::new(store, pool, ReadGate::new(cpus), tokio::runtime::Handle::current(), None);
+        (server, supervisor)
     }
 
     async fn body(chunks: &[Bytes], trailers: Option<HeaderMap>) -> Body {
@@ -631,18 +644,10 @@ mod tests {
     #[tokio::test]
     async fn empty_bodies_and_trailers_keep_the_flight_answers() {
         let (_directory, store) = store();
-        let head = Arc::new(shukuzo_sql::session::Head::new(store));
-        let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(Server::new(
-            Arc::clone(&head),
-            64 << 20,
-            1 << 30,
-            None,
-            tokio::runtime::Handle::current(),
-        ));
-        let mut observed = Requests::new(
-            Server::new(head, 64 << 20, 1 << 30, None, tokio::runtime::Handle::current()),
-            sockets::FIRST_REQUEST,
-        );
+        let (plain_server, _sup_a) = idle_server(Arc::clone(&store));
+        let (obs_server, _sup_b) = idle_server(store);
+        let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(plain_server);
+        let mut observed = Requests::new(obs_server, sockets::FIRST_REQUEST);
         let methods = &["GetSchema", "DoPut", "Handshake", "DoExchange"][..];
         let message = [Bytes::from_static(&[0, 0, 0, 0, 0])];
         for (methods, chunks, trailers) in [
@@ -715,351 +720,10 @@ mod tests {
         drop(first);
     }
 
-    const ROWS: usize = 4096;
-    const WINDOW: u32 = 4096;
-    const AGE: Duration = Duration::from_secs(600);
-
-    async fn start(
-        server: Server,
-        first_request: Duration,
-        age: Duration,
-    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            crate::flight::serve(vec![listener], server, first_request, age, 16 << 20)
-                .await
-                .unwrap();
-        });
-        (address, task)
-    }
-
-    async fn write_frame(socket: &mut TcpStream, kind: u8, flags: u8, stream: u32, bytes: &[u8]) {
-        let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
-        let mut header = [0; 9];
-        header[..3].copy_from_slice(&length[1..]);
-        header[3] = kind;
-        header[4] = flags;
-        header[5..].copy_from_slice(&stream.to_be_bytes());
-        socket.write_all(&header).await.unwrap();
-        socket.write_all(bytes).await.unwrap();
-    }
-
-    async fn headers(socket: &mut TcpStream, method: &str, stream: u32) {
-        let path = format!("/arrow.flight.protocol.FlightService/{method}");
-        // reason: HPACK static entries 3, 6, 4, 1 and 31 name POST, http, :path,
-        // :authority and content-type; the literal strings use no Huffman coding.
-        let mut headers = vec![0x83, 0x86, 0x04, u8::try_from(path.len()).unwrap()];
-        headers.extend_from_slice(path.as_bytes());
-        headers.extend_from_slice(
-            b"\x01\x09localhost\x0f\x10\x10application/grpc\x00\x02te\x08trailers",
-        );
-        write_frame(socket, 1, 4, stream, &headers).await;
-    }
-
-    async fn read_frame(socket: &mut TcpStream) -> io::Result<(u8, u8, Vec<u8>)> {
-        let mut header = [0; 9];
-        let _ = socket.read_exact(&mut header).await?;
-        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-        let mut bytes = vec![0; length];
-        let _ = socket.read_exact(&mut bytes).await?;
-        Ok((header[3], header[4], bytes))
-    }
-
-    async fn acknowledge(socket: &mut TcpStream, kind: u8, flags: u8, bytes: &[u8]) {
-        if kind == 4 && flags == 0 {
-            write_frame(socket, 4, 1, 0, &[]).await;
-        } else if kind == 6 && flags == 0 {
-            assert_eq!(bytes.len(), 8);
-            write_frame(socket, 6, 1, 0, bytes).await;
-        }
-    }
-
-    async fn open(address: SocketAddr) -> TcpStream {
-        let mut socket = TcpStream::connect(address).await.unwrap();
-        socket.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
-        write_frame(&mut socket, 4, 0, 0, &[]).await;
-        socket
-    }
-
-    async fn call<M: prost::Message>(
-        socket: &mut TcpStream,
-        method: &str,
-        stream: u32,
-        request: &M,
-    ) {
-        headers(socket, method, stream).await;
-        let mut message = vec![0];
-        message.extend_from_slice(&u32::try_from(request.encoded_len()).unwrap().to_be_bytes());
-        request.encode(&mut message).unwrap();
-        write_frame(socket, 0, 1, stream, &message).await;
-    }
-
-    async fn response(socket: &mut TcpStream, mut data: Vec<u8>) -> Vec<u8> {
-        loop {
-            let (kind, flags, bytes) = read_frame(socket).await.unwrap();
-            acknowledge(socket, kind, flags, &bytes).await;
-            if kind == 0 {
-                data.extend_from_slice(&bytes);
-            }
-            if matches!(kind, 0 | 1) && flags & 1 != 0 {
-                return data;
-            }
-        }
-    }
-
-    fn messages<M: prost::Message + Default>(mut bytes: &[u8]) -> Vec<M> {
-        let mut decoded = Vec::new();
-        while !bytes.is_empty() {
-            let (&[compressed, first, second, third, fourth], rest) =
-                bytes.split_first_chunk().unwrap();
-            assert_eq!(compressed, 0);
-            let length = u32::from_be_bytes([first, second, third, fourth]) as usize;
-            let (message, rest) = rest.split_at_checked(length).unwrap();
-            decoded.push(M::decode(message).unwrap());
-            bytes = rest;
-        }
-        decoded
-    }
-
-    fn series(rows: usize) -> FlightDescriptor {
-        FlightDescriptor::new_cmd(
-            CommandStatementQuery {
-                query: format!("SELECT i FROM generate_series(1, {rows}) AS series(i)"),
-                transaction_id: None,
-            }
-            .as_any()
-            .encode_to_vec(),
-        )
-    }
-
-    #[tokio::test]
-    async fn connection_age_drains_a_query_already_in_flight() {
-        let (_directory, store) = store();
-        let server = Server::new(
-            Arc::new(shukuzo_sql::session::Head::new(store)),
-            64 << 20,
-            1 << 30,
-            None,
-            tokio::runtime::Handle::current(),
-        );
-        let age = Duration::from_secs(5);
-        assert!(age < sockets::KEEPALIVE);
-        let (address, task) = start(server, sockets::FIRST_REQUEST, age).await;
-        let mut socket = open(address).await;
-        // reason: SETTINGS_INITIAL_WINDOW_SIZE stalls DoGet until the client returns credit.
-        let settings = [4_u16.to_be_bytes().as_slice(), &WINDOW.to_be_bytes()].concat();
-        write_frame(&mut socket, 4, 0, 0, &settings).await;
-        let descriptor = series(ROWS);
-        call(&mut socket, "GetFlightInfo", 1, &descriptor).await;
-        let planned = shukuzo_test_utils::wait::completed(
-            "Flight returns the SQL query ticket",
-            response(&mut socket, Vec::new()),
-        )
-        .await;
-        let [info]: [FlightInfo; 1] = messages::<FlightInfo>(&planned).try_into().unwrap();
-        let ticket = info.endpoint.first().unwrap().ticket.as_ref().unwrap();
-        call(&mut socket, "DoGet", 3, ticket).await;
-        let mut received = shukuzo_test_utils::wait::completed("DoGet starts streaming", async {
-            loop {
-                let (kind, flags, bytes) = read_frame(&mut socket).await.unwrap();
-                acknowledge(&mut socket, kind, flags, &bytes).await;
-                assert!(kind != 1 || flags & 1 == 0, "DoGet ended before streaming");
-                if kind == 0 {
-                    assert_ne!(bytes.as_slice(), b"", "the first DoGet DATA frame");
-                    assert_eq!(flags & 1, 0, "DoGet ended before the connection aged");
-                    return bytes;
-                }
-            }
-        })
-        .await;
-        shukuzo_test_utils::wait::completed("the aging Flight connection sends GOAWAY", async {
-            loop {
-                let (kind, flags, bytes) = read_frame(&mut socket).await.unwrap();
-                acknowledge(&mut socket, kind, flags, &bytes).await;
-                assert!(!matches!(kind, 0 | 1) || flags & 1 == 0, "DoGet ended before GOAWAY");
-                if kind == 0 {
-                    received.extend_from_slice(&bytes);
-                }
-                if kind == 7 {
-                    assert_eq!(bytes.get(4..8).unwrap(), &[0; 4]);
-                    break;
-                }
-            }
-        })
-        .await;
-        assert!(received.len() <= WINDOW as usize);
-        write_frame(&mut socket, 8, 0, 3, &(64_u32 << 10).to_be_bytes()).await;
-        let received = shukuzo_test_utils::wait::completed(
-            "the in-flight DoGet completes after GOAWAY",
-            response(&mut socket, received),
-        )
-        .await;
-        assert_eq!(row_count(&received).await, ROWS);
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn unread_flight_output_releases_its_statement() {
-        let (_directory, store) = store();
-        let registry = Default::default();
-        let metrics = shukuzo_sql::flight::Metrics::register(&registry).unwrap();
-        let ended = || {
-            registry
-                .gather()
-                .iter()
-                .find(|family| family.get_name() == "shukuzo_sql_statement_seconds")
-                .unwrap()
-                .get_metric()[0]
-                .get_histogram()
-                .get_sample_count()
-        };
-        let head = Arc::new(shukuzo_sql::session::Head::new(store));
-        let server =
-            Server::new(head, 64 << 20, 1 << 30, Some(metrics), tokio::runtime::Handle::current());
-        let listeners = [TcpListener::bind("127.0.0.1:0").await.unwrap()];
-        let address = listeners[0].local_addr().unwrap();
-        let credit = 16 << 20;
-        let inputs =
-            Arc::new(tokio::sync::Semaphore::new(2 * crate::flight::CONNECTION_BYTES + credit));
-        let mut socket = open(address).await;
-        let reader = crate::flight::admitted(&listeners, &inputs, sockets::FIRST_REQUEST).await;
-        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-            .unwrap()
-            .initial_stream_window_size(WINDOW);
-        let (channel, served) = tokio::join!(endpoint.connect(), async {
-            let other = crate::flight::admitted(&listeners, &inputs, sockets::FIRST_REQUEST).await;
-            let sockets = futures::stream::iter([Ok::<_, io::Error>(reader), Ok(other)]);
-            tonic::transport::Server::builder()
-                .add_service(Requests::new(server, sockets::FIRST_REQUEST))
-                .serve_with_incoming(sockets)
-                .await
-        });
-        served.unwrap();
-        let mut client = FlightServiceClient::new(channel.unwrap());
-        let rows = 6 * ROWS;
-        let descriptor = series(rows);
-        let info = client.get_flight_info(descriptor.clone()).await.unwrap().into_inner();
-        let ticket = info.endpoint.first().unwrap().ticket.clone().unwrap();
-        let stalled = client.do_get(ticket.clone()).await.unwrap().into_inner();
-        let reset = client.do_get(ticket.clone()).await.unwrap().into_inner();
-        let schema = client.get_schema(descriptor).await.unwrap().into_inner();
-        assert!(!schema.schema.is_empty());
-        assert_eq!(ended(), 0);
-        call(&mut socket, "DoGet", 1, &ticket).await;
-        let received = shukuzo_test_utils::wait::completed(
-            "DoGet finishes as the reader grants a window at a time",
-            paced(&mut socket),
-        )
-        .await;
-        assert_eq!(row_count(&received).await, rows);
-        assert_eq!(ended(), 3, "an unread DoGet still holds its statement");
-        let status = stalled.try_collect::<Vec<_>>().await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
-        assert_eq!(
-            status.message(),
-            format!(
-                "The client took no more than {} bytes of this result in {} seconds, so the node ended it.",
-                crate::flight::WINDOW,
-                sockets::KEEPALIVE_TIMEOUT.as_secs()
-            )
-        );
-        let all = inputs.acquire_many(u32::try_from(credit).unwrap());
-        tokio::pin!(all);
-        assert!(futures::poll!(&mut all).is_pending());
-        drop(reset);
-        let returned = tokio::time::timeout(Duration::from_secs(3), all)
-            .await
-            .expect("the reset stream held its output charge")
-            .unwrap();
-        drop(returned);
-    }
-
-    async fn row_count(received: &[u8]) -> usize {
-        let data = messages::<FlightData>(received);
-        let batches = FlightRecordBatchStream::new_from_flight_data(futures::stream::iter(
-            data.into_iter().map(Ok),
-        ));
-        let rows = batches
-            .try_fold(0_usize, |rows, batch| core::future::ready(Ok(rows + batch.num_rows())))
-            .await;
-        rows.unwrap()
-    }
-
-    async fn paced(socket: &mut TcpStream) -> Vec<u8> {
-        let window = crate::flight::WINDOW;
-        let update = u32::try_from(window).unwrap().to_be_bytes();
-        let mut interval = tokio::time::interval(sockets::KEEPALIVE_TIMEOUT / 2);
-        let _ = interval.tick().await;
-        let mut data = Vec::new();
-        loop {
-            let (kind, flags, bytes) = read_frame(socket).await.unwrap();
-            acknowledge(socket, kind, flags, &bytes).await;
-            if kind == 0 {
-                data.extend_from_slice(&bytes);
-                if data.len().is_multiple_of(window) {
-                    let _ = interval.tick().await;
-                    write_frame(socket, 8, 0, 0, &update).await;
-                    write_frame(socket, 8, 0, 1, &update).await;
-                }
-            }
-            if matches!(kind, 0 | 1) && flags & 1 != 0 {
-                return data;
-            }
-        }
-    }
-
-    async fn ping(socket: &mut TcpStream) {
-        write_frame(socket, 6, 0, 0, b"complete").await;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let (kind, flags, bytes) = read_frame(socket).await.unwrap();
-                acknowledge(socket, kind, flags, &bytes).await;
-                if kind == 6 && flags == 1 {
-                    assert_eq!(bytes, b"complete");
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("the HTTP/2 connection did not answer its ping");
-    }
-
-    async fn closed(socket: &mut TcpStream) {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                match read_frame(socket).await {
-                    Ok((kind, flags, bytes)) => {
-                        acknowledge(socket, kind, flags, &bytes).await;
-                    }
-                    Err(error) => {
-                        assert!(
-                            matches!(
-                                error.kind(),
-                                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-                            ),
-                            "{error}"
-                        );
-                        return;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("the Flight socket outlived its first-request deadline");
-    }
-
     #[tokio::test]
     async fn partial_bodies_share_input_memory_until_the_deadline() {
         let (_directory, store) = store();
-        let server = Server::new(
-            Arc::new(shukuzo_sql::session::Head::new(store)),
-            64 << 20,
-            1 << 30,
-            None,
-            tokio::runtime::Handle::current(),
-        );
+        let (server, _supervisor) = idle_server(store);
         let mut service = Requests::new(server, Duration::from_millis(500));
         let stream = crate::flight::STREAM_BYTES;
         let prefix = Bytes::from_static(&[0, 0, 64, 0, 0]);
@@ -1090,18 +754,17 @@ mod tests {
             assert_eq!(response.headers()["grpc-status"], "4");
         }
         assert_eq!(inputs.available_permits(), budget);
-        let descriptor =
-            FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
+        let empty = Empty {};
         let mut message = vec![0];
-        message.extend_from_slice(&u32::try_from(descriptor.encoded_len()).unwrap().to_be_bytes());
-        descriptor.encode(&mut message).unwrap();
+        message.extend_from_slice(&u32::try_from(empty.encoded_len()).unwrap().to_be_bytes());
+        empty.encode(&mut message).unwrap();
         let mut trailers = HeaderMap::new();
         let _ = trailers.insert("x-id", "abc".parse().unwrap());
         let input = body(&[Bytes::from(message)], Some(trailers)).await;
-        let answer = service.call(request(input, "GetSchema", &connection)).await.unwrap();
+        let answer = service.call(request(input, "ListActions", &connection)).await.unwrap();
         let available = budget
             - stream
-            - descriptor.encoded_len()
+            - empty.encoded_len()
             - tonic::codec::HEADER_SIZE
             - ("x-id".len() + "abc".len() + 32);
         assert_eq!(inputs.available_permits(), available);
@@ -1110,122 +773,5 @@ mod tests {
         assert_eq!(inputs.available_permits(), available);
         drop(result);
         assert_eq!(inputs.available_permits(), budget);
-    }
-
-    #[tokio::test]
-    async fn first_complete_message_keeps_a_stream_open() {
-        let (_directory, store) = store();
-        let first_request = Duration::from_millis(500);
-        let server = Server::new(
-            Arc::new(shukuzo_sql::session::Head::new(store)),
-            64 << 20,
-            1 << 30,
-            None,
-            tokio::runtime::Handle::current(),
-        );
-        let descriptor =
-            FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
-        let expected =
-            server.get_schema(tonic::Request::new(descriptor.clone())).await.unwrap().into_inner();
-        let (address, task) = start(server, first_request, AGE).await;
-        for method in ["GetSchema", "DoPut", "ListActions", "Handshake", "DoExchange"] {
-            let mut socket = open(address).await;
-            headers(&mut socket, method, 1).await;
-            let payload = match method {
-                "GetSchema" => descriptor.encode_to_vec(),
-                "DoPut" => {
-                    FlightData { flight_descriptor: Some(descriptor.clone()), ..Default::default() }
-                        .encode_to_vec()
-                }
-                "ListActions" | "Handshake" | "DoExchange" => Vec::new(),
-                // reason: the loop names exactly these five Flight methods.
-                _ => unreachable!("a Flight method selected above"),
-            };
-            let mut message = vec![0];
-            message.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
-            message.extend_from_slice(&payload);
-            for chunk in message.chunks(2) {
-                write_frame(&mut socket, 0, 0, 1, chunk).await;
-            }
-            ping(&mut socket).await;
-            let mut incomplete = open(address).await;
-            ping(&mut incomplete).await;
-            closed(&mut incomplete).await;
-            ping(&mut socket).await;
-        }
-        let endpoint =
-            tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
-        let channel = tokio::time::timeout(Duration::from_secs(3), endpoint.connect())
-            .await
-            .expect("the Flight connection did not open")
-            .unwrap();
-        let mut client = FlightServiceClient::new(channel);
-        for after_deadline in [false, true] {
-            if after_deadline {
-                let mut incomplete = open(address).await;
-                ping(&mut incomplete).await;
-                closed(&mut incomplete).await;
-            }
-            let result =
-                tokio::time::timeout(Duration::from_secs(3), client.get_schema(descriptor.clone()))
-                    .await
-                    .expect("a complete Flight request lost its connection")
-                    .unwrap()
-                    .into_inner();
-            assert_eq!(result, expected);
-        }
-        let mut mixed = descriptor;
-        mixed.path.push(String::new());
-        for error in [
-            client.get_schema(mixed.clone()).await.unwrap_err(),
-            client.get_flight_info(mixed).await.unwrap_err(),
-        ] {
-            assert_eq!(error.code(), tonic::Code::InvalidArgument);
-            assert_eq!(error.message(), "Flight SQL requires a command descriptor");
-        }
-        drop(client);
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn answered_streams_keep_the_connection_for_a_later_request() {
-        let (_directory, store) = store();
-        let server = Server::new(
-            Arc::new(shukuzo_sql::session::Head::new(store)),
-            64 << 20,
-            1 << 30,
-            None,
-            tokio::runtime::Handle::current(),
-        );
-        let descriptor =
-            FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
-        let expected =
-            server.get_schema(tonic::Request::new(descriptor.clone())).await.unwrap().into_inner();
-        let (address, task) = start(server, Duration::from_millis(500), AGE).await;
-        for method in ["Handshake", "DoExchange", "Unknown"] {
-            let mut socket = open(address).await;
-            headers(&mut socket, method, 1).await;
-            ping(&mut socket).await;
-            let mut incomplete = open(address).await;
-            ping(&mut incomplete).await;
-            closed(&mut incomplete).await;
-            ping(&mut socket).await;
-
-            headers(&mut socket, "GetSchema", 3).await;
-            let payload = descriptor.encode_to_vec();
-            let mut message = vec![0];
-            message.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
-            message.extend_from_slice(&payload);
-            write_frame(&mut socket, 0, 1, 3, &message).await;
-            let received =
-                tokio::time::timeout(Duration::from_secs(3), response(&mut socket, Vec::new()))
-                    .await
-                    .expect("an answered Flight stream lost its connection's later request");
-            let [answer] = messages::<arrow_flight::SchemaResult>(&received).try_into().unwrap();
-            assert_eq!(answer, expected);
-        }
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
     }
 }

@@ -95,7 +95,6 @@ pub(crate) struct Reader {
     blocks: RangeInclusive<u32>,
     written: String,
     sources: storage::Rows<shukuzo_store::code::declared::Row>,
-    allocation: Charge,
 }
 
 pub(crate) struct Run {
@@ -118,7 +117,7 @@ impl Reader {
         blocks: RangeInclusive<u32>,
         written: &dyn fmt::Display,
     ) -> Result<Self> {
-        let mut allocation = statement.declaration_charge()?;
+        let mut allocation = Charge::default();
         let sources = storage::Rows::changes(
             &statement.client,
             Kind::Sources,
@@ -128,21 +127,15 @@ impl Reader {
             &mut allocation,
         )?;
         let written = format!("{written}");
-        allocation.grow(size_of::<Self>() + written.len()).map_err(memory)?;
-        Ok(Self { client: Arc::clone(&statement.client), blocks, written, sources, allocation })
+        Ok(Self { client: Arc::clone(&statement.client), blocks, written, sources })
     }
 
     pub(crate) const fn client(&self) -> &Arc<Client> {
         &self.client
     }
 
-    pub(crate) fn enter(
-        &self,
-        block: u32,
-        first: error::declared::Rule,
-        charge: &mut Charge,
-    ) -> Result<Run> {
-        let selected = first.resolve(&self.client, block, &self.written, charge)?;
+    pub(crate) fn enter(&self, block: u32, first: error::declared::Rule) -> Result<Run> {
+        let selected = first.resolve(&self.client, block, &self.written)?;
         if matches!(first, error::declared::Rule::Account) {
             error::declared::Rule::Events.check(&self.client, &selected, &self.written)?;
         }
@@ -162,14 +155,6 @@ impl Reader {
 
     fn entries(&self) -> BTreeSet<Entry> {
         self.sources().map(|(_, name)| Entry::Main(Key::Prefix(name.prefix))).collect()
-    }
-
-    fn admit(&self) -> Result<Charge> {
-        self.allocation
-            .budget()
-            .ok_or(StoreError::MissingAdmission)
-            .and_then(|budget| budget.charge(0).map_err(StoreError::from))
-            .map_err(error::external("events"))
     }
 }
 
@@ -495,7 +480,7 @@ pub(crate) fn ordinary(
             Kind::Event,
             arm,
             &blocks,
-            &mut statement.declaration_charge()?,
+            &mut Charge::default(),
         )?),
         None => None,
     };
@@ -526,7 +511,7 @@ pub(crate) fn indexed(
     written: &str,
 ) -> Result<ViewTable> {
     if blocks.is_empty() {
-        let mut charge = statement.declaration_charge()?;
+        let mut charge = Charge::default();
         let empty =
             fields(&statement.client, statement.client.open().head.number, None, &mut charge)?;
         return Ok(ViewTable::new(table::empty(empty)?, None));
@@ -587,7 +572,7 @@ impl Input {
         if matches!(fields, RecordFields::Fixed) {
             return Ok(input);
         }
-        let mut scratch = input.reader.admit()?;
+        let mut scratch = Charge::default();
         let mut records = Vec::new();
         for (blocks, name) in input.reader.sources() {
             let rows = storage::Rows::changes(
@@ -624,16 +609,15 @@ impl Input {
         if let Some(direct) = direct {
             let shape = fold.finish(start, &mut scratch).map_err(error::external("events"))?;
             let ss58 = crate::tables::format(&statement.client);
-            let (selection, owner) =
+            let (selection, _owner) =
                 shape.finish(FieldMode::Public).map_err(error::external("events"))?;
-            statement.retain_field(owner);
             input.record = Some((selection.with_ss58(ss58), direct));
         }
         Ok(input)
     }
 
     fn enter(&self, block: u32, first: error::declared::Rule, charge: &mut Charge) -> Result<Run> {
-        let mut run = self.reader.enter(block, first, charge)?;
+        let mut run = self.reader.enter(block, first)?;
         if self.first.is_some_and(|boundary| block < boundary) {
             return Err(error::external("events")(AlignmentError::Incompatible));
         }
@@ -930,8 +914,7 @@ fn narrow_event_blocks(
         }
     }
     for filter in filters {
-        if let Some((times, _)) =
-            relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
+        if let Some((times, _)) = relation::span(filter, "timestamp", block::time::literal)
             && !selected.is_empty()
         {
             selected = block::time::select(client, selected, &times, filter)?;
@@ -1071,8 +1054,8 @@ impl EventsScan {
         let scan = self.clone();
         let batch_size =
             NonZeroUsize::new(context.session_config().batch_size()).unwrap_or(NonZeroUsize::MIN);
-        table::published_stream("event rows", Arc::clone(&self.output.schema), context, move |_| {
-            let mut stream = EventsStream::open(scan, control, batch_size)?;
+        table::stream(Arc::clone(&self.output.schema), context, move || {
+            let mut stream = EventsStream::open(scan, control, batch_size);
             Ok(core::iter::from_fn(move || stream.next_result()))
         })
     }
@@ -1084,34 +1067,28 @@ impl EventsScan {
         control: Option<Arc<StatementControl>>,
     ) -> SendableRecordBatchStream {
         let mut scan = self.clone();
-        let pool = Arc::clone(context.memory_pool());
-        table::published_stream(
-            "indexed event rows",
-            Arc::clone(&self.output.schema),
-            context,
-            move |_| {
-                let mut admit = scan.input.reader.admit()?;
-                let first = match scan.direction {
-                    Direction::Forward => *scan.blocks.start(),
-                    Direction::Reverse => *scan.blocks.end(),
-                };
-                let mut prepared = indexed.prepare(scan.blocks.clone(), scan.direction, &pool)?;
-                let active = scan.indexed_run(first, &prepared, &mut admit)?;
-                let cursor = active.cursor(&mut prepared, control.clone())?;
-                let mut state = IndexedCursor {
-                    prepared,
-                    cursor,
-                    queue: VecDeque::new(),
-                    admit,
-                    active,
-                    compiled: None,
-                    done: false,
-                };
-                Ok(core::iter::from_fn(move || {
-                    poll_indexed_batch(&mut state, &mut scan, control.as_ref())
-                }))
-            },
-        )
+        table::stream(Arc::clone(&self.output.schema), context, move || {
+            let mut admit = Charge::default();
+            let first = match scan.direction {
+                Direction::Forward => *scan.blocks.start(),
+                Direction::Reverse => *scan.blocks.end(),
+            };
+            let mut prepared = indexed.prepare(scan.blocks.clone(), scan.direction);
+            let active = scan.indexed_run(first, &prepared, &mut admit)?;
+            let cursor = active.cursor(&mut prepared, control.clone())?;
+            let mut state = IndexedCursor {
+                prepared,
+                cursor,
+                queue: VecDeque::new(),
+                admit,
+                active,
+                compiled: None,
+                done: false,
+            };
+            Ok(core::iter::from_fn(move || {
+                poll_indexed_batch(&mut state, &mut scan, control.as_ref())
+            }))
+        })
     }
 
     fn indexed_rule(&self) -> error::declared::Rule {
@@ -1151,7 +1128,7 @@ impl EventsScan {
             };
             let step = prepared.step_span(block)?;
             if let Some(limit) = crate::preparation::overlap(start..=*span.end(), &step) {
-                run.blocks = self.extend_account_run(run.blocks, &limit, &mut scratch);
+                run.blocks = self.extend_account_run(run.blocks, &limit);
             }
         }
         Ok(run)
@@ -1161,7 +1138,6 @@ impl EventsScan {
         &self,
         mut blocks: RangeInclusive<u32>,
         limit: &RangeInclusive<u32>,
-        scratch: &mut Charge,
     ) -> RangeInclusive<u32> {
         let mut cursor = match self.direction {
             Direction::Forward => blocks.end().checked_add(1),
@@ -1169,11 +1145,7 @@ impl EventsScan {
         };
         // Bound: each step advances by at least one block toward the end of `limit`.
         while let Some(next) = cursor.filter(|next| limit.contains(next)) {
-            let Ok(more) = self.input.reader.enter(
-                next,
-                error::declared::Rule::Account,
-                &mut scratch.split(0),
-            ) else {
+            let Ok(more) = self.input.reader.enter(next, error::declared::Rule::Account) else {
                 break;
             };
             blocks = match self.direction {
@@ -1322,14 +1294,14 @@ impl EventsStream {
         scan: EventsScan,
         control: Option<Arc<StatementControl>>,
         batch_size: NonZeroUsize,
-    ) -> Result<Self> {
-        let mut admit = scan.input.reader.admit()?;
+    ) -> Self {
+        let mut admit = Charge::default();
         let remaining = Some(scan.blocks.clone());
         let row_limit = schema::batch_rows(&scan.output.schema).min(batch_size.get());
         let rows = row_limit.min(scan.limit.unwrap_or(row_limit));
         let batch_rows = NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN);
         let singles_charge = admit.split(0);
-        Ok(Self {
+        Self {
             scan,
             control,
             batch_rows,
@@ -1343,7 +1315,7 @@ impl EventsStream {
             singles_events: 0,
             repeat: None,
             done: false,
-        })
+        }
     }
 
     fn next_result(&mut self) -> Option<Result<RecordBatch>> {

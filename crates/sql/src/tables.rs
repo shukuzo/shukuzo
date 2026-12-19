@@ -31,19 +31,16 @@ use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::optimizer::{ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
-use frame_metadata::RuntimeMetadata;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
-use shukuzo_kernel::limits::Depth;
+use shukuzo_store::availability;
 use shukuzo_store::code::declared::Kind;
-use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::Occurrence;
-use shukuzo_store::{ReadView, Store, availability, code};
 use sp_core::storage::well_known_keys;
 
 use crate::boundary::{self, Client};
 use crate::relation::{self, Fixed, UpperBound};
-use crate::session::{self, Relations};
+use crate::session::Relations;
 use crate::{block, call, calls, error, events, history, lookup, runtime, status, storage, table};
 
 /// The length of a runtime code hash, in bytes.
@@ -54,14 +51,6 @@ const FIRST_EXECUTED_BLOCK: u32 = 1;
 
 /// Table functions registered on every session.
 pub(crate) const FUNCTIONS: [&str; 2] = ["events", crate::index::NAME];
-
-pub(crate) struct Tables {
-    pub store: Arc<Store>,
-    pub head: Finalized,
-    /// The code that executed the head, which types its relations; a bootstrap block keeps none.
-    pub code: Option<HeadCode>,
-    pub code_error: Option<Arc<DataFusionError>>,
-}
 
 /// The head's execution code: its hash and declared pallet/storage entry names.
 #[derive(Debug, parity_scale_codec::Decode, parity_scale_codec::Encode)]
@@ -78,11 +67,8 @@ pub(crate) fn format(client: &Client) -> Option<shukuzo_core::ss58::Format> {
 
 /// A statement and the publication that supplies its relations.
 pub(crate) struct Statement {
-    pub tables: Arc<Tables>,
-    pub pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     pub parameters: ParamValues,
     pub inputs: parking_lot::Mutex<Vec<status::Input>>,
-    pub fields: FieldOwners,
     /// Statement boundary client serving node-owned reads for this statement.
     pub client: Arc<Client>,
     pub declarations_only: bool,
@@ -96,16 +82,25 @@ impl fmt::Debug for Statement {
     }
 }
 
-/// Keeps the reservations shared by the fields exported from a statement.
-pub(crate) type FieldOwner = Arc<dyn Send + Sync>;
-pub(crate) type FieldOwners = Arc<parking_lot::Mutex<Vec<FieldOwner>>>;
+/// The declaration client bound for one statement over a catalogue's pallet schemas.
+pub(crate) struct CatalogSource {
+    client: parking_lot::Mutex<Option<Arc<Client>>>,
+}
 
-/// The declaration history shared by a catalogue's pallet schemas.
-#[derive(Debug)]
-struct CatalogSource {
-    store: Arc<Store>,
-    reads: boundary::ReadGate,
-    key: (u64, [Option<u32>; 2]),
+impl fmt::Debug for CatalogSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CatalogSource").finish_non_exhaustive()
+    }
+}
+
+impl CatalogSource {
+    pub(crate) fn bind(&self, client: Arc<Client>) {
+        *self.client.lock() = Some(client);
+    }
+
+    pub(crate) fn clear(&self) {
+        let _ = self.client.lock().take();
+    }
 }
 
 /// A pallet's declared relations: their fields, for declarations and planning alike.
@@ -208,7 +203,7 @@ impl CatalogScan {
     ) -> Result<SchemaRef> {
         if matches!(self.kind, ScanKind::Extrinsics { upper: _ }) && envelope(projection).is_some()
         {
-            return extrinsics_schema(&statement.client, at, &mut statement.declaration_charge()?);
+            return extrinsics_schema(&statement.client, at, &mut Charge::default());
         }
         Ok(Arc::clone(&self.schema))
     }
@@ -285,7 +280,7 @@ impl TableFunctionImpl for TableFunction {
             return Err(DataFusionError::Plan(format!("{} takes one account", self.name)));
         };
         let (first, fields) = if self.name == "events" {
-            let mut charge = statement.declaration_charge()?;
+            let mut charge = Charge::default();
             (FIRST_EXECUTED_BLOCK, events::fields(&statement.client, last, None, &mut charge)?)
         } else {
             (0, crate::index::fields())
@@ -297,85 +292,28 @@ impl TableFunctionImpl for TableFunction {
     }
 }
 
-impl Tables {
-    pub(crate) fn new(view: &ReadView, head: Finalized) -> Self {
-        let store = Arc::clone(view.store());
-        let (code, code_error) = match Self::execution_code(view, &head) {
-            Ok(code) => (code, None),
-            Err(failure) => {
-                let block = head.header().number;
-                (
-                    None,
-                    Some(Arc::new(failure.context(format!("runtime metadata at block {block}")))),
-                )
-            }
-        };
-        Self { store, head, code, code_error }
-    }
-
-    fn execution_code(view: &ReadView, head: &Finalized) -> Result<Option<HeadCode>> {
-        // reason: the imported state has no retained parent.
-        // Untyped relations still exist; typed relations need that parent's captured code.
-        let history =
-            view.first_history_point().map_err(error::external("tables"))?..=head.header().number;
-        let selection = if history.is_empty() {
-            None
-        } else {
-            let (parent, call_state) = code::state(head.header().number);
-            let captured = view
-                .code_history(head, parent..=parent, call_state, None)
-                .map_err(error::external("tables"))?;
-            let source = captured.sources().next().and_then(|(_, source)| source);
-            match source {
-                Some(source) => source.prepare(call_state).map_err(error::external("tables"))?,
-                None => None,
-            }
-        };
-        match selection {
-            Some(selection) => {
-                let hash = selection.code().hash();
-                let metadata = selection.code().metadata().map_err(error::external("tables"))?;
-                let pallets = declared_pallets(&metadata.original().1)?;
-                Ok(Some(HeadCode { hash, pallets }))
-            }
-            None => Ok(None),
-        }
-    }
-}
-
-macro_rules! collect_pallets {
-    ($native:ident) => {
-        $native
-            .pallets
-            .iter()
-            .map(|pallet| {
-                let entries = match pallet.storage.as_ref() {
-                    Some(storage) => {
-                        storage.entries.iter().map(|entry| entry.name.clone()).collect()
-                    }
-                    None => Vec::new(),
-                };
-                (pallet.name.clone(), entries)
-            })
-            .collect()
-    };
-}
-
-/// The pallet and storage entry names `metadata` declares, requiring portable metadata.
-fn declared_pallets(metadata: &RuntimeMetadata) -> Result<Vec<(String, Vec<String>)>> {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "only V14 to V16 carry portable metadata")]
-    match metadata {
-        RuntimeMetadata::V14(native) => Ok(collect_pallets!(native)),
-        RuntimeMetadata::V15(native) => Ok(collect_pallets!(native)),
-        RuntimeMetadata::V16(native) => Ok(collect_pallets!(native)),
-        _ => Err(DataFusionError::Plan(String::from("typed relations require portable metadata"))),
-    }
-}
-
 /// Records `name`, refused when another object of the catalog already has it.
 fn reserve(names: &mut BTreeSet<TableReference>, name: &TableReference) -> Result<()> {
     if !names.insert(name.clone()) {
         return Err(DataFusionError::Plan(format!("SQL object {name} is declared more than once")));
+    }
+    Ok(())
+}
+
+/// Validates that the head's execution code declares no duplicate or reserved pallet/entry names.
+pub(crate) fn check_head_code(open: &boundary::Open, default_schema: &str) -> Result<()> {
+    let reserved =
+        [TableReference::bare(default_schema), TableReference::bare("information_schema")];
+    let mut head = BTreeSet::from(reserved);
+    let pallets = match &open.code {
+        Ok(Some(code)) => code.pallets.as_slice(),
+        Ok(None) | Err(_) => &[],
+    };
+    for (pallet, entries) in pallets {
+        reserve(&mut head, &TableReference::bare(pallet.as_str()))?;
+        for entry in entries {
+            reserve(&mut head, &TableReference::partial(pallet.as_str(), entry.as_str()))?;
+        }
     }
     Ok(())
 }
@@ -430,30 +368,15 @@ fn fixed_schema(client: &Client) -> Result<MemorySchemaProvider> {
 pub(crate) fn declare(
     default_catalog: &str,
     default_schema: &str,
-    store: &Arc<Store>,
     client: &Client,
-    reads: boundary::ReadGate,
-    key: &(u64, [Option<u32>; 2]),
-) -> Result<(MemoryCatalogProviderList, call::Functions)> {
-    let source = Arc::new(CatalogSource { store: Arc::clone(store), reads, key: *key });
+) -> Result<(MemoryCatalogProviderList, call::Functions, Arc<CatalogSource>)> {
+    let source = Arc::new(CatalogSource { client: parking_lot::Mutex::new(None) });
     let fixed = fixed_schema(client)?;
     let schemas = MemoryCatalogProvider::new();
     let _ = schemas.register_schema(default_schema, Arc::new(fixed))?;
+    check_head_code(client.open(), default_schema)?;
     let reserved =
         [TableReference::bare(default_schema), TableReference::bare("information_schema")];
-    // reason: the declared names are a map, so only the head's own metadata shows a pallet or
-    // an entry it declares twice.
-    let mut head = BTreeSet::from(reserved.clone());
-    let pallets = match &client.open().code {
-        Ok(Some(code)) => code.pallets.as_slice(),
-        Ok(None) | Err(_) => &[],
-    };
-    for (pallet, entries) in pallets {
-        reserve(&mut head, &TableReference::bare(pallet.as_str()))?;
-        for entry in entries {
-            reserve(&mut head, &TableReference::partial(pallet.as_str(), entry.as_str()))?;
-        }
-    }
     let mut names = BTreeSet::from(reserved);
     let changes = MemoryCatalogProvider::new();
     let mut functions = call::Functions::default();
@@ -500,7 +423,7 @@ pub(crate) fn declare(
         }
         let _ = catalogs.register_catalog(String::from(family.name()), Arc::new(catalog));
     }
-    Ok((catalogs, functions))
+    Ok((catalogs, functions, source))
 }
 
 impl PalletSchema {
@@ -518,18 +441,13 @@ impl PalletSchema {
                 TableReference::full(self.catalog.name(), pallet, name)
             }
         };
-        let (revision, [execution, _]) = self.source.key;
-        let head = storage::Rows::first_block(execution.expect("a listed name has a runtime"));
-        let view = self.source.store.read_view();
-        let (current, [selected, _]) =
-            view.declaration_key(head).map_err(error::external("declarations"))?;
-        if (current, selected) != (revision, execution) {
-            return Err(DataFusionError::Plan(format!(
-                "the declaration history for {entry} at block {head} changed after the catalogue was opened"
+        let Some(client) = self.source.client.lock().clone() else {
+            return Err(DataFusionError::Internal(String::from(
+                "catalog schema read without a bound statement client",
             )));
-        }
-        // Only the fields survive this lookup. The shared catalogue owns no publication.
-        let client = boundary::loopback(view, None, self.source.reads.clone())?;
+        };
+        let (_, [execution, _]) = client.open().declaration_key;
+        let head = storage::Rows::first_block(execution.expect("a listed name has a runtime"));
         let mut charge = Charge::default();
         if let Catalog::Calls | Catalog::Events = self.catalog {
             let arm = calls::Arm { name: entry, at: head };
@@ -537,10 +455,10 @@ impl PalletSchema {
             let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
             return Ok(Some(table));
         }
-        let history = storage::Declared::load(client, &entry, head, Charge::default())?;
+        let history = storage::Declared::load(client, &entry, head)?;
         let (chain, own) = history.point(&entry, head, &mut charge)?;
         if matches!(self.catalog, Catalog::Changes) {
-            let fields = storage::chain_shape(None, &entry, head, &chain)?.fields();
+            let fields = storage::chain_shape(&entry, head, &chain)?.fields();
             let table: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
                 ScanKind::Changes { upper: None },
                 block::time::fields(&fields),
@@ -548,7 +466,7 @@ impl PalletSchema {
             let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
             return Ok(Some(table));
         }
-        let aligned = storage::point_shape(None, &entry, &chain, head)?;
+        let aligned = storage::point_shape(&entry, &chain, head)?;
         let fields = block::time::fields(&aligned.fields());
         let constraints = point_constraints(&own);
         let uncached: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
@@ -619,19 +537,10 @@ impl SchemaProvider for PalletSchema {
 }
 
 impl Statement {
-    pub(crate) fn new(
-        tables: Arc<Tables>,
-        client: Arc<Client>,
-        parameters: ParamValues,
-        state: &SessionState,
-        relations: Relations,
-    ) -> Self {
+    pub(crate) fn new(client: Arc<Client>, parameters: ParamValues, relations: Relations) -> Self {
         Self {
-            tables,
-            pool: Arc::clone(&state.runtime_env().memory_pool),
             parameters,
             inputs: parking_lot::Mutex::new(Vec::new()),
-            fields: FieldOwners::default(),
             client,
             declarations_only: relations == Relations::Declared,
         }
@@ -642,20 +551,8 @@ impl Statement {
         name: &TableReference,
         head: u32,
     ) -> Result<storage::Declared> {
-        let declared = storage::Declared::load(
-            Arc::clone(&self.client),
-            name,
-            head,
-            self.declaration_charge()?,
-        )?;
+        let declared = storage::Declared::load(Arc::clone(&self.client), name, head)?;
         Ok(declared.with_session_head(self.client.open().head.number))
-    }
-
-    pub(crate) fn declaration_charge(&self) -> Result<Charge> {
-        let memory =
-            datafusion::execution::memory_pool::MemoryConsumer::new("runtime declarations")
-                .register(&self.pool);
-        table::charge(Arc::new(memory))
     }
 
     /// Builds a lightweight versioned storage point provider for `VERSION AS OF` / `TIMESTAMP AS OF`.
@@ -664,17 +561,17 @@ impl Statement {
         name: &TableReference,
         block: u32,
     ) -> Result<Arc<dyn TableProvider>> {
-        let mut charge = self.declaration_charge()?;
+        let mut charge = Charge::default();
         let (chain, own) =
             self.storage_declarations(name, block)?.point(name, block, &mut charge)?;
         if name.catalog() == Some(Catalog::Changes.name()) {
-            let fields = storage::chain_shape(Some(self), name, block, &chain)?.fields();
+            let fields = storage::chain_shape(name, block, &chain)?.fields();
             return Ok(Arc::new(CatalogScan::new(
                 ScanKind::Changes { upper: Some(block) },
                 block::time::fields(&fields),
             )));
         }
-        let aligned = storage::point_shape(Some(self), name, &chain, block)?;
+        let aligned = storage::point_shape(name, &chain, block)?;
         let fields = block::time::fields(&aligned.fields());
         let constraints = point_constraints(&own);
         Ok(Arc::new(CatalogScan::new(
@@ -692,13 +589,7 @@ impl Statement {
         name: TableReference,
         at: u32,
     ) -> Result<Arc<dyn TableProvider>> {
-        arm_table(
-            &self.client,
-            catalog,
-            &calls::Arm { name, at },
-            Some(at),
-            &mut self.declaration_charge()?,
-        )
+        arm_table(&self.client, catalog, &calls::Arm { name, at }, Some(at), &mut Charge::default())
     }
 
     /// Builds a lightweight versioned fixed-relation provider for `blocks`/`events`/`extrinsics`
@@ -708,7 +599,7 @@ impl Statement {
         name: &str,
         block: u32,
     ) -> Result<Arc<dyn TableProvider>> {
-        let mut charge = self.declaration_charge()?;
+        let mut charge = Charge::default();
         let (kind, schema) = match name {
             "blocks" => (ScanKind::Blocks { upper: Some(block) }, block::fields()),
             "events" => {
@@ -731,14 +622,6 @@ impl Statement {
         };
         Ok(Arc::new(CatalogScan::new(kind, schema)))
     }
-
-    pub(crate) fn retain_field(&self, owner: FieldOwner) {
-        self.fields.lock().push(owner);
-    }
-
-    pub(crate) fn field_owners(&self) -> Vec<FieldOwner> {
-        self.fields.lock().clone()
-    }
 }
 
 /// Pushes filters and projections into joins and scans and resolves catalog declarations.
@@ -747,12 +630,10 @@ pub(crate) fn materialize(
     statement: &Statement,
     plan: LogicalPlan,
 ) -> Result<LogicalPlan> {
-    let pushed = push_filters_and_projections(state, plan, session::STATEMENT)?;
+    let pushed = push_filters_and_projections(state, plan)?;
     let mut collected = Vec::new();
-    collect_scans(state, statement, &pushed, None, &[], &mut collected, session::STATEMENT)?;
-    let mut cursor = collected.into_iter();
-    let materialized = replace_scans(statement, pushed, &mut cursor, session::STATEMENT)?;
-    Ok(materialized)
+    collect_scans(state, statement, &pushed, None, &[], &mut collected)?;
+    replace_scans(statement, pushed, collected.into_iter())
 }
 
 /// Keep a contradiction and its block bounds until the scans have recorded their inputs.
@@ -807,33 +688,32 @@ impl OptimizerRule for PushDownScanFilters {
     }
 }
 
-fn push_filters_and_projections(
-    state: &SessionState,
-    plan: LogicalPlan,
-    depth: Depth,
-) -> Result<LogicalPlan> {
-    let Some(below) = depth.descend() else {
-        return Err(DataFusionError::Plan(String::from("EXPLAIN plan is nested too deeply")));
-    };
+fn push_filters_and_projections(state: &SessionState, plan: LogicalPlan) -> Result<LogicalPlan> {
     let optimizer = Optimizer::with_rules(vec![
         Arc::new(DecorrelatePredicateSubquery::new()),
         Arc::new(ScalarSubqueryToJoin::new()),
         Arc::new(PushDownScanFilters),
         Arc::new(OptimizeProjections::new()),
     ]);
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only EXPLAIN unwraps before running filter and projection pushdown"
-    )]
-    match plan {
-        LogicalPlan::Explain(mut explain) => {
-            let inner = Arc::unwrap_or_clone(explain.plan);
-            let pushed = push_filters_and_projections(state, inner, below)?;
-            explain.plan = Arc::new(pushed);
-            Ok(LogicalPlan::Explain(explain))
-        }
-        other => optimizer.optimize(other, state, |_, _| {}),
+    let placeholder =
+        Arc::new(LogicalPlan::EmptyRelation(datafusion::logical_expr::EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::empty()),
+        }));
+    let mut explains = Vec::new();
+    let mut current = plan;
+    // Bound: unwraps one outer EXPLAIN node per iteration until reaching the inner plan.
+    while let LogicalPlan::Explain(mut explain) = current {
+        let inner = core::mem::replace(&mut explain.plan, Arc::clone(&placeholder));
+        current = Arc::unwrap_or_clone(inner);
+        explains.push(explain);
     }
+    current = optimizer.optimize(current, state, |_, _| {})?;
+    for mut explain in explains.into_iter().rev() {
+        explain.plan = Arc::new(current);
+        current = LogicalPlan::Explain(explain);
+    }
+    Ok(current)
 }
 
 #[derive(Debug, Clone)]
@@ -1101,11 +981,7 @@ fn collect_scans(
     parent_uses: Option<&ColumnUses>,
     parent_filters: &[Expr],
     collected: &mut Vec<PlannedScan>,
-    depth: Depth,
 ) -> Result<()> {
-    let Some(below) = depth.descend() else {
-        return Err(DataFusionError::Plan(String::from("query plan is nested too deeply")));
-    };
     if let LogicalPlan::TableScan(scan) = plan {
         if let Ok(provider) = datasource::source_as_provider(&scan.source)
             && let Some(catalog_scan) = provider.downcast_ref::<CatalogScan>()
@@ -1118,10 +994,10 @@ fn collect_scans(
         return Ok(());
     }
     let _ = plan.apply_subqueries(|sub| {
-        collect_scans(state, statement, sub, None, &[], collected, below)?;
+        collect_scans(state, statement, sub, None, &[], collected)?;
         Ok(TreeNodeRecursion::Continue)
     })?;
-    collect_child_scans(state, statement, plan, parent_uses, parent_filters, collected, below)
+    collect_child_scans(state, statement, plan, parent_uses, parent_filters, collected)
 }
 
 fn collect_child_scans(
@@ -1131,7 +1007,6 @@ fn collect_child_scans(
     parent_uses: Option<&ColumnUses>,
     parent_filters: &[Expr],
     collected: &mut Vec<PlannedScan>,
-    below: Depth,
 ) -> Result<()> {
     #[expect(
         clippy::wildcard_enum_match_arm,
@@ -1139,62 +1014,32 @@ fn collect_child_scans(
     )]
     match plan {
         LogicalPlan::Explain(explain) => {
-            collect_scans(state, statement, &explain.plan, None, &[], collected, below)
+            collect_scans(state, statement, &explain.plan, None, &[], collected)
         }
         LogicalPlan::Projection(projection) => {
             let child_uses = propagate_projection(projection, parent_uses);
-            collect_scans(
-                state,
-                statement,
-                &projection.input,
-                Some(&child_uses),
-                &[],
-                collected,
-                below,
-            )
+            collect_scans(state, statement, &projection.input, Some(&child_uses), &[], collected)
         }
-        LogicalPlan::SubqueryAlias(alias) => collect_scans(
-            state,
-            statement,
-            &alias.input,
-            parent_uses,
-            parent_filters,
-            collected,
-            below,
-        ),
+        LogicalPlan::SubqueryAlias(alias) => {
+            collect_scans(state, statement, &alias.input, parent_uses, parent_filters, collected)
+        }
         LogicalPlan::Filter(filter) => {
             let merged = uses_with_exprs(parent_uses, core::slice::from_ref(&filter.predicate));
             let mut filters = Vec::from(parent_filters);
             filters.push(filter.predicate.clone());
-            collect_scans(
-                state,
-                statement,
-                &filter.input,
-                merged.as_ref(),
-                &filters,
-                collected,
-                below,
-            )
+            collect_scans(state, statement, &filter.input, merged.as_ref(), &filters, collected)
         }
         LogicalPlan::Sort(sort) => {
             let exprs: Vec<&Expr> = sort.expr.iter().map(|item| &item.expr).collect();
             let merged = uses_with_expr_refs(parent_uses, &exprs);
-            collect_scans(
-                state,
-                statement,
-                &sort.input,
-                merged.as_ref(),
-                parent_filters,
-                collected,
-                below,
-            )
+            collect_scans(state, statement, &sort.input, merged.as_ref(), parent_filters, collected)
         }
         LogicalPlan::Limit(limit) => {
-            collect_scans(state, statement, &limit.input, parent_uses, &[], collected, below)
+            collect_scans(state, statement, &limit.input, parent_uses, &[], collected)
         }
         other => {
             for child in other.inputs() {
-                collect_scans(state, statement, child, None, &[], collected, below)?;
+                collect_scans(state, statement, child, None, &[], collected)?;
             }
             Ok(())
         }
@@ -1217,42 +1062,47 @@ fn uses_with_expr_refs(parent: Option<&ColumnUses>, exprs: &[&Expr]) -> Option<C
     Some(merged)
 }
 
+struct ScanReplacer<'state> {
+    statement: &'state Statement,
+    cursor: std::vec::IntoIter<PlannedScan>,
+    depths: Vec<usize>,
+}
+
+impl datafusion::common::tree_node::TreeNodeRewriter for ScanReplacer<'_> {
+    type Node = LogicalPlan;
+
+    fn f_down(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::TableScan(scan) = &node
+            && datasource::source_as_provider(&scan.source)
+                .ok()
+                .is_some_and(|provider| provider.downcast_ref::<CatalogScan>().is_some())
+        {
+            let prepared = self.cursor.next().expect("every catalog scan was collected in pass 1");
+            let built = build_scan_plan(self.statement, scan, prepared)?;
+            self.depths.push(self.cursor.len());
+            return Ok(Transformed::new(built, true, TreeNodeRecursion::Jump));
+        }
+        self.depths.push(self.cursor.len());
+        Ok(Transformed::no(node))
+    }
+
+    fn f_up(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let before = self.depths.pop().expect("every visited node pushed its cursor length");
+        if matches!(node, LogicalPlan::Explain(_)) || self.cursor.len() == before {
+            Ok(Transformed::no(node))
+        } else {
+            Ok(Transformed::yes(node.recompute_schema()?))
+        }
+    }
+}
+
 fn replace_scans(
     statement: &Statement,
     plan: LogicalPlan,
-    cursor: &mut std::vec::IntoIter<PlannedScan>,
-    depth: Depth,
+    cursor: std::vec::IntoIter<PlannedScan>,
 ) -> Result<LogicalPlan> {
-    let Some(below) = depth.descend() else {
-        return Err(DataFusionError::Plan(String::from("query plan is nested too deeply")));
-    };
-    if let LogicalPlan::Explain(mut explain) = plan {
-        let inner = Arc::unwrap_or_clone(explain.plan);
-        let replaced = replace_scans(statement, inner, cursor, below)?;
-        explain.plan = Arc::new(replaced);
-        return Ok(LogicalPlan::Explain(explain));
-    }
-    if let LogicalPlan::TableScan(scan) = &plan
-        && datasource::source_as_provider(&scan.source)
-            .ok()
-            .is_some_and(|provider| provider.downcast_ref::<CatalogScan>().is_some())
-    {
-        let prepared = cursor.next().expect("every catalog scan was collected in pass 1");
-        return build_scan_plan(statement, scan, prepared);
-    }
-    let with_subqueries = plan
-        .map_subqueries(|sub| {
-            let before = cursor.len();
-            let replaced = replace_scans(statement, sub, cursor, below)?;
-            Ok(Transformed::new(replaced, cursor.len() != before, TreeNodeRecursion::Continue))
-        })?
-        .data;
-    let transformed = with_subqueries.map_children(|child| {
-        let before = cursor.len();
-        let replaced = replace_scans(statement, child, cursor, below)?;
-        Ok(Transformed::new(replaced, cursor.len() != before, TreeNodeRecursion::Continue))
-    })?;
-    if transformed.transformed { transformed.data.recompute_schema() } else { Ok(transformed.data) }
+    let mut replacer = ScanReplacer { statement, cursor, depths: Vec::new() };
+    Ok(plan.rewrite_with_subqueries(&mut replacer)?.data)
 }
 
 fn scan_uses_column(scan: &TableScan, name: &str) -> bool {
@@ -1338,21 +1188,16 @@ fn plan_scan(
         TimeProjection::Omitted
     };
     let filters = ScanFilters { filters: &combined, times: times.as_ref(), projected_time };
-    if let ScanKind::Point { source: Some(point), constraints: _ } = &catalog_scan.kind
-        && point.block.is_none()
-    {
-        point.aligned.reserve(statement)?;
-    }
     if statement.declarations_only
         && !(matches!(catalog_scan.kind, ScanKind::Extrinsics { upper: _ })
             && envelope(&projection).is_some())
     {
         if let ScanKind::Changes { upper } = &catalog_scan.kind {
             let at = upper.unwrap_or(last);
-            let mut charge = statement.declaration_charge()?;
+            let mut charge = Charge::default();
             let (chain, _) =
                 statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
-            let fields = storage::chain_shape(Some(statement), name, at, &chain)?.fields();
+            let fields = storage::chain_shape(name, at, &chain)?.fields();
             return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
         }
         return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
@@ -1394,7 +1239,7 @@ fn plan_events_scan(
     );
     let blocks = select_blocks(statement, blocks, filters.times)?;
     if !blocks.is_empty() {
-        availability::requested(&blocks, &statement.tables.head)
+        availability::through(&blocks, statement.client.open().head.number)
             .map_err(error::external("events"))?;
     }
     let arm = Catalog::arm(name).map(|_| Box::new(calls::Arm { name: name.clone(), at: cap }));
@@ -1406,12 +1251,8 @@ fn plan_events_scan(
         });
     }
     if blocks.is_empty() {
-        let fields = events::fields(
-            &statement.client,
-            cap,
-            arm.as_deref(),
-            &mut statement.declaration_charge()?,
-        )?;
+        let fields =
+            events::fields(&statement.client, cap, arm.as_deref(), &mut Charge::default())?;
         return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
     }
     Ok(PlannedScan::Events { blocks, arm, fields: events::RecordFields::Aligned })
@@ -1486,8 +1327,7 @@ fn plan_extrinsics_scan(
         return Ok(PlannedScan::Empty { schema });
     }
     if !statement.declarations_only {
-        availability::requested(&blocks, &statement.tables.head)
-            .map_err(error::external("extrinsics"))?;
+        availability::through(&blocks, last).map_err(error::external("extrinsics"))?;
     }
     let address = relation::address_equality(filters.filters);
     if address.is_some()
@@ -1533,7 +1373,7 @@ fn plan_extrinsics_scan(
             || !filters
                 .filters
                 .iter()
-                .any(|filter| relation::hash_equality(filter, "hash", session::STATEMENT).is_some())
+                .any(|filter| relation::hash_equality(filter, "hash").is_some())
     });
     if statement.declarations_only {
         return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
@@ -1551,10 +1391,10 @@ fn plan_point_scan(
     let Point { block, own, aligned } = match source {
         Some(point) => point.clone(),
         None => {
-            let mut charge = statement.declaration_charge()?;
+            let mut charge = Charge::default();
             let (chain, own) =
                 statement.storage_declarations(name, last)?.point(name, last, &mut charge)?;
-            let aligned = storage::point_shape(Some(statement), name, &chain, last)?;
+            let aligned = storage::point_shape(name, &chain, last)?;
             Point { block: None, own, aligned }
         }
     };
@@ -1589,7 +1429,7 @@ fn plan_changes_scan(
     let (last, blocks) =
         history_bounds(filters.filters, 0, statement.client.open().head.number, upper);
     let declared = statement.storage_declarations(name, last)?;
-    let mut charge = statement.declaration_charge()?;
+    let mut charge = Charge::default();
     let (chain, _) = declared.point(name, last, &mut charge)?;
     let blocks = select_blocks(statement, blocks, filters.times)?;
     let kept: Vec<_> = statement
@@ -1741,13 +1581,9 @@ fn build_blocks(
 
 fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewTable> {
     if changes.blocks.is_empty() {
-        let fields = storage::chain_shape(
-            Some(statement),
-            &changes.name,
-            *changes.from_range.end(),
-            &changes.chain,
-        )?
-        .fields();
+        let fields =
+            storage::chain_shape(&changes.name, *changes.from_range.end(), &changes.chain)?
+                .fields();
         return Ok(ViewTable::new(table::empty(fields)?, None));
     }
     let aligned = storage::align(
@@ -1797,7 +1633,7 @@ fn signer_postings(
     let Ok(bytes) = format.decode(text) else { return Ok(Vec::new()) };
     let literal = ScalarValue::FixedSizeBinary(32, Some(Vec::from(bytes.as_slice())));
     let path = shukuzo_core::schema::declaration::account_path();
-    let mut charge = statement.declaration_charge()?;
+    let mut charge = Charge::default();
     let sources =
         storage::Rows::changes(&statement.client, Kind::Sources, "", "", blocks, &mut charge)?;
     let indices = storage::Rows::changes(
@@ -1854,12 +1690,6 @@ fn code_entries() -> BTreeSet<Entry> {
     BTreeSet::from([Entry::Main(Entry::of(well_known_keys::CODE).into_owned())])
 }
 
-impl fmt::Debug for Tables {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Tables").field("head", &self.head.hash()).finish_non_exhaustive()
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use core::assert_matches;
@@ -1891,19 +1721,10 @@ pub(crate) mod tests {
 
     impl Statement {
         /// A statement pinned directly for unit tests.
-        pub(crate) fn capture(
-            tables: &Arc<Tables>,
-            pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-        ) -> Self {
-            let view = tables.store.read_view();
-            let client = boundary::tests::connect(view, &tables.head)
-                .expect("pinned test statement opens a loopback boundary client");
+        pub(crate) fn capture(client: Arc<Client>) -> Self {
             Self {
-                tables: Arc::clone(tables),
-                pool: Arc::clone(pool),
                 parameters: ParamValues::List(Vec::new()),
                 inputs: parking_lot::Mutex::new(Vec::new()),
-                fields: FieldOwners::default(),
                 client,
                 declarations_only: false,
             }

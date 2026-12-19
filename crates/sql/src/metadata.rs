@@ -16,14 +16,12 @@ use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use scale_info::TypeDefPrimitive;
-use shukuzo_core::decode;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{FieldMode, Shape};
 use shukuzo_core::schema::declaration::{Fields, Tree};
-use shukuzo_kernel::limits::Depth;
 use shukuzo_store::code;
 use shukuzo_store::code::declared::{Definition, Kind, Method, References, ValueUse};
 
@@ -31,7 +29,7 @@ use crate::boundary::{Client, Handle, LayoutRequest};
 use crate::errors::Errors;
 use crate::relation::{self, Exact, Fixed, UpperBound};
 use crate::session::execution::reader::Reader;
-use crate::{error, export, preparation, session, storage, table};
+use crate::{error, export, preparation, storage, table};
 
 const KINDS: [(Kind, &str); 7] = [
     (Kind::Storage, "entry"),
@@ -66,15 +64,10 @@ pub(crate) struct Metadata {
 }
 
 fn kind_span(filter: &Expr) -> Option<(relation::Span<&str>, Exact)> {
-    relation::span(
-        filter,
-        "kind",
-        |expr| {
-            let Expr::Literal(value, _) = expr else { return None };
-            value.try_as_str()?
-        },
-        session::STATEMENT,
-    )
+    relation::span(filter, "kind", |expr| {
+        let Expr::Literal(value, _) = expr else { return None };
+        value.try_as_str()?
+    })
 }
 
 #[tonic::async_trait]
@@ -95,10 +88,9 @@ impl TableProvider for Metadata {
         for filter in filters {
             let exact = match kind_span(filter) {
                 Some((_, exact)) => Some(exact),
-                None => match relation::block_span(filter, "first_block", session::STATEMENT) {
+                None => match relation::block_span(filter, "first_block") {
                     Some((_, exact)) => Some(exact),
-                    None => relation::block_span(filter, "last_block", session::STATEMENT)
-                        .map(|(_, exact)| exact),
+                    None => relation::block_span(filter, "last_block").map(|(_, exact)| exact),
                 },
             };
             pushdown.push(match exact {
@@ -164,8 +156,8 @@ impl PartitionStream for Scan {
 
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let mut scan = self.clone();
-        table::stream("metadata", Arc::clone(&self.schema), ctx, move |pending| {
-            let mut workspace = table::charge(Arc::new(pending.new_empty()))?;
+        table::stream(Arc::clone(&self.schema), ctx, move || {
+            let mut workspace = Charge::default();
             let mut available = Vec::new();
             let head = scan.client.open().head.number;
             let runs = scan.client.runtime_runs(0..=head).map_err(error::remote("metadata"))?;
@@ -246,7 +238,6 @@ impl Scan {
                 break;
             }
             let mut charge = workspace.split(0);
-            table::retain(&page, &mut charge)?;
             let mut pending = Vec::new();
             let windows =
                 page.0.iter().flat_map(|run| available.iter().map(move |window| (run, window)));
@@ -263,7 +254,7 @@ impl Scan {
                 let row = Row { label, pallet: &run.pallet, name: &run.member, blocks };
                 let definition = match &run.value {
                     Ok(definition) => definition,
-                    Err(reason) => return Err(row.unread(self, kind, reason, &mut charge)?),
+                    Err(reason) => return Err(row.unread(self, kind, reason)?),
                 };
                 let split = values && states.start() != states.end();
                 if !detail {
@@ -304,8 +295,6 @@ impl Scan {
             } else {
                 self.client.layouts(id, requests).map_err(error::remote("metadata"))?
             };
-            let mut held = charge.split(0);
-            table::retain(&replies, &mut held)?;
             let mut layouts = replies.into_iter();
             for row in &mut rows {
                 let Some(step) = row.step.take() else { continue };
@@ -376,7 +365,7 @@ impl<'declaration> Description<'declaration> {
                 docs: &entry.root.docs,
                 indices: None,
                 arguments: Some(Arguments::Keys(&entry.root.keys)),
-                result: Some(Word { tree: &entry.root.value, depth: decode::ARROW }),
+                result: Some(Word { tree: &entry.root.value }),
                 value: entry.root.default_value().map(|bytes| Encoded {
                     tree: &entry.root.value,
                     definitions: &entry.definitions,
@@ -386,10 +375,7 @@ impl<'declaration> Description<'declaration> {
             Definition::Call(arm) | Definition::Event(arm) | Definition::Error(arm) => Self {
                 docs: &arm.root.docs,
                 indices: Some(arm.root.indices),
-                arguments: Some(Arguments::Members {
-                    fields: &arm.root.fields,
-                    depth: decode::ARROW,
-                }),
+                arguments: Some(Arguments::Members { fields: &arm.root.fields }),
                 result: None,
                 value: None,
             },
@@ -397,7 +383,7 @@ impl<'declaration> Description<'declaration> {
                 docs: &item.root.docs,
                 indices: None,
                 arguments: None,
-                result: Some(Word { tree: &item.root.ty, depth: decode::ARROW }),
+                result: Some(Word { tree: &item.root.ty }),
                 value: Some(Encoded {
                     tree: &item.root.ty,
                     definitions: &item.definitions,
@@ -420,7 +406,7 @@ impl<'declaration> Description<'declaration> {
             docs: &method.docs,
             indices: None,
             arguments: Some(Arguments::Parameters(&method.inputs)),
-            result: Some(Word { tree: &method.output, depth: decode::ARROW }),
+            result: Some(Word { tree: &method.output }),
             value: None,
         }
     }
@@ -518,7 +504,6 @@ impl Row<'_> {
         scan: &Scan,
         kind: Kind,
         reason: &code::declared::Unread,
-        charge: &mut Charge,
     ) -> Result<DataFusionError> {
         let failed = if storage::Rows::post_state(kind) {
             error::declared::failed_post_state
@@ -532,7 +517,6 @@ impl Row<'_> {
             &format_args!("{} {}{dot}{}", scan.name, self.pallet, self.name),
             self.label,
             Some(reason),
-            charge,
         )
     }
 
@@ -620,7 +604,7 @@ impl Row<'_> {
 enum Arguments<'declaration> {
     Keys(&'declaration [Tree]),
     Parameters(&'declaration [(String, Tree)]),
-    Members { fields: &'declaration Fields, depth: Depth },
+    Members { fields: &'declaration Fields },
 }
 
 fn argument(
@@ -640,39 +624,21 @@ impl fmt::Display for Arguments<'_> {
         match self {
             Self::Keys(keys) => {
                 for (index, key) in keys.iter().enumerate() {
-                    argument(
-                        index,
-                        format_args!("key_{index}"),
-                        &Word { tree: key, depth: decode::ARROW },
-                        f,
-                    )?;
+                    argument(index, format_args!("key_{index}"), &Word { tree: key }, f)?;
                 }
             }
             Self::Parameters(inputs) => {
                 for (index, (name, ty)) in inputs.iter().enumerate() {
-                    argument(
-                        index,
-                        format_args!("{name}"),
-                        &Word { tree: ty, depth: decode::ARROW },
-                        f,
-                    )?;
+                    argument(index, format_args!("{name}"), &Word { tree: ty }, f)?;
                 }
             }
-            Self::Members { fields, depth } => {
+            Self::Members { fields } => {
                 for (index, (name, ty)) in fields.iter().enumerate() {
                     match name {
-                        Some(name) => argument(
-                            index,
-                            format_args!("{name}"),
-                            &Word { tree: ty, depth: *depth },
-                            f,
-                        )?,
-                        None => argument(
-                            index,
-                            format_args!("_{index}"),
-                            &Word { tree: ty, depth: *depth },
-                            f,
-                        )?,
+                        Some(name) => {
+                            argument(index, format_args!("{name}"), &Word { tree: ty }, f)?
+                        }
+                        None => argument(index, format_args!("_{index}"), &Word { tree: ty }, f)?,
                     }
                 }
             }
@@ -684,15 +650,12 @@ impl fmt::Display for Arguments<'_> {
 /// The SQL spelling of a declared argument or result, including account leaves.
 struct Word<'declaration> {
     tree: &'declaration Tree,
-    depth: Depth,
 }
 
 impl fmt::Display for Word<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The compiler names a record or enum at the same depth as its body.
         let tree =
             if let Tree::Named { inner, path: _ } = self.tree { inner.as_ref() } else { self.tree };
-        let child = self.depth.descend().expect("the declaration fits its column depth");
         match tree {
             Tree::Primitive(primitive) => f.write_str(match primitive {
                 TypeDefPrimitive::Bool => "boolean",
@@ -714,20 +677,18 @@ impl fmt::Display for Word<'_> {
             Tree::Bytes(Some(length)) => write!(f, "bytes({length})"),
             Tree::Bits(_) => f.write_str("list of boolean"),
             Tree::List { element, length: None } => {
-                write!(f, "list of {}", Self { tree: element, depth: child })
+                write!(f, "list of {}", Self { tree: element })
             }
             Tree::List { element, length: Some(length) } => {
-                write!(f, "list({length}) of {}", Self { tree: element, depth: child })
+                write!(f, "list({length}) of {}", Self { tree: element })
             }
             Tree::Named { path: _, inner: _ } => unreachable!("a name wraps a record or enum"),
-            Tree::Wrapper { inner, path: _ } | Tree::Compact(inner) => {
-                Self { tree: inner, depth: child }.fmt(f)
-            }
+            Tree::Wrapper { inner, path: _ } | Tree::Compact(inner) => Self { tree: inner }.fmt(f),
             Tree::Record(fields) if fields.is_empty() => f.write_str("boolean"),
             Tree::Record(fields) => {
-                write!(f, "struct({})", Arguments::Members { fields, depth: child })
+                write!(f, "struct({})", Arguments::Members { fields })
             }
-            Tree::Option(inner) => write!(f, "option({})", Self { tree: inner, depth: child }),
+            Tree::Option(inner) => write!(f, "option({})", Self { tree: inner }),
             Tree::Enum(arms) => {
                 f.write_str("enum(")?;
                 for (index, arm) in arms.iter().enumerate() {
@@ -737,12 +698,8 @@ impl fmt::Display for Word<'_> {
                     f.write_str(&arm.name)?;
                     match arm.fields.as_slice() {
                         [] => {}
-                        [(None, single)] => write!(f, "({})", Self { tree: single, depth: child })?,
-                        [_, ..] => write!(
-                            f,
-                            "({})",
-                            Arguments::Members { fields: &arm.fields, depth: child }
-                        )?,
+                        [(None, single)] => write!(f, "({})", Self { tree: single })?,
+                        [_, ..] => write!(f, "({})", Arguments::Members { fields: &arm.fields })?,
                     }
                 }
                 f.write_str(")")

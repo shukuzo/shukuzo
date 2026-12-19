@@ -10,7 +10,6 @@ use datafusion::logical_expr::expr::BinaryExpr;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
-use shukuzo_kernel::limits::Depth;
 use sp_core::H256;
 
 use crate::{runtime, session};
@@ -106,39 +105,108 @@ fn integer_column(expr: &Expr, name: &str) -> Option<DataType> {
     clippy::wildcard_enum_match_arm,
     reason = "other expressions stay with DataFusion evaluation"
 )]
-fn integer_literal(expr: &Expr, target: &DataType, depth: Depth) -> Option<(i128, Exact)> {
-    let below = depth.descend()?;
-    match expr {
-        Expr::Literal(value, _) => match (target, value) {
-            (DataType::UInt32, ScalarValue::UInt32(Some(number))) => {
-                Some((i128::from(*number), Exact::Yes))
+fn integer_literal<'expr>(
+    mut expr: &'expr Expr,
+    mut target: &'expr DataType,
+) -> Option<(i128, Exact)> {
+    let mut unwrapped = false;
+    let mut negate = false;
+    // Bound: each step peels one outer `Negative` or integer `Cast` wrapper.
+    loop {
+        match expr {
+            Expr::Negative(inner) => {
+                unwrapped = true;
+                negate = !negate;
+                expr = inner;
             }
-            (DataType::UInt64, ScalarValue::UInt64(Some(number))) => {
-                Some((i128::from(*number), Exact::Yes))
+            Expr::Cast(cast) if cast.field.data_type().is_integer() => {
+                unwrapped = true;
+                target = cast.field.data_type();
+                expr = &cast.expr;
             }
-            (DataType::Int64, ScalarValue::Int64(Some(number))) => {
-                Some((i128::from(*number), Exact::Yes))
+            Expr::Literal(value, _) => {
+                let (number, exact) = match (target, value) {
+                    (DataType::UInt32, ScalarValue::UInt32(Some(number))) => {
+                        (i128::from(*number), Exact::Yes)
+                    }
+                    (DataType::UInt64, ScalarValue::UInt64(Some(number))) => {
+                        (i128::from(*number), Exact::Yes)
+                    }
+                    (DataType::Int64, ScalarValue::Int64(Some(number))) => {
+                        (i128::from(*number), Exact::Yes)
+                    }
+                    (_, ScalarValue::Int8(Some(number))) => (i128::from(*number), Exact::Hull),
+                    (_, ScalarValue::Int16(Some(number))) => (i128::from(*number), Exact::Hull),
+                    (_, ScalarValue::Int32(Some(number))) => (i128::from(*number), Exact::Hull),
+                    (_, ScalarValue::Int64(Some(number))) => (i128::from(*number), Exact::Hull),
+                    (_, ScalarValue::UInt8(Some(number))) => (i128::from(*number), Exact::Hull),
+                    (_, ScalarValue::UInt16(Some(number))) => (i128::from(*number), Exact::Hull),
+                    (_, ScalarValue::UInt32(Some(number))) => (i128::from(*number), Exact::Hull),
+                    (_, ScalarValue::UInt64(Some(number))) => (i128::from(*number), Exact::Hull),
+                    _ => return None,
+                };
+                let signed = if negate { number.checked_neg()? } else { number };
+                let precision = if unwrapped { Exact::Hull } else { exact };
+                return Some((signed, precision));
             }
-            (_, ScalarValue::Int8(Some(number))) => Some((i128::from(*number), Exact::Hull)),
-            (_, ScalarValue::Int16(Some(number))) => Some((i128::from(*number), Exact::Hull)),
-            (_, ScalarValue::Int32(Some(number))) => Some((i128::from(*number), Exact::Hull)),
-            (_, ScalarValue::Int64(Some(number))) => Some((i128::from(*number), Exact::Hull)),
-            (_, ScalarValue::UInt8(Some(number))) => Some((i128::from(*number), Exact::Hull)),
-            (_, ScalarValue::UInt16(Some(number))) => Some((i128::from(*number), Exact::Hull)),
-            (_, ScalarValue::UInt32(Some(number))) => Some((i128::from(*number), Exact::Hull)),
-            (_, ScalarValue::UInt64(Some(number))) => Some((i128::from(*number), Exact::Hull)),
-            _ => None,
-        },
-        Expr::Negative(inner) => {
-            let (value, _) = integer_literal(inner, target, below)?;
-            Some((value.checked_neg()?, Exact::Hull))
+            _ => return None,
         }
-        Expr::Cast(cast) if cast.field.data_type().is_integer() => {
-            let (value, _) = integer_literal(&cast.expr, cast.field.data_type(), below)?;
-            Some((value, Exact::Hull))
-        }
-        _ => None,
     }
+}
+
+enum SpanStep<'expr> {
+    Visit(&'expr Expr),
+    And,
+    Or,
+}
+
+fn combine_span_and<T: Ord + Clone>(values: &mut Vec<Option<(Span<T>, Exact)>>) {
+    let right = values.pop().expect("right operand pushed before And");
+    let left = values.pop().expect("left operand pushed before And");
+    let combined = match (left, right) {
+        (Some((left, left_exact)), Some((right, right_exact))) => {
+            Some((left.intersect(right), left_exact.max(right_exact)))
+        }
+        (Some((side, _)), None) | (None, Some((side, _))) => Some((side, Exact::Hull)),
+        (None, None) => None,
+    };
+    values.push(combined);
+}
+
+fn combine_span_or<T: Ord + Clone>(values: &mut Vec<Option<(Span<T>, Exact)>>) {
+    let right = values.pop().expect("right operand pushed before Or");
+    let left = values.pop().expect("left operand pushed before Or");
+    let combined = match (left, right) {
+        (Some((left, _)), Some((right, _))) => Some((left.hull(right), Exact::Hull)),
+        _ => None,
+    };
+    values.push(combined);
+}
+
+fn block_between(
+    expr: &datafusion::logical_expr::Between,
+    name: &str,
+) -> Option<(Span<i128>, Exact)> {
+    let target = integer_column(&expr.expr, name)?;
+    let (low, low_exact) = integer_literal(&expr.low, &target)?;
+    let (high, high_exact) = integer_literal(&expr.high, &target)?;
+    Some((
+        Span { low: Bound::Included(low), high: Bound::Included(high) },
+        low_exact.max(high_exact),
+    ))
+}
+
+fn block_in_list(
+    expr: &datafusion::logical_expr::expr::InList,
+    name: &str,
+) -> Option<(Span<i128>, Exact)> {
+    let target = integer_column(&expr.expr, name)?;
+    let (first, rest) = expr.list.split_first()?;
+    let mut covered = Span::point(integer_literal(first, &target)?.0);
+    for item in rest {
+        covered = covered.hull(Span::point(integer_literal(item, &target)?.0));
+    }
+    Some((covered, Exact::Hull))
 }
 
 /// The span of an integer block column `name` admitted by `filter`, handling bare `UInt32` and
@@ -147,63 +215,56 @@ fn integer_literal(expr: &Expr, target: &DataType, depth: Depth) -> Option<(i128
     clippy::wildcard_enum_match_arm,
     reason = "other expressions stay with DataFusion evaluation"
 )]
-pub(crate) fn block_span(filter: &Expr, name: &str, depth: Depth) -> Option<(Span<i128>, Exact)> {
-    let below = depth.descend()?;
-    match filter {
-        Expr::BinaryExpr(expr) if expr.op == Operator::And => {
-            let left = block_span(&expr.left, name, below);
-            let right = block_span(&expr.right, name, below);
-            match (left, right) {
-                (Some((left, left_exact)), Some((right, right_exact))) => {
-                    Some((left.intersect(right), left_exact.max(right_exact)))
+pub(crate) fn block_span(filter: &Expr, name: &str) -> Option<(Span<i128>, Exact)> {
+    let mut stack = vec![SpanStep::Visit(filter)];
+    let mut values: Vec<Option<(Span<i128>, Exact)>> = Vec::new();
+    // Bound: each pop evaluates one expression node or combines two child spans.
+    while let Some(step) = stack.pop() {
+        match step {
+            SpanStep::Visit(current) => match current {
+                Expr::BinaryExpr(expr) if expr.op == Operator::And => {
+                    stack.push(SpanStep::And);
+                    stack.push(SpanStep::Visit(&expr.right));
+                    stack.push(SpanStep::Visit(&expr.left));
                 }
-                (Some((side, _)), None) | (None, Some((side, _))) => Some((side, Exact::Hull)),
-                (None, None) => None,
-            }
+                Expr::BinaryExpr(expr) if expr.op == Operator::Or => {
+                    stack.push(SpanStep::Or);
+                    stack.push(SpanStep::Visit(&expr.right));
+                    stack.push(SpanStep::Visit(&expr.left));
+                }
+                Expr::BinaryExpr(expr) => values.push(block_comparison(expr, name)),
+                Expr::Between(expr) if !expr.negated => values.push(block_between(expr, name)),
+                Expr::InList(expr) if !expr.negated => values.push(block_in_list(expr, name)),
+                _ => values.push(None),
+            },
+            SpanStep::And => combine_span_and(&mut values),
+            SpanStep::Or => combine_span_or(&mut values),
         }
-        Expr::BinaryExpr(expr) if expr.op == Operator::Or => {
-            let (left, _) = block_span(&expr.left, name, below)?;
-            let (right, _) = block_span(&expr.right, name, below)?;
-            Some((left.hull(right), Exact::Hull))
-        }
-        Expr::BinaryExpr(expr) => {
-            let (op, target, other) = if let Some(target) = integer_column(&expr.left, name) {
-                (expr.op, target, &expr.right)
-            } else {
-                let target = integer_column(&expr.right, name)?;
-                (expr.op.swap()?, target, &expr.left)
-            };
-            let (value, exact) = integer_literal(other, &target, below)?;
-            let (low, high) = match op {
-                Operator::Eq => (Bound::Included(value), Bound::Included(value)),
-                Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
-                Operator::LtEq => (Bound::Unbounded, Bound::Included(value)),
-                Operator::Gt => (Bound::Excluded(value), Bound::Unbounded),
-                Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
-                _ => return None,
-            };
-            Some((Span { low, high }, exact))
-        }
-        Expr::Between(expr) if !expr.negated => {
-            let target = integer_column(&expr.expr, name)?;
-            let (low, low_exact) = integer_literal(&expr.low, &target, below)?;
-            let (high, high_exact) = integer_literal(&expr.high, &target, below)?;
-            Some((
-                Span { low: Bound::Included(low), high: Bound::Included(high) },
-                low_exact.max(high_exact),
-            ))
-        }
-        Expr::InList(expr) if !expr.negated => {
-            let target = integer_column(&expr.expr, name)?;
-            let (first, rest) = expr.list.split_first()?;
-            let mut covered = Span::point(integer_literal(first, &target, below)?.0);
-            for item in rest {
-                covered = covered.hull(Span::point(integer_literal(item, &target, below)?.0));
-            }
-            Some((covered, Exact::Hull))
-        }
-        _ => None,
     }
+    values.pop().expect("root filter produces one span result")
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "other comparison operators stay with DataFusion evaluation"
+)]
+fn block_comparison(expr: &BinaryExpr, name: &str) -> Option<(Span<i128>, Exact)> {
+    let (op, target, other) = if let Some(target) = integer_column(&expr.left, name) {
+        (expr.op, target, &expr.right)
+    } else {
+        let target = integer_column(&expr.right, name)?;
+        (expr.op.swap()?, target, &expr.left)
+    };
+    let (value, exact) = integer_literal(other, &target)?;
+    let (low, high) = match op {
+        Operator::Eq => (Bound::Included(value), Bound::Included(value)),
+        Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
+        Operator::LtEq => (Bound::Unbounded, Bound::Included(value)),
+        Operator::Gt => (Bound::Excluded(value), Bound::Unbounded),
+        Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
+        _ => return None,
+    };
+    Some((Span { low, high }, exact))
 }
 
 /// Clamps an `i128` block span into `blocks`, returning an empty range when disjoint.
@@ -248,7 +309,7 @@ pub(crate) fn block_bounds(
         if matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(false)), _)) {
             return RangeInclusive::new(1, 0);
         }
-        if let Some((span, _)) = block_span(filter, column, session::STATEMENT) {
+        if let Some((span, _)) = block_span(filter, column) {
             combined = Some(match combined {
                 Some(current) => current.intersect(span),
                 None => span,
@@ -285,38 +346,73 @@ const HASH_BYTES: usize = 32;
     clippy::wildcard_enum_match_arm,
     reason = "other scalar variants stay with DataFusion evaluation"
 )]
-pub(crate) fn hash_equality(filter: &Expr, name: &str, depth: Depth) -> Option<(H256, Exact)> {
-    let below = depth.descend()?;
-    let Expr::BinaryExpr(expr) = filter else { return None };
-    if expr.op == Operator::And {
-        return match (
-            hash_equality(&expr.left, name, below),
-            hash_equality(&expr.right, name, below),
-        ) {
-            (Some((hash, _)), _) | (None, Some((hash, _))) => Some((hash, Exact::Hull)),
-            (None, None) => None,
+pub(crate) fn hash_equality(filter: &Expr, name: &str) -> Option<(H256, Exact)> {
+    let mut stack = vec![(filter, Exact::Yes)];
+    // Bound: each pop inspects one conjunct node in the finite expression tree.
+    while let Some((current, exact)) = stack.pop() {
+        let Expr::BinaryExpr(expr) = current else { continue };
+        if expr.op == Operator::And {
+            stack.push((&expr.right, Exact::Hull));
+            stack.push((&expr.left, Exact::Hull));
+            continue;
+        }
+        if expr.op != Operator::Eq {
+            continue;
+        }
+        let other = if column(&expr.left, name) {
+            &expr.right
+        } else if column(&expr.right, name) {
+            &expr.left
+        } else {
+            continue;
         };
+        let Expr::Literal(value, _) = other.as_ref() else { continue };
+        let bytes: &[u8] = match value {
+            ScalarValue::FixedSizeBinary(_, Some(bytes))
+            | ScalarValue::Binary(Some(bytes))
+            | ScalarValue::BinaryView(Some(bytes))
+            | ScalarValue::LargeBinary(Some(bytes)) => bytes.as_slice(),
+            _ => continue,
+        };
+        if let Ok(fixed) = <[u8; HASH_BYTES]>::try_from(bytes) {
+            return Some((H256(fixed), exact));
+        }
     }
-    if expr.op != Operator::Eq {
-        return None;
-    }
-    let other = if column(&expr.left, name) {
-        &expr.right
-    } else if column(&expr.right, name) {
-        &expr.left
-    } else {
-        return None;
-    };
-    let Expr::Literal(value, _) = other.as_ref() else { return None };
-    let bytes: &[u8] = match value {
-        ScalarValue::FixedSizeBinary(_, Some(bytes))
-        | ScalarValue::Binary(Some(bytes))
-        | ScalarValue::BinaryView(Some(bytes))
-        | ScalarValue::LargeBinary(Some(bytes)) => bytes.as_slice(),
+    None
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "other comparison operators stay with DataFusion evaluation"
+)]
+fn span_comparison<'filter, T: Ord + Clone, F: Fn(&'filter Expr) -> Option<T> + Copy>(
+    expr: &'filter BinaryExpr,
+    name: &str,
+    literal: F,
+) -> Option<(Span<T>, Exact)> {
+    let (op, value) = comparison(expr, name)?;
+    let value = literal(value)?;
+    let (low, high) = match op {
+        Operator::Eq => (Bound::Included(value.clone()), Bound::Included(value)),
+        Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
+        Operator::LtEq => (Bound::Unbounded, Bound::Included(value)),
+        Operator::Gt => (Bound::Excluded(value), Bound::Unbounded),
+        Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
         _ => return None,
     };
-    let fixed = <[u8; HASH_BYTES]>::try_from(bytes).ok()?;
-    Some((H256(fixed), Exact::Yes))
+    Some((Span { low, high }, Exact::Yes))
+}
+
+fn span_in_list<'filter, T: Ord + Clone, F: Fn(&'filter Expr) -> Option<T> + Copy>(
+    expr: &'filter datafusion::logical_expr::expr::InList,
+    literal: F,
+) -> Option<(Span<T>, Exact)> {
+    let (first, rest) = expr.list.split_first()?;
+    let mut covered = Span::point(literal(first)?);
+    for item in rest {
+        covered = covered.hull(Span::point(literal(item)?));
+    }
+    Some((covered, Exact::Hull))
 }
 
 /// The span of `name` admitted by `filter`, with whether it is exact or a covering hull.
@@ -328,56 +424,44 @@ pub(crate) fn span<'filter, T: Ord + Clone, F: Fn(&'filter Expr) -> Option<T> + 
     filter: &'filter Expr,
     name: &str,
     literal: F,
-    depth: Depth,
 ) -> Option<(Span<T>, Exact)> {
-    let below = depth.descend()?;
-    match filter {
-        Expr::BinaryExpr(expr) if expr.op == Operator::And => {
-            let left = span(&expr.left, name, literal, below);
-            let right = span(&expr.right, name, literal, below);
-            match (left, right) {
-                (Some((left, left_exact)), Some((right, right_exact))) => {
-                    Some((left.intersect(right), left_exact.max(right_exact)))
+    let mut stack = vec![SpanStep::Visit(filter)];
+    let mut values: Vec<Option<(Span<T>, Exact)>> = Vec::new();
+    // Bound: each pop evaluates one expression node or combines two child spans.
+    while let Some(step) = stack.pop() {
+        match step {
+            SpanStep::Visit(current) => match current {
+                Expr::BinaryExpr(expr) if expr.op == Operator::And => {
+                    stack.push(SpanStep::And);
+                    stack.push(SpanStep::Visit(&expr.right));
+                    stack.push(SpanStep::Visit(&expr.left));
                 }
-                (Some((side, _)), None) | (None, Some((side, _))) => Some((side, Exact::Hull)),
-                (None, None) => None,
-            }
-        }
-        Expr::BinaryExpr(expr) if expr.op == Operator::Or => {
-            let (left, _) = span(&expr.left, name, literal, below)?;
-            let (right, _) = span(&expr.right, name, literal, below)?;
-            Some((left.hull(right), Exact::Hull))
-        }
-        Expr::BinaryExpr(expr) => {
-            let (op, value) = comparison(expr, name)?;
-            let value = literal(value)?;
-            let (low, high) = match op {
-                Operator::Eq => (Bound::Included(value.clone()), Bound::Included(value)),
-                Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
-                Operator::LtEq => (Bound::Unbounded, Bound::Included(value)),
-                Operator::Gt => (Bound::Excluded(value), Bound::Unbounded),
-                Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
-                _ => return None,
-            };
-            Some((Span { low, high }, Exact::Yes))
-        }
-        Expr::Between(expr) if !expr.negated && column(&expr.expr, name) => Some((
-            Span {
-                low: Bound::Included(literal(&expr.low)?),
-                high: Bound::Included(literal(&expr.high)?),
+                Expr::BinaryExpr(expr) if expr.op == Operator::Or => {
+                    stack.push(SpanStep::Or);
+                    stack.push(SpanStep::Visit(&expr.right));
+                    stack.push(SpanStep::Visit(&expr.left));
+                }
+                Expr::BinaryExpr(expr) => values.push(span_comparison(expr, name, literal)),
+                Expr::Between(expr) if !expr.negated && column(&expr.expr, name) => {
+                    let bounds = match (literal(&expr.low), literal(&expr.high)) {
+                        (Some(low), Some(high)) => Some((
+                            Span { low: Bound::Included(low), high: Bound::Included(high) },
+                            Exact::Yes,
+                        )),
+                        _ => None,
+                    };
+                    values.push(bounds);
+                }
+                Expr::InList(expr) if !expr.negated && column(&expr.expr, name) => {
+                    values.push(span_in_list(expr, literal));
+                }
+                _ => values.push(None),
             },
-            Exact::Yes,
-        )),
-        Expr::InList(expr) if !expr.negated && column(&expr.expr, name) => {
-            let (first, rest) = expr.list.split_first()?;
-            let mut covered = Span::point(literal(first)?);
-            for item in rest {
-                covered = covered.hull(Span::point(literal(item)?));
-            }
-            Some((covered, Exact::Hull))
+            SpanStep::And => combine_span_and(&mut values),
+            SpanStep::Or => combine_span_or(&mut values),
         }
-        _ => None,
     }
+    values.pop().expect("root filter produces one span result")
 }
 
 fn low_key<T>(bound: &Bound<T>) -> Option<(&T, bool)> {
@@ -512,7 +596,7 @@ pub(crate) fn call_array(value: &ScalarValue, field: &Field) -> Result<ArrayRef>
     let source = value.data_type();
     let named = source.is_nested()
         || (source.is_string() && matches!(field.data_type(), DataType::Struct(_)));
-    if named && coercion(&source, field.data_type(), session::STATEMENT).is_err() {
+    if named && coercion(&source, field.data_type()).is_err() {
         return value.to_array();
     }
     array(value, field)
@@ -523,7 +607,7 @@ fn cast(
     field: &Field,
     options: &arrow::compute::CastOptions<'_>,
 ) -> Result<ArrayRef> {
-    coercion(&value.data_type(), field.data_type(), session::STATEMENT)?;
+    coercion(&value.data_type(), field.data_type())?;
     if let ScalarValue::FixedSizeBinary(length, Some(bytes)) = value
         && usize::try_from(*length) != Ok(bytes.len())
     {
@@ -534,32 +618,39 @@ fn cast(
     Ok(arrow::compute::cast_with_options(value.to_array()?.as_ref(), field.data_type(), options)?)
 }
 
-fn coercion(source: &DataType, target: &DataType, depth: Depth) -> Result<()> {
-    let Some(below) = depth.descend() else {
-        return Err(DataFusionError::Plan(String::from("argument type is nested too deeply")));
-    };
-    match (source, target) {
-        (DataType::Null, _) | (DataType::Boolean, DataType::Boolean) => Ok(()),
-        (source, target) if is_integer(source) && is_integer(target) => Ok(()),
-        (source, target) if is_binary(source) && is_binary(target) => Ok(()),
-        (source, target) if source.is_string() && target.is_string() => Ok(()),
-        (DataType::Struct(sources), DataType::Struct(targets)) if same_names(sources, targets) => {
-            // reason: the arm's guard requires both structs to have one length.
-            for (from, to) in sources.iter().zip(targets) {
-                coercion(from.data_type(), to.data_type(), below)?;
+fn coercion(source: &DataType, target: &DataType) -> Result<()> {
+    let mut stack = vec![(source, target)];
+    // Bound: each pop compares one pair of Arrow types from the finite type trees.
+    while let Some((from_type, to_type)) = stack.pop() {
+        match (from_type, to_type) {
+            (DataType::Null, _) | (DataType::Boolean, DataType::Boolean) => {}
+            (from_type, to_type) if is_integer(from_type) && is_integer(to_type) => {}
+            (from_type, to_type) if is_binary(from_type) && is_binary(to_type) => {}
+            (from_type, to_type) if from_type.is_string() && to_type.is_string() => {}
+            (DataType::Struct(sources), DataType::Struct(targets))
+                if same_names(sources, targets) =>
+            {
+                // reason: the arm's guard requires both structs to have one length.
+                for (from, to) in sources.iter().zip(targets).rev() {
+                    stack.push((from.data_type(), to.data_type()));
+                }
             }
-            Ok(())
+            (
+                DataType::List(from_item)
+                | DataType::LargeList(from_item)
+                | DataType::FixedSizeList(from_item, _),
+                DataType::List(to_item)
+                | DataType::LargeList(to_item)
+                | DataType::FixedSizeList(to_item, _),
+            ) => stack.push((from_item.data_type(), to_item.data_type())),
+            _ => {
+                return Err(DataFusionError::Plan(format!(
+                    "argument cannot convert {from_type} to {to_type}"
+                )));
+            }
         }
-        (
-            DataType::List(source)
-            | DataType::LargeList(source)
-            | DataType::FixedSizeList(source, _),
-            DataType::List(target)
-            | DataType::LargeList(target)
-            | DataType::FixedSizeList(target, _),
-        ) => coercion(source.data_type(), target.data_type(), below),
-        _ => Err(DataFusionError::Plan(format!("argument cannot convert {source} to {target}"))),
     }
+    Ok(())
 }
 
 pub(crate) fn is_integer(ty: &DataType) -> bool {
@@ -593,29 +684,32 @@ fn same_names(sources: &Fields, targets: &Fields) -> bool {
 pub(crate) fn key_equalities(filters: &[Expr]) -> Vec<(usize, ScalarValue)> {
     let mut keys = Vec::new();
     for filter in filters {
-        collect_key_equalities(filter, session::STATEMENT, &mut keys);
+        collect_key_equalities(filter, &mut keys);
     }
     keys
 }
 
-fn collect_key_equalities(filter: &Expr, depth: Depth, output: &mut Vec<(usize, ScalarValue)>) {
-    let Some(below) = depth.descend() else { return };
-    let Expr::BinaryExpr(expr) = filter else { return };
-    if expr.op == Operator::And {
-        collect_key_equalities(&expr.left, below, output);
-        collect_key_equalities(&expr.right, below, output);
-        return;
-    }
-    if expr.op != Operator::Eq {
-        return;
-    }
-    let found = match key_column_literal(&expr.left, &expr.right) {
-        Some(pair) => Some(pair),
-        None => key_column_literal(&expr.right, &expr.left),
-    };
-    let Some((index, value)) = found else { return };
-    if !output.iter().any(|(existing, _)| *existing == index) {
-        output.push((index, value));
+fn collect_key_equalities(filter: &Expr, output: &mut Vec<(usize, ScalarValue)>) {
+    let mut stack = vec![filter];
+    // Bound: each pop inspects one conjunct node in the finite expression tree.
+    while let Some(current) = stack.pop() {
+        let Expr::BinaryExpr(expr) = current else { continue };
+        if expr.op == Operator::And {
+            stack.push(&expr.right);
+            stack.push(&expr.left);
+            continue;
+        }
+        if expr.op != Operator::Eq {
+            continue;
+        }
+        let found = match key_column_literal(&expr.left, &expr.right) {
+            Some(pair) => Some(pair),
+            None => key_column_literal(&expr.right, &expr.left),
+        };
+        let Some((index, value)) = found else { continue };
+        if !output.iter().any(|(existing, _)| *existing == index) {
+            output.push((index, value));
+        }
     }
 }
 
@@ -655,33 +749,38 @@ fn unwrap_cast(mut expr: &Expr) -> &Expr {
 /// `filters` for indexed signer lookup.
 pub(crate) fn address_equality(filters: &[Expr]) -> Option<(String, ScalarValue)> {
     for filter in filters {
-        if let Some(found) = find_address_equality(filter, session::STATEMENT) {
+        if let Some(found) = find_address_equality(filter) {
             return Some(found);
         }
     }
     None
 }
 
-fn find_address_equality(filter: &Expr, depth: Depth) -> Option<(String, ScalarValue)> {
-    let below = depth.descend()?;
-    let Expr::BinaryExpr(expr) = filter else { return None };
-    if expr.op == Operator::And {
-        return match find_address_equality(&expr.left, below) {
-            Some(found) => Some(found),
-            None => find_address_equality(&expr.right, below),
-        };
+fn find_address_equality(filter: &Expr) -> Option<(String, ScalarValue)> {
+    let mut stack = vec![filter];
+    // Bound: each pop inspects one conjunct node in the finite expression tree.
+    while let Some(current) = stack.pop() {
+        let Expr::BinaryExpr(expr) = current else { continue };
+        if expr.op == Operator::And {
+            stack.push(&expr.right);
+            stack.push(&expr.left);
+            continue;
+        }
+        if expr.op != Operator::Eq {
+            continue;
+        }
+        if let Some(found) = address_side(&expr.left, &expr.right) {
+            return Some(found);
+        }
+        if let Some(found) = address_side(&expr.right, &expr.left) {
+            return Some(found);
+        }
     }
-    if expr.op != Operator::Eq {
-        return None;
-    }
-    match address_side(&expr.left, &expr.right, below) {
-        Some(found) => Some(found),
-        None => address_side(&expr.right, &expr.left, below),
-    }
+    None
 }
 
-fn address_side(target: &Expr, other: &Expr, depth: Depth) -> Option<(String, ScalarValue)> {
-    let path = field_path(target, depth)?;
+fn address_side(target: &Expr, other: &Expr) -> Option<(String, ScalarValue)> {
+    let path = field_path(target)?;
     if path.first().map(String::as_str) != Some("address") {
         return None;
     }
@@ -689,22 +788,28 @@ fn address_side(target: &Expr, other: &Expr, depth: Depth) -> Option<(String, Sc
     Some((path.join("."), value))
 }
 
-fn field_path(expr: &Expr, depth: Depth) -> Option<Vec<String>> {
-    let below = depth.descend()?;
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only column, get_field and cast expressions name a field path"
-    )]
-    match expr {
-        Expr::Column(column) => Some(vec![column.name.clone()]),
-        Expr::ScalarFunction(function) if function.name() == "get_field" => {
-            let [base, Expr::Literal(name, _)] = function.args.as_slice() else { return None };
-            let name = name.try_as_str()??;
-            let mut path = field_path(base, below)?;
-            path.push(String::from(name));
-            Some(path)
+fn field_path(mut expr: &Expr) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    // Bound: each iteration peels one outer `Cast` or `get_field` call toward the root column.
+    loop {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "only column, get_field and cast expressions name a field path"
+        )]
+        match expr {
+            Expr::Column(column) => {
+                segments.push(column.name.clone());
+                segments.reverse();
+                return Some(segments);
+            }
+            Expr::ScalarFunction(function) if function.name() == "get_field" => {
+                let [base, Expr::Literal(name, _)] = function.args.as_slice() else { return None };
+                let name = name.try_as_str()??;
+                segments.push(String::from(name));
+                expr = base;
+            }
+            Expr::Cast(cast) => expr = &cast.expr,
+            _ => return None,
         }
-        Expr::Cast(cast) => field_path(&cast.expr, below),
-        _ => None,
     }
 }

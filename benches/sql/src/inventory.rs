@@ -7,12 +7,12 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::MemoryConsumer;
-use shukuzo_sql::session::Head;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{Store, code};
 use sp_runtime::generic::BlockId;
 
-use crate::{memory, query, slice};
+use crate::query::{self, Head};
+use crate::{memory, slice};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;

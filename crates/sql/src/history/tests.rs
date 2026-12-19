@@ -16,7 +16,6 @@ use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::FunctionRegistry as _;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::ExprSchemable as _;
 use datafusion::physical_plan::ExecutionPlan;
@@ -49,7 +48,8 @@ use sp_trie::{LayoutV1, TrieConfiguration as _};
 use crate::history::tests::tree::Tree;
 use crate::history::tests::wide::Wide;
 use crate::history::{self, tests};
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 
 pub(crate) const FILES: redb::TableDefinition<'_, (Kind, u32), file::Record> =
     redb::TableDefinition::new("files");
@@ -149,10 +149,6 @@ async fn sessions_from_one_template_keep_their_registrations() {
     assert!(first.state_mut().deregister_udf("ss58").unwrap().is_some());
     assert!(second.state().scalar_functions().contains_key("ss58"));
     assert!(owner.template().clone().catalog_list().is_none());
-    assert!(!Arc::ptr_eq(
-        &first.state().runtime_env().memory_pool,
-        &second.state().runtime_env().memory_pool
-    ));
     assert_eq!(rows(&mut first, "SELECT 1 AS one").await.num_rows(), 1);
 
     drop((first, second));
@@ -163,7 +159,7 @@ async fn sessions_from_one_template_keep_their_registrations() {
     };
     finish().await;
     let schema = start().unwrap().schema("SELECT 1 AS value", Vec::new()).await.unwrap();
-    assert_eq!(schema.fields().field(0).name(), "value");
+    assert_eq!(schema.field(0).name(), "value");
     drop(schema);
     finish().await;
 }
@@ -188,7 +184,7 @@ fn prepared(
 }
 
 fn statement(session: &Session) -> crate::tables::Statement {
-    crate::tables::Statement::capture(session.tables(), &session.state().runtime_env().memory_pool)
+    crate::tables::Statement::capture(Arc::clone(session.client()))
 }
 
 fn captured(statement: &crate::tables::Statement, entry: &Entry) -> Arc<history::Capture> {
@@ -201,13 +197,6 @@ fn captured(statement: &crate::tables::Statement, entry: &Entry) -> Arc<history:
         )
         .unwrap(),
     )
-}
-
-async fn refused_growth(session: &Session, sql: &str, operation: &str) {
-    let error = first_error(session, sql).await;
-    let status = tonic::Status::from(crate::wording(&error));
-    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
-    assert!(status.message().contains(&format!("{operation}: ")), "{status}");
 }
 
 /// Preparation and opening the stream succeed, then its first poll refuses the read.
@@ -268,6 +257,7 @@ fn reopen_with_cache(
     blocks_per_file: u32,
     cache_bytes: u64,
 ) -> Arc<Store> {
+    crate::boundary::tests::drain();
     let chain = Request::try_new(
         document,
         &runtime::executor(),
@@ -293,6 +283,7 @@ fn reopen_with_cache(
 
 /// Replace an unread selection with a missing one. Both interrupt the sources timeline.
 fn missing_state(directory: &Path, state: u32) {
+    crate::boundary::tests::drain();
     let database = redb::Database::open(directory.join("store.redb")).unwrap();
     let write = database.begin_write().unwrap();
     let rows = redb::TableDefinition::<((u8, &str), (&str, u32)), &[u8]>::new("declarations");
@@ -350,27 +341,25 @@ fn context(session: &Session) -> SessionContext {
 }
 
 fn fields(
-    tables: &crate::tables::Tables,
+    session: &Session,
     entry: Entry,
     blocks: core::ops::RangeInclusive<u32>,
 ) -> arrow::datatypes::SchemaRef {
-    let view = tables.store.read_view();
+    let client = session.client();
     let (through, _) = shukuzo_store::code::state(*blocks.end());
     match entry {
         Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) => {
-            let mut charge = shukuzo_core::memory::Charge::default();
-            let names = view
+            let names = client
                 .declared_names(shukuzo_store::code::declared::Kind::Storage, 0..=through)
                 .unwrap();
             for (pallet, members) in names {
                 for member in members {
-                    let rows = view
+                    let rows = client
                         .declarations(
                             shukuzo_store::code::declared::Kind::Storage,
-                            &pallet,
-                            &member,
+                            pallet.clone(),
+                            member.clone(),
                             through,
-                            &mut charge,
                         )
                         .unwrap();
                     let matches = rows.iter().any(|(_, held)| {
@@ -392,16 +381,14 @@ fn fields(
                             member.as_str(),
                         );
                         let declared = crate::storage::Declared::load(
-                            crate::boundary::tests::connect(view.clone(), &tables.head).unwrap(),
+                            Arc::clone(client),
                             &name,
                             *blocks.end(),
-                            shukuzo_core::memory::Charge::default(),
                         )
                         .unwrap();
                         let chain: Vec<_> = declared.declarations().cloned().collect();
                         let aligned =
-                            crate::storage::point_shape(None, &name, &chain, *blocks.end())
-                                .unwrap();
+                            crate::storage::point_shape(&name, &chain, *blocks.end()).unwrap();
                         return aligned.fields();
                     }
                 }
@@ -410,7 +397,7 @@ fn fields(
         }
         Entry::Main(_) => shukuzo_store::schema::raw("suffix", "value"),
         Entry::Extrinsics => crate::storage::envelope_fields(
-            &crate::boundary::tests::connect(view.clone(), &tables.head).unwrap(),
+            client,
             *blocks.end(),
             &mut shukuzo_core::memory::Charge::default(),
         )
@@ -795,7 +782,7 @@ async fn history_stream_owns_core_and_memory() {
         &session,
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
         4095,
-        fields(session.tables(), Entry::Main(Entry::of(&[7; 32]).into_owned()), 4093..=4095),
+        fields(&session, Entry::Main(Entry::of(&[7; 32]).into_owned()), 4093..=4095),
     );
     let context = context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();
@@ -829,7 +816,6 @@ async fn dropped_stream_stops_producer() {
     let mut session = session(&store, 2 << 20).await;
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
     let context = context(&session);
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let (socket, server) = crate::boundary::tests::pair(store.read_view());
     let requests = crate::probe::tests::Watch::requests(&socket);
     let client = Arc::new(crate::boundary::Client::connect(socket).unwrap().unwrap());
@@ -849,7 +835,6 @@ async fn dropped_stream_stops_producer() {
         }],
         schema,
         selection: None,
-        pool: Arc::clone(&pool),
         ss58: None,
         client: None,
     };
@@ -858,7 +843,6 @@ async fn dropped_stream_stops_producer() {
     let first = stream.next().await.unwrap().unwrap();
     assert!(first.num_rows() > 0 && first.num_rows() * 3 < 2 * count as usize);
     drop(first);
-    assert!(pool.reserved() > 0);
     assert!(owner.upgrade().is_some());
     let before = requests.passes();
     drop(stream);
@@ -867,7 +851,6 @@ async fn dropped_stream_stops_producer() {
     assert_eq!(requests.passes(), before + 2);
     drop(client);
     server.join().unwrap().unwrap();
-    assert_eq!(pool.reserved(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -875,8 +858,7 @@ async fn session_survives_dropped_query() {
     let count = 16_384;
     let (_directory, store) = genesis_store(count);
     let mut session = session(&store, 256 << 20).await;
-    let head = session.tables().head.header().clone();
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let head = session.client().open().head.clone();
     let plan = session
         .prepare("SELECT * FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2", Vec::new(), false)
         .await
@@ -885,22 +867,14 @@ async fn session_survives_dropped_query() {
     let mut stream = DataFrame::new(session.state().clone(), plan).execute_stream().await.unwrap();
     assert!(stream.next().await.unwrap().unwrap().num_rows() > 0);
     drop(stream);
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
-        while pool.reserved() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     for (sql, expected) in [
         ("SELECT count(*) FROM Ledger.Map VERSION AS OF 2", i64::from(count / 4 * 3)),
         ("SELECT count(*) FROM changes.Ledger.Map WHERE block = 2", i64::from(count)),
     ] {
         let batch = rows(&mut session, sql).await;
         assert_eq!(batch.column(0).as_primitive::<Int64Type>().value(0), expected);
-        assert_eq!(session.tables().head.header(), &head);
+        assert_eq!(&session.client().open().head, &head);
     }
-    assert_eq!(pool.reserved(), 0);
 }
 
 const NATIVE_POOL_BYTES: usize = 8 << 20;
@@ -933,8 +907,7 @@ async fn history_reads_hold_bounded_native_batches() {
     let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let session = session(&store, NATIVE_POOL_BYTES).await;
-    let table =
-        snapshot(&session, entry.clone(), 4095, fields(session.tables(), entry, 4093..=4095));
+    let table = snapshot(&session, entry.clone(), 4095, fields(&session, entry, 4093..=4095));
     let context = context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();
     assert_eq!(count(&context, "SELECT count(value) FROM rows").await, 3 * i64::from(keys));
@@ -1072,9 +1045,10 @@ async fn an_entry_before_its_first_file_reads_absent() {
     let context = context(&session);
     let entry = Entry::Main(Entry::of(&later).into_owned());
     let key = [&later[..], &1_u32.encode()].concat();
+    let head = store.authority_set().head().unwrap().clone();
     let captured = store
         .history(
-            &session.tables().head,
+            &head,
             &[shukuzo_store::import::Requested {
                 entries: BTreeSet::from([entry.clone()]),
                 blocks: 4093..=4095,
@@ -1090,7 +1064,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
         let _ = context.deregister_table("point").unwrap();
         let _ = context.register_table("point", Arc::new(ViewTable::new(plan, None))).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM point").await, expected, "{block}");
-        let (row, _) = store.require_point(&session.tables().head, &entry, block).unwrap().row(
+        let (row, _) = store.require_point(&head, &entry, block).unwrap().row(
             &key,
             shukuzo_store::availability::Provenance::Reported,
             &mut shukuzo_core::memory::Charge::default(),
@@ -1221,7 +1195,7 @@ async fn ss58_requires_a_chain_prefix_only_for_conversion() {
             Err(error) => error,
         };
         assert_eq!(
-            crate::wording(error.find_root()).to_string(),
+            crate::error::wording(error.find_root()).to_string(),
             "ss58 requires properties.ss58Format in the chain specification"
         );
     }
@@ -1276,7 +1250,7 @@ async fn history_keeps_writes_at_snapshot_point() {
         &statement(&session),
         entry.clone(),
         4095..=4095,
-        fields(session.tables(), entry, 4095..=4095),
+        fields(&session, entry, 4095..=4095),
     )
     .unwrap();
     let context = context(&session);
@@ -1535,7 +1509,7 @@ async fn typed_points_preserve_values() {
         &session,
         Entry::Main(Entry::of(&recursive).into_owned()),
         4095,
-        fields(session.tables(), Entry::Main(Entry::of(&recursive).into_owned()), 4093..=4095),
+        fields(&session, Entry::Main(Entry::of(&recursive).into_owned()), 4093..=4095),
     );
     let _ = context.register_table("recursive_history", Arc::new(recursive_history)).unwrap();
     let rows = collected(&context, "SELECT value FROM recursive_history ORDER BY block").await;
@@ -1575,7 +1549,7 @@ async fn typed_points_preserve_values() {
         &session,
         Entry::Main(Entry::of(&vectors).into_owned()),
         4095,
-        fields(session.tables(), Entry::Main(Entry::of(&vectors).into_owned()), 4093..=4095),
+        fields(&session, Entry::Main(Entry::of(&vectors).into_owned()), 4093..=4095),
     );
     let _ = context.register_table("vector_history", Arc::new(history)).unwrap();
     assert_eq!(count(&context, "SELECT count(*) FROM vector_history").await, 6);
@@ -1838,11 +1812,7 @@ async fn typed_extremes_survive_native_sql() {
             &session,
             Entry::Main(Entry::of(&choices).into_owned()),
             4095,
-            tests::fields(
-                session.tables(),
-                Entry::Main(Entry::of(&choices).into_owned()),
-                4093..=4095,
-            ),
+            tests::fields(&session, Entry::Main(Entry::of(&choices).into_owned()), 4093..=4095),
         );
         let _ = context.register_table("choice_history", Arc::new(table)).unwrap();
         // reason: the first history point reads its state; 4094 and 4095 write it again and
@@ -1862,21 +1832,19 @@ async fn typed_point(
     let Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) = &entry else {
         panic!("typed point requires a prefixed entry");
     };
-    let view = session.tables().store.read_view();
+    let client = session.client();
     let (through, _) = shukuzo_store::code::state(block);
-    let mut charge = shukuzo_core::memory::Charge::default();
     let names =
-        view.declared_names(shukuzo_store::code::declared::Kind::Storage, 0..=through).unwrap();
+        client.declared_names(shukuzo_store::code::declared::Kind::Storage, 0..=through).unwrap();
     let mut found = None;
     'search: for (pallet, members) in names {
         for member in members {
-            let rows = view
+            let rows = client
                 .declarations(
                     shukuzo_store::code::declared::Kind::Storage,
-                    &pallet,
-                    &member,
+                    pallet.clone(),
+                    member.clone(),
                     through,
-                    &mut charge,
                 )
                 .unwrap();
             if rows.iter().any(|(_, held)| {
@@ -1894,12 +1862,9 @@ async fn typed_point(
             }) {
                 let name =
                     datafusion::common::TableReference::partial(pallet.as_str(), member.as_str());
-                let declared = crate::storage::Declared::load(
-                    statement(session).client,
-                    &name,
-                    block,
-                    shukuzo_core::memory::Charge::default(),
-                )?;
+                let declared =
+                    crate::storage::Declared::load(statement(session).client, &name, block)?;
+                let mut charge = shukuzo_core::memory::Charge::default();
                 let (_, own) = declared.point(&name, block, &mut charge)?;
                 found = Some(own);
                 break 'search;
@@ -1965,9 +1930,7 @@ async fn closed_change_counts_leave_predecessors_on_the_node() {
     let limit = value_bytes / 2;
     let batches = bounded_changes(&store, limit).await.unwrap();
     assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), 2);
-    let reader = session(&store, limit).await;
-    refused_growth(&reader, "SELECT value FROM Ledger.Blobs VERSION AS OF 4094", "point").await;
-    drop(reader);
+    crate::boundary::tests::drain();
     drop(Arc::into_inner(store).unwrap());
     drop(directory);
 }
@@ -2001,146 +1964,6 @@ async fn bounded_changes(
     .unwrap();
     assert_eq!(pool.reserved(), 0);
     result
-}
-
-#[test]
-fn slices_of_one_raw_history_batch_keep_one_reservation() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 10));
-    let memory = Arc::new(MemoryConsumer::new("history slices").register(&pool));
-    let fields = shukuzo_store::schema::raw("key", "value");
-    let payload = [&[1][..], &64_u32.to_le_bytes(), &[7; 64]].concat();
-    let rows = [2, 3].map(|block| file::Row::try_new(&[], block, &payload, usize::MAX).unwrap());
-    let stored = versions(&Entry::Child(Box::default()), &rows);
-    let mut reader = history::decode::versions(
-        &stored,
-        &Entry::Child(Box::default()),
-        None,
-        history::decode::Decoding {
-            scan: None,
-            active: &mut None,
-            paths: None,
-            fields: &fields,
-            decoded: crate::table::charge(memory).unwrap(),
-            batch_size: core::num::NonZeroUsize::MIN,
-            ss58: None,
-            errors: None,
-            point_block: None,
-            client: None,
-        },
-    )
-    .unwrap();
-    let first = reader.next().unwrap().unwrap();
-    let bytes = pool.reserved();
-    assert!(bytes >= 128);
-    let second = reader.next().unwrap().unwrap();
-    assert!(reader.next().is_none());
-    drop(reader);
-    assert_eq!(pool.reserved(), bytes);
-    assert_eq!(first.column(1).as_primitive::<UInt32Type>().value(0), 2);
-    assert_eq!(second.column(1).as_primitive::<UInt32Type>().value(0), 3);
-    let value = second.column(3).as_binary::<i32>().values().clone();
-    drop((first, second));
-    // reason: each allocation keeps its own share; the kept buffer stays charged until it drops.
-    assert_eq!(pool.reserved(), value.capacity());
-    assert!(value.as_slice().contains(&7));
-    drop(value);
-    assert_eq!(pool.reserved(), 0);
-}
-
-const DECODER_POOL_BYTES: usize = 4 << 20;
-
-#[tokio::test]
-async fn typed_output_releases_finished_decoder_workspace() {
-    let runtime_code = code(vec![tables::pallet("Ledger", scale_info::meta_type::<Vec<Wide>>())]);
-    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime_code)]);
-    let (_directory, store, _, _) =
-        closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[]);
-    let name = datafusion::common::TableReference::partial("Ledger", "Value");
-    let mut charge = shukuzo_core::memory::Charge::default();
-    let declared = crate::storage::Declared::load(
-        crate::boundary::tests::connect(store.read_view(), store.authority_set().head().unwrap())
-            .unwrap(),
-        &name,
-        4093,
-        shukuzo_core::memory::Charge::default(),
-    )
-    .unwrap();
-    let (chain, storage) = declared.point(&name, 4093, &mut charge).unwrap();
-    let aligned = crate::storage::point_shape(None, &name, &chain, 4093).unwrap();
-    let fields = aligned.fields();
-    let typed = history::point_typed(storage, Some(aligned));
-    let values: Vec<_> = (0..4).map(|_| Wide::Eight([3; 512])).collect();
-    let values = values.encode();
-    let payload = [&[1][..], &(values.len() as u32).to_le_bytes(), &values].concat();
-    let rows = vec![file::Row::try_new(&[], 1, &payload, usize::MAX).unwrap()];
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(DECODER_POOL_BYTES));
-    let input = MemoryConsumer::new("mapped input").register(&pool);
-    input.try_grow(rows[0].capacity()).unwrap();
-    let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool))
-        .build_arc()
-        .unwrap();
-    let context = datafusion::execution::TaskContext::default().with_runtime(runtime);
-    let decoder_pool = Arc::clone(&pool);
-    let batches = crate::table::published_stream(
-        "typed output",
-        Arc::clone(&fields),
-        Arc::new(context),
-        move |output| {
-            let stored = versions(&Entry::Child(Box::default()), &rows);
-            let batches = history::decode::versions(
-                &stored,
-                &Entry::Child(Box::default()),
-                Some(&typed),
-                history::decode::Decoding {
-                    scan: None,
-                    active: &mut None,
-                    paths: None,
-                    fields: &fields,
-                    decoded: crate::table::charge(Arc::clone(output))?,
-                    batch_size: core::num::NonZeroUsize::new(1).unwrap(),
-                    ss58: None,
-                    errors: None,
-                    point_block: Some(4093),
-                    client: Some(declared.client()),
-                },
-            )?;
-            let mut exported = 0;
-            Ok(batches.map(move |batch| {
-                let batch = batch?;
-                assert_eq!(batch.num_rows(), 1);
-                assert_eq!(
-                    batch
-                        .column(1)
-                        .as_list::<i32>()
-                        .values()
-                        .as_struct()
-                        .column(0)
-                        .as_string::<i32>()
-                        .value(0),
-                    "Eight"
-                );
-                let bytes = crate::table::tests::batch_bytes(&batch);
-                let live = input.size() + exported + bytes + (64_usize << 10);
-                exported += bytes;
-                assert!(decoder_pool.reserved() <= live);
-                let other = MemoryConsumer::new("next query operator").register(&decoder_pool);
-                other.try_grow(DECODER_POOL_BYTES - decoder_pool.reserved())?;
-                Ok(batch)
-            }))
-        },
-    )
-    .try_collect::<Vec<_>>()
-    .await
-    .unwrap();
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert!(pool.reserved() > 0);
-    let nested = batches[0].column(1).as_list::<i32>().values().as_struct().column(0).slice(0, 1);
-    drop(batches);
-    assert!(pool.reserved() > 0);
-    assert_eq!(nested.as_string::<i32>().value(0), "Eight");
-    drop(nested);
-    assert_eq!(pool.reserved(), 0);
 }
 
 /// The versions of `entry` that `rows` hold.
@@ -2270,9 +2093,9 @@ fn recipe(
     let mut decoding = history::decode::Decoding {
         scan: Some(scan),
         active,
-        paths: source.selection.as_ref().and_then(|(_, paths, _)| paths.as_deref()),
+        paths: source.selection.as_ref().and_then(|(paths, _)| paths.as_deref()),
         fields: &source.schema,
-        decoded: crate::table::charge(Arc::new(scan.projection_memory.new_empty())).unwrap(),
+        decoded: shukuzo_core::memory::Charge::default(),
         batch_size: core::num::NonZeroUsize::MIN,
         ss58: source.ss58,
         errors: None,
@@ -2343,7 +2166,6 @@ fn test_typed(
                             Arc::clone(&statement.client),
                             &name,
                             *blocks.end(),
-                            shukuzo_core::memory::Charge::default(),
                         )?;
                         let runs = declared.runs(&name, blocks, &mut charge)?;
                         let [run] = runs.as_slice() else {
@@ -2492,7 +2314,7 @@ async fn using_columns_keep_their_common_type() {
     ] {
         let error = session.prepare(&sql, Vec::new(), false).await.unwrap_err();
         assert_eq!(
-            crate::wording(&error).to_string(),
+            crate::error::wording(&error).to_string(),
             "column block is in more than one relation",
             "{sql}"
         );

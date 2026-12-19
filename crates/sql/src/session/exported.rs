@@ -1,66 +1,13 @@
 use std::sync::Arc;
 
-use arrow::array::{ArrayData, RecordBatch, RecordBatchOptions};
-use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, UnionFields};
-use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryReservation;
-use shukuzo_kernel::limits::Depth;
+use arrow::datatypes::{
+    DataType, Field, FieldRef, Fields, Schema, SchemaRef, UnionFields, UnionMode,
+};
+use datafusion::common::Result;
 
-use crate::session;
-use crate::tables::FieldOwner;
-
-/// Holds the query-owned fields while the Flight encoder serializes their schema.
-pub(crate) struct SchemaResult {
-    fields: SchemaRef,
-    #[expect(dead_code, reason = "keeps the fields alive through schema encoding")]
-    owners: Vec<FieldOwner>,
-    #[expect(dead_code, reason = "returns the session after the field owners drop")]
-    session: session::state::Return,
-}
-
-impl SchemaResult {
-    pub(crate) fn new(
-        fields: SchemaRef,
-        owners: Vec<FieldOwner>,
-        session: session::state::Return,
-    ) -> Self {
-        Self { fields, owners, session }
-    }
-
-    pub(crate) const fn fields(&self) -> &SchemaRef {
-        &self.fields
-    }
-}
-
-/// Builds the Rust reader's caller-owned schema once, before any result leaves the query.
-pub(crate) fn detach(schema: &Schema, admit: &MemoryReservation) -> Result<SchemaRef> {
-    let metadata = schema
-        .metadata()
-        .iter()
-        .map(|(name, value)| name.len() + value.len() + size_of::<(String, String)>())
-        .sum::<usize>();
-    let bytes = size_of::<Schema>() + schema.fields().size();
-    let Some(bytes) = bytes.checked_add(metadata).and_then(|bytes| bytes.checked_mul(3)) else {
-        return Err(size_error());
-    };
-    admit.try_grow(bytes)?;
-    let fields = fields(schema.fields(), session::STATEMENT, |kind| {
-        if let DataType::Timestamp(unit, zone) = kind {
-            DataType::Timestamp(*unit, zone.as_deref().map(Arc::from))
-        } else {
-            kind.clone()
-        }
-    })?;
-    Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
-}
-
-fn fields(source: &Fields, depth: Depth, leaf: fn(&DataType) -> DataType) -> Result<Fields> {
-    let fields: Result<Vec<_>> = source.iter().map(|field| map_field(field, depth, leaf)).collect();
+fn fields(source: &Fields) -> Result<Fields> {
+    let fields: Result<Vec<_>> = source.iter().map(|field| offset_field(field)).collect();
     Ok(Fields::from(fields?))
-}
-
-fn map_field(field: &Field, depth: Depth, leaf: fn(&DataType) -> DataType) -> Result<FieldRef> {
-    Ok(Arc::new(field.clone().with_data_type(datatype(field.data_type(), depth, leaf)?)))
 }
 
 fn offset(kind: &DataType) -> DataType {
@@ -73,124 +20,181 @@ fn offset(kind: &DataType) -> DataType {
     }
 }
 
+fn with_type(field: &Field, data_type: DataType) -> FieldRef {
+    Arc::new(field.clone().with_data_type(data_type))
+}
+
+#[derive(Clone, Copy)]
+enum OffsetStep<'kind> {
+    Visit(&'kind DataType),
+    List(&'kind Field),
+    LargeList(&'kind Field),
+    ListView(&'kind Field),
+    LargeListView(&'kind Field),
+    FixedSizeList { item: &'kind Field, length: i32 },
+    Map { item: &'kind Field, sorted: bool },
+    Struct(&'kind Fields),
+    Union { children: &'kind UnionFields, mode: UnionMode },
+    Dictionary,
+    RunEndEncoded { ends: &'kind Field, items: &'kind Field },
+}
+
 pub(crate) fn offset_type(kind: &DataType) -> Result<DataType> {
-    datatype(kind, session::STATEMENT, offset)
+    let mut stack = vec![OffsetStep::Visit(kind)];
+    let mut built: Vec<DataType> = Vec::new();
+    // Bound: each pop visits one Arrow type node or rebuilds one parent from already-built children.
+    while let Some(step) = stack.pop() {
+        if let OffsetStep::Visit(current) = step {
+            push_offset_children(current, &mut stack, &mut built);
+        } else {
+            let finished = finish_offset_step(&step, &mut built)?;
+            built.push(finished);
+        }
+    }
+    Ok(built.pop().expect("root Arrow type produces one offset type"))
+}
+
+fn push_offset_children<'kind>(
+    current: &'kind DataType,
+    stack: &mut Vec<OffsetStep<'kind>>,
+    built: &mut Vec<DataType>,
+) {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "this match names the nested Arrow layouts")]
+    match current {
+        DataType::List(item) => {
+            stack.push(OffsetStep::List(item));
+            stack.push(OffsetStep::Visit(item.data_type()));
+        }
+        DataType::LargeList(item) => {
+            stack.push(OffsetStep::LargeList(item));
+            stack.push(OffsetStep::Visit(item.data_type()));
+        }
+        DataType::ListView(item) => {
+            stack.push(OffsetStep::ListView(item));
+            stack.push(OffsetStep::Visit(item.data_type()));
+        }
+        DataType::LargeListView(item) => {
+            stack.push(OffsetStep::LargeListView(item));
+            stack.push(OffsetStep::Visit(item.data_type()));
+        }
+        DataType::FixedSizeList(item, length) => {
+            stack.push(OffsetStep::FixedSizeList { item, length: *length });
+            stack.push(OffsetStep::Visit(item.data_type()));
+        }
+        DataType::Map(item, sorted) => {
+            stack.push(OffsetStep::Map { item, sorted: *sorted });
+            stack.push(OffsetStep::Visit(item.data_type()));
+        }
+        DataType::Struct(children) => {
+            stack.push(OffsetStep::Struct(children));
+            for child in children.iter().rev() {
+                stack.push(OffsetStep::Visit(child.data_type()));
+            }
+        }
+        DataType::Union(children, mode) => {
+            stack.push(OffsetStep::Union { children, mode: *mode });
+            let base = stack.len();
+            for (_, child) in children.iter() {
+                stack.push(OffsetStep::Visit(child.data_type()));
+            }
+            if let Some(pushed) = stack.get_mut(base..) {
+                pushed.reverse();
+            }
+        }
+        DataType::Dictionary(keys, items) => {
+            stack.push(OffsetStep::Dictionary);
+            stack.push(OffsetStep::Visit(items));
+            stack.push(OffsetStep::Visit(keys));
+        }
+        DataType::RunEndEncoded(ends, items) => {
+            stack.push(OffsetStep::RunEndEncoded { ends, items });
+            stack.push(OffsetStep::Visit(items.data_type()));
+            stack.push(OffsetStep::Visit(ends.data_type()));
+        }
+        plain => built.push(offset(plain)),
+    }
+}
+
+fn pop_types(built: &mut Vec<DataType>, count: usize) -> Vec<DataType> {
+    let mut popped = Vec::with_capacity(count);
+    for _ in 0..count {
+        if let Some(item) = built.pop() {
+            popped.push(item);
+        }
+    }
+    popped.reverse();
+    popped
+}
+
+fn finish_offset_step(step: &OffsetStep<'_>, built: &mut Vec<DataType>) -> Result<DataType> {
+    match *step {
+        OffsetStep::Visit(_) => {
+            unreachable!("Visit steps are handled before calling finish_offset_step")
+        }
+        OffsetStep::List(item) => {
+            let inner = built.pop().expect("List child type was pushed before List");
+            Ok(DataType::List(with_type(item, inner)))
+        }
+        OffsetStep::LargeList(item) => {
+            let inner = built.pop().expect("LargeList child type was pushed before LargeList");
+            Ok(DataType::LargeList(with_type(item, inner)))
+        }
+        OffsetStep::ListView(item) => {
+            let inner = built.pop().expect("ListView child type was pushed before ListView");
+            Ok(DataType::ListView(with_type(item, inner)))
+        }
+        OffsetStep::LargeListView(item) => {
+            let inner =
+                built.pop().expect("LargeListView child type was pushed before LargeListView");
+            Ok(DataType::LargeListView(with_type(item, inner)))
+        }
+        OffsetStep::FixedSizeList { item, length } => {
+            let inner =
+                built.pop().expect("FixedSizeList child type was pushed before FixedSizeList");
+            Ok(DataType::FixedSizeList(with_type(item, inner), length))
+        }
+        OffsetStep::Map { item, sorted } => {
+            let inner = built.pop().expect("Map child type was pushed before Map");
+            Ok(DataType::Map(with_type(item, inner), sorted))
+        }
+        OffsetStep::Struct(children) => {
+            let child_types = pop_types(built, children.len());
+            // reason: every struct child pushed exactly one offset type onto `built`.
+            let rebuilt: Vec<_> =
+                children.iter().zip(child_types).map(|(field, ty)| with_type(field, ty)).collect();
+            Ok(DataType::Struct(Fields::from(rebuilt)))
+        }
+        OffsetStep::Union { children, mode } => {
+            let child_types = pop_types(built, children.len());
+            let mut indices = Vec::with_capacity(children.len());
+            let mut union_fields = Vec::with_capacity(children.len());
+            // reason: every union member pushed exactly one offset type onto `built`.
+            for ((id, child), ty) in children.iter().zip(child_types) {
+                indices.push(id);
+                union_fields.push(with_type(child, ty));
+            }
+            Ok(DataType::Union(UnionFields::try_new(indices, union_fields)?, mode))
+        }
+        OffsetStep::Dictionary => {
+            let items_ty = built.pop().expect("Dictionary value type was pushed before Dictionary");
+            let keys_ty = built.pop().expect("Dictionary key type was pushed before Dictionary");
+            Ok(DataType::Dictionary(Box::new(keys_ty), Box::new(items_ty)))
+        }
+        OffsetStep::RunEndEncoded { ends, items } => {
+            let items_ty =
+                built.pop().expect("RunEndEncoded value type was pushed before RunEndEncoded");
+            let ends_ty =
+                built.pop().expect("RunEndEncoded ends type was pushed before RunEndEncoded");
+            Ok(DataType::RunEndEncoded(with_type(ends, ends_ty), with_type(items, items_ty)))
+        }
+    }
 }
 
 pub(crate) fn offset_field(field: &Field) -> Result<FieldRef> {
-    map_field(field, session::STATEMENT, offset)
+    Ok(Arc::new(field.clone().with_data_type(offset_type(field.data_type())?)))
 }
 
 pub(crate) fn offsets(schema: &Schema) -> Result<SchemaRef> {
-    let result = fields(schema.fields(), session::STATEMENT, offset)?;
+    let result = fields(schema.fields())?;
     Ok(Arc::new(Schema::new_with_metadata(result, schema.metadata().clone())))
-}
-
-fn datatype(source: &DataType, depth: Depth, leaf: fn(&DataType) -> DataType) -> Result<DataType> {
-    let below = descend(depth)?;
-    #[expect(clippy::wildcard_enum_match_arm, reason = "this match names the nested Arrow layouts")]
-    Ok(match source {
-        DataType::List(item) => DataType::List(map_field(item, below, leaf)?),
-        DataType::LargeList(item) => DataType::LargeList(map_field(item, below, leaf)?),
-        DataType::ListView(item) => DataType::ListView(map_field(item, below, leaf)?),
-        DataType::LargeListView(item) => DataType::LargeListView(map_field(item, below, leaf)?),
-        DataType::FixedSizeList(item, length) => {
-            DataType::FixedSizeList(map_field(item, below, leaf)?, *length)
-        }
-        DataType::Map(item, sorted) => DataType::Map(map_field(item, below, leaf)?, *sorted),
-        DataType::Struct(children) => DataType::Struct(fields(children, below, leaf)?),
-        DataType::Union(children, mode) => {
-            let mut indices = Vec::with_capacity(children.len());
-            let mut fields = Vec::with_capacity(children.len());
-            for (id, child) in children.iter() {
-                indices.push(id);
-                fields.push(map_field(child, below, leaf)?);
-            }
-            DataType::Union(UnionFields::try_new(indices, fields)?, *mode)
-        }
-        DataType::Dictionary(keys, values) => DataType::Dictionary(
-            Box::new(datatype(keys, below, leaf)?),
-            Box::new(datatype(values, below, leaf)?),
-        ),
-        DataType::RunEndEncoded(ends, values) => {
-            DataType::RunEndEncoded(map_field(ends, below, leaf)?, map_field(values, below, leaf)?)
-        }
-        plain => leaf(plain),
-    })
-}
-
-/// Rebuilds only array headers and child references. Every data and validity buffer stays shared
-/// with its query reservation, even after the reader and the query's schema are gone.
-pub(crate) fn batch(original: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    let (_, mut arrays, rows) = original.into_parts();
-    // reason: the detached schema has the original batch's one field per array.
-    for (array, field) in arrays.iter_mut().zip(schema.fields()) {
-        if array.data_type().is_nested()
-            || matches!(
-                array.data_type(),
-                DataType::Timestamp(_, _)
-                    | DataType::RunEndEncoded(_, _)
-                    | DataType::Dictionary(_, _)
-            )
-        {
-            *array = arrow::array::make_array(relink(
-                array.to_data(),
-                field.data_type(),
-                session::STATEMENT,
-            )?);
-        }
-    }
-    let options = RecordBatchOptions::new().with_row_count(Some(rows));
-    Ok(RecordBatch::try_new_with_options(Arc::clone(schema), arrays, &options)?)
-}
-
-fn relink(data: ArrayData, shape: &DataType, depth: Depth) -> Result<ArrayData> {
-    let below = descend(depth)?;
-    let (_, len, nulls, offset, buffers, children) = data.into_parts();
-    let mut linked = Vec::with_capacity(children.len());
-    for (index, child) in children.into_iter().enumerate() {
-        let Some(field) = child_shape(shape, index) else {
-            return Err(DataFusionError::Internal(String::from(
-                "nested result schema lacks an array child",
-            )));
-        };
-        linked.push(relink(child, field, below)?);
-    }
-    let builder = ArrayData::builder(shape.clone()).len(len).offset(offset).nulls(nulls);
-    Ok(builder.buffers(buffers).child_data(linked).build()?)
-}
-
-fn child_shape(datatype: &DataType, position: usize) -> Option<&DataType> {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "only nested Arrow layouts have children")]
-    match datatype {
-        DataType::List(item)
-        | DataType::LargeList(item)
-        | DataType::ListView(item)
-        | DataType::LargeListView(item)
-        | DataType::FixedSizeList(item, _)
-        | DataType::Map(item, _)
-            if position == 0 =>
-        {
-            Some(item.data_type())
-        }
-        DataType::Dictionary(_, values) if position == 0 => Some(values),
-        DataType::RunEndEncoded(ends, _) if position == 0 => Some(ends.data_type()),
-        DataType::RunEndEncoded(_, values) if position == 1 => Some(values.data_type()),
-        DataType::Struct(fields) => fields.get(position).map(|field| field.data_type()),
-        DataType::Union(fields, _) => {
-            fields.iter().nth(position).map(|(_, field)| field.data_type())
-        }
-        _ => None,
-    }
-}
-
-fn descend(depth: Depth) -> Result<Depth> {
-    let Some(below) = depth.descend() else {
-        return Err(DataFusionError::Internal(String::from("result schema nesting")));
-    };
-    Ok(below)
-}
-
-fn size_error() -> DataFusionError {
-    DataFusionError::ResourcesExhausted(String::from("result schema size"))
 }

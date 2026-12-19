@@ -8,7 +8,6 @@ use arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 use parity_scale_codec::{Compact, Decode as _};
@@ -62,7 +61,6 @@ pub(crate) fn add_reads(
 
 pub(crate) struct FileRows {
     index: usize,
-    memory: MemoryReservation,
     cursor: Capture,
     delivery: Delivery,
     counted: [u64; READ_COUNTERS],
@@ -129,13 +127,7 @@ impl FileRows {
             let Ok(read) = usize::try_from(progress.read) else {
                 return Err(exhausted("row count"));
             };
-            let batch = self.delivery.deliver(
-                &rows.0,
-                read,
-                &self.memory,
-                &mut self.last_block,
-                &mut receive,
-            )?;
+            let batch = self.delivery.deliver(&rows.0, read, &mut self.last_block, &mut receive)?;
             if batch.is_some() {
                 return Ok(batch);
             }
@@ -176,16 +168,15 @@ impl Delivery {
         &self,
         rows: &'row [boundary::scan::Version<Vec<u8>>],
         read: usize,
-        memory: &MemoryReservation,
         last_block: &mut Option<u32>,
         receive: &mut Receive,
     ) -> Result<Option<T>> {
-        let (mut versions, _slots) = held(rows, memory)?;
+        let mut versions = held(rows);
         undeclared(&versions, self.removed.as_deref())?;
         if let Some(counters) = &self.counters {
             counters.rows.add(if self.countable { read } else { versions.len() });
         }
-        history::admit(&mut versions, &self.admitting, &memory.new_empty())?;
+        history::admit(&mut versions, &self.admitting)?;
         if let Some(decoded) = &self.decoded {
             let mut distinct_blocks: usize = 0;
             for row in &versions {
@@ -203,19 +194,7 @@ impl Delivery {
     }
 }
 
-fn held<'row>(
-    rows: &'row [boundary::scan::Version<Vec<u8>>],
-    memory: &MemoryReservation,
-) -> Result<(Vec<Version<'row>>, MemoryReservation)> {
-    let mut bytes = size_of_val(rows) + rows.len() * size_of::<Version<'_>>();
-    for row in rows {
-        bytes += row.key.capacity();
-        if let Some((_, value)) = &row.value {
-            bytes += value.capacity();
-        }
-    }
-    let slots = memory.new_empty();
-    slots.try_grow(bytes)?;
+fn held(rows: &[boundary::scan::Version<Vec<u8>>]) -> Vec<Version<'_>> {
     let mut versions = Vec::with_capacity(rows.len());
     for row in rows {
         let value = row
@@ -224,7 +203,7 @@ fn held<'row>(
             .map(|(hashed, value)| StorageBytes { hashed: *hashed, bytes: value.as_slice() });
         versions.push(Version { key: &row.key, block: row.block, value });
     }
-    Ok((versions, slots))
+    versions
 }
 
 /// Refuses a value written under a prefix that `removed`, the name last declaring it, left only
@@ -571,23 +550,21 @@ pub(crate) fn rows(
                 .map(Some)
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
-        Read::Point { client, entry, block, blocks, prefix, exact, provenance, inputs: _ } => {
-            point_rows(
-                index,
-                client,
-                &PointKey {
-                    entry,
-                    block: *block,
-                    blocks,
-                    prefix,
-                    exact: *exact,
-                    known_only: typed.is_some(),
-                    provenance: *provenance,
-                },
-                reading,
-            )
-            .map(|rows| Some(Source::Owned(rows)))
-        }
+        Read::Point { client, entry, block, blocks, prefix, exact, provenance } => point_rows(
+            index,
+            client,
+            &PointKey {
+                entry,
+                block: *block,
+                blocks,
+                prefix,
+                exact: *exact,
+                known_only: typed.is_some(),
+                provenance: *provenance,
+            },
+            reading,
+        )
+        .map(|rows| Some(Source::Owned(rows))),
     }
 }
 
@@ -630,8 +607,6 @@ fn file_rows(
     let FileInput { index, view, kind, typed } = *file;
     let Reading { context, scan, counters, batch_size: _ } = reading;
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
-    let memory = MemoryConsumer::new("history input").register(context.memory_pool());
-    memory.try_grow(size_of::<FileRows>())?;
     let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
     let direction = scan.map(|scan| scan.reverse).unwrap_or(Direction::Forward);
     let prefix = typed.map(|typed| history::slot(entry, &typed.prefix));
@@ -652,7 +627,6 @@ fn file_rows(
     let control = context.session_config().get_extension::<StatementControl>();
     let reader = Box::new(FileRows {
         index,
-        memory,
         cursor,
         delivery: Delivery {
             counters,
@@ -701,9 +675,7 @@ fn point_rows(
     let PointKey { entry, block, blocks, prefix, exact, provenance, known_only: _ } = *key;
     let Reading { context, scan, counters, batch_size } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
-    let memory =
-        Arc::new(MemoryConsumer::new("point native inputs").register(context.memory_pool()));
-    let charge = crate::table::charge(memory)?;
+    let charge = Charge::default();
     let first_write = if key.known_only
         && matches!(provenance, shukuzo_store::availability::Provenance::Reported)
     {

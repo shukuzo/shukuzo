@@ -18,11 +18,10 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use futures::TryStreamExt as _;
 use parking_lot::Mutex;
 use prost::Message as _;
-use shukuzo_sql::flight::Server;
-use shukuzo_sql::session::Head;
 use tonic::Request;
 
-use crate::{memory, query, small};
+use crate::query::{self, Head};
+use crate::{memory, small};
 
 const ITERATIONS: u32 = 16;
 
@@ -100,14 +99,9 @@ fn close_action(response: &[arrow_flight::Result]) -> Action {
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
+    let owner = Head::new(store);
     let runtime = query::runtime();
-    let server = Server::new(
-        Arc::new(Head::new(store)),
-        memory::QUERY_BYTES,
-        1 << 30,
-        None,
-        runtime.handle().clone(),
-    );
+    let server = owner.server();
     let sequence = AtomicU64::new(0);
     let served = |request| {
         runtime.block_on(async {

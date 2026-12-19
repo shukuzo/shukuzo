@@ -3,8 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryBuilder, FixedSizeBinaryBuilder, RecordBatch, RecordBatchOptions,
-    TimestampMillisecondArray, UInt32Array,
+    ArrayRef, BinaryBuilder, FixedSizeBinaryBuilder, RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::TableProvider;
@@ -13,7 +12,6 @@ use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ColumnStatistics, DataFusionError, Result, ScalarValue, Statistics};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::analysis::{AnalysisContext, ExprBoundaries};
@@ -31,7 +29,7 @@ use datafusion::physical_plan::{
 };
 use either::Either;
 use parity_scale_codec::{Compact, Decode};
-use shukuzo_core::decode::program::bytes;
+use shukuzo_core::decode::program;
 use shukuzo_core::memory::Charge;
 use shukuzo_store::{StoreError, import};
 use sp_core::H256;
@@ -105,23 +103,6 @@ impl BlocksColumn {
 
     const fn needs_header(self) -> bool {
         !matches!(self, Self::Block | Self::Timestamp)
-    }
-
-    const fn bytes(self, rows: usize) -> usize {
-        match self {
-            Self::Block => rows * self.width() + size_of::<UInt32Array>(),
-            Self::Timestamp => {
-                rows * size_of::<i64>()
-                    + rows.div_ceil(8)
-                    + ROUNDING
-                    + size_of::<TimestampMillisecondArray>()
-            }
-            Self::Header
-            | Self::Hash
-            | Self::ParentHash
-            | Self::StateRoot
-            | Self::ExtrinsicsRoot => rows * self.width() + ROUNDING,
-        }
     }
 
     const fn width(self) -> usize {
@@ -406,7 +387,6 @@ struct Headers<'batch> {
     context: &'batch TaskContext,
     file: &'batch RangeInclusive<u32>,
     source: &'batch mut Option<Capture>,
-    memory: &'batch MemoryReservation,
     counters: Option<&'batch [Count; COUNTERS]>,
     control: Option<&'batch StatementControl>,
     held: Vec<Vec<u8>>,
@@ -436,7 +416,7 @@ impl BlocksTable {
                 range = selected;
             }
             if !range.is_empty()
-                && let Some((hash, _)) = relation::hash_equality(filter, "hash", session::STATEMENT)
+                && let Some((hash, _)) = relation::hash_equality(filter, "hash")
             {
                 range = match self
                     .client
@@ -460,8 +440,7 @@ impl BlocksTable {
         mut range: RangeInclusive<u32>,
     ) -> Result<RangeInclusive<u32>> {
         for filter in filters {
-            if let Some((times, _)) =
-                relation::span(filter, "timestamp", time::literal, session::STATEMENT)
+            if let Some((times, _)) = relation::span(filter, "timestamp", time::literal)
                 && !range.is_empty()
             {
                 range = time::select(&self.client, range, &times, filter)?;
@@ -483,8 +462,7 @@ impl BlocksTable {
         let source = self.clone();
         let batch_size = context.session_config().batch_size();
         let control = context.session_config().get_extension::<StatementControl>();
-        table::stream("block", Arc::clone(&self.schema), Arc::clone(&context), move |pending| {
-            let memory = Arc::clone(pending);
+        table::stream(Arc::clone(&self.schema), Arc::clone(&context), move || {
             let filter_columns: Vec<_> = BlocksColumn::filtered(predicate.as_deref()).collect();
             let width = source
                 .columns
@@ -501,22 +479,17 @@ impl BlocksTable {
             }
             let mut remaining = source.selected(None);
             let mut left = source.limit.unwrap_or(usize::MAX);
-            let mut condition = match predicate {
-                Some(predicate) => Some((predicate, table::charge(Arc::new(memory.new_empty()))?)),
-                None => None,
-            };
+            let mut condition = predicate.map(|predicate| (predicate, Charge::default()));
             let mut captured = None;
             Ok(core::iter::from_fn(move || {
                 if left == 0 {
                     return None;
                 }
                 let (file, range) = source.next_batch(&mut remaining, step.min(left), from)?;
-                let _ = memory.free();
                 let mut input = Headers {
                     context: &context,
                     file: &file,
                     source: &mut captured,
-                    memory: &memory,
                     counters: counters.as_ref(),
                     control: control.as_deref(),
                     held: Vec::new(),
@@ -644,7 +617,6 @@ impl BlocksTable {
         selected: Option<&[u32]>,
         input: &mut Headers<'_>,
     ) -> Result<RecordBatch> {
-        let memory = input.memory;
         let numbers = match selected {
             Some(values) => Either::Left(values.iter().copied()),
             None => Either::Right(self.numbers(range.clone())),
@@ -656,10 +628,8 @@ impl BlocksTable {
         let mut hashes = Vec::new();
         let mut headers = None;
         for &column in fields {
-            memory.try_grow(column.bytes(rows))?;
             if column == BlocksColumn::Header {
-                let payload = table::charge(Arc::new(memory.new_empty()))?;
-                headers = Some((BinaryBuilder::with_capacity(rows, 0), payload));
+                headers = Some((BinaryBuilder::with_capacity(rows, 0), Charge::default()));
             } else if column.needs_header() {
                 hashes.push((column, FixedSizeBinaryBuilder::with_capacity(rows, HASH_WIDTH)));
             }
@@ -728,7 +698,7 @@ impl BlocksTable {
                     return Err(missing(required));
                 }
                 if let Some((builder, charge)) = &mut headers {
-                    bytes::append(builder, encoded, charge)
+                    program::bytes::append(builder, encoded, charge)
                         .map_err(crate::error::external("block"))?;
                 }
                 for (column, builder) in &mut *hashes {
@@ -776,8 +746,6 @@ impl BlocksTable {
             .headers(capture.id, ranges, self.direction())
             .map_err(|failure| failure.into_error().context("block"))?;
         input.record(&[requested, payloads, decodes]);
-        let bytes = rows.0.iter().map(Vec::capacity).sum::<usize>();
-        input.memory.try_grow(rows.0.capacity() * size_of::<Vec<u8>>() + bytes)?;
         input.held = rows.0;
         Ok(())
     }
@@ -861,9 +829,7 @@ pub(crate) fn exact_bounds(
     name: &str,
     blocks: RangeInclusive<u32>,
 ) -> Option<RangeInclusive<u32>> {
-    let (span, Exact::Yes) = relation::block_span(filter, name, session::STATEMENT)? else {
-        return None;
-    };
+    let (span, Exact::Yes) = relation::block_span(filter, name)? else { return None };
     Some(relation::clamp_blocks(&span, blocks))
 }
 
@@ -873,7 +839,7 @@ pub(crate) fn narrowed_bounds(
     name: &str,
     blocks: RangeInclusive<u32>,
 ) -> Option<RangeInclusive<u32>> {
-    let (span, _) = relation::block_span(filter, name, session::STATEMENT)?;
+    let (span, _) = relation::block_span(filter, name)?;
     Some(relation::clamp_blocks(&span, blocks))
 }
 
@@ -893,6 +859,3 @@ fn nulls(column: BlocksColumn) -> ColumnStatistics {
         statistics
     }
 }
-
-/// The bytes by which a column's buffers can exceed what they hold.
-const ROUNDING: usize = 256;

@@ -19,7 +19,7 @@ async fn kept_history_ordered_limits_match_full_scan() {
         &tests::statement(&session),
         entry.clone(),
         4093..=4095,
-        tests::fields(session.tables(), entry, 4093..=4095),
+        tests::fields(&session, entry, 4093..=4095),
     )
     .unwrap();
     let context = tests::context(&session);
@@ -91,7 +91,7 @@ async fn kept_history_orders_the_rows_an_inner_limit_kept() {
         &tests::statement(&session),
         entry.clone(),
         4093..=4095,
-        tests::fields(session.tables(), entry, 4093..=4095),
+        tests::fields(&session, entry, 4093..=4095),
     )
     .unwrap();
     let context = tests::context(&session);
@@ -297,7 +297,7 @@ async fn offsets_over_history_match_sorted_slices() {
         &tests::statement(&session),
         entry.clone(),
         4093..=4095,
-        tests::fields(session.tables(), entry, 4093..=4095),
+        tests::fields(&session, entry, 4093..=4095),
     )
     .unwrap();
     let context = tests::context(&session);

@@ -1,4 +1,5 @@
 use std::io::Write as _;
+use std::sync::{Mutex, Weak};
 
 use shukuzo_test_support::runtime;
 
@@ -7,8 +8,66 @@ use super::*;
 pub(crate) const FIRST: u32 = 4094;
 pub(crate) const LAST: u32 = 4095;
 
+static LOOPBACKS: Mutex<Vec<(Weak<Client>, std::thread::JoinHandle<()>)>> = Mutex::new(Vec::new());
+
+pub(crate) fn drain() {
+    let mut active = LOOPBACKS.lock().unwrap();
+    let mut keep = Vec::with_capacity(active.len());
+    let mut join = Vec::new();
+    for (client, handle) in active.drain(..) {
+        if client.strong_count() == 0 {
+            join.push(handle);
+        } else {
+            keep.push((client, handle));
+        }
+    }
+    *active = keep;
+    drop(active);
+    for handle in join {
+        let _ = handle.join();
+    }
+}
+
+fn loopback_view(
+    view: ReadView,
+    at: Option<&BlockId<Block>>,
+    reads: ReadGate,
+) -> Result<Option<Arc<Client>>, DataFusionError> {
+    let (client, server) = UnixStream::pair().map_err(|error| Failure::from(error).into_error())?;
+    let server = Arc::new(server);
+    let forms = forms_for(view.store(), &server, |socket| socket);
+    let publication = Publication::capture(view, at, forms, reads).map_err(Failure::into_error)?;
+    let handle = std::thread::Builder::new()
+        .name(String::from("shukuzo-boundary-test"))
+        .spawn(move || {
+            let _ = serve(server, |socket| socket, publication);
+        })
+        .map_err(|error| Failure::from(error).into_error())?;
+    let connected =
+        Client::connect(client).map(|client| client.map(Arc::new)).map_err(Failure::into_error)?;
+    if let Some(ref client) = connected {
+        LOOPBACKS.lock().unwrap().push((Arc::downgrade(client), handle));
+    } else {
+        let _ = handle.join();
+    }
+    Ok(connected)
+}
+
+pub(crate) fn loopback(
+    store: &Arc<Store>,
+    at: Option<&BlockId<Block>>,
+    reads: ReadGate,
+) -> Result<Option<Arc<Client>>, DataFusionError> {
+    loopback_view(store.read_view(), at, reads)
+}
+
 pub(crate) fn connect(view: ReadView, head: &Finalized) -> Result<Arc<Client>, DataFusionError> {
-    loopback(view, Some(&BlockId::Hash(head.hash())), ReadGate::new(core::num::NonZeroUsize::MIN))
+    Ok(loopback_view(
+        view,
+        Some(&BlockId::Hash(head.hash())),
+        ReadGate::new(core::num::NonZeroUsize::MIN),
+    )?
+    .expect("connecting to a known finalized head captures a publication"))
 }
 
 pub(crate) fn entry() -> Entry {
@@ -127,7 +186,6 @@ fn malformed_requests_release_all_captures() {
         let (socket, server) = pair(store.read_view());
         let client = Client::connect(socket).unwrap().unwrap();
         let _ = client.history(history()).unwrap();
-
         assert!(Arc::strong_count(&store) > baseline);
         let _ = client.wire.lock().call::<(), _>(&invalid).unwrap_err();
         assert_eq!(server.join().unwrap(), Err(expected));
@@ -151,7 +209,13 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
     let baseline = Arc::strong_count(&store);
     let (socket, server) = pair(store.read_view());
     let client = Client::connect(socket).unwrap().unwrap();
-    let _ = client.history(history()).unwrap();
+    let id = client.history(history()).unwrap();
+    for _ in 0..32 {
+        let scan = client
+            .scan(id, file::Storage::Changes(entry()), blocks(), Direction::Forward, None)
+            .unwrap();
+        let _ = client.visit(scan, NonZeroU32::MIN).unwrap();
+    }
     let request = Request::Pairs(Pairs {
         entry: entry(),
         pairs: vec![(None, FIRST); 800_000],
@@ -222,7 +286,7 @@ fn ten_thousand_scans_exhaust_only_their_own_call() {
         })
         .unwrap_err();
     assert_eq!(error, Failure::Limit);
-    let status = Status::from(crate::wording(&error.into_error()));
+    let status = Status::from(crate::error::wording(&error.into_error()));
     assert_eq!(status.code(), Code::ResourceExhausted);
     assert!(status.message().contains("node call memory exceeds"), "{status}");
     assert_eq!(server.join().unwrap(), Err(Failure::Limit));

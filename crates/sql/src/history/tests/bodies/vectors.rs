@@ -110,7 +110,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
             &tests::statement(&session),
             records.clone(),
             4094..=4095,
-            tests::fields(session.tables(), records, 4094..=4095),
+            tests::fields(&session, records, 4094..=4095),
         )
         .unwrap();
         let _ = context.register_table("records", Arc::new(source)).unwrap();

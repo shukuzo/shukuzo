@@ -17,9 +17,8 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use futures::TryStreamExt as _;
-use shukuzo_kernel::limits::Depth;
 
-use crate::{call, session};
+use crate::call;
 
 const TABLE_COLUMNS: &[&str] = &["table_catalog", "table_schema", "table_name"];
 const ROUTINE_COLUMNS: &[&str] = &["specific_name", "routine_name"];
@@ -239,7 +238,7 @@ fn pushdown(
 ) -> Vec<TableProviderFilterPushDown> {
     let mut supported = Vec::with_capacity(filters.len());
     for filter in filters {
-        supported.push(if name_filter(filter, columns, session::STATEMENT) {
+        supported.push(if name_filter(filter, columns) {
             accepted.clone()
         } else {
             TableProviderFilterPushDown::Unsupported
@@ -264,27 +263,42 @@ fn compile_filters(
     Ok((Arc::new(names), compiled))
 }
 
-fn name_filter(expr: &Expr, columns: &[&str], depth: Depth) -> bool {
-    let Some(below) = depth.descend() else { return false };
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only name comparisons can filter discovery"
-    )]
-    match expr {
-        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
-            name_filter(&binary.left, columns, below) && name_filter(&binary.right, columns, below)
+fn name_filter(expr: &Expr, columns: &[&str]) -> bool {
+    let mut stack = vec![expr];
+    // Bound: each pop inspects one node of the finite filter expression tree.
+    while let Some(current) = stack.pop() {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "only name comparisons can filter discovery"
+        )]
+        match current {
+            Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
+                stack.push(&binary.right);
+                stack.push(&binary.left);
+            }
+            Expr::Not(input) => stack.push(input),
+            Expr::BinaryExpr(binary) => {
+                let left_name = name(&binary.left, columns) && literal(&binary.right);
+                let compares_names =
+                    left_name || (name(&binary.right, columns) && literal(&binary.left));
+                if !(matches!(binary.op, Operator::Eq | Operator::NotEq) && compares_names) {
+                    return false;
+                }
+            }
+            Expr::Like(like) => {
+                if !(name(&like.expr, columns) && literal(&like.pattern)) {
+                    return false;
+                }
+            }
+            Expr::InList(list) => {
+                if !(name(&list.expr, columns) && list.list.iter().all(literal)) {
+                    return false;
+                }
+            }
+            _ => return false,
         }
-        Expr::Not(input) => name_filter(input, columns, below),
-        Expr::BinaryExpr(binary) => {
-            let left_name = name(&binary.left, columns) && literal(&binary.right);
-            let compares_names =
-                left_name || (name(&binary.right, columns) && literal(&binary.left));
-            matches!(binary.op, Operator::Eq | Operator::NotEq) && compares_names
-        }
-        Expr::Like(like) => name(&like.expr, columns) && literal(&like.pattern),
-        Expr::InList(list) => name(&list.expr, columns) && list.list.iter().all(literal),
-        _ => false,
     }
+    true
 }
 
 fn literal(expr: &Expr) -> bool {

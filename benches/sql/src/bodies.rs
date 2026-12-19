@@ -13,12 +13,12 @@ use arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use parity_scale_codec::Encode;
-use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, HeaderProof};
 
-use crate::{memory, query, slice, small};
+use crate::query::{self, Head};
+use crate::{memory, slice, small};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;

@@ -27,7 +27,7 @@ use datafusion::physical_plan::windows::WindowAggExec;
 use datafusion::physical_plan::{self, ExecutionPlan};
 use futures::{Stream, TryStreamExt as _, stream};
 
-use crate::session::pool::Cost;
+use crate::session::control::Cost;
 
 pub(crate) mod reader;
 #[cfg(test)]

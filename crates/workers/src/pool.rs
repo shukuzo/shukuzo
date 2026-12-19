@@ -10,6 +10,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 
@@ -194,6 +195,12 @@ pub struct Pool<K> {
     key: watch::Sender<K>,
 }
 
+impl<K> Clone for Pool<K> {
+    fn clone(&self) -> Self {
+        Self { requests: self.requests.clone(), key: self.key.clone() }
+    }
+}
+
 impl<K: PartialEq> Pool<K> {
     /// Await an admitted worker. Dropping the future withdraws the request.
     pub async fn acquire(&self) -> Option<Call> {
@@ -222,6 +229,26 @@ pub struct Supervisor<K> {
     max_workers: usize,
     pre_fork: usize,
     memory: Arc<Memory>,
+    binary: Option<PathBuf>,
+}
+
+/// Initial pool state once the first zygote has loaded and frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Started {
+    /// Total query budget in bytes (`0` off Linux).
+    pub budget: usize,
+    /// Frozen zygote image in bytes (`0` off Linux).
+    pub image: usize,
+    /// Pool bytes free after reserving the initial zygote (`0` off Linux).
+    pub pool: usize,
+    /// Maximum workers alive at once.
+    pub max_workers: usize,
+}
+
+/// A supervisor whose initial zygote has already started and passed its platform checks.
+pub struct Running<K> {
+    supervisor: Supervisor<K>,
+    parent: Parent,
 }
 
 struct Memory {
@@ -289,7 +316,9 @@ struct Abnormal {
 
 impl Abnormal {
     fn is_abnormal(status: ExitStatus) -> bool {
-        !status.success() && status.code() != Some(shukuzo_allocator::EXIT_ALLOCATION)
+        !status.success()
+            && status.code() != Some(shukuzo_allocator::EXIT_ALLOCATION)
+            && status.code() != Some(zygote::EXIT_STACK)
     }
 
     fn record<W: Write>(&mut self, status: ExitStatus, output: &mut W) -> io::Result<()> {
@@ -338,6 +367,7 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
         max_workers,
         pre_fork,
         memory,
+        binary: None,
     };
     Ok((Pool { requests, key }, supervisor))
 }
@@ -659,21 +689,50 @@ fn handle_worker_settle(
     }
 }
 
+fn spawn_zygote(
+    binary: Option<&Path>,
+    memory: &Memory,
+    inherited: UnixStream,
+) -> io::Result<Child> {
+    let executable = match binary {
+        Some(path) => path.to_path_buf(),
+        None =>
+        {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the zygote is the running executable, never an operator path"
+            )]
+            std::env::current_exe()?
+        }
+    };
+    let mut command = Command::new(executable);
+    if cfg!(target_os = "linux") {
+        let _ = command
+            .env(zygote::QUERY, format!("{}", memory.query))
+            .env(zygote::STACK, format!("{}", memory.stack))
+            .env(zygote::BUDGET, format!("{}", memory.budget))
+            .env("MALLOC_CONF", MALLOC_CONF);
+    }
+    command.env(zygote::SOCKET, "0").stdin(Stdio::from(OwnedFd::from(inherited))).spawn()
+}
+
 impl Parent {
     async fn start(
         max_workers: usize,
         declaration: UnixStream,
         memory: Arc<Memory>,
+        binary: Option<&Path>,
     ) -> io::Result<Self> {
-        let Some(initial) = charge(memory.query) else {
-            return Err(Error::other("zygote memory charge overflow"));
-        };
-        if initial > memory.budget {
+        let (slot_floor, _) = slot_cost_for(0, &memory)?;
+        if memory.budget < slot_floor {
             return Err(Error::other(format!(
-                "query memory {} bytes is below the {initial} bytes required to start",
+                "query memory {} bytes is below the {slot_floor} bytes required to start",
                 memory.budget
             )));
         }
+        let Some(initial) = charge(memory.query) else {
+            return Err(Error::other("zygote memory charge overflow"));
+        };
         let zygote_hold = memory.reserve(initial).await;
         let (socket, inherited) = UnixStream::pair()?;
         socket.set_nonblocking(true)?;
@@ -681,24 +740,7 @@ impl Parent {
         let (grants_node, grants_zygote) = UnixStream::pair()?;
         grants_node.set_nonblocking(true)?;
         let mut grants_node = net::UnixStream::from_std(grants_node)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the zygote is the running executable, never an operator path"
-        )]
-        let binary = std::env::current_exe()?;
-        let mut command = Command::new(binary);
-        if cfg!(target_os = "linux") {
-            let _ = command
-                .env(zygote::QUERY, format!("{}", memory.query))
-                .env(zygote::STACK, format!("{}", memory.stack))
-                .env(zygote::BUDGET, format!("{}", memory.budget))
-                .env("MALLOC_CONF", MALLOC_CONF);
-        }
-        let mut child = command
-            .env(zygote::SOCKET, "0")
-            .stdin(Stdio::from(OwnedFd::from(inherited)))
-            .spawn()?;
-        drop(command);
+        let mut child = spawn_zygote(binary, &memory, inherited)?;
         let count = u32::try_from(max_workers).map_err(Error::other)?;
         let outcome: io::Result<_> = async {
             pass(&pipe, count, &[declaration.as_fd(), grants_zygote.as_fd()]).await?;
@@ -885,55 +927,45 @@ fn record_retiring<W: Write>(
 }
 
 impl<K> Supervisor<K> {
+    /// Launch zygotes from `binary` instead of the current executable.
+    #[must_use]
+    pub fn with_binary(mut self, binary: PathBuf) -> Self {
+        self.binary = Some(binary);
+        self
+    }
+
+    /// Start the initial zygote, validating the budget and platform limits before serving.
+    pub async fn start<F: FnMut(&K) -> io::Result<UnixStream>>(
+        mut self,
+        mut load: F,
+    ) -> io::Result<(Started, Running<K>)> {
+        let declaration = load(&self.key.borrow_and_update())?;
+        let parent = Parent::start(
+            self.max_workers,
+            declaration,
+            Arc::clone(&self.memory),
+            self.binary.as_deref(),
+        )
+        .await?;
+        let started = Started {
+            budget: self.memory.budget,
+            image: parent.image,
+            pool: self.memory.free(),
+            max_workers: self.max_workers,
+        };
+        Ok((started, Running { supervisor: self, parent }))
+    }
+
     /// Start a zygote for each distinct declaration, retaining at most one retiring parent.
     /// Each load supplies a fresh worker-side socket for the current declaration.
     pub async fn run<F: FnMut(&K) -> io::Result<UnixStream>, W: Write + Send>(
-        mut self,
+        self,
         mut load: F,
         output: &mut W,
     ) -> io::Result<()> {
-        let permits = Arc::new(Semaphore::new(self.max_workers));
-        let mut retiring = JoinSet::new();
-        let mut abnormal = Abnormal::default();
-        // Bound: each generation ends on shutdown, a key change or loss of the control connection.
-        loop {
-            let declaration = load(&self.key.borrow_and_update())?;
-            let mut parent =
-                Parent::start(self.max_workers, declaration, Arc::clone(&self.memory)).await?;
-            if cfg!(target_os = "linux") {
-                writeln!(
-                    output,
-                    "query memory {} bytes, image {} bytes, {} pool bytes, {} max workers, limit enforced",
-                    self.memory.budget,
-                    parent.image,
-                    self.memory.free(),
-                    self.max_workers
-                )?;
-            } else {
-                writeln!(
-                    output,
-                    "query memory is not bounded on this platform, {} max workers",
-                    self.max_workers
-                )?;
-            }
-            match self.serve(&permits, &mut parent, &mut retiring, &mut abnormal, output).await {
-                Ok(true) => {
-                    let _ = retiring.spawn(parent.retire());
-                }
-                Ok(false) => {
-                    let stopped = parent.retire().await;
-                    if let Some(previous) = retiring.join_next().await {
-                        abnormal.record_all(&previous??, output)?;
-                    }
-                    abnormal.record_all(&stopped?, output)?;
-                    return Ok(());
-                }
-                Err(error) => {
-                    let status = parent.finish().await?;
-                    writeln!(output, "query zygote stopped ({status}): {error}")?;
-                }
-            }
-        }
+        let (started, running) = self.start(&mut load).await?;
+        write_start(&started, output)?;
+        running.run(load, output).await
     }
 
     async fn serve<W: Write + Send>(
@@ -1007,6 +1039,75 @@ impl<K> Supervisor<K> {
                 }
                 () = &mut notified => {}
             }
+        }
+    }
+}
+
+fn write_start<W: Write>(started: &Started, output: &mut W) -> io::Result<()> {
+    if cfg!(target_os = "linux") {
+        writeln!(
+            output,
+            "query memory {} bytes, image {} bytes, {} pool bytes, {} max workers, limit enforced",
+            started.budget, started.image, started.pool, started.max_workers
+        )
+    } else {
+        writeln!(
+            output,
+            "query memory is not bounded on this platform, {} max workers",
+            started.max_workers
+        )
+    }
+}
+
+impl<K> Running<K> {
+    /// Drive the started zygote and every subsequent declaration generation until shutdown.
+    pub async fn run<F: FnMut(&K) -> io::Result<UnixStream>, W: Write + Send>(
+        mut self,
+        mut load: F,
+        output: &mut W,
+    ) -> io::Result<()> {
+        let permits = Arc::new(Semaphore::new(self.supervisor.max_workers));
+        let mut retiring = JoinSet::new();
+        let mut abnormal = Abnormal::default();
+        let mut parent = self.parent;
+        // Bound: each generation ends on shutdown, a key change or loss of the control connection.
+        loop {
+            match self
+                .supervisor
+                .serve(&permits, &mut parent, &mut retiring, &mut abnormal, output)
+                .await
+            {
+                Ok(true) => {
+                    let _ = retiring.spawn(parent.retire());
+                }
+                Ok(false) => {
+                    let stopped = parent.retire().await;
+                    if let Some(previous) = retiring.join_next().await {
+                        abnormal.record_all(&previous??, output)?;
+                    }
+                    abnormal.record_all(&stopped?, output)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    let status = parent.finish().await?;
+                    writeln!(output, "query zygote stopped ({status}): {error}")?;
+                }
+            }
+            let declaration = load(&self.supervisor.key.borrow_and_update())?;
+            parent = Parent::start(
+                self.supervisor.max_workers,
+                declaration,
+                Arc::clone(&self.supervisor.memory),
+                self.supervisor.binary.as_deref(),
+            )
+            .await?;
+            let started = Started {
+                budget: self.supervisor.memory.budget,
+                image: parent.image,
+                pool: self.supervisor.memory.free(),
+                max_workers: self.supervisor.max_workers,
+            };
+            write_start(&started, output)?;
         }
     }
 }

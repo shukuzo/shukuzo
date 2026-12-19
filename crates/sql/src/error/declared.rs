@@ -4,7 +4,6 @@ use core::ops::RangeInclusive;
 
 use arrow::datatypes::Field;
 use datafusion::common::{DataFusionError, Result, TableReference};
-use shukuzo_core::memory::Charge;
 use shukuzo_store::StoreError;
 use shukuzo_store::code::declared::{Held, Kind, Outcomes, Run, Runtime, Unread};
 
@@ -29,14 +28,12 @@ impl Rule {
         client: &Client,
         block: u32,
         written: &dyn core::fmt::Display,
-        charge: &mut Charge,
     ) -> Result<Run> {
         let Some(run) =
             client.runtime_runs(block..=block).map_err(error::remote("declarations"))?.pop()
         else {
             return Err(self.missing(client, block));
         };
-        crate::table::retain(&run, charge)?;
         self.check(client, &run, written)?;
         Ok(run)
     }
@@ -285,14 +282,12 @@ pub(crate) fn failure(
     written: &dyn core::fmt::Display,
     what: &str,
     reason: Option<&Unread>,
-    charge: &mut Charge,
 ) -> Result<DataFusionError> {
     let Some(run) =
         client.runtime_runs(block..=block).map_err(error::remote("declarations"))?.pop()
     else {
         return Err(missing_runtime(client, "declarations", block));
     };
-    crate::table::retain(&run, charge)?;
     Ok(failed_run(&run, written, what, reason))
 }
 
@@ -303,12 +298,10 @@ pub(crate) fn failed_post_state(
     written: &dyn core::fmt::Display,
     what: &str,
     reason: Option<&Unread>,
-    charge: &mut Charge,
 ) -> Result<DataFusionError> {
     let Some(run) = client.post_state_runtime(block).map_err(error::remote("declarations"))? else {
         return Err(error::external("declarations")(StoreError::RecordMismatch));
     };
-    crate::table::retain(&run, charge)?;
     Ok(failed_run(&run, written, what, reason))
 }
 

@@ -11,7 +11,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::Volatility;
 use futures::TryStreamExt as _;
 
-use crate::session::Head;
+use crate::session::tests::Head;
 
 #[tokio::test]
 async fn partitions_and_aggregates_preserve_answers() {
@@ -19,7 +19,7 @@ async fn partitions_and_aggregates_preserve_answers() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut head = Head::new(store);
     let count = Arc::clone(&calls);
-    head.template.scalar_functions().get_or_insert_default().push(Arc::new(
+    head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
         datafusion::logical_expr::create_udf(
             "observe_number",
             vec![DataType::UInt32],
@@ -81,7 +81,6 @@ async fn partitions_and_aggregates_preserve_answers() {
             "SELECT count(*) AS count, sum(block) AS total FROM blocks",
         ] {
             let session = head.session(None, bytes).unwrap().unwrap();
-            let pool = Arc::clone(&session.state().runtime_env().memory_pool);
             let stream = session.stream(sql, Vec::new()).await.unwrap();
             let batches: Vec<_> = stream.try_collect().await.unwrap();
             let oracle = sql.replace("sum(block)", "sum(CAST(block AS DECIMAL(28, 0)))");
@@ -90,8 +89,6 @@ async fn partitions_and_aggregates_preserve_answers() {
                 arrow::compute::concat_batches(&expected.schema(), &batches).unwrap(),
                 expected
             );
-            drop(batches);
-            assert_eq!(pool.reserved(), 0, "{sql}");
         }
     }
 }
@@ -102,8 +99,7 @@ async fn collect(stream: SendableRecordBatchStream) -> Vec<RecordBatch> {
 
 #[test]
 fn statement_control_deduplicates_blocks_and_sums_bytes_across_deliveries() {
-    let pool = Arc::new(crate::session::pool::Pool::new(1 << 20));
-    let control = crate::session::control::StatementControl::new(pool);
+    let control = crate::session::control::StatementControl::default();
     let mut reference = BTreeSet::new();
     let mut expected_bytes: u64 = 0;
 

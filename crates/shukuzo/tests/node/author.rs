@@ -260,7 +260,7 @@ async fn a_warp_authority_starts_before_genesis_state_and_keeps_its_worker_key()
         assert!(partial.parts.client.info().finalized_state.is_none());
         let keystore = partial.parts.keystore_container.keystore();
         assert_eq!(keystore.sr25519_public_keys(key), keys);
-        let service::Started { task_manager, shutdown, .. } = service::start(
+        let service::Started { task_manager, shutdown, network: _, rpc: _ } = service::start(
             crate::rpc::rpc_listeners(&config, command.run()),
             config,
             partial,

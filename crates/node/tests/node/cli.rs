@@ -276,7 +276,7 @@ fn the_protected_node_authors_with_alice() {
     assert!(!run.mdns);
 }
 
-/// RunCmd and the extra options at Subtensor c105acbef, node/src/{cli,ethereum}.rs.
+/// `RunCmd` and the extra options at Subtensor c105acbef, node/src/{cli,ethereum}.rs.
 fn node_options() -> Vec<(&'static str, Takes)> {
     include_str!("../../../../vectors/sdk/run.txt")
         .lines()

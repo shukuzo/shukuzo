@@ -215,6 +215,35 @@ static TRACKED_BYTES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
+    reason = "standalone high-water writable data bytes of the single-threaded worker"
+)]
+static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "linux")]
+fn record_peak(bytes: usize) {
+    // reason: single-threaded process tracks its high-water writable data bytes.
+    let _ = PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
+}
+
+/// Mapped writable data high-water mark of this worker in bytes, or `0` outside a bounded worker.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn peak_bytes() -> usize {
+    let current = data_bytes().unwrap_or(0);
+    // reason: single-threaded process reads and updates its high-water writable data bytes.
+    PEAK_BYTES.fetch_max(current, Ordering::Relaxed).max(current)
+}
+
+/// Mapped writable data high-water mark in bytes (`0` where query memory is unbounded).
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub const fn peak_bytes() -> usize {
+    0
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_types,
     reason = "standalone /proc/self/statm descriptor owned by the single-threaded process"
 )]
 static STATM: AtomicI32 = AtomicI32::new(-1);
@@ -377,7 +406,9 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
 pub fn arm(grants: UnixStream) -> io::Result<()> {
     // reason: the zygote set the worker floor before fork.
     apply_limit(FLOOR_BYTES.load(Ordering::Relaxed))?;
-    let _ = open_statm()?;
+    let current = open_statm()?;
+    // reason: reset the high-water mark to this worker's starting mapped image.
+    PEAK_BYTES.store(current, Ordering::Relaxed);
     // reason: publish the socket after setting the floor and tracking state.
     GRANTS.store(grants.into_raw_fd(), Ordering::Relaxed);
     Ok(())
@@ -545,6 +576,7 @@ fn settle_inner(want: usize) -> Settlement {
         return Settlement::Inactive;
     }
     let Some(count) = data_bytes() else { exit_grant() };
+    record_peak(count);
     // reason: single-threaded process reads its own current soft limit.
     let current = SOFT_BYTES.load(Ordering::Relaxed);
     // Any jemalloc `base` mapping runs under `RLIMIT_DATA`, so `count > current` can only come
@@ -656,6 +688,9 @@ unsafe extern "C" fn extent_alloc(
     let mapped = unsafe { alloc_fn(default, new_addr, size, alignment, zero, commit, arena_ind) };
     if let Some(count) = settled {
         let added = if mapped.is_null() { 0 } else { size };
+        if added > 0 {
+            record_peak(count.saturating_add(added));
+        }
         update_tracked(count, added);
         if mapped.is_null() {
             let _ = settle(0);

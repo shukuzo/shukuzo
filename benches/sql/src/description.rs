@@ -12,11 +12,10 @@ use arrow_flight::{FlightDescriptor, SchemaAsIpc, SchemaResult};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
 use prost::Message as _;
-use shukuzo_sql::flight::Server;
-use shukuzo_sql::session::Head;
 use tonic::Request;
 
-use crate::{functions, memory, query, small};
+use crate::query::{self, Head};
+use crate::{functions, small};
 
 const ITERATIONS: u32 = 32;
 
@@ -42,13 +41,7 @@ pub(crate) fn run() {
         });
         SchemaResult::try_from(SchemaAsIpc::new(&schema, &IpcWriteOptions::default())).unwrap()
     };
-    let server = Server::new(
-        Arc::clone(&owner),
-        memory::QUERY_BYTES,
-        1 << 30,
-        None,
-        runtime.handle().clone(),
-    );
+    let server = owner.server();
     for fields in [1, 16, 256] {
         let columns = (0..fields)
             .map(|index| format!("{} AS value_{index}", index + 2))

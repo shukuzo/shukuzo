@@ -20,12 +20,12 @@ use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use parity_scale_codec::Encode as _;
-use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::{Finalized, Row};
 use shukuzo_store::import::{Direction, HeaderProof};
 
-use crate::{functions, memory, query, slice, small};
+use crate::query::{self, Head};
+use crate::{functions, memory, slice, small};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;

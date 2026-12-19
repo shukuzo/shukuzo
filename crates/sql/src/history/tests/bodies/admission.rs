@@ -1,14 +1,12 @@
 //! A history scan decodes only the blocks the filters it receives admit: an account's
 //! extrinsics, found by the blocks it signed in and joined to their events, decode the events
 //! of those blocks, wherever they lie in the scanned files.
-use core::num::NonZeroUsize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::{Int64Type, UInt32Type};
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, TrackConsumersPool};
 use frame_metadata::v15;
 use parity_scale_codec::Encode as _;
 use shukuzo_store::Store;
@@ -17,11 +15,11 @@ use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 
+use crate::history::tests;
 use crate::history::tests::bodies::{
     Call, Event, EventRecord, Ledger, LedgerEvent, Phase, metadata,
 };
-use crate::history::{Scan, tests};
-use crate::session::{Head, Session};
+use crate::session::Session;
 
 /// The blocks the store keeps, closed in the 32-block files 4064 to 4095 and 4096 to 4127.
 const KEPT: core::ops::RangeInclusive<u32> = 4093..=4127;
@@ -259,6 +257,7 @@ async fn newest_calls_read_only_entered_runs() {
     assert_eq!(reads.passes(), 5);
 
     drop((reads, session, store));
+    crate::boundary::tests::drain();
     {
         let database = redb::Database::open(directory.path().join("store.redb")).unwrap();
         let write = database.begin_write().unwrap();
@@ -291,165 +290,4 @@ async fn forward_calls_read_each_run_once() {
     let blocks = rows.column(0).as_primitive::<UInt32Type>();
     assert!(blocks.values().iter().copied().eq(FIRST..FIRST + BLOCKS));
     assert_eq!(reads.passes(), BLOCKS as usize);
-}
-
-/// Equal declarations in successive runtimes hold one decoder reservation.
-#[tokio::test]
-async fn held_value_programs_are_charged_to_the_selection() {
-    let (_directory, store, _) = store(Fixture::Upgrades);
-    let head = Head::new(Arc::clone(&store));
-    event_payloads(&head).await;
-    for (table, projection, count) in [
-        ("changes.Ledger.Record", "value.phase", BLOCKS),
-        ("extrinsics", r#"address."Id""#, BLOCKS),
-        ("calls", "encoded", BLOCKS),
-        ("calls", "encoded", 1),
-    ] {
-        let tracked = Arc::new(TrackConsumersPool::new(
-            GreedyMemoryPool::new(64 << 20),
-            NonZeroUsize::new(1).unwrap(),
-        ));
-        let pool: Arc<dyn MemoryPool> = tracked.clone();
-        let declared = head.declared(None).unwrap().unwrap();
-        let session = head.served(&declared, Arc::clone(&pool)).unwrap();
-        let before = pool.reserved();
-        let reads = crate::probe::tests::Watch::bodies(&store);
-        let (logical, _) = session
-            .prepare(
-                &format!(
-                    "SELECT block, {projection} FROM {table} WHERE block BETWEEN {FIRST} AND {}",
-                    FIRST + count - 1
-                ),
-                Vec::new(),
-                false,
-            )
-            .await
-            .unwrap();
-        let physical = session.state().create_physical_plan(&logical).await.unwrap();
-        let mut selections = Vec::new();
-        let _ = physical
-            .apply(|plan| {
-                if let Some(scan) = plan.downcast_ref::<Scan>() {
-                    selections.push(scan.clone());
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-            .unwrap();
-        let [scan] = selections.as_slice() else {
-            panic!("one history scan, not {}", selections.len());
-        };
-        let source = &scan.source;
-        let selection_refs = source.selection.as_ref().map(|(memory, paths, fields)| {
-            if table == "extrinsics" {
-                let arrow::datatypes::DataType::Struct(members) =
-                    fields.field_with_name("address").unwrap().data_type()
-                else {
-                    panic!("the address has variants");
-                };
-                assert_eq!(members.len(), 1);
-                assert!(members.find("Id").is_some());
-            } else {
-                assert!(!paths.as_ref().unwrap().is_empty());
-            }
-            let metrics: Vec<_> = tracked
-                .metrics()
-                .into_iter()
-                .filter(|metric| metric.name == memory.consumer().name())
-                .collect();
-            let [metric] = metrics.as_slice() else {
-                panic!("one selection consumer: {metrics:?}");
-            };
-            assert_eq!(metric.reserved, memory.size());
-            assert_eq!(
-                metric.peak, metric.reserved,
-                "the selection retains all charges made while narrowing its paths"
-            );
-            (Arc::downgrade(memory), Arc::downgrade(fields))
-        });
-        if table == "extrinsics" {
-            assert!(selection_refs.is_some());
-        }
-        assert_eq!(reads.passes(), 0, "planned {table}");
-        let planned = pool.reserved();
-        let config = session.state().config().clone().with_batch_size(1);
-        // Charge input buffers separately so only the projection changes the statement's figure.
-        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(GreedyMemoryPool::new(64 << 20)))
-            .build_arc()
-            .unwrap();
-        let input = datafusion::execution::TaskContext::default()
-            .with_session_config(config)
-            .with_runtime(runtime);
-        let output = crate::table::charge(Arc::new(scan.projection_memory.new_empty())).unwrap();
-        let mut batches = crate::history::batches::batches(
-            Arc::clone(source),
-            Arc::new(input),
-            Some(scan.clone()),
-            None,
-            output,
-        )
-        .unwrap();
-        let mut reserved = None;
-        let mut blocks = Vec::new();
-        for batch in batches.by_ref() {
-            let batch = batch.unwrap();
-            let numbers = batch.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
-            blocks.extend_from_slice(numbers.values());
-            drop(batch);
-            let held = pool.reserved();
-            assert!(held > planned, "{table}");
-            assert_eq!(*reserved.get_or_insert(held), held, "{table}");
-        }
-        blocks.sort_unstable();
-        assert!(blocks.into_iter().eq(FIRST..FIRST + count), "{table}");
-        drop(batches);
-        assert_eq!(pool.reserved(), planned, "{table}");
-        let total = if table == "changes.Ledger.Record" { 0 } else { count as usize };
-        assert_eq!(reads.passes(), total, "executed {table}");
-        let retained = Arc::clone(source);
-        drop((selections, physical, logical));
-        if let Some((memory, paths)) = &selection_refs {
-            assert!(memory.strong_count() > 0);
-            assert!(paths.strong_count() > 0);
-        }
-        drop(retained);
-        if let Some((memory, paths)) = &selection_refs {
-            assert_eq!(memory.strong_count(), 0);
-            assert_eq!(paths.strong_count(), 0);
-        }
-        assert_eq!(pool.reserved(), before, "the plan releases its selection");
-    }
-}
-
-/// The last event program ends with the stream even while the plan is held.
-async fn event_payloads(head: &Head) {
-    let declared = head.declared(None).unwrap().unwrap();
-    for (table, column) in [("events", "encoded"), ("events.Ledger.Stored", "value")] {
-        for count in [1, BLOCKS] {
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-            let session = head.served(&declared, Arc::clone(&pool)).unwrap();
-            let before = pool.reserved();
-            let sql = format!(
-                "SELECT {column} FROM {table} WHERE block BETWEEN {FIRST} AND {}",
-                FIRST + count - 1
-            );
-            let (logical, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();
-            let physical = session.state().create_physical_plan(&logical).await.unwrap();
-            let planned = pool.reserved();
-            let rows = datafusion::physical_plan::collect(
-                Arc::clone(&physical),
-                session.state().task_ctx(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                rows.iter().map(arrow::array::RecordBatch::num_rows).sum::<usize>(),
-                count as usize
-            );
-            drop(rows);
-            assert_eq!(pool.reserved(), planned, "{sql}");
-            drop((physical, logical));
-            assert_eq!(pool.reserved(), before, "{sql}");
-        }
-    }
 }

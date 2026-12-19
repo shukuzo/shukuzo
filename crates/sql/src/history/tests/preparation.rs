@@ -12,7 +12,8 @@ use parity_scale_codec::Encode as _;
 use sp_storage::well_known_keys;
 
 use crate::history::tests;
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 
 fn declaration<T: scale_info::TypeInfo + 'static>() -> RuntimeMetadataPrefixed {
     shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
@@ -219,7 +220,7 @@ async fn prepared_tables_end_with_statement() {
         .iter()
         .any(|listed| directory.path().join(listed.file.name()) == path);
     assert_eq!(path.exists(), named, "a completed statement releases its input");
-    assert_eq!(session.tables().head.header().number, 4094);
+    assert_eq!(session.client().open().head.number, 4094);
 }
 
 #[tokio::test]

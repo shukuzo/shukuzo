@@ -7,9 +7,9 @@
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
 use futures::TryStreamExt as _;
-use shukuzo_sql::session::Head;
 
-use crate::{functions, query, small};
+use crate::query::{self, Head};
+use crate::{functions, small};
 
 const ITERATIONS: u32 = 50;
 

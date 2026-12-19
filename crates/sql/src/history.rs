@@ -12,9 +12,6 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{
-    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
-};
 use datafusion::logical_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType,
 };
@@ -34,9 +31,8 @@ use datafusion::physical_plan::{
     SortOrderPushdownResult,
 };
 use futures::TryStreamExt as _;
-use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
-use shukuzo_kernel::limits::Depth;
 use shukuzo_store::import::{Direction, Occurrence};
 use shukuzo_store::{StoreError, file};
 
@@ -330,22 +326,17 @@ pub(crate) fn point(
     prefix: Option<Vec<u8>>,
 ) -> Result<LogicalPlan> {
     let keyless = declared.as_ref().is_some_and(|declared| declared.hasher_count() == 0);
-    let (schema, typed) = point_schema(statement, block, declared, aligned)?;
+    let (schema, typed) = point_schema(block, declared, aligned)?;
     let exact = prefix.is_some() || keyless;
     let key = match prefix {
         Some(prefix) => prefix,
         None => entry_prefix(&entry),
     };
-    let pool = Arc::clone(&statement.pool);
     let ss58 = crate::tables::format(&statement.client);
     let _ = statement
         .client
         .require_point(entry.clone(), block)
         .map_err(|error| error.into_error().context("storage"))?;
-    let inputs = query(&pool)?
-        .charge(POINT_BYTES)
-        .map_err(StoreError::from)
-        .map_err(error::external("point"))?;
     let read = Read::Point {
         client: Arc::clone(&statement.client),
         entry,
@@ -354,13 +345,11 @@ pub(crate) fn point(
         prefix: key,
         exact,
         provenance: shukuzo_store::availability::Provenance::Reported,
-        inputs: Arc::new(inputs),
     };
     let table = HistoryTable {
         inputs: vec![Input { typed, read }],
         schema,
         selection: None,
-        pool,
         ss58,
         client: Some(Arc::clone(&statement.client)),
     };
@@ -372,10 +361,6 @@ pub(crate) fn point(
     .build()
 }
 
-/// What the inputs of one point read hold beside its rows.
-const POINT_BYTES: usize =
-    3 * size_of::<Input>() + size_of::<Charge>() + 2 * size_of::<usize>() + 2 * HISTORY_TABLE_BYTES;
-
 /// The key of `entry` that `suffix` completes.
 pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
     [entry_prefix(entry).as_slice(), suffix].concat()
@@ -384,7 +369,6 @@ pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
 /// The schema of a point read and the typing of its values: `declared` decodes them, and the
 /// rows are raw without it.
 fn point_schema(
-    statement: &Statement,
     block: u32,
     declared: Option<Arc<crate::storage::Declaration>>,
     aligned: Option<Arc<crate::storage::Aligned>>,
@@ -395,7 +379,6 @@ fn point_schema(
     let aligned = match aligned {
         Some(aligned) => aligned,
         None => crate::storage::point_shape(
-            Some(statement),
             &datafusion::common::TableReference::bare("point"),
             core::slice::from_ref(&declared),
             block,
@@ -483,7 +466,6 @@ fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result
         inputs,
         schema: Arc::clone(schema),
         selection: None,
-        pool: Arc::clone(&statement.pool),
         ss58: crate::tables::format(&statement.client),
         client: Some(Arc::clone(&statement.client)),
     });
@@ -498,18 +480,14 @@ enum Source {
     Captured(Arc<Capture>),
 }
 
-const HISTORY_TABLE_BYTES: usize = size_of::<HistoryTable>() + 2 * size_of::<usize>();
-
 type Paths = Arc<[Vec<usize>]>;
 
 #[derive(Clone)]
 struct HistoryTable {
     inputs: Vec<Input>,
     schema: SchemaRef,
-    /// The reservation, value paths and schema of a narrowed output projection.
-    selection: Option<(Arc<MemoryReservation>, Option<Paths>, SchemaRef)>,
-    /// The statement's pool, which admits the narrowed schema of a selection.
-    pool: Arc<dyn MemoryPool>,
+    /// The value paths and schema of a narrowed output projection.
+    selection: Option<(Option<Paths>, SchemaRef)>,
     ss58: Option<shukuzo_core::ss58::Format>,
     client: Option<Arc<Client>>,
 }
@@ -542,8 +520,6 @@ enum Read {
         exact: bool,
         /// Whether the statement selects `block` or `timestamp`, whose write a flat row derives.
         provenance: shukuzo_store::availability::Provenance,
-        #[expect(dead_code, reason = "holds the charge for the point read")]
-        inputs: Arc<Charge>,
     },
     /// The extrinsics a signer's postings name within `blocks`.
     Indexed {
@@ -619,8 +595,7 @@ impl HistoryTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let projection_memory = projection::memory(projection, &state.runtime_env().memory_pool)?;
-        let output = self.selection.as_ref().map(|(_, _, fields)| fields).unwrap_or(&self.schema);
+        let output = self.selection.as_ref().map(|(_, fields)| fields).unwrap_or(&self.schema);
         let schema = match projection {
             Some(columns) => Arc::new(output.project(columns)?),
             None => Arc::clone(output),
@@ -640,9 +615,7 @@ impl HistoryTable {
         let mut hash = None;
         if self.extrinsics() {
             for filter in filters {
-                let Some((expected, _)) =
-                    relation::hash_equality(filter, "hash", session::STATEMENT)
-                else {
+                let Some((expected, _)) = relation::hash_equality(filter, "hash") else {
                     continue;
                 };
                 if hash.is_some_and(|previous| previous != expected) {
@@ -664,14 +637,12 @@ impl HistoryTable {
             inputs,
             schema,
             selection: self.selection.clone(),
-            pool: Arc::clone(&self.pool),
             ss58: self.ss58,
             client,
         });
         let properties = source.properties()?;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
             source,
-            projection_memory,
             value_literal: value_literal(filters)?,
             hash,
             name,
@@ -757,7 +728,6 @@ impl HistoryTable {
                 prefix: _,
                 exact: _,
                 provenance: current,
-                inputs: _,
             } => {
                 *current = provenance;
                 blocks
@@ -887,9 +857,8 @@ impl HistoryTable {
         let fields = Arc::clone(&self.schema);
         let source = Arc::clone(self);
         let scan = scan.cloned();
-        table::published_stream("history", fields, Arc::clone(&context), move |output| {
-            let charge = table::charge(Arc::clone(output))?;
-            batches::batches(source, context, scan, counters, charge)
+        table::stream(fields, Arc::clone(&context), move || {
+            batches::batches(source, context, scan, counters, Charge::default())
         })
     }
 }
@@ -900,8 +869,7 @@ fn narrow_by_time(
     filters: &[Expr],
 ) -> Result<RangeInclusive<u32>> {
     for filter in filters {
-        if let Some((times, _)) =
-            relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
+        if let Some((times, _)) = relation::span(filter, "timestamp", block::time::literal)
             && !selected.is_empty()
         {
             selected = block::time::select(client, selected, &times, filter)?;
@@ -932,7 +900,6 @@ impl PartitionStream for HistoryTable {
 #[derive(Debug, Clone)]
 pub(crate) struct Scan {
     source: Arc<HistoryTable>,
-    projection_memory: Arc<MemoryReservation>,
     value_literal: Option<ArrayRef>,
     hash: Option<sp_core::H256>,
     name: Option<crate::calls::Name>,
@@ -1038,7 +1005,7 @@ impl Scan {
                     })
                 })?
                 .data;
-            if let Some(implied) = implied(&filter, &schema, session::STATEMENT)? {
+            if let Some(implied) = implied(&filter, &schema)? {
                 admitting.extend(
                     datafusion::physical_expr::split_conjunction(&implied).into_iter().cloned(),
                 );
@@ -1128,7 +1095,6 @@ impl DisplayAs for Scan {
                             prefix: _,
                             exact: _,
                             provenance: _,
-                            inputs: _,
                         },
                 },
             ] => "History latest keys",
@@ -1230,7 +1196,6 @@ impl ExecutionPlan for Scan {
         // A reset TopK owns a fresh filter; an old bound must not prune its next execution.
         Ok(Arc::new(Self {
             source: Arc::clone(&self.source),
-            projection_memory: Arc::clone(&self.projection_memory),
             value_literal: self.value_literal.clone(),
             hash: self.hash,
             name: self.name.clone(),
@@ -1263,20 +1228,6 @@ impl ExecutionPlan for Scan {
             rows: MetricBuilder::new(&self.metrics).counter("rows_read", partition),
             partition,
         };
-        let memory = self.projection_memory.new_empty();
-        memory.try_grow(
-            size_of::<MemoryReservation>()
-                + size_of::<SendableRecordBatchStream>()
-                + size_of::<SchemaRef>()
-                + 12 * size_of::<usize>()
-                + self.pruning.len() * size_of::<Arc<dyn PhysicalExpr>>(),
-        )?;
-        let owners = (
-            Arc::clone(&self.projection_memory),
-            // reason: the source owns the value selection its batches' schema states.
-            Arc::clone(&self.source),
-            memory,
-        );
         let fields = Arc::clone(self.properties.eq_properties.schema());
         // reason: the producer reads a join's dynamic filter when it starts; the join polls its
         // probe side only once its build side has resolved the filter.
@@ -1286,12 +1237,14 @@ impl ExecutionPlan for Scan {
         }));
         Ok(Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
             fields,
-            stream.map_ok(move |batch| {
-                let _owners_guard = &owners;
-                batch
-            }),
+            stream.map_ok(|batch| batch),
         )))
     }
+}
+
+enum ImpliedStep<'expr> {
+    Visit(&'expr Arc<dyn PhysicalExpr>),
+    Combine(Operator),
 }
 
 /// An expression over [`blocks`] true for the block of every row `expr` keeps; none when `expr`
@@ -1299,61 +1252,94 @@ impl ExecutionPlan for Scan {
 fn implied(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &SchemaRef,
-    depth: Depth,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    // An expression nested deeper than the budget implies nothing about the block.
-    let Some(below) = depth.descend() else { return Ok(None) };
-    if evaluable(expr)? {
-        return Ok(Some(datafusion::physical_expr::utils::reassign_expr_columns(
-            Arc::clone(expr),
-            schema,
-        )?));
+    let mut stack = vec![ImpliedStep::Visit(expr)];
+    let mut values: Vec<Option<Arc<dyn PhysicalExpr>>> = Vec::new();
+    // Bound: each pop visits one expression node or combines two child results.
+    while let Some(step) = stack.pop() {
+        match step {
+            ImpliedStep::Visit(current) => {
+                if evaluable(current)? {
+                    values.push(Some(datafusion::physical_expr::utils::reassign_expr_columns(
+                        Arc::clone(current),
+                        schema,
+                    )?));
+                    continue;
+                }
+                if let Some(in_list) = implied_struct_block_list(current, schema)? {
+                    values.push(Some(in_list));
+                    continue;
+                }
+                if let Some(binary) = current.downcast_ref::<BinaryExpr>()
+                    && matches!(binary.op(), Operator::And | Operator::Or)
+                {
+                    stack.push(ImpliedStep::Combine(*binary.op()));
+                    stack.push(ImpliedStep::Visit(binary.right()));
+                    stack.push(ImpliedStep::Visit(binary.left()));
+                    continue;
+                }
+                values.push(None);
+            }
+            ImpliedStep::Combine(op) => {
+                let right = values.pop().expect("right operand pushed before Combine");
+                let left = values.pop().expect("left operand pushed before Combine");
+                let combined: Option<Arc<dyn PhysicalExpr>> = match (op, left, right) {
+                    (Operator::And, Some(left), Some(right)) => {
+                        Some(Arc::new(BinaryExpr::new(left, Operator::And, right)))
+                    }
+                    (Operator::And, Some(side), None) | (Operator::And, None, Some(side)) => {
+                        Some(side)
+                    }
+                    (Operator::Or, Some(left), Some(right)) => {
+                        Some(Arc::new(BinaryExpr::new(left, Operator::Or, right)))
+                    }
+                    _ => None,
+                };
+                values.push(combined);
+            }
+        }
     }
+    Ok(values.pop().expect("root expression produces one result"))
+}
+
+fn implied_struct_block_list(
+    expr: &Arc<dyn PhysicalExpr>,
+    schema: &SchemaRef,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
     // reason: a join on several keys keeps the rows whose keys, as one struct, are among its
     // build rows', so a kept row's block is one of those rows' blocks.
-    if let Some(list) = expr.downcast_ref::<InListExpr>()
-        && !list.negated()
-        && let Some(keys) = list.expr().downcast_ref::<ScalarFunctionExpr>()
-        && keys.name() == "struct"
-        && let Some(field) = keys.args().iter().position(|key| {
-            key.downcast_ref::<Column>().is_some_and(|column| column.name() == "block")
-        })
-    {
-        let mut blocks = Vec::with_capacity(list.len());
-        for row in list.list() {
-            let Some(ScalarValue::Struct(row)) = row.downcast_ref::<Literal>().map(Literal::value)
-            else {
-                return Ok(None);
-            };
-            if row.column(field).data_type() != &DataType::UInt32 {
-                return Ok(None);
-            }
-            let block: Arc<dyn PhysicalExpr> =
-                Arc::new(Literal::new(ScalarValue::try_from_array(row.column(field), 0)?));
-            blocks.push(block);
+    let Some(list) = expr.downcast_ref::<InListExpr>() else { return Ok(None) };
+    if list.negated() {
+        return Ok(None);
+    }
+    let Some(keys) = list.expr().downcast_ref::<ScalarFunctionExpr>() else { return Ok(None) };
+    if keys.name() != "struct" {
+        return Ok(None);
+    }
+    let Some(field) = keys.args().iter().position(|key| {
+        key.downcast_ref::<Column>().is_some_and(|column| column.name() == "block")
+    }) else {
+        return Ok(None);
+    };
+    let mut blocks = Vec::with_capacity(list.len());
+    for row in list.list() {
+        let Some(ScalarValue::Struct(row)) = row.downcast_ref::<Literal>().map(Literal::value)
+        else {
+            return Ok(None);
+        };
+        if row.column(field).data_type() != &DataType::UInt32 {
+            return Ok(None);
         }
-        return Ok(Some(Arc::new(InListExpr::try_new(
-            Arc::new(Column::new("block", 0)),
-            blocks,
-            false,
-            schema,
-        )?)));
+        let block: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::try_from_array(row.column(field), 0)?));
+        blocks.push(block);
     }
-    if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
-        let left = implied(binary.left(), schema, below)?;
-        let right = implied(binary.right(), schema, below)?;
-        return Ok(match (binary.op(), left, right) {
-            (Operator::And, Some(left), Some(right)) => {
-                Some(Arc::new(BinaryExpr::new(left, Operator::And, right)))
-            }
-            (Operator::And, Some(side), None) | (Operator::And, None, Some(side)) => Some(side),
-            (Operator::Or, Some(left), Some(right)) => {
-                Some(Arc::new(BinaryExpr::new(left, Operator::Or, right)))
-            }
-            _ => None,
-        });
-    }
-    Ok(None)
+    Ok(Some(Arc::new(InListExpr::try_new(
+        Arc::new(Column::new("block", 0)),
+        blocks,
+        false,
+        schema,
+    )?)))
 }
 
 /// The schema of one `block` column the admitting conjuncts read.
@@ -1411,20 +1397,12 @@ fn selected(input: &Input, admitting: &[Arc<dyn PhysicalExpr>]) -> Result<bool> 
     Ok(true)
 }
 
-/// Keeps the rows of `rows` whose block every admitting conjunct admits, holding the block
-/// column and its masks in `memory`.
-fn admit(
-    rows: &mut Vec<file::Version<'_>>,
-    admitting: &[Arc<dyn PhysicalExpr>],
-    memory: &MemoryReservation,
-) -> Result<()> {
+/// Keeps the rows of `rows` whose block every admitting conjunct admits.
+fn admit(rows: &mut Vec<file::Version<'_>>, admitting: &[Arc<dyn PhysicalExpr>]) -> Result<()> {
     if admitting.is_empty() || rows.is_empty() {
         return Ok(());
     }
     let groups = rows.chunk_by(|row, next| row.block == next.block);
-    let count = groups.clone().count();
-    // reason: the block column, each conjunct's mask and validity, and their conjunction.
-    memory.try_grow(count * size_of::<u32>() + 4 * count.div_ceil(8))?;
     // reason: `chunk_by` yields no empty group.
     let first_blocks =
         groups.map(|group| group.first().expect("a chunk holds at least one row").block);
@@ -1435,7 +1413,6 @@ fn admit(
     // reason: the early return above leaves rows nonempty.
     let mut previous = rows.first().expect("rows are nonempty past the early return").block;
     rows.retain(|row| admits(row.block, &mut previous, &mut at, &admitted));
-    let _ = memory.free();
     Ok(())
 }
 
@@ -1464,35 +1441,39 @@ fn admits(block: u32, previous: &mut u32, at: &mut usize, admitted: &BooleanArra
 }
 
 fn value_literal(filters: &[Expr]) -> Result<Option<ArrayRef>> {
-    let Some(value) =
-        filters.iter().filter_map(|filter| value_equality(filter, session::STATEMENT)).next()
-    else {
+    let Some(value) = filters.iter().filter_map(value_equality).next() else {
         return Ok(None);
     };
     Ok(Some(value.to_array()?))
 }
 
-fn value_equality(filter: &Expr, depth: Depth) -> Option<&ScalarValue> {
-    let below = depth.descend()?;
-    let Expr::BinaryExpr(expr) = filter else { return None };
-    if expr.op == Operator::And {
-        return match value_equality(&expr.left, below) {
-            Some(value) => Some(value),
-            None => value_equality(&expr.right, below),
+fn value_equality(filter: &Expr) -> Option<&ScalarValue> {
+    let mut stack = vec![filter];
+    // Bound: each pop inspects one conjunct node in the finite expression tree.
+    while let Some(current) = stack.pop() {
+        let Expr::BinaryExpr(expr) = current else { continue };
+        if expr.op == Operator::And {
+            stack.push(&expr.right);
+            stack.push(&expr.left);
+            continue;
+        }
+        if expr.op != Operator::Eq {
+            continue;
+        }
+        let other = if is_value_column(&expr.left) {
+            &expr.right
+        } else if is_value_column(&expr.right) {
+            &expr.left
+        } else {
+            continue;
         };
+        if let Expr::Literal(value, _) = other.as_ref()
+            && !value.is_null()
+        {
+            return Some(value);
+        }
     }
-    if expr.op != Operator::Eq {
-        return None;
-    }
-    let other = if is_value_column(&expr.left) {
-        &expr.right
-    } else if is_value_column(&expr.right) {
-        &expr.left
-    } else {
-        return None;
-    };
-    let Expr::Literal(value, _) = other.as_ref() else { return None };
-    if value.is_null() { None } else { Some(value) }
+    None
 }
 
 fn is_value_column(expr: &Expr) -> bool {
@@ -1566,7 +1547,6 @@ impl Input {
             blocks: _,
             prefix: _,
             provenance: _,
-            inputs: _,
         } = &self.read
         {
             Some((*block, *exact))
@@ -1593,36 +1573,9 @@ impl Input {
                 prefix: _,
                 exact: _,
                 provenance: _,
-                inputs: _,
             } => None,
         }
     }
-}
-
-/// The query account of a statement's store reads: its pool's limit, with each allocation it
-/// admits mirrored into the pool.
-pub(crate) fn query(pool: &Arc<dyn MemoryPool>) -> Result<Arc<Budget>> {
-    query_for(pool, "store reads")
-}
-
-pub(crate) fn query_for(pool: &Arc<dyn MemoryPool>, name: &'static str) -> Result<Arc<Budget>> {
-    let MemoryLimit::Finite(limit) = pool.memory_limit() else {
-        return Err(DataFusionError::ResourcesExhausted(String::from(
-            "store reads require a finite query memory limit",
-        )));
-    };
-    let memory = Arc::new(MemoryConsumer::new(name).register(pool));
-    let record = Arc::clone(&memory);
-    let budget = Budget::with_account(
-        limit,
-        move |bytes| {
-            memory.try_resize(bytes).map_err(|error| MemoryError::Reservation(Box::new(error)))
-        },
-        move |bytes| record.resize(bytes),
-    )
-    .map_err(StoreError::from)
-    .map_err(error::external("tables"))?;
-    Ok(Arc::new(budget))
 }
 
 #[cfg(test)]

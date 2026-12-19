@@ -4188,20 +4188,24 @@ async fn every_operation_is_measured() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
-    let server = shukuzo_sql::flight::Server::new(
-        Arc::new(shukuzo_sql::session::Head::new(Arc::clone(&store))),
-        64 << 20,
+    let sql = crate::setup::SqlServer::start(
+        Arc::clone(&store),
         1 << 30,
         Some(shukuzo_sql::flight::Metrics::register(&registry).unwrap()),
-        tokio::runtime::Handle::current(),
-    );
-    let mut serving = tokio::spawn(shukuzo_flight::flight::serve(
-        vec![listener],
-        server,
-        Duration::from_secs(10),
-        Duration::from_secs(60),
-        16 << 20,
-    ));
+    )
+    .await;
+    let server = sql.server();
+    let mut serving = tokio::spawn(async move {
+        let _keep = sql;
+        shukuzo_flight::flight::serve(
+            vec![listener],
+            server,
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+            16 << 20,
+        )
+        .await
+    });
     let mut nodes: [(&str, &mut dyn node::Mortal); 2] =
         [("node", &mut tasks), ("Flight SQL server", &mut serving)];
     let mut client = node::alive("the metered Flight connection opens", &mut nodes, async {

@@ -659,7 +659,7 @@ async fn development_flags_select_keys_discovery_and_workers() {
     assert!(config.role.is_authority() && config.force_authoring && config.disable_grandpa);
     assert!(matches!(
         config.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: false, .. }
+        sc_network::config::TransportConfig::Normal { enable_mdns: false, allow_private_ip: _ }
     ));
     assert_eq!(
         configure(&["--sealing=manual"]).0.sealing,

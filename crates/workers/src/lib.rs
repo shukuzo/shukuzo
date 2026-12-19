@@ -2,9 +2,10 @@
 
 #![expect(
     unsafe_code,
-    reason = "UNSAFE-2 entry 1: fork a single-threaded process, probe a mapping and exit a child"
+    reason = "UNSAFE-2 entry 1: fork a single-threaded process, install signal handlers, probe a mapping and exit a child"
 )]
 
+pub mod budget;
 mod control;
 pub mod pool;
 pub mod zygote;

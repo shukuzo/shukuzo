@@ -12,12 +12,12 @@ use arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use parity_scale_codec::DecodeAll as _;
 use shukuzo_core::merkle::Entry;
-use shukuzo_sql::session::Head;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{Store, file};
 
+use crate::query::{self, Head};
 use crate::small::{self, DeclaredStorage};
-use crate::{memory, query, slice};
+use crate::{memory, slice};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;

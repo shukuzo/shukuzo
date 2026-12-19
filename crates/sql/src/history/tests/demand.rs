@@ -89,41 +89,13 @@ async fn limited_closed_history_preserves_native_admission() {
 }
 
 #[tokio::test]
-async fn closed_history_reports_the_worker_limit_for_a_large_row() {
-    let bytes = vec![37_u8; 4 << 20];
-    let (_directory, store) = closed_history(&scale_info::meta_type::<Vec<u8>>(), [bytes.encode()]);
-    let sql = "SELECT value FROM changes.Measure.Writes WHERE block BETWEEN 4094 AND 4095";
-    let admitted = tests::session(&store, 128 << 20).await;
-    let (_, mut first) = tests::executed(&admitted, sql).await;
-    let batch = first.next().await.unwrap().unwrap();
-    assert_eq!(batch.num_rows(), 1);
-    assert_eq!(batch.column(0).as_binary::<i32>().value(0), bytes);
-    assert!(first.next().await.is_none());
-
-    let refused = tests::session(&store, 2 << 20).await;
-    let pool = Arc::clone(&refused.state().runtime_env().memory_pool);
-    let initial = pool.reserved();
-    let (plan, mut second) = tests::executed(&refused, sql).await;
-    let error = second.next().await.unwrap().unwrap_err();
-    let message = shukuzo_core::error::report(&error);
-    assert!(message.contains(" of the 2097152 bytes a statement holds, "), "{message}");
-    assert!(
-        matches!(error.find_root(), datafusion::common::DataFusionError::ResourcesExhausted(_)),
-        "{error}"
-    );
-    assert!(second.next().await.is_none());
-    drop((second, plan));
-    assert_eq!(pool.reserved(), initial);
-}
-
-#[tokio::test]
 async fn closed_history_refuses_a_row_beyond_the_node_budget() {
-    let bytes = vec![37_u8; 9 << 20];
+    let bytes = vec![37_u8; 17 << 20];
     let (_directory, store) = closed_history(&scale_info::meta_type::<Vec<u8>>(), [bytes.encode()]);
     let session = tests::session(&store, 128 << 20).await;
     let sql = "SELECT value FROM changes.Measure.Writes WHERE block BETWEEN 4094 AND 4095";
     let error = tests::first_error(&session, sql).await;
-    let status = tonic::Status::from(crate::wording(&error));
+    let status = tonic::Status::from(crate::error::wording(&error));
     assert_eq!(status.code(), tonic::Code::ResourceExhausted);
     assert!(status.message().contains("node call memory exceeds"), "{status}");
 }

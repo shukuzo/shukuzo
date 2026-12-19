@@ -4,7 +4,6 @@ use arrow::error::ArrowError;
 use datafusion::common::{self, DataFusionError, Diagnostic};
 use datafusion::sql::sqlparser::parser::ParserError;
 use shukuzo_core::schema::SchemaError;
-use shukuzo_kernel::limits::Depth;
 use shukuzo_store::{ErrorKind, StoreError};
 use tonic::{Code, Status};
 
@@ -25,8 +24,6 @@ pub(crate) enum SqlError {
     BuildBatch(ArrowError),
     /// A selected column is unavailable over part of the scan.
     ColumnBound(Box<str>),
-    /// Expanding `WITH` names exceeds the expression and relation limit.
-    ExpandedTooLarge,
     /// Call inputs do not select a schema; the inner error says why.
     InvalidSchema(SchemaError),
     /// A `TIMESTAMP AS OF` argument is not a time.
@@ -43,11 +40,6 @@ pub(crate) enum SqlError {
     },
     /// The store failed; the inner error says why.
     Read(StoreError),
-    /// The statement holds more bytes than a statement may.
-    StatementTooLong {
-        /// The statement's bytes.
-        bytes: usize,
-    },
     /// The statement nests expression subqueries past the allowed depth.
     SubqueriesTooDeep,
     /// The requested time lies outside the timed blocks of this session.
@@ -58,11 +50,6 @@ pub(crate) enum SqlError {
         span: Option<Box<(u32, String, String)>>,
         /// The session's block.
         head: u32,
-    },
-    /// The statement holds more tokens than a statement may.
-    TooManyTokens {
-        /// The statement's tokens, whitespace and comments aside.
-        tokens: usize,
     },
     /// The runtime does not supply the one declaration the read needs.
     Undeclared { written: Box<str>, first: u32, last: u32, spec: u32, outcome: Box<str> },
@@ -90,12 +77,9 @@ impl SqlError {
                 }
             }
             Self::BlockNotKept(_) => ErrorKind::Unavailable,
-            Self::ExpandedTooLarge
-            | Self::StatementTooLong { bytes: _ }
-            | Self::SubqueriesTooDeep
-            | Self::TooManyTokens { tokens: _ } => ErrorKind::Exhausted,
             Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
+            | Self::SubqueriesTooDeep
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::ColumnBound(_)
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
@@ -110,11 +94,6 @@ impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BuildBatch(_) => f.write_str("a batch of the answer does not build"),
-            Self::ExpandedTooLarge => write!(
-                f,
-                "the statement comes to more than {} expressions and relations once each WITH name stands for its body.",
-                session::MAX_STATEMENT_TOKENS
-            ),
             Self::InvalidSchema(_) => f.write_str("call inputs do not select a schema"),
             Self::MalformedTime { written } => {
                 write!(
@@ -137,20 +116,10 @@ impl fmt::Display for SqlError {
                 ),
             },
             Self::Read(source) => source.fmt_fact(f),
-            Self::StatementTooLong { bytes } => write!(
-                f,
-                "the statement is {bytes} bytes; a statement has at most {}.",
-                session::max_statement_bytes()
-            ),
             Self::SubqueriesTooDeep => write!(
                 f,
-                "the statement nests subqueries more than {} deep once each WITH name stands for its body.",
+                "the statement nests expression subqueries more than {} deep once each WITH name stands for its body; the engine's validation doubles per level.",
                 session::MAX_SUBQUERY_DEPTH
-            ),
-            Self::TooManyTokens { tokens } => write!(
-                f,
-                "the statement has {tokens} tokens; a statement has at most {}.",
-                session::MAX_STATEMENT_TOKENS
             ),
             Self::Undeclared { written, first, last, spec, outcome } => {
                 write!(
@@ -173,12 +142,9 @@ impl error::Error for SqlError {
             Self::InvalidSchema(source) => Some(source),
             Self::Read(source) => Some(source),
             Self::BlockNotKept(_)
-            | Self::ExpandedTooLarge
             | Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
-            | Self::StatementTooLong { bytes: _ }
             | Self::SubqueriesTooDeep
-            | Self::TooManyTokens { tokens: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::ColumnBound(_)
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
@@ -209,7 +175,7 @@ const fn core_kind(kind: shukuzo_core::error::ErrorKind) -> ErrorKind {
 
 /// A statement's failure as its author reads it, and the class the transport answers it with.
 #[derive(Debug)]
-pub struct Refusal {
+pub(crate) struct Refusal {
     code: Code,
     text: String,
 }
@@ -288,73 +254,139 @@ const fn code(kind: ErrorKind) -> Code {
 /// Each operation comes first, then the reason that ended it. The class of the failure is the
 /// transport's status code and is not repeated as text, and where the engine words a failure for
 /// its user, those words are the failure's.
-pub fn wording(failure: &DataFusionError) -> Refusal {
-    let Refusal { code, text } = words(failure, session::STATEMENT);
+pub(crate) fn wording(failure: &DataFusionError) -> Refusal {
+    let Refusal { code, text } = words(failure);
     // reason: the engine words some refusals over several lines.
     let lines: Vec<_> = text.lines().map(str::trim_ascii).filter(|line| !line.is_empty()).collect();
     Refusal { code, text: lines.join(" ") }
 }
 
-/// The words of `failure`, a failure nested past `depth` being the node's defect.
-fn words(failure: &DataFusionError, depth: Depth) -> Refusal {
-    let Some(below) = depth.descend() else {
-        return Refusal::defect("its failure nests past the depth a walk follows");
-    };
-    match failure {
-        DataFusionError::ArrowError(source, _) => arrow(source, below),
-        DataFusionError::SQL(source, _) => Refusal::new(Code::InvalidArgument, parsed(source)),
+enum WordsStep<'error> {
+    Eval(&'error DataFusionError),
+    Prefix(&'error str),
+    Diagnostic { diagnostic: &'error Diagnostic, ambiguous: bool },
+    Join(usize),
+}
+
+/// The words of `failure`.
+fn words(failure: &DataFusionError) -> Refusal {
+    let mut stack = vec![WordsStep::Eval(failure)];
+    let mut values: Vec<Refusal> = Vec::new();
+    // Bound: each pop evaluates one error node or combines already-popped results.
+    while let Some(step) = stack.pop() {
+        match step {
+            WordsStep::Eval(current) => eval_word(current, &mut stack, &mut values),
+            WordsStep::Prefix(operation) => {
+                let Refusal { code, text } =
+                    values.pop().expect("every Context pushes one cause before its Prefix");
+                values.push(Refusal { code, text: format!("{operation}: {text}") });
+            }
+            WordsStep::Diagnostic { diagnostic, ambiguous } => {
+                let refusal =
+                    values.pop().expect("every Diagnostic pushes one cause before its step");
+                if ambiguous {
+                    values.push(refusal);
+                } else {
+                    values.push(Refusal { code: refusal.code, text: advice(diagnostic) });
+                }
+            }
+            WordsStep::Join(count) => {
+                let joined = join_refusals(&mut values, count);
+                values.push(joined);
+            }
+        }
+    }
+    values.pop().expect("root error produces one refusal")
+}
+
+fn eval_word<'error>(
+    current: &'error DataFusionError,
+    stack: &mut Vec<WordsStep<'error>>,
+    values: &mut Vec<Refusal>,
+) {
+    match current {
+        DataFusionError::ArrowError(source, _) => values.push(arrow(source)),
+        DataFusionError::SQL(source, _) => {
+            values.push(Refusal::new(Code::InvalidArgument, parsed(source)));
+        }
         DataFusionError::NotImplemented(text) => {
-            Refusal::new(Code::Unimplemented, String::from(text))
+            values.push(Refusal::new(Code::Unimplemented, String::from(text)));
         }
         DataFusionError::Plan(text) | DataFusionError::Configuration(text) => {
-            Refusal::new(Code::InvalidArgument, String::from(text))
+            values.push(Refusal::new(Code::InvalidArgument, String::from(text)));
         }
         DataFusionError::SchemaError(source, _) => {
-            Refusal::new(Code::InvalidArgument, schema(source))
+            values.push(Refusal::new(Code::InvalidArgument, schema(source)));
         }
-        DataFusionError::Execution(text) => Refusal::new(Code::Internal, String::from(text)),
+        DataFusionError::Execution(text) => {
+            values.push(Refusal::new(Code::Internal, String::from(text)));
+        }
         DataFusionError::ResourcesExhausted(text) => {
-            Refusal::new(Code::ResourceExhausted, String::from(text))
+            values.push(Refusal::new(Code::ResourceExhausted, String::from(text)));
         }
-        DataFusionError::External(source) => causes(source.as_ref(), below),
+        DataFusionError::External(source) => values.push(causes(source.as_ref())),
         DataFusionError::Context(operation, cause) => {
-            let Refusal { code, text } = words(cause, below);
-            Refusal { code, text: format!("{operation}: {text}") }
+            stack.push(WordsStep::Prefix(operation));
+            stack.push(WordsStep::Eval(cause));
         }
         DataFusionError::Diagnostic(diagnostic, cause) => {
-            let refusal = words(cause, below);
-            if let DataFusionError::SchemaError(source, _) = cause.as_ref()
-                && matches!(source.as_ref(), common::SchemaError::AmbiguousReference { field: _ })
-            {
-                return refusal;
-            }
-            Refusal { code: refusal.code, text: advice(diagnostic) }
+            let ambiguous = matches!(
+                cause.as_ref(),
+                DataFusionError::SchemaError(source, _)
+                    if matches!(source.as_ref(), common::SchemaError::AmbiguousReference { field: _ })
+            );
+            stack.push(WordsStep::Diagnostic { diagnostic, ambiguous });
+            stack.push(WordsStep::Eval(cause));
         }
-        DataFusionError::Collection(failures) => {
-            let mut each = failures.iter().map(|one| words(one, below));
-            let Some(Refusal { code, mut text }) = each.next() else {
-                return Refusal::defect("the engine reported an empty list of failures");
-            };
-            for one in each {
-                text.push_str("; ");
-                text.push_str(&one.text);
-            }
-            Refusal { code, text }
-        }
-        DataFusionError::Shared(cause) => words(cause, below),
+        DataFusionError::Collection(failures) => push_collection(failures, stack, values),
+        DataFusionError::Shared(cause) => stack.push(WordsStep::Eval(cause)),
         DataFusionError::Internal(reason)
         | DataFusionError::Substrait(reason)
-        | DataFusionError::Ffi(reason) => Refusal::defect(reason),
-        DataFusionError::ExecutionJoin(source) => Refusal::defect(source),
-        DataFusionError::ObjectStore(source) => Refusal::defect(source),
-        DataFusionError::IoError(source) => Refusal::defect(source),
+        | DataFusionError::Ffi(reason) => values.push(Refusal::defect(reason)),
+        DataFusionError::ExecutionJoin(source) => values.push(Refusal::defect(source)),
+        DataFusionError::ObjectStore(source) => values.push(Refusal::defect(source)),
+        DataFusionError::IoError(source) => values.push(Refusal::defect(source)),
     }
 }
 
+fn push_collection<'error>(
+    failures: &'error [DataFusionError],
+    stack: &mut Vec<WordsStep<'error>>,
+    values: &mut Vec<Refusal>,
+) {
+    if failures.is_empty() {
+        values.push(Refusal::defect("the engine reported an empty list of failures"));
+        return;
+    }
+    stack.push(WordsStep::Join(failures.len()));
+    for item in failures.iter().rev() {
+        stack.push(WordsStep::Eval(item));
+    }
+}
+
+fn join_refusals(values: &mut Vec<Refusal>, count: usize) -> Refusal {
+    let mut parts = Vec::with_capacity(count);
+    for _ in 0..count {
+        if let Some(part) = values.pop() {
+            parts.push(part);
+        }
+    }
+    parts.reverse();
+    let mut each = parts.into_iter();
+    let Some(Refusal { code, mut text }) = each.next() else {
+        return Refusal::defect("the engine reported an empty list of failures");
+    };
+    for one in each {
+        text.push_str("; ");
+        text.push_str(&one.text);
+    }
+    Refusal { code, text }
+}
+
 /// The words of an Arrow failure, without the class Arrow prefixes to its reason.
-fn arrow(failure: &ArrowError, depth: Depth) -> Refusal {
+fn arrow(failure: &ArrowError) -> Refusal {
     match failure {
-        ArrowError::ExternalError(source) => causes(source.as_ref(), depth),
+        ArrowError::ExternalError(source) => causes(source.as_ref()),
         ArrowError::DivideByZero => {
             Refusal::new(Code::InvalidArgument, String::from("division by zero"))
         }
@@ -457,19 +489,16 @@ pub(crate) fn store_fact(error: &StoreError) -> String {
 /// A failure below the engine and its causes, each once, classed by its first layer: a layer of
 /// the engine or of Arrow in its words, a transport status as it is, any other as it displays
 /// itself, which for an upstream layer includes its cause.
-fn causes(failure: &(dyn error::Error + 'static), depth: Depth) -> Refusal {
+fn causes(failure: &(dyn error::Error + 'static)) -> Refusal {
     if let Some(engine) = failure.downcast_ref::<DataFusionError>() {
-        return words(engine, depth);
+        return words(engine);
     }
     if let Some(source) = failure.downcast_ref::<ArrowError>() {
-        return arrow(source, depth);
+        return arrow(source);
     }
     if let Some(status) = failure.downcast_ref::<Status>() {
         return Refusal::new(status.code(), String::from(status.message()));
     }
-    let Some(below) = depth.descend() else {
-        return Refusal::defect("its failure nests past the depth a walk follows");
-    };
     let (class, head) = if let Some(own) = failure.downcast_ref::<SqlError>() {
         (code(own.kind()), format!("{own}"))
     } else if let Some(store) = failure.downcast_ref::<StoreError>() {
@@ -477,7 +506,7 @@ fn causes(failure: &(dyn error::Error + 'static), depth: Depth) -> Refusal {
     } else {
         (Code::Internal, format!("{failure}"))
     };
-    let cause = failure.source().map(|cause| causes(cause, below).text);
+    let cause = failure.source().map(|cause| causes(cause).text);
     Refusal::new(class, shukuzo_core::error::joined(core::iter::once(head).chain(cause)))
 }
 

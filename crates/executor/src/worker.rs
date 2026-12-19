@@ -12,15 +12,17 @@ use wasmtime::{Engine, Linker};
 use crate::{CallError, Failure, Guest, Linked, MissingImports, Worker, form};
 
 impl Worker {
-    /// Initializes the zygote's only thread and links the head before any worker forks.
-    pub fn try_new(hash: &[u8; form::HASH_BYTES], file: FormFile) -> Result<Self, WasmError> {
+    /// Initializes the zygote's only thread and links the head, if any, before any worker forks.
+    pub fn try_new(head: Option<(&[u8; form::HASH_BYTES], FormFile)>) -> Result<Self, WasmError> {
         initialize_thread()?;
-        Self::link_head(hash, file, crate::config().macos_use_mach_ports(false))
+        Self::link_head(head, crate::config().macos_use_mach_ports(false))
     }
 
-    /// Links the first form when the process already has its own thread pool.
-    pub fn in_process(hash: &[u8; form::HASH_BYTES], file: FormFile) -> Result<Self, WasmError> {
-        Self::link_head(hash, file, &mut crate::config())
+    /// Initializes the linker when the process already has its own thread pool.
+    pub fn in_process(
+        head: Option<(&[u8; form::HASH_BYTES], FormFile)>,
+    ) -> Result<Self, WasmError> {
+        Self::link_head(head, &mut crate::config())
     }
 
     /// The extension available to a worker without a compiler.
@@ -29,8 +31,8 @@ impl Worker {
     }
 
     /// The inherited form and its identity, even while a worker uses a different code.
-    pub const fn head(&self) -> (&[u8; form::HASH_BYTES], &Linked) {
-        (&self.head.0, &self.head.1)
+    pub fn head(&self) -> Option<(&[u8; form::HASH_BYTES], &Linked)> {
+        self.head.as_ref().map(|(hash, linked)| (hash, linked))
     }
 
     /// Links a read-only form from the node without taking a node instance.
@@ -67,17 +69,19 @@ impl Worker {
         hash: &[u8; form::HASH_BYTES],
         file: FormFile,
     ) -> Result<(), WasmError> {
-        self.head = (*hash, self.link(file)?);
+        self.head = Some((*hash, self.link(file)?));
         Ok(())
     }
 
     fn link_head(
-        hash: &[u8; form::HASH_BYTES],
-        file: FormFile,
+        head: Option<(&[u8; form::HASH_BYTES], FormFile)>,
         config: &mut wasmtime::Config,
     ) -> Result<Self, WasmError> {
         let linker = initialize(config)?;
-        let head = (*hash, attach(&linker, file)?);
+        let head = match head {
+            Some((hash, file)) => Some((*hash, attach(&linker, file)?)),
+            None => None,
+        };
         Ok(Self { linker, head })
     }
 }

@@ -110,13 +110,12 @@ impl Relation {
         let schema = Arc::clone(&self.schema);
         let request = Arc::clone(&self.request);
         let predicate = self.predicate.clone();
-        let pool = Arc::clone(context.memory_pool());
         let batch_rows =
             NonZeroUsize::new(context.session_config().batch_size()).unwrap_or(NonZeroUsize::MIN);
         let control = context.session_config().get_extension::<StatementControl>();
-        crate::table::stream("indexed storage keys", Arc::clone(&schema), context, move |_output| {
-            let prepared = request.prepare(blocks, direction, &pool)?;
-            let admit = prepared.charge()?;
+        crate::table::stream(Arc::clone(&schema), context, move || {
+            let prepared = request.prepare(blocks, direction);
+            let admit = Charge::default();
             Ok(KeyBatches {
                 prepared,
                 cursor: None,

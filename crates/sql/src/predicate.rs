@@ -12,7 +12,7 @@ use shukuzo_core::memory::Charge;
 
 use crate::history::ValuePaths;
 use crate::relation::{self, Exact};
-use crate::{block, error, session};
+use crate::{block, error};
 
 #[derive(Debug)]
 pub(crate) struct Predicate {
@@ -96,11 +96,11 @@ pub(crate) fn describe(
 pub(crate) fn ranged(filter: &Expr) -> bool {
     block::exact_number_filter(filter, "block")
         || matches!(
-            relation::span(filter, "timestamp", block::time::literal, session::STATEMENT),
+            relation::span(filter, "timestamp", block::time::literal),
             Some((_, Exact::Yes))
         )
 }
 
 pub(crate) fn hashed(filter: &Expr) -> bool {
-    matches!(relation::hash_equality(filter, "hash", session::STATEMENT), Some((_, Exact::Yes)))
+    matches!(relation::hash_equality(filter, "hash"), Some((_, Exact::Yes)))
 }

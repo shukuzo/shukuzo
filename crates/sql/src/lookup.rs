@@ -6,7 +6,7 @@ use arrow::array::{Array as _, ArrayRef};
 use arrow::datatypes::Field;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::declared::{Definition, Held, Kind};
 use shukuzo_store::import::{self, Direction, Occurrence};
@@ -21,7 +21,6 @@ use crate::{error, relation};
 const MAX_POSTINGS: NonZeroU32 = NonZeroU32::new(file::PAGE_ROWS).expect("a page holds postings");
 pub(crate) struct Prepared {
     request: Arc<Request>,
-    query: Arc<Budget>,
     direction: Direction,
     remaining: Option<RangeInclusive<u32>>,
     refusal: Option<Failure>,
@@ -55,16 +54,8 @@ impl Request {
         self: &Arc<Self>,
         blocks: RangeInclusive<u32>,
         direction: Direction,
-        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    ) -> Result<Prepared> {
-        let query = history::query_for(pool, "lookup preparation")?;
-        Ok(Prepared {
-            request: Arc::clone(self),
-            query,
-            direction,
-            remaining: Some(blocks),
-            refusal: None,
-        })
+    ) -> Prepared {
+        Prepared { request: Arc::clone(self), direction, remaining: Some(blocks), refusal: None }
     }
 
     fn source_name(&self) -> &'static str {
@@ -77,10 +68,6 @@ impl Request {
 }
 
 impl Prepared {
-    pub(crate) fn charge(&self) -> Result<Charge> {
-        self.query.charge(0).map_err(memory)
-    }
-
     pub(crate) fn step_span(&self, block: u32) -> Result<RangeInclusive<u32>> {
         let remaining = self.remaining.as_ref().expect("the lookup has another block");
         let Some((entry, _)) = &self.request.typed else { return Ok(remaining.clone()) };
@@ -131,7 +118,7 @@ impl Prepared {
                 .expect("the encoding run meets this scan");
         }
         let (index, blocks) = self.advance(run, source)?;
-        let mut scan = self.query.charge(size_of::<PostingCursor>()).map_err(memory)?;
+        let mut scan = Charge::default();
         let request = &self.request;
         let prefix = match &request.typed {
             Some((_, value)) => encode(&index, value, *blocks.start(), &mut scan)?,

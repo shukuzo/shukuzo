@@ -15,7 +15,6 @@ use datafusion::prelude::SessionConfig;
 use frame_metadata::v14;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::chain::Request;
@@ -25,8 +24,9 @@ use shukuzo_test_utils::directory::Scratch;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
+use crate::memory;
+use crate::query::{self, Head};
 use crate::small::{self, DeclaredStorage};
-use crate::{memory, query};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const AT: u32 = 47;

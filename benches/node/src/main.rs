@@ -50,6 +50,19 @@ fn rpc_listeners(config: &sc_service::Configuration) -> shukuzo_node::service::L
 fn main() -> std::process::ExitCode {
     #[expect(
         clippy::disallowed_methods,
+        reason = "the inherited control socket selects the zygote role before benchmark startup"
+    )]
+    if std::env::var_os(shukuzo_workers::zygote::SOCKET).is_some_and(|fd| fd == "0") {
+        return match shukuzo_workers::zygote::run(
+            shukuzo_sql::worker::load,
+            shukuzo_sql::worker::serve,
+        ) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
+    #[expect(
+        clippy::disallowed_methods,
         reason = "main reads the arguments and opens the standard streams for the benchmark"
     )]
     let (arguments, program, output, errors) = (

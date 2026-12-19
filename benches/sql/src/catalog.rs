@@ -9,12 +9,12 @@ use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt8Array, UInt16Array};
 use datafusion::datasource::MemTable;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
-use shukuzo_sql::session::Head;
 use shukuzo_store::chain::Chain;
 use shukuzo_store::finality::Finalized;
 use sp_runtime::generic::BlockId;
 
-use crate::{functions, query, slice};
+use crate::query::{self, Head};
+use crate::{functions, slice};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;

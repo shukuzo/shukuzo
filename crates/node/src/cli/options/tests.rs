@@ -235,7 +235,7 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
 #[test]
 fn a_refused_option_names_the_one_action_on_shukuzo() {
     assert!(
-        matches!(misuse(&["--enable-dev-signer"]), Misuse::Refused { answer, .. } if answer.contains("eth_sendRawTransaction"))
+        matches!(misuse(&["--enable-dev-signer"]), Misuse::Refused { answer, option: _ } if answer.contains("eth_sendRawTransaction"))
     );
     assert!(matches!(
         misuse(&["--wasm-runtime-overrides", "/overrides"]),

@@ -27,8 +27,6 @@ use parquet::file::properties::WriterProperties;
 use shukuzo_core::scale;
 use shukuzo_kernel::limits::Depth;
 
-use crate::session;
-
 /// The file format of an exported result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -167,12 +165,15 @@ pub struct Text {
     kinds: Vec<DataType>,
 }
 
+/// Maximum schema nesting depth accepted when formatting remote query results.
+const SCHEMA_DEPTH: Depth = Depth(2048);
+
 impl Text {
     /// The text of the columns of `schema`.
     pub fn try_new(schema: &Schema) -> Result<Self, ArrowError> {
         let mut kinds = Vec::with_capacity(schema.fields().len());
         for field in schema.fields() {
-            let Some(kind) = plain(field.data_type(), session::STATEMENT) else {
+            let Some(kind) = plain(field.data_type(), SCHEMA_DEPTH) else {
                 return Err(ArrowError::SchemaError(format!(
                     "the column {} is too deeply nested or has an unsupported type for text output",
                     field.name()

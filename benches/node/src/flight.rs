@@ -10,9 +10,10 @@ use arrow_flight::{Action, CancelFlightInfoRequest, FlightInfo};
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_flight::flight;
+use shukuzo_sql::boundary::ReadGate;
 use shukuzo_sql::flight::Server;
-use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
+use shukuzo_workers::pool::{self, Limits};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tonic::transport::Channel;
@@ -21,8 +22,6 @@ use crate::slice;
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
-/// The node's pool of one query and of the queries its Flight server holds at once.
-const QUERY_BYTES: usize = 64 << 20;
 const FLIGHT_BYTES: usize = 1 << 30;
 
 pub(crate) fn run() {
@@ -40,14 +39,29 @@ fn serve<F: FnOnce(&Runtime, Channel)>(store: Arc<Store>, run: F) {
         tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
-    // As the node serves Flight SQL, without the runtime calls a node's executor declares.
-    let server = Server::new(
-        Arc::new(Head::new(store)),
-        QUERY_BYTES,
-        1 << 30,
-        None,
+    let cpus = core::num::NonZero::new(2).unwrap();
+    let limits = Limits {
+        query_memory: 2 << 30,
+        query_bytes: shukuzo_sql::flight::QUERY_BYTES,
+        stack_bytes: shukuzo_sql::flight::STACK_BYTES,
+        call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+        cpus,
+        pre_fork: 2,
+    };
+    let gate = ReadGate::new(cpus);
+    let (pool, supervisor) =
+        pool::channel(&limits, shukuzo_sql::flight::declaration_key(&store)).unwrap();
+    let loader = shukuzo_sql::flight::DeclarationLoader::new(
+        Arc::clone(&store),
+        gate.clone(),
         runtime.handle().clone(),
     );
+    let (_, running) = runtime.block_on(supervisor.start(|key| loader.load(key))).unwrap();
+    let supervisor = runtime.spawn(async move {
+        let mut stderr = std::io::stderr();
+        let _ = running.run(|key| loader.load(key), &mut stderr).await;
+    });
+    let server = Server::new(store, pool, gate, runtime.handle().clone(), None);
     let serving = runtime.spawn(flight::serve(
         vec![listener],
         server,
@@ -58,6 +72,7 @@ fn serve<F: FnOnce(&Runtime, Channel)>(store: Arc<Store>, run: F) {
     let channel = runtime.block_on(Channel::from_shared(uri).unwrap().connect()).unwrap();
     run(&runtime, channel);
     serving.abort();
+    supervisor.abort();
 }
 
 fn rows(

@@ -47,16 +47,6 @@ impl Aligned {
         self.domains.get(name)
     }
 
-    /// The catalogue built this point before it knew the statement pool.
-    pub(crate) fn reserve(&self, statement: &Statement) -> Result<()> {
-        let mut charge = column_charge(Some(statement))?;
-        for column in self.domains.values() {
-            charge.grow(column.retained_bytes()).map_err(error::external("storage alignment"))?;
-        }
-        statement.retain_field(Arc::new(charge));
-        Ok(())
-    }
-
     pub(crate) fn first(&self) -> Option<u32> {
         match self.boundary.as_deref()? {
             Boundary::Change(change) => Some(change.first),
@@ -75,7 +65,7 @@ impl Aligned {
         let mut scratch = charge.split(0);
         let change = match boundary {
             Boundary::Unread { span, name } if block <= *span.end() => {
-                let _ = storage::declared::selection(client, name, *span.start(), &mut scratch)?;
+                let _ = storage::declared::selection(client, name, *span.start())?;
                 return Ok(());
             }
             Boundary::Change(change) if block < change.first => change,
@@ -124,7 +114,6 @@ impl Aligned {
 
 /// Folds declarations backwards from the selected block to the first incompatible change.
 pub(crate) fn columns(
-    statement: Option<&Statement>,
     name: &TableReference,
     blocks: &RangeInclusive<u32>,
     chain: &[Arc<storage::Declaration>],
@@ -135,7 +124,7 @@ pub(crate) fn columns(
     let Some(latest) = eligible.last() else {
         return Err(DataFusionError::Plan(format!("no storage declaration for {name}")));
     };
-    let mut charge = column_charge(statement)?;
+    let mut charge = Charge::default();
     let hashers = latest.hashers();
     let mut keys = Vec::with_capacity(hashers.len());
     for position in 0..hashers.len() {
@@ -186,11 +175,6 @@ pub(crate) fn columns(
     output.push(Arc::new(domain.field().as_ref().clone().with_nullable(true)));
     let _ = domains.insert(String::from("value"), domain);
     let aligned = Aligned::new(Arc::new(Schema::new(output)), domains, boundary);
-    if let Some(statement) = statement {
-        for column in aligned.domains.values() {
-            statement.retain_field(column.field_with_owner().1);
-        }
-    }
     Ok(aligned)
 }
 
@@ -443,24 +427,15 @@ const _: () = assert!(
     "a disagreement holds two positions, a member path and two descriptions",
 );
 
-fn column_charge(statement: Option<&Statement>) -> Result<Charge> {
-    let Some(statement) = statement else { return Ok(Charge::default()) };
-    let allocation =
-        datafusion::execution::memory_pool::MemoryConsumer::new("aligned storage fields")
-            .register(&statement.pool);
-    crate::table::charge(Arc::new(allocation))
-}
-
 pub(crate) fn runtime(
     client: &Client,
     block: u32,
-    charge: &mut Charge,
+    _charge: &mut Charge,
 ) -> Result<shukuzo_store::code::declared::Run> {
     let Some(run) = client.runtime_runs(block..=block).map_err(error::remote("runtime"))?.pop()
     else {
         return Err(error::external("runtime")(shukuzo_store::StoreError::RecordMismatch));
     };
-    crate::table::retain(&run, charge)?;
     Ok(run)
 }
 
@@ -480,26 +455,19 @@ impl BodySource {
         Self { client: Arc::clone(client), name: Arc::new(name.clone()), columns }
     }
 
-    pub(crate) fn open(&self, block: u32, charge: &mut Charge) -> Result<Arc<BodyDeclaration>> {
-        let mut scratch = charge.split(0);
-        let mut allocation = charge.split(0);
+    pub(crate) fn open(&self, block: u32, _charge: &mut Charge) -> Result<Arc<BodyDeclaration>> {
         let client = &self.client;
         let call = if self.columns.is_none() {
-            Some(error::declared::Rule::Call.resolve(client, block, &self.name, &mut scratch)?)
+            Some(error::declared::Rule::Call.resolve(client, block, &self.name)?)
         } else {
             None
         };
-        let definition =
-            BodyDeclaration::resolve(client, block, &self.name, self.columns, &mut allocation)?;
+        let definition = BodyDeclaration::resolve(client, block, &self.name, self.columns)?;
         let blocks = match call {
             Some(run) => run.blocks,
             None => client.selection(block).map_err(error::remote("runtime"))?.0,
         };
-        let mut declared = BodyDeclaration { blocks, definition, charge: allocation };
-        declared
-            .charge
-            .grow(size_of::<BodyDeclaration>() + 2 * size_of::<usize>())
-            .map_err(error::external("declarations"))?;
+        let declared = BodyDeclaration { blocks, definition };
         Ok(Arc::new(declared))
     }
 }
@@ -507,7 +475,6 @@ impl BodySource {
 pub(crate) struct BodyDeclaration {
     pub blocks: RangeInclusive<u32>,
     pub definition: Arc<Definition>,
-    pub charge: Charge,
 }
 
 impl BodyDeclaration {
@@ -523,12 +490,10 @@ impl BodyDeclaration {
         first: u32,
         name: &dyn core::fmt::Display,
         columns: Option<&str>,
-        charge: &mut Charge,
     ) -> Result<Arc<Definition>> {
         let mut rows = client
             .declaration_runs(Kind::Extension, String::new(), String::new(), first..=first)
             .map_err(error::remote("declarations"))?;
-        crate::table::retain(&rows, charge)?;
         let (_, held) = rows.pop().expect("one declaration outcome at a point");
         if let Some(written) = columns
             && !matches!(held, Held::Typed { declared: Some(_), retained: _ })
@@ -549,7 +514,6 @@ impl BodyDeclaration {
                     name,
                     "an envelope",
                     held.reason(),
-                    charge,
                 )?);
             }
             Held::Untyped(None) => {
@@ -572,8 +536,6 @@ pub(crate) fn envelope_fields(
     let rows = client
         .timeline(Kind::Extension, String::new(), String::new(), blocks.clone())
         .map_err(error::remote("tables"))?;
-    let mut scratch = charge.split(0);
-    crate::table::retain(&rows, &mut scratch)?;
     let aligned = align_bodies(None, &blocks, &rows, &Projection::default(), None, charge)?;
     Ok(aligned.fields())
 }
@@ -586,23 +548,16 @@ pub(crate) fn bodies(
     columns: Option<&'static str>,
     calls: Option<&crate::calls::Read>,
 ) -> Result<(Aligned, BodySource)> {
-    let mut charge = statement.declaration_charge()?;
     let rows = if projection.uses("address") || projection.uses("extensions") {
-        let rows = statement
+        statement
             .client
             .timeline(Kind::Extension, String::new(), String::new(), blocks.clone())
-            .map_err(error::remote("declarations"))?;
-        crate::table::retain(&rows, &mut charge)?;
-        rows
+            .map_err(error::remote("declarations"))?
     } else {
         Vec::new()
     };
-    let memory =
-        datafusion::execution::memory_pool::MemoryConsumer::new("aligned extrinsic fields")
-            .register(&statement.pool);
-    let mut fields = crate::table::charge(Arc::new(memory))?;
-    let aligned =
-        align_bodies(Some((statement, name)), blocks, &rows, projection, calls, &mut fields)?;
+    let mut fields = Charge::default();
+    let aligned = align_bodies(Some(name), blocks, &rows, projection, calls, &mut fields)?;
     Ok((aligned, BodySource::new(&statement.client, name, columns)))
 }
 
@@ -644,7 +599,7 @@ fn envelopes<'row>(
 }
 
 fn align_bodies(
-    scan: Option<(&Statement, &TableReference)>,
+    name: Option<&TableReference>,
     blocks: &RangeInclusive<u32>,
     rows: &[shukuzo_store::code::declared::Row],
     projection: &Projection,
@@ -667,7 +622,7 @@ fn align_bodies(
                 .push(index, envelope.definition, tree.as_ref(), charge)
                 .map_err(error::external("extrinsics alignment"))?;
             if let Some(difference) = change {
-                let (_, name) = scan.expect("only scans align several declarations");
+                let name = name.expect("only scans align several declarations");
                 let column = match field {
                     BodyField::Address => format!("{name}.address"),
                     BodyField::Extension(version) => format!("{name}.extensions.{version}"),
@@ -690,7 +645,6 @@ fn align_bodies(
             }
         }
     }
-    let statement = scan.map(|(statement, _)| statement);
     let mut shapes = BTreeMap::new();
     for (field, fold) in folds {
         if fold.runs.first().is_some_and(|(index, _)| *index >= start) {
@@ -699,18 +653,17 @@ fn align_bodies(
             let _ = shapes.insert(field, shape);
         }
     }
-    body_schema(shapes, statement, calls, boundary)
+    body_schema(shapes, calls, boundary)
 }
 
 fn body_schema(
     mut shapes: BTreeMap<BodyField, Shape>,
-    statement: Option<&Statement>,
     calls: Option<&crate::calls::Read>,
     boundary: Option<Box<Boundary>>,
 ) -> Result<Aligned> {
     let uses_errors = shapes.values().any(Shape::uses_errors);
     let address = match shapes.remove(&BodyField::Address) {
-        Some(shape) => body_field(shape, statement)?,
+        Some(shape) => body_field(shape)?,
         None => Arc::new(Field::new("address", DataType::Null, true)),
     };
     if let Some(read) = calls {
@@ -722,7 +675,7 @@ fn body_schema(
     } else {
         let mut fields = vec![Arc::new(Field::new("tag", DataType::Utf8, true))];
         for shape in shapes.into_values() {
-            fields.push(body_field(shape, statement)?);
+            fields.push(body_field(shape)?);
         }
         Field::new("extensions", DataType::Struct(Fields::from(fields)), true)
     };
@@ -736,12 +689,9 @@ fn body_schema(
     })
 }
 
-fn body_field(shape: Shape, statement: Option<&Statement>) -> Result<FieldRef> {
-    let (selection, owner) =
+fn body_field(shape: Shape) -> Result<FieldRef> {
+    let (selection, _owner) =
         shape.finish(FieldMode::Public).map_err(error::external("extrinsics"))?;
-    if let Some(statement) = statement {
-        statement.retain_field(owner)
-    }
     Ok(Arc::new(selection.field().as_ref().clone().with_nullable(true)))
 }
 
@@ -820,13 +770,10 @@ pub(crate) fn changed(
 #[cfg(test)]
 mod tests {
     use arrow::array::UInt32Array;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use parity_scale_codec::{Compact, Encode as _};
     use scale_info::TypeDefPrimitive;
-    use shukuzo_test_support::runtime;
 
     use super::*;
-    use crate::history::tests::runtimes;
 
     #[test]
     fn repeated_definitions_preserve_field_order() {
@@ -855,42 +802,6 @@ mod tests {
         let DataType::Struct(fields) = column.field().data_type() else { panic!("record") };
         assert!(fields.iter().map(|field| field.name().as_str()).eq(["index", "amount", "flag"]));
         assert!(fields.iter().all(|field| matches!(field.data_type(), DataType::Struct(_))));
-    }
-
-    #[test]
-    fn point_alignment_holds_no_programs() {
-        let metadata = runtime::storage_metadata(
-            ("Ledger", 7),
-            "Ledger",
-            "Value",
-            frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
-        );
-        let code = runtime::metadata_code(1, 1, metadata);
-        let state = BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code)]);
-        let (_directory, store, _, _, _) =
-            runtimes::setup(&[state], serde_json::json!({}), serde_json::json!({}), 0);
-        let head = store.authority_set().head().unwrap().clone();
-        let tables = Arc::new(crate::tables::Tables::new(&store.read_view(), head));
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let statement = Statement::capture(&tables, &pool);
-        let name = TableReference::partial("Ledger", "Value");
-        let history = statement.storage_declarations(&name, 0).unwrap();
-        let (_, own) = history.point(&name, 0, &mut Charge::default()).unwrap();
-        let before = pool.reserved();
-        let column = Shape::bound_reserved(
-            "value",
-            &own.storage().value,
-            &mut column_charge(Some(&statement)).unwrap(),
-        )
-        .unwrap()
-        .column()
-        .unwrap();
-        let held = pool.reserved() - before;
-        drop(column);
-        let chain = vec![own; 32];
-        let aligned = storage::point_shape(Some(&statement), &name, &chain, 0).unwrap();
-        assert_eq!(pool.reserved() - before, held);
-        drop(aligned);
     }
 
     #[test]

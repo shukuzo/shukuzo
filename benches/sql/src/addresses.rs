@@ -9,10 +9,10 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, FixedSizeBinaryBuilder, RecordBatch, StringArray};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
-use shukuzo_sql::session::Head;
 use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 
-use crate::{functions, query, small};
+use crate::query::{self, Head};
+use crate::{functions, small};
 
 const ITERATIONS: u32 = 16;
 

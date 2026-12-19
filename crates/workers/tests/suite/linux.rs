@@ -122,6 +122,12 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
     assert_settle_bounds(initial, 0);
     let after = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
     assert_eq!(after, initial, "unmap must lower soft RLIMIT_DATA back to initial");
+    let peak = shukuzo_allocator::peak_bytes();
+    assert!(peak >= 128 << 20, "mapped high-water must retain the 128 MiB peak: {peak}");
+    assert!(
+        peak > shukuzo_allocator::data_bytes().unwrap(),
+        "mapped high-water must stay above post-unmap data"
+    );
     // An in-place realloc expansion through a hinted mapping must not inflate reserve_bytes.
     let reserve_before = shukuzo_allocator::reserve_bytes();
     let first = crate::CBuffer::allocate(48 << 20).expect("first 48 MiB buffer");
@@ -434,6 +440,23 @@ pub(crate) fn recurse(depth: usize) {
         recurse(depth - 1);
     }
     let _ = hint::black_box(&stack);
+}
+
+pub(crate) fn segfault() {
+    let page = rustix::param::page_size();
+    // SAFETY: maps an inaccessible anonymous page to trigger a non-stack SIGSEGV.
+    let mapped = unsafe {
+        rustix::mm::mmap_anonymous(
+            core::ptr::null_mut(),
+            page,
+            rustix::mm::ProtFlags::empty(),
+            rustix::mm::MapFlags::PRIVATE,
+        )
+    }
+    .unwrap();
+    // SAFETY: intentional fault on the inaccessible page above to verify non-stack SIGSEGV.
+    let byte = unsafe { core::ptr::read_volatile(mapped.cast::<u8>()) };
+    let _ = hint::black_box(byte);
 }
 
 pub(crate) fn inherited() {
@@ -983,13 +1006,15 @@ pub(crate) async fn exits(pool: &Pool<u8>, parent: Pid) {
     check_non_data_failure(pool, baseline_free).await;
     check_map_unmap(pool, baseline_free).await;
     check_map_fixed(pool, baseline_free).await;
-    // Run recursion twice to verify duplicate abnormal endings write only one line.
-    for command in b"xrrx" {
+    // Stack guard-page faults exit with EXIT_STACK (no abnormal line); non-stack SIGSEGV
+    // terminates by SIGSEGV and logs once even when repeated.
+    for command in b"xrrssx" {
         let (call, _, _) = crate::take(pool, 2).await;
         call.request.socket().write_all(&[*command]).unwrap();
         let status = call.status.await.unwrap().status;
         match *command {
-            b'r' => assert!(matches!(status.signal(), Some(libc::SIGABRT | libc::SIGSEGV))),
+            b'r' => assert_eq!(status.code(), Some(shukuzo_workers::zygote::EXIT_STACK)),
+            b's' => assert_eq!(status.signal(), Some(libc::SIGSEGV)),
             _ => assert!(status.success()),
         }
     }

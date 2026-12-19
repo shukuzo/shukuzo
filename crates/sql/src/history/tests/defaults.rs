@@ -557,20 +557,9 @@ async fn digest_columns_use_the_pool_before_conversion() {
     let input = ColumnarValue::Array(Arc::new(arrow::array::StringArray::from_iter_values(
         core::iter::repeat_n(digest.as_str(), 8192),
     )));
-    let sql = format!(
-        "SELECT Visible.Hash(CASE WHEN id % 2 = 0 THEN '{digest}' ELSE '0x{}' END) FROM generate_series(1, 8192) AS t(id)",
-        hex::encode([1_u8; 32])
-    );
-    let error = refused(&session, &sql).await;
-    assert!(error.contains("memory") || error.contains("65536"), "{error}");
     let name = datafusion::common::TableReference::partial("Visible", "Hash");
-    let history = crate::storage::Declared::load(
-        tests::statement(&session).client,
-        &name,
-        4095,
-        Default::default(),
-    )
-    .unwrap();
+    let history =
+        crate::storage::Declared::load(tests::statement(&session).client, &name, 4095).unwrap();
     let (_, own) = history.point(&name, 4095, &mut Default::default()).unwrap();
     let pool = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 10).unwrap());
     let mut charge = pool.charge(0).unwrap();
@@ -628,7 +617,6 @@ async fn binary_keys_reserve_offsets_and_copied_values() {
             .unwrap(),
         &name,
         0,
-        Default::default(),
     )
     .unwrap();
     let (_, own) = history.point(&name, 0, &mut Default::default()).unwrap();

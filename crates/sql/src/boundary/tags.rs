@@ -39,3 +39,69 @@ pub enum Failure {
     /// The other end closed before answering.
     Closed,
 }
+
+/// The SQL statement and undecoded bound parameters, or a raw Flight SQL discovery command.
+#[derive(Debug, Clone, Decode, Encode)]
+pub enum QueryPayload {
+    /// A SQL statement with optional length-delimited `FlightData` parameter messages.
+    Sql {
+        /// SQL statement text.
+        sql: String,
+        /// Undecoded parameter binding messages (`FlightData` schema + row), empty when unbound.
+        parameters: Vec<u8>,
+    },
+    /// Prost-encoded Flight SQL `Any` command for metadata discovery.
+    Discovery(Vec<u8>),
+}
+
+/// The operation a worker executes for one Flight call.
+#[derive(Debug, Clone, Decode, Encode)]
+pub enum Task {
+    /// Plan a prepared statement and report its dataset and parameter schemas.
+    Prepare {
+        /// SQL statement text.
+        sql: String,
+    },
+    /// Compute the Arrow IPC schema of a SQL statement or discovery command.
+    Describe {
+        /// Query or discovery payload to describe.
+        query: QueryPayload,
+    },
+    /// Execute a SQL statement or discovery command and stream `FlightData` frames.
+    Execute {
+        /// Query or discovery payload to execute.
+        query: QueryPayload,
+    },
+}
+
+/// Final answer frame sent by a worker before exiting cleanly.
+#[derive(Debug, Decode, Encode)]
+pub enum Terminal {
+    /// SQL execution completed with measured resource totals.
+    Cost {
+        /// Distinct blocks read.
+        blocks: u64,
+        /// Bytes fetched from storage.
+        bytes: u64,
+        /// Peak mapped worker memory in bytes.
+        peak: u64,
+    },
+    /// Discovery execution completed with no SQL cost trailer.
+    Done,
+    /// Refusal or caught panic formatted as a gRPC status.
+    Refusal {
+        /// gRPC status code.
+        code: i32,
+        /// Error message.
+        message: String,
+    },
+    /// Arrow IPC schema bytes for `Describe`.
+    Schema(Vec<u8>),
+    /// Dataset and parameter Arrow IPC schema bytes for `Prepare`.
+    Prepared {
+        /// Arrow IPC dataset schema bytes (empty when deferred).
+        dataset: Vec<u8>,
+        /// Arrow IPC parameter schema bytes (empty when deferred).
+        parameters: Vec<u8>,
+    },
+}

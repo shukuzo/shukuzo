@@ -180,7 +180,7 @@ fn a_refused_text_growth_leaves_the_offsets_and_payload_intact() {
     let mut charge = decode::limited(1);
     let error =
         shukuzo_core::decode::program::bytes::append(&mut values, "two", &mut charge).unwrap_err();
-    assert!(matches!(error, DecodeError::InsufficientMemory { .. }));
+    assert!(matches!(error, DecodeError::InsufficientMemory { requested: _ }));
     assert_eq!(charge.bytes(), 0);
     assert_eq!(values.finish().iter().collect::<Vec<_>>(), [Some("one")]);
 }

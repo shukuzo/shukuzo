@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, UInt32Array};
 use datafusion::common::{DataFusionError, Result, TableReference};
-use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::logical_expr::ColumnarValue;
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::decode::program::Program;
@@ -15,7 +14,7 @@ use shukuzo_store::{StoreError, code, file, schema};
 use crate::session::control::StatementControl;
 use crate::storage::declared::selection;
 use crate::storage::{Aligned, Declaration, Declared, KeyPart, KeyUse};
-use crate::{boundary, error, errors, lookup, table};
+use crate::{boundary, error, errors, lookup};
 
 /// One entry, typed at the session block, with the history that encodes its keys and values.
 pub(crate) struct Reader<'query> {
@@ -59,8 +58,7 @@ fn empty_values(
 impl Reader<'_> {
     /// Reads each group of keys once, restoring argument order before decoding their values.
     pub(crate) fn values(&self, keys: &[ColumnarValue], blocks: &UInt32Array) -> Result<ArrayRef> {
-        let memory = MemoryConsumer::new("entry call").register(self.control.pool());
-        let mut charge = table::charge(Arc::new(memory))?;
+        let mut charge = Charge::default();
         let mut work = charge.split(0);
         let requests = self.requests(blocks, &mut work)?;
         let client = self.history.client();
@@ -75,7 +73,7 @@ impl Reader<'_> {
         // Bound: each group includes the first outstanding request.
         while let Some(first) = pending.first() {
             let declared = &first.declared;
-            let span = selection(client, &declared.name, first.block, &mut work.split(0))?;
+            let span = selection(client, &declared.name, first.block)?;
             let count = pending.partition_point(|request| {
                 request.declared.first == declared.first && request.block <= *span.end()
             });

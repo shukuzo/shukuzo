@@ -3679,7 +3679,10 @@ mod tests {
         let (mut input, mut short) = (encoded.as_slice(), &encoded[..encoded.len() - 1]);
         program.pass(&mut input, &mut charge).unwrap();
         assert_eq!(input, b"");
-        assert!(matches!(program.pass(&mut short, &mut charge), Err(DecodeError::Column { .. })));
+        assert!(matches!(
+            program.pass(&mut short, &mut charge),
+            Err(DecodeError::Column { field: _, position: _, source: _ })
+        ));
     }
 
     fn check<T: scale_info::TypeInfo + Encode + 'static, E: scale_info::TypeInfo + 'static>(

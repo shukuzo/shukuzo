@@ -14,7 +14,8 @@ use parity_scale_codec::Encode as _;
 use serde_json::{Value, json};
 use shukuzo_core::merkle::Entry;
 
-use crate::tables::{Statement, Tables};
+use crate::boundary::Open;
+use crate::tables::Statement;
 
 pub(crate) struct Input {
     sources: Vec<Arc<dyn TableSource>>,
@@ -94,13 +95,18 @@ pub(crate) fn attach(fields: &Schema, status: &Value) -> SchemaRef {
     Arc::new(fields.clone().with_metadata(metadata))
 }
 
-pub(crate) fn value(tables: &Tables, inputs: &[Value]) -> Value {
-    let head = &tables.head;
+pub(crate) fn value(open: &Open, inputs: &[Value]) -> Value {
+    let tables_code_hash = open
+        .code
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|code| format!("{:x}", sp_core::H256::from(code.hash)));
     json!({
-        "head": {"number": head.header().number, "hash": format!("{:x}", head.hash()), "tables_code_hash": tables.code.as_ref().map(|code| format!("{:x}", sp_core::H256::from(code.hash)))},
-        "genesis_hash": format!("{:x}", tables.store.chain().genesis_hash()),
-        "binding_hash": format!("{:x}", tables.store.chain().identity(head.header().number).1),
-        "finality": {"route": "grandpa", "hard_forks_hash": format!("{:x}", tables.store.chain().hard_forks())},
+        "head": {"number": open.head.number, "hash": format!("{:x}", open.head.hash()), "tables_code_hash": tables_code_hash},
+        "genesis_hash": format!("{:x}", open.identity.0),
+        "binding_hash": format!("{:x}", open.identity.1),
+        "finality": {"route": "grandpa", "hard_forks_hash": format!("{:x}", open.hard_forks)},
         "inputs": inputs,
     })
 }

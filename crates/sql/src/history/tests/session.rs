@@ -27,26 +27,6 @@ async fn unbound_table_functions_in_bound_constants_are_refused() {
 }
 
 #[tokio::test]
-async fn information_schema_uses_query_pool() {
-    let (_directory, store, _, _) = tests::store(1, None);
-    for table in ["routines", "parameters"] {
-        let session = tests::session(&store, 1).await;
-        let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-        let mut stream = session
-            .stream(&format!("SELECT * FROM information_schema.{table}"), Vec::new())
-            .await
-            .unwrap();
-        let error = stream.next().await.unwrap().unwrap_err();
-        assert!(
-            matches!(error, datafusion::common::DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
-        drop(stream);
-        assert_eq!(pool.reserved(), 0);
-    }
-}
-
-#[tokio::test]
 async fn information_schema_uses_query_config() {
     let (_directory, store, _, _) = tests::store(1, None);
     let mut session = tests::session(&store, 64 << 20).await;
@@ -55,60 +35,6 @@ async fn information_schema_uses_query_config() {
     let batch = stream.next().await.unwrap().unwrap();
     assert_eq!(batch.num_rows(), 1);
     assert_eq!(batch.column(0).as_string::<i32>().value(0), "per_query");
-}
-
-/// A session registers `DataFusion`'s scalar functions whose results their arguments bound and no
-/// other: one whose result a number in the statement sizes is an unknown function, refused while
-/// planning, so `array_repeat(1, 2147483647)` builds nothing; a cast the statement writes to a
-/// fixed-size type is refused the same way.
-#[tokio::test]
-async fn sessions_register_only_bounded_scalar_functions() {
-    let (_directory, store, _, _) = tests::store(1, None);
-    let session = tests::session(&store, 64 << 20).await;
-    let registered: BTreeSet<&str> =
-        session.state().scalar_functions().values().map(|function| function.name()).collect();
-    let admitted: BTreeSet<&str> = crate::session::tests::SCALARS
-        .into_iter()
-        .chain(["ss58", "from_ss58", "range", "generate_series"])
-        .collect();
-    assert_eq!(registered, admitted);
-    for sql in [
-        "SELECT array_length(array_repeat(1, 2147483647))",
-        "SELECT repeat('x', 1099511627776)",
-        "SELECT arrow_try_cast(decode('00', 'hex'), 'FixedSizeBinary(2147483647)')",
-        "SELECT arrow_cast(NULL, 'FixedSizeList(2147483647, Int32)')",
-        "SELECT lpad('x', 2147483647)",
-        "SELECT rpad('x', 2147483647)",
-        "SELECT replace('xx', 'x', 'yy')",
-        "SELECT regexp_replace('xx', 'x', 'yy')",
-        "SELECT concat_ws('-', 'x', 'y')",
-        "SELECT array_resize(make_array(1), 2147483647)",
-        "SELECT array_replace_all(make_array(1), 1, 2)",
-        "SELECT array_to_string(make_array(1, 2), '-')",
-    ] {
-        let error =
-            session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
-        assert!(error.to_string().contains("Invalid function"), "{sql}: {error}");
-    }
-    for sql in [
-        "SELECT CAST(NULL AS INT[2147483647])",
-        "SELECT TRY_CAST(NULL AS INT[2][2147483647])",
-        "SELECT 1 WHERE EXISTS (SELECT CAST(NULL AS INT[2]))",
-        "SELECT * FROM (VALUES (NULL), (CAST(NULL AS INT[2147483647])))",
-        "SELECT * FROM keys(CAST(NULL AS INT[2147483647]))",
-        "PREPARE widths(INT[2]) AS SELECT $1",
-        "CREATE TABLE widths (v INT[2]) AS VALUES (NULL)",
-    ] {
-        let error =
-            session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
-        assert!(error.to_string().contains("is not served"), "{sql}: {error}");
-    }
-    let mut stream = session
-        .stream("SELECT count(*) AS count FROM generate_series(1, 3)", Vec::new())
-        .await
-        .unwrap();
-    let batch = stream.next().await.unwrap().unwrap();
-    assert_eq!(batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 3);
 }
 
 #[tokio::test]

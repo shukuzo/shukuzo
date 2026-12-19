@@ -19,8 +19,6 @@ pub(crate) struct Declaration {
     pub first: u32,
     pub entry: Entry,
     pub row: code::declared::Row,
-    #[expect(dead_code, reason = "holds the charge for the name's change points")]
-    pub charge: Arc<Charge>,
 }
 
 impl Declaration {
@@ -100,7 +98,7 @@ impl Rows<Held> {
         pallet: &str,
         member: &str,
         head: u32,
-        charge: &mut Charge,
+        _charge: &mut Charge,
     ) -> Result<Self> {
         let mut rows = client
             .declarations(
@@ -110,7 +108,6 @@ impl Rows<Held> {
                 Self::through(kind, head),
             )
             .map_err(error::remote("declarations"))?;
-        crate::table::retain(&rows, charge)?;
         if !Self::post_state(kind) {
             for (state, _) in &mut rows {
                 *state = Self::first_block(*state);
@@ -153,7 +150,6 @@ impl Rows<code::declared::Row> {
         let changes = client
             .timeline(kind, String::from(pallet), String::from(member), blocks.clone())
             .map_err(error::remote("declarations"))?;
-        crate::table::retain(&changes, charge)?;
         let mut rows = Vec::new();
         charge.reserve(&mut rows, changes.len()).map_err(error::external("declarations"))?;
         for change in changes {
@@ -185,12 +181,7 @@ impl<T> Rows<T> {
 }
 
 impl Row {
-    fn from_change(
-        name: &TableReference,
-        first: u32,
-        row: code::declared::Row,
-        charge: &Arc<Charge>,
-    ) -> Self {
+    fn from_change(name: &TableReference, first: u32, row: code::declared::Row) -> Self {
         let retained =
             row.retained().iter().map(|prefix| Entry::Main(Key::Prefix(*prefix))).collect();
         let declared = match row.definition() {
@@ -199,13 +190,7 @@ impl Row {
                     unreachable!("a storage name holds a storage declaration")
                 };
                 let entry = Entry::Main(Key::Prefix(*prefix));
-                Some(Arc::new(Declaration {
-                    name: name.clone(),
-                    first,
-                    entry,
-                    row,
-                    charge: Arc::clone(charge),
-                }))
+                Some(Arc::new(Declaration { name: name.clone(), first, entry, row }))
             }
             Ok(None) => None,
             Err(reason) => return Self::Unread(Some((**reason).clone())),
@@ -223,28 +208,19 @@ pub(crate) struct Declared {
 
 impl Declared {
     /// The history of `name` as the runtimes typing the blocks through `head` declare it.
-    pub(crate) fn load(
-        client: Arc<Client>,
-        name: &TableReference,
-        head: u32,
-        mut charge: Charge,
-    ) -> Result<Self> {
+    pub(crate) fn load(client: Arc<Client>, name: &TableReference, head: u32) -> Result<Self> {
         let mut rows = Vec::new();
         if let Some(pallet) = name.schema() {
             let changes = client
                 .timeline(Kind::Storage, String::from(pallet), String::from(name.table()), 0..=head)
                 .map_err(error::remote("declarations"))?;
-            crate::table::retain(&changes, &mut charge)?;
-            charge
-                .reserve(&mut rows, changes.len() + 1)
-                .map_err(error::external("declarations"))?;
-            let charge = Arc::new(charge);
+            rows.reserve(changes.len() + 1);
             if changes.first().is_none_or(|row| row.state() != 0) {
                 rows.push((0, Row::Typed { declared: None, retained: Vec::new() }));
             }
             for row in changes {
                 let first = Rows::first_block(row.state());
-                let value = Row::from_change(name, first, row, &charge);
+                let value = Row::from_change(name, first, row);
                 rows.push((first, value));
             }
         } else {
@@ -292,14 +268,12 @@ impl Declared {
         &self,
         name: &TableReference,
         block: u32,
-        charge: &mut Charge,
+        _charge: &mut Charge,
     ) -> Result<Option<Arc<Declaration>>> {
-        let _ = selection(&self.client, name, block, charge)?;
+        let _ = selection(&self.client, name, block)?;
         match self.rows.typed(&(block..=block)).next() {
             Some((_, _, Row::Typed { declared, retained: _ })) => Ok(declared.clone()),
-            Some((_, _, Row::Unread(reason))) => {
-                Err(self.unread(name, block, reason.as_ref(), charge)?)
-            }
+            Some((_, _, Row::Unread(reason))) => Err(self.unread(name, block, reason.as_ref())?),
             Some((_, _, Row::Untyped)) | None => Err(unknown(name, block)),
         }
     }
@@ -315,7 +289,7 @@ impl Declared {
         let mut runs = Vec::new();
         for (index, span, row) in self.rows.typed(blocks) {
             if let Row::Unread(reason) = row {
-                return Err(self.unread(name, *span.start(), reason.as_ref(), charge)?);
+                return Err(self.unread(name, *span.start(), reason.as_ref())?);
             }
             let Row::Typed { declared, retained } = row else {
                 return Err(unknown(name, *span.start()));
@@ -349,9 +323,8 @@ impl Declared {
         name: &TableReference,
         block: u32,
         reason: Option<&Unread>,
-        charge: &mut Charge,
     ) -> Result<DataFusionError> {
-        error::declared::failure(&self.client, block, name, "a storage entry", reason, charge)
+        error::declared::failure(&self.client, block, name, "a storage entry", reason)
     }
 
     /// The declaration that last had `prefix` before the row at `index` retained it.
@@ -366,9 +339,7 @@ impl Declared {
         for (position, (first, row)) in self.rows.0.iter().enumerate().take(index).rev() {
             let declared = match row {
                 Row::Unread(reason) => {
-                    return Err(self
-                        .unread(name, *first, reason.as_ref(), charge)?
-                        .context(context));
+                    return Err(self.unread(name, *first, reason.as_ref())?.context(context));
                 }
                 Row::Untyped => return Err(missing_owner(name, *first)),
                 Row::Typed { declared: Some(declared), retained: _ }
@@ -387,7 +358,7 @@ impl Declared {
                 if matches!(runtime, Runtime::Missing) {
                     return Err(missing_owner(name, *blocks.start()));
                 }
-                return Err(self.unread(name, *gap.end(), None, charge)?.context(context));
+                return Err(self.unread(name, *gap.end(), None)?.context(context));
             }
             return Ok(Arc::clone(declared));
         }
@@ -410,26 +381,23 @@ pub(crate) fn load_outers(
     trees: &[&Tree],
     definitions: &[Tree],
     operation: &'static str,
-    charge: &mut Charge,
+    _charge: &mut Charge,
 ) -> Result<(RangeInclusive<u32>, [Outer; 2])> {
     let needed = References::required(trees, definitions);
-    let result = client.outers_at(state, needed).map_err(error::remote(operation))?;
-    crate::table::retain(&result.1, charge)?;
-    Ok(result)
+    client.outers_at(state, needed).map_err(error::remote(operation))
 }
 
 pub(crate) fn selection(
     client: &Client,
     name: &TableReference,
     block: u32,
-    charge: &mut Charge,
 ) -> Result<RangeInclusive<u32>> {
     let (blocks, runtime) = client.selection(block).map_err(error::remote("declarations"))?;
     match runtime {
         Runtime::Read(_) => Ok(blocks),
         Runtime::Missing => Err(unknown(name, block)),
         Runtime::Unread(_) => {
-            Err(error::declared::failure(client, block, name, "a storage entry", None, charge)?)
+            Err(error::declared::failure(client, block, name, "a storage entry", None)?)
         }
     }
 }

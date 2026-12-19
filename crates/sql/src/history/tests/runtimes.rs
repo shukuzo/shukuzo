@@ -3,9 +3,6 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray as _, RecordBatch, StringArray};
 use datafusion::catalog::TableProvider;
-use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::GreedyMemoryPool;
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::ExecutionPlanProperties as _;
 use datafusion::prelude::SessionContext;
 use frame_metadata::v14;
@@ -25,7 +22,8 @@ use sp_storage::well_known_keys;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::history::tests;
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 use crate::{block, runtime};
 
 const PAYLOAD: usize = 128 << 10;
@@ -186,8 +184,8 @@ pub(crate) fn append_remaining(
 }
 
 /// The runtime inventory at the session head.
-fn inventory(tables: &crate::tables::Tables) -> datafusion::common::Result<runtime::Runtimes> {
-    runtime::table(crate::boundary::tests::connect(tables.store.read_view(), &tables.head)?)
+fn inventory(session: &Session) -> datafusion::common::Result<runtime::Runtimes> {
+    runtime::table(Arc::clone(session.client()))
 }
 
 #[tokio::test]
@@ -203,14 +201,15 @@ async fn runtime_columns_are_lazy_and_captured() {
     let (_directory, store, headers, mut authority, _document) =
         setup(&states, json!({}), json!({}), 0);
     let earlier = tests::session(&store, 64 << 20).await;
-    let captured = inventory(earlier.tables()).unwrap();
+    let captured = inventory(&earlier).unwrap();
     append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     // reason: block 2 is the first executed by the invalid code written at block 1.
     append(&store, &mut authority, &headers[2], &states[1], &states[2]);
     let newest = tests::session(&store, 64 << 20).await;
-    let error = newest.tables().code_error.as_deref().unwrap();
-    assert!(shukuzo_core::error::report(error).contains("runtime call failed"), "{error}");
-    assert!(shukuzo_core::error::report(error).contains("block 2"), "{error}");
+    let error = newest.client().open().code.as_ref().unwrap_err().clone().into_error();
+    let report = shukuzo_core::error::report(&error);
+    assert!(report.contains("runtime call failed"), "{report}");
+    assert!(report.contains("block 2"), "{report}");
     let control = tests::session(&store, 64 << 20).await;
     let typed_error =
         control.stream("SELECT value FROM Unknown.Entry", Vec::new()).await.err().unwrap();
@@ -228,7 +227,7 @@ async fn runtime_columns_are_lazy_and_captured() {
     }
     append(&store, &mut authority, &headers[3], &states[2], &states[3]);
     let session = tests::session(&store, 64 << 20).await;
-    let table = inventory(session.tables()).unwrap();
+    let table = inventory(&session).unwrap();
     let context = tests::context(&session);
     let _ = context.register_table("runtimes", Arc::new(table)).unwrap();
     let _ = context.register_table("captured", Arc::new(captured)).unwrap();
@@ -330,7 +329,7 @@ async fn open_after_the_code_change() {
     append_remaining(&store, &mut authority, &headers, &states);
     let session = tests::session(&store, 64 << 20).await;
     let context = tests::context(&session);
-    let table = inventory(session.tables()).unwrap();
+    let table = inventory(&session).unwrap();
     let _ = context.register_table("runtimes", Arc::new(table)).unwrap();
     let output = collect(&context, "SELECT * FROM runtimes ORDER BY first_block").await;
     assert_eq!(output.num_rows(), 2);
@@ -387,7 +386,7 @@ async fn coalesce_equal_substitutes() {
         );
         let head = authority.head().unwrap().clone();
         let initial = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
-        let initial = inventory(initial.tables()).unwrap();
+        let initial = inventory(&initial).unwrap();
         append_remaining(&store, &mut authority, &headers, &states);
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);
@@ -395,7 +394,7 @@ async fn coalesce_equal_substitutes() {
         let initial = collect(&context, "SELECT * FROM initial").await;
         assert_eq!(initial.num_rows(), 1);
         assert_eq!(initial.column(4).as_fixed_size_binary().value(0), old_hash.as_bytes());
-        let table = inventory(session.tables()).unwrap();
+        let table = inventory(&session).unwrap();
         let _ = context.register_table("runtimes", Arc::new(table)).unwrap();
         let sql = "SELECT * FROM runtimes ORDER BY first_block";
         let expected = collect(&context, sql).await;
@@ -526,18 +525,17 @@ async fn sql_relations_use_configured_batch_size() {
         setup(&states, json!({}), json!({}), 0);
     append_remaining(&store, &mut authority, &headers, &states);
     let mut previous = Vec::new();
-    let mut bounded = std::collections::BTreeSet::new();
     for batch_size in [1, 2] {
         let mut session = tests::session(&store, 64 << 20).await;
         let config = session.state().config().clone().with_batch_size(batch_size);
         *session.state_mut().config_mut() = config;
-        let last = session.tables().head.header().number;
+        let last = session.client().open().head.number;
         let tables: Vec<(Arc<dyn TableProvider>, usize)> = vec![
             (Arc::new(tests::blocks::table(&session, 0..=last).unwrap()), 1),
-            (Arc::new(inventory(session.tables()).unwrap()), 1),
+            (Arc::new(inventory(&session).unwrap()), 1),
         ];
         let mut actual = Vec::new();
-        for (table_index, (table, expected)) in tables.into_iter().enumerate() {
+        for (table, expected) in tables {
             let plan = table.scan(session.state(), None, &[], None).await.unwrap();
             let mut pending = vec![plan];
             let mut sources = 0;
@@ -561,37 +559,6 @@ async fn sql_relations_use_configured_batch_size() {
                     if streams.is_some() {
                         assert_eq!(batches[0].num_rows(), batch_size);
                     }
-                    if batch_size == 1 && table_index != 0 && batches.len() >= 3 {
-                        let sizes = batches.iter().map(RecordBatch::get_array_memory_size);
-                        let allowance = 3 * sizes.clone().max().unwrap();
-                        assert!(sizes.sum::<usize>() > allowance);
-                        let runtime = RuntimeEnvBuilder::new()
-                            .with_memory_pool(Arc::new(GreedyMemoryPool::new(allowance)))
-                            .build_arc()
-                            .unwrap();
-                        let context = Arc::new(
-                            TaskContext::default()
-                                .with_session_config(session.state().config().clone())
-                                .with_runtime(runtime),
-                        );
-                        let refusal = execute(Arc::clone(&context))
-                            .try_collect::<Vec<_>>()
-                            .await
-                            .unwrap_err();
-                        assert!(matches!(
-                            refusal.find_root(),
-                            datafusion::common::DataFusionError::ResourcesExhausted(_)
-                        ));
-                        let mut stream = execute(Arc::clone(&context));
-                        for expected in &batches {
-                            let batch = stream.try_next().await.unwrap().unwrap();
-                            assert_eq!(&batch, expected);
-                        }
-                        assert!(stream.try_next().await.unwrap().is_none());
-                        drop(stream);
-                        assert_eq!(context.memory_pool().reserved(), 0);
-                        let _ = bounded.insert((table_index, partition));
-                    }
                     actual.push(batch);
                     sources += 1;
                 }
@@ -604,7 +571,6 @@ async fn sql_relations_use_configured_batch_size() {
             assert_eq!(actual, previous);
         }
     }
-    assert_eq!(bounded, std::collections::BTreeSet::from([(1, 0)]));
 }
 
 #[tokio::test]
@@ -632,8 +598,7 @@ async fn functions_read_prepared_code_by_hash() {
     let prepared = store.runtime(&original).unwrap();
     let session = tests::session(&store, 64 << 20).await;
     let context = tests::context(&session);
-    let _ =
-        context.register_table("runtimes", Arc::new(inventory(session.tables()).unwrap())).unwrap();
+    let _ = context.register_table("runtimes", Arc::new(inventory(&session).unwrap())).unwrap();
     let rows = collect(&context, "SELECT * FROM runtimes").await;
     let version = prepared.version();
     let column = |name| rows.column_by_name(name).unwrap();

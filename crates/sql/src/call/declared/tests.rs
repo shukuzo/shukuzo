@@ -60,11 +60,11 @@ async fn null_arguments_follow_the_method_declaration() {
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let session = crate::session::Head::new(store).session(None, 64 << 20).unwrap().unwrap();
+    let session = crate::session::tests::Head::new(store).session(None, 64 << 20).unwrap().unwrap();
     let function = method(&session, "SELECT Api.page(NULL, 50, NULL)").await;
     let binding = function.inner().downcast_ref::<Callable>().unwrap();
     let Target::Method(methods) = binding.target().unwrap() else { panic!("expected method") };
-    let mut charge = methods.charge().unwrap();
+    let mut charge = Charge::default();
     let null = ColumnarValue::Scalar(ScalarValue::Null);
     let limit = ColumnarValue::Scalar(ScalarValue::UInt32(Some(50)));
     let mut input = |args: &[ColumnarValue]| methods.input(args, 0, 0, &mut charge).unwrap();
@@ -74,7 +74,7 @@ async fn null_arguments_follow_the_method_declaration() {
     assert_eq!(bytes, (None::<u32>, 50_u32, None::<u32>).encode());
     let bad = ColumnarValue::Scalar(ScalarValue::Utf8(Some(String::from("bad"))));
     let error = methods.input(&[null.clone(), bad, null], 0, 1, &mut charge).unwrap_err();
-    assert!(crate::wording(&error).to_string().starts_with("block 1 (spec 2):"), "{error}");
+    assert!(crate::error::wording(&error).to_string().starts_with("block 1 (spec 2):"), "{error}");
 
     let hash = Tree::Option(Box::new(Tree::Bytes(Some(32))));
     let domain = Shape::bound("hash", &hash, &mut charge).unwrap().column().unwrap();
@@ -119,7 +119,7 @@ fn only_the_sdk_account_takes_ss58_text() {
     let missing = declared::encode_argument(&sdk_domain, &text, None, &mut charge).unwrap_err();
     assert!(matches!(missing.find_root(), DataFusionError::Plan(_)));
     assert_eq!(
-        format!("{}", crate::wording(&missing)),
+        format!("{}", crate::error::wording(&missing)),
         "argument sdk: ss58 requires properties.ss58Format in the chain specification"
     );
     let long = ScalarValue::Utf8(Some("1".repeat(51)));
@@ -127,7 +127,7 @@ fn only_the_sdk_account_takes_ss58_text() {
         declared::encode_argument(&sdk_domain, &long, Some(format), &mut charge).unwrap_err();
     assert!(matches!(error.find_root(), DataFusionError::Plan(_)), "{error}");
     assert_eq!(
-        format!("{}", crate::wording(&error)),
+        format!("{}", crate::error::wording(&error)),
         "argument sdk: SS58 account exceeds 50 characters"
     );
     for (number, invalid, reason) in [
@@ -146,7 +146,7 @@ fn only_the_sdk_account_takes_ss58_text() {
         .unwrap_err();
         assert!(matches!(error.find_root(), DataFusionError::Plan(_)), "{error}");
         assert_eq!(
-            format!("{}", crate::wording(&error)),
+            format!("{}", crate::error::wording(&error)),
             format!("argument sdk: from_ss58: '{invalid}': {reason}")
         );
     }
@@ -195,7 +195,7 @@ async fn absent_method_names_the_requested_block_and_every_declaration() {
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let owner = crate::session::Head::new(store);
+    let owner = crate::session::tests::Head::new(store);
     let session = owner.session(None, 64 << 20).unwrap().unwrap();
     let function = method(&session, "SELECT Api.foo()").await;
     let binding = function.inner().downcast_ref::<Callable>().unwrap();
@@ -203,12 +203,12 @@ async fn absent_method_names_the_requested_block_and_every_declaration() {
     assert_eq!(methods.index(0).unwrap(), 0);
     let error = methods.index(1).unwrap_err();
     assert_eq!(
-        crate::wording(&error).to_string(),
+        crate::error::wording(&error).to_string(),
         "runtime API Api.foo is not declared at block 1. It is declared over blocks 0 to 0, 3 to 3."
     );
     let error = methods.index(2).unwrap_err();
     assert_eq!(
-        crate::wording(&error).to_string(),
+        crate::error::wording(&error).to_string(),
         "runtime API Api.foo is not declared at block 2: the runtime's metadata there declares no runtime API. It is declared over blocks 0 to 0, 3 to 3."
     );
 }
@@ -240,7 +240,7 @@ fn listing(size: usize) -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_
 async fn typed_planning_reads_only_the_method() {
     let (_directory, store) = listing(0);
     let reads = crate::probe::tests::Watch::outers(&store);
-    let head = crate::session::Head::new(store);
+    let head = crate::session::tests::Head::new(store);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let control = Arc::clone(session.control());
     let _schema = session.schema("SELECT Api.one(1)", Vec::new()).await.unwrap();
@@ -257,7 +257,7 @@ async fn typed_planning_reads_only_the_method() {
 #[tokio::test]
 async fn routines_resolve_matching_names() {
     let (_directory, store) = listing(0);
-    let head = crate::session::Head::new(Arc::clone(&store));
+    let head = crate::session::tests::Head::new(Arc::clone(&store));
     for (table, column, expected) in
         [("routines", "routine_name", 1), ("parameters", "specific_name", 2)]
     {
@@ -292,19 +292,4 @@ async fn routines_resolve_matching_names() {
     for expected in ["abs", "count", "row_number", "Api.one", "Api.two"] {
         assert!(names.iter().any(|name| name == expected), "missing {expected}");
     }
-}
-
-#[tokio::test]
-async fn routine_memory_refusal_keeps_the_account_error() {
-    let limit = 1 << 20;
-    let (_directory, store) = listing(limit * 2);
-    let head = crate::session::Head::new(store);
-    let session = head.session(None, limit).unwrap().unwrap();
-    let sql = "SELECT data_type FROM information_schema.routines WHERE routine_name = 'Api.two'";
-    let stream = session.stream(sql, Vec::new()).await.unwrap();
-    let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
-    let status = tonic::Status::from(crate::error::wording(&error));
-    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-    assert!(status.message().contains("Api.two"), "{status}");
-    assert!(status.message().contains("when declared call asked for"), "{status}");
 }

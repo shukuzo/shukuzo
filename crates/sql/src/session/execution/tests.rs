@@ -3,12 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{AsArray as _, RecordBatch};
-use datafusion::common::DataFusionError;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use frame_metadata::v15;
 use futures::TryStreamExt as _;
 use parity_scale_codec::Encode as _;
-use shukuzo_store::schema::output::Grant as _;
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use sp_runtime::generic::Preamble;
@@ -17,9 +14,8 @@ use sp_storage::well_known_keys;
 
 use crate::history::tests::bodies::wire::{Call, Ledger};
 use crate::history::tests::{self, bodies};
-use crate::session::Head;
 use crate::session::control::StatementControl;
-use crate::session::pool::Pool;
+use crate::session::tests::Head;
 
 #[tokio::test]
 async fn recursive_work_tables_preserve_native_answers() {
@@ -73,103 +69,6 @@ async fn explain_analyze_preserves_operator_metrics() {
     }
 }
 
-#[test]
-fn a_refusal_says_what_holds_the_statement_and_which_reader_asked() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(Pool::new(64 << 20));
-    let first = MemoryConsumer::new("history input").register(&pool);
-    first.try_grow(21 << 20).unwrap();
-    let second = MemoryConsumer::new("history input").register(&pool);
-    second.try_grow(21 << 20).unwrap();
-    let output = MemoryConsumer::new("state output").register(&pool);
-    output.try_grow(20 << 20).unwrap();
-    let refusal = output.try_grow(4 << 20).unwrap_err();
-    assert_eq!(
-        crate::error::wording(&refusal).to_string(),
-        "the statement held 65011712 of the 67108864 bytes a statement holds, 44040192 of them in \
-         history input, when state output asked for 4194304 more."
-    );
-    let decode = crate::error::external("runtime call decode")(refusal);
-    let shared = DataFusionError::Shared(Arc::new(decode)).context("Core.version at block 1");
-    let control = StatementControl::new(Arc::clone(&pool));
-    let started = tokio::time::Instant::now().into_std();
-    let error = crate::session::pool::refusal(shared, &control, started);
-    let text = crate::error::wording(&error).to_string();
-    assert!(
-        text.starts_with(
-            "Core.version at block 1: runtime call decode: the statement held 65011712"
-        ),
-        "{text}"
-    );
-    assert!(output.try_grow(usize::MAX).is_err());
-    assert_eq!(pool.reserved(), 62 << 20);
-
-    drop((first, second));
-    let rows = MemoryConsumer::new("RecursiveQuery").register(&pool);
-    let keys = MemoryConsumer::new("RecursiveQueryHashTable").register(&pool);
-    rows.try_grow(18 << 20).unwrap();
-    keys.try_grow(19 << 20).unwrap();
-    let refusal = output.try_grow(8 << 20).unwrap_err();
-    assert!(refusal.to_string().contains("38797312 of them in WITH RECURSIVE"), "{refusal}");
-}
-
-#[tokio::test]
-async fn a_series_limit_keeps_its_reason_after_a_recovered_pool_denial() {
-    let (_directory, store, _, _) = tests::store(0, None);
-    let head = Head::new(store);
-    let limit = 64 << 20;
-    for denied in [false, true] {
-        let session = head.session(None, limit).unwrap().unwrap();
-        if denied {
-            let aggregate = MemoryConsumer::new("PartialHashAggregateStream")
-                .register(session.control().pool());
-            assert!(aggregate.try_grow(limit + 1).is_err());
-        }
-        let error = match session.stream("SELECT range(0, 2147483648)", Vec::new()).await {
-            Ok(mut rows) => rows.try_next().await.unwrap_err(),
-            Err(error) => error,
-        };
-        let status = tonic::Status::from(crate::error::wording(&error));
-        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-        assert_eq!(status.message(), "series result exceeds Arrow list limits");
-    }
-}
-
-#[test]
-fn reserved_settle_records_over_limit_growth_and_refuses_next_admission() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(Pool::new(1024));
-    let mut reserved = crate::table::Reserved::new(MemoryConsumer::new("output").register(&pool));
-    reserved.admit(768).unwrap();
-    assert_eq!(pool.reserved(), 768);
-
-    // Arrow settles an already-reallocated buffer above the pool limit.
-    reserved.settle(1280);
-    assert_eq!(reserved.held(), 1280);
-    assert_eq!(pool.reserved(), 1280);
-
-    // Next fallible admission refuses in words with the recorded total.
-    let next = MemoryConsumer::new("reader").register(&pool);
-    let refusal = next.try_grow(1).unwrap_err();
-    assert_eq!(
-        crate::error::wording(&refusal).to_string(),
-        "the statement held 1280 of the 1024 bytes a statement holds, 1280 of them in output, \
-         when reader asked for 1 more."
-    );
-
-    // Partial shrink while still over limit succeeds and keeps pool exact.
-    reserved.settle(1100);
-    assert_eq!(reserved.held(), 1100);
-    assert_eq!(pool.reserved(), 1100);
-    assert!(next.try_grow(1).is_err());
-
-    // Dropping releases the full recorded reservation.
-    drop(reserved);
-    assert_eq!(pool.reserved(), 0);
-    next.try_grow(512).unwrap();
-    assert_eq!(pool.reserved(), 512);
-    drop(next);
-    assert_eq!(pool.reserved(), 0);
-}
-
 #[tokio::test]
 async fn statement_control_counts_actual_reads_and_resets_per_statement() {
     let (_directory, store, proven, _) = tests::store(3, None);
@@ -213,29 +112,6 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
 }
 
 #[tokio::test]
-async fn sort_refusals_keep_the_denied_growth_before_and_after_buffering() {
-    let (_directory, store, _, _) = tests::store(0, None);
-    let head = Head::new(store);
-    // Each batch of 8192 integers reserves the input buffer and its sorted copy.
-    let sql = "SELECT n FROM generate_series(1, 16384) AS t(n) ORDER BY n DESC";
-    for (limit, held) in [(65_536_usize, 0_usize), (196_608, 131_072)] {
-        let session = head.session(None, limit).unwrap().unwrap();
-        let mut rows = session.stream(sql, Vec::new()).await.unwrap();
-        let error = rows.try_next().await.unwrap_err();
-        let text = crate::error::wording(&error).to_string();
-        let Some((reason, progress)) = text.split_once(", after ") else { panic!("{text}") };
-        let facts = format!(
-            "the statement held {held} of the {limit} bytes a statement holds, {held} of them in "
-        );
-        assert!(reason.starts_with(&facts), "{text}");
-        assert!(reason.ends_with("when ORDER BY asked for 131072 more"), "{text}");
-        let (elapsed, reads) = progress.split_once(" ms, ").unwrap();
-        let _ = elapsed.parse::<u128>().unwrap();
-        assert_eq!(reads, "0 blocks read and 0 bytes fetched.");
-    }
-}
-
-#[tokio::test]
 async fn explain_plans_the_child_without_reading_it() {
     let (_directory, store) = tests::genesis_store(1);
     let head = Head::new(store);
@@ -246,7 +122,7 @@ async fn explain_plans_the_child_without_reading_it() {
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let control = Arc::clone(session.control());
     let rows = session.stream(sql, Vec::new()).await.unwrap();
-    assert_eq!(schema.fields().fields(), rows.schema().fields());
+    assert_eq!(schema.fields(), rows.schema().fields());
     let batches = rows.try_collect::<Vec<_>>().await.unwrap();
     let text = explain_text(&batches);
     assert!(text.contains("left input to build the JOIN"), "{text}");

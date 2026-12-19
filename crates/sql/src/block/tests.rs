@@ -283,7 +283,7 @@ fn widening_casts_and_single_side_and_narrow_block_spans() {
 async fn hash_column_from_parent_hash_matches_headers() {
     let (_directory, store, proven, _) = crate::history::tests::store(5, None);
     let first = proven.blocks()[0].header().number;
-    let head = crate::session::Head::new(Arc::clone(&store));
+    let head = crate::session::tests::Head::new(Arc::clone(&store));
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let batches = session
         .stream(
@@ -314,7 +314,7 @@ async fn hash_column_from_parent_hash_matches_headers() {
 #[tokio::test]
 async fn hash_equality_pushes_down_to_single_block_or_empty() {
     let (_directory, store, proven, _) = crate::history::tests::store(5, None);
-    let head = crate::session::Head::new(Arc::clone(&store));
+    let head = crate::session::tests::Head::new(Arc::clone(&store));
     let target = &proven.blocks()[2];
     let hit_session = head.session(None, 64 << 20).unwrap().unwrap();
     let hit_control = Arc::clone(hit_session.control());

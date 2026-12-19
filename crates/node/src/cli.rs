@@ -330,6 +330,7 @@ pub struct Run {
     pub discover_local: bool,
     pub mdns: bool,
     pub offchain_worker: Option<bool>,
+    pub query_memory: Option<usize>,
 }
 
 impl Run {
@@ -368,6 +369,7 @@ impl Run {
         discover_local: false,
         mdns: true,
         offchain_worker: None,
+        query_memory: None,
     };
 
     /// Sealing and development keys both imply authoring.

@@ -7,18 +7,19 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-test = false
 doctest = false
 bench = false
 
 [dependencies]
 libc.workspace = true
+nix = { workspace = true, features = ["signal"] }
 rustix = { workspace = true, features = ["event", "fs", "mm", "net", "param", "process", "std", "stdio"] }
 shukuzo-allocator.workspace = true
 signal-hook.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [[test]]

@@ -16,14 +16,14 @@ use arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionConfig;
 use parity_scale_codec::{Decode as _, DecodeAll as _, Encode as _};
 use shukuzo_core::merkle::Entry;
-use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::Row;
 use shukuzo_store::finality::Finalized;
 
+use crate::query::{self, Head};
 use crate::small::{self, DeclaredStorage};
-use crate::{maps, memory, query};
+use crate::{maps, memory};
 
 const AT: u32 = 47;
 const WIDTH: u32 = 32;

@@ -9,6 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, mpsc};
 use std::{fs, thread};
 
+use redb::ReadableDatabase as _;
 use shukuzo_core::block::Header;
 use shukuzo_store::{ErrorKind, file};
 use shukuzo_test_support::{runtime, spec};
@@ -1664,4 +1665,67 @@ fn listed_telemetry_endpoint_sees_no_connection() {
             Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the service log closed"),
         }
     }
+}
+
+#[test]
+fn first_service_start_creates_its_key_and_cache() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = directory.path().join("chain.json");
+    let document = shukuzo_test_support::generated::document(&[(
+        shukuzo_test_support::generated::genesis().hash(),
+        0,
+    )]);
+    fs::write(&chain, &document).unwrap();
+    let base = directory.path().join("base");
+    let key = directory.path().join("node-key");
+    let store_dir = setup::store_directory(&base, &document);
+    let data = store_dir.parent().unwrap().to_path_buf();
+    let cache = data.join("executor");
+    let compiled = || {
+        fs::read_dir(&cache).unwrap().any(|dir| {
+            fs::read_dir(dir.unwrap().path())
+                .unwrap()
+                .any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "version"))
+        })
+    };
+    let store_identity = || -> [u8; 32] {
+        let definition = redb::TableDefinition::<(), [u8; 32]>::new("store_identity");
+        let database = redb::ReadOnlyDatabase::open(store_dir.join("store.redb")).unwrap();
+        let read = database.begin_read().unwrap();
+        let table = read.open_table(definition).unwrap();
+        table.get(()).unwrap().unwrap().value()
+    };
+
+    assert!(!key.exists());
+    assert!(!cache.exists());
+    let (child, lines) = node_with(
+        &chain,
+        Some(&base),
+        &["--node-key-file", key.to_str().unwrap(), "--no-prometheus"],
+        32,
+    );
+    let _ = announced(&lines);
+    let key_bytes = fs::read(&key).unwrap();
+    let created = cache.is_dir();
+    let first_cached = compiled();
+    let _ = child.stop("-TERM", wait::STOP);
+    drop(lines);
+    assert_eq!(key_bytes.len(), 32);
+    assert!(created);
+    assert!(first_cached);
+    let identity = store_identity();
+
+    let (child, lines) = node_with(
+        &chain,
+        Some(&base),
+        &["--node-key-file", key.to_str().unwrap(), "--no-prometheus"],
+        32,
+    );
+    let _ = announced(&lines);
+    let cached = compiled();
+    let _ = child.stop("-TERM", wait::STOP);
+    drop(lines);
+    assert_eq!(fs::read(&key).unwrap(), key_bytes);
+    assert!(cached);
+    assert_eq!(store_identity(), identity);
 }

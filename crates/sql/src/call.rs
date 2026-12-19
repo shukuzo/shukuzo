@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock};
 use arrow::array::{Array as _, ArrayRef, AsArray as _, UInt32Array};
 use arrow::datatypes::{DataType, FieldRef, TimeUnit, UInt32Type};
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit};
 use datafusion::execution::{FunctionRegistry as _, SessionState};
 use datafusion::logical_expr::ptr_eq::PtrEq;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -18,13 +17,12 @@ use shukuzo_core::decode::DecodeError;
 use shukuzo_core::memory::Charge;
 use shukuzo_executor::Worker;
 use shukuzo_store::code::declared::Kind;
-use shukuzo_store::{ErrorKind, StoreError, schema};
+use shukuzo_store::{StoreError, schema};
 use shukuzo_wasm_form::FormFile;
 
 use crate::boundary::{Calls, Client, Failure};
-use crate::error::{self, SqlError};
 use crate::session::control::StatementControl;
-use crate::{block, storage, table};
+use crate::{block, error, storage};
 
 mod declared;
 
@@ -65,7 +63,7 @@ pub(crate) struct Bindings<'plan> {
     state: &'plan mut SessionState,
     statement: &'plan crate::tables::Statement,
     control: &'plan Arc<StatementControl>,
-    names: Option<&'plan mut Vec<Arc<str>>>,
+    executor: &'plan Arc<parking_lot::Mutex<Worker>>,
     scope: Option<Arc<Scope>>,
 }
 
@@ -75,9 +73,9 @@ impl<'plan> Bindings<'plan> {
         state: &'plan mut SessionState,
         statement: &'plan crate::tables::Statement,
         control: &'plan Arc<StatementControl>,
-        names: Option<&'plan mut Vec<Arc<str>>>,
+        executor: &'plan Arc<parking_lot::Mutex<Worker>>,
     ) -> Self {
-        Self { functions, state, statement, control, names, scope: None }
+        Self { functions, state, statement, control, executor, scope: None }
     }
 
     pub(crate) fn listing(&mut self) -> Arc<Listing> {
@@ -95,7 +93,10 @@ impl<'plan> Bindings<'plan> {
     fn scope(&mut self) -> Arc<Scope> {
         Arc::clone(self.scope.get_or_insert_with(|| {
             Arc::new(Scope {
-                runtime: parking_lot::Mutex::new(Runtime::new(&self.statement.client)),
+                runtime: parking_lot::Mutex::new(Runtime::new(
+                    &self.statement.client,
+                    Arc::clone(self.executor),
+                )),
                 client: Arc::clone(&self.statement.client),
                 control: Arc::clone(self.control),
             })
@@ -113,9 +114,6 @@ impl<'plan> Bindings<'plan> {
         let function = Callable(PtrEq::from(Arc::new(binding)));
         let udf = Arc::new(ScalarUDF::from(function));
         let _ = self.state.register_udf(Arc::clone(&udf))?;
-        if let Some(names) = &mut self.names {
-            names.push(Arc::clone(&descriptor.name));
-        }
         Ok(udf)
     }
 }
@@ -327,14 +325,13 @@ fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
     match descriptor.function {
         Function::Entry => {
             let name = &descriptor.entry;
-            let history =
-                storage::Declared::load(Arc::clone(&scope.client), name, head, scope.charge()?)?;
-            let (chain, current) = history.point(name, head, &mut scope.charge()?)?;
-            let columns = storage::chain_shape(None, name, head, &chain)?;
+            let history = storage::Declared::load(Arc::clone(&scope.client), name, head)?;
+            let (chain, current) = history.point(name, head, &mut Charge::default())?;
+            let columns = storage::chain_shape(name, head, &chain)?;
             Ok(Target::Entry { history, columns, current })
         }
         Function::Api | Function::View => {
-            declared::Methods::read(Arc::clone(&scope.client), descriptor, scope.charge()?)
+            declared::Methods::read(Arc::clone(&scope.client), descriptor)
                 .map(Box::new)
                 .map(Target::Method)
         }
@@ -365,11 +362,6 @@ impl Callable {
 }
 
 impl Scope {
-    fn charge(&self) -> Result<Charge> {
-        let memory = MemoryConsumer::new("declared call").register(self.control.pool());
-        table::charge(Arc::new(memory))
-    }
-
     fn clock(&self) -> Result<()> {
         if let Err(error) = &self.client.open().clock {
             return Err(timestamp_error(error.clone()));
@@ -644,21 +636,6 @@ fn unwrap_view<'output>(name: &str, mut output: &'output [u8]) -> Result<&'outpu
     }
 }
 
-fn result_size(error: DataFusionError, encoded: usize, limit: usize) -> DataFusionError {
-    let root = error.find_root();
-    let exhausted = matches!(root, DataFusionError::ResourcesExhausted(_))
-        || matches!(root, DataFusionError::External(cause) if cause
-            .downcast_ref::<SqlError>()
-            .is_some_and(|failure| failure.kind() == ErrorKind::Exhausted));
-    if exhausted {
-        error.context(format!(
-            "runtime call result has {encoded} bytes, query memory limit is {limit} bytes"
-        ))
-    } else {
-        error
-    }
-}
-
 fn invalid_result(error: DecodeError) -> DataFusionError {
     error::external("runtime call result")(StoreError::from(error))
 }
@@ -684,12 +661,12 @@ impl Descriptor {
 
 struct Runtime {
     calls: Calls,
-    worker: Option<Worker>,
+    worker: Arc<parking_lot::Mutex<Worker>>,
 }
 
 impl Runtime {
-    fn new(client: &Arc<Client>) -> Self {
-        Self { calls: Calls::new(Arc::clone(client)), worker: None }
+    fn new(client: &Arc<Client>, worker: Arc<parking_lot::Mutex<Worker>>) -> Self {
+        Self { calls: Calls::new(Arc::clone(client)), worker }
     }
 
     fn invoke(
@@ -700,8 +677,9 @@ impl Runtime {
         method: &str,
         input: &[u8],
     ) -> Result<Vec<u8>> {
-        let have = self.worker.as_ref().map(|worker| worker.head().0);
-        let mut remote = self.calls.begin(block, have).map_err(Failure::into_error)?;
+        let mut worker = self.worker.lock();
+        let have = worker.head().map(|(hash, _)| *hash);
+        let mut remote = self.calls.begin(block, have.as_ref()).map_err(Failure::into_error)?;
         if matches!(request.function, Function::View)
             && remote
                 .opened()
@@ -727,21 +705,14 @@ impl Runtime {
             let hash = &remote.opened().hash;
             // SAFETY: this private statement socket receives only immutable forms from Store::worker_form.
             let form = unsafe { FormFile::received(file) };
-            if let Some(worker) = &mut self.worker {
-                worker.replace(hash, form).map_err(error::external("runtime call"))?;
-            } else {
-                self.worker =
-                    Some(Worker::in_process(hash, form).map_err(error::external("runtime call"))?);
-            }
+            worker.replace(hash, form).map_err(error::external("runtime call"))?;
         }
-        let worker = self.worker.as_ref().expect("the node supplies every missing form");
+        let (_, linked) = worker.head().expect("the node supplies every missing form");
         let mut overlay = sp_state_machine::OverlayedChanges::default();
         let mut extensions = sp_externalities::Extensions::default();
         extensions.register(Worker::version_reader());
         let mut ext = sp_state_machine::Ext::new(&mut overlay, &remote, Some(&mut extensions));
-        worker
-            .call(worker.head().1, &mut ext, method, input)
-            .map_err(error::external("runtime call"))
+        worker.call(linked, &mut ext, method, input).map_err(error::external("runtime call"))
     }
 }
 
@@ -753,18 +724,9 @@ fn values(
     points: &UInt32Array,
 ) -> Result<ArrayRef> {
     let method = request.method();
-    let MemoryLimit::Finite(limit) = scope.control.pool().memory_limit() else {
-        return Err(DataFusionError::Internal(String::from(
-            "runtime calls require a finite query memory limit",
-        )));
-    };
-    let mut charge = methods.charge()?;
+    let mut charge = Charge::default();
     let mut workspace = charge.split(0);
-    let mut outputs = Vec::new();
-    workspace
-        .reserve(&mut outputs, points.len())
-        .map_err(error::external("runtime call results"))?;
-    let mut bytes = 0;
+    let mut outputs = Vec::with_capacity(points.len());
     for (row, point) in points.iter().enumerate() {
         let Some(block) = point else {
             outputs.push(None);
@@ -791,16 +753,9 @@ fn values(
             .map_err(|error| error.context(format!("{request} at block {block}")))?;
         drop(input);
         drop(input_charge);
-        if let Err(error) = workspace.grow(output.capacity()) {
-            let failure = error::external("runtime call decode")(StoreError::from(error));
-            return Err(result_size(failure, output.len(), limit)
-                .context(format!("{request} at block {block}")));
-        }
-        bytes += output.len();
         outputs.push(Some((block, index, output)));
     }
     decode(methods, request, scope, outputs, workspace, charge)
-        .map_err(|error| result_size(error, bytes, limit))
 }
 
 fn decode(

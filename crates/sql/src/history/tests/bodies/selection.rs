@@ -249,7 +249,6 @@ async fn wide_body_buffers_keep_their_statement_after_cancellation() {
     all.await.unwrap();
     assert_eq!(right_pool.reserved(), 0);
     assert!(!retained.is_empty());
-    assert!(left_pool.reserved() >= retained.len());
     drop(retained);
     assert_eq!(left_pool.reserved(), 0);
     assert!(matches!(schema.field_with_name("address").unwrap().data_type(), DataType::Struct(_)));

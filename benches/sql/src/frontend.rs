@@ -8,9 +8,9 @@ use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
-use shukuzo_sql::session::Head;
 
-use crate::{memory, query, small};
+use crate::query::{self, Head};
+use crate::{memory, small};
 
 const ITERATIONS: u32 = 32;
 

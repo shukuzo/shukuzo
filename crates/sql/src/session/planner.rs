@@ -341,7 +341,7 @@ impl RelationPlanner for VersionPlanner {
                 let _ = statement.arm_provider(
                     family,
                     entry.clone(),
-                    statement.tables.head.header().number,
+                    statement.client.open().head.number,
                 )?;
             }
             if entry.catalog().is_none_or(|owner| {
@@ -350,12 +350,11 @@ impl RelationPlanner for VersionPlanner {
                 schema != catalog.default_schema && schema != "information_schema"
             }) && provider.get_table_source(entry.clone()).is_err()
             {
-                let head = statement.tables.head.header().number;
-                let mut charge = statement.declaration_charge()?;
+                let head = statement.client.open().head.number;
                 let _ = statement.storage_declarations(&entry, head)?.point(
                     &entry,
                     head,
-                    &mut charge,
+                    &mut shukuzo_core::memory::Charge::default(),
                 )?;
             }
         }
@@ -499,7 +498,7 @@ fn plan_version(
             )));
         }
     };
-    let head = statement.tables.head.header().number;
+    let head = statement.client.open().head.number;
     if block > head {
         return Err(DataFusionError::External(Box::new(error::SqlError::VersionTooLarge {
             relation: format!("{reference}"),
@@ -522,7 +521,7 @@ fn block_version(
     expression: &ast::Expr,
     context: &mut dyn RelationPlannerContext,
 ) -> Result<u32> {
-    let head = statement.tables.head.header().number;
+    let head = statement.client.open().head.number;
     if !matches!(
         expression,
         ast::Expr::Value(ValueWithSpan {

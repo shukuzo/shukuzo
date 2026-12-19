@@ -5,9 +5,9 @@
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::Int64Type;
-use shukuzo_sql::session::Head;
 
-use crate::{query, small};
+use crate::query::{self, Head};
+use crate::small;
 
 const ITERATIONS: u32 = 16;
 

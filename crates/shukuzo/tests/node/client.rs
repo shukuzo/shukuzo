@@ -31,7 +31,6 @@ use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_executor::MissingImports;
 use shukuzo_node::service::{self, Service};
-use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::Store;
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::runtime::Code;
@@ -958,19 +957,10 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
 /// The rows of `sql` at the store's finalized head.
 async fn query(store: &Arc<Store>, sql: &str) -> Result<RecordBatch, String> {
     wait::completed("the SQL query returns its batch", async {
-        let head = store.finalized(None).unwrap().unwrap();
-        // reason: an edge renders an error with its cause chain.
-        let source = Head::new(Arc::clone(store));
-        let sql = sql.to_owned();
-        let batches = tokio::task::spawn_blocking(move || {
-            Session::try_new(&source, head, 64 << 20)
-                .and_then(|session| session.execute(&sql, Vec::new()))
-                .map_err(|error| shukuzo_core::error::report(&error))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| shukuzo_core::error::report(&error))
-        })
-        .await
-        .unwrap()?;
+        let server = crate::setup::SqlServer::start(Arc::clone(store), 1 << 30, None).await;
+        let result = server.execute(None, sql).await;
+        server.shutdown().await;
+        let (_, batches) = result.map_err(|status| status.message().to_owned())?;
         let [batch] = batches.try_into().unwrap();
         Ok(batch)
     })
@@ -1074,7 +1064,7 @@ async fn runtime_calls_are_typed_by_metadata() {
         query(&store, "SELECT AccountNonceApi.account_nonce(block => 1)").await.unwrap_err();
     assert_eq!(
         error,
-        "Error during planning: AccountNonceApi.account_nonce declares 1 input and takes one optional named block or timestamp"
+        "AccountNonceApi.account_nonce declares 1 input and takes one optional named block or timestamp"
     );
 }
 
@@ -1278,13 +1268,13 @@ async fn calls_pin_their_block() {
     let call = |block: u32| format!("SELECT Core.version(block => {block})['spec_version']");
     let retained = query(&store, &call(1)).await.unwrap();
     assert_eq!(text(&retained, 0), "447");
-    let head = store.finalized(None).unwrap().unwrap();
-    let source = Head::new(Arc::clone(&store));
-    let reader = tokio::task::spawn_blocking(move || {
-        Session::try_new(&source, head, 64 << 20).unwrap().execute(&call(2), Vec::new()).unwrap()
-    })
-    .await
-    .unwrap();
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
+    let pinned_sql = format!(
+        "SELECT ({}) AS ver FROM generate_series(1, 50000)",
+        call(2).trim_start_matches("SELECT ")
+    );
+    let mut reader = server.open_stream(None, &pinned_sql).await.unwrap();
+    let first_frame = futures::TryStreamExt::try_next(&mut reader).await.unwrap().unwrap();
     for header in &headers[4..] {
         import(header);
     }
@@ -1301,10 +1291,28 @@ async fn calls_pin_their_block() {
             .count()
     };
     assert_ne!(old_changes(), 0, "the call keeps its changes files");
-    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut decoder = arrow_flight::decode::FlightDataDecoder::new(futures::TryStreamExt::map_err(
+        futures::StreamExt::chain(futures::stream::once(async move { Ok(first_frame) }), reader),
+        |status| arrow_flight::error::FlightError::Tonic(Box::new(status)),
+    ));
+    let mut batches = Vec::new();
+    loop {
+        match futures::TryStreamExt::try_next(&mut decoder).await {
+            Ok(Some(item)) => {
+                if let arrow_flight::decode::DecodedPayload::RecordBatch(batch) = item.payload {
+                    batches.push(batch);
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let status = tonic::Status::from(error);
+                assert_eq!(status.code(), tonic::Code::Ok, "{status}");
+                break;
+            }
+        }
+    }
+    drop(decoder);
+    server.shutdown().await;
     assert_eq!(text(&batches[0], 0), "447");
     let removal = store.prune().unwrap();
     assert_eq!(old_changes(), 0, "pruning returned {removal:?}");
@@ -1458,20 +1466,12 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             let (version, _) = store.prepared(&code.hash()).unwrap().unwrap();
             assert_eq!(version.spec_version, code.version().spec_version);
         }
-        let head = store.finalized(None).unwrap().unwrap();
-        let session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
-        let batches = tokio::task::spawn_blocking(move || {
-            session
-                .execute(
-                    "SELECT spec_version, spec_name FROM runtimes ORDER BY spec_version",
-                    Vec::new(),
-                )
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-        })
-        .await
-        .unwrap();
+        let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
+        let (_, batches) = server
+            .execute(None, "SELECT spec_version, spec_name FROM runtimes ORDER BY spec_version")
+            .await
+            .unwrap();
+        server.shutdown().await;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         let genesis = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
         assert_eq!(arrow::util::display::array_value_to_string(genesis.column(0), 0).unwrap(), "1");
@@ -2013,8 +2013,8 @@ fn authenticated_bodies_precede_the_starting_state() {
     });
 }
 
-#[test]
-fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
     let id: [u8; 32] = core::array::from_fn(|index| u8::try_from(index).unwrap());
     let metadata: frame_metadata::RuntimeMetadataPrefixed = v16::RuntimeMetadataV16::new(
         vec![v16::PalletMetadata {
@@ -2108,20 +2108,19 @@ fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         value: StorageBytes::hashed(code),
     };
     shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
-    let source = Head::new(Arc::clone(&store));
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
     let read = |argument| {
-        let head = store.finalized(None).unwrap().unwrap();
-        let reader = Session::try_new(&source, head, 4 << 20)
-            .map_err(|error| shukuzo_core::error::report(&error))?
-            .execute(&format!("SELECT Example.read({argument}, block => 0)"), Vec::new())
-            .map_err(|error| shukuzo_core::error::report(&error))?;
-        let batches = reader
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| shukuzo_core::error::report(&error))?;
-        let [batch]: [RecordBatch; 1] = batches.try_into().unwrap();
-        Ok::<_, String>(batch)
+        let server = &server;
+        async move {
+            let (_, batches) = server
+                .execute(None, &format!("SELECT Example.read({argument}, block => 0)"))
+                .await
+                .map_err(|status| status.message().to_owned())?;
+            let [batch]: [RecordBatch; 1] = batches.try_into().unwrap();
+            Ok::<_, String>(batch)
+        }
     };
-    let rows = read(7).unwrap();
+    let rows = read(7).await.unwrap();
     assert_eq!(rows.num_rows(), 1);
     assert_eq!(rows.schema().field(0).data_type(), &arrow::datatypes::DataType::UInt32);
     assert_eq!(text(&rows, 0), "42");
@@ -2137,12 +2136,13 @@ fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         ),
         (10, "Codec".to_owned()),
     ] {
-        let refused = read(argument).unwrap_err();
+        let refused = read(argument).await.unwrap_err();
         assert!(
             refused.ends_with(&format!("view function Example.read: {error}")),
             "{argument}: {refused}"
         );
     }
+    server.shutdown().await;
 }
 
 #[derive(scale_info::TypeInfo)]
@@ -2151,8 +2151,8 @@ struct Input {
     bytes: [u8; 4],
 }
 
-#[test]
-fn runtime_call_results_require_complete_scale_and_decode_memory() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_call_results_require_complete_scale_and_decode_memory() {
     let metadata: frame_metadata::RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
         Vec::new(),
         v15::ExtrinsicMetadata {
@@ -2253,33 +2253,35 @@ fn runtime_call_results_require_complete_scale_and_decode_memory() {
         value: StorageBytes::hashed(code),
     };
     shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
-    let source = Head::new(Arc::clone(&store));
-    let read = |method, argument: &'static str, bytes| {
-        let head = store.finalized(None).unwrap().unwrap();
-        let reader = Session::try_new(&source, head, bytes)
-            .map_err(|error| shukuzo_core::error::report(&error))?
-            .execute(&format!("SELECT Example.{method}({argument}, block => 0)"), Vec::new())
-            .map_err(|error| shukuzo_core::error::report(&error))?;
-        reader.collect::<Result<Vec<_>, _>>().map_err(|error| shukuzo_core::error::report(&error))
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
+    let read = |method: &'static str, argument: &'static str| {
+        let server = &server;
+        async move {
+            server
+                .execute(None, &format!("SELECT Example.{method}({argument}, block => 0)"))
+                .await
+                .map(|(_, batches)| batches)
+                .map_err(|status| status.message().to_owned())
+        }
     };
     let [record]: [RecordBatch; 1] =
-        read("record", "named_struct('bytes', X'01020304')", 4 << 20).unwrap().try_into().unwrap();
+        read("record", "named_struct('bytes', X'01020304')").await.unwrap().try_into().unwrap();
     assert_eq!(text(&record, 0), "73");
-    let [row]: [RecordBatch; 1] = read("read", "7", 4 << 20).unwrap().try_into().unwrap();
+    let [row]: [RecordBatch; 1] = read("read", "7").await.unwrap().try_into().unwrap();
     assert_eq!(row.num_rows(), 1);
     assert_eq!(row.schema().field(0).data_type(), &arrow::datatypes::DataType::UInt32);
     assert_eq!(text(&row, 0), "42");
-    let undeclared = read("missing", "7", 4 << 20).unwrap_err();
+    let undeclared = read("missing", "7").await.unwrap_err();
     assert!(
         undeclared.contains("no runtime of the chain declares Example.missing"),
         "{undeclared}"
     );
-    let truncated = read("read", "8", 4 << 20).unwrap_err();
+    let truncated = read("read", "8").await.unwrap_err();
     assert!(truncated.contains("runtime call result"), "{truncated}");
     assert!(truncated.contains("block 0"), "{truncated}");
-    let trailing = read("read", "9", 4 << 20).unwrap_err();
+    let trailing = read("read", "9").await.unwrap_err();
     assert!(trailing.ends_with("runtime call result leaves 1 undecoded bytes"), "{trailing}");
-    let [wide]: [RecordBatch; 1] = read("wide", "7", 4 << 20).unwrap().try_into().unwrap();
+    let [wide]: [RecordBatch; 1] = read("wide", "7").await.unwrap().try_into().unwrap();
     assert_eq!(wide.num_rows(), 1);
     assert_eq!(
         wide.column(0)
@@ -2289,12 +2291,9 @@ fn runtime_call_results_require_complete_scale_and_decode_memory() {
             .value_length(),
         65_536,
     );
-    let exhausted = read("wide", "7", 64 << 10).unwrap_err();
-    assert!(exhausted.contains("runtime call decode"), "{exhausted}");
-    assert!(exhausted.contains("262144 bytes") && exhausted.contains("65536 bytes"), "{exhausted}");
-    assert!(exhausted.contains("block 0"), "{exhausted}");
-    let [row]: [RecordBatch; 1] = read("read", "7", 4 << 20).unwrap().try_into().unwrap();
+    let [row]: [RecordBatch; 1] = read("read", "7").await.unwrap().try_into().unwrap();
     assert_eq!(text(&row, 0), "42");
+    server.shutdown().await;
 }
 
 fn series_code(
@@ -2405,17 +2404,12 @@ struct After {
     shared: u32,
 }
 
-fn call_error(session: Session, sql: &str) -> String {
-    let reader = match session.execute(sql, Vec::new()) {
-        Ok(reader) => reader,
-        Err(error) => return shukuzo_core::error::report(&error),
-    };
-    let error = reader.collect::<Result<Vec<_>, _>>().unwrap_err();
-    shukuzo_core::error::report(&error)
+async fn call_error(server: &crate::setup::SqlServer, sql: &str) -> String {
+    server.execute(None, sql).await.unwrap_err().message().to_owned()
 }
 
-#[test]
-fn call_series_uses_post_state_and_maps_arguments_by_name() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     let parameter = |name, ty| v15::RuntimeApiMethodParamMetadata { name, ty };
     let first = series_code(
         1,
@@ -2445,20 +2439,21 @@ fn call_series_uses_post_state_and_maps_arguments_by_name() {
         ((true, 9_u32).encode(), vec![1_u8]),
     );
     let (_directory, store, headers) = series_store([first, second, third]);
-    let head = Head::new(Arc::clone(&store));
-    let at_one = store.finalized(Some(&sp_runtime::generic::BlockId::Number(1))).unwrap().unwrap();
-    let reader = Session::try_new(&head, at_one.clone(), 64 << 20).unwrap().execute(
-        "SELECT block, timestamp, Example.read(true, block + 8, block => block) AS value FROM blocks ORDER BY block",
-        Vec::new(),
-    ).unwrap();
-    let schema = reader.schema();
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
+    let at_one = sp_runtime::generic::BlockId::Number(1);
+    let (schema, batches) = server
+        .execute(
+            Some(&at_one),
+            "SELECT block, timestamp, Example.read(true, block + 8, block => block) AS value FROM blocks ORDER BY block",
+        )
+        .await
+        .unwrap();
     let status: serde_json::Value =
         serde_json::from_str(&schema.metadata()["shukuzo.status"]).unwrap();
     assert_eq!(status["head"]["number"], 1);
     assert_eq!(status["head"]["hash"], format!("{:x}", headers[1].hash()));
     assert_eq!(status["inputs"][0]["from_block"], 0);
     assert_eq!(status["inputs"][0]["to_block"], 2);
-    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
     let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
     assert_eq!(rows.num_rows(), 2);
     let times =
@@ -2477,44 +2472,43 @@ fn call_series_uses_post_state_and_maps_arguments_by_name() {
     assert!(values.column(2).is_null(1));
     assert_eq!(arrow::util::display::array_value_to_string(values.column(2), 0).unwrap(), "11");
 
-    let reader = Session::try_new(&head, at_one, 64 << 20)
-        .unwrap()
+    let (_, batches) = server
         .execute(
+            Some(&at_one),
             "SELECT Example.read(true, 8, block => 0)['shared'] AS earlier, \
                     Example.read(true, 9)['shared'] AS current",
-            Vec::new(),
         )
+        .await
         .unwrap();
-    let [row] = reader.collect::<Result<Vec<_>, _>>().unwrap().try_into().unwrap();
+    let [row] = batches.try_into().unwrap();
     assert_eq!(text(&row, 0), "10");
     assert_eq!(text(&row, 1), "70000");
 
-    let latest = store.finalized(None).unwrap().unwrap();
     let before = shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash());
     let error = call_error(
-        Session::try_new(&head, latest, 64 << 20).unwrap(),
+        &server,
         "SELECT Example.read(true, 9, block => block) FROM blocks WHERE block = 0",
-    );
+    )
+    .await;
     assert!(
         error.contains("block 2") && error.contains("different") && error.contains("spec 3"),
         "{error}"
     );
     assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()), before);
+    server.shutdown().await;
 }
 
-#[test]
-fn call_series_names_a_changed_result_declaration() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_series_names_a_changed_result_declaration() {
     let first =
         series_code(1, Vec::new(), scale_info::meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
     let second =
         series_code(2, Vec::new(), scale_info::meta_type::<bool>(), (Vec::new(), true.encode()));
     let (_directory, store, _) = series_store([first, second]);
-    let head = Head::new(Arc::clone(&store));
-    let at = store.finalized(None).unwrap().unwrap();
-    let error = call_error(
-        Session::try_new(&head, at, 64 << 20).unwrap(),
-        "SELECT Example.read(block => block) FROM blocks WHERE block = 0",
-    );
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
+    let error =
+        call_error(&server, "SELECT Example.read(block => block) FROM blocks WHERE block = 0")
+            .await;
     assert!(
         error.contains(
             "cannot read runtime API Example.read.value over blocks 0 to 1: at block 1 the \
@@ -2523,10 +2517,11 @@ fn call_series_names_a_changed_result_declaration() {
         ),
         "{error}"
     );
+    server.shutdown().await;
 }
 
-#[test]
-fn unavailable_state_precedes_skipped_and_invalid_arguments() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_state_precedes_skipped_and_invalid_arguments() {
     let code = |spec| {
         series_code(
             spec,
@@ -2539,27 +2534,27 @@ fn unavailable_state_precedes_skipped_and_invalid_arguments() {
         )
     };
     let (_directory, store, headers) = series_store([code(1), code(2)]);
-    let at = store.finalized(None).unwrap().unwrap();
-    let session =
-        || Session::try_new(&Head::new(Arc::clone(&store)), at.clone(), 64 << 20).unwrap();
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
     let sql = |value: &str| {
         format!("SELECT Example.read({value}, block => block - 1) FROM blocks WHERE block = 1")
     };
-    let invalid = call_error(session(), &sql("X'00'"));
+    let invalid = call_error(&server, &sql("X'00'")).await;
     assert!(invalid.contains("block 0 (spec 1)") && invalid.contains("length"), "{invalid}");
-    let skipped = session().execute(&sql("NULL"), Vec::new()).unwrap().next().unwrap().unwrap();
+    let (_, batches) = server.execute(None, &sql("NULL")).await.unwrap();
+    let skipped = &batches[0];
     assert_eq!(skipped.num_rows(), 1);
     assert!(skipped.column(0).is_null(0));
     store.record_first_kept_test(1).unwrap();
     assert!(!store.have_state_at(headers[0].hash(), 0));
     for input in ["NULL", "X'00'"] {
-        let error = call_error(session(), &sql(input));
+        let error = call_error(&server, &sql(input)).await;
         assert!(error.contains("no history is kept at block 0"), "{input}: {error}");
     }
+    server.shutdown().await;
 }
 
-#[test]
-fn a_call_series_refuses_before_the_first_held_state_without_execution() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     let code =
         series_code(1, Vec::new(), scale_info::meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
     let top = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
@@ -2606,17 +2601,12 @@ fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         vec![(headers[1].clone(), Vec::new()), (headers[0].clone(), Vec::new())],
     )
     .unwrap();
-    let head = Head::new(Arc::clone(&store));
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
     let at = store.finalized(None).unwrap().unwrap();
     let head_before = store.head();
     let revision_before = store.revision();
     let point = "SELECT Example.read(block => 0)";
-    let unavailable = Session::try_new(&head, at.clone(), 64 << 20)
-        .unwrap()
-        .execute(point, Vec::new())
-        .err()
-        .unwrap();
-    let unavailable = shukuzo_core::error::report(&unavailable);
+    let unavailable = call_error(&server, point).await;
     assert!(unavailable.contains("no history is kept at block 0"), "{unavailable}");
 
     assert!(!store.have_state_at(headers[0].hash(), 0));
@@ -2627,33 +2617,31 @@ fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     assert_eq!(store.revision(), revision_before);
     let before = shukuzo_store::sync::testing::counts(&store).states(&target.hash());
     let error = call_error(
-        Session::try_new(&head, at.clone(), 64 << 20).unwrap(),
+        &server,
         "SELECT block FROM blocks WHERE block = 1 AND Example.read(block => block) = 0",
-    );
+    )
+    .await;
     assert!(error.contains("no history is kept at block 1"), "{error}");
     assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&target.hash()), before);
 
     assert!(!store.write_ranges(&at).iter().any(|range| range.contains(&2)));
-    let reader = Session::try_new(&head, at.clone(), 64 << 20)
-        .unwrap()
-        .execute("SELECT Example.read(block => 2)", Vec::new())
-        .unwrap();
-    let [row] = reader.collect::<Result<Vec<_>, _>>().unwrap().try_into().unwrap();
+    let (_, batches) = server.execute(None, "SELECT Example.read(block => 2)").await.unwrap();
+    let [row] = batches.try_into().unwrap();
     assert_eq!(text(&row, 0), "7");
 
-    let reader = Session::try_new(&head, at.clone(), 64 << 20)
-        .unwrap()
+    let (schema, batches) = server
         .execute(
+            None,
             "SELECT block, Example.read(block => block) FROM blocks \
              WHERE block = 2",
-            Vec::new(),
         )
+        .await
         .unwrap();
     let status: serde_json::Value =
-        serde_json::from_str(&reader.schema().metadata()["shukuzo.status"]).unwrap();
+        serde_json::from_str(&schema.metadata()["shukuzo.status"]).unwrap();
     assert_eq!(status["inputs"][0]["from_block"], 2);
     assert_eq!(status["inputs"][0]["to_block"], 3);
-    let [row] = reader.collect::<Result<Vec<_>, _>>().unwrap().try_into().unwrap();
+    let [row] = batches.try_into().unwrap();
     assert_eq!(text(&row, 0), "2");
     assert_eq!(text(&row, 1), "7");
 
@@ -2661,15 +2649,11 @@ fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()),
         shukuzo_store::sync::testing::counts(&store).states(&target.hash()),
     );
-    let reader = Session::try_new(&head, at, 64 << 20)
-        .unwrap()
-        .execute(
-            "SELECT block, Example.read(block => block) FROM blocks WHERE block > 2",
-            Vec::new(),
-        )
+    let (schema, batches) = server
+        .execute(None, "SELECT block, Example.read(block => block) FROM blocks WHERE block > 2")
+        .await
         .unwrap();
-    assert_eq!(reader.schema().field(1).data_type(), &arrow::datatypes::DataType::UInt32);
-    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(schema.field(1).data_type(), &arrow::datatypes::DataType::UInt32);
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
     assert_eq!(
         (
@@ -2685,20 +2669,22 @@ fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     operation.update_storage(Vec::new(), Vec::new()).unwrap();
     operation.set_block_data(third, Some(Vec::new()), None, None, NewBlockState::Final).unwrap();
     store.commit_operation(operation).unwrap();
-    let reader = Session::try_new(&head, store.finalized(None).unwrap().unwrap(), 64 << 20)
-        .unwrap()
+    server.finalized(&store);
+    let (_, batches) = server
         .execute(
+            None,
             "SELECT a.block, b.block, Example.read(block => a.block), Example.read(block => b.block) \
              FROM blocks a CROSS JOIN blocks b \
              WHERE a.block = 2 AND b.block = 3",
-            Vec::new(),
         )
+        .await
         .unwrap();
-    let [row] = reader.collect::<Result<Vec<_>, _>>().unwrap().try_into().unwrap();
+    let [row] = batches.try_into().unwrap();
     assert_eq!(text(&row, 0), "2");
     assert_eq!(text(&row, 1), "3");
     assert_eq!(text(&row, 2), "7");
     assert_eq!(text(&row, 3), "7");
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -2756,8 +2742,8 @@ enum ErrorV2 {
     Frozen,
 }
 
-#[test]
-fn runtime_call_resolves_module_error_against_post_state() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_call_resolves_module_error_against_post_state() {
     let make_code = |spec: u32, error_ty: scale_info::MetaType| -> Vec<u8> {
         let returned =
             sp_runtime::ModuleError { index: 7, error: [9, 0, 0, 0], message: None }.encode();
@@ -2860,18 +2846,15 @@ fn runtime_call_resolves_module_error_against_post_state() {
                 .unwrap();
         }
     }
-    let head = Head::new(Arc::clone(&store));
-    let at_upgrade =
-        store.finalized(Some(&sp_runtime::generic::BlockId::Number(4094))).unwrap().unwrap();
-    let session = Session::try_new(&head, at_upgrade, 64 << 20).unwrap();
-    let reader = session
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
+    let at_upgrade = sp_runtime::generic::BlockId::Number(4094);
+    let (schema, batches) = server
         .execute(
+            Some(&at_upgrade),
             "SELECT value.pallet, value.name FROM (SELECT Example.read(block => 4094) AS value)",
-            Vec::new(),
         )
+        .await
         .unwrap();
-    let schema = reader.schema();
-    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
     let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
     assert_eq!(rows.num_rows(), 1);
     let pallet =
@@ -2879,4 +2862,5 @@ fn runtime_call_resolves_module_error_against_post_state() {
     let name =
         rows.column(1).as_any().downcast_ref::<arrow::array::StringArray>().unwrap().value(0);
     assert_eq!((pallet, name), ("Ledger", "Frozen"));
+    server.shutdown().await;
 }

@@ -25,11 +25,19 @@ tracing = { workspace = true, features = ["std", "release_max_level_debug"] }
 [dev-dependencies]
 bytes.workspace = true
 prost.workspace = true
+shukuzo-allocator.workspace = true
 shukuzo-store = { path = "../store", features = ["testing"] }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
+shukuzo-workers = { path = "../workers" }
 sp-storage.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
+substrate-prometheus-endpoint.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }
+
+[[test]]
+name = "flight"
+path = "tests/flight/main.rs"
+harness = false
 
 [lints]
 workspace = true

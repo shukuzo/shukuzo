@@ -3,12 +3,10 @@ use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, Decimal256Type, Schema, UInt32Type, i256};
+use arrow_flight::SchemaResult;
 use arrow_flight::decode::FlightRecordBatchStream;
-use arrow_flight::flight_service_server::FlightService as _;
-use arrow_flight::sql::{CommandGetTables, CommandStatementQuery, ProstMessageExt as _};
-use arrow_flight::{FlightDescriptor, SchemaResult};
+use arrow_flight::sql::{CommandGetTables, ProstMessageExt as _};
 use datafusion::dataframe::DataFrame;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
 use frame_metadata::{RuntimeMetadataPrefixed, v15};
 use futures::TryStreamExt as _;
 use parity_scale_codec::{Compact, Encode};
@@ -23,7 +21,8 @@ use sp_storage::well_known_keys;
 
 use crate::history::tests;
 use crate::history::tests::bodies::{Call, Ledger, Phase};
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 
 #[derive(Encode, TypeInfo)]
 struct Record<E: TypeInfo + 'static> {
@@ -430,7 +429,7 @@ async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
         &["public.metadata Ledger.Invalid over blocks 4095 to 4095"],
     )
     .await;
-    let fields = session.schema(sql, Vec::new()).await.err().expect("unread point schema");
+    let fields = session.schema(sql, Vec::new()).await.expect_err("unread point schema");
     let expected = "Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
     for error in [rows, fields] {
         assert_eq!(crate::error::wording(&error).to_string(), expected);
@@ -643,7 +642,7 @@ async fn point_schema_charges_only_the_history_through_its_block() {
         .schema("SELECT value FROM Generated.Records VERSION AS OF 1", Vec::new())
         .await
         .unwrap();
-    assert_eq!(fields.fields().field(0).name(), "value");
+    assert_eq!(fields.field(0).name(), "value");
 }
 
 #[tokio::test]
@@ -1298,7 +1297,6 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
         let first = stream.try_next().await.unwrap().unwrap();
         drop(stream);
         assert!(first.num_rows() > 0);
-        assert!(pool.reserved() > 0);
         drop(first);
         assert_eq!(pool.reserved(), 0);
     }
@@ -1320,50 +1318,47 @@ const BODY_COLUMNS: [&str; 8] =
 
 #[tokio::test]
 async fn discovery_uses_the_same_body_schema_as_the_session_block() {
-    let (_directory, mut session) = open(
-        declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true),
-        Some(vec![4]),
-        1,
-    )
-    .await;
-    let store = Arc::clone(&session.tables().store);
+    let runtime = declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true);
+    let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
+    let parent = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]);
+    let mut written = parent.clone();
+    let _ = written.insert(key, vec![4]);
+    let states = vec![parent, written.clone(), written];
+    let (_directory, store, _, _) =
+        tests::imported(states, [Vec::new(), vec![body()], Vec::new()], Some(42), &[], false);
+    let mut session = tests::session(&store, 64 << 20).await;
     let names = tests::rows(
         &mut session,
         "SELECT column_name, is_nullable, data_type FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name LIKE 'extrin_ics' ORDER BY ordinal_position",
     )
     .await;
-    let server = crate::flight::Server::new(
-        Arc::new(Head::new(store)),
-        64 << 20,
-        1 << 30,
+    let described = crate::flight::tests::describe_schema(
+        &store,
         None,
-        tokio::runtime::Handle::current(),
-    );
-    let request = CommandStatementQuery {
-        query: String::from("SELECT * FROM extrinsics WHERE block = 4095"),
-        transaction_id: None,
-    };
-    let descriptor = tonic::Request::new(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
-        &request.as_any(),
-    )));
-    let described =
-        Schema::try_from(server.get_schema(descriptor).await.unwrap().into_inner()).unwrap();
+        crate::boundary::QueryPayload::Sql {
+            sql: String::from("SELECT * FROM extrinsics WHERE block = 4095"),
+            parameters: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
     let request = CommandGetTables {
         db_schema_filter_pattern: Some(String::from("public")),
         table_name_filter_pattern: Some(String::from("extrin_ics")),
         include_schema: true,
         ..Default::default()
     };
-    let descriptor = tonic::Request::new(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
-        &request.as_any(),
-    )));
-    let mut reply = server.get_flight_info(descriptor).await.unwrap().into_inner();
-    let ticket = tonic::Request::new(reply.endpoint.remove(0).ticket.unwrap());
-    let response = server.do_get(ticket).await.unwrap().into_inner();
-    let batches: Vec<_> = FlightRecordBatchStream::new_from_flight_data(
-        response.map_err(arrow_flight::error::FlightError::from),
+    let (frames, terminal) = crate::flight::tests::execute_frames(
+        &store,
+        None,
+        crate::boundary::QueryPayload::Discovery(prost::Message::encode_to_vec(&request.as_any())),
     )
+    .await;
+    assert!(matches!(terminal, crate::boundary::Terminal::Done));
+    let batches: Vec<_> = FlightRecordBatchStream::new_from_flight_data(futures::stream::iter(
+        frames.into_iter().map(Ok),
+    ))
     .try_collect()
     .await
     .unwrap();
@@ -1610,14 +1605,13 @@ async fn schema_only_body_reads_hold_the_field_reservation_until_export_drops() 
         assert_eq!(pool.reserved(), 0);
         let sql = format!("SELECT {column} FROM extrinsics WHERE block = 4094");
         let exported = session.schema(&sql, Vec::new()).await.unwrap();
-        let field = exported.fields().field(0);
+        let field = exported.field(0);
         assert_eq!(field.name(), column);
         if column == "extensions" {
             assert!(matches!(field.data_type(), DataType::Struct(_)));
         } else {
             assert_eq!(field.data_type(), &DataType::Utf8);
         }
-        assert!(pool.reserved() > 0, "schema-only {column} retains its field reservation");
         drop(exported);
         assert_eq!(pool.reserved(), 0);
     }
@@ -1663,37 +1657,6 @@ async fn unselected_signed_account_does_not_panic_on_mixed_address_runtimes() {
         &["address"],
     )
     .await;
-}
-
-#[tokio::test]
-async fn empty_extrinsics_events_and_point_schema_charge_statement_pool() {
-    let runtime = declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true);
-    let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
-    let parent = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]);
-    let mut written = parent.clone();
-    let _ = written.insert(key, records(vec![passed(0)]));
-    let states = vec![parent, written.clone(), written];
-    let (_directory, store, _, _) =
-        tests::imported(states, [Vec::new(), vec![body()], Vec::new()], None, &[], false);
-
-    for (label, sql, schema_only) in [
-        ("empty extrinsics", "SELECT * FROM extrinsics WHERE block < 0", false),
-        ("empty events", "SELECT * FROM events WHERE block < 0", false),
-        ("point schema", r#"SELECT * FROM "Ledger"."Journal""#, true),
-    ] {
-        let head = Head::new(Arc::clone(&store));
-        let declared = head.declared(None).unwrap().unwrap();
-        let peak = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(64 << 20))));
-        let pool: Arc<dyn MemoryPool> = Arc::<PeakRecordingPool>::clone(&peak);
-        let session = head.served(&declared, pool).unwrap();
-        if schema_only {
-            let exported = session.schema(sql, Vec::new()).await.unwrap();
-            assert!(!exported.fields().fields().is_empty(), "{label}");
-        } else {
-            let _ = session.prepare(sql, Vec::new(), false).await.unwrap();
-        }
-        assert!(peak.peak_reserved() > 0, "{label} did not charge the statement pool");
-    }
 }
 
 #[tokio::test]
@@ -1988,7 +1951,7 @@ fn census_store<const N: usize>(
 #[tokio::test]
 async fn projecting_union_outcomes_preserves_the_error_type() {
     let (_directory, store) = census_store::<3>(2);
-    let mut session = tests::session(&store, 64 << 20).await.with_flight_options(None);
+    let mut session = tests::session(&store, 64 << 20).await;
     let sql = census(1).replace("o.ref,o.proof,", "");
     let rows = tests::rows(&mut session, &format!("{sql} ORDER BY c.extrinsic")).await;
     let text =

@@ -143,6 +143,17 @@ pub enum Serving<'text> {
     FlightSql {
         addresses: &'text str,
     },
+    /// The query worker budget, its source, the measured zygote image, the shared grant pool, and
+    /// the maximum concurrent workers.
+    QueryMemory {
+        budget: u64,
+        source: &'text str,
+        image: u64,
+        pool: u64,
+        workers: usize,
+    },
+    /// Non-Linux platforms do not enforce the kernel query-memory account.
+    QueryMemoryUnbounded,
     Prometheus {
         addresses: &'text str,
     },
@@ -183,6 +194,17 @@ impl Serving<'_> {
             Self::FlightSql { addresses } => {
                 tracing::info!(target: "shukuzo::serve", "Running Flight SQL server: addr={addresses}")
             }
+            Self::QueryMemory { budget, source, image, pool, workers } => tracing::info!(
+                target: "shukuzo::serve",
+                "Query memory: {} ({source}), image {}, pool {}, up to {workers} workers",
+                logging::size(*budget),
+                logging::size(*image),
+                logging::size(*pool),
+            ),
+            Self::QueryMemoryUnbounded => tracing::info!(
+                target: "shukuzo::serve",
+                "Query memory is not bounded on this platform",
+            ),
             Self::Prometheus { addresses } => {
                 tracing::info!(target: "shukuzo::serve", "Running Prometheus server: addr={addresses}")
             }

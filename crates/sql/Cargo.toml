@@ -14,9 +14,11 @@ substrate-prometheus-endpoint.workspace = true
 either.workspace = true
 parking_lot.workspace = true
 datafusion = { workspace = true, features = ["sql", "nested_expressions", "encoding_expressions", "datetime_expressions", "recursive_protection"] }
+shukuzo-allocator.workspace = true
 shukuzo-core = { path = "../core" }
 shukuzo-executor.workspace = true
 shukuzo-wasm-form.workspace = true
+shukuzo-workers = { path = "../workers" }
 sp-externalities.workspace = true
 shukuzo-kernel.workspace = true
 shukuzo-store = { path = "../store" }
@@ -64,3 +66,8 @@ sp-crypto-hashing.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "worker"
+path = "tests/worker/main.rs"
+harness = false

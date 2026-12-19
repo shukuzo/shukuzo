@@ -34,7 +34,8 @@ use sp_storage::{StateVersion, Storage, well_known_keys};
 use crate::block;
 use crate::history::tests::bodies::wire::{Call, Ledger};
 use crate::history::tests::{self, bodies, point_read, runtimes};
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 
 mod stream;
 
@@ -44,12 +45,7 @@ pub(crate) fn table(
     session: &Session,
     blocks: RangeInclusive<u32>,
 ) -> datafusion::common::Result<datafusion::catalog::view::ViewTable> {
-    let view = session.tables().store.read_view();
-    block::provider(
-        crate::boundary::tests::connect(view, &session.tables().head)?,
-        "blocks".into(),
-        blocks,
-    )
+    block::provider(Arc::clone(session.client()), "blocks".into(), blocks)
 }
 
 /// `result` failed with the store error of `kind` that `expected` accepts.
@@ -239,7 +235,7 @@ async fn block_columns_are_lazy() {
             .map_err(|error| format!("{sql}: {error}"))
             .unwrap();
     }
-    let prepared = tests::prepared(&store, &session.tables().head);
+    let prepared = tests::prepared(&store, store.authority_set().head().unwrap());
     for (block, code) in [(0, &old), (1, &invalid)] {
         let source = prepared.source(block).unwrap().1.unwrap();
         assert_eq!(source.stored_hash(), BlakeTwo256::hash(code));
@@ -350,7 +346,8 @@ async fn preserve_closed_bodies() {
             64 << 20,
         )
         .unwrap();
-        let captured = store.blocks(&session.tables().head, 4095..=4095, None).unwrap();
+        let captured =
+            store.blocks(store.authority_set().head().unwrap(), 4095..=4095, None).unwrap();
         let active = core::cell::Cell::new((true, true));
         assert!(matches!(
             captured.bodies_batch(
@@ -369,8 +366,8 @@ async fn preserve_closed_bodies() {
             Err(error) if error.kind() == ErrorKind::Request
         ));
         drop(captured);
-        let head = &session.tables().head;
-        let captured = session.tables().store.blocks(head, 4093..=4095, None).unwrap();
+        let head = store.authority_set().head().unwrap().clone();
+        let captured = store.blocks(&head, 4093..=4095, None).unwrap();
         // reason: a capture answers within its blocks, as `headers` clamps its request.
         for (range, within) in [(4092..=4093, 4093..=4093), (4095..=4096, 4095..=4095)] {
             assert_eq!(
@@ -451,7 +448,8 @@ async fn preserve_closed_bodies() {
                 .await,
             rows.slice(2, 1),
         );
-        let captured = store.blocks(&session.tables().head, 4093..=4095, None).unwrap();
+        let captured =
+            store.blocks(store.authority_set().head().unwrap(), 4093..=4095, None).unwrap();
         let actual = captured.bodies(4093..=4095, &mut Default::default()).unwrap();
         assert_eq!(actual.len(), 3);
         for (block, body) in (4093..=4095).zip(&bodies) {
@@ -510,7 +508,7 @@ async fn preserve_closed_bodies() {
                 );
             }
             let error = context.sql(sql).await.unwrap().collect().await.unwrap_err();
-            let status = tonic::Status::from(crate::wording(&error));
+            let status = tonic::Status::from(crate::error::wording(&error));
             assert_eq!(status.code(), tonic::Code::Internal, "{status}");
             let fact = crate::error::store_fact(&shukuzo_store::StoreError::MalformedFile { file });
             assert!(status.message().contains(&fact), "{status}");
@@ -799,7 +797,7 @@ async fn number_filter_reads_only_its_source() {
             .collect()
             .await
             .unwrap_err();
-        let status = tonic::Status::from(crate::wording(&error));
+        let status = tonic::Status::from(crate::error::wording(&error));
         assert_eq!(status.code(), tonic::Code::Internal, "{status}");
         let fact = crate::error::store_fact(&shukuzo_store::StoreError::MalformedFile { file });
         assert!(status.message().contains(&fact), "{status}");
@@ -1037,7 +1035,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     let mut session = tests::session(&store, 64 << 20).await;
     let (_, stream) = tests::executed(&session, "SELECT * FROM blocks").await;
     let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
-    let text = crate::wording(&error).to_string();
+    let text = crate::error::wording(&error).to_string();
     assert!(
         text.contains("runtime from block 4093")
             && text.contains("headers whose time it cannot state"),
@@ -1098,7 +1096,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     assert_eq!(first[0].column(1).as_fixed_size_binary().value(0), headers[3].hash().as_bytes());
     let captured = receiver
         .history(
-            &session.tables().head,
+            receiver.authority_set().head().unwrap(),
             &[shukuzo_store::import::Requested {
                 entries: BTreeSet::from([Entry::Extrinsics]),
                 blocks: 4095..=4095,
@@ -1126,13 +1124,15 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     assert_eq!(second, first);
     let unchanged = captured.rows(&BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None).unwrap();
     assert_eq!(unchanged, available);
-    let (fresh, _) = session.prepare(body_sql, Vec::new(), false).await.unwrap();
-    let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), fresh)
+    let fresh_session = tests::session(&receiver, 64 << 20).await;
+    let (fresh, _) = fresh_session.prepare(body_sql, Vec::new(), false).await.unwrap();
+    let batches = datafusion::dataframe::DataFrame::new(fresh_session.state().clone(), fresh)
         .collect()
         .await
         .unwrap();
     assert_eq!(batches[0].column(1).as_primitive::<UInt32Type>().values(), &[0]);
-    let fresh = receiver.blocks(&session.tables().head, 4095..=4095, None).unwrap();
+    let fresh =
+        receiver.blocks(receiver.authority_set().head().unwrap(), 4095..=4095, None).unwrap();
     assert_eq!(
         fresh.bodies(4095..=4095, &mut Default::default()).unwrap()[&4095],
         [body[0].encode()]
@@ -1145,7 +1145,11 @@ fn proof_at(
     block: u32,
 ) -> Option<Vec<u8>> {
     assert_eq!(view.revision(), statement.client.open().revision);
-    let rows = view.blocks(&statement.tables.head, block..=block, None).unwrap();
+    let head = view
+        .finalized(Some(&sp_runtime::generic::BlockId::Hash(statement.client.open().head.hash())))
+        .unwrap()
+        .unwrap();
+    let rows = view.blocks(&head, block..=block, None).unwrap();
     let mut headers = rows.headers(
         block..=block,
         Direction::Forward,
@@ -1186,9 +1190,10 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let entries = BTreeSet::from([Entry::Extrinsics]);
     let view = store.read_view();
+    let head = store.authority_set().head().unwrap().clone();
     let captured = view
         .history(
-            &session.tables().head,
+            &head,
             &[shukuzo_store::import::Requested { entries: entries.clone(), blocks: 254..=254 }],
             None,
         )
@@ -1230,7 +1235,8 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
     assert_eq!(second, first);
     assert_eq!(captured.rows(&entries, 254..=254, None).unwrap(), available);
     assert_eq!(proof_at(&view, &statement, 254), None);
-    let (_, fresh) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let fresh_session = tests::session(&store, 64 << 20).await;
+    let (_, fresh) = fresh_session.prepare(sql, Vec::new(), false).await.unwrap();
     assert_eq!(proof_at(&store.read_view(), &fresh, 254), Some(proof));
 }
 
@@ -1327,9 +1333,10 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let entries = BTreeSet::from([Entry::Extrinsics]);
     let view = store.read_view();
+    let head = store.authority_set().head().unwrap().clone();
     let captured = view
         .history(
-            &session.tables().head,
+            &head,
             &[shukuzo_store::import::Requested { entries: entries.clone(), blocks: 4094..=4094 }],
             None,
         )
@@ -1394,7 +1401,8 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     assert_eq!(second, first);
     assert_eq!(captured.rows(&entries, 4094..=4094, None).unwrap(), available);
     assert_eq!(proof_at(&view, &statement, 4094), None);
-    let (_, fresh) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let fresh_session = tests::session(&store, 64 << 20).await;
+    let (_, fresh) = fresh_session.prepare(sql, Vec::new(), false).await.unwrap();
     assert_eq!(proof_at(&store.read_view(), &fresh, 4094), Some(proof));
 }
 
@@ -1524,11 +1532,10 @@ async fn block_gather_bounds_four_oversized_native_bodies() {
             assert_eq!(tests::close(&store), Some(4094..=4095));
         }
         for budget in [48 << 20, 24 << 20] {
-            let session = tests::session(&store, budget).await;
-            let blocks = store.blocks(&session.tables().head, first..=last, None).unwrap();
-            let memory = datafusion::execution::memory_pool::MemoryConsumer::new("native bodies")
-                .register(session.control().pool());
-            let mut charge = crate::table::charge(Arc::new(memory)).unwrap();
+            let blocks =
+                store.blocks(store.authority_set().head().unwrap(), first..=last, None).unwrap();
+            let mut charge =
+                Arc::new(shukuzo_core::memory::Budget::try_new(budget).unwrap()).charge(0).unwrap();
             for direction in [Direction::Forward, Direction::Reverse] {
                 let mut next = first..=last;
                 while !next.is_empty() {
@@ -1601,7 +1608,7 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
             let mut session = tests::session(&store, 64 << 20).await;
             let config = session.state().config().clone().with_batch_size(batch_size);
             *session.state_mut().config_mut() = config;
-            let prepared = tests::prepared(&store, &session.tables().head);
+            let prepared = tests::prepared(&store, store.authority_set().head().unwrap());
             for direction in ["ASC", "DESC"] {
                 let mut blocks = (0..states.len()).collect::<Vec<_>>();
                 if direction == "DESC" {
@@ -1888,7 +1895,7 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
     ] {
         let sql = format!("SELECT * FROM {source} {condition}{clause}");
         let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
-        assert_eq!(crate::wording(&error).to_string(), format!("{written}: {reason}"));
+        assert_eq!(crate::error::wording(&error).to_string(), format!("{written}: {reason}"));
     }
     let bad_date = session
         .prepare(
@@ -1899,7 +1906,7 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
         .await
         .err()
         .unwrap();
-    let bad_date_text = crate::wording(&bad_date).to_string();
+    let bad_date_text = crate::error::wording(&bad_date).to_string();
     assert!(
         bad_date_text.contains("2024-02-30") && !bad_date_text.contains("holds the runtime"),
         "{bad_date_text}"

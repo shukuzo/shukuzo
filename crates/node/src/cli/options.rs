@@ -199,6 +199,8 @@ Options:
       --listen-addr <ADDR>...     Peer-to-peer listen addresses, in place of --port's
       --rpc-port <PORT>           The JSON-RPC port [default: 9944]
       --flight-port <PORT>        The Flight SQL port [default: 8815]
+      --query-memory <BYTES>      Memory budget for SQL query workers (bytes, or K/M/G/T,
+                                  KiB/MiB/GiB/TiB) [default: service memory minus node reserve]
       --prometheus-port <PORT>    The metrics port [default: 9615]
       --no-prometheus             Serve no metrics
       --public-addr <ADDR>...     Addresses peers reach this node at
@@ -787,6 +789,7 @@ struct Root {
     password: Option<SecretString>,
     password_filename: Option<PathBuf>,
     sync: Option<SyncMode>,
+    query_memory: Option<usize>,
 }
 
 /// sc-cli rejects a name of this many characters or more.
@@ -994,6 +997,18 @@ impl Root {
                 };
                 reader.once(&mut self.sync, &option, sync)?;
             }
+            "query-memory" => {
+                let value = reader.value(&option, inline)?;
+                let text = reader.text(&option, value)?;
+                let Some(bytes) = parse_bytes(text) else {
+                    return Err(reader.invalid(
+                        &option,
+                        value,
+                        "a positive byte count, optionally ending in K, M, G, T, KiB, MiB, GiB or TiB",
+                    ));
+                };
+                reader.once(&mut self.query_memory, &option, bytes)?;
+            }
             _ => {
                 let key = match name {
                     "alice" => "Alice",
@@ -1117,8 +1132,35 @@ impl Root {
                 Some(Worker::Never) => Some(false),
                 Some(Worker::Authority) | None => None,
             },
+            query_memory: self.query_memory,
         })
     }
+}
+
+/// Parses a positive byte count, optionally suffixed with binary (`K`/`M`/`G`/`T`, `KiB`..`TiB`)
+/// or decimal (`KB`..`TB`) units.
+fn parse_bytes(text: &str) -> Option<usize> {
+    let text = text.trim_ascii();
+    let split = text.find(|ch| !char::is_ascii_digit(&ch)).unwrap_or(text.len());
+    let (digits, suffix) = text.split_at_checked(split)?;
+    if digits.is_empty() {
+        return None;
+    }
+    let count = digits.parse::<usize>().ok()?;
+    let unit: usize = match suffix.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kib" => 1 << 10,
+        "m" | "mib" => 1 << 20,
+        "g" | "gib" => 1 << 30,
+        "t" | "tib" => 1_usize.checked_shl(40)?,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => usize::try_from(1_000_000_000_000_u64).ok()?,
+        _ => return None,
+    };
+    let bytes = count.checked_mul(unit)?;
+    if bytes > 0 { Some(bytes) } else { None }
 }
 
 fn node_key(

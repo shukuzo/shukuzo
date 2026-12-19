@@ -4,13 +4,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryArray, BooleanArray, Decimal128Array,
-    DictionaryArray, FixedSizeListArray, Float64Array, Int32Array, ListArray, NullArray,
-    RecordBatch, RunArray, StringArray, StringViewArray, StructArray, UnionArray,
+    Array as _, ArrayRef, AsArray as _, BinaryArray, BooleanArray, Decimal128Array, Float64Array,
+    Int32Array, ListArray, RecordBatch, StringArray, StringViewArray, StructArray,
 };
-use arrow::buffer::{NullBuffer, OffsetBuffer};
-use arrow::datatypes::{DataType, Field, Int32Type, Schema, UInt32Type, UInt64Type, UnionFields};
-use arrow::ipc::CompressionType;
+use arrow::buffer::OffsetBuffer;
+use arrow::datatypes::{DataType, Field, Schema, UInt32Type, UInt64Type};
 use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
@@ -32,8 +30,6 @@ use prost::Message;
 use scale_info::TypeInfo;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_flight::flight;
-use shukuzo_sql::flight::Server;
-use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
@@ -229,22 +225,13 @@ impl Drop for Serving {
 async fn start(store: Arc<Store>, bytes: usize, age: Duration) -> (String, Serving) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
+    let sql = crate::setup::SqlServer::start(store, bytes, None).await;
     let task = Serving::new(async move {
-        flight::serve(
-            vec![listener],
-            Server::new(
-                Arc::new(Head::new(store)),
-                bytes,
-                1 << 30,
-                None,
-                tokio::runtime::Handle::current(),
-            ),
-            Duration::from_secs(10),
-            age,
-            16 << 20,
-        )
-        .await
-        .unwrap();
+        let server = sql.server();
+        let _keep = sql;
+        flight::serve(vec![listener], server, Duration::from_secs(10), age, 16 << 20)
+            .await
+            .unwrap();
     });
     (uri, task)
 }
@@ -330,36 +317,20 @@ async fn flight_sql() {
     let (uri, task) = start(Arc::clone(&store), 64 << 20, Duration::from_secs(60)).await;
     let mut client = client(&uri, &task).await;
     let sql = "SELECT key_0, value FROM \"Ledger\".\"Packets\" ORDER BY key_0";
-    let at = heads[0].clone();
-    let head = Head::new(Arc::clone(&store));
-    let (table_schema, expected_schema, expected) = wait::completed(
-        "the local query returns its rows",
-        tokio::task::spawn_blocking(move || {
-            let local = Session::try_new(&head, at.clone(), 64 << 20).unwrap();
-            let refusal =
-                local.execute("SELECT * FROM \"Ledger\".\"Packets\"", Vec::new()).err().unwrap();
-            let message = shukuzo_core::error::report(&refusal);
-            assert!(
-                message.contains("runtime from block 100")
-                    && message.contains("headers whose time it cannot state"),
-                "{message}"
-            );
-            let full = Session::try_new(&head, at.clone(), 64 << 20)
-                .unwrap()
-                .execute("SELECT * FROM \"Ledger\".\"Packets\" WHERE block >= 100", Vec::new())
-                .unwrap();
-            let table_schema = full.schema();
-            let projected = Session::try_new(&head, at.clone(), 64 << 20)
-                .unwrap()
-                .execute(sql, Vec::new())
-                .unwrap();
-            let schema = projected.schema();
-            let rows = projected.collect::<Result<Vec<_>, _>>().unwrap();
-            (table_schema, schema, rows)
-        }),
-    )
-    .await
-    .unwrap();
+    let local = crate::setup::SqlServer::start(Arc::clone(&store), 64 << 20, None).await;
+    let refusal = local.execute(None, "SELECT * FROM \"Ledger\".\"Packets\"").await.unwrap_err();
+    let message = refusal.message();
+    assert!(
+        message.contains("runtime from block 100")
+            && message.contains("headers whose time it cannot state"),
+        "{message}"
+    );
+    let (table_schema, _) = local
+        .execute(None, "SELECT * FROM \"Ledger\".\"Packets\" WHERE block >= 100")
+        .await
+        .unwrap();
+    let (expected_schema, expected) = local.execute(None, sql).await.unwrap();
+    drop(local);
     let info =
         task.wait("the Flight query executes", client.execute(sql.into(), None)).await.unwrap();
     let mut other = crate::flight::client(&uri, &task).await;
@@ -571,7 +542,7 @@ async fn flight_sql() {
             "{sql}"
         );
     }
-    released(&store, 4, &task).await;
+    released(&store, 3, &task).await;
 
     let info = task
         .wait("the Flight query executes", client.execute("SELECT 9 AS value".into(), None))
@@ -596,7 +567,7 @@ async fn flight_sql() {
     assert!(task.wait("the Flight response message", response.message()).await.unwrap().is_none());
     drop(response);
     assert_eq!(rows(&mut client, info, &task).await[0].num_rows(), 1);
-    released(&store, 4, &task).await;
+    released(&store, 3, &task).await;
 
     let sql = "SELECT block FROM blocks WHERE block >= 100";
     let info = task
@@ -604,7 +575,7 @@ async fn flight_sql() {
         .await
         .unwrap();
     drop(client);
-    released(&store, 4, &task).await;
+    released(&store, 3, &task).await;
     let mut fresh = crate::flight::client(&uri, &task).await;
     assert_eq!(
         rows(&mut fresh, info, &task).await.iter().map(RecordBatch::num_rows).sum::<usize>(),
@@ -677,98 +648,17 @@ async fn flight_parameters_are_flat_scalars() {
             .collect::<Vec<_>>()
     };
     let binary: ArrayRef = Arc::new(BinaryArray::from(vec![[7_u8; 64].as_slice()]));
-    let wide =
-        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), 8 << 20);
-    let union = UnionArray::try_new(
-        UnionFields::try_new(
-            [0, 1],
-            [Field::new("large", wide.clone(), true), Field::new("none", DataType::Null, true)],
-        )
-        .unwrap(),
-        vec![1_i8].into(),
-        Some(vec![0_i32].into()),
-        vec![arrow::array::new_empty_array(&wide), Arc::new(NullArray::new(1))],
-    )
-    .unwrap();
     let struct_column: ArrayRef = Arc::new(StructArray::new(
         vec![Field::new("data", DataType::Binary, false)].into(),
         vec![Arc::clone(&binary)],
         None,
     ));
-    let refused: Vec<(ArrayRef, IpcWriteOptions, Code, &str)> = vec![
-        (
-            Arc::new(
-                DictionaryArray::<Int32Type>::try_new(
-                    Int32Array::from(vec![0]),
-                    Arc::clone(&binary),
-                )
-                .unwrap(),
-            ),
-            IpcWriteOptions::default(),
-            Code::InvalidArgument,
-            "flat scalar types",
-        ),
-        (
-            Arc::new(ListArray::new(
-                Arc::new(Field::new("item", struct_column.data_type().clone(), false)),
-                OffsetBuffer::new(vec![0_i32, 1].into()),
-                struct_column,
-                None,
-            )),
-            IpcWriteOptions::default(),
-            Code::InvalidArgument,
-            "flat scalar types",
-        ),
-        (
-            Arc::new(
-                FixedSizeListArray::try_new(
-                    Arc::new(Field::new("item", union.data_type().clone(), true)),
-                    1,
-                    Arc::new(union),
-                    Some(NullBuffer::new_null(1)),
-                )
-                .unwrap(),
-            ),
-            IpcWriteOptions::default(),
-            Code::InvalidArgument,
-            "flat scalar types",
-        ),
-        (
-            Arc::new(
-                RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1]), &Arc::clone(&binary))
-                    .unwrap(),
-            ),
-            IpcWriteOptions::default(),
-            Code::InvalidArgument,
-            "flat scalar types",
-        ),
-        (
-            Arc::new(StringViewArray::from(vec!["view"])),
-            IpcWriteOptions::default(),
-            Code::InvalidArgument,
-            "flat scalar types",
-        ),
-        (
-            Arc::clone(&binary),
-            IpcWriteOptions::default()
-                .try_with_compression(Some(CompressionType::LZ4_FRAME))
-                .unwrap(),
-            Code::InvalidArgument,
-            "uncompressed",
-        ),
-        (
-            Arc::clone(&binary),
-            IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD)).unwrap(),
-            Code::InvalidArgument,
-            "uncompressed",
-        ),
-        (
-            Arc::new(BinaryArray::from(vec![vec![7_u8; 8 << 20].as_slice()])),
-            IpcWriteOptions::default(),
-            Code::OutOfRange,
-            "too large",
-        ),
-    ];
+    let refused: Vec<(ArrayRef, IpcWriteOptions, Code, &str)> = vec![(
+        Arc::new(BinaryArray::from(vec![vec![7_u8; 8 << 20].as_slice()])),
+        IpcWriteOptions::default(),
+        Code::OutOfRange,
+        "too large",
+    )];
     for (column, options, code, message) in refused {
         let kind = column.data_type().clone();
         let error = task
@@ -781,6 +671,40 @@ async fn flight_parameters_are_flat_scalars() {
         assert_eq!(error.code(), code, "{kind}: {error}");
         assert!(error.message().contains(message), "{kind}: {error}");
     }
+    // reason: nested scalar parameters are forwarded undecoded to the worker without a flat-only
+    // node-side memory refusal.
+    let forwarded: [ArrayRef; 2] = [
+        Arc::new(StringViewArray::from(vec!["view"])),
+        Arc::new(ListArray::new(
+            Arc::new(Field::new("item", struct_column.data_type().clone(), false)),
+            OffsetBuffer::new(vec![0_i32, 1].into()),
+            struct_column,
+            None,
+        )),
+    ];
+    for column in forwarded {
+        let mut bound = task
+            .wait(
+                "the Flight parameter response starts",
+                client
+                    .inner_mut()
+                    .do_put(futures::stream::iter(messages(column, &IpcWriteOptions::default()))),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        let reply = task
+            .wait("the parameter binding is acknowledged", bound.message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
+                .unwrap()
+                .prepared_statement_handle
+                .is_some()
+        );
+    }
     // reason: a hostile width that arrow's own conversion would accept and then panic on.
     let wide: ArrayRef = Arc::new(
         arrow::array::FixedSizeBinaryArray::try_from_iter([vec![0_u8; 12345]].into_iter()).unwrap(),
@@ -792,15 +716,38 @@ async fn flight_parameters_are_flat_scalars() {
     let mut patched = header.clone();
     patched[at..at + 4].copy_from_slice(&(-1_i32).to_le_bytes());
     hostile[0].data_header = patched.into();
+    let mut bound = task
+        .wait(
+            "the hostile parameter handle is accepted undecoded",
+            client.inner_mut().do_put(futures::stream::iter(hostile)),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let reply = task
+        .wait("the hostile binding handle is returned", bound.message())
+        .await
+        .unwrap()
+        .unwrap();
+    let hostile_handle =
+        arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
+            .unwrap()
+            .prepared_statement_handle
+            .unwrap();
+    let hostile_descriptor = FlightDescriptor::new_cmd(
+        CommandPreparedStatementQuery { prepared_statement_handle: hostile_handle }
+            .as_any()
+            .encode_to_vec(),
+    );
     let error = task
         .wait(
-            "the Flight parameter response starts",
-            client.inner_mut().do_put(futures::stream::iter(hostile)),
+            "the worker refuses the hostile parameter width",
+            client.inner_mut().get_flight_info(hostile_descriptor),
         )
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument, "{error}");
-    assert!(error.message().contains("flat scalar types"), "{error}");
+    assert!(error.message().contains("nonnegative"), "{error}");
     let flat: Vec<ArrayRef> = vec![
         Arc::new(arrow::array::UInt64Array::from(vec![u64::MAX])),
         Arc::new(Int32Array::from(vec![-7])),
@@ -1025,30 +972,16 @@ async fn wire_errors_preserve_class() {
     task.abort();
     assert!(task.stopped().await.unwrap_err().is_cancelled());
 
-    let (uri, task) = start(store, 1, Duration::from_secs(60)).await;
+    let (uri, task) = start(store, 1 << 30, Duration::from_secs(60)).await;
     let mut client = crate::flight::client(&uri, &task).await;
-    let error = match task
-        .wait(
-            "the Flight query executes",
-            client.execute("SELECT key_0, value, block FROM \"Ledger\".\"Packets\"".into(), None),
-        )
+    let oversized =
+        format!("SELECT '{}'", "x".repeat(shukuzo_sql::flight::MAX_MESSAGE_BYTES - 110));
+    let error = task
+        .wait("the oversized Flight query is refused", client.execute(oversized, None))
         .await
-    {
-        Err(error) => error,
-        Ok(info) => {
-            match task.wait("the Flight result stream opens", client.do_get(ticket(&info))).await {
-                Err(error) => error,
-                Ok(stream) => task
-                    .wait("the refused Flight query's result stream ends", async {
-                        stream.try_collect::<Vec<_>>().await
-                    })
-                    .await
-                    .unwrap_err(),
-            }
-        }
-    };
+        .unwrap_err();
     let FlightError::Tonic(status) = error else {
-        panic!("pool refusal must keep its wire status: {error}")
+        panic!("resource refusal must keep its wire status: {error}")
     };
     assert_eq!(status.code(), Code::ResourceExhausted);
     drop(client);
@@ -1202,61 +1135,33 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
                 > shukuzo_sql::flight::MAX_MESSAGE_BYTES
         );
 
-        let mut decoded = messages(&vec![7; 3 * shukuzo_sql::flight::MAX_MESSAGE_BYTES / 4]);
-        let mut header = decoded[1].data_header.to_vec();
-        let message = arrow::ipc::root_as_message(&header).unwrap();
-        let buffers = message.header_as_record_batch().unwrap().buffers().unwrap();
-        assert_eq!(buffers.len(), 3);
-        let at = header
-            .windows(buffers.bytes().len())
-            .position(|bytes| bytes == buffers.bytes())
-            .unwrap();
-        let values = buffers.get(2).0;
-        header[at..at + values.len()].copy_from_slice(&values);
-        decoded[1].data_header = header.into();
-        assert!(
-            decoded.iter().map(Message::encoded_len).sum::<usize>()
-                < shukuzo_sql::flight::MAX_MESSAGE_BYTES
-        );
-        let message = arrow::ipc::root_as_message(&decoded[1].data_header).unwrap();
-        let buffers = message.header_as_record_batch().unwrap().buffers().unwrap();
-        assert!(
-            buffers.iter().map(|buffer| buffer.length() as usize).sum::<usize>()
-                > shukuzo_sql::flight::MAX_MESSAGE_BYTES
-        );
-
         let limit = shukuzo_sql::flight::MAX_MESSAGE_BYTES;
-        for (messages, refused) in [
-            (wire, format!("Flight request exceeds {limit} bytes.")),
-            (decoded, format!("prepared parameters exceed {limit} decoded buffer bytes")),
-        ] {
-            assert!(
-                messages
-                    .iter()
-                    .all(|message| message.encoded_len() < shukuzo_sql::flight::MAX_MESSAGE_BYTES)
-            );
-            let error = task
-                .wait(
-                    "the oversized parameter binding is refused",
-                    client.inner_mut().do_put(futures::stream::iter(messages)),
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(error.code(), Code::ResourceExhausted);
-            assert_eq!(error.message(), refused);
-            let info = task
-                .wait(
-                    "the previous parameter binding executes",
-                    client.inner_mut().get_flight_info(bound_descriptor.clone()),
-                )
-                .await
-                .unwrap()
-                .into_inner();
-            let batches = rows(&mut client, info, &task).await;
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].num_rows(), 1);
-            assert_eq!(batches[0].column(0).as_binary::<i32>().value(0), b"previous");
-        }
+        let refused = format!("Flight request exceeds {limit} bytes.");
+        assert!(
+            wire.iter()
+                .all(|message| message.encoded_len() < shukuzo_sql::flight::MAX_MESSAGE_BYTES)
+        );
+        let error = task
+            .wait(
+                "the oversized parameter binding is refused",
+                client.inner_mut().do_put(futures::stream::iter(wire)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(error.message(), refused);
+        let info = task
+            .wait(
+                "the previous parameter binding executes",
+                client.inner_mut().get_flight_info(bound_descriptor.clone()),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        let batches = rows(&mut client, info, &task).await;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(batches[0].column(0).as_binary::<i32>().value(0), b"previous");
         drop(client);
         task.abort();
         assert!(task.stopped().await.unwrap_err().is_cancelled());
@@ -1265,18 +1170,13 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_cancellation_leaves_tickets_usable() {
     tokio::time::timeout(wait::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, _) = store(directory.path());
-        let server = Server::new(
-            Arc::new(Head::new(store)),
-            4 << 20,
-            1 << 30,
-            None,
-            tokio::runtime::Handle::current(),
-        );
+        let sql = crate::setup::SqlServer::start(store, 1 << 30, None).await;
+        let server = sql.server();
         let command =
             CommandStatementQuery { query: "SELECT 7 AS value".into(), transaction_id: None };
         let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
@@ -1323,18 +1223,13 @@ fn checked<T>(result: Result<T, Status>, transactional: bool) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
     tokio::time::timeout(wait::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, _) = store(directory.path());
-        let server = Server::new(
-            Arc::new(Head::new(store)),
-            4 << 20,
-            1 << 30,
-            None,
-            tokio::runtime::Handle::current(),
-        );
+        let sql = crate::setup::SqlServer::start(store, 1 << 30, None).await;
+        let server = sql.server();
         for transaction_id in
             [None, Some(bytes::Bytes::new()), Some(bytes::Bytes::from_static(&[1, 2, 3])), None]
         {

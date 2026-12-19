@@ -26,6 +26,7 @@ shukuzo-flight = { path = "../flight" }
 shukuzo-node = { path = "../node" }
 shukuzo-core = { path = "../core" }
 sp-runtime = { workspace = true, features = ["std"] }
+sp-panic-handler.workspace = true
 substrate-prometheus-endpoint.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -37,7 +38,6 @@ either.workspace = true
 sp-storage = { workspace = true }
 tracing-log = { workspace = true, features = ["log-tracer", "std"] }
 tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "std"] }
-sp-panic-handler.workspace = true
 sc-consensus-babe-rpc.workspace = true
 sc-block-builder = { workspace = true }
 wat.workspace = true

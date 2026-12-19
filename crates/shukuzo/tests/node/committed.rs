@@ -15,7 +15,6 @@ use sc_client_api::backend::{Backend, TrieCacheContext};
 use sc_consensus_grandpa::GrandpaJustification;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::StorageBytes;
-use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::{BlockTrie, Store};
 use shukuzo_test_support::recorded::{Changes, Tries};
 use shukuzo_test_support::slice;
@@ -435,17 +434,12 @@ async fn query(store: &Arc<Store>, sql: String) -> Vec<RecordBatch> {
     query_at(store, None, sql).await
 }
 
-/// The rows of `sql` at block `at`, the finalized head where `None`, within the 64 MB pool.
+/// The rows of `sql` at block `at`, the finalized head where `None`.
 async fn query_at(store: &Arc<Store>, at: Option<u32>, sql: String) -> Vec<RecordBatch> {
     shukuzo_test_utils::wait::completed(&format!("the query {sql:?} returns its rows"), async {
         let block = at.map(sp_runtime::generic::BlockId::Number);
-        let head = store.finalized(block.as_ref()).unwrap().unwrap();
-        let session = Session::try_new(&Head::new(Arc::clone(store)), head, 64 << 20).unwrap();
-        tokio::task::spawn_blocking(move || {
-            session.execute(&sql, Vec::new()).unwrap().map(Result::unwrap).collect()
-        })
-        .await
-        .unwrap()
+        let server = setup::SqlServer::start(Arc::clone(store), 1 << 30, None).await;
+        server.execute(block.as_ref(), &sql).await.unwrap().1
     })
     .await
 }
@@ -609,19 +603,15 @@ async fn sql(built: &Built) {
     }
     assert!(signing.len() < slice.blocks.len());
 
-    let owner = Head::new(Arc::clone(store));
-    let finalized = store.finalized(None).unwrap().unwrap();
-    let session = Session::try_new(&owner, finalized, 64 << 20).unwrap();
+    let server = setup::SqlServer::start(Arc::clone(store), 1 << 30, None).await;
     let sql = format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}");
-    let refused =
-        tokio::task::spawn_blocking(move || session.execute(&sql, Vec::new()).unwrap().next())
-            .await
-            .unwrap()
-            .expect("key changes cannot be inferred from a bootstrap snapshot")
-            .unwrap_err();
+    let refused = server
+        .execute(None, &sql)
+        .await
+        .expect_err("key changes cannot be inferred from a bootstrap snapshot");
     let start = shukuzo_store::import::keys_after(from);
     assert!(
-        shukuzo_core::error::report(&refused).contains(&format!(
+        refused.message().contains(&format!(
             "keys at block {from} have no typed parent state; lookup can start at block {start}"
         )),
         "{refused}"

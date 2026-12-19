@@ -6,80 +6,13 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::MemTable;
 use datafusion::common::Result;
 use datafusion::datasource::empty::EmptyTable;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use parity_scale_codec::Encode;
-use shukuzo_core::memory::{Budget, Charge, MemoryError};
 
 use crate::boundary::Open;
 
 pub(crate) const BATCH_BYTES: usize = shukuzo_store::import::BATCH_BYTES;
-
-/// A decoder's account in its own `DataFusion` reservation. The pool decides each growth, and
-/// post-allocation adjustments record their actual size into the same reservation.
-pub(crate) fn budget(
-    memory: Arc<MemoryReservation>,
-) -> Result<Arc<Budget>, shukuzo_store::StoreError> {
-    let record = Arc::clone(&memory);
-    let budget = Budget::with_account(
-        usize::MAX,
-        move |bytes| {
-            memory.try_resize(bytes).map_err(|error| MemoryError::Reservation(Box::new(error)))
-        },
-        move |bytes| record.resize(bytes),
-    )?;
-    Ok(Arc::new(budget))
-}
-
-/// The charge of a query operator whose arrays live in `memory`.
-pub(crate) fn charge(memory: Arc<MemoryReservation>) -> Result<Charge> {
-    let budget = budget(memory).map_err(crate::error::external("SQL memory"))?;
-    budget
-        .charge(0)
-        .map_err(shukuzo_store::StoreError::from)
-        .map_err(crate::error::external("SQL memory"))
-}
-
-/// Account for the encoded declaration payload while the reader retains it.
-pub(crate) fn retain<T: Encode>(value: &T, charge: &mut Charge) -> Result<()> {
-    charge
-        .grow(value.encoded_size())
-        .map_err(shukuzo_store::StoreError::from)
-        .map_err(crate::error::external("declarations"))
-}
-
-/// A query operator's reservation, which each allocation of a result it publishes takes a share
-/// of.
-#[derive(Debug)]
-pub(crate) struct Reserved(MemoryReservation);
-
-impl Reserved {
-    pub(crate) const fn new(reservation: MemoryReservation) -> Self {
-        Self(reservation)
-    }
-}
-
-impl shukuzo_store::schema::output::Grant for Reserved {
-    fn admit(&mut self, bytes: usize) -> core::result::Result<(), shukuzo_store::StoreError> {
-        self.0
-            .try_resize(bytes)
-            .map_err(|error| shukuzo_store::StoreError::MemoryAdmission(Box::new(error)))
-    }
-
-    fn take(&mut self, bytes: usize) -> Self {
-        Self(self.0.split(bytes))
-    }
-
-    fn held(&self) -> usize {
-        self.0.size()
-    }
-
-    fn settle(&mut self, bytes: usize) {
-        self.0.resize(bytes);
-    }
-}
 
 enum Source<F, I> {
     New(F),
@@ -88,7 +21,6 @@ enum Source<F, I> {
 
 struct Batches<F, I> {
     source: Source<F, I>,
-    pending: Arc<MemoryReservation>,
     context: Arc<TaskContext>,
     observation: Observation,
 }
@@ -134,62 +66,29 @@ impl<S: futures::Stream + Unpin, G: Unpin> futures::Stream for Held<S, G> {
     }
 }
 
-/// Transfers each freshly produced batch from the producer reservation to its Arrow buffers.
+/// Advances a batch iterator lazily on the first poll.
 pub(crate) fn stream<
     I: Iterator<Item = Result<RecordBatch>> + Send + 'static,
-    F: FnOnce(&Arc<MemoryReservation>) -> Result<I> + Send + 'static,
+    F: FnOnce() -> Result<I> + Send + 'static,
 >(
-    name: &'static str,
     schema: SchemaRef,
     context: Arc<TaskContext>,
     initialize: F,
 ) -> SendableRecordBatchStream {
-    published_stream(name, schema, context, move |pending| {
-        let rows = initialize(pending)?;
-        let pending = Arc::clone(pending);
-        Ok(rows.map(move |row| publish(row, &pending)))
-    })
-}
-
-fn publish(row: Result<RecordBatch>, pending: &MemoryReservation) -> Result<RecordBatch> {
-    let batch = row?;
-    let bytes = batch.get_array_memory_size();
-    pending.try_resize(pending.size().max(bytes))?;
-    shukuzo_store::schema::output::owned(batch, Reserved::new(pending.split(bytes)))
-        .map_err(crate::error::external("SQL result"))
-}
-
-/// Advances an iterator whose output already owns its reservation, including across slices.
-pub(crate) fn published_stream<
-    I: Iterator<Item = Result<RecordBatch>> + Send + 'static,
-    F: FnOnce(&Arc<MemoryReservation>) -> Result<I> + Send + 'static,
->(
-    name: &'static str,
-    schema: SchemaRef,
-    context: Arc<TaskContext>,
-    initialize: F,
-) -> SendableRecordBatchStream {
-    let pending = Arc::new(MemoryConsumer::new(name).register(context.memory_pool()));
-    let initial: Batches<_, I> = Batches {
-        source: Source::New(initialize),
-        pending,
-        context,
-        observation: Observation::default(),
-    };
+    let initial: Batches<_, I> =
+        Batches { source: Source::New(initialize), context, observation: Observation::default() };
     let batches =
         futures::stream::try_unfold(initial, |state| core::future::ready(state.advance()));
     Box::pin(RecordBatchStreamAdapter::new(schema, batches))
 }
 
-impl<F: FnOnce(&Arc<MemoryReservation>) -> Result<I>, I: Iterator<Item = Result<RecordBatch>>>
-    Batches<F, I>
-{
+impl<F: FnOnce() -> Result<I>, I: Iterator<Item = Result<RecordBatch>>> Batches<F, I> {
     /// The next batch, made in the poll that asks for it, and the state after it.
     fn advance(mut self) -> Result<Option<(RecordBatch, Self)>> {
         let mut source = match self.source {
             Source::New(start) => {
                 self.observation = observe_start(&self.context);
-                start(&self.pending)?
+                start()?
             }
             Source::Rows(source) => source,
         };
@@ -263,17 +162,6 @@ pub(crate) fn body_fields(schema: &SchemaRef) -> SchemaRef {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    /// Arrow's live array owners and the backing buffers counted once each.
-    pub(crate) fn batch_bytes(batch: &RecordBatch) -> usize {
-        let owners = batch
-            .columns()
-            .iter()
-            .map(|column| column.get_array_memory_size() - column.get_buffer_memory_size())
-            .sum::<usize>();
-        datafusion::common::utils::memory::get_record_batch_memory_size(batch) + owners
-    }
-
-    pub(crate) const IN_FLIGHT_BATCHES: usize = 1;
 
     #[derive(Default)]
     #[expect(

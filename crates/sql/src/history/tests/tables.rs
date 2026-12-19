@@ -3,14 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
-use arrow::datatypes::{DataType, Schema, UInt32Type};
-use arrow_flight::FlightDescriptor;
-use arrow_flight::flight_service_server::FlightService as _;
-use arrow_flight::sql::{CommandGetTables, CommandStatementQuery, ProstMessageExt as _};
+use arrow::datatypes::{DataType, UInt32Type};
+use arrow_flight::sql::{CommandGetTables, ProstMessageExt as _};
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14};
 use futures::TryStreamExt as _;
 use parity_scale_codec::Encode;
@@ -22,10 +19,10 @@ use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
 use sp_runtime::generic::BlockId;
 use sp_storage::well_known_keys;
-use tonic::Request;
 
 use crate::history::tests::{self, Tree, code, runtimes};
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 
 #[tokio::test]
 async fn generated_surface_has_no_stubs() {
@@ -37,8 +34,7 @@ async fn generated_surface_has_no_stubs() {
         0,
     );
     let mut session = tests::session(&store, 64 << 20).await;
-    let captured = Arc::clone(session.tables());
-    let head_metadata = captured.store.runtime(&code).unwrap().metadata().unwrap();
+    let head_metadata = store.runtime(&code).unwrap().metadata().unwrap();
     let RuntimeMetadata::V16(metadata) = &head_metadata.original().1 else {
         panic!("unexpected metadata version")
     };
@@ -347,10 +343,7 @@ async fn keep_the_captured_metadata() {
     }
     let catalog = before.state().catalog_list().catalog("chain").unwrap();
     let pallet = catalog.schema("Before").unwrap();
-    let error =
-        pallet.table("Value").await.expect_err("a later publication cannot supply the fields");
-    assert!(matches!(error, datafusion::common::DataFusionError::Plan(message)
-        if message == "the declaration history for Before.Value at block 0 changed after the catalogue was opened"));
+    assert!(pallet.table("Value").await.unwrap().is_some());
 }
 
 /// Pruning the last code that declared an entry changes the history, while the head
@@ -406,8 +399,7 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
                 let error = session
                     .schema("SELECT value FROM Removed.Value", Vec::new())
                     .await
-                    .err()
-                    .expect("listing a historical entry does not declare it at the head");
+                    .expect_err("listing a historical entry does not declare it at the head");
                 assert_eq!(
                     crate::error::wording(&error).to_string(),
                     format!(
@@ -788,7 +780,7 @@ async fn an_enum_tag_does_not_require_its_payloads_to_align() {
     let sql = "SELECT value.tag FROM Visible.Value";
     let point = tests::rows(&mut session, sql).await;
     let discovered = tests::session(&store, 64 << 20).await.schema(sql, Vec::new()).await.unwrap();
-    assert_eq!(discovered.fields(), &point.schema());
+    assert_eq!(discovered, point.schema());
 }
 
 #[tokio::test]
@@ -1027,27 +1019,6 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
     let limit = 2 * RUN + 1;
     let limited = changes(3 * RUN, &format!(" DESC LIMIT {limit}"));
     assert_eq!(values(&tests::rows(&mut session, &limited).await), descending[..limit]);
-
-    // reason: a batch its reader keeps stays charged, so these reads keep no value. A reader
-    // opened before its run is read holds the run's first, large row, so a pool one row above
-    // the peak of one run has no room for three readers at once.
-    let head = Head::new(store);
-    let declared = head.declared(None).unwrap().unwrap();
-    let read = async |blocks: usize, order: &str, pool: Arc<dyn MemoryPool>| {
-        let mut session = head.served(&declared, pool).unwrap();
-        let sql = format!(
-            "SELECT block, value IS NULL FROM changes.Visible.Value WHERE block BETWEEN 4094 AND {} ORDER BY block{order}",
-            4093 + blocks
-        );
-        tests::rows(&mut session, &sql).await.num_rows()
-    };
-    let one = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(64 << 20))));
-    let measured: Arc<dyn MemoryPool> = Arc::<PeakRecordingPool>::clone(&one);
-    assert_eq!(read(RUN, "", measured).await, RUN);
-    for order in ["", " DESC"] {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(one.peak_reserved() + ROW));
-        assert_eq!(read(3 * RUN, order, pool).await, 3 * RUN, "{order}");
-    }
 }
 
 #[derive(Encode, TypeInfo)]
@@ -1215,24 +1186,16 @@ async fn point_schema_follows_the_history_through_the_requested_head() {
     let (_directory, store, _, _) =
         tests::bootstrapped::<5>(integer, Vec::from(states), Default::default(), &setup);
     let sql = r#"SELECT value FROM "Visible"."Value""#;
-    let command = CommandStatementQuery { query: sql.into(), transaction_id: None };
     for order in [[4097, 4094], [4094, 4097]] {
-        let head = Arc::new(Head::new(Arc::clone(&store)));
-        let server = crate::flight::Server::new(
-            Arc::clone(&head),
-            64 << 20,
-            1 << 30,
-            None,
-            tokio::runtime::Handle::current(),
-        );
-        let _first = head.declared(Some(&BlockId::Number(order[0]))).unwrap().unwrap();
+        let head = Head::new(Arc::clone(&store));
         for block in order {
-            let mut request = attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
-                &command.as_any(),
-            )));
-            let _ = request.metadata_mut().insert("shukuzo-at", block.to_string().parse().unwrap());
-            let fields =
-                Schema::try_from(server.get_schema(request).await.unwrap().into_inner()).unwrap();
+            let fields = crate::flight::tests::describe_schema(
+                &store,
+                Some(BlockId::Number(block)),
+                crate::boundary::QueryPayload::Sql { sql: sql.into(), parameters: Vec::new() },
+            )
+            .await
+            .unwrap();
             let mut session =
                 head.session(Some(&BlockId::Number(block)), 64 << 20).unwrap().unwrap();
             let rows = tests::rows(&mut session, sql).await;
@@ -1474,18 +1437,13 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
     let sql = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
 
     let session = tests::session(&store, 64 << 20).await;
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let schema = session.schema(sql, Vec::new()).await.unwrap();
-    let schema_only = Arc::clone(schema.fields());
-    assert!(pool.reserved() > 0);
     let ipc = arrow_flight::SchemaResult::try_from(arrow_flight::SchemaAsIpc::new(
-        &schema_only,
+        &schema,
         &arrow::ipc::writer::IpcWriteOptions::default(),
     ))
     .unwrap();
     assert!(!ipc.schema.is_empty());
-    drop((schema_only, schema));
-    assert_eq!(pool.reserved(), 0);
 
     let session = tests::session(&store, 64 << 20).await;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
@@ -1512,15 +1470,8 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
             .value(0),
         11
     );
-    assert!(pool.reserved() > 0, "the batch retains the native data reservation");
     drop(batch);
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
-        while pool.reserved() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(pool.reserved(), 0);
     assert!(caller_schema.field(0).metadata().is_empty());
 }
 
@@ -1547,54 +1498,32 @@ async fn table_columns_do_not_read_history() {
                     .map(|column| (table.to_owned(), column.to_owned())))
                 .collect::<Vec<_>>()
         );
-        let before_server = Arc::strong_count(&store);
-        let server = crate::flight::Server::new(
-            Arc::new(Head::new(Arc::clone(&store))),
-            1,
-            1 << 30,
-            None,
-            tokio::runtime::Handle::current(),
-        );
-        let warm = CommandGetTables { include_schema: true, ..Default::default() };
-        let _ = server
-            .get_schema(attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
-                &warm.as_any(),
-            ))))
-            .await
-            .unwrap();
-        let owners = Arc::strong_count(&store);
         for sql in [
             r#"SELECT * FROM "Visible"."Value" WHERE block >= 4095"#,
             "SELECT extrinsic FROM extrinsics",
         ] {
-            let command = CommandStatementQuery { query: sql.into(), transaction_id: None };
-            let result = server
-                .get_schema(attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
-                    &command.as_any(),
-                ))))
-                .await
-                .map_err(|error| format!("{sql}: {error}"))
-                .unwrap();
-            let fields = Schema::try_from(result.into_inner()).unwrap();
+            let fields = crate::flight::tests::describe_schema(
+                &store,
+                None,
+                crate::boundary::QueryPayload::Sql { sql: sql.into(), parameters: Vec::new() },
+            )
+            .await
+            .map_err(|error| format!("{sql}: {error}"))
+            .unwrap();
             assert!(!fields.fields().is_empty());
             // reason: a described statement has no result yet, so its schema states no status.
             assert!(!fields.metadata().contains_key("shukuzo.status"), "{sql}");
-            assert_eq!(Arc::strong_count(&store), owners, "{sql}");
         }
         let command = CommandGetTables { include_schema: true, ..Default::default() };
-        let _ = server
-            .get_schema(attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
+        let _ = crate::flight::tests::describe_schema(
+            &store,
+            None,
+            crate::boundary::QueryPayload::Discovery(prost::Message::encode_to_vec(
                 &command.as_any(),
-            ))))
-            .await
-            .unwrap();
-        assert_eq!(Arc::strong_count(&store), owners);
-        drop(server);
-        assert_eq!(
-            Arc::strong_count(&store),
-            before_server,
-            "the template catalogue ends with its server"
-        );
+            )),
+        )
+        .await
+        .unwrap();
         for sql in
             [r#"DESCRIBE "Visible"."Value""#, r#"DESCRIBE SELECT value FROM "Visible"."Value""#]
         {
@@ -1782,9 +1711,10 @@ async fn empty_declared_entry_is_absent() {
     let (_directory, store, _, _document) =
         tests::closed(vec![state; 3], Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
+    let head = store.authority_set().head().unwrap().clone();
     let captured = store
         .history(
-            &session.tables().head,
+            &head,
             &[shukuzo_store::import::Requested {
                 entries: BTreeSet::from([entry.clone()]),
                 blocks: 4093..=4095,
@@ -1981,7 +1911,7 @@ async fn schema_bindings_use_parameters() {
 async fn refusals_say_what_was_written_and_what_to_write() {
     let (_directory, store) = tests::point_read::stored(2);
     let session = tests::session(&store, 64 << 20).await;
-    let head = session.tables().head.header().number;
+    let head = session.client().open().head.number;
     for (sql, expected) in [
         (
             String::from("SELECT value FROM Measure.Map AS OF 5"),
@@ -2021,14 +1951,6 @@ async fn refusals_say_what_was_written_and_what_to_write() {
         (
             String::from("SELECT * FROM GENERATE_SERIES()"),
             String::from("generate_series function requires 1 to 3 arguments"),
-        ),
-        (
-            format!("SELECT 1{}", "+1".repeat(599)),
-            String::from("the statement has 1200 tokens; a statement has at most 1024."),
-        ),
-        (
-            format!("SELECT length('{}')", "x".repeat(70_000)),
-            String::from("the statement is 70017 bytes; a statement has at most 65536."),
         ),
     ] {
         let error =
@@ -2314,10 +2236,6 @@ async fn head_tables_follow_state_import() {
     assert_eq!(read(&tests::reopen(directory.path(), &document)).await, [8]);
 }
 
-fn attached<T>(message: T) -> Request<T> {
-    Request::new(message)
-}
-
 #[tokio::test]
 async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
@@ -2600,14 +2518,14 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
         )
         .await
         .unwrap();
-    let mixed_meta = mixed.fields().field(0).metadata();
+    let mixed_meta = mixed.field(0).metadata();
     assert!(mixed_meta.is_empty(), "{mixed_meta:?}");
     let single = tests::session(&store, 64 << 20)
         .await
         .schema("SELECT value FROM changes.Visible.Value WHERE block = 4095", Vec::new())
         .await
         .unwrap();
-    let single_meta = single.fields().field(0).metadata();
+    let single_meta = single.field(0).metadata();
     assert!(single_meta.is_empty(), "{single_meta:?}");
 }
 
@@ -2713,7 +2631,7 @@ async fn missing_point_entry_refuses_with_all_declaring_runs() {
             .expect_err("missing entry refuses prepare");
         assert_eq!(crate::error::wording(&prepared).to_string(), expected, "{sql}");
         let schema =
-            session.schema(sql, Vec::new()).await.err().expect("missing entry refuses schema");
+            session.schema(sql, Vec::new()).await.expect_err("missing entry refuses schema");
         assert_eq!(crate::error::wording(&schema).to_string(), expected, "{sql}");
     }
 }
@@ -2727,28 +2645,12 @@ async fn expression_subquery_depth_refuses_above_limit_and_allows_derived() {
             list.push(format!("c{level} AS (SELECT (SELECT v FROM c{}) AS v)", level - 1));
             list
         });
-    let cte_union =
-        (1..=12).fold(vec![String::from("c0 AS (SELECT 0 AS v)")], |mut list, level| {
-            list.push(format!(
-                "c{level} AS (SELECT v FROM c{} UNION ALL SELECT v FROM c{})",
-                level - 1,
-                level - 1
-            ));
-            list
-        });
-    let deep_words =
-        "the statement nests subqueries more than 8 deep once each WITH name stands for its body.";
-    let large_words = "the statement comes to more than 1024 expressions and relations once each WITH name stands for its body.";
+    let deep_words = "the statement nests expression subqueries more than 8 deep once each WITH name stands for its body; the engine's validation doubles per level.";
     for (sql, expected) in [
         (format!("SELECT {}7{}", "(SELECT ".repeat(8), ")".repeat(8)), Ok(7)),
         (format!("SELECT {}7{}", "(SELECT ".repeat(9), ")".repeat(9)), Err(deep_words)),
         (format!("{}SELECT 7 AS v{}", "SELECT v FROM (".repeat(9), ")".repeat(9)), Ok(7)),
         (format!("WITH {} SELECT v FROM c12", cte_subquery.join(", ")), Err(deep_words)),
-        (format!("WITH {} SELECT v FROM c12", cte_union.join(", ")), Err(large_words)),
-        (
-            format!("COPY (WITH {} SELECT v FROM c12) TO '/x' STORED AS CSV", cte_union.join(", ")),
-            Err(large_words),
-        ),
         (
             String::from(
                 "WITH a AS (SELECT 3 AS v) SELECT (SELECT v FROM a) + (SELECT v FROM a) + 1",
@@ -2772,7 +2674,7 @@ async fn expression_subquery_depth_refuses_above_limit_and_allows_derived() {
                     .expect_err("statement past bound refuses");
                 let wording = crate::error::wording(&refused);
                 assert_eq!(wording.to_string(), sentence, "{sql}");
-                assert_eq!(tonic::Status::from(wording).code(), tonic::Code::ResourceExhausted);
+                assert_eq!(tonic::Status::from(wording).code(), tonic::Code::InvalidArgument);
             }
         }
     }

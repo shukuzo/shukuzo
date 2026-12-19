@@ -669,11 +669,10 @@ async fn events_and_extrinsics_preserve_values() {
     }
     let mut session = tests::session(&store, 64 << 20).await;
     let context = tests::context(&session);
-    let captured = session
-        .tables()
-        .store
+    let head = store.authority_set().head().unwrap().clone();
+    let captured = store
         .history(
-            &session.tables().head,
+            &head,
             &[shukuzo_store::import::Requested {
                 entries: std::collections::BTreeSet::from([Entry::Main(
                     Entry::of(&key).into_owned(),
@@ -693,13 +692,13 @@ async fn events_and_extrinsics_preserve_values() {
     assert_eq!(files.len(), 2);
     // reason: both raw files are decoded under the bootstrap execution metadata.
     assert_eq!(
-        tests::fields(session.tables(), Entry::Main(Entry::of(&key).into_owned()), 4094..=4094)
+        tests::fields(&session, Entry::Main(Entry::of(&key).into_owned()), 4094..=4094)
             .fields()
             .len(),
         2
     );
     assert_eq!(
-        tests::fields(session.tables(), Entry::Main(Entry::of(&key).into_owned()), 4095..=4095)
+        tests::fields(&session, Entry::Main(Entry::of(&key).into_owned()), 4095..=4095)
             .fields()
             .len(),
         2
@@ -710,7 +709,7 @@ async fn events_and_extrinsics_preserve_values() {
         &tests::statement(&session),
         events.clone(),
         4094..=4095,
-        tests::fields(session.tables(), events, 4094..=4095),
+        tests::fields(&session, events, 4094..=4095),
     )
     .unwrap();
     let _ = context.register_table("event_history", Arc::new(source)).unwrap();

@@ -21,7 +21,8 @@ use sp_storage::well_known_keys;
 
 use crate::history::tests::bodies::{self, Call, EventRecord, Ledger};
 use crate::history::tests::{self, runtimes};
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 
 #[derive(Encode, TypeInfo)]
 struct Other([u8; 32]);
@@ -801,7 +802,7 @@ fn records_with<
     charge: &mut shukuzo_core::memory::Charge,
     body: F,
 ) -> datafusion::common::Result<R> {
-    let run = reader.enter(block, crate::error::declared::Rule::Events, charge)?;
+    let run = reader.enter(block, crate::error::declared::Rule::Events)?;
     let Entry::Main(prefix) = run.source() else {
         return Err(crate::error::external("events")(shukuzo_store::StoreError::MissingHistory {
             block,
@@ -1808,7 +1809,6 @@ async fn lookup_streams_pause_and_release_all_memory_when_dropped_early() {
     let head = Head::new(Arc::clone(&store));
     let mut session = head.session(None, 64 << 20).unwrap().unwrap();
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let mut stream = session
         .stream(
             "SELECT block, key FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095",
@@ -1818,11 +1818,8 @@ async fn lookup_streams_pause_and_release_all_memory_when_dropped_early() {
         .unwrap();
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(first.num_rows(), 1);
-    assert!(pool.reserved() > 0, "live batch and cursor hold memory while paused");
     drop(stream);
-    assert!(pool.reserved() > 0, "owned output batch keeps its charge after stream drops");
     drop(first);
-    assert_eq!(pool.reserved(), 0, "dropping the batch releases every lookup byte");
 }
 
 #[tokio::test]
@@ -1865,9 +1862,6 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
         None,
         &[],
     );
-    let small = tests::session(&corrupt_store, 256 << 10).await;
-    tests::refused_growth(&small, "SELECT block, event FROM events WHERE block >= 4093", "events")
-        .await;
     let head = Head::new(Arc::clone(&corrupt_store));
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     for limit in ["", " LIMIT 1"] {
@@ -2414,9 +2408,7 @@ async fn prepared_keys_splits_across_encoding_change_boundary() {
         Occurrence::Keys,
         &datafusion::common::ScalarValue::UInt64(Some(7)),
     ));
-    let pool = session.state().runtime_env().memory_pool.clone();
-    let mut prepared =
-        request.prepare(4093..=4095, shukuzo_store::import::Direction::Forward, &pool).unwrap();
+    let mut prepared = request.prepare(4093..=4095, shukuzo_store::import::Direction::Forward);
     let first = prepared.keys(None).unwrap().unwrap();
     assert_eq!(first.prefix(), 7_u32.encode().encode().as_slice());
     let boundary = prepared.keys(None).unwrap().unwrap();
@@ -2654,12 +2646,7 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
         let client = Arc::new(crate::boundary::Client::connect(socket).unwrap().unwrap());
         let range = first..=first + 1;
         let mut prepared = crate::lookup::Request::member(&client, Occurrence::Calls)
-            .prepare(
-                range.clone(),
-                shukuzo_store::import::Direction::Forward,
-                &session.state().runtime_env().memory_pool,
-            )
-            .unwrap();
+            .prepare(range.clone(), shukuzo_store::import::Direction::Forward);
         let tags = accounts::LargeCall::Ledger(accounts::LargeLedger::Store(Vec::new())).encode();
         let mut groups = prepared
             .enter(range.clone(), Some(Entry::Extrinsics), Some(&tags[..2]), None)
@@ -2682,14 +2669,6 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
         count.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
         i64::try_from(STREAMED_BLOCKS * STREAMED_PER_BLOCK).unwrap()
     );
-
-    let small = tests::session(&store, payload_len * 2).await;
-    tests::refused_growth(
-        &small,
-        &format!("SELECT extrinsic FROM calls.Ledger.Store WHERE block = {first}"),
-        "indexed body",
-    )
-    .await;
 
     let mut forward = Vec::with_capacity(STREAMED_BLOCKS * STREAMED_PER_BLOCK);
     for block in first..=last {

@@ -33,6 +33,7 @@ shukuzo-allocator.workspace = true
 shukuzo-core = { path = "../../crates/core" }
 shukuzo-sql = { path = "../../crates/sql" }
 shukuzo-store = { path = "../../crates/store", features = ["testing"] }
+shukuzo-workers = { path = "../../crates/workers" }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 sp-core = { workspace = true, features = ["serde"] }

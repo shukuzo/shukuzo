@@ -11,7 +11,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt as _;
 
 use crate::history::tests::slice;
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 
 /// The slice at 32 blocks per file. One build serves every check, which only reads it, and its
 /// directory goes with the test.
@@ -109,7 +110,7 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
                 "{error}"
             );
         } else {
-            let pallets = &session.tables().code.as_ref().unwrap().pallets;
+            let pallets = &session.client().open().code.as_ref().unwrap().as_ref().unwrap().pallets;
             let mut names = discovery
                 .split_once(") AND table_catalog")
                 .unwrap()
@@ -253,7 +254,6 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 crate::history::tests::statement(&planning).client,
                 &name,
                 number,
-                shukuzo_core::memory::Charge::default(),
             )
             .unwrap()
             .at(&name, number, &mut charge)
@@ -501,7 +501,7 @@ async fn dropping_body_stream_refunds_its_reservation(built: &slice::Built) {
     let starts = observed.starts.load(Ordering::SeqCst);
     assert!(starts > 0);
     drop(stream);
-    assert!(pool.reserved() > 0 && batch.num_rows() > 0);
+    assert!(batch.num_rows() > 0);
     drop(batch);
     assert_eq!(pool.reserved(), 0);
     assert_eq!(observed.completions.load(Ordering::SeqCst), starts);

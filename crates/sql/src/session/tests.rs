@@ -3,198 +3,104 @@ use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::execution::SessionState;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{self, LogicalPlan};
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::dialect::GenericDialect;
-use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use futures::TryStreamExt as _;
+use shukuzo_core::block::Block;
+use shukuzo_executor::Worker;
+use shukuzo_store::Store;
+use shukuzo_store::finality::Finalized;
+use sp_runtime::generic::BlockId;
 
-use crate::session::{Head, Parameters, Relations, Session};
+use crate::boundary::{self, Client, ReadGate};
+use crate::session::{Declared, Parameters, Relations, Session, template};
 use crate::tables;
 
-pub(crate) const SCALARS: [&str; 161] = [
-    "abs",
-    "acos",
-    "acosh",
-    "arrow_field",
-    "arrow_metadata",
-    "arrow_typeof",
-    "ascii",
-    "asin",
-    "asinh",
-    "atan",
-    "atan2",
-    "atanh",
-    "bit_length",
-    "btrim",
-    "cast_to_type",
-    "cbrt",
-    "ceil",
-    "character_length",
-    "chr",
-    "coalesce",
-    "concat",
-    "contains",
-    "cos",
-    "cosh",
-    "cot",
-    "current_date",
-    "current_time",
-    "date_bin",
-    "date_part",
-    "date_trunc",
-    "decode",
-    "degrees",
-    "encode",
-    "ends_with",
-    "exp",
-    "factorial",
-    "file_row_index",
-    "find_in_set",
-    "floor",
-    "from_unixtime",
-    "gcd",
-    "get_field",
-    "greatest",
-    "initcap",
-    "input_file_name",
-    "isnan",
-    "iszero",
-    "lcm",
-    "least",
-    "left",
-    "levenshtein",
-    "ln",
-    "log",
-    "log10",
-    "log2",
-    "lower",
-    "ltrim",
-    "make_date",
-    "make_time",
-    "named_struct",
-    "nanvl",
-    "now",
-    "nullif",
-    "nvl",
-    "nvl2",
-    "octet_length",
-    "overlay",
-    "pi",
-    "power",
-    "radians",
-    "random",
-    "regexp_count",
-    "regexp_instr",
-    "regexp_like",
-    "regexp_match",
-    "reverse",
-    "right",
-    "round",
-    "rtrim",
-    "signum",
-    "sin",
-    "sinh",
-    "split_part",
-    "sqrt",
-    "starts_with",
-    "strpos",
-    "struct",
-    "substr",
-    "substr_index",
-    "tan",
-    "tanh",
-    "timezone",
-    "to_char",
-    "to_date",
-    "to_hex",
-    "to_local_time",
-    "to_time",
-    "to_timestamp",
-    "to_timestamp_micros",
-    "to_timestamp_millis",
-    "to_timestamp_nanos",
-    "to_timestamp_seconds",
-    "to_unixtime",
-    "translate",
-    "trunc",
-    "try_cast_to_type",
-    "union_extract",
-    "union_tag",
-    "upper",
-    "uuid",
-    "version",
-    "with_metadata",
-    "array_add",
-    "array_any_value",
-    "array_append",
-    "array_avg",
-    "array_compact",
-    "array_concat",
-    "array_dims",
-    "array_distance",
-    "array_distinct",
-    "array_element",
-    "array_except",
-    "array_has",
-    "array_has_all",
-    "array_has_any",
-    "array_intersect",
-    "array_length",
-    "array_max",
-    "array_min",
-    "array_ndims",
-    "array_normalize",
-    "array_pop_back",
-    "array_pop_front",
-    "array_position",
-    "array_positions",
-    "array_prepend",
-    "array_product",
-    "array_remove",
-    "array_remove_all",
-    "array_remove_n",
-    "array_reverse",
-    "array_scale",
-    "array_slice",
-    "array_sort",
-    "array_subtract",
-    "array_sum",
-    "array_union",
-    "arrays_zip",
-    "cardinality",
-    "cosine_distance",
-    "empty",
-    "flatten",
-    "inner_product",
-    "make_array",
-    "map",
-    "map_entries",
-    "map_extract",
-    "map_keys",
-    "map_values",
-    "string_to_array",
-];
+/// Test-only in-process session builder over the boundary socket pair.
+pub(crate) struct Head {
+    store: Arc<Store>,
+    template: SessionStateBuilder,
+    runtime: Arc<RuntimeEnv>,
+    executor: Arc<parking_lot::Mutex<Worker>>,
+}
 
 impl Head {
+    pub(crate) fn new(store: Arc<Store>) -> Self {
+        let ss58 = store.chain().ss58_format().map(u16::from);
+        let (template, runtime) = template(ss58).expect("test template builds");
+        let worker = Worker::in_process(None).expect("test executor worker builds");
+        Self { store, template, runtime, executor: Arc::new(parking_lot::Mutex::new(worker)) }
+    }
+
     pub(crate) const fn template(&self) -> &SessionStateBuilder {
         &self.template
     }
 
+    pub(crate) fn session(
+        &self,
+        at: Option<&BlockId<Block>>,
+        _bytes: usize,
+    ) -> Result<Option<Session>, DataFusionError> {
+        let Some(client) = boundary::tests::loopback(
+            &self.store,
+            at,
+            ReadGate::new(core::num::NonZeroUsize::MIN),
+        )?
+        else {
+            return Ok(None);
+        };
+        let declared = Arc::new(Declared::load(&client)?);
+        declared.source.bind(Arc::clone(&client));
+        let session = Session::try_new_session(
+            &self.template,
+            &self.runtime,
+            Arc::clone(&self.executor),
+            declared,
+            client,
+        )?;
+        Ok(Some(session))
+    }
+
     pub(crate) fn template_mut(&mut self) -> &mut SessionStateBuilder {
-        self.idle_state = Arc::default();
         &mut self.template
     }
 }
 
 impl Session {
-    pub(crate) fn tables(&self) -> &Arc<tables::Tables> {
-        &self.declared.tables
+    pub(crate) fn try_new(
+        head: &Head,
+        at: Finalized,
+        bytes: usize,
+    ) -> Result<Self, DataFusionError> {
+        Ok(head
+            .session(Some(&BlockId::Hash(at.hash())), bytes)?
+            .expect("pinned finalized head exists in store"))
     }
 
     pub(crate) const fn state(&self) -> &SessionState {
         &self.state
+    }
+
+    pub(crate) fn client(&self) -> &Arc<Client> {
+        &self.client
+    }
+
+    pub(crate) fn execute(
+        &self,
+        sql: &str,
+        parameters: Vec<datafusion::common::metadata::ScalarAndMetadata>,
+    ) -> Result<Box<dyn arrow::array::RecordBatchReader + Send>, DataFusionError> {
+        let stream =
+            futures::executor::block_on(self.clone_for_planning().stream(sql, parameters))?;
+        let schema = stream.schema();
+        let batches = futures::executor::block_on_stream(stream).map(|item| {
+            item.map_err(|error| {
+                arrow::error::ArrowError::ExternalError(Box::new(crate::error::wording(&error)))
+            })
+        });
+        Ok(Box::new(arrow::array::RecordBatchIterator::new(batches, schema)))
     }
 
     pub(crate) async fn prepare(
@@ -209,7 +115,6 @@ impl Session {
     }
 
     pub(crate) fn state_mut(&mut self) -> &mut SessionState {
-        self.reuse = None;
         &mut self.state
     }
 
@@ -217,112 +122,12 @@ impl Session {
         Self {
             state: self.state.clone(),
             control: Arc::clone(&self.control),
+            executor: Arc::clone(&self.executor),
             information_schema: false,
             declared: Arc::clone(&self.declared),
-            reuse: None,
-            follow_head: false,
-            runtimes: Arc::clone(&self.runtimes),
+            client: Arc::clone(&self.client),
         }
     }
-}
-
-fn tokens(sql: &str) -> usize {
-    Tokenizer::new(&GenericDialect {}, sql)
-        .tokenize()
-        .unwrap()
-        .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .count()
-}
-
-/// The deepest statement the parser accepts and its refusal one level deeper.
-fn nesting_limit<F: Fn(usize) -> String>(
-    state: &SessionState,
-    nested: F,
-) -> (String, DataFusionError) {
-    let mut depth = 0;
-    let mut high = state.config_options().sql_parser.recursion_limit.get();
-    while depth < high {
-        let next = (depth + high).div_ceil(2);
-        if crate::session::statement(state, &nested(next), 0).is_ok() {
-            depth = next;
-        } else {
-            high = next - 1;
-        }
-    }
-    let error = crate::session::statement(state, &nested(depth + 1), 0).unwrap_err();
-    (nested(depth), error)
-}
-
-#[test]
-fn token_bound_statements_fit_the_work_budget() {
-    let bound = usize::from(crate::session::MAX_STATEMENT_TOKENS);
-    let at_bound = |head: &str, step: &str, tail: &str, filler: &str| {
-        let steps = (bound - tokens(&format!("{head}{tail}"))) / tokens(step);
-        let mut sql = format!("{head}{}{tail}", step.repeat(steps));
-        if tokens(&sql) + 1 == bound {
-            sql.push_str(filler);
-        }
-        assert_eq!(tokens(&sql), bound);
-        sql
-    };
-    let (_directory, store) = crate::history::tests::genesis_store(4);
-    let head = store.authority_set().head().unwrap().clone();
-    let session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
-    let mut statements = vec![
-        at_bound("SELECT 0", "+0", "", " v"),
-        at_bound("SELECT block FROM blocks WHERE block=1", " OR block=0", "", ""),
-        at_bound("SELECT block FROM blocks ORDER BY block", "+block", "", " DESC"),
-        at_bound(
-            "SELECT block FROM blocks WHERE block IN (SELECT block FROM blocks ORDER BY block",
-            "+block",
-            ")",
-            "",
-        ),
-        at_bound("SELECT key_0 FROM changes.Ledger.Map WHERE block BETWEEN 1", "+0", " AND 2", ""),
-    ];
-    for (opening, closing) in [("- ", ""), ("(", ")")] {
-        let nested = |depth: usize| {
-            at_bound(
-                &format!("SELECT {}0", opening.repeat(depth)),
-                "+0",
-                &closing.repeat(depth),
-                " v",
-            )
-        };
-        let (sql, error) = nesting_limit(&session.state, nested);
-        assert!(
-            matches!(error.find_root(), DataFusionError::SQL(source, _)
-            if matches!(source.as_ref(), datafusion::sql::sqlparser::parser::ParserError::RecursionLimitExceeded)),
-            "{error}"
-        );
-        statements.push(sql);
-    }
-    statements.push(format!("{}\n-- {}", statements[0], "0+".repeat(bound)));
-    // reason: planning runs on a statement pool thread, so it gets that thread's stack.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(crate::flight::PLANNING_STACK_BYTES)
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime
-        .block_on(runtime.spawn(async move {
-            for sql in statements {
-                let mut planning_session = session.clone_for_planning();
-                let (plan, _statement) = planning_session
-                    .prepare_inner(&sql, Parameters::Bound(Vec::new()), Relations::Named)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let physical =
-                    crate::session::execution::physical_plan(&planning_session.state, &plan)
-                        .await
-                        .unwrap();
-                assert!(!physical.schema().fields().is_empty());
-            }
-        }))
-        .unwrap();
 }
 
 #[tokio::test]
@@ -367,11 +172,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
         let expected_schema = Arc::new(frame.schema().as_arrow().clone());
         let expected_batches = frame.collect().await.unwrap();
         let expected = arrow::compute::concat_batches(&expected_schema, &expected_batches).unwrap();
-        assert_eq!(
-            actual.schema().fields(),
-            expected.schema().fields(),
-            "{sql}"
-        );
+        assert_eq!(actual.schema().fields(), expected.schema().fields(), "{sql}");
         assert_eq!(actual.num_rows(), expected.num_rows(), "{sql}");
         assert_eq!(actual.columns(), expected.columns(), "{sql}");
     }
@@ -428,11 +229,10 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
         0,
     );
     let head = Head::new(Arc::clone(&store));
-    let unpinned = head.session(None, 64 << 20).unwrap().unwrap();
-    let fixed =
-        head.session(Some(&sp_runtime::generic::BlockId::Number(0)), 64 << 20).unwrap().unwrap();
+    let fixed = head.session(Some(&BlockId::Number(0)), 64 << 20).unwrap().unwrap();
     crate::history::tests::runtimes::append(&store, &mut authority, &headers[1], &state, &state);
-    let sessions = [(unpinned, 1), (fixed, 0)];
+    let latest = head.session(None, 64 << 20).unwrap().unwrap();
+    let sessions = [(latest, 1), (fixed, 0)];
     for (session, expected) in sessions {
         let stream =
             session.stream("SELECT max(block) AS head FROM blocks", Vec::new()).await.unwrap();
@@ -461,24 +261,6 @@ async fn a_value_past_its_type_is_the_statements_refusal() {
     .unwrap_err();
     let refused = tonic::Status::from(crate::error::wording(&error));
     assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{error}");
-}
-
-#[test]
-fn statement_bytes_are_bounded_before_tokenizing() {
-    let state = SessionStateBuilder::new().build();
-    let limit = crate::session::max_statement_bytes();
-    let exact = format!("SELECT 1{}", " ".repeat(limit - "SELECT 1".len()));
-    assert_eq!(exact.len(), limit);
-    let _ = crate::session::statement(&state, &exact, 0).unwrap();
-    for sql in [format!("{exact} "), "1+".repeat(2 << 20)] {
-        let error = crate::session::statement(&state, &sql, 0).unwrap_err();
-        let refused = tonic::Status::from(crate::error::wording(&error));
-        assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "length {}", sql.len());
-        assert_eq!(
-            refused.message(),
-            format!("the statement is {} bytes; a statement has at most {limit}.", sql.len())
-        );
-    }
 }
 
 /// A number literal with an exponent reads as the digits it denotes, so no literal has a negative
@@ -512,91 +294,6 @@ fn number_literals_read_positionally() {
             )
         );
     }
-}
-
-/// Statements at the token bound plan and run on a statement pool thread's stack: a left-deep sum, a left-deep division,
-/// a disjunction, and parentheses and `CASE` nested to the parser's depth limit. Scalar
-/// subqueries nested to that limit are refused by the planning bound before planning.
-#[test]
-fn token_bound_statements_run_on_the_serving_stacks() {
-    let bound = usize::from(crate::session::MAX_STATEMENT_TOKENS);
-    let at_bound = |head: &str, step: &str, tail: &str| {
-        let steps = (bound - tokens(&format!("{head}{tail}"))) / tokens(step);
-        format!("{head}{}{tail}", step.repeat(steps))
-    };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(crate::flight::PLANNING_STACK_BYTES)
-        .enable_all()
-        .build()
-        .unwrap();
-    let (_directory, store) = crate::history::tests::genesis_store(4);
-    let at = store.authority_set().head().unwrap().clone();
-    let head = Head::new(Arc::clone(&store));
-    runtime.block_on(async {
-        let state = Session::try_new(&head, at.clone(), 64 << 20).unwrap().state;
-        // The quotient keeps 16 fraction digits, then Arrow's 4 more per division up to 38.
-        let mut statements = vec![
-            (at_bound("SELECT 0", "+0", ""), String::from("0")),
-            (at_bound("SELECT 1", "/1e9", ""), format!("0.{:0<38}", "")),
-            (
-                at_bound("SELECT block FROM blocks WHERE block=1", " OR block=0", ""),
-                String::from("0"),
-            ),
-        ];
-        for (opening, closing, refusal, answer) in [
-            ("(", ")", "recursion limit exceeded", "0"),
-            ("CASE WHEN true THEN ", " END", "Expected: end of statement, found: true", "0"),
-        ] {
-            let nested = |depth: usize| {
-                at_bound(
-                    &format!("SELECT {}0", opening.repeat(depth)),
-                    "+0",
-                    &closing.repeat(depth),
-                )
-            };
-            let (sql, error) = nesting_limit(&state, nested);
-            assert!(
-                matches!(error.find_root(), DataFusionError::SQL(source, _)
-                    if format!("{source}").contains(refusal)),
-                "{error}"
-            );
-            statements.push((sql, String::from(answer)));
-        }
-        let nested_subquery = |depth: usize| {
-            at_bound(&format!("SELECT {}0", "(SELECT ".repeat(depth)), "+0", &")".repeat(depth))
-        };
-        let (sql, error) = nesting_limit(&state, nested_subquery);
-        assert!(
-            matches!(
-                error.find_root(),
-                DataFusionError::External(source)
-                    if matches!(
-                        source.downcast_ref::<crate::error::SqlError>(),
-                        Some(crate::error::SqlError::SubqueriesTooDeep)
-                    )
-            ),
-            "{error}"
-        );
-        statements.push((sql, String::from("0")));
-        for (sql, expected) in statements {
-            assert!(tokens(&sql) <= bound);
-            let session = Session::try_new(&head, at.clone(), 64 << 20).unwrap();
-            let answer = tokio::spawn(async move {
-                let rows = session.stream(&sql, Vec::new()).await?;
-                rows.try_collect::<Vec<_>>().await
-            })
-            .await
-            .unwrap();
-            let answered = match answer {
-                Ok(batches) => {
-                    format!("{}", ScalarValue::try_from_array(batches[0].column(0), 0).unwrap())
-                }
-                Err(error) => crate::error::wording(&error).to_string(),
-            };
-            assert_eq!(answered, expected);
-        }
-    });
 }
 
 #[test]
@@ -647,27 +344,6 @@ fn arguments_use_datafusion_constants() {
             .unwrap_err();
         assert!(error.to_string().contains("bound constants"), "{error}");
     }
-}
-
-#[tokio::test]
-async fn deferred_prepare_returns_session_state() {
-    let (_directory, store) = crate::history::tests::genesis_store(2);
-    let head = Head::new(store);
-    let declared = head.declared(None).unwrap().unwrap();
-    let start = || {
-        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-            Arc::new(crate::session::pool::Pool::new(64 << 20));
-        let offered = Arc::as_ptr(&pool);
-        let session = head.served(&declared, pool).unwrap();
-        let reused = !core::ptr::eq(offered, Arc::as_ptr(session.control().pool()));
-        (session, reused)
-    };
-    let (first, first_reused) = start();
-    assert!(!first_reused);
-    assert!(first.schemas("SELECT * FROM blocks VERSION AS OF $1", None).await.unwrap().is_none());
-    let (second, second_reused) = start();
-    assert!(second_reused);
-    assert!(second.schemas("SELECT * FROM blocks VERSION AS OF $1", None).await.unwrap().is_none());
 }
 
 #[tokio::test]

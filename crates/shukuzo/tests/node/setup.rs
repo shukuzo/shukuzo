@@ -3,8 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arrow_flight::FlightDescriptor;
+use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
+use arrow_flight::flight_service_server::FlightService as _;
+use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
 use frame_metadata::v14;
-use parity_scale_codec::Encode as _;
+use futures::TryStreamExt as _;
+use prost::Message as _;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::Store;
@@ -72,7 +77,7 @@ pub(crate) struct Generated {
 }
 
 pub(crate) fn value(first: u32, number: u32) -> Vec<u8> {
-    ((number - (first - 1)) * 10).encode()
+    parity_scale_codec::Encode::encode(&((number - (first - 1)) * 10))
 }
 
 /// Generated headers and chain input, each block a hard fork.
@@ -205,4 +210,134 @@ pub(crate) fn native<F: Fn(&Path, &[u8]) -> Arc<Store>>(
         assert!(store.boundary().unwrap().is_none());
     }
     (open(path, &generated.document), generated)
+}
+
+/// A real Flight SQL server backed by a forked `shukuzo` worker pool for node integration tests.
+pub(crate) struct SqlServer {
+    server: Option<shukuzo_sql::flight::Server>,
+    pool: Option<shukuzo_workers::pool::Pool<shukuzo_sql::flight::DeclarationKey>>,
+    supervisor: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SqlServer {
+    pub(crate) async fn start(
+        store: Arc<Store>,
+        query_memory: usize,
+        metrics: Option<shukuzo_sql::flight::Metrics>,
+    ) -> Self {
+        let cpus = core::num::NonZero::new(2).unwrap();
+        let limits = shukuzo_workers::pool::Limits {
+            query_memory: query_memory.max(1 << 30),
+            query_bytes: shukuzo_sql::flight::QUERY_BYTES,
+            stack_bytes: shukuzo_sql::flight::STACK_BYTES,
+            call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+            cpus,
+            pre_fork: 1,
+        };
+        let key = shukuzo_sql::flight::declaration_key(&store);
+        let (pool, supervisor) = shukuzo_workers::pool::channel(&limits, key).unwrap();
+        let supervisor = supervisor.with_binary(PathBuf::from(env!("CARGO_BIN_EXE_shukuzo")));
+        let gate = shukuzo_sql::boundary::ReadGate::new(cpus);
+        let handle = tokio::runtime::Handle::current();
+        let loader = shukuzo_sql::flight::DeclarationLoader::new(
+            Arc::clone(&store),
+            gate.clone(),
+            handle.clone(),
+        );
+        let (_, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
+        let supervisor = tokio::spawn(async move {
+            let mut stderr = std::io::stderr();
+            let _ = running.run(|key| loader.load(key), &mut stderr).await;
+        });
+        let server = shukuzo_sql::flight::Server::new(store, pool.clone(), gate, handle, metrics);
+        Self { server: Some(server), pool: Some(pool), supervisor: Some(supervisor) }
+    }
+
+    pub(crate) fn server(&self) -> shukuzo_sql::flight::Server {
+        self.server.as_ref().expect("SqlServer is running").clone()
+    }
+
+    pub(crate) fn finalized(&self, store: &Arc<Store>) {
+        self.pool
+            .as_ref()
+            .expect("SqlServer is running")
+            .finalized(shukuzo_sql::flight::declaration_key(store));
+    }
+
+    pub(crate) async fn open_stream(
+        &self,
+        at: Option<&sp_runtime::generic::BlockId<shukuzo_core::block::Block>>,
+        sql: &str,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<arrow_flight::FlightData, tonic::Status>>,
+        tonic::Status,
+    > {
+        let descriptor = FlightDescriptor::new_cmd(
+            CommandStatementQuery { query: sql.to_owned(), transaction_id: None }
+                .as_any()
+                .encode_to_vec(),
+        );
+        let mut request = tonic::Request::new(descriptor);
+        if let Some(at) = at {
+            let header = match at {
+                sp_runtime::generic::BlockId::Number(number) => format!("{number}"),
+                sp_runtime::generic::BlockId::Hash(hash) => format!("{hash:#x}"),
+            };
+            let _ = request.metadata_mut().insert("shukuzo-at", header.parse().unwrap());
+        }
+        let server = self.server();
+        let info = server.get_flight_info(request).await?.into_inner();
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        let stream = server.do_get(tonic::Request::new(ticket)).await?.into_inner();
+        Ok(stream)
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        at: Option<&sp_runtime::generic::BlockId<shukuzo_core::block::Block>>,
+        sql: &str,
+    ) -> Result<(arrow::datatypes::SchemaRef, Vec<arrow::array::RecordBatch>), tonic::Status> {
+        let stream = self.open_stream(at, sql).await?;
+        let mut decoder = FlightDataDecoder::new(
+            stream.map_err(|status| arrow_flight::error::FlightError::Tonic(Box::new(status))),
+        );
+        let mut schema = None;
+        let mut batches = Vec::new();
+        loop {
+            match decoder.try_next().await {
+                Ok(Some(item)) => match item.payload {
+                    DecodedPayload::Schema(found) => schema = Some(found),
+                    DecodedPayload::RecordBatch(batch) => batches.push(batch),
+                    DecodedPayload::None => {}
+                },
+                Ok(None) => break,
+                Err(error) => {
+                    let status = tonic::Status::from(error);
+                    if status.code() == tonic::Code::Ok {
+                        break;
+                    }
+                    return Err(status);
+                }
+            }
+        }
+        Ok((schema.expect("Flight stream yields a schema"), batches))
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        drop(self.server.take());
+        drop(self.pool.take());
+        if let Some(supervisor) = self.supervisor.take() {
+            let _ = supervisor.await;
+        }
+    }
+}
+
+impl Drop for SqlServer {
+    fn drop(&mut self) {
+        drop(self.server.take());
+        drop(self.pool.take());
+        if let Some(supervisor) = self.supervisor.take() {
+            supervisor.abort();
+        }
+    }
 }

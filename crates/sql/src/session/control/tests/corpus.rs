@@ -14,7 +14,8 @@ use datafusion::logical_expr::{
 use futures::{StreamExt as _, TryStreamExt as _};
 
 use crate::history::tests;
-use crate::session::{Head, control};
+use crate::session::control;
+use crate::session::tests::Head;
 
 /// A statement still running at this bound is cancelled and counted apart.
 const MAX_ANSWER_TIME: Duration = Duration::from_secs(10);
@@ -275,7 +276,6 @@ fn spawned_panics_unwind(runtime: &tokio::runtime::Runtime) {
 #[test]
 fn panics_end_their_statements_under_the_node_hook() {
     shukuzo_test_utils::process::alone(|| {
-        control::install_panic_handler("test");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -286,7 +286,7 @@ fn panics_end_their_statements_under_the_node_hook() {
         let recorded = Head::new(built.store);
         let (_directory, store) = tests::genesis_store(8);
         let mut head = Head::new(store);
-        let functions = head.template.scalar_functions().get_or_insert_default();
+        let functions = head.template_mut().scalar_functions().get_or_insert_default();
         functions.push(Arc::new(ScalarUDF::new_from_impl(PanicsTyping(Signature::any(
             1,
             Volatility::Volatile,

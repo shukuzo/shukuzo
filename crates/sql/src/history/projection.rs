@@ -1,17 +1,15 @@
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
-use datafusion::common::{Column, DataFusionError, Result};
+use datafusion::common::{Column, Result};
 use datafusion::datasource::{self, DefaultTableSource};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::logical_expr::{Expr, LogicalPlan, Projection, TableScan, TableScanBuilder};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use shukuzo_kernel::limits::Depth;
 
+use crate::error;
 use crate::history::HistoryTable;
-use crate::{error, session};
 
 /// Records the output paths the physical scan needs, preserving the declared types for filters.
 #[derive(Debug)]
@@ -69,23 +67,26 @@ impl OptimizerRule for ValuePaths {
 }
 
 /// The source column and field names `expression` reads, a column or a `get_field` chain over it.
-fn path(expression: &Expr, depth: Depth) -> Option<(&Column, Vec<&str>)> {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only a column or a field access names a value path"
-    )]
-    match expression {
-        Expr::Column(column) => Some((column, Vec::new())),
-        Expr::ScalarFunction(function) if function.func.inner().is::<GetFieldFunc>() => {
-            let (root, mut names) = path(function.args.first()?, depth.descend()?)?;
-            for name in function.args.get(1..)? {
-                let Expr::Literal(name, _) = name else { return None };
-                names.push(name.try_as_str()??);
-            }
-            Some((root, names))
+fn path(expression: &Expr) -> Option<(&Column, Vec<&str>)> {
+    let mut current = expression;
+    let mut groups: Vec<&[Expr]> = Vec::new();
+    // Bound: each iteration unwraps one outer `get_field` call toward the root column.
+    while let Expr::ScalarFunction(function) = current {
+        if !function.func.inner().is::<GetFieldFunc>() {
+            return None;
         }
-        _ => None,
+        groups.push(function.args.get(1..)?);
+        current = function.args.first()?;
     }
+    let Expr::Column(column) = current else { return None };
+    let mut names = Vec::new();
+    for group in groups.into_iter().rev() {
+        for name in group {
+            let Expr::Literal(name, _) = name else { return None };
+            names.push(name.try_as_str()??);
+        }
+    }
+    Some((column, names))
 }
 
 fn fields(mut data_type: &DataType, names: &[&str]) -> Option<Vec<usize>> {
@@ -118,7 +119,7 @@ fn selected<'expressions, Expressions: IntoIterator<Item = &'expressions Expr>>(
 impl ValuePaths {
     pub(crate) fn describe(expression: Expr) -> Result<Expr> {
         let written = expression.transform_down(|part| {
-            if let Some((root, names)) = path(&part, session::STATEMENT)
+            if let Some((root, names)) = path(&part)
                 && !names.is_empty()
             {
                 let mut name = root.name.clone();
@@ -157,7 +158,7 @@ impl ValuePaths {
                     whole = true;
                     return Ok(TreeNodeRecursion::Stop);
                 }
-                if let Some((root, names)) = path(expression, session::STATEMENT)
+                if let Some((root, names)) = path(expression)
                     && selected(root)
                     && let Some(path) = fields(data_type, &names)
                 {
@@ -208,43 +209,9 @@ fn narrow(
         return Ok(None);
     }
     let fields = Arc::new(arrow::datatypes::Schema::new(fields));
-    let memory = Arc::new(MemoryConsumer::new("history value paths").register(&raw.pool));
-    if let Some(paths) = &paths {
-        memory.try_grow(
-            paths.iter().map(|path| size_of::<Vec<usize>>() + size_of_val(path.as_slice())).sum(),
-        )?;
-    }
-    let Some(bytes) = schema_bytes(&fields)?.checked_mul(4) else { return Err(overflow()) };
-    memory.try_grow(bytes)?;
     let mut narrowed = raw.clone();
-    narrowed.selection = Some((memory, paths, fields));
+    narrowed.selection = Some((paths, fields));
     Ok(Some(narrowed))
-}
-
-fn overflow() -> DataFusionError {
-    DataFusionError::ResourcesExhausted(String::from("history projection allocation overflow"))
-}
-
-fn schema_bytes(schema: &SchemaRef) -> Result<usize> {
-    // History declarations use Schema::new; their top-level metadata is empty.
-    let bytes = size_of::<arrow::datatypes::Schema>().checked_add(schema.fields().size());
-    let Some(bytes) = bytes else { return Err(overflow()) };
-    Ok(bytes)
-}
-
-pub(crate) fn memory(
-    columns: Option<&[usize]>,
-    pool: &Arc<dyn MemoryPool>,
-) -> Result<Arc<MemoryReservation>> {
-    // Shared inputs keep their store owners; charge this scan's column list and Arc.
-    let count = match columns {
-        Some(columns) => columns.len(),
-        None => 0,
-    };
-    let bytes = size_of::<HistoryTable>() + 4 * size_of::<usize>() + count * 2 * size_of::<usize>();
-    let memory = MemoryConsumer::new("history projection metadata").register(pool);
-    memory.try_grow(bytes)?;
-    Ok(Arc::new(memory))
 }
 
 #[cfg(test)]

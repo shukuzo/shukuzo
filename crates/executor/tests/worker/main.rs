@@ -142,7 +142,7 @@ fn main() {
     if let Some(path) = shukuzo_test_utils::process::handed_directory() {
         let directory = shukuzo_wasm_form::Directory::new(path);
         let file = directory.open(&format!("{}-d{HEAP}", hex::encode(hash))).unwrap();
-        let worker = Worker::try_new(&hash, file).unwrap();
+        let worker = Worker::try_new(Some((&hash, file))).unwrap();
         assert_eq!(log::max_level(), log::LevelFilter::Off);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(shukuzo_test_utils::process::signal_stack_bytes().unwrap() >= 256 * 1024);
@@ -151,7 +151,7 @@ fn main() {
             "no embedded runtime version"
         );
         alone();
-        let (have, head) = worker.head();
+        let (have, head) = worker.head().unwrap();
         assert_eq!(have, &hash);
         let output = worker.call(head, &mut ext, "run", &input).unwrap();
         alone();
@@ -159,7 +159,7 @@ fn main() {
         let linked = worker.link(file).unwrap();
         alone();
         assert_eq!(worker.call(&linked, &mut ext, "next", &input).unwrap(), output);
-        assert!(core::ptr::eq(head, worker.head().1));
+        assert!(core::ptr::eq(head, worker.head().unwrap().1));
         alone();
         // Two uncompressed points at infinity and two nonzero scalars.
         let mut msm = vec![0; 272];

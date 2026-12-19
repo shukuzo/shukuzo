@@ -151,6 +151,8 @@ fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
         b'p' => linux::probe_free(),
         #[cfg(target_os = "linux")]
         b'r' => linux::recurse(4096),
+        #[cfg(target_os = "linux")]
+        b's' => linux::segfault(),
         b'h' => loop {
             std::thread::park();
         },

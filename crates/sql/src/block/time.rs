@@ -148,9 +148,7 @@ pub(crate) fn filter(filters: &[Expr]) -> Option<Filter> {
     let mut combined: Option<Span<i128>> = None;
     let mut written: Option<String> = None;
     for expr in filters {
-        if let Some((span, _)) =
-            crate::relation::span(expr, "timestamp", literal, crate::session::STATEMENT)
-        {
+        if let Some((span, _)) = crate::relation::span(expr, "timestamp", literal) {
             combined = Some(match combined {
                 Some(current) => current.intersect(span),
                 None => span,

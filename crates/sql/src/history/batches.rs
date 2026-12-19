@@ -85,7 +85,6 @@ impl Projection {
                 prefix: _,
                 exact: _,
                 provenance: _,
-                inputs: _,
             } => (entry, Some(*block)),
             Read::Missing { blocks: _ } | Read::Indexed { postings: _, blocks: _ } => {
                 unreachable!("body scans do not deliver owned rows")
@@ -98,7 +97,7 @@ impl Projection {
         decode::Decoding {
             scan: self.scan.as_ref(),
             active: &mut self.active,
-            paths: self.source.selection.as_ref().and_then(|(_, paths, _)| paths.as_deref()),
+            paths: self.source.selection.as_ref().and_then(|(paths, _)| paths.as_deref()),
             fields: &self.source.schema,
             decoded: self.output.split(0),
             batch_size: bound,
@@ -143,8 +142,7 @@ impl Projection {
         if self.postings.is_none()
             && let Read::Indexed { postings, blocks: _ } = &input.read
         {
-            self.postings =
-                Some(postings.prepare(blocks.clone(), self.reverse, self.context.memory_pool())?);
+            self.postings = Some(postings.prepare(blocks.clone(), self.reverse));
         }
         if let Some(runs) = input.calls()
             && let Some(passed) = runs.skip(block, &mut self.output)?
@@ -250,7 +248,6 @@ impl Projection {
                 prefix: _,
                 exact: _,
                 provenance: _,
-                inputs: _,
             }
             | Read::Missing { blocks: _ }
             | Read::Indexed { postings: _, blocks: _ } => {
@@ -267,7 +264,7 @@ impl Projection {
                 decode::Decoding {
                     scan,
                     active,
-                    paths: source.selection.as_ref().and_then(|(_, paths, _)| paths.as_deref()),
+                    paths: source.selection.as_ref().and_then(|(paths, _)| paths.as_deref()),
                     fields: &source.schema,
                     decoded: admit.split(0),
                     batch_size: bound,
@@ -309,7 +306,7 @@ impl Projection {
         let mut decoding = decode::Decoding {
             scan,
             active,
-            paths: source.selection.as_ref().and_then(|(_, paths, _)| paths.as_deref()),
+            paths: source.selection.as_ref().and_then(|(paths, _)| paths.as_deref()),
             fields: &source.schema,
             decoded: admit.split(0),
             batch_size: bound,

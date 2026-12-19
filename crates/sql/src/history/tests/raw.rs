@@ -9,7 +9,6 @@ use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode as _};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _};
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use frame_metadata::v14;
@@ -26,7 +25,8 @@ use sp_trie::{LayoutV1, Trie as _, TrieMut as _};
 
 use crate::history;
 use crate::history::tests::{self, Tree};
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 
 #[derive(Debug)]
 struct Count {
@@ -75,16 +75,6 @@ fn key(name: &str) -> Vec<u8> {
     frame_decode::storage::encode_storage_key_prefix("Storage", name).to_vec()
 }
 
-async fn released(pool: &Arc<GreedyMemoryPool>) {
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
-        while pool.reserved() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_index_batches_refuse_and_release_query_memory() {
     let runtime = tests::code(vec![v14::PalletMetadata {
@@ -128,57 +118,29 @@ async fn open_index_batches_refuse_and_release_query_memory() {
     let index = Entry::Index(scale_info::Path {
         segments: AccountId32::type_info().path.segments.into_iter().map(str::to_owned).collect(),
     });
-    let mut planning = tests::statement(&session);
-    let planning_pool = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let planning = tests::statement(&session);
     let value = ScalarValue::Binary(Some(vec![0; 32]));
-    for pool in [planning_pool.clone(), Arc::new(GreedyMemoryPool::new(1024))] {
-        planning.pool = pool.clone();
-        let _table = crate::index::table(&planning, index.clone(), &value, 4094..=4094).unwrap();
-        assert_eq!(pool.reserved(), 0);
-        planning.inputs.lock().clear();
-    }
-    planning.pool = planning_pool.clone();
     let plan =
         crate::index::table(&planning, index, &value, 4094..=4094).unwrap().logical_plan().clone();
-    let frame = |pool: Arc<GreedyMemoryPool>| {
+    let frame = || {
         DataFrame::new(
             datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
                 session.state().clone(),
             )
             .with_config(session.state().config().clone().with_batch_size(7))
-            .with_runtime_env(
-                datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-                    .with_memory_pool(pool)
-                    .build_arc()
-                    .unwrap(),
-            )
             .build(),
             plan.clone(),
         )
     };
-    let pool = Arc::new(GreedyMemoryPool::new(64 << 20));
-    let batches = frame(pool.clone()).collect().await.unwrap();
+    let batches = frame().collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 128);
     assert!(batches.iter().all(|batch| batch.num_rows() <= 7));
-    assert!(pool.reserved() > 0);
     drop(batches);
-    released(&pool).await;
-    let refused = Arc::new(GreedyMemoryPool::new(1024));
-    let error = frame(refused.clone()).collect().await.unwrap_err();
-    assert!(
-        shukuzo_core::error::report(&error).contains("memory"),
-        "{}",
-        shukuzo_core::error::report(&error)
-    );
-    released(&refused).await;
-    let mut stream = frame(pool.clone()).execute_stream().await.unwrap();
+    let mut stream = frame().execute_stream().await.unwrap();
     assert!((1..=7).contains(&stream.next().await.unwrap().unwrap().num_rows()));
     drop(stream);
-    released(&pool).await;
-    let batches = frame(pool.clone()).collect().await.unwrap();
+    let batches = frame().collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 128);
-    drop(batches);
-    released(&pool).await;
 }
 
 #[tokio::test]
@@ -234,9 +196,10 @@ async fn bounded_open_history_survives_append_and_closing() {
         .map(|(plan, _)| plan)
         .unwrap();
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
+    let head = store.authority_set().head().unwrap().clone();
     let captured = store
         .history(
-            &session.tables().head,
+            &head,
             &[shukuzo_store::import::Requested {
                 entries: BTreeSet::from([entry.clone()]),
                 blocks: 4094..=4094,
@@ -319,6 +282,7 @@ async fn bounded_open_history_survives_append_and_closing() {
     drop(session);
     drop(latest);
     drop(store);
+    crate::boundary::tests::drain();
     assert!(released.upgrade().is_none());
     let store = tests::reopen(directory.path(), &document);
     tests::runtimes::append(&store, &mut authority, &headers[3], &states[2], &states[3]);
@@ -442,7 +406,7 @@ async fn table_changes_below_the_kept_floor_refuses() {
         let error = result.unwrap_err();
         assert!(error.contains("no history is kept at block 4097"), "{error}");
     };
-    let session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store, 64 << 20).await;
     let below = run_after(&session, &changes(4097), || {}).await.unwrap();
     // reason: each block from 4097 rewrites key 100, and 4099 deletes the four others.
     assert_eq!(below.num_rows(), 8);
@@ -455,6 +419,7 @@ async fn table_changes_below_the_kept_floor_refuses() {
         .unwrap(),
         below,
     );
+    session = tests::session(&store, 64 << 20).await;
     refused(run_after(&session, &changes(4097), || {}).await);
     assert_eq!(run_after(&session, &changes(4098), || {}).await.unwrap(), kept);
     drop(session);
@@ -554,9 +519,10 @@ async fn native_reads_partition_and_order() {
         ("native_body", Entry::Extrinsics, false),
     ] {
         let blocks = if matches!(entry, Entry::Extrinsics) { 4094..=4095 } else { 4093..=4095 };
+        let head = store.authority_set().head().unwrap().clone();
         let captured = store
             .history(
-                &session.tables().head,
+                &head,
                 &[shukuzo_store::import::Requested {
                     entries: BTreeSet::from([entry.clone()]),
                     blocks: blocks.clone(),
@@ -643,7 +609,6 @@ async fn native_reads_partition_and_order() {
                     }],
                     schema: Arc::clone(&schema),
                     selection: None,
-                    pool: Arc::clone(&session.state().runtime_env().memory_pool),
                     ss58: None,
                     client: None,
                 })
@@ -748,11 +713,7 @@ async fn history_preserves_authenticated_absence() {
             &tests::statement(&session),
             Entry::Main(Entry::of(&key("Trees")).into_owned()),
             4094..=end,
-            tests::fields(
-                session.tables(),
-                Entry::Main(Entry::of(&key("Trees")).into_owned()),
-                4094..=end,
-            ),
+            tests::fields(&session, Entry::Main(Entry::of(&key("Trees")).into_owned()), 4094..=end),
         )
         .unwrap();
         let _ = context.register_table("trees", Arc::new(rows)).unwrap();
@@ -778,11 +739,7 @@ async fn history_preserves_authenticated_absence() {
         &Entry::Main(Entry::of(&key("Trees")).into_owned()),
         4094..=4095,
         4094,
-        tests::fields(
-            session.tables(),
-            Entry::Main(Entry::of(&key("Trees")).into_owned()),
-            4094..=4095,
-        ),
+        tests::fields(&session, Entry::Main(Entry::of(&key("Trees")).into_owned()), 4094..=4095),
     )
     .unwrap();
     let _ = context

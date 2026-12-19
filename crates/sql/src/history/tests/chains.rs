@@ -9,7 +9,8 @@ use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
 
 use crate::history::tests;
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 use crate::table;
 
 #[tokio::test]

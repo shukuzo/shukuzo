@@ -241,7 +241,7 @@ fn compile_arm(
 fn invalid_module(block: u32, failure: &DataFusionError) -> DecodeError {
     DecodeError::InvalidModule {
         block,
-        reason: format!("{}", crate::wording(failure)).into_boxed_str(),
+        reason: format!("{}", crate::error::wording(failure)).into_boxed_str(),
     }
 }
 

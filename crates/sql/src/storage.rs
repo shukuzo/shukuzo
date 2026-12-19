@@ -63,9 +63,7 @@ pub(crate) fn lookup(
     if included == 0 || (scope == KeyScope::Exact && included != hashers.len()) {
         return Ok(Lookup::Scan);
     }
-    let allocation = datafusion::execution::memory_pool::MemoryConsumer::new("storage key literal")
-        .register(&statement.pool);
-    let mut charge = crate::table::charge(Arc::new(allocation))?;
+    let mut charge = Charge::default();
     let ss58 = crate::tables::format(&statement.client);
     let mut key = Vec::new();
     for (root, &hasher) in hashers.iter().take(included).enumerate() {
@@ -255,8 +253,8 @@ pub(crate) fn align(
     chain: &[Arc<Declaration>],
     projection: &Projection,
 ) -> Result<Arc<Aligned>> {
-    let mut aligned = alignment::columns(Some(statement), name, from_range, chain, projection)?;
-    let mut charge = statement.declaration_charge()?;
+    let mut aligned = alignment::columns(name, from_range, chain, projection)?;
+    let mut charge = Charge::default();
     let gap = Rows::missing(&statement.client, blocks, &mut charge)?;
     if let Some(span) = gap {
         aligned.unread(name, span);
@@ -266,25 +264,23 @@ pub(crate) fn align(
 
 /// The columns of a read of `name` at `block`, folding backwards through `block`.
 pub(crate) fn point_shape(
-    statement: Option<&Statement>,
     name: &TableReference,
     chain: &[Arc<Declaration>],
     block: u32,
 ) -> Result<Arc<Aligned>> {
     let span = block..=block;
-    let columns = alignment::columns(statement, name, &span, chain, &Projection::default())?;
+    let columns = alignment::columns(name, &span, chain, &Projection::default())?;
     Ok(Arc::new(columns))
 }
 
 /// The columns of `name` through `last`, folding backwards from `last`.
 pub(crate) fn chain_shape(
-    statement: Option<&Statement>,
     name: &TableReference,
     last: u32,
     chain: &[Arc<Declaration>],
 ) -> Result<Arc<Aligned>> {
     let blocks = 0..=last;
-    let aligned = alignment::columns(statement, name, &blocks, chain, &Projection::default())?;
+    let aligned = alignment::columns(name, &blocks, chain, &Projection::default())?;
     Ok(Arc::new(aligned))
 }
 

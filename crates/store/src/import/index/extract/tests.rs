@@ -391,7 +391,7 @@ impl Paired {
             &mut Ordinals::default(),
             &mut tests::admission(),
             |at, row| {
-                rows.get_mut(at).unwrap().push(posting(10, row?));
+                rows[at].push(posting(10, row?));
                 Ok(true)
             },
         );

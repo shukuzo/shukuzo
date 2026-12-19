@@ -16,7 +16,8 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::well_known_keys;
 
 use crate::history::tests;
-use crate::session::{Head, Session};
+use crate::session::Session;
+use crate::session::tests::Head;
 
 fn status(batch: &RecordBatch) -> Value {
     serde_json::from_str(batch.schema().metadata().get("shukuzo.status").unwrap()).unwrap()
@@ -199,7 +200,7 @@ async fn result_status_pinned() {
             assert_eq!(input["from_block"], 0, "{sql}");
             assert_eq!(
                 input["to_block"],
-                u64::from(session.tables().head.header().number) + 1,
+                u64::from(session.client().open().head.number) + 1,
                 "{sql}"
             );
         }

@@ -97,8 +97,7 @@ impl Recipe {
                 let removed = typed.removed.is_some();
                 let client = decoding.client.expect("a storage read pins a publication");
                 let at = if removed { storage.first } else { block };
-                let mut scratch = charge.split(0);
-                let span = crate::storage::selection(client, &storage.name, at, &mut scratch)?;
+                let span = crate::storage::selection(client, &storage.name, at)?;
                 let blocks = if removed { 0..=u32::MAX } else { span };
                 let predicate = decoding.scan.and_then(|scan| scan.predicate.as_ref());
                 let entry = storage.wire();
@@ -110,6 +109,7 @@ impl Recipe {
                 {
                     trees.push(&entry.root.value);
                 }
+                let mut scratch = charge.split(0);
                 let (_, loaded) = crate::storage::load_outers(
                     client,
                     code::state(at).0,

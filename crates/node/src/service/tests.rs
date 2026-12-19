@@ -893,7 +893,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
     }
 }
 
-/// The development runtime traps on Core_execute_block. A second trie build would
+/// The development runtime traps on `Core_execute_block`. A second trie build would
 /// still succeed, so count root updates across proposal and sealed import together.
 #[tokio::test]
 async fn only_the_matching_signed_proposal_consumes_its_prepared_update() {

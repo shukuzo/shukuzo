@@ -3132,18 +3132,15 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                             .finalize_block(blocks[3].hash(), None, true)
                             .unwrap();
                     }
-                    let session = shukuzo_sql::session::Session::try_new(
-                        &shukuzo_sql::session::Head::new(Arc::clone(&node.store)),
-                        node.store.finalized(None).unwrap().unwrap(),
-                        64 << 20,
-                    )
-                    .unwrap();
-                    let batches = tokio::task::spawn_blocking(move || {
-                        session.execute(
+                    let sql = crate::setup::SqlServer::start(Arc::clone(&node.store), 1 << 30, None).await;
+                    let (_, batches) = sql
+                        .execute(
+                            None,
                             "SELECT code_hash FROM runtimes WHERE 3 BETWEEN first_block AND last_block",
-                            Vec::new(),
-                        ).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
-                    }).await.unwrap();
+                        )
+                        .await
+                        .unwrap();
+                    drop(sql);
                     let sql_hashes = batches
                         .iter()
                         .flat_map(|batch| {

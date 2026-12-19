@@ -146,16 +146,12 @@ impl Scan {
     ) -> SendableRecordBatchStream {
         let scan = self.clone();
         let batch_size = context.session_config().batch_size();
-        table::stream("runtimes", Arc::clone(&self.schema), context, move |output| {
-            let mut charge = table::charge(Arc::new(output.new_empty()))?;
+        table::stream(Arc::clone(&self.schema), context, move || {
+            let mut charge = Charge::default();
             let mut runs = scan
                 .client
                 .executed_codes(0..=*scan.blocks.end(), scan.blocks.clone())
                 .map_err(error::remote("runtimes"))?;
-            charge
-                .grow(runs.capacity() * size_of::<Execution>())
-                .map_err(shukuzo_store::StoreError::from)
-                .map_err(error::external("runtimes"))?;
             runs.retain(|run| {
                 scan.first.contains(run.blocks.start()) && scan.last.contains(run.blocks.end())
             });

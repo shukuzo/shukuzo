@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
-use shukuzo_sql::session::Head;
 
-use crate::{query, slice};
+use crate::query::{self, Head};
+use crate::slice;
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;

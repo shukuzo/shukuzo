@@ -133,7 +133,7 @@ async fn a_window_checks_the_write_range_before_looking_up_a_key() {
         "SELECT timestamp FROM Measure.Map VERSION AS OF 4095 WHERE key_0 = 1",
     ] {
         let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
-        let text = crate::wording(&error).to_string();
+        let text = crate::error::wording(&error).to_string();
         assert!(
             text.contains("runtime from block 4093")
                 && text.contains("4092..=4092")
@@ -172,7 +172,7 @@ async fn a_window_checks_the_write_range_before_looking_up_a_key() {
 #[tokio::test]
 async fn a_point_schema_never_captures_history() {
     let (_directory, store) = stored(2);
-    let mut head = crate::session::Head::new(store);
+    let mut head = crate::session::tests::Head::new(store);
     let hook = Arc::new(crate::tables::tests::BeforeHistory(parking_lot::Mutex::new(Some(
         Box::new(|| panic!("schema discovery captured history")),
     ))));
@@ -484,6 +484,7 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
             }
             drop(session);
             drop(store);
+            crate::boundary::tests::drain();
             store = Store::open_existing(
                 directory.path(),
                 shukuzo_store::chain::Request::from(Arc::clone(&chain)),

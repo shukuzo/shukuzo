@@ -5,6 +5,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
+use arrow_flight::FlightData;
 use parity_scale_codec::{Decode, Encode, Output};
 use rustix::net::{
     self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
@@ -12,14 +13,28 @@ use rustix::net::{
 };
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::scale;
+use tonic::Code;
 
 use crate::boundary::{self, Failure};
+use crate::flight;
 
 const SPACE: usize = rustix::cmsg_space!(ScmRights(1));
 
 const PREFIX: usize = size_of::<u32>();
 const LAST: u32 = 1 << 31;
 const ERROR: u32 = 1 << 30;
+
+/// Bit 31 set on a worker-to-node prefix marks an answer frame rather than a store request.
+const ANSWER: u32 = 1 << 31;
+const TAG_FLIGHT_DATA: u32 = 1;
+const TAG_END: u32 = 2;
+
+/// One frame received from a worker on its statement socket.
+pub(crate) enum Incoming<R> {
+    Request(R),
+    FlightData { data: Box<FlightData>, charge: Charge },
+    End(boundary::Terminal),
+}
 
 fn length(socket: &mut &UnixStream) -> Result<Option<u32>, Failure> {
     let mut prefix = [0; PREFIX];
@@ -37,11 +52,17 @@ fn length(socket: &mut &UnixStream) -> Result<Option<u32>, Failure> {
     Ok(Some(u32::from_le_bytes(prefix)))
 }
 
-pub(crate) fn request<T: Decode>(
-    mut socket: &UnixStream,
+fn read_u32(socket: &mut &UnixStream) -> Result<u32, Failure> {
+    let mut bytes = [0; PREFIX];
+    socket.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_request<T: Decode>(
+    socket: &mut &UnixStream,
+    size: u32,
     charge: &mut Charge,
-) -> Result<Option<T>, Failure> {
-    let Some(size) = length(&mut socket)? else { return Ok(None) };
+) -> Result<T, Failure> {
     let len = usize::try_from(size).expect("the length fits usize");
     if len > boundary::MAX_REQUEST_BYTES - PREFIX {
         return Err(Failure::Oversized);
@@ -56,7 +77,66 @@ pub(crate) fn request<T: Decode>(
         |amount| charge.grow(amount).map_err(Failure::from),
         |_error| Failure::Malformed,
     )
-    .map(Some)
+}
+
+pub(crate) fn request<T: Decode>(
+    mut socket: &UnixStream,
+    charge: &mut Charge,
+) -> Result<Option<T>, Failure> {
+    let Some(size) = length(&mut socket)? else { return Ok(None) };
+    read_request(&mut socket, size, charge).map(Some)
+}
+
+fn read_flight_data(
+    socket: &mut &UnixStream,
+    budget: &Arc<Budget>,
+) -> Result<(Box<FlightData>, Charge), Failure> {
+    let header_len = usize::try_from(read_u32(socket)?).expect("a u32 length fits in usize");
+    let body_len = usize::try_from(read_u32(socket)?).expect("a u32 length fits in usize");
+    let meta_len = usize::try_from(read_u32(socket)?).expect("a u32 length fits in usize");
+    let total = header_len.saturating_add(body_len).saturating_add(meta_len);
+    if total > flight::MAX_RESULT_BYTES {
+        return Err(Failure::Status {
+            code: i32::from(Code::ResourceExhausted),
+            message: format!("Flight result message exceeds {} bytes.", flight::MAX_RESULT_BYTES),
+        });
+    }
+    let msg_charge = budget.charge(total)?;
+    let mut header = vec![0; header_len];
+    socket.read_exact(&mut header)?;
+    let mut body = vec![0; body_len];
+    socket.read_exact(&mut body)?;
+    let mut metadata = vec![0; meta_len];
+    socket.read_exact(&mut metadata)?;
+    let data = Box::new(FlightData {
+        flight_descriptor: None,
+        data_header: prost::bytes::Bytes::from(header),
+        app_metadata: prost::bytes::Bytes::from(metadata),
+        data_body: prost::bytes::Bytes::from(body),
+    });
+    Ok((data, msg_charge))
+}
+
+pub(crate) fn next_incoming<R: Decode>(
+    mut socket: &UnixStream,
+    budget: &Arc<Budget>,
+    charge: &mut Charge,
+) -> Result<Option<Incoming<R>>, Failure> {
+    let Some(prefix) = length(&mut socket)? else { return Ok(None) };
+    if prefix & ANSWER == 0 {
+        return read_request(&mut socket, prefix, charge).map(Incoming::Request).map(Some);
+    }
+    let tag = prefix & !ANSWER;
+    if tag == TAG_FLIGHT_DATA {
+        let (data, msg_charge) = read_flight_data(&mut socket, budget)?;
+        return Ok(Some(Incoming::FlightData { data, charge: msg_charge }));
+    }
+    if tag == TAG_END {
+        let size = read_u32(&mut socket)?;
+        let terminal = read_request(&mut socket, size, charge)?;
+        return Ok(Some(Incoming::End(terminal)));
+    }
+    Err(Failure::Malformed)
 }
 
 /// The worker owns the accumulation of a reply, including values spanning many frames.
@@ -71,15 +151,7 @@ impl Wire {
         Self { socket, bytes: Vec::new() }
     }
 
-    pub(crate) fn open(
-        &mut self,
-        request: boundary::StateOpen,
-    ) -> Result<boundary::Opened, Failure> {
-        let have = request.have;
-        let mut opened: boundary::Opened = self.call(&boundary::Request::StateOpen(request))?;
-        if have == Some(opened.hash) {
-            return Ok(opened);
-        }
+    pub(crate) fn receive_fd(&self) -> Result<std::fs::File, Failure> {
         #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
         let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
         let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -99,10 +171,23 @@ impl Wire {
         let Some(RecvAncillaryMessage::ScmRights(mut rights)) = control.drain().next() else {
             return Err(Failure::Malformed);
         };
-        opened.form = Some(std::fs::File::from(rights.next().ok_or(Failure::Malformed)?));
+        let file = std::fs::File::from(rights.next().ok_or(Failure::Malformed)?);
         if rights.next().is_some() {
             return Err(Failure::Malformed);
         }
+        Ok(file)
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        request: boundary::StateOpen,
+    ) -> Result<boundary::Opened, Failure> {
+        let have = request.have;
+        let mut opened: boundary::Opened = self.call(&boundary::Request::StateOpen(request))?;
+        if have == Some(opened.hash) {
+            return Ok(opened);
+        }
+        opened.form = Some(self.receive_fd()?);
         Ok(opened)
     }
 
@@ -155,6 +240,44 @@ impl Wire {
         crate::probe::count(crate::probe::Site::Request { socket: &self.socket }, 1);
         self.answer()
     }
+
+    pub(crate) fn send_flight_data(&mut self, data: &FlightData) -> Result<(), Failure> {
+        let header_len =
+            u32::try_from(data.data_header.len()).map_err(|_overflow| Failure::Oversized)?;
+        let body_len =
+            u32::try_from(data.data_body.len()).map_err(|_overflow| Failure::Oversized)?;
+        let meta_len =
+            u32::try_from(data.app_metadata.len()).map_err(|_overflow| Failure::Oversized)?;
+        let mut header = [0_u8; 4 * PREFIX];
+        let [prefix, header_word, body_word, meta_word] = header.as_chunks_mut::<PREFIX>().0 else {
+            unreachable!("4 * PREFIX splits into 4 u32 words")
+        };
+        *prefix = (ANSWER | TAG_FLIGHT_DATA).to_le_bytes();
+        *header_word = header_len.to_le_bytes();
+        *body_word = body_len.to_le_bytes();
+        *meta_word = meta_len.to_le_bytes();
+        self.socket.write_all(&header)?;
+        self.socket.write_all(&data.data_header)?;
+        self.socket.write_all(&data.data_body)?;
+        self.socket.write_all(&data.app_metadata)?;
+        Ok(())
+    }
+
+    pub(crate) fn send_terminal(&mut self, terminal: &boundary::Terminal) -> Result<(), Failure> {
+        self.bytes.clear();
+        self.bytes.resize(2 * PREFIX, 0);
+        terminal.encode_to(&mut self.bytes);
+        let size =
+            u32::try_from(self.bytes.len() - 2 * PREFIX).map_err(|_overflow| Failure::Oversized)?;
+        let prefix = self.bytes.first_chunk_mut::<8>().expect("terminal starts with two u32 words");
+        let [tag, length] = prefix.as_chunks_mut::<PREFIX>().0 else {
+            unreachable!("8 bytes split into two u32 words")
+        };
+        *tag = (ANSWER | TAG_END).to_le_bytes();
+        *length = size.to_le_bytes();
+        self.socket.write_all(&self.bytes)?;
+        Ok(())
+    }
 }
 
 /// SCALE's Output is infallible. Keep the first write error through the end of the value.
@@ -194,6 +317,19 @@ impl<S> Frames<S> {
         })
     }
 
+    pub(crate) fn send_fd(&self, file: &std::fs::File) -> Result<(), Failure> {
+        #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
+        let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
+        let rights = [file.as_fd()];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&rights)), "space for one form");
+        let socket = (self.stream)(&self.socket);
+        if net::sendmsg(socket, &[io::IoSlice::new(&[0])], &mut control, SendFlags::empty())? != 1 {
+            return Err(Failure::Closed);
+        }
+        Ok(())
+    }
+
     pub(crate) fn open(
         &mut self,
         result: &Result<boundary::Opened, Failure>,
@@ -202,20 +338,7 @@ impl<S> Frames<S> {
         if let Ok(opened) = result
             && let Some(file) = &opened.form
         {
-            #[expect(
-                clippy::disallowed_types,
-                reason = "rustix takes uninitialized ancillary storage"
-            )]
-            let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
-            let rights = [file.as_fd()];
-            let mut control = SendAncillaryBuffer::new(&mut space);
-            assert!(control.push(SendAncillaryMessage::ScmRights(&rights)), "space for one form");
-            let socket = (self.stream)(&self.socket);
-            if net::sendmsg(socket, &[io::IoSlice::new(&[0])], &mut control, SendFlags::empty())?
-                != 1
-            {
-                return Err(Failure::Closed);
-            }
+            self.send_fd(file)?;
         }
         Ok(())
     }

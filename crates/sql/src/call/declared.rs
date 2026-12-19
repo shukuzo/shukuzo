@@ -94,7 +94,6 @@ pub(crate) struct Methods {
     name: (Function, Arc<str>),
     unread: Option<(u32, Arc<DataFusionError>)>,
     incompatible: Option<(u32, Arc<DataFusionError>)>,
-    allocation: Charge,
 }
 
 fn method_kind(function: Function) -> Kind {
@@ -106,13 +105,9 @@ fn method_kind(function: Function) -> Kind {
 }
 
 impl Methods {
-    pub(crate) fn read(
-        client: Arc<Client>,
-        request: &Descriptor,
-        mut allocation: Charge,
-    ) -> Result<Self> {
+    pub(crate) fn read(client: Arc<Client>, request: &Descriptor) -> Result<Self> {
         let kind = method_kind(request.function);
-        let mut workspace = allocation.split(0);
+        let mut workspace = Charge::default();
         let head = client.open().head.number;
         let raw = storage::Rows::declarations(
             &client,
@@ -120,7 +115,7 @@ impl Methods {
             request.entry.schema().expect("a method has an owner"),
             request.entry.table(),
             head,
-            &mut allocation,
+            &mut workspace,
         )?;
         let mut signatures = Vec::new();
         let mut unread = None;
@@ -129,14 +124,13 @@ impl Methods {
                 if matches!(held, Held::Typed { declared: None, retained: _ }) {
                     continue;
                 }
-                let error = absent(&client, request, *blocks.end(), held, &mut workspace)?;
+                let error = absent(&client, request, *blocks.end(), held)?;
                 if signatures.is_empty() {
                     return Err(error);
                 }
                 unread = Some((*blocks.end(), Arc::new(error)));
                 break;
             };
-            allocation.reserve(&mut signatures, 1).map_err(memory_error)?;
             signatures.push(Signature::new(blocks, Arc::clone(definition)));
         }
         signatures.reverse();
@@ -172,15 +166,7 @@ impl Methods {
             .and_then(Shape::column)
             .map_err(declaration_error)?;
         let name = (request.function, Arc::clone(&request.name));
-        Ok(Self { client, signatures, inputs, domain, name, unread, incompatible, allocation })
-    }
-
-    pub(crate) fn charge(&self) -> Result<Charge> {
-        self.allocation
-            .budget()
-            .expect("method signatures have a statement budget")
-            .charge(0)
-            .map_err(memory_error)
+        Ok(Self { client, signatures, inputs, domain, name, unread, incompatible })
     }
 
     pub(crate) fn programs(
@@ -298,7 +284,6 @@ fn absent(
     request: &Descriptor,
     block: u32,
     held: &Held,
-    charge: &mut Charge,
 ) -> Result<DataFusionError> {
     match held {
         Held::Unread(_) | Held::Untyped(Some(_)) => error::declared::failed_post_state(
@@ -307,7 +292,6 @@ fn absent(
             request,
             request.function.kind(),
             held.reason(),
-            charge,
         ),
         Held::Untyped(None) => {
             Ok(DataFusionError::Plan(format!("{request} has no runtime metadata at block {block}")))

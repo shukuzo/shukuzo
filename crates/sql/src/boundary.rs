@@ -8,6 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use datafusion::common::DataFusionError;
+use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::{Compact, Decode, Encode, EncodeLike, Output};
 use parking_lot::Mutex;
 use shukuzo_core::block::{Block, Header};
@@ -16,15 +17,15 @@ use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::code::declared::{self, Kind};
+use shukuzo_store::file::{self, Row};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::runtime::RecordedVersion;
-use shukuzo_store::{BlockTrie, Clock, ReadView, StoreError, file};
+use shukuzo_store::{BlockTrie, Clock, ReadView, Store, StoreError};
 use sp_core::H256;
 use sp_runtime::generic::BlockId;
 use tonic::{Code, Status};
 
-use crate::flight;
 pub use crate::tables::HeadCode;
 
 mod remote;
@@ -40,7 +41,7 @@ mod wire;
 
 use scan::{Batch, Postings, Progress, Scan, Version};
 use sink::{Sink, Stream, Streamed};
-use wire::{Frames, Wire};
+use wire::{Frames, Incoming, Wire};
 
 /// One frame, including the length and continuation flags.
 pub const FRAME_BYTES: usize = import::PASS_BYTES;
@@ -48,8 +49,8 @@ pub const FRAME_BYTES: usize = import::PASS_BYTES;
 pub const MAX_REQUEST_BYTES: usize = 4 << 20;
 /// One call's node and kernel allowance, independent of every other call.
 pub const CALL_BYTES: usize = 32 << 20;
-/// Socket buffers, page tables and the forwarded Flight message remain outside the reader.
-const TRANSPORT_BYTES: usize = (2 << 20) + flight::MAX_MESSAGE_BYTES + FRAME_BYTES;
+/// Socket buffers and page tables remain outside the reader; result messages charge `CALL_BYTES`.
+const TRANSPORT_BYTES: usize = (2 << 20) + FRAME_BYTES;
 
 type Blocks = RangeInclusive<u32>;
 type Reads = Vec<import::cursor::FileReads>;
@@ -67,7 +68,7 @@ type Page = Batch<(Vec<u8>, Vec<u8>)>;
     reason = "the SCALE derive casts variant indices to bytes and converts their tags"
 )]
 mod tags;
-pub use tags::Failure;
+pub use tags::{Failure, QueryPayload, Task, Terminal};
 
 /// A reader's handle, local to one statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
@@ -106,7 +107,7 @@ impl From<MemoryError> for Failure {
 
 impl From<DataFusionError> for Failure {
     fn from(error: DataFusionError) -> Self {
-        let status = Status::from(crate::wording(&error));
+        let status = Status::from(crate::error::wording(&error));
         Self::Status { code: i32::from(status.code()), message: String::from(status.message()) }
     }
 }
@@ -208,15 +209,62 @@ pub struct Open {
     pub token_decimals: Option<u8>,
 }
 
-/// Joins an in-process loopback server thread after `Client::wire` closes its socket.
-#[clippy::has_significant_drop]
-#[derive(Debug)]
-struct Loopback(Option<std::thread::JoinHandle<()>>);
+/// Bytes in one Blake2-256 runtime code hash.
+const HASH_BYTES: usize = 32;
 
-impl Drop for Loopback {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            let (Ok(()) | Err(_)) = handle.join();
+/// Initialization message sent to a zygote on its declaration socket.
+#[derive(Debug, Decode, Encode)]
+pub(crate) struct Init {
+    pub ss58_format: Option<u16>,
+    pub open: Option<Open>,
+    pub head_form_hash: Option<[u8; HASH_BYTES]>,
+}
+
+#[derive(Encode)]
+struct InitRef<'open> {
+    ss58_format: Option<u16>,
+    open: Option<&'open Open>,
+    head_form_hash: Option<[u8; HASH_BYTES]>,
+}
+
+/// Decoded zygote declaration initialization received from the node.
+pub(crate) struct DeclarationInit {
+    pub ss58_format: Option<u16>,
+    pub client: Option<Client>,
+    pub head_form: Option<([u8; HASH_BYTES], std::fs::File)>,
+}
+
+/// Opening work assignment sent to a forked worker on its call socket.
+#[derive(Debug, Decode, Encode)]
+pub(crate) struct Work {
+    pub open: Open,
+    pub task: Task,
+}
+
+#[derive(Encode)]
+struct WorkRef<'open> {
+    open: &'open Open,
+    task: &'open Task,
+}
+
+/// One Flight message or final answer delivered from a worker back to the node.
+pub enum Delivered {
+    /// One encoded Arrow IPC message, holding its charge in `CALL_BYTES` until sent.
+    FlightData {
+        /// Encoded Arrow Flight payload.
+        data: Box<arrow_flight::FlightData>,
+        /// Call-memory charge released once the message is written to the client.
+        charge: Charge,
+    },
+    /// Terminal message ending the call cleanly or with a worker-side refusal.
+    End(Terminal),
+}
+
+impl core::fmt::Debug for Delivered {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::FlightData { data: _, charge: _ } => f.write_str("Delivered::FlightData(..)"),
+            Self::End(terminal) => f.debug_tuple("Delivered::End").field(terminal).finish(),
         }
     }
 }
@@ -226,71 +274,110 @@ impl Drop for Loopback {
 pub struct Client {
     open: Open,
     wire: Mutex<Wire>,
-    loopback: Option<Loopback>,
 }
 
 impl Client {
     /// Reads the opening message. An empty publication has no head.
     pub fn connect(socket: UnixStream) -> Result<Option<Self>, Failure> {
         let mut wire = Wire::new(socket);
-        Ok(wire.answer::<Option<Open>>()?.map(|open| Self {
-            open,
-            wire: Mutex::new(wire),
-            loopback: None,
-        }))
+        Ok(wire.answer::<Option<Open>>()?.map(|open| Self { open, wire: Mutex::new(wire) }))
+    }
+
+    /// Reads the zygote declaration initialization, plus any pre-compiled head form fd.
+    pub(crate) fn connect_declaration(socket: UnixStream) -> Result<DeclarationInit, Failure> {
+        let mut wire = Wire::new(socket);
+        let init: Init = wire.answer()?;
+        let head_form = match init.head_form_hash {
+            Some(hash) => Some((hash, wire.receive_fd()?)),
+            None => None,
+        };
+        let client = init.open.map(|open| Self { open, wire: Mutex::new(wire) });
+        Ok(DeclarationInit { ss58_format: init.ss58_format, client, head_form })
+    }
+
+    /// Reads the statement assignment for one forked worker call.
+    pub(crate) fn connect_work(socket: UnixStream) -> Result<(Self, Task), Failure> {
+        let mut wire = Wire::new(socket);
+        let work: Work = wire.answer()?;
+        Ok((Self { open: work.open, wire: Mutex::new(wire) }, work.task))
     }
 
     /// The immutable facts received at the start of the call.
     pub const fn open(&self) -> &Open {
         &self.open
     }
+
+    /// Sends one encoded `FlightData` message to the node.
+    pub(crate) fn send_flight_data(&self, data: &arrow_flight::FlightData) -> Result<(), Failure> {
+        self.wire.lock().send_flight_data(data)
+    }
+
+    /// Sends the final answer frame of a statement call to the node.
+    pub(crate) fn send_terminal(&self, terminal: &Terminal) -> Result<(), Failure> {
+        self.wire.lock().send_terminal(terminal)
+    }
 }
 
-/// Connects an in-process statement client to a loopback boundary server for the requested head.
-pub(crate) fn loopback(
-    view: ReadView,
-    requested: Option<&BlockId<Block>>,
-    reads: ReadGate,
-) -> Result<Arc<Client>, DataFusionError> {
-    let (client, server) = UnixStream::pair().map_err(|error| Failure::from(error).into_error())?;
-    let server = Arc::new(server);
-    let peer = Arc::clone(&server);
-    let store = Arc::downgrade(view.store());
-    let forms: Arc<Forms> = Arc::new(move |code, charge| {
-        import::check(charge)?;
-        let store = store.upgrade().expect("the publication holds the store");
-        let pending =
-            store.worker_form(&code.hash()).map_err(crate::error::external("runtime form"))?;
-        pending
-            .wait(Some(&peer))
-            .map(std::fs::File::from)
-            .map_err(|error| Failure::from(crate::error::external("runtime form")(error)))
-    });
-    let Some(publication) =
-        Publication::capture(view, requested, forms, reads).map_err(Failure::into_error)?
-    else {
-        return Err(Failure::MissingHead.into_error());
+macro_rules! collect_pallets {
+    ($native:ident) => {
+        $native
+            .pallets
+            .iter()
+            .map(|pallet| {
+                let entries = match pallet.storage.as_ref() {
+                    Some(storage) => {
+                        storage.entries.iter().map(|entry| entry.name.clone()).collect()
+                    }
+                    None => Vec::new(),
+                };
+                (pallet.name.clone(), entries)
+            })
+            .collect()
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the loopback client owns and joins its server thread when its socket drops"
-    )]
-    let handle = std::thread::Builder::new()
-        .name(String::from("sql-boundary-loopback"))
-        .spawn(move || {
-            let (Ok(()) | Err(_)) = serve(server, |socket| socket, Some(publication));
-        })
-        .map_err(|error| Failure::from(error).into_error())?;
-    let Some(mut connected) = Client::connect(client).map_err(Failure::into_error)? else {
-        return Err(Failure::MissingHead.into_error());
+}
+
+fn declared_pallets(
+    metadata: &RuntimeMetadata,
+) -> Result<Vec<(String, Vec<String>)>, DataFusionError> {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only V14 to V16 carry portable metadata")]
+    match metadata {
+        RuntimeMetadata::V14(native) => Ok(collect_pallets!(native)),
+        RuntimeMetadata::V15(native) => Ok(collect_pallets!(native)),
+        RuntimeMetadata::V16(native) => Ok(collect_pallets!(native)),
+        _ => Err(DataFusionError::Plan(String::from("typed relations require portable metadata"))),
+    }
+}
+
+fn execution_code(view: &ReadView, head: &Finalized) -> Result<Option<HeadCode>, DataFusionError> {
+    let history = view.first_history_point().map_err(crate::error::external("tables"))?
+        ..=head.header().number;
+    let selection = if history.is_empty() {
+        None
+    } else {
+        let (parent, call_state) = shukuzo_store::code::state(head.header().number);
+        let captured = view
+            .code_history(head, parent..=parent, call_state, None)
+            .map_err(crate::error::external("tables"))?;
+        let source = captured.sources().next().and_then(|(_, source)| source);
+        match source {
+            Some(source) => source.prepare(call_state).map_err(crate::error::external("tables"))?,
+            None => None,
+        }
     };
-    connected.loopback = Some(Loopback(Some(handle)));
-    Ok(Arc::new(connected))
+    match selection {
+        Some(selection) => {
+            let hash = selection.code().hash();
+            let metadata = selection.code().metadata().map_err(crate::error::external("tables"))?;
+            let pallets = declared_pallets(&metadata.original().1)?;
+            Ok(Some(HeadCode { hash, pallets }))
+        }
+        None => Ok(None),
+    }
 }
 
 enum Capture {
     History(Box<import::History>),
-    Rows(Box<import::Rows<file::Row>>),
+    Rows(Box<import::Rows<Row>>),
     Definitions(Box<declared::Definitions>),
     Scan(Box<Scan>),
     Postings(Box<Postings>),
@@ -336,12 +423,14 @@ impl Publication {
     ) -> Result<Option<Self>, Failure> {
         let Some(at) = view.finalized(requested)? else { return Ok(None) };
         let chain = view.store().chain();
-        let tables = crate::tables::Tables::new(&view, at.clone());
-        let code = match tables.code_error {
-            Some(error) => Err(Failure::from(DataFusionError::from(&error))),
-            None => Ok(tables.code),
-        };
         let head = at.header();
+        let code = match execution_code(&view, &at) {
+            Ok(code) => Ok(code),
+            Err(failure) => {
+                let block = head.number;
+                Err(Failure::from(failure.context(format!("runtime metadata at block {block}"))))
+            }
+        };
         let open = Open {
             head: head.clone(),
             code,
@@ -364,6 +453,170 @@ impl Publication {
         };
         Ok(Some(Self { view, head: at, open: Arc::new(open), forms, reads }))
     }
+
+    /// Hash of the pinned finalized head block.
+    pub fn head_hash(&self) -> H256 {
+        self.head.hash()
+    }
+}
+
+/// Builds the node-side compiled-form provider bound to `store` and cancellation peer `socket`.
+pub fn forms_for<S: Send + Sync + 'static>(
+    store: &Arc<Store>,
+    socket: &Arc<S>,
+    stream: fn(&S) -> &UnixStream,
+) -> Arc<Forms> {
+    let weak = Arc::downgrade(store);
+    let peer = Arc::clone(socket);
+    Arc::new(move |code, charge| {
+        import::check(charge)?;
+        let Some(live) = weak.upgrade() else { return Err(Failure::Closed) };
+        let pending =
+            live.worker_form(&code.hash()).map_err(crate::error::external("runtime form"))?;
+        pending
+            .wait(Some(stream(&peer)))
+            .map(std::fs::File::from)
+            .map_err(|error| Failure::from(crate::error::external("runtime form")(error)))
+    })
+}
+
+/// Serves one zygote's declaration load until it finishes and closes `socket`.
+pub fn serve_declaration(
+    socket: UnixStream,
+    store: &Arc<Store>,
+    reads: ReadGate,
+) -> Result<(), Failure> {
+    let socket = Arc::new(socket);
+    let ss58_format = store.chain().ss58_format().map(u16::from);
+    let forms = forms_for(store, &socket, |sock| sock);
+    let publication = Publication::capture(store.read_view(), None, forms, reads)?;
+    let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
+    let Some(publication) = publication else {
+        return frames.reply(&Ok(InitRef { ss58_format, open: None, head_form_hash: None }));
+    };
+    let head_form = match &publication.open.code {
+        Ok(Some(code)) => store
+            .worker_form(&code.hash)
+            .ok()
+            .and_then(|pending| pending.wait(Some(&socket)).ok())
+            .map(|form| (code.hash, std::fs::File::from(form))),
+        Ok(None) | Err(_) => None,
+    };
+    let reader = Arc::clone(&socket);
+    let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));
+    let open = Arc::clone(&publication.open);
+    let pass = frames.pass();
+    let output = Arc::new(Mutex::new(frames));
+    let mut node = match Node::try_new(publication, budget, Arc::clone(&output), pass) {
+        Ok(node) => node,
+        Err(error) => return output.lock().reply(&Err::<(), _>(error)),
+    };
+    {
+        let mut locked = output.lock();
+        locked.reply(&Ok(InitRef {
+            ss58_format,
+            open: Some(open.as_ref()),
+            head_form_hash: head_form.as_ref().map(|(hash, _)| *hash),
+        }))?;
+        if let Some((_, file)) = &head_form {
+            locked.send_fd(file)?;
+        }
+    }
+    drop(head_form);
+    // Bound: one declaration request per iteration until the zygote closes its socket.
+    loop {
+        let mut charge = node.budget.charge(0)?;
+        let request = match wire::request::<Request>(&reader, &mut charge) {
+            Ok(Some(request)) => request,
+            Ok(None) => return Ok(()),
+            Err(Failure::Limit) => return node.output.lock().reply(&Err::<(), _>(Failure::Limit)),
+            Err(error) => return Err(error),
+        };
+        request.dispatch(&mut node, &mut charge)?;
+    }
+}
+
+/// Serves one worker call: sends `task`, answers store requests, and forwards Flight answers.
+pub fn serve_call<S: Send + Sync + 'static>(
+    socket: Arc<S>,
+    stream: fn(&S) -> &UnixStream,
+    publication: Publication,
+    task: &Task,
+    deliver: &tokio::sync::mpsc::Sender<Delivered>,
+) -> Result<(), Failure> {
+    let frames = Frames::new(Arc::clone(&socket), stream);
+    let reader = Arc::clone(&socket);
+    let budget =
+        frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(stream(&socket)));
+    let open = Arc::clone(&publication.open);
+    let pass = frames.pass();
+    let output = Arc::new(Mutex::new(frames));
+    let mut node = match Node::try_new(publication, budget, Arc::clone(&output), pass) {
+        Ok(node) => node,
+        Err(error) => {
+            send_failure(deliver, error);
+            return Ok(());
+        }
+    };
+    output.lock().reply(&Ok(WorkRef { open: open.as_ref(), task }))?;
+    // Bound: one store request or answer frame per iteration until EOF, terminal frame, or cancel.
+    loop {
+        let mut charge = match node.budget.charge(0) {
+            Ok(charge) => charge,
+            Err(error) => {
+                send_failure(deliver, Failure::from(error));
+                return Ok(());
+            }
+        };
+        match wire::next_incoming::<Request>(stream(&reader), &node.budget, &mut charge) {
+            Ok(None) | Err(Failure::Closed) => return Ok(()),
+            Ok(Some(Incoming::Request(request))) => {
+                if !dispatch_call_request(request, &mut node, &mut charge, deliver) {
+                    return Ok(());
+                }
+            }
+            Ok(Some(Incoming::FlightData { data, charge: msg_charge })) => {
+                if deliver
+                    .blocking_send(Delivered::FlightData { data, charge: msg_charge })
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+            Ok(Some(Incoming::End(terminal))) => {
+                drop(deliver.blocking_send(Delivered::End(terminal)));
+                return Ok(());
+            }
+            Err(error) => {
+                if matches!(error, Failure::Limit) {
+                    drop(node.output.lock().reply(&Err::<(), _>(Failure::Limit)));
+                }
+                send_failure(deliver, error);
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn dispatch_call_request<S: Send + Sync + 'static>(
+    request: Request,
+    node: &mut Node<Frames<S>>,
+    charge: &mut Charge,
+    deliver: &tokio::sync::mpsc::Sender<Delivered>,
+) -> bool {
+    let Err(error) = request.dispatch(node, charge) else { return true };
+    if !matches!(error, Failure::Closed) {
+        send_failure(deliver, error);
+    }
+    false
+}
+
+fn send_failure(deliver: &tokio::sync::mpsc::Sender<Delivered>, error: Failure) {
+    let status = Status::from(crate::error::wording(&error.into_error()));
+    drop(deliver.blocking_send(Delivered::End(Terminal::Refusal {
+        code: i32::from(status.code()),
+        message: String::from(status.message()),
+    })));
 }
 
 /// Serves one call. Returning releases its view, cursors, leases and state together.
@@ -507,10 +760,10 @@ requests! {
     Executed executed_codes(states: Blocks, blocks: Blocks) -> Vec<declared::Execution>;
     RecordBatch records(hashes: Vec<[u8; 32]>, metadata: bool) -> Records;
     Point require_point(entry: Entry, block: u32) -> u32;
-    Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Vec<u8>>, u32)>, provenance: Provenance) -> (Vec<Option<file::Row>>, Reads);
+    Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Vec<u8>>, u32)>, provenance: Provenance) -> (Vec<Option<Row>>, Reads);
     Writes key_write_ranges(entry: Entry, key: Vec<u8>, blocks: Blocks) -> Vec<Blocks>;
     AsOf as_of_rows(entry: Entry, block: u32, prefix: Vec<u8>, rows: NonZeroU32, provenance: Provenance) -> Handle;
-    NextPoint [Clone, Copy] next_point(id: Handle) -> Option<(Vec<file::Row>, Reads)>;
+    NextPoint [Clone, Copy] next_point(id: Handle) -> Option<(Vec<Row>, Reads)>;
     StartHistory history(inputs: Vec<Requested>) -> Handle;
     Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Batch<Blocks>;
     Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
@@ -527,7 +780,7 @@ requests! {
     Encoding [Clone, Copy] encoding(id: Handle, block: u32) -> import::LookupDeclarations;
     Sources [Clone, Copy] source_names(id: Handle, block: u32) -> (Blocks, Arc<declared::Definition>);
     Seek seek(id: Handle, prefix: Vec<u8>, direction: Direction) -> ();
-    NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Batch<(file::Row, bool)>, u64);
+    NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Batch<(Row, bool)>, u64);
     StateOpen state_open(block: u32, have: Option<[u8; 32]>) -> Opened;
     StateGet state_get(handle: Handle, child: Option<Vec<u8>>, key: Vec<u8>) -> Option<Vec<u8>>;
     StatePage state_page(handle: Handle, child: Option<Vec<u8>>, prefix: Vec<u8>, start: Vec<u8>, bytes: u32) -> (Page, bool);
