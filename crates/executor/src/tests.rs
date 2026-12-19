@@ -1081,7 +1081,6 @@ fn the_recorded_binary_matches_the_form() {
 }
 
 #[test]
-#[expect(clippy::disallowed_methods, reason = "the deadline only fails a stalled compiler")]
 fn worker_memory_ceiling_fits_the_reservation() {
     let config = crate::compiler();
     let engine = crate::engine(&config).unwrap();
@@ -1092,7 +1091,7 @@ fn worker_memory_ceiling_fits_the_reservation() {
         let form = executor
             .worker_form(&sp_crypto_hashing::blake2_256(&wasm), move || Ok(Arc::from(wasm)))
             .unwrap();
-        let file = form.open(Instant::now() + Duration::from_secs(30));
+        let file = form.wait(None);
         if initial == 5537 {
             assert!(file.is_err());
             continue;
@@ -1108,7 +1107,6 @@ fn worker_memory_ceiling_fits_the_reservation() {
 }
 
 #[test]
-#[expect(clippy::disallowed_methods, reason = "the deadline detects a blocked shutdown")]
 fn stopping_only_finishes_the_running_compile() {
     let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
     let (started, running) = mpsc::sync_channel(1);
@@ -1121,12 +1119,13 @@ fn stopping_only_finishes_the_running_compile() {
         })
         .unwrap();
     running.recv_timeout(DEADLINE).unwrap();
+    let (peer, client) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(client);
+    assert!(first.wait(Some(&peer)).is_err());
     let queued = executor.worker_form(&[2; 32], || panic!("loaded queued code")).unwrap();
     std::thread::scope(|scope| {
         let stop = std::thread::Builder::new().spawn_scoped(scope, move || drop(executor)).unwrap();
-        let Err(error) = queued.open(Instant::now() + DEADLINE) else {
-            panic!("compiled queued code")
-        };
+        let Err(error) = queued.wait(None) else { panic!("compiled queued code") };
         assert!(
             matches!(&*error, sc_executor::error::WasmError::Other(message) if message == "runtime compiler stopped")
         );
@@ -1134,11 +1133,10 @@ fn stopping_only_finishes_the_running_compile() {
         release.send(()).unwrap();
         stop.join().unwrap();
     });
-    drop(first.open(Instant::now()).unwrap());
+    drop(first.wait(None).unwrap());
 }
 
 #[test]
-#[expect(clippy::disallowed_methods, reason = "the deadline only fails a stalled compiler")]
 fn a_failed_install_can_be_requested_again() {
     let directory = shukuzo_test_utils::directory::scratch();
     let cache = directory.path().join("cache");
@@ -1152,14 +1150,13 @@ fn a_failed_install_can_be_requested_again() {
             Ok(Arc::from(wasm))
         })
         .unwrap();
-    let deadline = Instant::now() + DEADLINE;
-    let Err(error) = first.open(deadline) else { panic!("installed through a file") };
+    let Err(error) = first.wait(None) else { panic!("installed through a file") };
     assert!(
         matches!(&*error, sc_executor::error::WasmError::Other(message) if message.contains("cannot access compiled runtime"))
     );
     std::fs::remove_file(cache).unwrap();
     let next = executor.worker_form(&hash, || Ok(Arc::from(tagged(3)))).unwrap();
-    drop(next.open(deadline).unwrap());
-    let Err(old) = first.open(deadline) else { panic!("the first result changed") };
+    drop(next.wait(None).unwrap());
+    let Err(old) = first.wait(None) else { panic!("the first result changed") };
     assert!(Arc::ptr_eq(&error, &old));
 }

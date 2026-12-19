@@ -14,7 +14,6 @@ use crate::schema::declaration::{Tree, Wire};
 
 const TAGS: usize = 256;
 type Aliases = Vec<(String, u32)>;
-type PalletSlot = Option<(u32, Option<Span>)>;
 
 #[derive(Debug, PartialEq, Eq, Decode, Encode)]
 pub(crate) struct Class {
@@ -22,7 +21,7 @@ pub(crate) struct Class {
     pub account: bool,
 }
 
-#[derive(Decode, Encode)]
+#[derive(Debug, PartialEq, Eq, Decode, Encode)]
 struct Header {
     peer: Option<bool>,
     text: String,
@@ -44,17 +43,16 @@ pub(crate) struct Graph {
 
 #[derive(Debug, PartialEq, Eq)]
 struct StoredWalks {
-    peer: Option<OuterEnum>,
-    wire: Box<[u8]>,
-    graph_start: usize,
-    text: String,
-    labels: Box<[Span]>,
-    arm_tags: Box<[u8]>,
-    pallets: Box<[PalletSlot; TAGS]>,
-    has_pallets: bool,
+    header: Header,
+    graph: Box<[u8]>,
+    by_tag: Box<[Option<u8>; TAGS]>,
+    length: parity_scale_codec::Compact<u32>,
 }
 
-const _: () = assert!(size_of::<Class>() <= 32 && size_of::<PalletSlot>() <= 24, "entries small");
+const _: () = assert!(
+    size_of::<Class>() <= 32 && size_of::<(u8, Span, Option<Span>)>() <= 24,
+    "entries small"
+);
 
 fn invalid() -> DecodeError {
     DecodeError::Decode(parity_scale_codec::Error::from("invalid outer declaration"))
@@ -68,13 +66,6 @@ fn push_text(text: &mut String, name: &str) -> Span {
     let start = program::to_id(text.len());
     text.push_str(name);
     Span { start, len: program::to_id(name.len()) }
-}
-
-fn label_id(text: &str, span: Span, labels: &mut Vec<Span>) -> Result<u32, DecodeError> {
-    let Some(_) = span.range().and_then(|range| text.get(range)) else { return Err(invalid()) };
-    let id = u32::try_from(labels.len()).map_err(|_overflow| invalid())?;
-    labels.push(span);
-    Ok(id)
 }
 
 fn encode_header(wire: &Wire<Tree>, peer: Option<OuterEnum>) -> Header {
@@ -134,7 +125,9 @@ pub struct Stored(Arc<StoredWalks>);
 
 impl Encode for Stored {
     fn encode_to<O: parity_scale_codec::Output + ?Sized>(&self, dest: &mut O) {
-        self.0.wire.as_ref().encode_to(dest);
+        self.0.length.encode_to(dest);
+        self.0.header.encode_to(dest);
+        dest.write(&self.0.graph);
     }
 }
 
@@ -160,95 +153,81 @@ impl Stored {
         if rest.is_empty() {
             return Err(invalid());
         }
-        let Header { peer, text, pallets: raw_pallets, arms: raw_arms } = header;
-        let mut labels = Vec::with_capacity(raw_pallets.len() + raw_arms.len());
-        let mut arm_tags = Vec::with_capacity(raw_arms.len());
-        for (tag, span) in raw_arms {
-            arm_tags.push(tag);
-            let _ = label_id(&text, span, &mut labels)?;
-        }
-        let mut pallets = Box::new(core::array::from_fn(|_| None));
-        let has_pallets = !raw_pallets.is_empty();
-        for (tag, name, arms) in raw_pallets {
-            let slot = pallets.get_mut(usize::from(tag)).expect("tag byte fits in table");
-            if slot.is_some() {
+        let mut by_tag = Box::new([None; TAGS]);
+        for (index, &(tag, _, arms)) in header.pallets.iter().enumerate() {
+            let slot = by_tag.get_mut(usize::from(tag)).expect("tag byte fits in table");
+            if slot.replace(u8::try_from(index).map_err(|_error| invalid())?).is_some() {
                 return Err(invalid());
             }
             if let Some(span) = arms {
-                let Some(slice) = span.range().and_then(|range| arm_tags.get(range)) else {
+                let Some(slice) = span.range().and_then(|range| header.arms.get(range)) else {
                     return Err(invalid());
                 };
-                if slice.array_windows::<2>().any(|&[previous, next]| next <= previous) {
+                if slice.array_windows::<2>().any(|[previous, next]| next.0 <= previous.0) {
                     return Err(invalid());
                 }
             }
-            *slot = Some((label_id(&text, name, &mut labels)?, arms));
         }
-        let peer = peer.map(|other| if other { OuterEnum::Event } else { OuterEnum::Call });
-        let graph_start = bytes.len() - rest.len();
-        let wire = Box::<[u8]>::from(bytes);
+        let names = header.pallets.iter().map(|(_, name, _)| name);
+        for span in names.chain(header.arms.iter().map(|(_, name)| name)) {
+            if span.range().and_then(|range| header.text.get(range)).is_none() {
+                return Err(invalid());
+            }
+        }
         let held = size_of::<StoredWalks>()
             + 2 * size_of::<usize>()
-            + size_of::<[PalletSlot; TAGS]>()
-            + wire.len()
-            + text.capacity()
-            + labels.len() * size_of::<Span>()
-            + arm_tags.len();
+            + size_of::<[Option<u8>; TAGS]>()
+            + rest.len()
+            + header.text.capacity()
+            + header.pallets.capacity() * size_of::<(u8, Span, Option<Span>)>()
+            + header.arms.capacity() * size_of::<(u8, Span)>();
         drop(scratch);
         admission::reserve(charge, held)?;
-        Ok(Self(Arc::new(StoredWalks {
-            peer,
-            wire,
-            graph_start,
-            text,
-            labels: labels.into_boxed_slice(),
-            arm_tags: arm_tags.into_boxed_slice(),
-            pallets,
-            has_pallets,
-        })))
+        let length =
+            parity_scale_codec::Compact(u32::try_from(bytes.len()).map_err(|_error| invalid())?);
+        Ok(Self(Arc::new(StoredWalks { header, graph: Box::from(rest), by_tag, length })))
     }
 
     /// The other declaration needed to link this walk.
     pub fn peer(&self) -> Option<OuterEnum> {
-        self.0.peer
+        self.0.header.peer.map(|event| if event { OuterEnum::Event } else { OuterEnum::Call })
     }
 
     /// Whether the root declaration carries pallet labels.
     pub fn has_pallets(&self) -> bool {
-        self.0.has_pallets
+        !self.0.header.pallets.is_empty()
     }
 
     /// Whether the pallet at `tag` wraps an inner variant enum.
     pub fn is_keyed(&self, tag: u8) -> bool {
-        matches!(self.0.pallets.get(usize::from(tag)), Some(Some((_, Some(_)))))
+        matches!(self.pallet(tag), Some((_, Some(_))))
     }
 
     /// Resolves pallet and variant label positions from an outer value's leading tag bytes.
     pub fn header(&self, input: &[u8]) -> Result<[Option<u32>; 2], DecodeError> {
-        if !self.0.has_pallets {
+        if !self.has_pallets() {
             return Ok([None, None]);
         }
         let (&tag, rest) = input.split_first().ok_or(DecodeError::UnexpectedEnd)?;
-        let entry = *self.0.pallets.get(usize::from(tag)).expect("tag byte fits in table");
-        let Some((label, arms)) = entry else {
+        let Some((label, arms)) = self.pallet(tag) else {
             return Err(DecodeError::UnknownVariant { index: tag });
         };
         let Some(span) = arms else { return Ok([Some(label), None]) };
         let &arm_tag = rest.first().ok_or(DecodeError::UnexpectedEnd)?;
-        let position = program::find_tag(self.arm_tags(span), arm_tag)?;
+        let position = program::find_tag(self.arms(span), arm_tag, |arm| arm.0)?;
         Ok([Some(label), Some(span.start + program::to_id(position))])
     }
 
     /// Resolves the pallet and variant tag bytes for a named arm.
     pub fn indices(&self, pallet: &str, name: &str) -> Option<[u8; 2]> {
-        for (tag, &entry) in self.0.pallets.iter().enumerate() {
-            let Some((label, Some(span))) = entry else { continue };
-            if self.label(label) != pallet {
+        for &(tag, label, arms) in &self.0.header.pallets {
+            let Some(span) = arms else { continue };
+            if self.text(label) != pallet {
                 continue;
             }
-            for (offset, &arm) in self.arm_tags(span).iter().enumerate() {
-                if self.label(span.start + program::to_id(offset)) == name {
-                    return Some([u8::try_from(tag).expect("table index fits u8"), arm]);
+            for &(arm, variant) in self.arms(span) {
+                if self.text(variant) == name {
+                    return Some([tag, arm]);
                 }
             }
         }
@@ -257,20 +236,41 @@ impl Stored {
 
     pub(crate) fn decode_graph(&self, charge: &mut Charge) -> Result<Graph, AlignmentError> {
         crate::scale::decode_all_with(
-            self.0.wire.get(self.0.graph_start..).expect("the header ends before the graph"),
+            &self.0.graph,
             |count| charge.grow(count).map_err(AlignmentError::Memory),
             |_error| bad(),
         )
     }
 
     pub(crate) fn label(&self, id: u32) -> &str {
-        let span = self.0.labels.get(program::to_usize(id)).expect("label id lies in table");
-        let range = span.range().expect("validated label span fits usize");
-        self.0.text.get(range).expect("validated label lies in text")
+        let header = &self.0.header;
+        let index = program::to_usize(id);
+        let span = match header.arms.get(index) {
+            Some((_, name)) => *name,
+            None => {
+                header
+                    .pallets
+                    .get(index - header.arms.len())
+                    .expect("the label follows the variant labels")
+                    .1
+            }
+        };
+        self.text(span)
     }
 
-    fn arm_tags(&self, span: Span) -> &[u8] {
+    fn pallet(&self, tag: u8) -> Option<(u32, Option<Span>)> {
+        let index = usize::from((*self.0.by_tag.get(usize::from(tag))?)?);
+        let header = &self.0.header;
+        Some((program::to_id(header.arms.len() + index), header.pallets.get(index)?.2))
+    }
+
+    fn text(&self, span: Span) -> &str {
+        let range = span.range().expect("validated label span fits usize");
+        self.0.header.text.get(range).expect("validated label lies in text")
+    }
+
+    fn arms(&self, span: Span) -> &[(u8, Span)] {
         let range = span.range().expect("validated arm span fits usize");
-        self.0.arm_tags.get(range).expect("validated arm span lies in tags")
+        self.0.header.arms.get(range).expect("validated arm range lies in table")
     }
 }

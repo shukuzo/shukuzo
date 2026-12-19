@@ -188,7 +188,10 @@ impl<S> Frames<S> {
         active: F,
     ) -> Budget {
         let pass = Arc::clone(&self.pass);
-        budget.while_active(move || pass.outside(&active))
+        budget.while_active(move || {
+            pass.give_turn();
+            active()
+        })
     }
 
     pub(crate) fn open(

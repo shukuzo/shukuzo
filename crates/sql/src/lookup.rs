@@ -403,9 +403,7 @@ fn encode(
     let encoding = declarations.encoding(&mut scratch).map_err(error::external("lookup"))?;
     let typed = literal(value, encoding.field(), &mut scratch)
         .map_err(|error| error.context(format!("invalid lookup value at block {block}")))?;
-    let ss58 = crate::ss58::format(
-        index.client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from),
-    );
+    let ss58 = crate::tables::format(&index.client);
     let [_, Some(prefix)] =
         encoding.prefixes(typed.as_ref(), 0, ss58, charge).map_err(error::external("lookup"))?
     else {

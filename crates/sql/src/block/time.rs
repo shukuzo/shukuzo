@@ -236,7 +236,7 @@ pub(crate) fn select(
             return Err(below(written, from, first, end));
         }
         let Some(Some(time)) = client.gather(vec![from]).map_err(timestamp)?.pop() else {
-            unreachable!("a timed block has a slot start")
+            return Err(timestamp(Failure::Malformed));
         };
         let held = i128::from(time) * MILLIS;
         match times.low {

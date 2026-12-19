@@ -130,6 +130,7 @@ struct Shared {
     linker: Linker<Bound<Guest, FixedView>>,
     directory: Option<Arc<Directory>>,
     worker: Engine,
+    background: shukuzo_wasm_form::Background,
     forms: Mutex<form::Forms>,
     /// The legacy version read's engine: the same values, with one pooling slot.
     uncached: wasmtime::Config,
@@ -529,11 +530,13 @@ impl Executor {
         let _ = config.allocation_strategy(pooling(instances.get()));
         let worker = engine(compiler().parallel_compilation(false))?;
         let engine = engine(&config)?;
+        let background = shukuzo_wasm_form::capture_background();
         Ok(Self {
             shared: Arc::new(Shared {
                 linker: linker(&engine)?,
                 directory: cache_path.map(|path| Arc::new(form::directory(path, &engine, &worker))),
                 worker,
+                background,
                 forms: Mutex::default(),
                 uncached,
                 runtimes: Mutex::new(Runtimes {
@@ -788,12 +791,18 @@ impl Executor {
             reason = "the SDK's preparation event states its duration (`wasm_runtime.rs:247-267`)"
         )]
         let milliseconds = time.elapsed().as_millis();
-        if let Ok(runtime) = &result {
-            tracing::debug!(
+        match &result {
+            Ok(runtime) => tracing::debug!(
                 target: "wasm-runtime",
                 "Prepared new runtime version {:?} in {milliseconds} ms.",
                 runtime.version,
-            );
+            ),
+            Err(Refused::Imports(imports)) => {
+                tracing::warn!(target: "wasm-runtime", ?imports, "Cannot create a runtime");
+            }
+            Err(Refused::Wasm(error)) => {
+                tracing::warn!(target: "wasm-runtime", ?error, "Cannot create a runtime");
+            }
         }
         let result = self.shared.runtimes.lock().settle(id, &prepared, result);
         drop(preparing);

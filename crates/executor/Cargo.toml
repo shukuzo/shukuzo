@@ -19,6 +19,7 @@ hex = { workspace = true, features = ["std"] }
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 rayon.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 sp-maybe-compressed-blob.workspace = true
 rustc-demangle.workspace = true
 wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "pooling-allocator", "profiling", "runtime"] }
@@ -55,7 +56,6 @@ sp-trie.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 zstd.workspace = true
 wat.workspace = true
-rustix = { workspace = true, features = ["fs", "process"] }
 shukuzo-workers = { path = "../workers" }
 tokio = { workspace = true, features = ["macros", "rt"] }
 

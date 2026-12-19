@@ -1,5 +1,6 @@
 //! The single-threaded parent declares once. Only it signals and reaps its children.
 
+#[cfg(target_os = "linux")]
 use core::ptr;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind, Read as _, Write as _};
@@ -9,10 +10,13 @@ use std::os::unix::net::UnixStream;
 use rustix::event::{self, PollFd, PollFlags};
 use rustix::fs::{self, Dir, Mode, OFlags};
 use rustix::io::Errno;
+#[cfg(target_os = "linux")]
 use rustix::mm::{self, MapFlags, ProtFlags};
-use rustix::process::{self, Pid, Resource, Rlimit, Signal, WaitOptions};
-use rustix::{param, stdio};
-use signal_hook::{SigId, low_level};
+use rustix::process::{self, Pid, Signal, WaitOptions};
+#[cfg(target_os = "linux")]
+use rustix::process::{Resource, Rlimit};
+use rustix::stdio;
+use signal_hook::low_level;
 
 use crate::control::{self, Command};
 
@@ -23,21 +27,20 @@ pub(crate) const QUERY: &str = "SHUKUZO_QUERY_BYTES";
 pub(crate) const STACK: &str = "SHUKUZO_QUERY_STACK";
 pub(crate) const BUDGET: &str = "SHUKUZO_QUERY_BUDGET";
 
-/// Ready report sent from the zygote to the node: enforced flag, image-known flag, `u64` image.
-pub(crate) const READY_BYTES: usize = 10;
-
 /// The worker failed to install its inherited process policy.
 const EXIT_SETUP: i32 = 71;
 
 /// Each slot can contribute one pending child notification.
 const NOTIFICATIONS: usize = 256;
 
+#[cfg(target_os = "linux")]
 fn limit(resource: Resource, soft: usize, hard: usize) -> io::Result<()> {
     let current = Some(u64::try_from(soft).map_err(Error::other)?);
     let maximum = Some(u64::try_from(hard).map_err(Error::other)?);
     Ok(process::setrlimit(resource, Rlimit { current, maximum })?)
 }
 
+#[cfg(target_os = "linux")]
 fn inherited(name: &str) -> io::Result<usize> {
     #[expect(clippy::disallowed_methods, reason = "the node passes its limits before startup")]
     let text = std::env::var(name).map_err(|error| Error::other(format!("{name}: {error}")))?;
@@ -64,23 +67,24 @@ fn close_inherited() -> io::Result<()> {
     Ok(())
 }
 
-fn map_probe(query_bytes: usize) -> io::Result<bool> {
-    let size = query_bytes + param::page_size();
+#[cfg(target_os = "linux")]
+fn map_probe(query_bytes: usize) -> io::Result<()> {
+    let size = query_bytes + rustix::param::page_size();
     let protection = ProtFlags::READ | ProtFlags::WRITE;
     // SAFETY: the kernel chooses an unused address for a private anonymous mapping.
     match unsafe { mm::mmap_anonymous(ptr::null_mut(), size, protection, MapFlags::PRIVATE) } {
-        Err(Errno::NOMEM) => Ok(true),
+        Err(Errno::NOMEM) => Ok(()),
         Err(error) => Err(Error::from(error)),
         Ok(address) => {
             // SAFETY: this is the whole mapping just obtained and no reference was made.
             unsafe { mm::munmap(address, size) }?;
-            Ok(false)
+            Err(Error::other("the kernel did not enforce RLIMIT_DATA"))
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn probe(query_bytes: usize) -> io::Result<bool> {
+fn probe(query_bytes: usize) -> io::Result<()> {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: pid 0 targets the calling process; param is a valid sched_param for SCHED_IDLE.
     let status = unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) };
@@ -89,18 +93,6 @@ fn probe(query_bytes: usize) -> io::Result<bool> {
     }
     File::options().write(true).open("/proc/self/oom_score_adj")?.write_all(b"1000")?;
     map_probe(query_bytes)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe(query_bytes: usize) -> io::Result<bool> {
-    map_probe(query_bytes)
-}
-
-fn freeze_image(budget: Option<usize>) -> io::Result<Option<usize>> {
-    let Some(hard) = budget else { return Ok(None) };
-    let Some(bytes) = shukuzo_allocator::data_bytes() else { return Ok(None) };
-    limit(Resource::Data, bytes, hard)?;
-    Ok(Some(bytes))
 }
 
 fn redirect_output() -> io::Result<()> {
@@ -118,12 +110,7 @@ fn isolate_child(parent: Pid) -> io::Result<()> {
         return Err(Error::last_os_error());
     }
     process::set_parent_process_death_signal(Some(Signal::KILL))?;
-    check_parent(parent)?;
-    let opened = shukuzo_allocator::open_statm();
-    if opened != 0_i32 {
-        return Err(Error::from_raw_os_error(opened));
-    }
-    Ok(())
+    check_parent(parent)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -163,46 +150,70 @@ fn write_node(node: &mut UnixStream, bytes: &[u8]) -> io::Result<bool> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ChildLimits {
-    image: Option<usize>,
-    query_bytes: usize,
-    budget: usize,
+fn declare<T>(
+    load: fn(UnixStream) -> io::Result<T>,
+    socket: UnixStream,
+    grants: UnixStream,
+) -> io::Result<T> {
+    cfg_select! {
+        target_os = "linux" => {
+            let query = inherited(QUERY)?;
+            let stack = inherited(STACK)?;
+            limit(Resource::Data, query, inherited(BUDGET)?)?;
+            limit(Resource::Stack, stack, stack)?;
+            probe(query)?;
+            shukuzo_allocator::install(grants, query)?;
+            load(socket)
+        }
+        _ => {
+            drop(grants);
+            load(socket)
+        }
+    }
 }
 
-fn prepare_child(
-    parent: Pid,
-    exits_write: RawFd,
-    grants: &UnixStream,
-    limits: &ChildLimits,
-) -> io::Result<bool> {
+fn ready(node: &mut UnixStream) -> io::Result<bool> {
+    cfg_select! {
+        target_os = "linux" => {
+            let image = u64::try_from(shukuzo_allocator::freeze()?).map_err(Error::other)?;
+            write_node(node, &image.to_le_bytes())
+        }
+        _ => write_node(node, &0_u64.to_le_bytes()),
+    }
+}
+
+fn admit(grants: UnixStream) -> io::Result<bool> {
+    cfg_select! {
+        target_os = "linux" => {
+            if !wait_admission(&grants)? {
+                return Ok(false);
+            }
+            shukuzo_allocator::arm(grants)?;
+            Ok(true)
+        }
+        _ => {
+            let admitted = wait_admission(&grants);
+            drop(grants);
+            admitted
+        }
+    }
+}
+
+fn prepare_child(parent: Pid, exits_write: RawFd, grants: UnixStream) -> io::Result<bool> {
     redirect_output()?;
     isolate_child(parent)?;
-    // SAFETY: reset SIGCHLD to default before closing the self-pipe write descriptor.
+    // SAFETY: reset SIGCHLD before closing the child's self-pipe descriptor.
     let _ = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
-    // SAFETY: only the child closes its inherited copy of the SIGCHLD pipe write descriptor.
+    // SAFETY: only the child closes its inherited copy of this descriptor.
     unsafe { rustix::io::close(exits_write) };
-    if !wait_admission(grants)? {
-        return Ok(false);
-    }
-    if let Some(image) = limits.image {
-        let Some(soft) = image.checked_add(limits.query_bytes) else {
-            return Err(Error::other("worker data limit overflow"));
-        };
-        limit(Resource::Data, soft, limits.budget)?;
-    }
-    Ok(true)
+    admit(grants)
 }
 
 struct Children {
     node: UnixStream,
     exits: UnixStream,
     exits_write: RawFd,
-    registration: SigId,
     slots: Vec<Option<Pid>>,
-    image: Option<usize>,
-    query_bytes: usize,
-    budget: usize,
 }
 
 impl Children {
@@ -239,33 +250,10 @@ impl Children {
         declaration: T,
         serve: fn(T, UnixStream) -> io::Result<()>,
     ) -> ! {
-        let Self {
-            node,
-            exits,
-            exits_write,
-            registration: _registration,
-            slots: _slots,
-            image,
-            query_bytes,
-            budget,
-        } = self;
-        // Close parent control descriptors without dropping heap allocations while waiting.
-        drop(node);
-        drop(exits);
-        let status = match prepare_child(
-            parent,
-            exits_write,
-            &grants,
-            &ChildLimits { image, query_bytes, budget },
-        ) {
-            Ok(true) => {
-                let floor = image.unwrap_or(0).saturating_add(query_bytes);
-                if shukuzo_allocator::arm(grants, floor) != 0_i32 {
-                    EXIT_SETUP
-                } else {
-                    i32::from(serve(declaration, socket).is_err())
-                }
-            }
+        drop(self.node);
+        drop(self.exits);
+        let status = match prepare_child(parent, self.exits_write, grants) {
+            Ok(true) => i32::from(serve(declaration, socket).is_err()),
             Ok(false) => 0_i32,
             Err(_) => EXIT_SETUP,
         };
@@ -330,40 +318,20 @@ pub fn run<T>(
     load: fn(UnixStream) -> io::Result<T>,
     serve: fn(T, UnixStream) -> io::Result<()>,
 ) -> io::Result<()> {
-    let query_bytes = inherited(QUERY)?;
-    let stack_bytes = inherited(STACK)?;
-    let budget = inherited(BUDGET)?;
-    let data = limit(Resource::Data, query_bytes, budget).is_ok();
-    let stack = limit(Resource::Stack, stack_bytes, stack_bytes).is_ok();
     close_inherited()?;
-    let enforced = probe(query_bytes)? && data && stack;
     let mut node = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
     stdio::dup2_stdin(File::open("/dev/null")?)?;
     let (count, Command::Pair { calls: declaration_socket, grants }) = control::receive(&node)?
     else {
         return Err(Error::from(ErrorKind::InvalidData));
     };
-    let installed = shukuzo_allocator::install(grants, query_bytes);
-    if installed != 0_i32 {
-        return Err(Error::from_raw_os_error(installed));
-    }
-    let declaration = load(declaration_socket)?;
+    let declaration = declare(load, declaration_socket, grants)?;
     let (exits, write) = UnixStream::pair()?;
     let exits_write = write.as_raw_fd();
-    let registration = low_level::pipe::register(libc::SIGCHLD, write)?;
+    let _ = low_level::pipe::register(libc::SIGCHLD, write)?;
     let slots = vec![None; usize::try_from(count).map_err(Error::other)?];
-    let disarmed = shukuzo_allocator::disarm();
-    if disarmed != 0_i32 {
-        return Err(Error::from_raw_os_error(disarmed));
-    }
-    let image = freeze_image(if enforced { Some(budget) } else { None })?;
-    let [b0, b1, b2, b3, b4, b5, b6, b7] =
-        u64::try_from(image.unwrap_or(0)).map_err(Error::other)?.to_le_bytes();
-    let known = u8::from(image.is_some());
-    let ready = [u8::from(enforced), known, b0, b1, b2, b3, b4, b5, b6, b7];
-    if !write_node(&mut node, &ready)? {
+    if !ready(&mut node)? {
         return Ok(());
     }
-    Children { node, exits, exits_write, registration, slots, image, query_bytes, budget }
-        .run(declaration, serve)
+    Children { node, exits, exits_write, slots }.run(declaration, serve)
 }

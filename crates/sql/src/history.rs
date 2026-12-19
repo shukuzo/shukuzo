@@ -337,9 +337,7 @@ pub(crate) fn point(
         None => entry_prefix(&entry),
     };
     let pool = Arc::clone(&statement.pool);
-    let ss58 = crate::ss58::format(
-        statement.client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from),
-    );
+    let ss58 = crate::tables::format(&statement.client);
     let _ = statement
         .client
         .require_point(entry.clone(), block)
@@ -486,9 +484,7 @@ fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result
         schema: Arc::clone(schema),
         selection: None,
         pool: Arc::clone(&statement.pool),
-        ss58: crate::ss58::format(
-            statement.client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from),
-        ),
+        ss58: crate::tables::format(&statement.client),
         client: Some(Arc::clone(&statement.client)),
     });
     LogicalPlanBuilder::scan("history", datafusion::datasource::provider_as_source(source), None)?

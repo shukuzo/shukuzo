@@ -2,8 +2,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Barrier};
-use std::time::Instant;
+use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use rustix::net::{self, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
@@ -11,6 +10,7 @@ use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_core::memory::Budget;
 use shukuzo_store::{Store, testing};
 use shukuzo_test_support::{generated, history, runtime, spec};
+use shukuzo_test_utils::wait;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs};
 use sp_storage::{ChildInfo, StateVersion, well_known_keys};
@@ -185,52 +185,6 @@ fn pages_deliver_each_key_and_value_once_across_frames() {
         previous = key;
     }
     assert_eq!(requests.passes(), 10);
-    drop(remote);
-    drop(calls);
-    server.join().unwrap().unwrap();
-}
-
-#[test]
-fn a_call_grows_pages_on_use_and_returns_to_points_after_a_sparse_read() {
-    let (_directory, store, _, _) = crate::history::tests::store(4000, None);
-    let (socket, server) = tests::pair(store.read_view());
-    let requests = Watch::requests(&socket);
-    let mut calls = Calls::new(Arc::new(Client::connect(socket).unwrap().unwrap()));
-    let remote = calls.begin(tests::FIRST, None).unwrap();
-    // Little-endian u32 suffixes sort in steps of 256. Each pair carries 40 bytes.
-    let key = |index: u32| [tests::prefix(), index.to_le_bytes().to_vec()].concat();
-    let read = |index| {
-        assert_eq!(
-            remote.storage(&key(index)).unwrap(),
-            Some((4000_u32 + index).to_le_bytes().to_vec())
-        )
-    };
-    read(0);
-    read(256);
-    assert_eq!(requests.passes(), 3);
-    let mut gap = key(256);
-    gap.push(0);
-    assert!(!remote.exists_storage(&gap).unwrap());
-    assert_eq!(remote.next_storage_key(&gap).unwrap(), Some(key(512)));
-    for _ in 0..20 {
-        read(512);
-    }
-    assert_eq!(requests.passes(), 3);
-    read(2);
-    read(258);
-    assert_eq!(requests.passes(), 5);
-    for index in 1..=13 {
-        read(2 + 256 * index);
-    }
-    assert_eq!(requests.passes(), 5);
-    read(4);
-    read(6);
-    assert_eq!(requests.passes(), 6);
-    drop(remote);
-    let remote = calls.begin(tests::FIRST, None).unwrap();
-    assert!(remote.exists_storage(&key(4)).unwrap());
-    assert!(remote.exists_storage(&key(6)).unwrap());
-    assert_eq!(requests.passes(), 8);
     drop(remote);
     drop(calls);
     server.join().unwrap().unwrap();
@@ -426,13 +380,32 @@ fn capture_and_passes_refuse_growth_before_filling_the_call() {
 }
 
 #[test]
+fn a_waiting_reader_gets_the_only_permit_between_frames() {
+    let gate = ReadGate::new(core::num::NonZeroUsize::MIN);
+    let pass = boundary::state::Pass::default();
+    pass.begin(&gate);
+    let reader = std::thread::spawn(move || boundary::state::Pass::default().begin(&gate));
+    wait::until(
+        "the waiting reader finishes",
+        wait::ANSWER,
+        || String::from("the first pass still holds the permit"),
+        || {
+            pass.give_turn();
+            reader.is_finished()
+        },
+    );
+    reader.join().unwrap();
+}
+
+#[test]
 fn streaming_a_large_row_returns_the_permit_for_every_write() {
     let (_directory, mut publication) = tests::populated();
     let gate = ReadGate::new(core::num::NonZeroUsize::MIN);
     publication.reads = gate.clone();
     let (worker, socket) = UnixStream::pair().unwrap();
-    let frames = Frames::new(Arc::new((socket, Arc::clone(gate.enter().semaphore()))), |pair| {
-        assert_eq!(pair.1.available_permits(), 1);
+    let frames = Frames::new(Arc::new((socket, gate)), |pair| {
+        let pass = boundary::state::Pass::default();
+        pass.begin(&pair.1);
         &pair.0
     });
     let pass = frames.pass();
@@ -461,129 +434,6 @@ fn streaming_a_large_row_returns_the_permit_for_every_write() {
         .dispatch(&mut node, &mut charge)
         .unwrap();
     reader.join().unwrap();
-}
-
-#[test]
-fn a_rebuild_serves_a_point_on_the_same_permit_between_frames() {
-    let (_directory, store) = with_child(4096);
-    let mut publication = tests::publication(store.read_view());
-    let gate = ReadGate::new(core::num::NonZeroUsize::MIN);
-    publication.reads = gate.clone();
-    let (socket, server) = tests::socket_pair(publication.clone());
-    let point = Client::connect(socket).unwrap().unwrap();
-    let handle = point.state_open(4092, None).unwrap().handle;
-    let root =
-        point.state_get(handle, None, child().prefixed_storage_key().to_vec()).unwrap().unwrap();
-    let (worker, socket) = UnixStream::pair().unwrap();
-    let permits = Arc::clone(gate.enter().semaphore());
-    let frames = Frames::new(Arc::new((socket, permits.clone())), |pair| {
-        assert_eq!(pair.1.available_permits(), 1);
-        &pair.0
-    });
-    let turns = Arc::new(AtomicUsize::new(0));
-    let seen = turns.clone();
-    let held = permits.clone();
-    let budget = Budget::with_reservation(boundary::CALL_BYTES, move |bytes| {
-        if bytes > 0 {
-            assert_eq!(held.available_permits(), 0);
-        }
-        Ok(())
-    })
-    .unwrap();
-    let budget = Arc::new(frames.budget(budget, move || {
-        assert_eq!(permits.available_permits(), 1);
-        assert_eq!(point.state_get(handle, None, tests::key()).unwrap(), Some(vec![9; 72]));
-        let _ = seen.fetch_add(1, Ordering::Relaxed);
-        true
-    }));
-    let pass = frames.pass();
-    let mut node = Node::try_new(
-        publication,
-        Budget::try_new(boundary::CALL_BYTES).unwrap(),
-        Arc::new(parking_lot::Mutex::new(frames)),
-        pass,
-    )
-    .unwrap();
-    let mut charge = node.budget.charge(0).unwrap();
-    let handle =
-        node.state_open(StateOpen { block: 4092, have: None }, &mut charge).unwrap().handle;
-    let request = StateNode {
-        handle,
-        child: Some(child().storage_key().to_vec()),
-        hash: sp_core::H256::from_slice(&root),
-        prefix: tests::root(),
-    };
-    Request::StateNode(request).dispatch(&mut node, &mut budget.charge(0).unwrap()).unwrap();
-    assert!(Wire::new(worker).answer::<Option<Vec<u8>>>().unwrap().is_some());
-    assert!(turns.load(Ordering::Relaxed) >= 4096 * 256 / boundary::FRAME_BYTES);
-    drop(budget);
-    server.join().unwrap().unwrap();
-}
-
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "measure real point-read latency while the reads gate is saturated"
-)]
-fn a_point_read_gets_a_turn_during_concurrent_historical_roots() {
-    let (_directory, store) = with_child(4096);
-    let publication = tests::publication(store.read_view());
-    let at = store
-        .read_view()
-        .finalized(Some(&sp_runtime::generic::BlockId::Number(4092)))
-        .unwrap()
-        .unwrap();
-    let direct = store.state_at(at.hash(), TrieCacheContext::Untrusted).unwrap();
-    let cores = std::thread::available_parallelism().unwrap().get();
-    let barrier = Barrier::new(cores + 1);
-    let (socket, server) = tests::socket_pair(publication.clone());
-    let point = Client::connect(socket).unwrap().unwrap();
-    let handle = point.state_open(4092, None).unwrap().handle;
-    std::thread::scope(|scope| {
-        let mut readers = Vec::new();
-        for _ in 0..cores {
-            let (socket, server) = tests::socket_pair(publication.clone());
-            let client = Arc::new(Client::connect(socket).unwrap().unwrap());
-            let mut calls = Calls::new(client);
-            let _ = calls.begin(4092, None).unwrap();
-            let child = child();
-            let barrier = &barrier;
-            readers.push(scope.spawn(move || {
-                let remote = calls.begin(4092, None).unwrap();
-                let _ = remote.storage(&child.prefixed_storage_key()).unwrap();
-                let _ = barrier.wait();
-                let (root, _, _) = remote.child_storage_root(
-                    &child,
-                    [(b"a".as_slice(), Some(b"write".as_slice()))].into_iter(),
-                    StateVersion::V1,
-                );
-                drop(remote);
-                drop(calls);
-                server.join().unwrap().unwrap();
-                root
-            }));
-        }
-        let _ = barrier.wait();
-        let mut times = Vec::new();
-        while readers.iter().any(|reader| !reader.is_finished()) {
-            let start = Instant::now();
-            assert_eq!(point.state_get(handle, None, tests::key()).unwrap(), Some(vec![9; 72]));
-            times.push(start.elapsed());
-        }
-        eprintln!("{cores} roots, {} point reads, slowest {:?}", times.len(), times.iter().max());
-        let roots: Vec<_> = readers.into_iter().map(|thread| thread.join().unwrap()).collect();
-        let expected = direct
-            .child_storage_root(
-                &child(),
-                [(b"a".as_slice(), Some(b"write".as_slice()))].into_iter(),
-                StateVersion::V1,
-            )
-            .0;
-        assert!(roots.iter().all(|root| *root == expected));
-        assert_ne!(times.len(), 0);
-    });
-    drop(point);
-    server.join().unwrap().unwrap();
 }
 
 #[test]

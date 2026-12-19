@@ -1401,7 +1401,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         )
         .unwrap();
         let form = store.worker_form(&store.chain().code().hash()).unwrap();
-        drop(form.open(std::time::Instant::now() + WAIT).unwrap());
+        drop(form.wait(None).unwrap());
         let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
         assert_eq!(partial.parts.client.info().genesis_hash, store.chain().genesis().hash());
         assert_eq!(partial.parts.client.info().finalized_number, 0);

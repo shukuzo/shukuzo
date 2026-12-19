@@ -3320,7 +3320,6 @@ fn kept_code_hashes_do_not_execute_runtime() {
 }
 
 #[test]
-#[expect(clippy::disallowed_methods, reason = "the deadline only fails a stalled compiler")]
 fn the_open_keeps_only_held_forms() {
     let genesis = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
     let later = runtime(2804, "heap_change");
@@ -3341,7 +3340,7 @@ fn the_open_keeps_only_held_forms() {
         let executor = compiling(cache.path());
         let store = open_over(directory.path(), &document, None, &executor, 64 << 20).unwrap();
         let form = store.worker_form(&BlakeTwo256::hash(&later).0).unwrap();
-        drop(form.open(std::time::Instant::now() + core::time::Duration::from_secs(30)).unwrap());
+        drop(form.wait(None).unwrap());
     };
     reopen();
     let paths = |at: &Path| {

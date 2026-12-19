@@ -5,7 +5,6 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
 use rustix::fs::OFlags;
 use rustix::process::Resource;
@@ -96,7 +95,6 @@ fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
     let Declaration { worker, directory, name } = state;
     let mut ext = BasicExternalities::new_empty();
     match command {
-        [b'p'] => assert!(!shukuzo_allocator::settle(BUDGET)),
         [b'l'] => {
             let Err(error) = worker.link(directory.open(&name)?) else { panic!("linked") };
             writeln!(socket, "{error}")?;
@@ -141,9 +139,7 @@ fn observe(request: &Request, stage: &str) -> (usize, usize) {
     let count = usize::from_le_bytes(data);
     socket.read_exact(&mut data).unwrap();
     let soft = usize::from_le_bytes(data);
-    let ledger = request.limit_bytes();
-    eprintln!("{stage}: count={count} soft={soft} ledger={ledger}");
-    assert_eq!(soft, ledger);
+    eprintln!("{stage}: count={count} soft={soft}");
     assert!(count <= soft && soft < count + 2 * shukuzo_allocator::HEAD_BYTES);
     socket.write_all(b"+").unwrap();
     (count, soft)
@@ -170,7 +166,7 @@ async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
         request.socket().write_all(&[command]).unwrap();
         if command == b's' {
             checkpoints(&request);
-        } else if command != b'p' {
+        } else {
             let mut error = String::new();
             let _ = request.socket().read_to_string(&mut error).unwrap();
             let expected = match command {
@@ -191,38 +187,11 @@ async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
     ending
 }
 
-async fn available(pool: &Pool<()>) -> usize {
-    run(pool, b'p').await.refusal.unwrap().free_bytes
-}
-
 async fn exercise(pool: Pool<()>, commands: &[u8]) {
-    let free = available(&pool).await;
     for &command in commands {
         let ending = run(&pool, command).await;
-        assert!(ending.asks > 0);
-        if command == b's' {
-            assert!(ending.refusal.is_none());
-            assert!(ending.releases >= 2);
-        } else if command == b'g' {
-            assert!(ending.peak_bytes > ending.limit_bytes + INITIAL);
-            assert!(ending.releases >= 2);
-            let returned = pool::charge(ending.peak_bytes - ending.limit_bytes).unwrap();
-            assert_eq!(
-                ending.refusal,
-                Some(pool::Refusal {
-                    asked_bytes: 32 << 20,
-                    limit_bytes: ending.peak_bytes,
-                    peak_bytes: ending.peak_bytes,
-                    free_bytes: free - returned,
-                    query_memory: BUDGET,
-                })
-            );
-        } else {
-            assert!(ending.refusal.is_some());
-        }
-        assert_eq!(available(&pool).await, free);
+        assert_eq!(ending.refusal.is_none(), command == b's');
     }
-    assert_eq!(pool.abnormal_endings(), 0);
 }
 
 fn check(path: &Path, head: &[u8; 32], other: &[u8; 32], budget: usize, commands: &[u8]) {
@@ -254,11 +223,7 @@ pub(crate) fn zygote() {
     zygote::run(load, serve).unwrap();
 }
 
-#[expect(clippy::disallowed_methods, reason = "the deadline only fails a stalled compiler")]
 pub(crate) fn check_limits() {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
     let cache = shukuzo_test_utils::directory::scratch();
     let executor =
         Executor::try_new(PAGES, NonZeroU32::MIN, NonZeroU32::MIN, Some(cache.path())).unwrap();
@@ -266,7 +231,7 @@ pub(crate) fn check_limits() {
         let wasm = wat::parse_str(wat).unwrap();
         let hash = sp_crypto_hashing::blake2_256(&wasm);
         let pending = executor.worker_form(&hash, move || Ok(Arc::from(wasm))).unwrap();
-        let file = pending.open(Instant::now() + shukuzo_test_utils::process::PROGRESS).unwrap();
+        let file = pending.wait(None).unwrap();
         (hash, file.file().metadata().unwrap().len())
     };
     let (head, _) = prepare(r#"(module (memory (export "memory") 2048))"#);

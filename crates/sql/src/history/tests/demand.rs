@@ -125,7 +125,7 @@ async fn closed_history_refuses_a_row_beyond_the_node_budget() {
     let error = tests::first_error(&session, sql).await;
     let status = tonic::Status::from(crate::wording(&error));
     assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-    assert!(status.message().contains("CALL_BYTES"), "{status}");
+    assert!(status.message().contains("node call memory exceeds"), "{status}");
 }
 
 #[tokio::test]

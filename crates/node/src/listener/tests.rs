@@ -3,7 +3,6 @@ use core::time::Duration;
 use std::io;
 
 use futures::FutureExt as _;
-use tokio::net::TcpStream;
 
 use crate::listener::{self, Presence};
 
@@ -59,15 +58,15 @@ async fn listener_errors_wait_before_retrying() {
     }
 }
 
-#[tokio::test]
-async fn a_reserved_p2p_socket_refuses_connections() {
+#[test]
+fn a_reserved_p2p_socket_is_bound_without_listening() {
     let socket = listener::p2p("--port", &"127.0.0.1:0".parse().unwrap(), Presence::Required)
         .unwrap()
         .unwrap();
-    let address =
-        core::net::SocketAddr::try_from(rustix::net::getsockname(&socket.0).unwrap()).unwrap();
-    let refused = TcpStream::connect(address).await.unwrap_err();
-    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+    let reserved = std::net::TcpListener::from(socket.0);
+    assert_ne!(reserved.local_addr().unwrap().port(), 0);
+    reserved.set_nonblocking(true).unwrap();
+    assert_eq!(rustix::net::accept(&reserved).unwrap_err(), rustix::io::Errno::INVAL);
 }
 
 #[test]

@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::sync::{Arc, OnceLock, Weak};
 
-use arrow::array::BinaryBuilder;
 use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::Mutex;
@@ -624,17 +623,17 @@ fn payload(mut bytes: &[u8], version: Option<u32>) -> Result<&[u8], StoreError> 
     Ok(metadata)
 }
 
-/// Reads the executing code's version and appends its RPC metadata when projected.
+/// Reads the executing code's version and its RPC metadata when projected.
 pub fn record(
     view: &crate::ReadView,
     hash: &[u8; DIGEST_BYTES],
-    metadata: Option<(&mut BinaryBuilder, &mut Charge)>,
-) -> Result<RuntimeVersion, StoreError> {
+    metadata: Option<&mut Charge>,
+) -> Result<(RuntimeVersion, Option<Vec<u8>>), StoreError> {
     let read = &view.committed().read;
-    let Some((column, charge)) = metadata else {
+    let Some(charge) = metadata else {
         let facts =
             row::<Resolution>(read, hash, crate::error::scale)?.ok_or(StoreError::MissingRecord)?;
-        return Ok(facts.version);
+        return Ok((facts.version, None));
     };
     let store = view.store();
     let facts = preparation(store, hash, || load(read, hash))?.ok_or(StoreError::MissingRecord)?;
@@ -642,14 +641,16 @@ pub fn record(
         return Err(StoreError::UnreadDeclaration(Box::new(reason.clone())));
     }
     let _preparing_guard = facts.preparing.lock();
-    facts.legacy_metadata(
+    let value = facts.legacy_metadata(
         || crate::code::history::runtime(store, hash, Some(Arc::clone(&facts))),
         |bytes| {
-            shukuzo_core::decode::program::bytes::append(column, bytes, charge)
-                .map_err(StoreError::from)
+            let mut value = Vec::new();
+            charge.reserve(&mut value, bytes.len())?;
+            value.extend_from_slice(bytes);
+            Ok(value)
         },
     )?;
-    Ok(facts.version.clone())
+    Ok((facts.version.clone(), Some(value)))
 }
 
 impl Store {

@@ -819,7 +819,7 @@ fn version_reads_only_runtime_row() {
     let selected = facts.selected.get().unwrap().as_ref().unwrap();
     let expected = Some(Ok::<_, Unread>((&selected.0, None::<u32>)));
     assert_eq!(row.value(), (code.version(), expected, None::<Vec<u8>>).encode());
-    assert_eq!(runtime::record(&view, &code.hash(), None).unwrap(), *code.version());
+    assert_eq!(runtime::record(&view, &code.hash(), None).unwrap(), (code.version().clone(), None));
 }
 
 #[test]

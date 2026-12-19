@@ -1627,18 +1627,23 @@ fn list_count(input: &mut &[u8]) -> Result<usize, DecodeError> {
 }
 
 /// Position of a SCALE variant tag in a sorted tag slice.
-pub(crate) fn find_tag(tags: &[u8], tag: u8) -> Result<usize, DecodeError> {
+pub(crate) fn find_tag<T, F: Fn(&T) -> u8>(
+    tags: &[T],
+    tag: u8,
+    key: F,
+) -> Result<usize, DecodeError> {
     let at = usize::from(tag);
-    if tags.get(at) == Some(&tag) {
+    if tags.get(at).map(&key) == Some(tag) {
         return Ok(at);
     }
-    tags.binary_search(&tag).map_err(|_missing| DecodeError::UnknownVariant { index: tag })
+    tags.binary_search_by_key(&tag, key)
+        .map_err(|_missing| DecodeError::UnknownVariant { index: tag })
 }
 
 /// A variant's SCALE index and its position in declaration order.
 fn index(input: &mut &[u8], tags: &[u8]) -> Result<usize, DecodeError> {
     let (&tag, rest) = input.split_first().ok_or(DecodeError::UnexpectedEnd)?;
-    let position = find_tag(tags, tag)?;
+    let position = find_tag(tags, tag, |value| *value)?;
     *input = rest;
     Ok(position)
 }

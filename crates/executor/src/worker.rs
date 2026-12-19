@@ -54,10 +54,6 @@ impl Worker {
             ext,
             AssertUnwindSafe(|| crate::invoke(&form.0, method, input)),
         );
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "the store is gone and no mapping depends on this release"
-        )]
         let _ = shukuzo_allocator::settle(0);
         match result {
             Ok(answer) => answer.map_err(|failure| Failure::of(failure, method)),
@@ -86,6 +82,8 @@ impl Worker {
     }
 }
 
+// `sp-crypto-ec-utils` enables `ark-ec/parallel`, so the BLS12-381 MSM host call enters
+// Rayon's global pool; pin it to the current thread so the worker never spawns threads.
 fn initialize_thread() -> Result<(), WasmError> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(1)

@@ -4,15 +4,16 @@ use core::hash::{BuildHasher as _, BuildHasherDefault};
 use std::collections::VecDeque;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::hash::DefaultHasher;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 use std::{fs, io, thread};
 
 use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::{Condvar, Mutex};
+use rustix::event::{self, PollFd, PollFlags};
 use sc_executor::error::WasmError;
-use shukuzo_wasm_form::{Directory, FormFile};
+use shukuzo_wasm_form::{Background, Directory, FormFile};
 use sp_version::RuntimeVersion;
 use wasmparser::{Parser, Payload, TypeRef};
 use wasmtime::{Engine, Module};
@@ -145,8 +146,12 @@ impl Walk<'_> {
 pub(crate) struct Completion {
     directory: Arc<Directory>,
     name: String,
-    state: Mutex<Option<Outcome>>,
-    ready: Condvar,
+    state: Mutex<Status>,
+}
+
+enum Status {
+    Pending(Option<(Arc<UnixStream>, UnixStream)>),
+    Complete(Outcome),
 }
 
 enum Outcome {
@@ -156,33 +161,43 @@ enum Outcome {
 }
 
 impl PendingForm {
-    /// Waits outside the read gate until this caller's deadline.
-    pub fn open(&self, deadline: Instant) -> Result<FormFile, Arc<WasmError>> {
-        self.receive(Some(deadline))
-    }
-
-    /// Waits for a form on a local connection without a deadline.
-    pub fn wait(&self) -> Result<FormFile, Arc<WasmError>> {
-        self.receive(None)
-    }
-
-    fn receive(&self, deadline: Option<Instant>) -> Result<FormFile, Arc<WasmError>> {
+    /// Wait for compilation or the end of the requesting connection.
+    pub fn wait(&self, peer: Option<&UnixStream>) -> Result<FormFile, Arc<WasmError>> {
         let mut state = self.0.state.lock();
-        if let Some(deadline) = deadline {
-            let _ = self.0.ready.wait_while_until(&mut state, |result| result.is_none(), deadline);
-        } else {
-            self.0.ready.wait_while(&mut state, |result| result.is_none());
+        if let Status::Pending(signal) = &mut *state {
+            // Publishing the result closes the writer and wakes every waiter.
+            let ready = match signal {
+                Some((reader, _)) => Arc::clone(reader),
+                None => {
+                    let (reader, writer) =
+                        UnixStream::pair().map_err(|error| Arc::new(access(error)))?;
+                    let reader = Arc::new(reader);
+                    *signal = Some((Arc::clone(&reader), writer));
+                    reader
+                }
+            };
+            drop(state);
+            let mut completion = PollFd::new(&*ready, PollFlags::IN);
+            let mut both;
+            let events = if let Some(socket) = peer {
+                both = [completion, PollFd::new(socket, PollFlags::IN)];
+                both.as_mut_slice()
+            } else {
+                core::slice::from_mut(&mut completion)
+            };
+            let _ = rustix::io::retry_on_intr(|| event::poll(events, None))
+                .map_err(|error| Arc::new(access(error)))?;
+            if events.first().expect("always polls the completion socket").revents().is_empty() {
+                return Err(Arc::new(access(io::ErrorKind::BrokenPipe)));
+            }
+            state = self.0.state.lock();
         }
-        match &*state {
-            Some(Outcome::Ready) => {}
-            Some(Outcome::Refused(error) | Outcome::Failed(error)) => {
-                return Err(Arc::clone(error));
-            }
-            None => {
-                return Err(Arc::new(WasmError::Other(String::from(
-                    "runtime compilation timed out",
-                ))));
-            }
+        let Status::Complete(result) = &*state else {
+            unreachable!("publication closes the completion socket")
+        };
+        match result {
+            Outcome::Ready => {}
+            Outcome::Refused(error) | Outcome::Failed(error) => return Err(Arc::clone(error)),
         }
         drop(state);
         self.0.directory.open(&self.0.name).map_err(|error| Arc::new(access(error)))
@@ -242,7 +257,7 @@ impl Forms {
     ) -> Result<PendingForm, WasmError> {
         let existing = self.codes.get(hash);
         if let Some(Some(form)) = existing
-            && !matches!(*form.0.state.lock(), Some(Outcome::Failed(_)))
+            && !matches!(*form.0.state.lock(), Status::Complete(Outcome::Failed(_)))
         {
             return Ok(form.clone());
         }
@@ -259,8 +274,11 @@ impl Forms {
         let form = Arc::new(Completion {
             directory: Arc::clone(&compiler.directory),
             name,
-            state: Mutex::new(if present { Some(Outcome::Ready) } else { None }),
-            ready: Condvar::new(),
+            state: Mutex::new(if present {
+                Status::Complete(Outcome::Ready)
+            } else {
+                Status::Pending(None)
+            }),
         });
         if !present {
             let job =
@@ -289,6 +307,7 @@ impl Compiler {
             None => Arc::new(Directory::temporary().map_err(access)?),
         };
         let pages = shared.heap_pages;
+        let background = shared.background;
         let queue =
             Arc::new(Queue { jobs: Mutex::new(Some(VecDeque::new())), ready: Condvar::new() });
         let jobs = Arc::clone(&queue);
@@ -299,7 +318,7 @@ impl Compiler {
         )]
         let thread = thread::Builder::new()
             .name(String::from("runtime-forms"))
-            .spawn(move || compile(&jobs, &engine, pages))
+            .spawn(move || compile(&jobs, &engine, pages, background))
             .map_err(access)?;
         Ok(Self { directory, queue, thread: Some(thread) })
     }
@@ -318,11 +337,11 @@ impl Drop for Compiler {
     }
 }
 
-fn compile(queue: &Queue, engine: &Engine, pages: u32) {
-    let idle = shukuzo_wasm_form::idle();
+fn compile(queue: &Queue, engine: &Engine, pages: u32, background: Background) {
+    let priority = shukuzo_wasm_form::background(background);
     // Bound: each pass takes one queued code until the executor closes the queue.
     while let Some(Job { announce, form, load }) = queue.next() {
-        let result = idle.as_ref().map_err(access).and_then(|()| load());
+        let result = priority.as_ref().map_err(access).and_then(|()| load());
         let state = match result {
             Ok(blob) => form.prepare(engine, &blob, pages),
             Err(error) => Outcome::Failed(Arc::new(error)),
@@ -348,8 +367,7 @@ fn compile(queue: &Queue, engine: &Engine, pages: u32) {
 
 impl Completion {
     fn finish(&self, state: Outcome) {
-        *self.state.lock() = Some(state);
-        let _ = self.ready.notify_all();
+        *self.state.lock() = Status::Complete(state);
     }
 
     fn prepare(&self, engine: &Engine, blob: &[u8], pages: u32) -> Outcome {

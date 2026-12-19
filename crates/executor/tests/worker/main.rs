@@ -1,5 +1,6 @@
 //! A worker has its own signal handlers, rayon registry and only the main thread.
 
+#[cfg(target_os = "linux")]
 mod grants;
 
 use core::num::NonZeroU32;
@@ -61,7 +62,8 @@ impl Layer<Registry> for Events {
             if cfg!(target_os = "linux") {
                 let sched = std::fs::read_to_string("/proc/thread-self/sched").unwrap();
                 let policy = sched.lines().find(|line| line.starts_with("policy")).unwrap();
-                assert_eq!(policy.split_once(':').unwrap().1.trim(), "5");
+                assert_eq!(policy.split_once(':').unwrap().1.trim(), "0");
+                assert_eq!(rustix::process::getpriority_process(None).unwrap(), 10);
             }
             self.0.lock().push((std::thread::current().id(), name));
         }
@@ -74,23 +76,19 @@ fn request(executor: &Executor, pages: u32) -> shukuzo_executor::PendingForm {
     executor.worker_form(&hash, move || Ok(Arc::from(wasm))).unwrap()
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test times point reads and exercises real deadlines"
-)]
+#[expect(clippy::disallowed_methods, reason = "the test times point reads during compilation")]
 fn forms<F: FnMut()>(executor: &Executor, mut read: F) {
     let events = Events::default();
     tracing::subscriber::set_global_default(Registry::default().with(events.clone())).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
     let ready = request(executor, 1);
-    drop(ready.open(deadline).unwrap());
+    drop(ready.wait(None).unwrap());
     let mut measure = || {
         let mut samples = [Duration::ZERO; 5];
         for sample in &mut samples {
             let start = Instant::now();
             for _ in 0..20 {
                 read();
-                drop(ready.open(deadline).unwrap());
+                drop(ready.wait(None).unwrap());
             }
             *sample = start.elapsed();
         }
@@ -105,19 +103,18 @@ fn forms<F: FnMut()>(executor: &Executor, mut read: F) {
         forms.push(request(executor, pages));
         forms.push(request(executor, pages));
     }
-    assert!(forms.last().unwrap().open(Instant::now()).is_err());
-    drop(ready.open(deadline).unwrap());
+    drop(ready.wait(None).unwrap());
     drop(hold);
     let busy = measure();
     assert!(busy <= baseline * 2, "20 point reads took {baseline:?} idle, {busy:?} compiling");
     for form in &forms {
-        drop(form.open(deadline).unwrap());
+        drop(form.wait(None).unwrap());
     }
     for _ in 0..2 {
         let bad = executor
             .worker_form(&sp_crypto_hashing::blake2_256(&[]), || Ok(Arc::from([])))
             .unwrap();
-        assert!(bad.open(deadline).is_err());
+        assert!(bad.wait(None).is_err());
     }
     let lines = events.0.lock();
     let thread = lines.first().unwrap().0;
@@ -128,8 +125,8 @@ fn forms<F: FnMut()>(executor: &Executor, mut read: F) {
     eprintln!("20 point reads with form opens took {baseline:?} idle, {busy:?} compiling");
 }
 
-#[expect(clippy::disallowed_methods, reason = "the deadline only fails a stalled compiler")]
 fn main() {
+    #[cfg(target_os = "linux")]
     #[expect(clippy::disallowed_methods, reason = "the zygote starts before any threads")]
     if std::env::var_os(shukuzo_workers::zygote::SOCKET).is_some() {
         grants::zygote();
@@ -180,6 +177,7 @@ fn main() {
         std::io::stdout().write_all(&output).unwrap();
         return;
     }
+    #[cfg(target_os = "linux")]
     grants::check_limits();
     let directory = shukuzo_test_utils::directory::scratch();
     let executor =
@@ -191,11 +189,10 @@ fn main() {
     };
     let fixed =
         executor.execute_call(&mut ext, &code, "run", &input, CallContext::Offchain).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
     for (identity, bytes) in [(&hash, &wasm), (&next, &other)] {
         let blob = Arc::from(bytes.as_slice());
         let form = executor.worker_form(identity, move || Ok(blob)).unwrap();
-        drop(std::fs::File::from(form.open(deadline).unwrap()));
+        drop(std::fs::File::from(form.wait(None).unwrap()));
     }
     let engine = std::fs::read_dir(directory.path()).unwrap().next().unwrap().unwrap().path();
     let output = shukuzo_test_utils::process::test_command_in("worker", &engine)

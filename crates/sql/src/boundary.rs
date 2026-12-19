@@ -150,7 +150,7 @@ impl Failure {
             }
             Self::MissingHead => crate::error::converted(StoreError::MissingHead),
             Self::Limit => DataFusionError::ResourcesExhausted(format!(
-                "node call memory exceeds CALL_BYTES ({CALL_BYTES} bytes)"
+                "node call memory exceeds {CALL_BYTES} bytes"
             )),
             Self::Malformed => DataFusionError::Internal(String::from("malformed statement frame")),
             Self::Closed => DataFusionError::Internal(String::from("statement socket closed")),
@@ -252,6 +252,9 @@ pub(crate) fn loopback(
     requested: Option<&BlockId<Block>>,
     reads: ReadGate,
 ) -> Result<Arc<Client>, DataFusionError> {
+    let (client, server) = UnixStream::pair().map_err(|error| Failure::from(error).into_error())?;
+    let server = Arc::new(server);
+    let peer = Arc::clone(&server);
     let store = Arc::downgrade(view.store());
     let forms: Arc<Forms> = Arc::new(move |code, charge| {
         import::check(charge)?;
@@ -259,7 +262,7 @@ pub(crate) fn loopback(
         let pending =
             store.worker_form(&code.hash()).map_err(crate::error::external("runtime form"))?;
         pending
-            .wait()
+            .wait(Some(&peer))
             .map(std::fs::File::from)
             .map_err(|error| Failure::from(crate::error::external("runtime form")(error)))
     });
@@ -268,7 +271,6 @@ pub(crate) fn loopback(
     else {
         return Err(Failure::MissingHead.into_error());
     };
-    let (client, server) = UnixStream::pair().map_err(|error| Failure::from(error).into_error())?;
     #[expect(
         clippy::disallowed_methods,
         reason = "the loopback client owns and joins its server thread when its socket drops"
@@ -276,7 +278,7 @@ pub(crate) fn loopback(
     let handle = std::thread::Builder::new()
         .name(String::from("sql-boundary-loopback"))
         .spawn(move || {
-            let (Ok(()) | Err(_)) = serve(Arc::new(server), |socket| socket, Some(publication));
+            let (Ok(()) | Err(_)) = serve(server, |socket| socket, Some(publication));
         })
         .map_err(|error| Failure::from(error).into_error())?;
     let Some(mut connected) = Client::connect(client).map_err(Failure::into_error)? else {
@@ -438,15 +440,13 @@ pub(crate) trait Reply {
 }
 type Answer<T> = Result<<T as Reply>::Value, Failure>;
 
-/// Each row declares a request, its reply and the inputs for its socket law.
-/// For example, `Gather gather(blocks: Vec<u32> = tests::timed()) -> Times` sends
-/// `Request::Gather(Gather { blocks })` and dispatches to `Node::gather`.
+/// Each row declares a request, its client method and reply.
 macro_rules! requests {
     (@call StateOpen $client:ident, $args:ident) => { $client.wire.lock().open($args) };
     (@call $other:ident $client:ident, $args:ident) => { $client.wire.lock().call(&Request::$other($args)) };
     (@reply StateOpen $node:ident, $reply:ident) => { $node.output.lock().open(&$reply) };
     (@reply $other:ident $node:ident, $reply:ident) => { $node.output.lock().reply(&$reply) };
-    ($open:ident; $($variant:ident $([$($derive:ident),*])? $name:ident ($($arg:ident: $ty:ty = $($sample:ident)::+ $(($($value:ident),*))? $(.$field:ident)?),*) -> $reply:ty $(=> $check:ident)? $(, $binding:ident)*;)*) => {
+    ($($variant:ident $([$($derive:ident),*])? $name:ident ($($arg:ident: $ty:ty),*) -> $reply:ty;)*) => {
         $(#[derive($($($derive,)*)? Decode, Encode)] pub(crate) struct $variant { $($arg: $ty),* }
         impl Reply for $variant { type Value = $reply; })*
         #[expect(
@@ -479,76 +479,60 @@ macro_rules! requests {
                 }),* }
             }
         }
-        #[cfg(test)] fn compare(client: &Client, direct: &mut Node<Vec<u8>>) {
-            let $open = client.open();
-            $(let $name = |direct: &mut Node<Vec<u8>>| {
-                let mut charge = direct.budget.charge(0).unwrap();
-                let inputs = || $variant { $($arg: $($sample)::+ $(($($value),*))? $(.$field)?),* };
-                let expected = direct.$name(inputs(), &mut charge);
-                let $variant { $($arg),* } = inputs();
-                let actual = client.$name($($arg),*);
-                let mut bytes = core::mem::take(&mut *direct.output.lock());
-                let expected = expected.map(|value| { value.encode_to(&mut bytes); bytes });
-                assert_eq!(actual.as_ref().map(Encode::encode).map_err(Clone::clone), expected, stringify!($name));
-                actual
-            };
-            tests::sample!($name, direct $(=> $check)? $(, $binding)*);)*
-        }
     };
 }
 
 requests! {
-    open;
-    Numbers numbers(hashes: Vec<H256> = tests::known(open)) -> Vec<Option<u32>> => numbers;
-    Headers finalized(blocks: Vec<u32> = tests::points()) -> Vec<Option<Header>> => present;
-    RequireState require_state_range(blocks: Blocks = tests::blocks()) -> ();
-    RequireTime require_time(blocks: Blocks = tests::blocks()) -> ();
-    Shorter shorter_durations(blocks: Blocks = tests::blocks()) -> bool;
-    Gather gather(blocks: Vec<u32> = tests::timed()) -> Times => times;
-    Resolve resolve(instants: Vec<(i128, String)> = tests::instants()) -> Vec<u32> => resolved;
-    First first_time(blocks: Blocks = tests::blocks(), at_least_ms: i128 = i128::default()) -> u32;
-    DeclaredNames declared_names(kind: Kind = Kind::Storage, states: Blocks = tests::states()) -> Names;
-    Declared declarations(kind: Kind = Kind::Storage, pallet: String = tests::name().pallet, member: String = tests::name().name, through: u32 = tests::LAST) -> Declarations;
-    Runs declaration_runs(kind: Kind = Kind::Extension, pallet: String = String::new(), member: String = String::new(), blocks: Blocks = tests::blocks()) -> Declarations;
-    Timeline timeline(kind: Kind = Kind::Sources, pallet: String = String::new(), member: String = String::new(), blocks: Blocks = tests::blocks()) -> Vec<declared::Row>;
-    Runtimes runtime_runs(blocks: Blocks = tests::blocks()) -> Vec<declared::Run>;
-    PostState [Clone, Copy] post_state_runtime(block: u32 = tests::LAST) -> Option<declared::Run>;
-    Selection [Clone, Copy] selection(block: u32 = tests::FIRST) -> (Blocks, declared::Runtime);
-    Storage storage_at(name: declared::StorageName = tests::name(), block: u32 = tests::FIRST) -> declared::Resolved;
-    Outers [Clone, Copy] outers_at(state: u32 = tests::FIRST, needed: declared::References = declared::References::default()) -> (Blocks, [Option<Stored>; 2]);
-    Errors [Clone, Copy] errors_at(state: u32 = tests::FIRST) -> declared::ErrorsAt;
-    StartDefinitions [Clone, Copy] definitions(kind: Kind = Kind::Storage, through: u32 = tests::LAST) -> Handle, names;
-    NextDefinitions [Clone, Copy] next_definitions(id: Handle = names, limit: NonZeroU32 = NonZeroU32::MIN) -> Batch<NameRun<String, declared::Unread>> => definition;
-    Layouts layouts(id: Handle = names, values: Vec<LayoutRequest> = tests::layout()) -> Vec<Option<(u32, [Option<Stored>; 2])>> => present;
-    Executed executed_codes(states: Blocks = tests::states(), blocks: Blocks = tests::blocks()) -> Vec<declared::Execution>;
-    RecordBatch records(hashes: Vec<[u8; 32]> = tests::hash(open), metadata: bool = true) -> Records => metadata;
-    Point require_point(entry: Entry = tests::entry(), block: u32 = tests::FIRST) -> u32;
-    Pairs point_pairs(entry: Entry = tests::entry(), pairs: Vec<(Option<Vec<u8>>, u32)> = tests::pairs(), provenance: Provenance = Provenance::Applied) -> (Vec<Option<file::Row>>, Reads);
-    Writes key_write_ranges(entry: Entry = tests::entry(), key: Vec<u8> = tests::key(), blocks: Blocks = tests::blocks()) -> Vec<Blocks>;
-    AsOf as_of_rows(entry: Entry = tests::entry(), block: u32 = tests::FIRST, prefix: Vec<u8> = tests::prefix(), rows: NonZeroU32 = NonZeroU32::MIN, provenance: Provenance = Provenance::Reported) -> Handle, point;
-    NextPoint [Clone, Copy] next_point(id: Handle = point) -> Option<(Vec<file::Row>, Reads)>;
-    StartHistory history(inputs: Vec<Requested> = tests::history()) -> Handle, history;
-    Kept kept(id: Handle = history, entry: Entry = tests::entry(), blocks: Blocks = tests::blocks()) -> Batch<Blocks> => kept;
-    Require require(id: Handle = history, entries: BTreeSet<Entry> = tests::entries(), blocks: Blocks = tests::blocks()) -> ();
-    StartScan scan(id: Handle = history, storage: file::Storage = tests::changes(), blocks: Blocks = tests::blocks(), direction: Direction = Direction::Forward, prefix: Option<Vec<u8>> = None) -> Handle, versions, counter;
-    Visit [Clone, Copy] visit(id: Handle = versions, rows: NonZeroU32 = NonZeroU32::MIN) -> (Batch<Version<Vec<u8>>>, Progress<Reads>) => rows;
-    Count [Clone, Copy] count_storage(id: Handle = counter, rows: NonZeroU32 = NonZeroU32::MIN) -> (Option<u64>, Reads) => count;
-    BlockHeaders headers(id: Handle = history, ranges: Vec<Blocks> = tests::ranges(), direction: Direction = Direction::Forward) -> (Batch<Vec<u8>>, (u64, u64, u64)) => rows;
-    BlockBodies bodies(id: Handle = history, blocks: Vec<u32> = tests::points()) -> (Vec<Option<Vec<Vec<u8>>>>, u64) => bodies;
-    Indexed indexed_from(entry: Entry = Entry::Extrinsics, occurrence: Occurrence = Occurrence::Hashes, first: u32 = tests::FIRST) -> Option<u32>;
-    IndexSpan index_span(entry: Entry = Entry::Extrinsics, occurrence: Occurrence = Occurrence::Hashes, block: u32 = tests::FIRST) -> Blocks;
-    Extent kept_extent(entry: Entry = tests::entry(), blocks: Blocks = tests::blocks(), direction: Direction = Direction::Forward) -> (Blocks, Option<Failure>);
-    EncodingRun lookup_encoding_run(entry: Entry = Entry::Extrinsics, occurrence: Occurrence = Occurrence::Hashes, block: u32 = tests::FIRST) -> Blocks;
-    PrepareLookup prepare_lookup(entry: Entry = Entry::Extrinsics, occurrence: Occurrence = Occurrence::Hashes, blocks: Blocks = tests::blocks(), direction: Direction = Direction::Forward) -> Lookup, lookup;
-    Encoding [Clone, Copy] encoding(id: Handle = lookup.id, block: u32 = tests::FIRST) -> import::LookupDeclarations;
-    Sources [Clone, Copy] source_names(id: Handle = lookup.id, block: u32 = tests::FIRST) -> (Blocks, Arc<declared::Definition>);
-    Seek seek(id: Handle = lookup.id, prefix: Vec<u8> = tests::digest(), direction: Direction = Direction::Forward) -> ();
-    NextPostings [Clone, Copy] postings(id: Handle = lookup.id, rows: NonZeroU32 = NonZeroU32::MIN) -> (Batch<(file::Row, bool)>, u64) => rows;
-    StateOpen state_open(block: u32 = tests::FIRST, have: Option<[u8; 32]> = None) -> Opened, opened;
-    StateGet state_get(handle: Handle = opened.handle, child: Option<Vec<u8>> = None, key: Vec<u8> = tests::key()) -> Option<Vec<u8>>;
-    StatePage state_page(handle: Handle = opened.handle, child: Option<Vec<u8>> = None, prefix: Vec<u8> = tests::prefix(), start: Vec<u8> = Vec::new(), bytes: u32 = u32::MAX) -> (Page, bool);
-    StateNode state_node(handle: Handle = opened.handle, child: Option<Vec<u8>> = None, hash: H256 = opened.root, prefix: (Vec<u8>, Option<u8>) = tests::root()) -> Option<Vec<u8>>;
-    Release [Clone, Copy] release(id: Handle = versions) -> ();
+    Numbers numbers(hashes: Vec<H256>) -> Vec<Option<u32>>;
+    Headers finalized(blocks: Vec<u32>) -> Vec<Option<Header>>;
+    RequireState require_state_range(blocks: Blocks) -> ();
+    RequireTime require_time(blocks: Blocks) -> ();
+    Shorter shorter_durations(blocks: Blocks) -> bool;
+    Gather gather(blocks: Vec<u32>) -> Times;
+    Resolve resolve(instants: Vec<(i128, String)>) -> Vec<u32>;
+    First first_time(blocks: Blocks, at_least_ms: i128) -> u32;
+    DeclaredNames declared_names(kind: Kind, states: Blocks) -> Names;
+    Declared declarations(kind: Kind, pallet: String, member: String, through: u32) -> Declarations;
+    Runs declaration_runs(kind: Kind, pallet: String, member: String, blocks: Blocks) -> Declarations;
+    Timeline timeline(kind: Kind, pallet: String, member: String, blocks: Blocks) -> Vec<declared::Row>;
+    Runtimes runtime_runs(blocks: Blocks) -> Vec<declared::Run>;
+    PostState [Clone, Copy] post_state_runtime(block: u32) -> Option<declared::Run>;
+    Selection [Clone, Copy] selection(block: u32) -> (Blocks, declared::Runtime);
+    Storage storage_at(name: declared::StorageName, block: u32) -> declared::Resolved;
+    Outers [Clone, Copy] outers_at(state: u32, needed: declared::References) -> (Blocks, [Option<Stored>; 2]);
+    Errors [Clone, Copy] errors_at(state: u32) -> declared::ErrorsAt;
+    StartDefinitions [Clone, Copy] definitions(kind: Kind, through: u32) -> Handle;
+    NextDefinitions [Clone, Copy] next_definitions(id: Handle, limit: NonZeroU32) -> Batch<NameRun<String, declared::Unread>>;
+    Layouts layouts(id: Handle, values: Vec<LayoutRequest>) -> Vec<Option<(u32, [Option<Stored>; 2])>>;
+    Executed executed_codes(states: Blocks, blocks: Blocks) -> Vec<declared::Execution>;
+    RecordBatch records(hashes: Vec<[u8; 32]>, metadata: bool) -> Records;
+    Point require_point(entry: Entry, block: u32) -> u32;
+    Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Vec<u8>>, u32)>, provenance: Provenance) -> (Vec<Option<file::Row>>, Reads);
+    Writes key_write_ranges(entry: Entry, key: Vec<u8>, blocks: Blocks) -> Vec<Blocks>;
+    AsOf as_of_rows(entry: Entry, block: u32, prefix: Vec<u8>, rows: NonZeroU32, provenance: Provenance) -> Handle;
+    NextPoint [Clone, Copy] next_point(id: Handle) -> Option<(Vec<file::Row>, Reads)>;
+    StartHistory history(inputs: Vec<Requested>) -> Handle;
+    Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Batch<Blocks>;
+    Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
+    StartScan scan(id: Handle, storage: file::Storage, blocks: Blocks, direction: Direction, prefix: Option<Vec<u8>>) -> Handle;
+    Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Batch<Version<Vec<u8>>>, Progress<Reads>);
+    Count [Clone, Copy] count_storage(id: Handle, rows: NonZeroU32) -> (Option<u64>, Reads);
+    BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Batch<Vec<u8>>, (u64, u64, u64));
+    BlockBodies bodies(id: Handle, blocks: Vec<u32>) -> (Vec<Option<Vec<Vec<u8>>>>, u64);
+    Indexed indexed_from(entry: Entry, occurrence: Occurrence, first: u32) -> Option<u32>;
+    IndexSpan index_span(entry: Entry, occurrence: Occurrence, block: u32) -> Blocks;
+    Extent kept_extent(entry: Entry, blocks: Blocks, direction: Direction) -> (Blocks, Option<Failure>);
+    EncodingRun lookup_encoding_run(entry: Entry, occurrence: Occurrence, block: u32) -> Blocks;
+    PrepareLookup prepare_lookup(entry: Entry, occurrence: Occurrence, blocks: Blocks, direction: Direction) -> Lookup;
+    Encoding [Clone, Copy] encoding(id: Handle, block: u32) -> import::LookupDeclarations;
+    Sources [Clone, Copy] source_names(id: Handle, block: u32) -> (Blocks, Arc<declared::Definition>);
+    Seek seek(id: Handle, prefix: Vec<u8>, direction: Direction) -> ();
+    NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Batch<(file::Row, bool)>, u64);
+    StateOpen state_open(block: u32, have: Option<[u8; 32]>) -> Opened;
+    StateGet state_get(handle: Handle, child: Option<Vec<u8>>, key: Vec<u8>) -> Option<Vec<u8>>;
+    StatePage state_page(handle: Handle, child: Option<Vec<u8>>, prefix: Vec<u8>, start: Vec<u8>, bytes: u32) -> (Page, bool);
+    StateNode state_node(handle: Handle, child: Option<Vec<u8>>, hash: H256, prefix: (Vec<u8>, Option<u8>)) -> Option<Vec<u8>>;
+    Release [Clone, Copy] release(id: Handle) -> ();
 }
 
 impl<Dest: Output + Send + 'static> Node<Dest> {
@@ -743,14 +727,11 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         for (position, hash) in hashes.into_iter().enumerate() {
             import::check_batch(charge, position)?;
             let mut held = charge.split(0);
-            let mut column = arrow::array::BinaryBuilder::with_capacity(0, 0);
-            let version = shukuzo_store::runtime::record(
+            let (version, bytes) = shukuzo_store::runtime::record(
                 &self.view,
                 &hash,
-                if metadata { Some((&mut column, &mut held)) } else { None },
+                if metadata { Some(&mut held) } else { None },
             )?;
-            let built = column.finish();
-            let bytes = if metadata { Some(built.value(0)) } else { None };
             sink.row((RecordedVersion(version), bytes));
         }
         Ok(sink.finish(&()))

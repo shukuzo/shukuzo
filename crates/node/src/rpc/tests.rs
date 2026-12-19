@@ -1423,6 +1423,8 @@ async fn runtime_version_answers_without_compiling() {
             .map(|()| String::from_utf8(output).unwrap())
     };
     let blocks = [store.chain().genesis().hash(), first.hash(), second.hash()];
+    // reason: genesis queues the worker form on the compiler thread.
+    drop(store.worker_form(&store.chain().code().hash()).unwrap().wait(None).unwrap());
     let prepared = (files(stored.path()), files(compiled.path()));
     let mut answers = Vec::new();
     for method in ["state_getRuntimeVersion", "chain_getRuntimeVersion"] {

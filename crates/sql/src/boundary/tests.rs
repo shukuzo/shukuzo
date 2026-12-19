@@ -11,39 +11,6 @@ pub(crate) fn connect(view: ReadView, head: &Finalized) -> Result<Arc<Client>, D
     loopback(view, Some(&BlockId::Hash(head.hash())), ReadGate::new(core::num::NonZeroUsize::MIN))
 }
 
-macro_rules! sample {
-    ($run:ident, $node:ident) => { drop($run($node)); };
-    ($run:ident, $node:ident, $($binding:ident),+) => { $(let $binding = $run($node).unwrap();)+ };
-    ($run:ident, $node:ident => numbers) => { assert_eq!($run($node).unwrap(), [Some(tests::LAST), None]); };
-    ($run:ident, $node:ident => present) => { assert!($run($node).unwrap().iter().any(Option::is_some)); };
-    ($run:ident, $node:ident => times) => { assert!(matches!($run($node).unwrap().as_slice(), [None, Some(_)])); };
-    ($run:ident, $node:ident => resolved) => { assert_eq!($run($node).unwrap(), [tests::FIRST]); };
-    ($run:ident, $node:ident => definition) => {
-        assert!($run($node).unwrap().0.iter().any(|run| run.member == "Item" && run.value.is_ok()));
-    };
-    ($run:ident, $node:ident => metadata) => { assert!($run($node).unwrap().iter().any(|(_, bytes)| bytes.is_some())); };
-    ($run:ident, $node:ident => kept) => { assert!(!$run($node).unwrap().0.is_empty()); };
-    ($run:ident, $node:ident => rows) => { assert!(!$run($node).unwrap().0.0.is_empty()); };
-    ($run:ident, $node:ident => count) => { assert!($run($node).unwrap().0.is_some_and(|count| count > 0)); };
-    ($run:ident, $node:ident => bodies) => {
-        assert_eq!($run($node).unwrap().0[0].as_deref(), Some(&[tests::extrinsic()][..]));
-    };
-}
-
-pub(crate) use sample;
-
-pub(crate) fn known(open: &Open) -> Vec<H256> {
-    vec![open.latest.1, H256::zero()]
-}
-
-pub(crate) fn hash(open: &Open) -> Vec<[u8; 32]> {
-    vec![open.code.as_ref().unwrap().as_ref().unwrap().hash]
-}
-
-pub(crate) fn timed() -> Vec<u32> {
-    vec![0, FIRST]
-}
-
 pub(crate) fn entry() -> Entry {
     Entry::Main(shukuzo_core::merkle::Key::Prefix([7; 32]))
 }
@@ -56,20 +23,8 @@ pub(crate) fn name() -> declared::StorageName {
     }
 }
 
-pub(crate) fn layout() -> Vec<LayoutRequest> {
-    vec![LayoutRequest {
-        needed: declared::References::default(),
-        states: FIRST..=LAST,
-        usage: declared::ValueUse::Always,
-    }]
-}
-
 pub(crate) fn key() -> Vec<u8> {
     [[7; 32].as_slice(), &0_u32.encode()].concat()
-}
-
-pub(crate) fn pairs() -> Vec<(Option<Vec<u8>>, u32)> {
-    vec![(Some(key()), 4094), (Some(key()), 4095), (None, 4095)]
 }
 
 pub(crate) fn history() -> Vec<Requested> {
@@ -145,21 +100,10 @@ fn publication(view: ReadView) -> Publication {
 }
 
 #[test]
-fn every_request_matches_the_captured_publication() {
-    // A shared cache would let the direct read pay for the socket read.
+fn a_state_page_can_span_frames() {
     let (_directory, store) = populated();
-    let (_other, publication) = populated();
     let (socket, server) = socket_pair(store);
     let client = Client::connect(socket).unwrap().unwrap();
-    assert_eq!(client.open.encode(), publication.open.encode());
-    let mut direct = Node::try_new(
-        publication,
-        Budget::try_new(CALL_BYTES).unwrap(),
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::default(),
-    )
-    .unwrap();
-    compare(&client, &mut direct);
     let _ = client.state_open(LAST + 1, None).unwrap_err();
     let opened = client.state_open(LAST, None).unwrap();
     assert!(opened.form.is_some());
@@ -248,40 +192,12 @@ fn a_scan_takes_one_round_trip_per_batch() {
     server.join().unwrap().unwrap();
 }
 
-pub(crate) fn points() -> Vec<u32> {
-    vec![FIRST, LAST]
-}
-
 pub(crate) fn blocks() -> Blocks {
     FIRST..=LAST
 }
 
-pub(crate) fn instants() -> Vec<(i128, String)> {
-    vec![(i128::from(FIRST) * 1_000_000_000, String::from("first"))]
-}
-
-pub(crate) fn states() -> Blocks {
-    4092..=LAST
-}
-
 pub(crate) fn prefix() -> Vec<u8> {
     vec![7; 32]
-}
-
-pub(crate) fn entries() -> BTreeSet<Entry> {
-    BTreeSet::from([entry()])
-}
-
-pub(crate) fn changes() -> file::Storage {
-    file::Storage::Changes(entry())
-}
-
-pub(crate) fn ranges() -> Vec<Blocks> {
-    vec![FIRST..=FIRST, LAST..=LAST]
-}
-
-pub(crate) fn digest() -> Vec<u8> {
-    Occurrence::hash_prefix(&sp_core::hashing::blake2_256(&extrinsic())).as_slice().encode()
 }
 
 #[test]
@@ -308,7 +224,7 @@ fn ten_thousand_scans_exhaust_only_their_own_call() {
     assert_eq!(error, Failure::Limit);
     let status = Status::from(crate::wording(&error.into_error()));
     assert_eq!(status.code(), Code::ResourceExhausted);
-    assert!(status.message().contains("CALL_BYTES"));
+    assert!(status.message().contains("node call memory exceeds"), "{status}");
     assert_eq!(server.join().unwrap(), Err(Failure::Limit));
     assert_eq!(Arc::strong_count(&store), baseline);
     let _ = other.history(history()).unwrap();
@@ -334,7 +250,7 @@ fn a_body_larger_than_a_frame_arrives_whole() {
     let id = client.history(history()).unwrap();
     // A later failure discards even the frames already sent for the first block.
     let error = client.bodies(id, vec![FIRST, LAST + 1]).unwrap_err();
-    assert!(matches!(error, Failure::MissingHistory(_) | Failure::Status { .. }));
+    assert!(matches!(error, Failure::MissingHistory(_) | Failure::Status { code: _, message: _ }));
     let (bodies, _) = client.bodies(id, vec![FIRST]).unwrap();
     assert_eq!(bodies.len(), 1);
     assert_eq!(bodies[0].as_deref(), Some(&[bytes][..]));

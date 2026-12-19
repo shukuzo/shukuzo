@@ -4856,9 +4856,15 @@ async fn a_node_reopened_with_its_heads_apart_finalizes_on_a_justification() {
     proving.stop().await;
 }
 
+/// Finalizing past the held tip keeps the SDK from trying to download the competing fork
+/// in reverse and getting disconnected for repeated requests before it serves block one.
+fn competing_chain() -> Vec<(Header, Option<Vec<u8>>)> {
+    proven_chain(&generated::genesis(), 1, 2100, 0, &[2100])
+}
+
 /// A chain that branches below the committed head is refused at import, and the node says what
 /// to do: it commits one chain from genesis past its bound, to 991 of 2,000 blocks, and a second
-/// peer offers another chain that shares only genesis and finalized 1,600. The node refuses its
+/// peer offers another chain that shares only genesis and finalized 2,100. The node refuses its
 /// first block, holds the branch with the action, and stays on its own chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chain_branching_below_the_committed_head_is_refused() {
@@ -4867,9 +4873,9 @@ async fn a_chain_branching_below_the_committed_head_is_refused() {
     let target_directory = shukuzo_test_utils::directory::scratch();
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let held_blocks = proven_chain(&generated::genesis(), 1, 2000, 0, &[]);
-    let proving_blocks = proven_chain(&generated::genesis(), 1, 2100, 0, &[1600]);
+    let proving_blocks = competing_chain();
     assert_ne!(held_blocks[0].0.hash(), proving_blocks[0].0.hash());
-    let (proven, last) = (proving_blocks[1599].0.clone(), proving_blocks[2099].0.clone());
+    let last = proving_blocks.last().unwrap().0.hash();
     let mut held = sdk_node::<Litep2pNetworkBackend>(
         &input,
         held_directory.path(),
@@ -4909,10 +4915,10 @@ async fn a_chain_branching_below_the_committed_head_is_refused() {
     );
     proving.imports.import_blocks(BlockOrigin::Own, incoming(&proving_blocks));
     until(
-        "the second SDK node holds 2,100 blocks and finalized 1,600",
+        "the second SDK node finalizes 2,100",
         &mut [("proving", &mut proving.tasks)],
         &proving.client,
-        |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
+        |info| info.best_hash == last && info.finalized_hash == last,
     )
     .await;
     let holding = node.store.holding().watch();
@@ -5009,7 +5015,7 @@ async fn full_sync_finalizes_across_an_undeclared_forced_change() {
 
 /// A peer whose chain runs through a block this node's chain input lists as bad leaves the node
 /// on its own chain, though that peer finalized past the block: the node commits another chain
-/// from genesis past its bound, and the peer offers 2,100 blocks finalized at 1,600 whose first
+/// from genesis past its bound, and the peer offers 2,100 finalized blocks whose first
 /// block is listed. The node refuses that block by the list, before the committed head would,
 /// and keeps its chain and its store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5019,12 +5025,12 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
     let target_directory = shukuzo_test_utils::directory::scratch();
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let held_blocks = proven_chain(&generated::genesis(), 1, 2000, 0, &[]);
-    let proving_blocks = proven_chain(&generated::genesis(), 1, 2100, 0, &[1600]);
+    let proving_blocks = competing_chain();
     let refused = proving_blocks[0].0.hash();
     let mut listing: serde_json::Value = serde_json::from_slice(&input).unwrap();
     listing["badBlocks"] = json!([format!("{refused:#x}")]);
     let listing = serde_json::to_vec(&listing).unwrap();
-    let (proven, last) = (proving_blocks[1599].0.clone(), proving_blocks[2099].0.clone());
+    let last = proving_blocks.last().unwrap().0.hash();
     let mut held = sdk_node::<Litep2pNetworkBackend>(
         &input,
         held_directory.path(),
@@ -5063,10 +5069,10 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
     );
     proving.imports.import_blocks(BlockOrigin::Own, incoming(&proving_blocks));
     until(
-        "the second SDK node holds 2,100 blocks and finalized 1,600",
+        "the second SDK node finalizes 2,100",
         &mut [("proving", &mut proving.tasks)],
         &proving.client,
-        |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
+        |info| info.best_hash == last && info.finalized_hash == last,
     )
     .await;
     node.network.add_reserved_peer(proving.address()).unwrap();

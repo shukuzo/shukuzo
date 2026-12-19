@@ -4,15 +4,13 @@ use std::fs::File;
 use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode, Output};
-use parking_lot::Mutex;
-use rustix::fs::{self, OFlags};
+use parking_lot::{Condvar, Mutex};
 use shukuzo_core::memory::Charge;
 use shukuzo_store::runtime::{Code, RecordedVersion};
 use shukuzo_store::{BlockTrie, import};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_storage::ChildInfo;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::boundary::{
     self, Answer, Failure, Handle, Node, Sink, StateGet, StateNode, StateOpen, StatePage, Streamed,
@@ -40,23 +38,47 @@ pub struct Opened {
 
 /// The node shares this gate across all statement publications.
 #[derive(Debug, Clone)]
-pub struct ReadGate(Arc<Semaphore>);
+pub struct ReadGate(Arc<Gate>);
+
+#[derive(Debug)]
+struct Gate {
+    free: Mutex<usize>,
+    waiting: Condvar,
+}
 
 impl ReadGate {
     /// One read pass at a time per serving core.
     pub fn new(cores: NonZeroUsize) -> Self {
-        Self(Arc::new(Semaphore::new(cores.get())))
+        Self(Arc::new(Gate { free: Mutex::new(cores.get()), waiting: Condvar::new() }))
     }
 
-    pub(crate) fn enter(&self) -> OwnedSemaphorePermit {
-        futures::executor::block_on(Arc::clone(&self.0).acquire_owned())
-            .expect("the reads gate never closes")
+    fn enter(&self) -> Permit {
+        let mut free = self.0.free.lock();
+        if *free == 0 {
+            self.0.waiting.wait(&mut free);
+        } else {
+            *free -= 1;
+        }
+        Permit(self.clone())
+    }
+}
+
+#[clippy::has_significant_drop]
+struct Permit(ReadGate);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let gate = &self.0.0;
+        let mut free = gate.free.lock();
+        if !gate.waiting.notify_one() {
+            *free += 1;
+        }
     }
 }
 
 /// Shared by the frame writer and the budget's pass check on the serving thread.
 #[derive(Default)]
-pub(crate) struct Pass(Mutex<Option<OwnedSemaphorePermit>>);
+pub(crate) struct Pass(Mutex<Option<Permit>>);
 
 impl Pass {
     pub(crate) fn begin(&self, gate: &ReadGate) {
@@ -67,9 +89,19 @@ impl Pass {
         *self.0.lock() = None;
     }
 
+    pub(crate) fn give_turn(&self) {
+        let held = self.0.lock();
+        let Some(Permit(ReadGate(gate))) = held.as_ref() else { return };
+        // parking_lot never wakes spuriously. A notification transfers the permit directly.
+        let mut free = gate.free.lock();
+        if gate.waiting.notify_one() {
+            gate.waiting.wait(&mut free);
+        }
+    }
+
     pub(crate) fn outside<T, F: FnOnce() -> T>(&self, work: F) -> T {
         let Some(permit) = self.0.lock().take() else { return work() };
-        let gate = ReadGate(Arc::clone(permit.semaphore()));
+        let gate = permit.0.clone();
         drop(permit);
         let result = work();
         self.begin(&gate);
@@ -155,14 +187,7 @@ impl<Dest: Output> Node<Dest> {
         let form = if have == Some(hash) {
             None
         } else {
-            let file = self.pass.outside(|| (self.forms)(code, charge))?;
-            if fs::fcntl_getfl(&file)?.intersects(OFlags::WRONLY | OFlags::RDWR) {
-                return Err(Failure::Status {
-                    code: i32::from(tonic::Code::Internal),
-                    message: String::from("compiled form is writable"),
-                });
-            }
-            Some(file)
+            Some(self.pass.outside(|| (self.forms)(code, charge))?)
         };
         import::check(charge)?;
         charge.grow(code.version().encoded_size())?;

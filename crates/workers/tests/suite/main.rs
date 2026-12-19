@@ -114,19 +114,15 @@ fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         b'c' => linux::compete(socket),
         #[cfg(target_os = "linux")]
-        b'C' => linux::c_malloc_grant(socket),
-        #[cfg(target_os = "linux")]
         b'f' => linux::non_data_failure(socket),
         #[cfg(target_os = "linux")]
         b'u' => linux::map_unmap(socket),
         #[cfg(target_os = "linux")]
-        b'v' => linux::vec_push(socket),
-        #[cfg(target_os = "linux")]
-        b'l' => linux::hysteresis_loop(socket),
-        #[cfg(target_os = "linux")]
         b'F' => linux::map_fixed_settle(socket),
         #[cfg(target_os = "linux")]
         b'W' => linux::walk_128g(socket),
+        #[cfg(target_os = "linux")]
+        b'T' => linux::tight_past_4g(),
         #[cfg(target_os = "linux")]
         b'H' => linux::hold_pool(socket),
         #[cfg(target_os = "linux")]
@@ -308,7 +304,9 @@ fn main() {
     }
     let mode = std::env::args().nth(1).unwrap_or_default();
     if mode != "node" {
-        check_minimum_budget();
+        if cfg!(target_os = "linux") {
+            check_minimum_budget();
+        }
         check_per_core_saturation();
     }
     #[cfg(target_os = "linux")]
@@ -316,6 +314,7 @@ fn main() {
         linux::node_death();
         linux::pre_fork_burst();
         linux::check_walk_128g();
+        linux::check_tight_past_4g();
     }
     // A descriptor left open across exec must not reach a worker.
     let inherited = std::fs::File::open("/dev/null").unwrap();
@@ -329,14 +328,11 @@ fn main() {
     });
     drop(inherited);
     let report = String::from_utf8(output).unwrap();
-    let darwin = cfg!(target_os = "macos");
-    let expected = if darwin { "not enforced" } else { "enforced" };
-    if darwin {
-        assert!(report.contains("query memory 1073741824 bytes, image unknown, "), "{report}");
-    } else {
-        assert!(report.contains("query memory 1073741824 bytes, image "), "{report}");
-    }
-    assert!(report.contains(&format!("32 max workers, limit {expected}\n")), "{report}");
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        report.contains("query memory is not bounded on this platform, 32 max workers"),
+        "{report}"
+    );
     #[cfg(target_os = "linux")]
     {
         assert!(report.contains("query zygote stopped (signal: 9"), "{report}");
@@ -345,7 +341,7 @@ fn main() {
             1,
             "duplicate abnormal endings must log only once: {report}"
         );
-        assert!(report.contains("query_worker_abnormal_endings"), "{report}");
+        assert!(report.contains("32 max workers, limit enforced"), "{report}");
     }
     println!("{report}");
 }

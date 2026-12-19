@@ -21,7 +21,12 @@ pub fn store_outer<F: FnMut(Binding<'_>) -> Result<Vec<(String, u32)>, Alignment
     aliases: F,
 ) -> Stored {
     let bytes = walk::encode(kind, wire, aliases).unwrap();
-    Stored::read(&bytes, &mut Charge::default()).unwrap()
+    let stored = Stored::read(&bytes, &mut Charge::default()).unwrap();
+    assert_eq!(
+        parity_scale_codec::Encode::encode(&stored),
+        parity_scale_codec::Encode::encode(&bytes)
+    );
+    stored
 }
 
 pub fn stored_outers(runtime: &Runtime<'_>) -> Result<[Option<Stored>; 2], SchemaError> {
