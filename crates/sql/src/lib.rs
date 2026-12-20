@@ -3,7 +3,7 @@
 
 #![expect(
     unsafe_code,
-    reason = "UNSAFE-2 entry 1: receive native Wasmtime forms on the private statement socket"
+    reason = "UNSAFE-2 entry 1: receive native Wasmtime forms on the private statement socket and register duplicated worker sockets with AsyncFd"
 )]
 #![deny(missing_docs, missing_debug_implementations)]
 #![expect(

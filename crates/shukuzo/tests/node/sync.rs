@@ -3848,29 +3848,34 @@ const MEASURED: [(&str, Option<(&str, &str)>); 23] = [
     ("shukuzo_flight_call_seconds", Some(("call", "list_actions"))),
 ];
 
-/// The `MEASURED` histograms `registry` holds no observation of.
+/// The `MEASURED` metrics `registry` holds no observation of.
 fn unmeasured(registry: &Registry) -> Vec<String> {
     let families = registry.gather();
     MEASURED
         .iter()
         .filter(|(name, label)| {
-            let observed: u64 = families
-                .iter()
-                .filter(|family| family.get_name() == *name)
-                .flat_map(
-                    substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric,
-                )
-                .filter(|metric| {
-                    label.is_none_or(|(key, value)| {
-                        metric
-                            .get_label()
-                            .iter()
-                            .any(|pair| pair.get_name() == key && pair.get_value() == value)
+            !families.iter().filter(|family| family.get_name() == *name).any(|family| {
+                let is_gauge = family.get_field_type()
+                    == substrate_prometheus_endpoint::prometheus::proto::MetricType::GAUGE;
+                family
+                    .get_metric()
+                    .iter()
+                    .filter(|metric| {
+                        label.is_none_or(|(key, value)| {
+                            metric
+                                .get_label()
+                                .iter()
+                                .any(|pair| pair.get_name() == key && pair.get_value() == value)
+                        })
                     })
-                })
-                .map(|metric| metric.get_histogram().get_sample_count())
-                .sum();
-            observed == 0
+                    .any(|metric| {
+                        if is_gauge {
+                            metric.get_gauge().get_value() > 0.0
+                        } else {
+                            metric.get_histogram().get_sample_count() > 0
+                        }
+                    })
+            })
         })
         .map(|(name, label)| format!("{name} {label:?}"))
         .collect()

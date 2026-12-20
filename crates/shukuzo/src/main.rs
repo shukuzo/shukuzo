@@ -1536,15 +1536,15 @@ async fn prepare_serving_pool(
         return Ok((None, pool::ServingPool::try_standalone(&limits)?));
     };
     let lanes = shukuzo_node::boundary::LaneCounts::try_from_limits(&limits)?;
-    let max_workers = pool::max_workers(cpus);
     let nice =
         rustix::process::getpriority_process(None).expect("a thread can read its own priority");
     let target = nice.saturating_add(10).min(19_i32);
     // reason: dropping a runtime in the start's async context panics in Tokio, so the read
     // runtime moves into `SqlReads` as soon as it is built and only `SqlReads` drops it.
+    // Sized strictly from `cpus` (`cpus` gated store passes plus declaration/capture headroom).
     let reads_runtime = tokio::runtime::Builder::new_current_thread()
         .thread_name("shukuzo-read")
-        .max_blocking_threads(max_workers.saturating_add(cpus.get()))
+        .max_blocking_threads(cpus.get().saturating_add(2))
         .on_thread_start(move || {
             rustix::process::setpriority_process(None, target)
                 .expect("a thread can lower its own priority");

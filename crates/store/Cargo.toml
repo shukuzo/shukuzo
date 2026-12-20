@@ -20,7 +20,7 @@ schnellru.workspace = true
 foldhash = { workspace = true, features = ["std"] }
 parking_lot.workspace = true
 event-listener.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["io-util", "net", "sync"] }
 log = { workspace = true }
 sp-consensus-aura = { workspace = true, features = ["std"] }
 sp-consensus-babe = { workspace = true, features = ["std"] }

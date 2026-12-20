@@ -48,22 +48,13 @@ const HEADER_LIST: usize = 8 << 10;
 /// Maximum lifetime of one Flight SQL HTTP/2 connection before graceful GOAWAY.
 const CONNECTION_AGE: Duration = Duration::from_secs(3600);
 
-/// Guard shutting down the node-side statement bridge socket if cancelled before normal completion.
+/// Guard aborting the node-side Flight call task if cancelled before normal completion.
 #[clippy::has_significant_drop]
-struct ShutdownBridge(Option<Arc<UnixStream>>);
+struct AbortOnDrop(tokio::task::AbortHandle);
 
-impl ShutdownBridge {
-    fn disarm(&mut self) {
-        let _ = self.0.take();
-    }
-}
-
-impl Drop for ShutdownBridge {
+impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        if let Some(stream) = self.0.take() {
-            // reason: peer socket may already be closed; shutdown unblocks any pending read/write.
-            stream.shutdown(std::net::Shutdown::Both).unwrap_or(());
-        }
+        self.0.abort();
     }
 }
 
@@ -124,29 +115,28 @@ pub fn admitter(
             let (server_stream, client_stream) = UnixStream::pair().map_err(|error| {
                 WireError::Internal(format!("create flight socketpair: {error}"))
             })?;
-            let server_stream = Arc::new(server_stream);
             let worker_socket = Arc::clone(&call.request);
-            let bridge_stream = Arc::clone(&server_stream);
-            let serve_done = blocking.spawn_blocking(move || {
+            let serve_done = tokio::spawn(async move {
                 let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
                     worker_socket,
                     pool::Request::socket,
-                    &bridge_stream,
-                    None,
+                    server_stream,
                     publication,
-                );
+                    blocking,
+                )
+                .await;
             });
-            let mut shutdown = ShutdownBridge(Some(server_stream));
+            let abort_guard = AbortOnDrop(serve_done.abort_handle());
             let ending = Box::pin(async move {
                 let _request_guard = call.request;
+                let _abort_guard = abort_guard;
                 let result = match call.status.await {
                     Ok(ending) => Ok(service::map_worker_ending(&ending)),
                     Err(_) => Ok(FlightEnding { exit: FlightExit::Stopped, refusal: None }),
                 };
                 // reason: wait for any final `AnswerFrame` to flush before closing the bridge
-                // socket and sending Reply 2; cancellation drops `shutdown` to unblock it.
+                // socket and sending Reply 2; cancellation drops `_abort_guard` to abort it.
                 serve_done.await.unwrap_or(());
-                shutdown.disarm();
                 result
             });
             Ok(AdmittedFlight { head, worker: OwnedFd::from(client_stream), ending })

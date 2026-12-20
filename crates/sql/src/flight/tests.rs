@@ -44,7 +44,14 @@ pub(crate) async fn run_task(
     let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
     let reads_decl = reads.clone();
     let decl_handle = std::thread::spawn(move || {
-        boundary::serve_declaration(decl_node, &store_decl, reads_decl).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        rt.block_on(boundary::serve_declaration(
+            decl_node,
+            &store_decl,
+            reads_decl,
+            rt.handle().clone(),
+        ))
+        .unwrap();
     });
     let loaded = worker::tests::load_in_process(decl_worker).unwrap();
     decl_handle.join().unwrap();
@@ -60,13 +67,14 @@ pub(crate) async fn run_task(
         worker::serve(loaded, call_worker).unwrap();
     });
     let node_handle = std::thread::spawn(move || {
-        let (Ok(()) | Err(_)) = boundary::serve_flight_call(
+        let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        let (Ok(()) | Err(_)) = rt.block_on(boundary::serve_flight_call(
             call_node,
             |socket| socket,
-            &Arc::new(server_end),
-            None,
+            server_end,
             publication,
-        );
+            rt.handle().clone(),
+        ));
     });
     let mut wire = FlightWire::new(client_end);
     wire.send_task(&task).unwrap();

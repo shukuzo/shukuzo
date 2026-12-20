@@ -41,8 +41,13 @@ fn serve(socket: Arc<UnixStream>, publication: Option<Publication>) -> Result<()
     let Some(publication) = publication else { return Ok(()) };
     let reader = Arc::clone(&socket);
     let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));
-    let mut node = Node::try_new(publication, budget, frames.pass())?;
-    serve_requests(&mut node, &reader, &mut frames, None)
+    let node = Node::try_new(publication, budget, frames.pass())?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    let blocking = rt.handle().clone();
+    rt.block_on(async move {
+        let mut worker_async = DontWaitSocket::try_new(&reader)?;
+        serve_loop(node, frames, &mut worker_async, None, &blocking).await
+    })
 }
 
 fn loopback_view(
@@ -235,7 +240,14 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
     let (socket, worker) = UnixStream::pair().unwrap();
     let (peer, answer) = UnixStream::pair().unwrap();
     let server = std::thread::spawn(move || {
-        serve_flight_call(Arc::new(worker), |socket| socket, &Arc::new(answer), None, captured)
+        let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        rt.block_on(serve_flight_call(
+            Arc::new(worker),
+            |socket| socket,
+            answer,
+            captured,
+            rt.handle().clone(),
+        ))
     });
     let mut flight = FlightWire::new(peer);
     flight.send_task(&Task::Prepare { sql: String::from("SELECT 1") }).unwrap();
@@ -449,4 +461,108 @@ fn stored_layout_charges_the_tag_table_to_the_reply() {
     assert_eq!(budget.remaining(), budget.limit() - owner.bytes());
     drop((retained, owner));
     assert_eq!(budget.remaining(), budget.limit());
+}
+
+#[test]
+fn concurrent_flight_calls_do_not_pin_blocking_threads() {
+    let (_directory, store, _, _) = crate::history::tests::store(8, None);
+    let baseline = Arc::strong_count(&store);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let blocking = rt.handle().clone();
+    let mut servers = Vec::new();
+    let mut pairs = Vec::new();
+    for _ in 0..4 {
+        let captured = publication(store.read_view());
+        let (worker_client, worker_server) = UnixStream::pair().unwrap();
+        let (flight_client, flight_server) = UnixStream::pair().unwrap();
+        let handle = blocking.clone();
+        servers.push(rt.spawn(serve_flight_call(
+            Arc::new(worker_server),
+            |socket| socket,
+            flight_server,
+            captured,
+            handle,
+        )));
+        pairs.push((FlightWire::new(flight_client), worker_client));
+    }
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let drivers: Vec<_> = pairs
+        .into_iter()
+        .map(|(mut flight, socket)| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                flight.send_task(&Task::Prepare { sql: String::from("SELECT 1") }).unwrap();
+                let (client, _) = Client::connect_work(socket).unwrap();
+                // Hold all four leases open together, then dispatch store reads simultaneously
+                // against the single-thread blocking pool.
+                let _ = barrier.wait();
+                let headers = client.finalized(vec![FIRST]).unwrap();
+                assert_eq!(headers.len(), 1);
+                assert!(headers[0].is_some());
+                let _ = barrier.wait();
+                client.send_terminal(Terminal::Done).unwrap();
+                assert!(matches!(
+                    flight.next_answer().unwrap(),
+                    Some(AnswerFrame::End(Terminal::Done))
+                ));
+            })
+        })
+        .collect();
+    rt.block_on(async {
+        tokio::time::timeout(core::time::Duration::from_secs(15), async {
+            for server in servers {
+                server.await.unwrap().unwrap();
+            }
+        })
+        .await
+        .expect("concurrent Flight calls must not exhaust a single blocking thread");
+    });
+    for driver in drivers {
+        driver.join().unwrap();
+    }
+    assert_eq!(Arc::strong_count(&store), baseline);
+}
+
+#[test]
+fn answer_frame_tags_match_scale_discriminants() {
+    let data = WorkerFrame::Answer(AnswerFrame::FlightData(FlightFrame::from_flight_data(
+        &FlightData::default(),
+    )))
+    .encode();
+    assert_eq!(data.get(..2), Some([WORKER_FRAME_ANSWER, ANSWER_FRAME_FLIGHT_DATA].as_slice()));
+    let end = WorkerFrame::Answer(AnswerFrame::End(Terminal::Done)).encode();
+    assert_eq!(end.get(..2), Some([WORKER_FRAME_ANSWER, ANSWER_FRAME_END].as_slice()));
+}
+
+#[test]
+fn raw_frame_charge_stays_counted_until_buffer_drops() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+    rt.block_on(async {
+        let (mut writer, mut reader) = tokio::net::UnixStream::pair().unwrap();
+        let payload = vec![0x5A_u8; 4096];
+        let mut wire = Vec::with_capacity(4 + payload.len());
+        wire.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        wire.extend_from_slice(&payload);
+        tokio::io::AsyncWriteExt::write_all(&mut writer, &wire).await.unwrap();
+
+        let budget = Arc::new(Budget::try_new(payload.len() + 256).unwrap());
+        let mut charge = budget.charge(0).unwrap();
+        let (bytes, frame_charge) =
+            frame::read_raw_request_async(&mut reader, MAX_CALL_FRAME_BYTES, &mut charge)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(bytes, payload);
+        assert!(frame_charge.bytes() >= payload.len());
+        assert!(budget.remaining() <= 256);
+        let _ = budget.charge(512).unwrap_err();
+        drop(bytes);
+        drop(frame_charge);
+        assert_eq!(budget.remaining(), budget.limit());
+    });
 }

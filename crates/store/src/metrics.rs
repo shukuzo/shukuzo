@@ -9,12 +9,13 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
 use substrate_prometheus_endpoint::{
-    Counter, CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, Opts, PrometheusError,
+    Counter, CounterVec, F64, Gauge, Histogram, HistogramOpts, HistogramVec, Opts, PrometheusError,
     Registry, U64,
 };
 
@@ -205,8 +206,8 @@ pub(crate) struct Metrics {
     pub gap: Histogram,
     pub head: Histogram,
     pub historical: Histogram,
-    pub load: Histogram,
-    pub prune: Histogram,
+    pub load: Gauge<F64>,
+    pub prune: Gauge<F64>,
     pub reads: HistogramVec,
 }
 
@@ -269,8 +270,11 @@ impl Metrics {
             reads,
         } = self;
         let _ = substrate_prometheus_endpoint::register(reads.clone(), registry)?;
-        for histogram in [execution, commit, finality, closing, backfill, gap, load, prune] {
+        for histogram in [execution, commit, finality, closing, backfill, gap] {
             let _ = substrate_prometheus_endpoint::register(histogram.clone(), registry)?;
+        }
+        for gauge in [load, prune] {
+            let _ = substrate_prometheus_endpoint::register(gauge.clone(), registry)?;
         }
         Ok(())
     }
@@ -413,20 +417,46 @@ impl Writes {
     }
 }
 
-/// The help of `shukuzo_start_seconds`, which every start phase's histogram shares.
+/// The help of `shukuzo_start_seconds`, which every start phase's gauge shares.
 const START: &str =
-    "Seconds of each phase of the node's start and its store's open, observed once per process";
+    "Seconds of each phase of the node's start and its store's open, recorded once per process";
 
-/// The histogram of start phase `phase`.
+/// Records one cold-start phase's elapsed seconds into its `shukuzo_start_seconds` gauge on drop.
+#[derive(Debug)]
+#[clippy::has_significant_drop]
+pub struct PhaseTimer {
+    gauge: Gauge<F64>,
+    started: Instant,
+}
+
+impl PhaseTimer {
+    /// Starts timing a start phase backed by `gauge`.
+    pub fn start(gauge: Gauge<F64>) -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Prometheus phase timer owns its wall-clock start as HistogramTimer does"
+        )]
+        let started = Instant::now();
+        Self { gauge, started }
+    }
+}
+
+impl Drop for PhaseTimer {
+    fn drop(&mut self) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Prometheus phase timer owns its wall-clock end as HistogramTimer does"
+        )]
+        let elapsed = self.started.elapsed().as_secs_f64();
+        self.gauge.set(elapsed);
+    }
+}
+
+/// The gauge of start phase `phase`.
 ///
-/// It has only the implicit `+Inf` bucket, so its sum is the phase's seconds. The node's start and
-/// the store's open each register theirs, so the family holds every phase.
-pub fn phase(phase: &str) -> Result<Histogram, PrometheusError> {
-    Histogram::with_opts(
-        HistogramOpts::new("shukuzo_start_seconds", START)
-            .const_label("phase", phase)
-            .buckets(vec![f64::INFINITY]),
-    )
+/// The node's start and the store's open each register theirs, so the family holds every phase.
+pub fn phase(phase: &str) -> Result<Gauge<F64>, PrometheusError> {
+    Gauge::with_opts(Opts::new("shukuzo_start_seconds", START).const_label("phase", phase))
 }
 
 /// The help of `shukuzo_cache_bytes`, which every cache owner's gauge shares.
@@ -872,7 +902,7 @@ mod tests {
         assert!(occupancy(&registry).is_empty());
     }
 
-    /// Opening a store with a registry registers its start phases as bucketless histograms under
+    /// Opening a store with a registry registers its start phases as gauges under
     /// `shukuzo_start_seconds`, registers `shukuzo_import_waits_total` as a counter, and leaves no
     /// `shukuzo_*_time` family.
     #[test]
@@ -898,7 +928,7 @@ mod tests {
             .iter()
             .find(|family| family.get_name() == "shukuzo_start_seconds")
             .expect("shukuzo_start_seconds must be registered");
-        assert_eq!(start.get_field_type(), MetricType::HISTOGRAM);
+        assert_eq!(start.get_field_type(), MetricType::GAUGE);
         let phases: BTreeMap<_, _> = start
             .get_metric()
             .iter()
@@ -907,11 +937,10 @@ mod tests {
                     panic!("expected one phase label, found {:?}", metric.get_label());
                 };
                 assert_eq!(label.get_name(), "phase");
-                let histogram = metric.get_histogram();
-                (label.get_value(), (histogram.get_bucket().len(), histogram.get_sample_count()))
+                (label.get_value(), metric.get_gauge().get_value() > 0.0)
             })
             .collect();
-        assert_eq!(phases, BTreeMap::from([("load", (0, 1)), ("prune", (0, 1))]));
+        assert_eq!(phases, BTreeMap::from([("load", true), ("prune", true)]));
 
         let waits = families
             .iter()

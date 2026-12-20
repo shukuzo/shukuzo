@@ -49,6 +49,7 @@ use shukuzo_core::block::Block;
 use shukuzo_executor::Executor;
 use shukuzo_store::chain::{Chain, Persisted, Request};
 use shukuzo_store::genesis::Rooted;
+use shukuzo_store::metrics::PhaseTimer;
 use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
 use shukuzo_workers::shared_page::{ChainUpdate, SharedPageWriter, Snapshot, SyncUpdate};
 use sp_consensus::SyncOracle as _;
@@ -56,7 +57,6 @@ use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
 use sp_core::traits::{SpawnEssentialNamed, SpawnNamed};
 use substrate_prometheus_endpoint::PrometheusError;
-use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 
 pub use crate::informant::Moment;
 pub use crate::pool::TransactionPool;
@@ -272,15 +272,14 @@ pub fn chain(
     )
 }
 
-/// One observation of the cold-start phase `phase`, from now to the timer's drop, in `config`'s
+/// One measurement of the cold-start phase `phase`, from now to the timer's drop, in `config`'s
 /// registry where it has one; each phase runs once per process, so it registers its own member of
 /// the family.
-fn phase(config: &Configuration, phase: &str) -> Result<Option<HistogramTimer>, PrometheusError> {
+fn phase(config: &Configuration, phase: &str) -> Result<Option<PhaseTimer>, PrometheusError> {
     let Some(registry) = config.prometheus_registry() else { return Ok(None) };
-    Ok(Some(
-        substrate_prometheus_endpoint::register(shukuzo_store::metrics::phase(phase)?, registry)?
-            .start_timer(),
-    ))
+    let gauge =
+        substrate_prometheus_endpoint::register(shukuzo_store::metrics::phase(phase)?, registry)?;
+    Ok(Some(PhaseTimer::start(gauge)))
 }
 
 /// Shukuzo's executor for sc-cli's runtime settings, with `HEAP_PAGES`: `max_runtime_instances`

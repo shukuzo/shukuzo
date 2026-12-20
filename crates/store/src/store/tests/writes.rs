@@ -299,11 +299,11 @@ fn a_store_refused_while_loading_leaves_its_registry_to_a_retry() {
                 .get_label()
                 .iter()
                 .find(|label| label.get_name() == "phase")
-                .expect("start phase histogram must name its phase");
-            (phase.get_value(), metric.get_histogram().get_sample_count())
+                .expect("start phase gauge must name its phase");
+            (phase.get_value(), metric.get_gauge().get_value() > 0.0)
         })
         .collect();
-    assert_eq!(samples, BTreeMap::from([("load", 1), ("prune", 1)]));
+    assert_eq!(samples, BTreeMap::from([("load", true), ("prune", true)]));
 }
 
 /// Creating a store names its directory by synchronizing the directory's parent once, and

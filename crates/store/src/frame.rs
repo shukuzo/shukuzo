@@ -16,6 +16,7 @@ use rustix::net::{
 };
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::scale;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Interest};
 
 /// Maximum wire frame size including its 4-byte length/flag prefix.
 pub const FRAME_BYTES: usize = crate::import::PASS_BYTES;
@@ -239,6 +240,112 @@ pub fn read_request<T: Decode>(
     bytes.resize(len, 0);
     socket.read_exact(&mut bytes).map_err(FrameError::from_io)?;
     decode_charged_request(&bytes, charge).map(Some)
+}
+
+async fn read_prefix_async<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<Option<u32>, FrameError> {
+    let mut prefix = [0_u8; PREFIX_BYTES];
+    let read = stream.read(&mut prefix).await.map_err(FrameError::from_io)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if read < PREFIX_BYTES {
+        let _ = stream
+            .read_exact(prefix.get_mut(read..).expect("initial read fits within prefix"))
+            .await
+            .map_err(FrameError::from_io)?;
+    }
+    Ok(Some(u32::from_le_bytes(prefix)))
+}
+
+/// Asynchronously reads one length-checked request body of `len` bytes into a charged buffer,
+/// returning the buffer with its charge so the caller keeps the bytes accounted until dropped.
+pub async fn read_raw_body_async<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    len: usize,
+    max_request_bytes: usize,
+    charge: &mut Charge,
+) -> Result<(Vec<u8>, Charge), FrameError> {
+    check_request_len(len, max_request_bytes)?;
+    let mut frame_charge = charge.split(0);
+    let mut bytes = Vec::new();
+    frame_charge.reserve(&mut bytes, len).map_err(FrameError::from_memory)?;
+    bytes.resize(len, 0);
+    let _ = stream.read_exact(&mut bytes).await.map_err(FrameError::from_io)?;
+    Ok((bytes, frame_charge))
+}
+
+/// Asynchronously reads one length-prefixed raw request payload without decoding it, returning
+/// the payload alongside its frame charge.
+pub async fn read_raw_request_async<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    max_request_bytes: usize,
+    charge: &mut Charge,
+) -> Result<Option<(Vec<u8>, Charge)>, FrameError> {
+    let Some(size) = read_prefix_async(stream).await? else { return Ok(None) };
+    let len = usize::try_from(size).expect("u32 request length fits usize");
+    read_raw_body_async(stream, len, max_request_bytes, charge).await.map(Some)
+}
+
+/// Asynchronously reads and decodes one length-prefixed request, charging both wire bytes and
+/// decoded allocations against `charge`.
+pub async fn read_request_async<R: AsyncRead + Unpin, T: Decode>(
+    stream: &mut R,
+    max_request_bytes: usize,
+    charge: &mut Charge,
+) -> Result<Option<T>, FrameError> {
+    let Some((bytes, frame_charge)) =
+        read_raw_request_async(stream, max_request_bytes, charge).await?
+    else {
+        return Ok(None);
+    };
+    let value = decode_charged_request(&bytes, charge)?;
+    drop(bytes);
+    drop(frame_charge);
+    Ok(Some(value))
+}
+
+/// Asynchronously reads one single-byte flow-control acknowledgement frame.
+pub async fn read_ack_async<R: AsyncRead + Unpin>(stream: &mut R) -> Result<(), FrameError> {
+    let mut ack = [0_u8; 1];
+    let _ = stream.read_exact(&mut ack).await.map_err(FrameError::from_io)?;
+    Ok(())
+}
+
+/// Asynchronously writes `payload` as one or more bounded `FRAME_BYTES` reply chunks.
+pub async fn write_framed_async<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    payload: &[u8],
+    kind: ReplyKind,
+) -> Result<(), FrameError> {
+    let total = payload.len();
+    let mut offset: usize = 0;
+    // Bound: each iteration writes one bounded frame chunk until the final `FramePosition::Last` frame.
+    loop {
+        let end = offset.saturating_add(MAX_FRAME_PAYLOAD).min(total);
+        let chunk = payload.get(offset..end).expect("frame slice stays within payload");
+        let position = if end == total { FramePosition::Last } else { FramePosition::More };
+        let frame_kind = if offset == 0 { kind } else { ReplyKind::Reply };
+        let header = encode_header(chunk.len(), frame_kind, position);
+        stream.write_all(&header).await.map_err(FrameError::from_io)?;
+        stream.write_all(chunk).await.map_err(FrameError::from_io)?;
+        if matches!(position, FramePosition::Last) {
+            return Ok(());
+        }
+        offset = end;
+    }
+}
+
+/// Asynchronously sends one `SCM_RIGHTS` file descriptor over a non-blocking Unix stream.
+pub async fn send_descriptor_async(
+    stream: &tokio::net::UnixStream,
+    descriptor: BorrowedFd<'_>,
+) -> Result<(), FrameError> {
+    stream
+        .async_io(Interest::WRITABLE, || send_descriptor_once(stream.as_fd(), descriptor))
+        .await
+        .map_err(FrameError::from_io)
 }
 
 /// Node-side streaming reply encoder writing `FRAME_BYTES` chunks without buffering whole replies.
@@ -509,7 +616,7 @@ fn read_prefix(socket: &mut &UnixStream) -> Result<Option<u32>, FrameError> {
 ///
 /// Retries `EINTR` internally and returns raw `io::Error` (including `WouldBlock` on non-blocking
 /// sockets) so both blocking `Frames` and async Tokio socket adapters share one implementation.
-pub fn send_descriptor_once(socket: BorrowedFd<'_>, descriptor: BorrowedFd<'_>) -> io::Result<()> {
+fn send_descriptor_once(socket: BorrowedFd<'_>, descriptor: BorrowedFd<'_>) -> io::Result<()> {
     #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
     let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
     let rights = [descriptor];

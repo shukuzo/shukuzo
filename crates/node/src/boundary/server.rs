@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use sc_utils::mpsc::TracingUnboundedSender;
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_executor::PendingForm;
-use shukuzo_store::frame::{self, FrameError, FramePosition, Frames, ReadGate, ReplyKind};
+use shukuzo_store::frame::{self, FrameError, Frames, ReadGate, ReplyKind};
 use shukuzo_store::runtime::RecordedVersion;
 use shukuzo_store::{Store, StoreError, ethereum};
 use shukuzo_wasm_form::FormFile;
@@ -50,7 +50,7 @@ use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _, TrieBackend
 use sp_storage::ChildInfo;
 use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::{Encoder as _, TextEncoder};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
+use tokio::io::AsyncReadExt as _;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
@@ -660,13 +660,12 @@ impl FlightReader {
             }
         };
         let len = usize::try_from(size).expect("u32 request length fits usize");
-        frame::check_request_len(len, boundary::MAX_REQUEST_BYTES)?;
-        let mut frame_charge = charge.split(0);
-        let mut bytes = Vec::new();
-        frame_charge.reserve(&mut bytes, len).map_err(|_error| FrameError::Limit)?;
-        bytes.resize(len, 0);
-        let _ = stream.read_exact(&mut bytes).await.map_err(FrameError::Io)?;
-        frame::decode_charged_request(&bytes, charge).map(Some)
+        let (bytes, frame_charge) =
+            frame::read_raw_body_async(stream, len, boundary::MAX_REQUEST_BYTES, charge).await?;
+        let request = frame::decode_charged_request(&bytes, charge)?;
+        drop(bytes);
+        drop(frame_charge);
+        Ok(Some(request))
     }
 
     async fn read_cancel_or_eof(&mut self, stream: &mut tokio::net::UnixStream) -> FlightSignal {
@@ -675,39 +674,6 @@ impl FlightReader {
             Ok(None | Some(_)) | Err(_) => FlightSignal::Closed,
         }
     }
-}
-
-async fn async_write_framed(
-    stream: &mut tokio::net::UnixStream,
-    payload: &[u8],
-    kind: ReplyKind,
-) -> Result<(), FrameError> {
-    let total = payload.len();
-    let mut offset: usize = 0;
-    // Bound: each iteration writes one bounded frame chunk until the final `FramePosition::Last` frame.
-    loop {
-        let end = offset.saturating_add(frame::MAX_FRAME_PAYLOAD).min(total);
-        let chunk = payload.get(offset..end).expect("frame slice stays within payload");
-        let position = if end == total { FramePosition::Last } else { FramePosition::More };
-        let frame_kind = if offset == 0 { kind } else { ReplyKind::Reply };
-        let header = frame::encode_header(chunk.len(), frame_kind, position);
-        stream.write_all(&header).await.map_err(FrameError::Io)?;
-        stream.write_all(chunk).await.map_err(FrameError::Io)?;
-        if matches!(position, FramePosition::Last) {
-            return Ok(());
-        }
-        offset = end;
-    }
-}
-
-async fn async_send_descriptor(
-    stream: &tokio::net::UnixStream,
-    descriptor: BorrowedFd<'_>,
-) -> Result<(), FrameError> {
-    stream
-        .async_io(Interest::WRITABLE, || frame::send_descriptor_once(stream.as_fd(), descriptor))
-        .await
-        .map_err(FrameError::Io)
 }
 
 /// Spawns one async Flight-lane handler serving `FlightExec` leases through `admitter`.
@@ -737,15 +703,19 @@ async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmit
             Ok(None) | Err(FrameError::Closed | FrameError::Io(_)) => return,
             Err(FrameError::Limit) => {
                 // reason: peer closes immediately after reporting a framing limit error.
-                async_write_framed(&mut stream, &WireError::Limit.encode(), ReplyKind::Error)
-                    .await
-                    .unwrap_or(());
+                frame::write_framed_async(
+                    &mut stream,
+                    &WireError::Limit.encode(),
+                    ReplyKind::Error,
+                )
+                .await
+                .unwrap_or(());
                 return;
             }
             Err(FrameError::Oversized | FrameError::Malformed) => {
                 let error = WireError::InvalidRequest(String::from("malformed Flight request"));
                 // reason: peer closes immediately after reporting a framing error.
-                async_write_framed(&mut stream, &error.encode(), ReplyKind::Error)
+                frame::write_framed_async(&mut stream, &error.encode(), ReplyKind::Error)
                     .await
                     .unwrap_or(());
                 return;
@@ -754,7 +724,10 @@ async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmit
         let Request::FlightExec(op) = request else {
             let error =
                 WireError::InvalidRequest(String::from("Flight lane serves FlightExec only"));
-            if async_write_framed(&mut stream, &error.encode(), ReplyKind::Error).await.is_err() {
+            if frame::write_framed_async(&mut stream, &error.encode(), ReplyKind::Error)
+                .await
+                .is_err()
+            {
                 return;
             }
             continue;
@@ -773,19 +746,19 @@ async fn run_flight_lease(
 ) -> Result<(), FrameError> {
     let Some(admitter) = flight else {
         let error = WireError::EmptyPublication;
-        return async_write_framed(stream, &error.encode(), ReplyKind::Error).await;
+        return frame::write_framed_async(stream, &error.encode(), ReplyKind::Error).await;
     };
     let mut admit = admitter(op.head);
     let admitted = tokio::select! {
         outcome = &mut admit => match outcome {
             Ok(admitted) => admitted,
-            Err(error) => return async_write_framed(stream, &error.encode(), ReplyKind::Error).await,
+            Err(error) => return frame::write_framed_async(stream, &error.encode(), ReplyKind::Error).await,
         },
         signal = reader.read_cancel_or_eof(stream) => {
             drop(admit);
             return match signal {
                 FlightSignal::Cancel => {
-                    async_write_framed(stream, &WireError::FlightCancelled.encode(), ReplyKind::Error).await
+                    frame::write_framed_async(stream, &WireError::FlightCancelled.encode(), ReplyKind::Error).await
                 }
                 FlightSignal::Closed => Err(FrameError::Closed),
             };
@@ -793,8 +766,8 @@ async fn run_flight_lease(
     };
 
     let reply = FlightExecReply { head: admitted.head };
-    async_write_framed(stream, &reply.encode(), ReplyKind::Reply).await?;
-    async_send_descriptor(stream, admitted.worker.as_fd()).await?;
+    frame::write_framed_async(stream, &reply.encode(), ReplyKind::Reply).await?;
+    frame::send_descriptor_async(stream, admitted.worker.as_fd()).await?;
     drop(admitted.worker);
 
     let mut ending_fut = admitted.ending;
@@ -805,15 +778,15 @@ async fn run_flight_lease(
             drop(ending_fut);
             return match signal {
                 FlightSignal::Cancel => {
-                    async_write_framed(stream, &WireError::FlightCancelled.encode(), ReplyKind::Error).await
+                    frame::write_framed_async(stream, &WireError::FlightCancelled.encode(), ReplyKind::Error).await
                 }
                 FlightSignal::Closed => Err(FrameError::Closed),
             };
         }
     };
     match outcome {
-        Ok(ending) => async_write_framed(stream, &ending.encode(), ReplyKind::Reply).await,
-        Err(error) => async_write_framed(stream, &error.encode(), ReplyKind::Error).await,
+        Ok(ending) => frame::write_framed_async(stream, &ending.encode(), ReplyKind::Reply).await,
+        Err(error) => frame::write_framed_async(stream, &error.encode(), ReplyKind::Error).await,
     }
 }
 

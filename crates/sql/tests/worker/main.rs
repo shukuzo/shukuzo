@@ -232,14 +232,16 @@ impl flight::StatementBackend for WorkerBackend {
             let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
                 .map_err(|error| Status::internal(format!("{error}")))?;
             let worker_sock = Arc::clone(&call.request);
-            drop(backend.blocking.spawn_blocking(move || {
+            let blocking = backend.blocking.clone();
+            drop(tokio::spawn(async move {
                 let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
                     worker_sock,
                     pool::Request::socket,
-                    &Arc::new(server_end),
-                    None,
+                    server_end,
                     publication,
-                );
+                    blocking,
+                )
+                .await;
             }));
             let answer = backend
                 .blocking
@@ -292,18 +294,19 @@ impl flight::StatementBackend for WorkerBackend {
             let publication = backend.capture(at.as_ref(), &call.request).await?;
             let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
                 .map_err(|error| Status::internal(format!("{error}")))?;
-            let server_arc = Arc::new(server_end);
-            let cancel_arc = Arc::clone(&server_arc);
             let worker_sock = Arc::clone(&call.request);
-            drop(backend.blocking.spawn_blocking(move || {
+            let blocking = backend.blocking.clone();
+            let serve_handle = tokio::spawn(async move {
                 let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
                     worker_sock,
                     pool::Request::socket,
-                    &server_arc,
-                    None,
+                    server_end,
                     publication,
-                );
-            }));
+                    blocking,
+                )
+                .await;
+            });
+            let cancel_handle = serve_handle.abort_handle();
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let task = shukuzo_sql::boundary::Task::Execute { query };
             drop(backend.blocking.spawn_blocking(move || {
@@ -334,12 +337,12 @@ impl flight::StatementBackend for WorkerBackend {
                 }
             }));
             let stack_bytes = backend.pool.stack_bytes();
-            let state = (rx, Some(call), cancel_arc, stack_bytes, metrics, timers, false);
+            let state = (rx, Some(call), cancel_handle, stack_bytes, metrics, timers, false);
             Ok::<_, Status>(futures::stream::unfold(
                 state,
-                async |(mut rx, mut call, cancel_arc, stack_bytes, metrics, timers, done)| {
+                async |(mut rx, mut call, cancel_handle, stack_bytes, metrics, timers, done)| {
                     if done {
-                        let _ = cancel_arc.shutdown(std::net::Shutdown::Both);
+                        cancel_handle.abort();
                         return None;
                     }
                     match rx.recv().await {
@@ -347,11 +350,11 @@ impl flight::StatementBackend for WorkerBackend {
                             match frame.into_flight_data() {
                                 Ok(data) => Some((
                                     Ok(*data),
-                                    (rx, call, cancel_arc, stack_bytes, metrics, timers, false),
+                                    (rx, call, cancel_handle, stack_bytes, metrics, timers, false),
                                 )),
                                 Err(error) => Some((
                                     Err(flight::failure_status(error)),
-                                    (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                                    (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
                                 )),
                             }
                         }
@@ -359,7 +362,7 @@ impl flight::StatementBackend for WorkerBackend {
                             shukuzo_sql::boundary::Terminal::Cost { blocks, bytes, peak },
                         ))) => Some((
                             Err(flight::trailers_status(blocks, bytes, peak)),
-                            (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                            (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
                         )),
                         Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(
                             shukuzo_sql::boundary::Terminal::Done,
@@ -368,11 +371,11 @@ impl flight::StatementBackend for WorkerBackend {
                             shukuzo_sql::boundary::Terminal::Refusal { code, message },
                         ))) => Some((
                             Err(Status::new(Code::from_i32(code), message)),
-                            (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                            (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
                         )),
                         Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(_))) => Some((
                             Err(Status::internal("unexpected terminal frame on DoGet")),
-                            (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                            (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
                         )),
                         Some(Err(shukuzo_sql::boundary::Failure::Closed)) | None => {
                             let ending = match call.take() {
@@ -386,12 +389,12 @@ impl flight::StatementBackend for WorkerBackend {
                             );
                             Some((
                                 Err(status),
-                                (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                                (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
                             ))
                         }
                         Some(Err(error)) => Some((
                             Err(flight::failure_status(error)),
-                            (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                            (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
                         )),
                     }
                 },

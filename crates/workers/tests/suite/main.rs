@@ -79,7 +79,7 @@ struct CBuffer {
 impl CBuffer {
     fn allocate(len: usize) -> Option<Self> {
         // SAFETY: libc::malloc accepts any size and returns null on failure.
-        let raw = unsafe { libc::malloc(len) };
+        let raw = core::hint::black_box(unsafe { libc::malloc(len) });
         if raw.is_null() {
             return None;
         }
@@ -89,6 +89,7 @@ impl CBuffer {
     fn touch(&mut self, byte: u8) {
         // SAFETY: self.ptr points to self.len writable bytes obtained from libc::malloc.
         let _ = unsafe { libc::memset(self.ptr, i32::from(byte), self.len) };
+        let _ = core::hint::black_box(self.ptr);
     }
 
     fn addr(&self) -> usize {

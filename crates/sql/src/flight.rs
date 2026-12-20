@@ -75,8 +75,10 @@ impl DeclarationLoader {
         let (node, zygote) = UnixStream::pair()?;
         let store = Arc::clone(&self.store);
         let reads = self.reads.clone();
-        drop(self.blocking.spawn_blocking(move || {
-            let (Ok(()) | Err(_)) = boundary::serve_declaration(node, &store, reads);
+        let blocking = self.blocking.clone();
+        drop(tokio::spawn(async move {
+            let (Ok(()) | Err(_)) =
+                boundary::serve_declaration(node, &store, reads, blocking).await;
         }));
         Ok(zygote)
     }

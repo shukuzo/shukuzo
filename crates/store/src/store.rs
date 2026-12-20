@@ -4170,7 +4170,9 @@ impl Store {
             Some(_) => Some(Metrics::build()?),
             None => None,
         };
-        let load = histograms.as_ref().map(|metrics| metrics.load.start_timer());
+        let load = histograms
+            .as_ref()
+            .map(|metrics| crate::metrics::PhaseTimer::start(metrics.load.clone()));
         // reason: one snapshot validates, recovers and loads the store.
         let read = parts.db.begin_read()?;
         let CoreHandles { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
@@ -4509,7 +4511,10 @@ impl Store {
         registry: Option<&'open Registry>,
     ) -> Result<Opening<'open>, StoreError> {
         {
-            let _pruning_guard = self.timer(|metrics| &metrics.prune);
+            let _pruning_guard = self
+                .metrics
+                .as_ref()
+                .map(|metrics| crate::metrics::PhaseTimer::start(metrics.prune.clone()));
             prune::unreferenced(self)?;
         }
         let write = self.core.db.begin_write()?;

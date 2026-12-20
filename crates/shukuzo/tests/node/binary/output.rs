@@ -460,14 +460,9 @@ fn status(rpc: &str, prometheus: &str) {
         assert!(sample(series) >= 0.0, "{series}: {phases}");
     }
     for phase in ["chain", "client", "network"] {
-        assert_eq!(
-            sample(&format!("shukuzo_start_seconds_count{{phase=\"{phase}\"")),
-            1.0,
-            "{phases}"
-        );
-        let sum = sample(&format!("shukuzo_start_seconds_sum{{phase=\"{phase}\""));
-        assert!(sum > 0.0, "{phases}");
-        eprintln!("startup {phase} seconds={sum}");
+        let seconds = sample(&format!("shukuzo_start_seconds{{phase=\"{phase}\""));
+        assert!(seconds > 0.0, "{phases}");
+        eprintln!("startup {phase} seconds={seconds}");
     }
     let text = status();
     let lines: Vec<&str> = text.lines().collect();
