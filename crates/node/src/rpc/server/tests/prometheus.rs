@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use futures::FutureExt as _;
 use http_body_util::BodyExt as _;
+use parity_scale_codec::Encode as _;
 use sc_service::config::PrometheusConfig;
 use shukuzo_test_utils::directory::Scratch;
 use shukuzo_test_utils::wait;
@@ -20,6 +21,35 @@ const PATHS: [&str; 6] =
     ["/metrics", "/metrics?ignored=yes", "/metrics/", "/", "/METRICS", "/metrics%2f"];
 
 /// The HTTP version a request is made with.
+struct EmptyMetricsTransport;
+
+impl crate::boundary::BoundaryTransport for EmptyMetricsTransport {
+    fn exchange(
+        &self,
+        _encoded_request: &[u8],
+        _lane: crate::boundary::CallLane,
+    ) -> Result<Vec<u8>, crate::boundary::BoundaryError> {
+        Ok(Vec::<u8>::new().encode())
+    }
+
+    fn exchange_with_fd(
+        &self,
+        _encoded_request: &[u8],
+        _lane: crate::boundary::CallLane,
+    ) -> Result<(Vec<u8>, std::os::fd::OwnedFd), crate::boundary::BoundaryError> {
+        Err(crate::boundary::BoundaryError::Unsupported)
+    }
+
+    fn open_flight(
+        &self,
+        _encoded_request: &[u8],
+    ) -> Result<Box<dyn crate::boundary::PendingFlightHandle>, crate::boundary::BoundaryError> {
+        Err(crate::boundary::BoundaryError::Unsupported)
+    }
+
+    fn notify_fatal(&self, _error: &crate::boundary::BoundaryError) {}
+}
+
 #[derive(Clone, Copy)]
 enum Protocol {
     Http1,
@@ -148,11 +178,12 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
     let listener = listener.unwrap();
     let registry = registry.unwrap();
     let address = listener.local_addr().unwrap();
+    let boundary = crate::boundary::BoundaryClient::new(std::sync::Arc::new(EmptyMetricsTransport));
     let _ = tasks.spawn(async move {
         crate::rpc::server::prometheus::serve_remote(
             listener,
             registry,
-            None,
+            boundary,
             first_request,
             std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         )
@@ -529,6 +560,8 @@ impl crate::boundary::BoundaryTransport for MockMetricsTransport {
     ) -> Result<Box<dyn crate::boundary::PendingFlightHandle>, crate::boundary::BoundaryError> {
         Err(crate::boundary::BoundaryError::Unsupported)
     }
+
+    fn notify_fatal(&self, _error: &crate::boundary::BoundaryError) {}
 }
 
 #[tokio::test]
@@ -555,7 +588,7 @@ async fn serve_remote_merges_node_metrics_with_local_registry() {
         crate::rpc::server::prometheus::serve_remote(
             listener,
             local_registry,
-            Some(boundary),
+            boundary,
             crate::sockets::FIRST_REQUEST,
             std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         )

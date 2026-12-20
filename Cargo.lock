@@ -9999,6 +9999,7 @@ dependencies = [
  "serde_json",
  "shukuzo-allocator",
  "shukuzo-core",
+ "shukuzo-flight",
  "shukuzo-sql",
  "shukuzo-store",
  "shukuzo-test-support",

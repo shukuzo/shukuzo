@@ -3,7 +3,6 @@
 use core::pin::Pin;
 use std::io;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
 
 use arrow_flight::error::FlightError;
@@ -18,22 +17,20 @@ use arrow_flight::{
     Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
     HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
-use futures::{Stream, TryStreamExt as _, stream};
+use futures::{Stream, stream};
 use prost::Message as _;
 use prost::bytes::{Buf as _, Bytes};
 use shukuzo_core::block::Block;
-use shukuzo_core::memory::Charge;
 use shukuzo_store::{Store, StoreError};
 pub use shukuzo_workers::pool::Refusal;
 pub use sp_core::H256;
 use sp_runtime::generic::BlockId;
 pub use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Counter, Histogram, Opts, PrometheusError, Registry, U64};
-use tokio::sync::mpsc;
 use tonic::metadata::{KeyRef, MetadataValue};
-use tonic::{Code, Request, Response, Status, Streaming};
+use tonic::{Request, Response, Status, Streaming};
 
-use crate::boundary::{self, Delivered, Publication, QueryPayload, ReadGate, Task, Terminal};
+use crate::boundary::{self, QueryPayload, ReadGate, Task, Terminal};
 use crate::error;
 use crate::session::control::Cost;
 
@@ -170,13 +167,6 @@ struct Inner {
     metrics: Option<Arc<Metrics>>,
 }
 
-struct LocalBackend {
-    store: Arc<Store>,
-    pool: shukuzo_workers::pool::Pool<DeclarationKey>,
-    reads: ReadGate,
-    blocking: tokio::runtime::Handle,
-}
-
 impl core::fmt::Debug for Server {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Server").finish_non_exhaustive()
@@ -184,20 +174,7 @@ impl core::fmt::Debug for Server {
 }
 
 impl Server {
-    /// Serves Flight SQL over `store` using workers acquired from `pool` and store reads gated by
-    /// `reads` on `blocking`.
-    pub fn new(
-        store: Arc<Store>,
-        pool: shukuzo_workers::pool::Pool<DeclarationKey>,
-        reads: ReadGate,
-        blocking: tokio::runtime::Handle,
-        metrics: Option<Metrics>,
-    ) -> Self {
-        Self::from_backend(Arc::new(LocalBackend { store, pool, reads, blocking }), metrics)
-    }
-
-    /// Serves Flight SQL over a pluggable [`StatementBackend`] (such as the serving child's
-    /// boundary Flight transport).
+    /// Serves Flight SQL over one [`StatementBackend`] (the serving child's boundary transport).
     pub fn from_backend(backend: Arc<dyn StatementBackend>, metrics: Option<Metrics>) -> Self {
         Self { inner: Arc::new(Inner { backend, metrics: metrics.map(Arc::new) }) }
     }
@@ -246,134 +223,6 @@ impl Inner {
         let (terminal, _) =
             self.backend.run_single_with_head(at, task, self.metrics.clone()).await?;
         Ok(terminal)
-    }
-}
-
-impl LocalBackend {
-    async fn capture(
-        &self,
-        at: Option<&BlockId<Block>>,
-        socket: &Arc<shukuzo_workers::pool::Request>,
-    ) -> Result<Publication, Status> {
-        let store = Arc::clone(&self.store);
-        let reads = self.reads.clone();
-        let target = at.copied();
-        let forms = boundary::forms_for(&store, socket, shukuzo_workers::pool::Request::socket);
-        let captured = self
-            .blocking
-            .spawn_blocking(move || {
-                Publication::capture(store.read_view(), target.as_ref(), forms, reads)
-            })
-            .await
-            .map_err(|error| Status::internal(format!("{error}")))?
-            .map_err(|error| Status::from(error::wording(&error.into_error())))?;
-        let Some(captured) = captured else {
-            return Err(Status::failed_precondition("store has no committed finalized head"));
-        };
-        Ok(captured)
-    }
-}
-
-impl StatementBackend for LocalBackend {
-    fn run_single_with_head(
-        &self,
-        at: Option<&BlockId<Block>>,
-        task: Task,
-        metrics: Option<Arc<Metrics>>,
-    ) -> SingleFuture {
-        let store = Arc::clone(&self.store);
-        let pool = self.pool.clone();
-        let reads = self.reads.clone();
-        let blocking = self.blocking.clone();
-        let at = at.copied();
-        Box::pin(async move {
-            let backend = Self { store, pool, reads, blocking };
-            let Some(call) = backend.pool.acquire().await else {
-                return Err(Status::unavailable("query worker pool is closed"));
-            };
-            let publication = backend.capture(at.as_ref(), &call.request).await?;
-            let head = publication.head_hash();
-            let (tx, mut rx) = mpsc::channel(1);
-            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-            let socket = Arc::clone(&call.request);
-            drop(backend.blocking.spawn_blocking(move || {
-                let (Ok(()) | Err(_)) = boundary::serve_call(
-                    socket,
-                    shukuzo_workers::pool::Request::socket,
-                    publication,
-                    &task,
-                    &tx,
-                    &ready_rx,
-                );
-            }));
-            let received = rx.recv().await;
-            drop(ready_tx);
-            match received {
-                Some(Delivered::End(Terminal::Refusal { code, message })) => {
-                    Err(Status::new(Code::from_i32(code), message))
-                }
-                Some(Delivered::End(terminal)) => Ok((terminal, head)),
-                Some(Delivered::FlightData { data: _, charge: _ }) => {
-                    Err(Status::internal("unexpected FlightData frame on metadata call"))
-                }
-                None => {
-                    let ending = call.status.await.ok();
-                    Err(ending_status(
-                        ending.as_ref(),
-                        backend.pool.stack_bytes(),
-                        metrics.as_deref(),
-                    ))
-                }
-            }
-        })
-    }
-
-    fn execute(
-        &self,
-        at: Option<&BlockId<Block>>,
-        query: QueryPayload,
-        metrics: Option<Arc<Metrics>>,
-        timers: (Option<HistogramTimer>, Option<HistogramTimer>),
-    ) -> DataStream {
-        let store = Arc::clone(&self.store);
-        let pool = self.pool.clone();
-        let reads = self.reads.clone();
-        let blocking = self.blocking.clone();
-        let at = at.copied();
-        let stream = stream::once(async move {
-            let backend = Self { store, pool, reads, blocking };
-            let Some(call) = backend.pool.acquire().await else {
-                return Err(Status::unavailable("query worker pool is closed"));
-            };
-            let publication = backend.capture(at.as_ref(), &call.request).await?;
-            let (tx, rx) = mpsc::channel(1);
-            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-            let socket = Arc::clone(&call.request);
-            let task = Task::Execute { query };
-            drop(backend.blocking.spawn_blocking(move || {
-                let (Ok(()) | Err(_)) = boundary::serve_call(
-                    socket,
-                    shukuzo_workers::pool::Request::socket,
-                    publication,
-                    &task,
-                    &tx,
-                    &ready_rx,
-                );
-            }));
-            let active = ActiveStream {
-                rx,
-                ready: ready_tx,
-                held: None,
-                status: Some(call.status),
-                stack_bytes: backend.pool.stack_bytes(),
-                metrics,
-                timers,
-                done: false,
-            };
-            Ok::<_, Status>(stream::unfold(active, ActiveStream::next_item))
-        })
-        .try_flatten();
-        Box::pin(stream)
     }
 }
 
@@ -435,27 +284,6 @@ pub fn signaled_status(signal: i32) -> Status {
 /// Maps an unknown worker stop to its Flight gRPC status.
 pub fn stopped_status() -> Status {
     Status::internal("query worker terminated without exit status")
-}
-
-/// Maps a worker's kernel wait status and node ledger to the exact Flight gRPC status.
-fn ending_status(
-    ending: Option<&shukuzo_workers::pool::Ending>,
-    stack_bytes: Option<usize>,
-    metrics: Option<&Metrics>,
-) -> Status {
-    let Some(shukuzo_workers::pool::Ending { status, refusal, preempted }) = ending else {
-        return stopped_status();
-    };
-    if *preempted {
-        return preempted_status(refusal.as_ref());
-    }
-    if let Some(code) = status.code() {
-        return exited_status(code, refusal.as_ref(), stack_bytes, metrics);
-    }
-    match status.signal() {
-        Some(signal) => signaled_status(signal),
-        None => stopped_status(),
-    }
 }
 
 /// Formats one boundary [`boundary::Failure`] into its canonical gRPC [`Status`].
@@ -602,59 +430,6 @@ fn binding(mut schema: FlightData, mut row: FlightData) -> Bytes {
     bytes.reserve_exact(row.encoded_len() + prost::length_delimiter_len(row.encoded_len()));
     row.encode_length_delimited(&mut bytes).expect("a Vec grows to fit its input");
     Bytes::from(bytes)
-}
-
-struct ActiveStream {
-    rx: mpsc::Receiver<Delivered>,
-    ready: std::sync::mpsc::SyncSender<()>,
-    held: Option<Charge>,
-    status: Option<tokio::sync::oneshot::Receiver<shukuzo_workers::pool::Ending>>,
-    stack_bytes: Option<usize>,
-    metrics: Option<Arc<Metrics>>,
-    #[expect(dead_code, reason = "timers record duration when the active stream drops")]
-    timers: (Option<HistogramTimer>, Option<HistogramTimer>),
-    done: bool,
-}
-
-impl ActiveStream {
-    async fn next_item(mut self) -> Option<(Result<FlightData, Status>, Self)> {
-        if self.held.take().is_some() {
-            // reason: a closed receiver means the blocking reader already stopped.
-            self.ready.try_send(()).unwrap_or(());
-        }
-        if self.done {
-            return None;
-        }
-        match self.rx.recv().await {
-            Some(Delivered::FlightData { data, charge }) => {
-                self.held = Some(charge);
-                Some((Ok(*data), self))
-            }
-            Some(Delivered::End(Terminal::Cost { blocks, bytes, peak })) => {
-                self.done = true;
-                Some((Err(trailers(&Cost { blocks, bytes, peak })), self))
-            }
-            Some(Delivered::End(Terminal::Done)) => None,
-            Some(Delivered::End(Terminal::Refusal { code, message })) => {
-                self.done = true;
-                Some((Err(Status::new(Code::from_i32(code), message)), self))
-            }
-            Some(Delivered::End(_)) => {
-                self.done = true;
-                Some((Err(Status::internal("unexpected terminal frame on DoGet")), self))
-            }
-            None => {
-                self.done = true;
-                let ending = match self.status.take() {
-                    Some(receiver) => receiver.await.ok(),
-                    None => None,
-                };
-                let status =
-                    ending_status(ending.as_ref(), self.stack_bytes, self.metrics.as_deref());
-                Some((Err(status), self))
-            }
-        }
-    }
 }
 
 #[tonic::async_trait]

@@ -222,16 +222,14 @@ impl Drop for Serving {
     }
 }
 
-async fn start(store: Arc<Store>, bytes: usize, age: Duration) -> (String, Serving) {
+async fn start(store: Arc<Store>, bytes: usize, _age: Duration) -> (String, Serving) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
     let sql = crate::setup::SqlServer::start(store, bytes, None).await;
     let task = Serving::new(async move {
         let server = sql.server();
         let _keep = sql;
-        flight::serve(vec![listener], server, Duration::from_secs(10), age, 16 << 20)
-            .await
-            .unwrap();
+        flight::serve_serving(vec![listener], server, Duration::from_secs(10)).await.unwrap();
     });
     (uri, task)
 }

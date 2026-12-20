@@ -11,7 +11,6 @@ use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_flight::flight;
 use shukuzo_sql::boundary::ReadGate;
-use shukuzo_sql::flight::Server;
 use shukuzo_store::Store;
 use shukuzo_workers::pool::{self, Limits};
 use tokio::net::TcpListener;
@@ -22,7 +21,6 @@ use crate::slice;
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
-const FLIGHT_BYTES: usize = 1 << 30;
 
 pub(crate) fn run() {
     let slice = shukuzo_test_support::slice::slice();
@@ -61,14 +59,10 @@ fn serve<F: FnOnce(&Runtime, Channel)>(store: Arc<Store>, run: F) {
         let mut stderr = std::io::stderr();
         let _ = running.run(|key| loader.load(key), |_| {}, &mut stderr).await;
     });
-    let server = Server::new(store, pool, gate, runtime.handle().clone(), None);
-    let serving = runtime.spawn(flight::serve(
-        vec![listener],
-        server,
-        Duration::from_secs(10),
-        Duration::from_secs(3600),
-        FLIGHT_BYTES,
-    ));
+    let (server, _loopback) =
+        flight::loopback_server(store, pool, gate, runtime.handle().clone(), 4, None);
+    let serving =
+        runtime.spawn(flight::serve_serving(vec![listener], server, Duration::from_secs(10)));
     let channel = runtime.block_on(Channel::from_shared(uri).unwrap().connect()).unwrap();
     run(&runtime, channel);
     serving.abort();

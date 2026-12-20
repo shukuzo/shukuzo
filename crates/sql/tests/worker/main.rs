@@ -1,5 +1,6 @@
 use core::time::Duration;
 use std::io;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -154,6 +155,253 @@ fn bootstrap(store: &Store, head: &shukuzo_store::finality::Finalized) {
     shukuzo_store::testing::bootstrap(store, rows, head);
 }
 
+struct WorkerBackend {
+    store: Arc<Store>,
+    pool: pool::Pool<DeclarationKey>,
+    reads: ReadGate,
+    blocking: tokio::runtime::Handle,
+}
+
+fn worker_ending_status(
+    ending: Option<&pool::Ending>,
+    stack_bytes: Option<usize>,
+    metrics: Option<&Metrics>,
+) -> Status {
+    let Some(pool::Ending { status, refusal, preempted }) = ending else {
+        return flight::stopped_status();
+    };
+    if *preempted {
+        return flight::preempted_status(refusal.as_ref());
+    }
+    if let Some(code) = status.code() {
+        return flight::exited_status(code, refusal.as_ref(), stack_bytes, metrics);
+    }
+    match status.signal() {
+        Some(signal) => flight::signaled_status(signal),
+        None => flight::stopped_status(),
+    }
+}
+
+impl WorkerBackend {
+    async fn capture(
+        &self,
+        at: Option<&flight::BlockTarget>,
+        socket: &Arc<pool::Request>,
+    ) -> Result<shukuzo_sql::boundary::Publication, Status> {
+        let store = Arc::clone(&self.store);
+        let reads = self.reads.clone();
+        let target = at.copied();
+        let forms = shukuzo_sql::boundary::forms_for(&store, socket, pool::Request::socket);
+        let captured = self
+            .blocking
+            .spawn_blocking(move || {
+                shukuzo_sql::boundary::Publication::capture(
+                    store.read_view(),
+                    target.as_ref(),
+                    forms,
+                    reads,
+                )
+            })
+            .await
+            .map_err(|error| Status::internal(format!("{error}")))?
+            .map_err(flight::failure_status)?;
+        captured.ok_or_else(|| Status::failed_precondition("store has no committed finalized head"))
+    }
+}
+
+impl flight::StatementBackend for WorkerBackend {
+    fn run_single_with_head(
+        &self,
+        at: Option<&flight::BlockTarget>,
+        task: shukuzo_sql::boundary::Task,
+        metrics: Option<Arc<Metrics>>,
+    ) -> flight::SingleFuture {
+        let backend = Self {
+            store: Arc::clone(&self.store),
+            pool: self.pool.clone(),
+            reads: self.reads.clone(),
+            blocking: self.blocking.clone(),
+        };
+        let at = at.copied();
+        Box::pin(async move {
+            let Some(call) = backend.pool.acquire().await else {
+                return Err(Status::unavailable("query worker pool is closed"));
+            };
+            let publication = backend.capture(at.as_ref(), &call.request).await?;
+            let head = publication.head_hash();
+            let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
+                .map_err(|error| Status::internal(format!("{error}")))?;
+            let worker_sock = Arc::clone(&call.request);
+            drop(backend.blocking.spawn_blocking(move || {
+                let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
+                    worker_sock,
+                    pool::Request::socket,
+                    &Arc::new(server_end),
+                    None,
+                    publication,
+                );
+            }));
+            let answer = backend
+                .blocking
+                .spawn_blocking(move || {
+                    let mut wire = shukuzo_sql::boundary::FlightWire::new(client_end);
+                    wire.send_task(&task)?;
+                    wire.next_answer()
+                })
+                .await
+                .map_err(|error| Status::internal(format!("{error}")))?;
+            match answer {
+                Ok(Some(shukuzo_sql::boundary::AnswerFrame::End(
+                    shukuzo_sql::boundary::Terminal::Refusal { code, message },
+                ))) => Err(Status::new(Code::from_i32(code), message)),
+                Ok(Some(shukuzo_sql::boundary::AnswerFrame::End(terminal))) => Ok((terminal, head)),
+                Ok(Some(shukuzo_sql::boundary::AnswerFrame::FlightData(_))) => {
+                    Err(Status::internal("unexpected FlightData frame on metadata call"))
+                }
+                Ok(None) | Err(shukuzo_sql::boundary::Failure::Closed) => {
+                    let ending = call.status.await.ok();
+                    Err(worker_ending_status(
+                        ending.as_ref(),
+                        backend.pool.stack_bytes(),
+                        metrics.as_deref(),
+                    ))
+                }
+                Err(error) => Err(flight::failure_status(error)),
+            }
+        })
+    }
+
+    fn execute(
+        &self,
+        at: Option<&flight::BlockTarget>,
+        query: shukuzo_sql::boundary::QueryPayload,
+        metrics: Option<Arc<Metrics>>,
+        timers: (Option<flight::HistogramTimer>, Option<flight::HistogramTimer>),
+    ) -> flight::DataStream {
+        let backend = Self {
+            store: Arc::clone(&self.store),
+            pool: self.pool.clone(),
+            reads: self.reads.clone(),
+            blocking: self.blocking.clone(),
+        };
+        let at = at.copied();
+        let stream = futures::stream::once(async move {
+            let Some(call) = backend.pool.acquire().await else {
+                return Err(Status::unavailable("query worker pool is closed"));
+            };
+            let publication = backend.capture(at.as_ref(), &call.request).await?;
+            let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
+                .map_err(|error| Status::internal(format!("{error}")))?;
+            let server_arc = Arc::new(server_end);
+            let cancel_arc = Arc::clone(&server_arc);
+            let worker_sock = Arc::clone(&call.request);
+            drop(backend.blocking.spawn_blocking(move || {
+                let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
+                    worker_sock,
+                    pool::Request::socket,
+                    &server_arc,
+                    None,
+                    publication,
+                );
+            }));
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let task = shukuzo_sql::boundary::Task::Execute { query };
+            drop(backend.blocking.spawn_blocking(move || {
+                let mut wire = shukuzo_sql::boundary::FlightWire::new(client_end);
+                if let Err(error) = wire.send_task(&task) {
+                    let _ = tx.blocking_send(Err(error));
+                    return;
+                }
+                loop {
+                    match wire.next_answer() {
+                        Ok(Some(frame)) => {
+                            let is_data =
+                                matches!(frame, shukuzo_sql::boundary::AnswerFrame::FlightData(_));
+                            let end = matches!(frame, shukuzo_sql::boundary::AnswerFrame::End(_));
+                            if tx.blocking_send(Ok(frame)).is_err()
+                                || (is_data && wire.ack_frame().is_err())
+                                || end
+                            {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            let _ = tx.blocking_send(Err(error));
+                            break;
+                        }
+                    }
+                }
+            }));
+            let stack_bytes = backend.pool.stack_bytes();
+            let state = (rx, Some(call), cancel_arc, stack_bytes, metrics, timers, false);
+            Ok::<_, Status>(futures::stream::unfold(
+                state,
+                async |(mut rx, mut call, cancel_arc, stack_bytes, metrics, timers, done)| {
+                    if done {
+                        let _ = cancel_arc.shutdown(std::net::Shutdown::Both);
+                        return None;
+                    }
+                    match rx.recv().await {
+                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::FlightData(frame))) => {
+                            match frame.into_flight_data() {
+                                Ok(data) => Some((
+                                    Ok(*data),
+                                    (rx, call, cancel_arc, stack_bytes, metrics, timers, false),
+                                )),
+                                Err(error) => Some((
+                                    Err(flight::failure_status(error)),
+                                    (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                                )),
+                            }
+                        }
+                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(
+                            shukuzo_sql::boundary::Terminal::Cost { blocks, bytes, peak },
+                        ))) => Some((
+                            Err(flight::trailers_status(blocks, bytes, peak)),
+                            (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                        )),
+                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(
+                            shukuzo_sql::boundary::Terminal::Done,
+                        ))) => None,
+                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(
+                            shukuzo_sql::boundary::Terminal::Refusal { code, message },
+                        ))) => Some((
+                            Err(Status::new(Code::from_i32(code), message)),
+                            (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                        )),
+                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(_))) => Some((
+                            Err(Status::internal("unexpected terminal frame on DoGet")),
+                            (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                        )),
+                        Some(Err(shukuzo_sql::boundary::Failure::Closed)) | None => {
+                            let ending = match call.take() {
+                                Some(active) => active.status.await.ok(),
+                                None => None,
+                            };
+                            let status = worker_ending_status(
+                                ending.as_ref(),
+                                stack_bytes,
+                                metrics.as_deref(),
+                            );
+                            Some((
+                                Err(status),
+                                (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                            ))
+                        }
+                        Some(Err(error)) => Some((
+                            Err(flight::failure_status(error)),
+                            (rx, call, cancel_arc, stack_bytes, metrics, timers, true),
+                        )),
+                    }
+                },
+            ))
+        })
+        .try_flatten();
+        Box::pin(stream)
+    }
+}
+
 struct RunningServer {
     server: Server,
     started: Started,
@@ -188,7 +436,10 @@ impl RunningServer {
         let task = tokio::spawn(async move {
             let _ = running.run(|key| loader.load(key), |_| {}, &mut sink).await;
         });
-        let server = Server::new(store, pool, reads, blocking, Some(metrics));
+        let server = Server::from_backend(
+            Arc::new(WorkerBackend { store, pool, reads, blocking }),
+            Some(metrics),
+        );
         Self { server, started, registry, journal, task }
     }
 

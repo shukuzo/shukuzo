@@ -42,7 +42,7 @@ use sc_rpc_api::chain;
 use sc_rpc_api::state::Error;
 use sc_rpc_spec_v2::archive;
 use sc_service::config::{Multiaddr, PrometheusConfig};
-use sc_service::{BlocksPruning, ChainSpec, PruningMode, SpawnTaskHandle};
+use sc_service::{ChainSpec, SpawnTaskHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use shukuzo_core::block::{Block, Header};
@@ -417,8 +417,8 @@ pub struct RemoteRpcParams<'registry> {
     pub impl_name: String,
     /// Client implementation version (`system_version` / `web3_clientVersion`).
     pub impl_version: String,
-    /// Whether the node keeps archive state and blocks (mounts `archive_v1_*`).
-    pub is_archive: bool,
+    /// Persisted store pruning policy (determines `archive_v1_*` mounting via `cli::pruning::sdk`).
+    pub pruning: shukuzo_store::pruning::Pruning,
     /// Whether `grandpa_genRecoveryWarpSyncCheckpoint` is enabled.
     pub warp_sync_checkpoint_rpc: bool,
     /// Per-connection subscription / filter quota (`--rpc-max-subscriptions-per-connection`).
@@ -457,7 +457,7 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
         chain_spec,
         impl_name,
         impl_version,
-        is_archive,
+        pruning,
         warp_sync_checkpoint_rpc,
         max_subs_per_conn,
         clock,
@@ -479,11 +479,8 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
         memo::occupancy(registry, &memo)?;
     }
 
-    let (state_pruning, blocks_pruning) = if is_archive {
-        (Some(PruningMode::ArchiveCanonical), BlocksPruning::KeepFinalized)
-    } else {
-        (Some(PruningMode::blocks_pruning(256)), BlocksPruning::Some(256))
-    };
+    let (state_pruning, blocks_pruning) = crate::cli::pruning::sdk(&pruning);
+    let state_pruning = Some(state_pruning);
     let manual_seal_for_builder = manual_seal_tx.clone();
     let backend = Arc::clone(client.backend());
     let chain_spec_id: Arc<str> = Arc::from(chain_spec.id());
@@ -515,8 +512,6 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
     )?;
 
     module.merge(status_module(Arc::clone(&system)).map_err(application)?).map_err(application)?;
-    replace(&mut module, log_filter_module(Arc::clone(&system)).map_err(application)?)
-        .map_err(application)?;
     replace(
         &mut module,
         blocking_runtime_methods(
@@ -663,34 +658,6 @@ fn status_module(system: Arc<RemoteSystem>) -> Result<RpcModule<()>, RegisterMet
         serde_json::from_slice::<serde_json::Value>(&bytes).map_err(RpcError::Encode)
     })?;
     Ok(module.remove_context())
-}
-
-fn log_filter_module(system: Arc<RemoteSystem>) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new(system);
-    let _ = module.register_async_method("system_addLogFilter", async |params, service, ext| {
-        let directives: String = params.one().map_err(Box::new)?;
-        sc_rpc_api::check_if_safe(&ext)?;
-        service.add_log_filter(directives).await.map_err(map_unsafe_or_boundary)
-    })?;
-    let _ =
-        module.register_async_method("system_resetLogFilter", async |params, service, ext| {
-            reject_parameters(&params)?;
-            sc_rpc_api::check_if_safe(&ext)?;
-            service.reset_log_filter().await.map_err(map_unsafe_or_boundary)
-        })?;
-    Ok(module.remove_context())
-}
-
-fn map_unsafe_or_boundary(error: BoundaryError) -> RpcError {
-    match error {
-        BoundaryError::Remote(WireError::UnsafeDenied) => {
-            RpcError::Unsafe(sc_rpc_api::UnsafeRpcError)
-        }
-        BoundaryError::Frame(_)
-        | BoundaryError::ReadOnly
-        | BoundaryError::Remote(_)
-        | BoundaryError::Unsupported => RpcError::Boundary(Box::new(error)),
-    }
 }
 
 /// `cause` as the SDK's application error.

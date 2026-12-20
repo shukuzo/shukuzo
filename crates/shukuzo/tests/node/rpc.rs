@@ -279,7 +279,7 @@ pub(crate) fn start_serving_node(
     .unwrap();
     let serving = Arc::new(tokio::sync::Semaphore::new(bound.width().get()));
     let runtime_slots = Arc::new(tokio::sync::Semaphore::new(
-        usize::try_from(serving_config.offchain_runtime_slots).unwrap_or(1).max(1),
+        usize::try_from(serving_config.offchain_runtime_slots.get()).unwrap(),
     ));
     let input = Arc::clone(bound.input());
     let remote_rpc = shukuzo_node::rpc::build(shukuzo_node::rpc::RemoteRpcParams {
@@ -296,7 +296,7 @@ pub(crate) fn start_serving_node(
         chain_spec,
         impl_name: serving_config.impl_name,
         impl_version: serving_config.impl_version,
-        is_archive: serving_config.is_archive,
+        pruning: serving_config.pruning,
         warp_sync_checkpoint_rpc: serving_config.warp_sync_checkpoint_rpc,
         max_subs_per_conn: serving_config.rpc.max_subs_per_conn,
         clock: || tokio::time::Instant::now().into_std(),
@@ -322,7 +322,7 @@ pub(crate) fn start_serving_node(
             let _ = shukuzo_node::rpc::server::prometheus::serve_remote(
                 listener,
                 Registry::new(),
-                Some(client_boundary),
+                client_boundary,
                 shukuzo_node::sockets::FIRST_REQUEST,
                 serving,
             )

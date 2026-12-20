@@ -346,7 +346,7 @@ pub trait BoundaryTransport: Send + Sync {
     ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError>;
 
     /// Marks the boundary transport fatally broken (for example after a corrupt reply frame).
-    fn notify_fatal(&self, _error: &BoundaryError) {}
+    fn notify_fatal(&self, error: &BoundaryError);
 }
 
 #[derive(Clone, Copy)]
@@ -794,11 +794,7 @@ impl BoundaryTransport for BoundaryPool {
     }
 
     fn notify_fatal(&self, error: &BoundaryError) {
-        self.fast.close_all();
-        self.control.close_all();
-        if let Some(flight) = &self.flight {
-            flight.close_all();
-        }
+        self.close_all();
         (self.fast.on_fatal)(error);
     }
 }

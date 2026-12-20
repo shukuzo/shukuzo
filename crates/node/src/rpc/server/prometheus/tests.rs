@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
+use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::IntCounter;
@@ -40,6 +41,39 @@ impl Collector for Counted {
     }
 }
 
+struct EmptyMetricsTransport;
+
+impl crate::boundary::BoundaryTransport for EmptyMetricsTransport {
+    fn exchange(
+        &self,
+        _encoded_request: &[u8],
+        _lane: crate::boundary::CallLane,
+    ) -> Result<Vec<u8>, crate::boundary::BoundaryError> {
+        Ok(Vec::<u8>::new().encode())
+    }
+
+    fn exchange_with_fd(
+        &self,
+        _encoded_request: &[u8],
+        _lane: crate::boundary::CallLane,
+    ) -> Result<(Vec<u8>, std::os::fd::OwnedFd), crate::boundary::BoundaryError> {
+        Err(crate::boundary::BoundaryError::Unsupported)
+    }
+
+    fn open_flight(
+        &self,
+        _encoded_request: &[u8],
+    ) -> Result<Box<dyn crate::boundary::PendingFlightHandle>, crate::boundary::BoundaryError> {
+        Err(crate::boundary::BoundaryError::Unsupported)
+    }
+
+    fn notify_fatal(&self, _error: &crate::boundary::BoundaryError) {}
+}
+
+fn empty_boundary() -> crate::boundary::BoundaryClient {
+    crate::boundary::BoundaryClient::new(Arc::new(EmptyMetricsTransport))
+}
+
 fn counted(slots: usize, pause: Option<Pause>) -> (Scrape, Arc<AtomicUsize>, Arc<Semaphore>) {
     let registry = Registry::new();
     let metric = IntCounter::new("collections", "Completed collections").unwrap();
@@ -47,7 +81,7 @@ fn counted(slots: usize, pause: Option<Pause>) -> (Scrape, Arc<AtomicUsize>, Arc
     let calls = Arc::new(AtomicUsize::new(0));
     registry.register(Box::new(Counted { metric, calls: Arc::clone(&calls), pause })).unwrap();
     let serving = Arc::new(Semaphore::new(slots));
-    (Scrape::new(registry, None, Arc::clone(&serving)), calls, serving)
+    (Scrape::new(registry, empty_boundary(), Arc::clone(&serving)), calls, serving)
 }
 
 #[tokio::test]
@@ -97,7 +131,7 @@ async fn collection_panics_return_capacity() {
         .register(Box::new(Panics(IntCounter::new("collections", "Collections").unwrap())))
         .unwrap();
     let serving = Arc::new(Semaphore::new(1));
-    let scrape = Scrape::new(registry, None, Arc::clone(&serving));
+    let scrape = Scrape::new(registry, empty_boundary(), Arc::clone(&serving));
     let collecting = Arc::clone(&scrape.collecting);
     let work = tokio::spawn(async move { scrape.bytes(Route::Metrics).await });
     let error = tokio::time::timeout(Duration::from_secs(3), work).await.unwrap().unwrap_err();
@@ -247,4 +281,18 @@ async fn cancelled_scrapes_keep_capacity_until_collection_ends() {
     assert!(cancelled, "cancelling the request waited for its collection worker");
     assert_eq!(during, (0, 0), "cancellation returned a running worker's capacity");
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn series_key_keeps_spaces_inside_quoted_label_values() {
+    assert_eq!(
+        prometheus::series_key(r#"substrate_build_info{name="my node",chain="finney"} 1"#),
+        Some(r#"substrate_build_info{name="my node",chain="finney"}"#)
+    );
+    assert_eq!(
+        prometheus::series_key(r#"metric{note="escaped \"quote\" } brace"} 42 1700000000"#),
+        Some(r#"metric{note="escaped \"quote\" } brace"}"#)
+    );
+    assert_eq!(prometheus::series_key("plain_counter 7"), Some("plain_counter"));
+    assert_eq!(prometheus::series_key("# HELP plain_counter help"), None);
 }

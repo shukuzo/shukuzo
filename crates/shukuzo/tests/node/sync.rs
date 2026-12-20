@@ -4197,14 +4197,7 @@ async fn every_operation_is_measured() {
     let server = sql.server();
     let mut serving = tokio::spawn(async move {
         let _keep = sql;
-        shukuzo_flight::flight::serve(
-            vec![listener],
-            server,
-            Duration::from_secs(10),
-            Duration::from_secs(60),
-            16 << 20,
-        )
-        .await
+        shukuzo_flight::flight::serve_serving(vec![listener], server, Duration::from_secs(10)).await
     });
     let mut nodes: [(&str, &mut dyn node::Mortal); 2] =
         [("node", &mut tasks), ("Flight SQL server", &mut serving)];

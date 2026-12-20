@@ -14,7 +14,7 @@ use futures::FutureExt as _;
 use jsonrpsee::Methods;
 use jsonrpsee::core::BoxError;
 use jsonrpsee::core::traits::IdProvider;
-use parity_scale_codec::{Decode, DecodeAll as _, Encode};
+use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_server::{IpNetwork, RpcEndpoint, SubscriptionIdProvider};
 use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
@@ -369,61 +369,18 @@ impl Bound {
     }
 }
 
-const RPC_METHODS_AUTO: u8 = 0;
-const RPC_METHODS_SAFE: u8 = 1;
-const RPC_METHODS_UNSAFE: u8 = 2;
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod wire_config;
 
-const BATCH_DISABLED: u8 = 0;
-const BATCH_BOUNDED: u8 = 1;
-const BATCH_UNBOUNDED: u8 = 2;
-
-const CHAIN_TYPE_DEVELOPMENT: u8 = 0;
-const CHAIN_TYPE_LOCAL: u8 = 1;
-const CHAIN_TYPE_LIVE: u8 = 2;
-const CHAIN_TYPE_CUSTOM: u8 = 3;
-
-const SERVING_FLAG_TRUST_PROXY_HEADERS: u8 = 1 << 0;
-const SERVING_FLAG_ARCHIVE: u8 = 1 << 1;
-const SERVING_FLAG_WARP_SYNC_CHECKPOINT_RPC: u8 = 1 << 2;
-const SERVING_FLAG_MANUAL_SEAL: u8 = 1 << 3;
-const SERVING_FLAG_LOG_COLORED: u8 = 1 << 4;
-
-/// ANSI color policy forwarded from the node's logging configuration into the serving child.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogColor {
-    /// Emit ANSI escape sequences when stderr is a terminal and `NO_COLOR` is unset.
-    Colored,
-    /// Emit plain text without ANSI escape sequences.
-    Plain,
-}
-
-#[derive(Decode, Encode)]
-struct WireServingConfiguration {
-    methods: u8,
-    max_connections: u32,
-    cors: Option<Vec<String>>,
-    max_request_size: u32,
-    max_response_size: u32,
-    max_subs_per_conn: u32,
-    port: u16,
-    message_buffer_capacity: u32,
-    batch_mode: u8,
-    batch_limit: u32,
-    rate_limit: Option<u32>,
-    rate_limit_whitelisted_ips: Vec<String>,
-    flags: u8,
-    impl_name: String,
-    impl_version: String,
-    chain_id: String,
-    chain_name: String,
-    chain_type_tag: u8,
-    chain_type_custom: Option<String>,
-    chain_properties: Vec<u8>,
-    offchain_runtime_slots: u32,
-    filter_seed: [u64; 2],
-    hasher_seed: u64,
-    log_directives: Vec<String>,
-}
+use wire_config::{
+    WireBatchConfig, WireChainType, WireLog, WireRpcMethods, WireServingConfiguration,
+};
 
 /// Static node configuration encoded into the serving-child bootstrap payload so `N` remains the
 /// single home of every RPC, chain-identity, and runtime policy parameter.
@@ -443,22 +400,23 @@ pub struct ServingConfiguration {
     pub chain_type: ChainType,
     /// JSON-encoded chain properties map (`system_properties`).
     pub chain_properties: Vec<u8>,
-    /// Whether archive state and blocks are retained (enables `archive_v1_*`).
-    pub is_archive: bool,
+    /// Persisted store pruning policy (`cli::pruning::sdk` derives the SDK pruning modes).
+    pub pruning: shukuzo_store::pruning::Pruning,
     /// Whether `grandpa_genRecoveryWarpSyncCheckpoint` is mounted.
     pub warp_sync_checkpoint_rpc: bool,
     /// Whether `--sealing` manual-seal RPC methods are mounted.
     pub manual_seal: bool,
-    /// Maximum concurrent off-chain runtime calls (`executor.max_runtime_instances`).
-    pub offchain_runtime_slots: u32,
+    /// Maximum concurrent off-chain runtime calls (`S` runs no block import, so all configured
+    /// runtime instances are available to off-chain RPC calls).
+    pub offchain_runtime_slots: NonZeroU32,
     /// Per-process seed obfuscating Ethereum filter identifiers.
     pub filter_seed: [u64; 2],
     /// Per-process seed for the memo hash table.
     pub hasher_seed: u64,
     /// Explicit `--log` directives forwarded to the serving child's tracing filter.
     pub log_directives: Vec<String>,
-    /// ANSI color policy forwarded to the serving child's tracing formatter.
-    pub log_color: LogColor,
+    /// Whether ANSI colors are enabled when stderr is a terminal and `NO_COLOR` is unset.
+    pub log_colored: bool,
 }
 
 impl ServingConfiguration {
@@ -473,13 +431,13 @@ impl ServingConfiguration {
         hasher_seed: u64,
     ) -> Result<Self, BoxError> {
         let chain_properties = serde_json::to_vec(&config.chain_spec.properties())?;
-        let pruning = store.pruning();
-        let is_archive = pruning.states.is_none() && pruning.blocks.is_none();
+        let pruning = store.pruning().clone();
+        let raw_slots = u32::try_from(config.executor.max_runtime_instances)
+            .expect("configured runtime instance count fits in u32");
         let offchain_runtime_slots =
-            u32::try_from(config.executor.max_runtime_instances).unwrap_or(1);
+            NonZeroU32::new(raw_slots).expect("configured runtime instance count is non-zero");
         let log_directives =
             log.directives.iter().map(|directive| format!("{directive}")).collect();
-        let log_color = if log.colored { LogColor::Colored } else { LogColor::Plain };
         Ok(Self {
             rpc: RpcConfiguration {
                 addr: None,
@@ -503,14 +461,14 @@ impl ServingConfiguration {
             chain_name: String::from(config.chain_spec.name()),
             chain_type: config.chain_spec.chain_type(),
             chain_properties,
-            is_archive,
+            pruning,
             warp_sync_checkpoint_rpc: run.warp_sync_checkpoint_rpc.is_some(),
             manual_seal: run.sealing.is_some(),
             offchain_runtime_slots,
             filter_seed,
             hasher_seed,
             log_directives,
-            log_color,
+            log_colored: log.colored,
         })
     }
 
@@ -518,11 +476,20 @@ impl ServingConfiguration {
     pub fn decode(mut bytes: &[u8]) -> Result<Self, BoxError> {
         let wire = WireServingConfiguration::decode_all(&mut bytes)?;
         let rpc = decode_rpc_configuration(&wire)?;
-        let chain_type = decode_chain_type(wire.chain_type_tag, wire.chain_type_custom)?;
-        let log_color = if (wire.flags & SERVING_FLAG_LOG_COLORED) != 0 {
-            LogColor::Colored
-        } else {
-            LogColor::Plain
+        let chain_type = match wire.chain_type {
+            WireChainType::Development => ChainType::Development,
+            WireChainType::Local => ChainType::Local,
+            WireChainType::Live => ChainType::Live,
+            WireChainType::Named(name) => ChainType::Custom(name),
+        };
+        let pruning = shukuzo_store::pruning::Pruning {
+            states: decode_nonzero_option(wire.pruning_states, "zero state pruning window")?,
+            blocks: decode_nonzero_option(wire.pruning_blocks, "zero block pruning window")?,
+        };
+        let Some(offchain_runtime_slots) = NonZeroU32::new(wire.offchain_runtime_slots) else {
+            return Err(BoxError::from(parity_scale_codec::Error::from(
+                "zero offchain runtime slots",
+            )));
         };
         Ok(Self {
             rpc,
@@ -532,14 +499,14 @@ impl ServingConfiguration {
             chain_name: wire.chain_name,
             chain_type,
             chain_properties: wire.chain_properties,
-            is_archive: (wire.flags & SERVING_FLAG_ARCHIVE) != 0,
-            warp_sync_checkpoint_rpc: (wire.flags & SERVING_FLAG_WARP_SYNC_CHECKPOINT_RPC) != 0,
-            manual_seal: (wire.flags & SERVING_FLAG_MANUAL_SEAL) != 0,
-            offchain_runtime_slots: wire.offchain_runtime_slots,
+            pruning,
+            warp_sync_checkpoint_rpc: wire.warp_sync_checkpoint_rpc,
+            manual_seal: wire.manual_seal,
+            offchain_runtime_slots,
             filter_seed: wire.filter_seed,
             hasher_seed: wire.hasher_seed,
-            log_directives: wire.log_directives,
-            log_color,
+            log_directives: wire.log.directives,
+            log_colored: wire.log.colored,
         })
     }
 
@@ -547,37 +514,21 @@ impl ServingConfiguration {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let methods = match self.rpc.methods {
-            sc_service::config::RpcMethods::Auto => RPC_METHODS_AUTO,
-            sc_service::config::RpcMethods::Safe => RPC_METHODS_SAFE,
-            sc_service::config::RpcMethods::Unsafe => RPC_METHODS_UNSAFE,
+            sc_service::config::RpcMethods::Auto => WireRpcMethods::Auto,
+            sc_service::config::RpcMethods::Safe => WireRpcMethods::Safe,
+            sc_service::config::RpcMethods::Unsafe => WireRpcMethods::Unsafe,
         };
-        let (batch_mode, batch_limit) = match self.rpc.batch_config {
-            RpcBatchRequestConfig::Disabled => (BATCH_DISABLED, 0),
-            RpcBatchRequestConfig::Limit(limit) => (BATCH_BOUNDED, limit),
-            RpcBatchRequestConfig::Unlimited => (BATCH_UNBOUNDED, 0),
+        let batch_config = match self.rpc.batch_config {
+            RpcBatchRequestConfig::Disabled => WireBatchConfig::Disabled,
+            RpcBatchRequestConfig::Limit(limit) => WireBatchConfig::Limit(limit),
+            RpcBatchRequestConfig::Unlimited => WireBatchConfig::Unlimited,
         };
-        let (chain_type_tag, chain_type_custom) = match &self.chain_type {
-            ChainType::Development => (CHAIN_TYPE_DEVELOPMENT, None),
-            ChainType::Local => (CHAIN_TYPE_LOCAL, None),
-            ChainType::Live => (CHAIN_TYPE_LIVE, None),
-            ChainType::Custom(name) => (CHAIN_TYPE_CUSTOM, Some(name.clone())),
+        let chain_type = match &self.chain_type {
+            ChainType::Development => WireChainType::Development,
+            ChainType::Local => WireChainType::Local,
+            ChainType::Live => WireChainType::Live,
+            ChainType::Custom(name) => WireChainType::Named(name.clone()),
         };
-        let mut flags: u8 = 0;
-        if self.rpc.rate_limit_trust_proxy_headers {
-            flags |= SERVING_FLAG_TRUST_PROXY_HEADERS;
-        }
-        if self.is_archive {
-            flags |= SERVING_FLAG_ARCHIVE;
-        }
-        if self.warp_sync_checkpoint_rpc {
-            flags |= SERVING_FLAG_WARP_SYNC_CHECKPOINT_RPC;
-        }
-        if self.manual_seal {
-            flags |= SERVING_FLAG_MANUAL_SEAL;
-        }
-        if matches!(self.log_color, LogColor::Colored) {
-            flags |= SERVING_FLAG_LOG_COLORED;
-        }
         WireServingConfiguration {
             methods,
             max_connections: self.rpc.max_connections,
@@ -587,8 +538,7 @@ impl ServingConfiguration {
             max_subs_per_conn: self.rpc.max_subs_per_conn,
             port: self.rpc.port,
             message_buffer_capacity: self.rpc.message_buffer_capacity,
-            batch_mode,
-            batch_limit,
+            batch_config,
             rate_limit: self.rpc.rate_limit.map(NonZeroU32::get),
             rate_limit_whitelisted_ips: self
                 .rpc
@@ -596,18 +546,21 @@ impl ServingConfiguration {
                 .iter()
                 .map(|network| format!("{network}"))
                 .collect(),
-            flags,
+            rate_limit_trust_proxy_headers: self.rpc.rate_limit_trust_proxy_headers,
             impl_name: self.impl_name.clone(),
             impl_version: self.impl_version.clone(),
             chain_id: self.chain_id.clone(),
             chain_name: self.chain_name.clone(),
-            chain_type_tag,
-            chain_type_custom,
+            chain_type,
             chain_properties: self.chain_properties.clone(),
-            offchain_runtime_slots: self.offchain_runtime_slots,
+            pruning_states: self.pruning.states.map(NonZeroU32::get),
+            pruning_blocks: self.pruning.blocks.map(NonZeroU32::get),
+            warp_sync_checkpoint_rpc: self.warp_sync_checkpoint_rpc,
+            manual_seal: self.manual_seal,
+            offchain_runtime_slots: self.offchain_runtime_slots.get(),
             filter_seed: self.filter_seed,
             hasher_seed: self.hasher_seed,
-            log_directives: self.log_directives.clone(),
+            log: WireLog { directives: self.log_directives.clone(), colored: self.log_colored },
         }
         .encode()
     }
@@ -618,7 +571,7 @@ impl ServingConfiguration {
         for directive in &self.log_directives {
             directives.push(directive.parse()?);
         }
-        Ok(crate::cli::Log { directives, colored: matches!(self.log_color, LogColor::Colored) })
+        Ok(crate::cli::Log { directives, colored: self.log_colored })
     }
 
     /// Reconstructs a lightweight `ChainSpec` carrying only chain identity and properties without
@@ -636,32 +589,33 @@ impl ServingConfiguration {
     }
 }
 
+fn decode_nonzero_option(
+    value: Option<u32>,
+    message: &'static str,
+) -> Result<Option<NonZeroU32>, BoxError> {
+    match value {
+        Some(raw) => {
+            let Some(nonzero) = NonZeroU32::new(raw) else {
+                return Err(BoxError::from(parity_scale_codec::Error::from(message)));
+            };
+            Ok(Some(nonzero))
+        }
+        None => Ok(None),
+    }
+}
+
 fn decode_rpc_configuration(wire: &WireServingConfiguration) -> Result<RpcConfiguration, BoxError> {
     let methods = match wire.methods {
-        RPC_METHODS_AUTO => sc_service::config::RpcMethods::Auto,
-        RPC_METHODS_SAFE => sc_service::config::RpcMethods::Safe,
-        RPC_METHODS_UNSAFE => sc_service::config::RpcMethods::Unsafe,
-        _ => {
-            return Err(BoxError::from(parity_scale_codec::Error::from("invalid RPC methods tag")));
-        }
+        WireRpcMethods::Auto => sc_service::config::RpcMethods::Auto,
+        WireRpcMethods::Safe => sc_service::config::RpcMethods::Safe,
+        WireRpcMethods::Unsafe => sc_service::config::RpcMethods::Unsafe,
     };
-    let batch_config = match wire.batch_mode {
-        BATCH_DISABLED => RpcBatchRequestConfig::Disabled,
-        BATCH_BOUNDED => RpcBatchRequestConfig::Limit(wire.batch_limit),
-        BATCH_UNBOUNDED => RpcBatchRequestConfig::Unlimited,
-        _ => {
-            return Err(BoxError::from(parity_scale_codec::Error::from("invalid RPC batch tag")));
-        }
+    let batch_config = match wire.batch_config {
+        WireBatchConfig::Disabled => RpcBatchRequestConfig::Disabled,
+        WireBatchConfig::Limit(limit) => RpcBatchRequestConfig::Limit(limit),
+        WireBatchConfig::Unlimited => RpcBatchRequestConfig::Unlimited,
     };
-    let rate_limit = match wire.rate_limit {
-        Some(limit) => {
-            let Some(nonzero) = NonZeroU32::new(limit) else {
-                return Err(BoxError::from(parity_scale_codec::Error::from("zero RPC rate limit")));
-            };
-            Some(nonzero)
-        }
-        None => None,
-    };
+    let rate_limit = decode_nonzero_option(wire.rate_limit, "zero RPC rate limit")?;
     let mut whitelist = Vec::with_capacity(wire.rate_limit_whitelisted_ips.len());
     for entry in &wire.rate_limit_whitelisted_ips {
         whitelist.push(entry.parse::<IpNetwork>()?);
@@ -680,25 +634,8 @@ fn decode_rpc_configuration(wire: &WireServingConfiguration) -> Result<RpcConfig
         batch_config,
         rate_limit,
         rate_limit_whitelisted_ips: whitelist,
-        rate_limit_trust_proxy_headers: (wire.flags & SERVING_FLAG_TRUST_PROXY_HEADERS) != 0,
+        rate_limit_trust_proxy_headers: wire.rate_limit_trust_proxy_headers,
     })
-}
-
-fn decode_chain_type(tag: u8, custom: Option<String>) -> Result<ChainType, BoxError> {
-    match tag {
-        CHAIN_TYPE_DEVELOPMENT => Ok(ChainType::Development),
-        CHAIN_TYPE_LOCAL => Ok(ChainType::Local),
-        CHAIN_TYPE_LIVE => Ok(ChainType::Live),
-        CHAIN_TYPE_CUSTOM => {
-            let Some(name) = custom else {
-                return Err(BoxError::from(parity_scale_codec::Error::from(
-                    "missing custom chain type name",
-                )));
-            };
-            Ok(ChainType::Custom(name))
-        }
-        _ => Err(BoxError::from(parity_scale_codec::Error::from("invalid chain type tag"))),
-    }
 }
 
 /// One JSON-RPC endpoint and its listener.

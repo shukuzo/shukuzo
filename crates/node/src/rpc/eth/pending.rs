@@ -172,6 +172,7 @@ fn earliest_timestamp(state: &mut Execution<'_>) -> Result<u64, RpcError> {
         Some(bytes) => {
             u64::decode_all(&mut bytes.as_slice()).map_err(crate::rpc::eth::runtime::error)?
         }
+        // pallet_timestamp::Now uses ValueQuery, defaulting to 0 at genesis before block 1 sets a timestamp.
         None => 0,
     };
     // reason: the sum is only compared with a slot start, which a saturated sum exceeds as the

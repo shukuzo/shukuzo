@@ -61,6 +61,8 @@ pub(crate) fn runtime() -> Runtime {
 pub(crate) struct Head {
     runtime: Arc<Runtime>,
     server: Server,
+    #[expect(dead_code, reason = "keeps loopback Flight boundary tasks alive while serving")]
+    loopback: shukuzo_flight::flight::LocalFlight,
     supervisor: tokio::task::JoinHandle<()>,
 }
 
@@ -89,8 +91,15 @@ impl Head {
             let mut stderr = std::io::stderr();
             let _ = running.run(|key| loader.load(key), |_| {}, &mut stderr).await;
         });
-        let server = Server::new(store, pool, gate, runtime.handle().clone(), None);
-        Self { runtime, server, supervisor }
+        let (server, loopback) = shukuzo_flight::flight::loopback_server(
+            store,
+            pool,
+            gate,
+            runtime.handle().clone(),
+            4,
+            None,
+        );
+        Self { runtime, server, loopback, supervisor }
     }
 
     pub(crate) fn server(&self) -> Server {

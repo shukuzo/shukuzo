@@ -44,7 +44,7 @@ enum Route {
 
 struct Scrape {
     registry: Registry,
-    boundary: Option<BoundaryClient>,
+    boundary: BoundaryClient,
     serving: Arc<Semaphore>,
     collecting: Arc<Semaphore>,
 }
@@ -127,7 +127,31 @@ fn series_key(line: &str) -> Option<&str> {
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    line.split_ascii_whitespace().next()
+    let mut in_labels = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, &byte) in line.as_bytes().iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+        } else if in_labels {
+            if byte == b'"' {
+                in_quotes = true;
+            } else if byte == b'}' {
+                return line.get(..=index);
+            }
+        } else if byte == b'{' {
+            in_labels = true;
+        } else if byte.is_ascii_whitespace() {
+            return line.get(..index);
+        }
+    }
+    None
 }
 
 fn family_sample_lines(
@@ -173,13 +197,10 @@ fn append_merged_remote(remote: &str, shared: &mut BTreeMap<String, Vec<u8>>, by
 
 fn encode_metrics(
     registry: &Registry,
-    boundary: Option<&BoundaryClient>,
+    boundary: &BoundaryClient,
     bytes: &mut Vec<u8>,
 ) -> Result<(), ScrapeError> {
-    let remote_bytes = match boundary {
-        Some(client) => client.call(MetricsGatherRequest)?,
-        None => Vec::new(),
-    };
+    let remote_bytes = boundary.call(MetricsGatherRequest)?;
     let remote = core::str::from_utf8(&remote_bytes)?;
     let mut remote_families = BTreeSet::new();
     let mut remote_series = BTreeSet::new();
@@ -213,7 +234,7 @@ fn encode_metrics(
 }
 
 impl Scrape {
-    fn new(registry: Registry, boundary: Option<BoundaryClient>, serving: Arc<Semaphore>) -> Self {
+    fn new(registry: Registry, boundary: BoundaryClient, serving: Arc<Semaphore>) -> Self {
         Self { registry, boundary, serving, collecting: Arc::new(Semaphore::new(1)) }
     }
 
@@ -234,7 +255,7 @@ impl Scrape {
             let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
             let _serving_guard = serving;
             let mut bytes = Vec::new();
-            encode_metrics(&registry, boundary.as_ref(), &mut bytes)?;
+            encode_metrics(&registry, &boundary, &mut bytes)?;
             Ok((Bytes::from(bytes), Some(collecting)))
         })
         .await?
@@ -306,7 +327,7 @@ async fn drive<Connection: Future<Output = Result<(), BoxError>>>(
 pub async fn serve_remote(
     listener: std::net::TcpListener,
     registry: Registry,
-    boundary: Option<BoundaryClient>,
+    boundary: BoundaryClient,
     first_request: Duration,
     serving: Arc<Semaphore>,
 ) -> Result<(), BoxError> {

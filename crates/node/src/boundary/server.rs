@@ -65,11 +65,10 @@ use crate::boundary::wire::{
     PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction,
     PqGenerateKeysRequest, Request, StateAvailability, StateCodeReply, StateCodeRequest,
     StateGetRequest, StateHashRequest, StateNodeRequest, StatePageReply, StatePageRequest,
-    StorageChangesReply, StorageChangesRequest, SystemAddLogFilterRequest,
-    SystemAddReservedPeerRequest, SystemError, SystemLocalListenAddressesRequest,
-    SystemLocalPeerIdRequest, SystemNetworkStateRequest, SystemNodeRolesRequest,
-    SystemPeersRequest, SystemRemoveReservedPeerRequest, SystemReservedPeersRequest,
-    SystemResetLogFilterRequest, SystemSyncStateReply, SystemSyncStateRequest, TransitionKeysReply,
+    StorageChangesReply, StorageChangesRequest, SystemAddReservedPeerRequest, SystemError,
+    SystemLocalListenAddressesRequest, SystemLocalPeerIdRequest, SystemNetworkStateRequest,
+    SystemNodeRolesRequest, SystemPeersRequest, SystemRemoveReservedPeerRequest,
+    SystemReservedPeersRequest, SystemSyncStateReply, SystemSyncStateRequest, TransitionKeysReply,
     TransitionKeysRequest, TreeLinksRequest, WireBabeError, WireBlockchainError, WireCreatedBlock,
     WireError, WireImportResult, WireNodeRole, WirePoolError, WireRefusal,
 };
@@ -92,20 +91,21 @@ const MAX_CHAIN_EVENTS: usize = 4 * boundary::PAGE;
 const MAX_PENDING_FORMS: usize = 64;
 
 /// Admitted Flight SQL statement held on an async Flight-lane socket until Reply 2 (`FlightEnding`).
-pub(crate) struct AdmittedFlight {
+pub struct AdmittedFlight {
     /// Selected finalized head `(number, hash)` sent in Reply 1.
     pub head: (u32, H256),
-    /// Worker `UnixStream` descriptor delivered via `SCM_RIGHTS` in Reply 1.
+    /// Framed statement `UnixStream` descriptor delivered via `SCM_RIGHTS` in Reply 1.
     pub worker: OwnedFd,
     /// Future resolving with Reply 2 (`FlightEnding`) when the worker terminates, or a wire error
-    /// if the worker status channel closed unexpectedly. Dropping this future cancels the worker.
+    /// if the worker status channel closed unexpectedly. Dropping this future cancels the worker
+    /// and shuts down the statement bridge.
     pub ending: Pin<Box<dyn Future<Output = Result<FlightEnding, WireError>> + Send>>,
 }
 
 /// Async admission bridge opening one leased Flight SQL worker statement.
 ///
 /// Dropping the returned future before completion withdraws the pending admission cleanly.
-pub(crate) type FlightAdmitter = Arc<
+pub type FlightAdmitter = Arc<
     dyn Fn(
             Option<BlockId<Block>>,
         ) -> Pin<Box<dyn Future<Output = Result<AdmittedFlight, WireError>> + Send>>
@@ -344,55 +344,9 @@ fn observe_form_completions(
     }
 }
 
-/// Bridges `shukuzo_workers::pool::Pool` into a cancellable `FlightAdmitter` for `FlightExec`.
-pub(crate) fn flight_pool_bridge<K: PartialEq + Send + Sync + 'static>(
-    store: Arc<Store>,
-    pool: Arc<shukuzo_workers::pool::Pool<K>>,
-) -> FlightAdmitter {
-    Arc::new(move |requested| {
-        let store = Arc::clone(&store);
-        let pool = Arc::clone(&pool);
-        Box::pin(async move {
-            let head = resolve_flight_head(&store, requested.as_ref())?;
-            let Some(call) = pool.acquire().await else { return Err(WireError::EmptyPublication) };
-            let cloned =
-                call.request.socket().try_clone().map_err(|error| {
-                    WireError::Internal(format!("clone worker socket: {error}"))
-                })?;
-            let worker = OwnedFd::from(cloned);
-            let ending = Box::pin(await_worker_ending(call));
-            Ok(AdmittedFlight { head, worker, ending })
-        })
-    })
-}
-
-async fn await_worker_ending(call: shukuzo_workers::pool::Call) -> Result<FlightEnding, WireError> {
-    let _request_guard = call.request;
-    match call.status.await {
-        Ok(ending) => Ok(map_worker_ending(&ending)),
-        Err(_) => Ok(FlightEnding { exit: FlightExit::Stopped, refusal: None }),
-    }
-}
-
-fn resolve_flight_head(
-    store: &Store,
-    requested: Option<&BlockId<Block>>,
-) -> Result<(u32, H256), WireError> {
-    let info = store.info();
-    if info.finalized_state.is_none() {
-        return Err(WireError::EmptyPublication);
-    }
-    let Some(block) = requested else {
-        return Ok((info.finalized_number, info.finalized_hash));
-    };
-    let hash = resolve_block_hash(store, block)?;
-    let Some(number) = store.number(hash).map_err(map_blockchain_wire_error)? else {
-        return Err(unknown_block(&hash));
-    };
-    Ok((number, hash))
-}
-
-fn map_worker_ending(ending: &shukuzo_workers::pool::Ending) -> FlightEnding {
+/// Converts a SQL worker's kernel wait status and node ledger into its wire `FlightEnding`.
+#[must_use]
+pub fn map_worker_ending(ending: &shukuzo_workers::pool::Ending) -> FlightEnding {
     let exit = if ending.preempted {
         FlightExit::Preempted
     } else {
@@ -548,7 +502,7 @@ impl Server {
             };
             flight_tasks.push(runtime.spawn(async move {
                 let _disconnect_guard = guard;
-                serve_flight_connection(stream, &services).await;
+                serve_flight_connection(stream, services.flight.as_ref()).await;
             }));
         }
         Self { threads, flight_tasks }
@@ -723,7 +677,17 @@ async fn async_send_descriptor(
 }
 
 /// Serves one leased Flight-lane socket purely as an async Tokio task (never `spawn_blocking`).
-async fn serve_flight_connection(socket: UnixStream, services: &Services) {
+/// Spawns one async Flight-lane handler serving `FlightExec` leases through `admitter`.
+pub fn spawn_flight_lane(
+    socket: UnixStream,
+    admitter: FlightAdmitter,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        serve_flight_connection(socket, Some(&admitter)).await;
+    })
+}
+
+async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmitter>) {
     if socket.set_nonblocking(true).is_err() {
         return;
     }
@@ -762,7 +726,7 @@ async fn serve_flight_connection(socket: UnixStream, services: &Services) {
             }
             continue;
         };
-        if run_flight_lease(&op, &mut reader, &mut stream, services).await.is_err() {
+        if run_flight_lease(&op, &mut reader, &mut stream, flight).await.is_err() {
             return;
         }
     }
@@ -772,9 +736,9 @@ async fn run_flight_lease(
     op: &FlightExecRequest,
     reader: &mut FlightReader,
     stream: &mut tokio::net::UnixStream,
-    services: &Services,
+    flight: Option<&FlightAdmitter>,
 ) -> Result<(), FrameError> {
-    let Some(admitter) = &services.flight else {
+    let Some(admitter) = flight else {
         let error = WireError::EmptyPublication;
         return async_write_framed(stream, &error.encode(), ReplyKind::Error).await;
     };
@@ -841,14 +805,6 @@ struct Dispatcher<'call> {
 }
 
 impl Dispatcher<'_> {
-    fn send<Op: wire::Operation>(
-        &mut self,
-        op: &Op,
-        reply: &Result<Op::Reply, WireError>,
-    ) -> Result<(), FrameError> {
-        boundary::reply_op(op, self.frames, reply.as_ref())
-    }
-
     fn store<Op: wire::Operation>(
         &mut self,
         op: &Op,
@@ -1024,10 +980,6 @@ impl Dispatcher<'_> {
             }
             Request::SystemNodeRoles(op) => self.service(op, handle_system_node_roles),
             Request::SystemSyncState(op) => self.service(op, handle_system_sync_state),
-            Request::SystemAddLogFilter(op) => self.send(&op, &handle_system_add_log_filter(&op)),
-            Request::SystemResetLogFilter(op) => {
-                self.send(&op, &handle_system_reset_log_filter(op))
-            }
             Request::SystemReservedPeers(op) => self.service(op, handle_system_reserved_peers),
             Request::NodeStatus(op) => self.charged(op, handle_node_status),
             Request::MetricsGather(op) => self.charged(op, handle_metrics_gather),
@@ -1796,14 +1748,6 @@ fn handle_system_sync_state(
     Ok(SystemSyncStateReply::from(&state))
 }
 
-fn handle_system_add_log_filter(_op: &SystemAddLogFilterRequest) -> Result<(), WireError> {
-    Err(WireError::System(SystemError::Rejected(String::from("log reloading is not enabled"))))
-}
-
-fn handle_system_reset_log_filter(_op: SystemResetLogFilterRequest) -> Result<(), WireError> {
-    Err(WireError::System(SystemError::Rejected(String::from("log reloading is not enabled"))))
-}
-
 fn handle_system_reserved_peers(
     _op: SystemReservedPeersRequest,
     services: &Services,
@@ -2277,12 +2221,12 @@ mod tests {
         NodeStatusRequest, PoolReadyRequest, PoolRemoveRequest, PoolSnapshotRequest,
         PoolStatusesRequest, PoolSubmitRequest, PqGenerateKeysRequest, StateAvailability,
         StateCodeRequest, StateFormRequest, StateGetRequest, StateHashRequest, StateNodeRequest,
-        StatePageRequest, StorageChangesRequest, SystemAddLogFilterRequest,
-        SystemAddReservedPeerRequest, SystemLocalListenAddressesRequest, SystemLocalPeerIdRequest,
-        SystemNetworkStateRequest, SystemNodeRolesRequest, SystemPeersRequest,
-        SystemRemoveReservedPeerRequest, SystemReservedPeersRequest, SystemResetLogFilterRequest,
-        SystemSyncStateRequest, TransitionKeysRequest, TreeLinksRequest, TxStatus, TxStatusOutcome,
-        WireBabeError, WireBlockOrigin, WireError, WireRefusal, WireTransactionSource,
+        StatePageRequest, StorageChangesRequest, SystemAddReservedPeerRequest,
+        SystemLocalListenAddressesRequest, SystemLocalPeerIdRequest, SystemNetworkStateRequest,
+        SystemNodeRolesRequest, SystemPeersRequest, SystemRemoveReservedPeerRequest,
+        SystemReservedPeersRequest, SystemSyncStateRequest, TransitionKeysRequest,
+        TreeLinksRequest, TxStatus, TxStatusOutcome, WireBabeError, WireBlockOrigin, WireError,
+        WireRefusal, WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
@@ -2576,10 +2520,6 @@ mod tests {
             assert_denied(
                 client.call(SystemRemoveReservedPeerRequest { peer: String::from("12D3KooW") }),
             );
-            assert_denied(
-                client.call(SystemAddLogFilterRequest { directives: String::from("info") }),
-            );
-            assert_denied(client.call(SystemResetLogFilterRequest));
             assert_denied(client.call(KeystorePublicKeysRequest {
                 scheme: KeyScheme::Sr25519,
                 key_type: *b"aura",
@@ -3636,8 +3576,9 @@ mod tests {
                         let (mut worker_peer, worker_end) = UnixStream::pair().unwrap();
                         worker_peer.write_all(b"rows").unwrap();
                         drop(worker_peer);
+                        let guard = WithdrawGuard(active_cancelled_flag);
                         let ending = Box::pin(async move {
-                            let _guard = WithdrawGuard(active_cancelled_flag);
+                            let _guard = guard;
                             core::future::pending::<Result<FlightEnding, WireError>>().await
                         });
                         Ok(AdmittedFlight {

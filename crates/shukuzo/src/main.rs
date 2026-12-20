@@ -45,17 +45,16 @@ use shukuzo_node::rpc::remote::executor::{FormReceiver, RemoteCallExecutor};
 use shukuzo_node::rpc::remote::services::{
     RemoteKeystore, RemoteManualSeal, RemotePool, RemoteSystem,
 };
-use shukuzo_node::rpc::{self, RemoteRpcParams, server};
+use shukuzo_node::rpc::{self, RemoteRpcParams};
 use shukuzo_node::service::{self, OpenError};
 use shukuzo_sql::boundary::ReadGate;
-use shukuzo_sql::flight::{self, DeclarationKey, Server};
+use shukuzo_sql::flight::{self, DeclarationKey};
 use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
 use shukuzo_store::{Randomness, SeedableRandomState, Store, StoreError};
 use shukuzo_workers::budget::{self, BudgetError, Source};
 use shukuzo_workers::pool::{self, Limits, Pool, Running, Started};
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use substrate_prometheus_endpoint::PrometheusError;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinError;
@@ -64,10 +63,6 @@ use tonic::transport::Channel;
 
 /// Bytes drawn once when invoking a command that can create a store.
 const ENTROPY_BYTES: usize = 32;
-
-/// Memory shared by Flight connections and prepared statements.
-const INPUT_BYTES: usize = 1 << 30;
-const CONNECTION_AGE: Duration = Duration::from_secs(3600);
 
 /// Reasons a command fails.
 #[derive(Debug)]
@@ -105,14 +100,8 @@ enum CommandError {
     Proof(ProofError),
     /// The query memory budget could not be determined from host limits.
     QueryMemory(BudgetError),
-    /// The Flight SQL metrics were not registered.
-    Register(PrometheusError),
-    /// Flight SQL serving failed.
-    ServeFlight(tonic::transport::Error),
     /// The SDK service was not built or started.
     Service(Box<sc_service::Error>),
-    /// Flight SQL serving returned, which it does only when it fails.
-    ServingClosed,
     /// The isolated serving child exited before signaling readiness.
     ServingExited,
     /// The running node's status was not read.
@@ -154,10 +143,7 @@ impl fmt::Display for CommandError {
             Self::Output(source) => fmt::Display::fmt(source, f),
             Self::Proof(source) => fmt::Display::fmt(source, f),
             Self::QueryMemory(source) => fmt::Display::fmt(source, f),
-            Self::Register(source) => fmt::Display::fmt(source, f),
-            Self::ServeFlight(_) => f.write_str("Flight SQL serving"),
             Self::Service(source) => fmt::Display::fmt(source, f),
-            Self::ServingClosed => f.write_str("Flight SQL serving ended"),
             Self::ServingExited => f.write_str("serving child exited before ready"),
             Self::Status(source) => fmt::Display::fmt(source, f),
             Self::Store(source) => fmt::Display::fmt(source, f),
@@ -179,7 +165,6 @@ impl error::Error for CommandError {
             Self::Flight(FlightError::Tonic(_))
             | Self::Connect { address: _ }
             | Self::MissingTicket
-            | Self::ServingClosed
             | Self::ServingExited
             | Self::UnsupportedRedirect => None,
             Self::Flight(source) => error::Error::source(source),
@@ -193,8 +178,6 @@ impl error::Error for CommandError {
             Self::Output(source) => error::Error::source(source),
             Self::Proof(source) => error::Error::source(source),
             Self::QueryMemory(source) => error::Error::source(source),
-            Self::Register(source) => error::Error::source(source),
-            Self::ServeFlight(source) => Some(source),
             Self::Service(source) => error::Error::source(&**source),
             Self::Status(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(&**source),
@@ -273,12 +256,6 @@ impl From<ProofError> for CommandError {
 impl From<BudgetError> for CommandError {
     fn from(source: BudgetError) -> Self {
         Self::QueryMemory(source)
-    }
-}
-
-impl From<PrometheusError> for CommandError {
-    fn from(source: PrometheusError) -> Self {
-        Self::Register(source)
     }
 }
 
@@ -388,7 +365,7 @@ fn main() -> ExitCode {
 }
 
 /// Worker and blocking thread stack size pre-granted by the serving child before spawning threads.
-const SERVING_WORKER_STACK_BYTES: usize = server::RPC_THREAD_STACK_BYTES;
+const SERVING_WORKER_STACK_BYTES: usize = rpc::server::RPC_THREAD_STACK_BYTES;
 
 /// Keepalive long enough that fixed serving blocking threads are never retired and respawned.
 const SERVING_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(365 * 24 * 3600);
@@ -399,6 +376,7 @@ enum ServingError {
     Allocation,
     Boundary(BoundaryError),
     BoundaryFatal,
+    FlightEnded,
     Io(io::Error),
     Server(Box<dyn error::Error + Send + Sync>),
     SharedPage { detail: &'static str, errno: Option<i32> },
@@ -410,6 +388,7 @@ impl fmt::Display for ServingError {
             Self::Allocation => f.write_str("query memory refused serving thread stack grant"),
             Self::Boundary(source) => fmt::Display::fmt(source, f),
             Self::BoundaryFatal => f.write_str("boundary transport failed; exiting for respawn"),
+            Self::FlightEnded => f.write_str("Flight SQL serving ended unexpectedly"),
             Self::Io(source) => fmt::Display::fmt(source, f),
             Self::Server(source) => fmt::Display::fmt(source, f),
             Self::SharedPage { detail, errno: None } => f.write_str(detail),
@@ -426,9 +405,10 @@ impl error::Error for ServingError {
             Self::Boundary(source) => Some(source),
             Self::Io(source) => Some(source),
             Self::Server(source) => Some(&**source),
-            Self::Allocation | Self::BoundaryFatal | Self::SharedPage { detail: _, errno: _ } => {
-                None
-            }
+            Self::Allocation
+            | Self::BoundaryFatal
+            | Self::FlightEnded
+            | Self::SharedPage { detail: _, errno: _ } => None,
         }
     }
 }
@@ -515,14 +495,43 @@ fn prewarm_blocking_pool(
 struct StartedServing {
     runtime: tokio::runtime::Runtime,
     task_manager: TaskManager,
-    rpc_server: Option<server::Server>,
+    rpc_server: Option<rpc::server::Server>,
     rpc_failed: Option<tokio::sync::mpsc::Receiver<Box<dyn error::Error + Send + Sync>>>,
+    flight_failed: Option<oneshot::Receiver<Box<dyn error::Error + Send + Sync>>>,
     prometheus_failed: Option<oneshot::Receiver<Box<dyn error::Error + Send + Sync>>>,
-    flight_listeners: Vec<TcpListener>,
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
     system: Arc<RemoteSystem>,
     registry: substrate_prometheus_endpoint::Registry,
+}
+
+fn spawn_flight_server(
+    runtime: &tokio::runtime::Runtime,
+    listeners: Vec<TcpListener>,
+    boundary: BoundaryClient,
+    flight_slots: usize,
+    metrics: flight::Metrics,
+) -> oneshot::Receiver<Box<dyn error::Error + Send + Sync>> {
+    let (sender, receiver) = oneshot::channel();
+    drop(runtime.spawn(async move {
+        let error: Box<dyn error::Error + Send + Sync> =
+            match shukuzo_flight::flight::serve_boundary(
+                listeners,
+                boundary,
+                flight_slots,
+                Some(flight::STACK_BYTES),
+                Some(metrics),
+                shukuzo_node::sockets::FIRST_REQUEST,
+            )
+            .await
+            {
+                Ok(()) => Box::new(ServingError::FlightEnded),
+                Err(error) => Box::new(error),
+            };
+        // reason: parent loop may have already exited on another fatal error.
+        drop(sender.send(error));
+    }));
+    receiver
 }
 
 fn spawn_prometheus_server(
@@ -534,10 +543,10 @@ fn spawn_prometheus_server(
 ) -> oneshot::Receiver<Box<dyn error::Error + Send + Sync>> {
     let (sender, receiver) = oneshot::channel();
     drop(runtime.spawn(async move {
-        if let Err(error) = server::prometheus::serve_remote(
+        if let Err(error) = rpc::server::prometheus::serve_remote(
             listener,
             registry,
-            Some(boundary),
+            boundary,
             shukuzo_node::sockets::FIRST_REQUEST,
             serving,
         )
@@ -556,10 +565,11 @@ struct ServingRuntimeBudget {
     serving_permits: usize,
     control_permits: usize,
     runtime_permits: usize,
+    flight_slots: usize,
 }
 
 struct InheritedEndpoints {
-    rpc: Option<server::Bound>,
+    rpc: Option<rpc::server::Bound>,
     flight: Vec<std::net::TcpListener>,
     prometheus: Option<std::net::TcpListener>,
 }
@@ -592,7 +602,7 @@ fn start_serving_runtime(
     boundary: &BoundaryClient,
     shared_page: &Arc<shukuzo_workers::shared_page::SharedPageReader>,
     receive_form: FormReceiver,
-    config: server::ServingConfiguration,
+    config: rpc::server::ServingConfiguration,
     chain_spec: Box<dyn sc_service::ChainSpec>,
 ) -> Result<StartedServing, ServingError> {
     let InheritedEndpoints { rpc: rpc_bound, flight, prometheus } = endpoints;
@@ -637,6 +647,19 @@ fn start_serving_runtime(
         let _runtime_guard = runtime.enter();
         adopt_listeners(flight)?
     };
+    let flight_failed = if flight_listeners.is_empty() {
+        None
+    } else {
+        let metrics = flight::Metrics::register(&registry)
+            .map_err(|error| ServingError::Server(Box::new(error)))?;
+        Some(spawn_flight_server(
+            &runtime,
+            flight_listeners,
+            boundary.clone(),
+            budget.flight_slots,
+            metrics,
+        ))
+    };
     let prometheus_failed = prometheus.map(|listener| {
         spawn_prometheus_server(&runtime, listener, registry.clone(), boundary.clone(), serving)
     });
@@ -645,8 +668,8 @@ fn start_serving_runtime(
         task_manager,
         rpc_server,
         rpc_failed,
+        flight_failed,
         prometheus_failed,
-        flight_listeners,
         client: services.client,
         pool: services.pool,
         system: services.system,
@@ -667,7 +690,7 @@ fn serving_clock() -> Instant {
     reason = "assembles RemoteRpcParams and binds the serving JSON-RPC server once from runtime parts"
 )]
 fn start_serving_rpc(
-    bound: server::Bound,
+    bound: rpc::server::Bound,
     registry: &substrate_prometheus_endpoint::Registry,
     runtime: &tokio::runtime::Handle,
     task_manager: &TaskManager,
@@ -676,9 +699,9 @@ fn start_serving_rpc(
     budget: &ServingRuntimeBudget,
     serving: Arc<tokio::sync::Semaphore>,
     chain_spec: Box<dyn sc_service::ChainSpec>,
-    config: server::ServingConfiguration,
+    config: rpc::server::ServingConfiguration,
 ) -> Result<
-    (server::Server, tokio::sync::mpsc::Receiver<Box<dyn error::Error + Send + Sync>>),
+    (rpc::server::Server, tokio::sync::mpsc::Receiver<Box<dyn error::Error + Send + Sync>>),
     ServingError,
 > {
     let spawner = task_manager.spawn_handle();
@@ -706,7 +729,7 @@ fn start_serving_rpc(
         chain_spec,
         impl_name: config.impl_name,
         impl_version: config.impl_version,
-        is_archive: config.is_archive,
+        pruning: config.pruning,
         warp_sync_checkpoint_rpc: config.warp_sync_checkpoint_rpc,
         max_subs_per_conn: config.rpc.max_subs_per_conn,
         clock: serving_clock,
@@ -715,7 +738,7 @@ fn start_serving_rpc(
         prometheus_registry: Some(registry),
     })
     .map_err(|error| ServingError::Server(Box::new(error)))?;
-    server::start_serving(
+    rpc::server::start_serving(
         bound,
         Some(registry),
         runtime,
@@ -757,12 +780,6 @@ struct WakeupGuard(
 #[cfg(not(target_os = "linux"))]
 struct WakeupGuard;
 
-impl WakeupGuard {
-    fn stop(self) {
-        let _ = self;
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn spawn_wakeup_guard(
     client: &Arc<RemoteClient>,
@@ -797,11 +814,11 @@ fn drive_serving_child(
 ) -> Result<(), ServingError> {
     let StartedServing {
         runtime,
-        task_manager,
+        mut task_manager,
         rpc_server,
         mut rpc_failed,
+        mut flight_failed,
         mut prometheus_failed,
-        flight_listeners,
         client,
         pool,
         system,
@@ -812,12 +829,16 @@ fn drive_serving_child(
         let result = tokio::select! {
             _ = fatal_rx.wait_for(|failed| *failed) => Err(ServingError::BoundaryFatal),
             Some(error) = next_rpc_failure(&mut rpc_failed) => Err(ServingError::Server(error)),
+            error = next_prometheus_failure(&mut flight_failed) => Err(ServingError::Server(error)),
             error = next_prometheus_failure(&mut prometheus_failed) => Err(ServingError::Server(error)),
+            ended = task_manager.future() => match ended {
+                Ok(()) => Err(ServingError::BoundaryFatal),
+                Err(error) => Err(ServingError::Server(Box::new(error))),
+            },
         };
         drop(rpc_server);
-        drop(flight_listeners);
         drop(task_manager);
-        wakeup.stop();
+        drop(wakeup);
         drop(client);
         drop(pool);
         drop(system);
@@ -832,18 +853,22 @@ fn drive_serving_child(
 
 fn serving_runtime_budget(
     cpus: usize,
-    rpc_bound: Option<&server::Bound>,
+    rpc_bound: Option<&rpc::server::Bound>,
     control_lanes: usize,
+    flight_slots: usize,
     boundary_lanes: usize,
     prometheus_listeners: usize,
-    config: &server::ServingConfiguration,
+    config: &rpc::server::ServingConfiguration,
 ) -> Result<(ServingRuntimeBudget, usize), ServingError> {
     let serving_permits = rpc_bound.map(|bound| bound.width().get()).unwrap_or(1);
     let control_permits = control_lanes.max(1);
-    let runtime_permits = usize::try_from(config.offchain_runtime_slots).unwrap_or(1).max(1);
+    let runtime_permits =
+        usize::try_from(config.offchain_runtime_slots.get()).expect("runtime slots fit in usize");
     let rpc_blocking =
         serving_permits.saturating_add(control_permits).saturating_add(runtime_permits);
-    let service_blocking = prometheus_listeners.saturating_add(usize::from(config.manual_seal));
+    let service_blocking = prometheus_listeners
+        .saturating_add(usize::from(config.manual_seal))
+        .saturating_add(flight_slots);
     let blocking_threads = rpc_blocking.saturating_add(service_blocking).max(boundary_lanes).max(1);
     let rpc_threads = rpc_bound.map(|bound| bound.width().get()).unwrap_or(0);
     let total_threads = cpus.saturating_add(blocking_threads).saturating_add(rpc_threads);
@@ -856,12 +881,13 @@ fn serving_runtime_budget(
             serving_permits,
             control_permits,
             runtime_permits,
+            flight_slots,
         },
         stack_grant,
     ))
 }
 
-fn init_serving_logging(config: &server::ServingConfiguration) -> Result<(), ServingError> {
+fn init_serving_logging(config: &rpc::server::ServingConfiguration) -> Result<(), ServingError> {
     if tracing::dispatcher::has_been_set() {
         return Ok(());
     }
@@ -881,8 +907,8 @@ fn serve_inherited<F: FnOnce() -> io::Result<()>>(
     signal_ready: F,
 ) -> Result<(), ServingError> {
     let shared_page = open_shared_page(inherited.shared_page)?;
-    let serving_config =
-        server::ServingConfiguration::decode(&inherited.payload).map_err(ServingError::Server)?;
+    let serving_config = rpc::server::ServingConfiguration::decode(&inherited.payload)
+        .map_err(ServingError::Server)?;
     init_serving_logging(&serving_config)?;
     let chain_spec = serving_config.chain_spec().map_err(ServingError::Server)?;
     #[expect(
@@ -891,11 +917,9 @@ fn serve_inherited<F: FnOnce() -> io::Result<()>>(
     )]
     let cpus = std::thread::available_parallelism()?;
     let control_lanes = inherited.control.len();
-    let boundary_lanes = inherited
-        .fast
-        .len()
-        .saturating_add(control_lanes)
-        .saturating_add(inherited.flight_sockets.len());
+    let flight_slots = inherited.flight_sockets.len();
+    let boundary_lanes =
+        inherited.fast.len().saturating_add(control_lanes).saturating_add(flight_slots);
     let (fatal_tx, fatal_rx) = tokio::sync::watch::channel(false);
     let on_fatal: OnFatal = Arc::new(move |error| {
         report_child_error("serving child boundary", error);
@@ -912,7 +936,7 @@ fn serve_inherited<F: FnOnce() -> io::Result<()>>(
         None
     } else {
         Some(
-            server::try_from_listeners(&serving_config.rpc, inherited.rpc, cpus)
+            rpc::server::try_from_listeners(&serving_config.rpc, inherited.rpc, cpus)
                 .map_err(ServingError::Server)?,
         )
     };
@@ -920,6 +944,7 @@ fn serve_inherited<F: FnOnce() -> io::Result<()>>(
         cpus.get(),
         rpc_bound.as_ref(),
         control_lanes,
+        flight_slots,
         boundary_lanes,
         usize::from(inherited.prometheus.is_some()),
         &serving_config,
@@ -1266,19 +1291,18 @@ fn output<
 /// Started Flight SQL worker pool and read runtime, held until `service::start` hands them off.
 struct FlightWorkers {
     sockets: Vec<std::net::TcpListener>,
-    metrics: Option<flight::Metrics>,
+    limits: Limits,
     source: Source,
     started: Started,
     running: Running<DeclarationKey>,
     pool: Pool<DeclarationKey>,
     gate: ReadGate,
-    sql: Sql,
+    reads_runtime: SqlReads,
     reads: tokio::runtime::Handle,
     finalized: sc_client_api::FinalityNotifications<Block>,
 }
 
 async fn prepare_flight(
-    config: &Configuration,
     run: &cli::Run,
     store: &Arc<Store>,
     sockets: Vec<std::net::TcpListener>,
@@ -1286,17 +1310,16 @@ async fn prepare_flight(
     cpus: core::num::NonZero<usize>,
 ) -> Result<FlightWorkers, CommandError> {
     let (query_memory, source) = budget::resolve(run.query_memory)?;
-    let metrics = config.prometheus_registry().map(flight::Metrics::register).transpose()?;
     let max_workers = pool::max_workers(cpus)?;
-    // reason: dropping a runtime in the start's async context panics in Tokio, so each runtime
-    // moves into `Sql` as soon as it is built and only `Sql` drops it.
+    // reason: dropping a runtime in the start's async context panics in Tokio, so the read
+    // runtime moves into `SqlReads` as soon as it is built and only `SqlReads` drops it.
     let reads_runtime = tokio::runtime::Builder::new_current_thread()
         .thread_name("shukuzo-read")
         .max_blocking_threads(max_workers.saturating_add(cpus.get()))
         .on_thread_start(sql_thread_start())
         .build()?;
     let reads = reads_runtime.handle().clone();
-    let sql = Sql { wire: None, reads: Some(reads_runtime) };
+    let reads_runtime = SqlReads(Some(reads_runtime));
     let limits = Limits {
         query_memory,
         query_bytes: flight::QUERY_BYTES,
@@ -1311,13 +1334,13 @@ async fn prepare_flight(
     let (started, running) = supervisor.start(|key| loader.load(key)).await?;
     Ok(FlightWorkers {
         sockets,
-        metrics,
+        limits,
         source,
         started,
         running,
         pool,
         gate,
-        sql,
+        reads_runtime,
         reads,
         finalized,
     })
@@ -1368,8 +1391,8 @@ fn serving_configuration(
     log: &cli::Log,
     store: &Store,
     startup: &Startup,
-) -> Result<server::ServingConfiguration, CommandError> {
-    server::ServingConfiguration::try_from_node(
+) -> Result<rpc::server::ServingConfiguration, CommandError> {
+    rpc::server::ServingConfiguration::try_from_node(
         config,
         run,
         log,
@@ -1380,22 +1403,76 @@ fn serving_configuration(
     .map_err(CommandError::Listen)
 }
 
-async fn spawn_serving_supervisor(
-    task_manager: &mut TaskManager,
-    store: &Arc<Store>,
+struct ServingChildLaunch {
     boundary: service::Boundary,
     serving_pool: pool::ServingPool,
     serving_listeners: rpc::Serving,
+    flight_listeners: Vec<std::net::TcpListener>,
+    lanes: LaneCounts,
     payload: Vec<u8>,
-    cpus: core::num::NonZero<usize>,
+}
+
+async fn run_serving_supervisor(
+    boundary: service::Boundary,
+    serving_pool: pool::ServingPool,
+    serve_config: shukuzo_workers::serve::Config,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    gen_tx: tokio::sync::watch::Sender<Option<shukuzo_workers::serve::Generation>>,
+    startup_err_tx: oneshot::Sender<io::Error>,
+) -> io::Result<()> {
+    let shared_page = boundary.shared_page().cloned();
+    let mut active: Option<service::BoundaryServer> = None;
+    let mut startup_err = Some(startup_err_tx);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the serving supervisor writes child respawn lines to stderr"
+    )]
+    let mut stderr = io::stderr();
+    let result = shukuzo_workers::serve::supervise(
+        serving_pool,
+        shared_page,
+        serve_config,
+        stop_rx,
+        Some(gen_tx),
+        |ends| {
+            let _ = startup_err.take();
+            drop(active.replace(boundary.serve_lanes(ends.fast, ends.control, ends.flight)));
+        },
+        &mut stderr,
+    )
+    .await;
+    if let Some(server) = active.take() {
+        server.join().await;
+    }
+    if let Err(error) = result {
+        if let Some(sender) = startup_err.take() {
+            // reason: receiver only drops if the caller already gave up waiting for readiness.
+            sender.send(error).unwrap_or(());
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn spawn_serving_supervisor(
+    task_manager: &mut TaskManager,
+    store: &Arc<Store>,
+    launch: ServingChildLaunch,
 ) -> Result<(), CommandError> {
+    let ServingChildLaunch {
+        boundary,
+        serving_pool,
+        serving_listeners,
+        flight_listeners,
+        lanes,
+        payload,
+    } = launch;
     let rpc::ChildListeners { rpc: rpc_listeners, prometheus: prometheus_listener, registry: _ } =
         serving_listeners.into_child_listeners();
-    let lanes = LaneCounts::from_cpus(cpus, 0);
-    let shared_page = boundary.shared_page().cloned();
     let serve_config = shukuzo_workers::serve::Config {
         rpc: rpc_listeners,
-        flight: Vec::new(),
+        flight: flight_listeners,
         prometheus: prometheus_listener,
         fast_connections: lanes.fast.get(),
         control_connections: lanes.control.get(),
@@ -1409,44 +1486,18 @@ async fn spawn_serving_supervisor(
     task_manager.spawn_handle().spawn(
         "serving-supervisor",
         None,
-        service::supervised(Arc::downgrade(store), "serving-supervisor", async move {
-            let mut active: Option<service::BoundaryServer> = None;
-            let mut startup_err = Some(startup_err_tx);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the serving supervisor writes child respawn lines to stderr"
-            )]
-            let mut stderr = io::stderr();
-            let result = shukuzo_workers::serve::supervise(
+        service::supervised(
+            Arc::downgrade(store),
+            "serving-supervisor",
+            run_serving_supervisor(
+                boundary,
                 serving_pool,
-                shared_page,
                 serve_config,
                 stop_rx,
-                Some(gen_tx),
-                |ends| {
-                    let _ = startup_err.take();
-                    drop(active.replace(boundary.serve_lanes(
-                        ends.fast,
-                        ends.control,
-                        ends.flight,
-                    )));
-                },
-                &mut stderr,
-            )
-            .await;
-            if let Some(server) = active.take() {
-                server.join().await;
-            }
-            if let Err(error) = result {
-                if let Some(sender) = startup_err.take() {
-                    // reason: receiver only drops if the caller already gave up waiting for readiness.
-                    sender.send(error).unwrap_or(());
-                    return Ok::<(), io::Error>(());
-                }
-                return Err(error);
-            }
-            Ok(())
-        }),
+                gen_tx,
+                startup_err_tx,
+            ),
+        ),
     );
     let ready = gen_rx.wait_for(Option::is_some).await.is_ok();
     if !ready {
@@ -1459,7 +1510,6 @@ async fn spawn_serving_supervisor(
 }
 
 async fn prepare_serving_pool(
-    configured: &Configuration,
     run: &cli::Run,
     store: &Arc<Store>,
     flight: Option<Vec<std::net::TcpListener>>,
@@ -1468,7 +1518,7 @@ async fn prepare_serving_pool(
 ) -> Result<(Option<FlightWorkers>, pool::ServingPool), CommandError> {
     match flight {
         Some(sockets) => {
-            let workers = prepare_flight(configured, run, store, sockets, finality, cpus).await?;
+            let workers = prepare_flight(run, store, sockets, finality, cpus).await?;
             let serving_pool = workers.pool.serving();
             Ok((Some(workers), serving_pool))
         }
@@ -1485,6 +1535,50 @@ async fn prepare_serving_pool(
             Ok((None, pool::ServingPool::try_standalone(&limits)?))
         }
     }
+}
+
+fn attach_flight_workers(
+    task_manager: &TaskManager,
+    store: &Arc<Store>,
+    boundary: service::Boundary,
+    flight: Option<FlightWorkers>,
+    cpus: core::num::NonZero<usize>,
+) -> Result<(service::Boundary, Vec<std::net::TcpListener>, LaneCounts), CommandError> {
+    let Some(workers) = flight else {
+        return Ok((boundary, Vec::new(), LaneCounts::from_cpus(cpus, 0)));
+    };
+    let lanes = LaneCounts::try_from_limits(&workers.limits)?;
+    let FlightWorkers {
+        sockets,
+        limits: _,
+        source,
+        started: _,
+        running,
+        pool,
+        gate,
+        reads_runtime,
+        reads,
+        finalized,
+    } = workers;
+    let admitter = shukuzo_flight::flight::admitter(
+        Arc::clone(store),
+        pool.clone(),
+        gate.clone(),
+        reads.clone(),
+    );
+    let boundary = boundary.with_flight(admitter);
+    spawn_query_workers(
+        task_manager,
+        store,
+        pool,
+        running,
+        gate,
+        reads_runtime,
+        reads,
+        finalized,
+        source,
+    );
+    Ok((boundary, sockets, lanes))
 }
 
 /// The service command: Subtensor's service over the store (`service::open`, `new_partial` and
@@ -1512,7 +1606,6 @@ async fn serve(
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
     let (flight, serving_pool) = prepare_serving_pool(
-        &configured,
         run,
         &store,
         flight,
@@ -1536,23 +1629,17 @@ async fn serve(
                 return Err(CommandError::from(error));
             }
         };
-    if let Err(error) = spawn_serving_supervisor(
-        &mut task_manager,
-        &store,
+    let (boundary, flight_listeners, lanes) =
+        attach_flight_workers(&task_manager, &store, boundary, flight, startup.cpus)?;
+    let launch = ServingChildLaunch {
         boundary,
         serving_pool,
         serving_listeners,
-        serving_payload,
-        startup.cpus,
-    )
-    .await
-    {
-        *tasks = Some(task_manager);
-        return Err(error);
-    }
-    if let Some(workers) = flight
-        && let Err(error) = spawn_flight(&task_manager, &store, workers, width)
-    {
+        flight_listeners,
+        lanes,
+        payload: serving_payload,
+    };
+    if let Err(error) = spawn_serving_supervisor(&mut task_manager, &store, launch).await {
         *tasks = Some(task_manager);
         return Err(error);
     }
@@ -1613,21 +1700,15 @@ async fn open_store_for_serve(
     .await?
 }
 
-/// The runtimes SQL serves on: Flight's wire workers and the store-read pool. Dropping ends both
-/// without waiting, so a task may own them.
+/// The store-read runtime SQL workers use on the node. Dropping shuts it down in the background
+/// so a task may own it without panicking inside an async drop.
 #[clippy::has_significant_drop]
-struct Sql {
-    wire: Option<tokio::runtime::Runtime>,
-    reads: Option<tokio::runtime::Runtime>,
-}
+struct SqlReads(Option<tokio::runtime::Runtime>);
 
-impl Drop for Sql {
+impl Drop for SqlReads {
     fn drop(&mut self) {
-        // reason: only this drop takes the runtimes.
-        for runtime in [&mut self.wire, &mut self.reads] {
-            if let Some(runtime) = runtime.take() {
-                runtime.shutdown_background();
-            }
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
         }
     }
 }
@@ -1673,76 +1754,49 @@ async fn observe_finality(
     }
 }
 
-/// Serves Flight SQL on the wire runtime, forwarding statements to the worker pool and serving
-/// their store reads on the read runtime; a task on `task_manager` owns both, so the node's stop
-/// ends every statement.
-fn spawn_flight(
+/// Runs the SQL worker pool supervisor and finality declaration observer on `task_manager`,
+/// owning `reads_runtime` so node shutdown ends every worker cleanly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bundles the prepared query worker pool and finality observer handles once at startup"
+)]
+fn spawn_query_workers(
     task_manager: &TaskManager,
     store: &Arc<Store>,
-    workers: FlightWorkers,
-    width: core::num::NonZero<usize>,
-) -> Result<(), CommandError> {
-    let FlightWorkers {
-        sockets: listening,
-        metrics,
-        source,
-        started: _,
-        running,
-        pool,
-        gate,
-        mut sql,
-        reads,
-        finalized,
-    } = workers;
-    let wire = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(width.get())
-        .thread_name("shukuzo-sql")
-        .enable_all()
-        .build()?;
-    let wire = sql.wire.insert(wire);
-    drop(wire.spawn(observe_finality(finalized, Arc::clone(store), pool.clone(), reads.clone())));
-    let loader = flight::DeclarationLoader::new(Arc::clone(store), gate.clone(), reads.clone());
-    drop(wire.spawn(service::supervised(Arc::downgrade(store), "query-workers", async move {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the worker supervisor writes abnormal worker exit lines to stderr"
-        )]
-        let mut stderr = io::stderr();
-        running
-            .run(|key| loader.load(key), |next| announce_query_memory(next, source), &mut stderr)
-            .await?;
-        Ok::<(), CommandError>(())
-    })));
-    let server = Server::new(Arc::clone(store), pool, gate, reads, metrics);
-    // reason: a Flight SQL failure ends the store, so its task is an ordinary one. The
-    // SDK's essential-task wrapper would log its end without the cause first.
-    let serving =
-        wire.spawn(service::supervised(Arc::downgrade(store), "flight-sql", async move {
-            // reason: a listener registers with the reactor of the runtime that polls it.
-            let listeners = listening
-                .into_iter()
-                .map(TcpListener::from_std)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(CommandError::from)?;
-            shukuzo_flight::flight::serve(
-                listeners,
-                server,
-                shukuzo_node::sockets::FIRST_REQUEST,
-                CONNECTION_AGE,
-                INPUT_BYTES,
-            )
-            .await
-            .map_err(CommandError::ServeFlight)?;
-            // reason: its incoming connections never end, so serving that returns has failed.
-            Err(CommandError::ServingClosed)
-        }));
-    task_manager.spawn_handle().spawn("flight-sql", None, async move {
-        let _sql_guard = sql;
-        serving
-            .await
-            .expect("the supervised server catches its panic, on a runtime this task holds");
-    });
-    Ok(())
+    pool: Pool<DeclarationKey>,
+    running: Running<DeclarationKey>,
+    gate: ReadGate,
+    reads_runtime: SqlReads,
+    reads: tokio::runtime::Handle,
+    finalized: sc_client_api::FinalityNotifications<Block>,
+    source: Source,
+) {
+    task_manager.spawn_handle().spawn(
+        "query-finality",
+        None,
+        observe_finality(finalized, Arc::clone(store), pool, reads.clone()),
+    );
+    let loader = flight::DeclarationLoader::new(Arc::clone(store), gate, reads);
+    task_manager.spawn_handle().spawn(
+        "query-workers",
+        None,
+        service::supervised(Arc::downgrade(store), "query-workers", async move {
+            let _reads_guard = reads_runtime;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the worker supervisor writes abnormal worker exit lines to stderr"
+            )]
+            let mut stderr = io::stderr();
+            running
+                .run(
+                    |key| loader.load(key),
+                    |next| announce_query_memory(next, source),
+                    &mut stderr,
+                )
+                .await?;
+            Ok::<(), CommandError>(())
+        }),
+    );
 }
 
 fn announce_start(config: &Configuration, run: &cli::Run) {
@@ -2641,14 +2695,14 @@ mod tests {
             chain_name: String::from("Development"),
             chain_type: sc_service::ChainType::Development,
             chain_properties: Vec::from(b"{}"),
-            is_archive: true,
+            pruning: shukuzo_store::pruning::Pruning::default(),
             warp_sync_checkpoint_rpc: false,
             manual_seal: false,
-            offchain_runtime_slots: 2,
+            offchain_runtime_slots: core::num::NonZeroU32::new(2).unwrap(),
             filter_seed: [7, 19],
             hasher_seed: 42,
             log_directives: Vec::new(),
-            log_color: shukuzo_node::rpc::server::LogColor::Plain,
+            log_colored: false,
         };
         let inherited = shukuzo_workers::serve::Inherited {
             rpc: vec![rpc_listener],

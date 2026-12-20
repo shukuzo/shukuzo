@@ -838,3 +838,45 @@ async fn native_subscriptions_send_their_current_items_with_two_ethereum_subscri
     drop((ws, server));
     shukuzo_test_utils::wait::completed("the RPC server stops", stopped.stopped()).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn subscription_with_block_hash_delivers_only_matching_block() {
+    let mut node = tests::native(false);
+    let _ = installed(&node, 11, Some(receipts(11)));
+    let _tasks = subscriptions(&mut node);
+    let target = mined(13).header.hash();
+    let mut matching = node
+        .module
+        .subscribe("eth_subscribe", [json!("logs"), json!({"blockHash": target})], 4)
+        .await
+        .unwrap();
+    let mut all_logs =
+        node.module.subscribe("eth_subscribe", [json!("logs"), json!({})], 8).await.unwrap();
+
+    // Block 12 does not match `target`, so `matching` must suppress its logs while `all_logs` receives them.
+    let _ = installed(&node, 12, Some(receipts(12)));
+    let (other_log, _) = shukuzo_test_utils::wait::completed(
+        "block 12 log on unfiltered feed",
+        all_logs.next::<Value>(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(other_log["blockNumber"], "0xc");
+    let _ = tokio::time::timeout(Duration::from_millis(50), matching.next::<Value>())
+        .await
+        .unwrap_err();
+
+    // Block 13 matches `target`, so `matching` must deliver its logs.
+    let _ = installed(&node, 13, Some(receipts(13)));
+    let (matched_log, _) = shukuzo_test_utils::wait::completed(
+        "block 13 log on blockHash feed",
+        matching.next::<Value>(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(matched_log["blockNumber"], "0xd");
+    assert_eq!(matched_log["blockHash"], json!(target));
+}

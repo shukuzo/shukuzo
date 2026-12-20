@@ -1,5 +1,4 @@
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
@@ -13,13 +12,14 @@ use prost::Message as _;
 use prost::bytes::Bytes;
 use shukuzo_core::block::Block;
 use shukuzo_store::Store;
-use shukuzo_workers::pool::{self, Ending};
+use shukuzo_workers::pool;
 use sp_runtime::generic::BlockId;
 use substrate_prometheus_endpoint::Registry;
-use tokio::sync::mpsc;
 use tonic::{Code, Request, Status};
 
-use crate::boundary::{self, Delivered, Publication, QueryPayload, ReadGate, Task, Terminal};
+use crate::boundary::{
+    self, AnswerFrame, FlightWire, Publication, QueryPayload, ReadGate, Task, Terminal,
+};
 use crate::flight::{self, Metrics};
 use crate::worker;
 
@@ -55,30 +55,45 @@ pub(crate) async fn run_task(
     let publication = Publication::capture(store.read_view(), at.as_ref(), forms, reads)
         .unwrap()
         .expect("test store has a finalized head");
-    let (tx, mut rx) = mpsc::channel(1);
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let (client_end, server_end) = UnixStream::pair().unwrap();
     let worker_handle = std::thread::spawn(move || {
         worker::serve(loaded, call_worker).unwrap();
     });
     let node_handle = std::thread::spawn(move || {
-        let (Ok(()) | Err(_)) =
-            boundary::serve_call(call_node, |socket| socket, publication, &task, &tx, &ready_rx);
+        let (Ok(()) | Err(_)) = boundary::serve_flight_call(
+            call_node,
+            |socket| socket,
+            &Arc::new(server_end),
+            None,
+            publication,
+        );
     });
+    let mut wire = FlightWire::new(client_end);
+    wire.send_task(&task).unwrap();
     let mut frames = Vec::new();
     let mut terminal = None;
-    while let Some(item) = rx.recv().await {
-        match item {
-            Delivered::FlightData { data, charge } => {
-                drop(charge);
-                let _ = ready_tx.try_send(());
-                frames.push(*data);
+    loop {
+        match wire.next_answer() {
+            Ok(Some(AnswerFrame::FlightData(frame))) => {
+                frames.push(*frame.into_flight_data().unwrap());
+                wire.ack_frame().unwrap();
             }
-            Delivered::End(end) => {
+            Ok(Some(AnswerFrame::End(end))) => {
                 terminal = Some(end);
+                break;
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let status = flight::failure_status(error);
+                terminal = Some(Terminal::Refusal {
+                    code: i32::from(status.code()),
+                    message: String::from(status.message()),
+                });
                 break;
             }
         }
     }
+    drop(wire);
     node_handle.join().unwrap();
     worker_handle.join().unwrap();
     (frames, terminal)
@@ -188,16 +203,13 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
     let registry = Registry::new();
     let metrics = Metrics::register(&registry).unwrap();
 
-    let allocation = flight::ending_status(
-        Some(&Ending {
-            status: std::process::ExitStatus::from_raw(shukuzo_allocator::EXIT_ALLOCATION << 8),
-            refusal: Some(pool::Refusal {
-                asked_bytes: 100,
-                limit_bytes: 200,
-                free_bytes: 50,
-                query_memory: 1000,
-            }),
-            preempted: false,
+    let allocation = flight::exited_status(
+        shukuzo_allocator::EXIT_ALLOCATION,
+        Some(&pool::Refusal {
+            asked_bytes: 100,
+            limit_bytes: 200,
+            free_bytes: 50,
+            query_memory: 1000,
         }),
         Some(flight::STACK_BYTES),
         Some(&metrics),
@@ -208,12 +220,9 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
     }
 
     let custom_stack = 2 << 20;
-    let stack = flight::ending_status(
-        Some(&Ending {
-            status: std::process::ExitStatus::from_raw(shukuzo_workers::zygote::EXIT_STACK << 8),
-            refusal: None,
-            preempted: false,
-        }),
+    let stack = flight::exited_status(
+        shukuzo_workers::zygote::EXIT_STACK,
+        None,
         Some(custom_stack),
         Some(&metrics),
     );
@@ -223,28 +232,13 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
     assert!(stack.message().contains("long chain of operators"), "{stack}");
     assert_eq!(metrics.stack_refusals.get(), 1);
 
-    let unbounded_stack = flight::ending_status(
-        Some(&Ending {
-            status: std::process::ExitStatus::from_raw(shukuzo_workers::zygote::EXIT_STACK << 8),
-            refusal: None,
-            preempted: false,
-        }),
-        None,
-        Some(&metrics),
-    );
+    let unbounded_stack =
+        flight::exited_status(shukuzo_workers::zygote::EXIT_STACK, None, None, Some(&metrics));
     assert_eq!(unbounded_stack.code(), Code::InvalidArgument);
     assert!(unbounded_stack.message().contains("thread stack limit"), "{unbounded_stack}");
     assert_eq!(metrics.stack_refusals.get(), 2);
 
-    let segv = flight::ending_status(
-        Some(&Ending {
-            status: std::process::ExitStatus::from_raw(11),
-            refusal: None,
-            preempted: false,
-        }),
-        Some(flight::STACK_BYTES),
-        Some(&metrics),
-    );
+    let segv = flight::signaled_status(11);
     assert_eq!(segv.code(), Code::Internal);
     assert!(segv.message().contains("signal"), "{segv}");
     assert_eq!(metrics.stack_refusals.get(), 2);

@@ -74,7 +74,7 @@ pub trait DescriptorOperation: Sized {
 }
 
 /// All operations the serving process may request from the node over the boundary socket.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+#[derive(Debug, PartialEq, Eq, Decode, Encode)]
 pub enum Request {
     /// Fetch runtime code hash, state root, and recorded version for a block (no FD).
     StateCode(StateCodeRequest),
@@ -140,10 +140,6 @@ pub enum Request {
     SystemNodeRoles(SystemNodeRolesRequest),
     /// Query `system_syncState`.
     SystemSyncState(SystemSyncStateRequest),
-    /// Add a tracing log filter directive (unsafe-gated).
-    SystemAddLogFilter(SystemAddLogFilterRequest),
-    /// Reset tracing log filter directives (unsafe-gated).
-    SystemResetLogFilter(SystemResetLogFilterRequest),
     /// Query `system_reservedPeers`.
     SystemReservedPeers(SystemReservedPeersRequest),
     /// Read JSON-encoded `informant::rpc::Response` node status.
@@ -183,8 +179,6 @@ impl Request {
             | Self::SystemNetworkState(_)
             | Self::SystemAddReservedPeer(_)
             | Self::SystemRemoveReservedPeer(_)
-            | Self::SystemAddLogFilter(_)
-            | Self::SystemResetLogFilter(_)
             | Self::KeystorePublicKeys(_)
             | Self::KeystoreRawKeys(_)
             | Self::KeystoreGenerateNew(_)
@@ -1462,35 +1456,6 @@ impl Operation for SystemSyncStateRequest {
     }
 }
 
-/// Request for `system_addLogFilter` (unsafe-gated).
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct SystemAddLogFilterRequest {
-    /// Tracing filter directives string.
-    pub directives: String,
-}
-
-impl Operation for SystemAddLogFilterRequest {
-    type Reply = ();
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemAddLogFilter(self)
-    }
-}
-
-/// Request for `system_resetLogFilter` (unsafe-gated).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct SystemResetLogFilterRequest;
-
-impl Operation for SystemResetLogFilterRequest {
-    type Reply = ();
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemResetLogFilter(self)
-    }
-}
-
 /// Request for `system_reservedPeers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub struct SystemReservedPeersRequest;
@@ -1663,7 +1628,7 @@ impl Operation for KeystoreRawKeysRequest {
 
 /// Request to generate a new keypair for `(scheme, key_type)` (unsafe-gated).
 #[clippy::has_significant_drop]
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+#[derive(PartialEq, Eq, Decode, Encode)]
 pub struct KeystoreGenerateNewRequest {
     /// Cryptographic key scheme.
     pub scheme: KeyScheme,
@@ -1671,6 +1636,16 @@ pub struct KeystoreGenerateNewRequest {
     pub key_type: [u8; KEY_TYPE_BYTES],
     /// Optional secret URI seed.
     pub seed: Option<String>,
+}
+
+impl fmt::Debug for KeystoreGenerateNewRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeystoreGenerateNewRequest")
+            .field("scheme", &self.scheme)
+            .field("key_type", &self.key_type)
+            .field("seed", &self.seed.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Operation for KeystoreGenerateNewRequest {
@@ -1714,7 +1689,7 @@ impl Operation for KeystoreSignRequest {
 
 /// Request to insert one `(key_type, suri, public)` key into the node's keystore (unsafe-gated).
 #[clippy::has_significant_drop]
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+#[derive(PartialEq, Eq, Decode, Encode)]
 pub struct KeystoreInsertRequest {
     /// 4-byte Substrate `KeyTypeId`.
     pub key_type: [u8; KEY_TYPE_BYTES],
@@ -1722,6 +1697,16 @@ pub struct KeystoreInsertRequest {
     pub suri: String,
     /// Public key bytes.
     pub public: Vec<u8>,
+}
+
+impl fmt::Debug for KeystoreInsertRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeystoreInsertRequest")
+            .field("key_type", &self.key_type)
+            .field("suri", &"<redacted>")
+            .field("public", &self.public)
+            .finish()
+    }
 }
 
 impl Operation for KeystoreInsertRequest {
@@ -1798,7 +1783,7 @@ impl core::error::Error for KeystoreError {}
 
 /// Request for `PqGenerateKeys`.
 #[clippy::has_significant_drop]
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+#[derive(PartialEq, Eq, Decode, Encode)]
 pub struct PqGenerateKeysRequest {
     /// Optional secret URI.
     pub suri: Option<String>,
@@ -1806,6 +1791,16 @@ pub struct PqGenerateKeysRequest {
     pub scheme: ConsensusSchemeId,
     /// 32-byte account identifier bound into the post-quantum proof.
     pub account: [u8; ACCOUNT_BYTES],
+}
+
+impl fmt::Debug for PqGenerateKeysRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PqGenerateKeysRequest")
+            .field("suri", &self.suri.as_ref().map(|_| "<redacted>"))
+            .field("scheme", &self.scheme)
+            .field("account", &self.account)
+            .finish()
+    }
 }
 
 impl Operation for PqGenerateKeysRequest {
@@ -2120,7 +2115,7 @@ pub enum WireError {
     Blockchain(WireBlockchainError),
     /// Flight SQL publication has no finalized head yet (`FlightExec` attaches no FD).
     EmptyPublication,
-    /// Queued `FlightExec` admission was withdrawn because `FLIGHT_CANCEL_PREFIX` arrived before Reply 1.
+    /// `FlightExec` statement was cancelled because `FLIGHT_CANCEL_PREFIX` arrived before Reply 1 or Reply 2.
     FlightCancelled,
     /// Compiled runtime form is not yet on disk; the node queued compilation once on its
     /// `"runtime-forms"` thread and will bump `SharedPage::forms_seq` on completion or failure.
@@ -2156,9 +2151,7 @@ impl fmt::Display for WireError {
             Self::Babe(error) => write!(f, "{error}"),
             Self::Blockchain(error) => write!(f, "{error}"),
             Self::EmptyPublication => f.write_str("no finalized publication available yet"),
-            Self::FlightCancelled => {
-                f.write_str("queued Flight statement was cancelled before admission")
-            }
+            Self::FlightCancelled => f.write_str("Flight statement was cancelled"),
             Self::FormPending => f.write_str("compiled runtime form is not yet ready"),
             Self::Internal(message) => write!(f, "node internal error: {message}"),
             Self::InvalidForm(message) => write!(f, "runtime form compilation failed: {message}"),

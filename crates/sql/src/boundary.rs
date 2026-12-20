@@ -54,6 +54,8 @@ const TRANSPORT_BYTES: usize = (2 << 20) + FRAME_BYTES + 3 * crate::flight::MAX_
 const READER_BYTES: usize = 30 << 20;
 /// One call's node and kernel allowance: transport + one charged result message + store readers.
 pub const CALL_BYTES: usize = TRANSPORT_BYTES + crate::flight::MAX_RESULT_BYTES + READER_BYTES;
+/// Maximum SCALE-encoded task frame sent from the serving child to the node.
+const MAX_TASK_FRAME_BYTES: usize = crate::flight::MAX_MESSAGE_BYTES + (1 << 10);
 /// Maximum SCALE-encoded worker-to-node call frame carrying up to one `MAX_RESULT_BYTES` batch.
 const MAX_CALL_FRAME_BYTES: usize = crate::flight::MAX_RESULT_BYTES + (1 << 10);
 
@@ -264,28 +266,6 @@ struct WorkRef<'open> {
     task: &'open Task,
 }
 
-/// One Flight message or final answer delivered from a worker back to the node.
-pub enum Delivered {
-    /// One encoded Arrow IPC message, holding its charge in `CALL_BYTES` until the next poll.
-    FlightData {
-        /// Encoded Arrow Flight payload.
-        data: Box<FlightData>,
-        /// Call-memory charge held until the stream is polled for the next message or dropped.
-        charge: Charge,
-    },
-    /// Terminal message ending the call cleanly or with a worker-side refusal.
-    End(Terminal),
-}
-
-impl core::fmt::Debug for Delivered {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::FlightData { data: _, charge: _ } => f.write_str("Delivered::FlightData(..)"),
-            Self::End(terminal) => f.debug_tuple("Delivered::End").field(terminal).finish(),
-        }
-    }
-}
-
 impl FlightFrame {
     /// Shares one `FlightData` message's buffers into its wire frame without copying payloads.
     pub fn from_flight_data(data: &FlightData) -> Self {
@@ -329,9 +309,15 @@ impl FlightWire {
         Self(Wire::new(socket))
     }
 
+    /// Acknowledges consumption of one `AnswerFrame::FlightData` frame so the node releases
+    /// worker backpressure for the next batch.
+    pub fn ack_frame(&self) -> Result<(), Failure> {
+        io::Write::write_all(&mut self.0.socket(), &[1_u8]).map_err(Failure::from)
+    }
+
     /// Sends one SCALE-encoded [`Task`] through `Wire::send_raw`.
     pub fn send_task(&mut self, task: &Task) -> Result<(), Failure> {
-        send_sized(&mut self.0, task, MAX_REQUEST_BYTES)
+        send_sized(&mut self.0, task, MAX_TASK_FRAME_BYTES)
     }
 
     /// Reads the next SCALE-encoded [`AnswerFrame`] through `Wire::read_raw`, returning `None` on
@@ -751,81 +737,125 @@ pub fn serve_declaration(
     }
 }
 
-/// Serves one worker call: sends `task`, answers store requests, and forwards Flight answers.
+/// Serves one leased Flight worker call between the serving child's `client` socket and the
+/// SQL worker's `worker` socket.
 ///
-/// Charges and delivers one `FlightData` frame, waits on `ready` for the consumer to release its
-/// charge, then acknowledges the worker so at most one result message is charged in `CALL_BYTES`
-/// at a time.
-pub fn serve_call<S: Send + Sync + 'static>(
-    socket: Arc<S>,
+/// Reads one [`Task`] from `client`, sends `Work` to `worker`, answers every worker store request
+/// from `publication` inside `CALL_BYTES`, and forwards every [`AnswerFrame`] straight to `client`
+/// before acknowledging each `FlightData` frame to the worker so backpressure flows end to end.
+pub fn serve_flight_call<S: Send + Sync + 'static>(
+    worker: Arc<S>,
     stream: fn(&S) -> &UnixStream,
+    client: &Arc<UnixStream>,
+    in_transit: Option<UnixStream>,
     publication: Publication,
-    task: &Task,
-    deliver: &tokio::sync::mpsc::Sender<Delivered>,
-    ready: &std::sync::mpsc::Receiver<()>,
 ) -> Result<(), Failure> {
-    let mut frames = Frames::new(Arc::clone(&socket), stream);
-    let reader = Arc::clone(&socket);
-    let budget =
-        frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(stream(&socket)));
+    let mut worker_frames = Frames::new(Arc::clone(&worker), stream);
+    let mut answer_frames = Frames::new(Arc::clone(client), |sock| sock);
+    let reader = Arc::clone(&worker);
+    let budget = worker_frames
+        .budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(stream(&worker)));
     let open = Arc::clone(&publication.open);
-    let pass = frames.pass();
+    let pass = worker_frames.pass();
     let mut node = match Node::try_new(publication, budget, pass) {
         Ok(node) => node,
         Err(error) => {
-            send_failure(deliver, error);
+            send_answer_failure(&mut answer_frames, &error);
             return Ok(());
         }
     };
-    send_reply(&mut frames, &Ok(WorkRef { open: open.as_ref(), task }))?;
+    let Some(task) = read_flight_task(&node, client, in_transit, &mut answer_frames) else {
+        return Ok(());
+    };
+    send_reply(&mut worker_frames, &Ok(WorkRef { open: open.as_ref(), task: &task }))?;
+    drop(task);
     // Bound: one store request or answer frame per iteration until EOF, terminal frame, or cancel.
     loop {
         let mut charge = match node.budget.charge(0) {
             Ok(charge) => charge,
             Err(error) => {
-                send_failure(deliver, Failure::from(error));
+                send_answer_failure(&mut answer_frames, &Failure::from(error));
                 return Ok(());
             }
         };
-        match frame::read_request::<WorkerFrame>(stream(&reader), MAX_CALL_FRAME_BYTES, &mut charge)
-        {
-            Ok(None) | Err(FrameError::Closed) => return Ok(()),
-            Ok(Some(WorkerFrame::Request(request))) => {
-                if !dispatch_call_request(request, &mut node, &mut frames, &mut charge, deliver) {
-                    return Ok(());
-                }
+        let frame =
+            frame::read_request::<WorkerFrame>(stream(&reader), MAX_CALL_FRAME_BYTES, &mut charge);
+        if !handle_flight_frame(
+            frame,
+            &mut node,
+            client,
+            &mut worker_frames,
+            &mut answer_frames,
+            charge,
+        ) {
+            return Ok(());
+        }
+    }
+}
+
+fn read_flight_task(
+    node: &Node,
+    client: &UnixStream,
+    in_transit: Option<UnixStream>,
+    answer_frames: &mut Frames<UnixStream>,
+) -> Option<Task> {
+    let mut task_charge = match node.budget.charge(0) {
+        Ok(charge) => charge,
+        Err(error) => {
+            send_answer_failure(answer_frames, &Failure::from(error));
+            return None;
+        }
+    };
+    let received = frame::read_request::<Task>(client, MAX_TASK_FRAME_BYTES, &mut task_charge);
+    // Drop the in-transit peer FD once the serving child has received it and written Task.
+    drop(in_transit);
+    match received {
+        Ok(Some(task)) => Some(task),
+        Ok(None) | Err(FrameError::Closed) => None,
+        Err(error) => {
+            send_answer_failure(answer_frames, &Failure::from(error));
+            None
+        }
+    }
+}
+
+fn handle_flight_frame<S: Send + Sync + 'static>(
+    frame: Result<Option<WorkerFrame>, FrameError>,
+    node: &mut Node,
+    client: &UnixStream,
+    worker_frames: &mut Frames<S>,
+    answer_frames: &mut Frames<UnixStream>,
+    mut charge: Charge,
+) -> bool {
+    match frame {
+        Ok(None) | Err(FrameError::Closed) => false,
+        Ok(Some(WorkerFrame::Request(request))) => {
+            dispatch_call_request(request, node, worker_frames, answer_frames, &mut charge)
+        }
+        Ok(Some(WorkerFrame::Answer(answer @ AnswerFrame::FlightData(_)))) => {
+            if send_reply(answer_frames, &Ok::<&AnswerFrame, Failure>(&answer)).is_err() {
+                return false;
             }
-            Ok(Some(WorkerFrame::Answer(AnswerFrame::FlightData(frame)))) => {
-                let data = match frame.into_flight_data() {
-                    Ok(data) => data,
-                    Err(error) => {
-                        send_failure(deliver, error);
-                        return Ok(());
-                    }
-                };
-                if deliver.blocking_send(Delivered::FlightData { data, charge }).is_err()
-                    || ready.recv().is_err()
-                {
-                    return Ok(());
-                }
-                if send_reply(&mut frames, &Ok(())).is_err() {
-                    return Ok(());
-                }
+            drop(answer);
+            drop(charge);
+            let mut ack = [0_u8; 1];
+            let mut peer = client;
+            io::Read::read_exact(&mut peer, &mut ack).is_ok()
+                && send_reply(worker_frames, &Ok(())).is_ok()
+        }
+        Ok(Some(WorkerFrame::Answer(answer @ AnswerFrame::End(_)))) => {
+            // reason: the serving child may have closed its socket right as the terminal frame arrived.
+            send_reply(answer_frames, &Ok::<&AnswerFrame, Failure>(&answer)).unwrap_or(());
+            false
+        }
+        Err(error) => {
+            let failure = Failure::from(error);
+            if matches!(failure, Failure::Limit) {
+                // reason: best-effort Limit reply before closing the call on exhaustion.
+                send_reply(worker_frames, &Err::<(), _>(Failure::Limit)).unwrap_or(());
             }
-            Ok(Some(WorkerFrame::Answer(AnswerFrame::End(terminal)))) => {
-                // reason: the receiver may have already dropped on client disconnect.
-                deliver.blocking_send(Delivered::End(terminal)).unwrap_or(());
-                return Ok(());
-            }
-            Err(error) => {
-                let failure = Failure::from(error);
-                if matches!(failure, Failure::Limit) {
-                    // reason: best-effort Limit reply before closing the call on exhaustion.
-                    send_reply(&mut frames, &Err::<(), _>(Failure::Limit)).unwrap_or(());
-                }
-                send_failure(deliver, failure);
-                return Ok(());
-            }
+            send_answer_failure(answer_frames, &failure);
+            false
         }
     }
 }
@@ -833,23 +863,20 @@ pub fn serve_call<S: Send + Sync + 'static>(
 fn dispatch_call_request<S: Send + Sync + 'static>(
     request: Request,
     node: &mut Node,
-    frames: &mut Frames<S>,
+    worker_frames: &mut Frames<S>,
+    answer_frames: &mut Frames<UnixStream>,
     charge: &mut Charge,
-    deliver: &tokio::sync::mpsc::Sender<Delivered>,
 ) -> bool {
-    let Err(error) = request.dispatch(node, frames, charge) else { return true };
+    let Err(error) = request.dispatch(node, worker_frames, charge) else { return true };
     if !matches!(error, Failure::Closed) {
-        send_failure(deliver, error);
+        send_answer_failure(answer_frames, &error);
     }
     false
 }
 
-fn send_failure(deliver: &tokio::sync::mpsc::Sender<Delivered>, error: Failure) {
-    let status = Status::from(crate::error::wording(&error.into_error()));
-    drop(deliver.blocking_send(Delivered::End(Terminal::Refusal {
-        code: i32::from(status.code()),
-        message: String::from(status.message()),
-    })));
+fn send_answer_failure(answer_frames: &mut Frames<UnixStream>, error: &Failure) {
+    // reason: best-effort failure frame; the serving child may have already disconnected.
+    send_reply(answer_frames, &Err::<&AnswerFrame, _>(error.clone())).unwrap_or(());
 }
 
 /// Serves one call. Every store request drops its view and cursors before writing reply frames.

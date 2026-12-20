@@ -26,16 +26,16 @@ use crate::{control, zygote};
 /// Maximum workers alive at once per available CPU.
 pub const PER_CORE: usize = 32;
 
-/// Maximum live workers admitted for `cpus`.
-pub fn max_workers(cpus: NonZero<usize>) -> io::Result<usize> {
-    cpu_worker_cap(cpus)
-}
-
-fn cpu_worker_cap(cpus: NonZero<usize>) -> io::Result<usize> {
+fn cpu_worker_limit(cpus: NonZero<usize>) -> io::Result<usize> {
     let Some(limit) = cpus.get().checked_mul(PER_CORE) else {
         return Err(Error::other("worker limit overflow"));
     };
     Ok(limit)
+}
+
+/// Maximum live workers admitted for `cpus`.
+pub fn max_workers(cpus: NonZero<usize>) -> io::Result<usize> {
+    cpu_worker_limit(cpus)
 }
 
 const fn slot_and_minimum(
@@ -99,7 +99,7 @@ impl Limits {
         if self.query_memory == 0 {
             return Ok(0);
         }
-        let cpu_cap = cpu_worker_cap(self.cpus)?;
+        let cpu_cap = cpu_worker_limit(self.cpus)?;
         let Some((slot, _)) =
             slot_and_minimum(self.query_bytes, self.stack_bytes, self.call_bytes, 0)
         else {

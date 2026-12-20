@@ -124,6 +124,8 @@ impl BoundaryTransport for ScriptedTransport {
     ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
         Err(BoundaryError::Unsupported)
     }
+
+    fn notify_fatal(&self, _error: &BoundaryError) {}
 }
 
 fn make_reader(snapshot: &Snapshot) -> Arc<SharedPageReader> {
@@ -1029,6 +1031,8 @@ impl<F: Fn(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryErro
     ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
         Err(BoundaryError::Unsupported)
     }
+
+    fn notify_fatal(&self, _error: &BoundaryError) {}
 }
 
 fn build_client_bundle(

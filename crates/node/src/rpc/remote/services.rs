@@ -41,11 +41,11 @@ use crate::boundary::wire::{
     ManualSealCreateBlockRequest, ManualSealFinalizeBlockRequest, MetricsGatherRequest,
     NodeStatusRequest, Operation, PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply,
     PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest, PooledTransaction, ReadyPromotion,
-    SystemAddLogFilterRequest, SystemAddReservedPeerRequest, SystemError,
-    SystemLocalListenAddressesRequest, SystemLocalPeerIdRequest, SystemNetworkStateRequest,
-    SystemNodeRolesRequest, SystemPeersRequest, SystemRemoveReservedPeerRequest,
-    SystemReservedPeersRequest, SystemResetLogFilterRequest, SystemSyncStateReply,
-    SystemSyncStateRequest, TxStatusOutcome, TxStatusRecord, WireError, WireTransactionSource,
+    SystemAddReservedPeerRequest, SystemError, SystemLocalListenAddressesRequest,
+    SystemLocalPeerIdRequest, SystemNetworkStateRequest, SystemNodeRolesRequest,
+    SystemPeersRequest, SystemRemoveReservedPeerRequest, SystemReservedPeersRequest,
+    SystemSyncStateReply, SystemSyncStateRequest, TxStatusOutcome, TxStatusRecord, WireError,
+    WireTransactionSource,
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
 use crate::{blocking, pool};
@@ -1159,16 +1159,6 @@ impl RemoteSystem {
     /// Streams Prometheus exposition text bytes from the node's registry.
     pub async fn metrics_gather(&self) -> Result<Vec<u8>, BoundaryError> {
         self.call_blocking(MetricsGatherRequest).await
-    }
-
-    /// Forwards `system_addLogFilter` directives to the node (unsafe-gated).
-    pub async fn add_log_filter(&self, directives: String) -> Result<(), BoundaryError> {
-        self.call_blocking(SystemAddLogFilterRequest { directives }).await
-    }
-
-    /// Forwards `system_resetLogFilter` to the node (unsafe-gated).
-    pub async fn reset_log_filter(&self) -> Result<(), BoundaryError> {
-        self.call_blocking(SystemResetLogFilterRequest).await
     }
 
     /// Spawns [`RemoteSystem::run`] on `spawner` and returns the channel feeding SDK `system_*` RPCs.

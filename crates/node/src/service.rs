@@ -1550,6 +1550,10 @@ impl BoundaryServer {
     }
 }
 
+pub use crate::boundary::server::{
+    AdmittedFlight, FlightAdmitter, map_worker_ending, spawn_flight_lane,
+};
+
 impl Boundary {
     /// Linux shared status page writer (`None` on platforms without `memfd`/`eventfd`).
     pub fn shared_page(&self) -> Option<&Arc<SharedPageWriter>> {
@@ -1572,14 +1576,9 @@ impl Boundary {
         ))
     }
 
-    /// Attaches a `shukuzo_workers::pool::Pool` to back `FlightExec` on the Flight lane.
-    pub fn with_flight_pool<K: PartialEq + Send + Sync + 'static>(
-        self,
-        pool: Arc<shukuzo_workers::pool::Pool<K>>,
-    ) -> Self {
-        let store = Arc::clone(&self.services.store);
-        let bridge = crate::boundary::server::flight_pool_bridge(store, pool);
-        let services = Arc::new(self.services.with_flight(bridge));
+    /// Attaches the async Flight SQL statement admitter backing `FlightExec` on the Flight lane.
+    pub fn with_flight(self, admitter: FlightAdmitter) -> Self {
+        let services = Arc::new(self.services.with_flight(admitter));
         Self { services, shared_page: self.shared_page }
     }
 }

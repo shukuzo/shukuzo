@@ -1,7 +1,6 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::io;
-use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,21 +13,16 @@ use arrow_flight::{FlightData, FlightDescriptor};
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
-use shukuzo_node::boundary::wire::{self, FlightEnding, FlightExecReply, FlightExit};
 use shukuzo_node::boundary::{BoundaryClient, BoundaryPool};
 use shukuzo_node::sockets;
-use shukuzo_sql::boundary::{
-    AnswerFrame, Delivered, Failure, FlightFrame, Publication, ReadGate, Task,
-};
+use shukuzo_sql::boundary::ReadGate;
 use shukuzo_sql::flight::{self, DeclarationKey, Metrics, Server};
 use shukuzo_store::Store;
-use shukuzo_store::frame::{self, Frames};
 use shukuzo_test_support::{runtime, spec};
 use shukuzo_workers::pool::{Limits, Supervisor, channel};
 use substrate_prometheus_endpoint::Registry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
 
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
@@ -99,7 +93,7 @@ fn store() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
 async fn server_over(
     store: Arc<Store>,
     metrics: Option<Metrics>,
-) -> (Server, tokio::task::JoinHandle<()>) {
+) -> (Server, tokio::task::JoinHandle<()>, shukuzo_flight::flight::LocalFlight) {
     let cpus = core::num::NonZeroUsize::new(2).unwrap();
     let reads = ReadGate::new(cpus);
     let blocking = tokio::runtime::Handle::current();
@@ -119,7 +113,9 @@ async fn server_over(
     let task = tokio::spawn(async move {
         let _ = running.run(|key| loader.load(key), |_| {}, &mut io::sink()).await;
     });
-    (Server::new(store, pool, reads, blocking, metrics), task)
+    let (server, loopback) =
+        shukuzo_flight::flight::loopback_server(store, pool, reads, blocking, 4, metrics);
+    (server, task, loopback)
 }
 
 async fn start(
@@ -330,93 +326,13 @@ async fn serve_boundary_streams_real_worker_over_boundary_lease() {
     .unwrap();
     let boundary = BoundaryClient::new(Arc::new(boundary_pool));
 
-    // Minimal N-side Flight lease relay connecting BoundaryPool to real workers::Pool + serve_call.
-    let node_store = Arc::clone(&store);
-    let node_pool = pool.clone();
-    let node_reads = reads.clone();
-    let node_blocking = blocking.clone();
-    let node_relay = tokio::task::spawn_blocking(move || {
-        let socket = Arc::new(flight_server);
-        let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
-        for _ in 0..2 {
-            let Some(wire::Request::FlightExec(exec)) =
-                shukuzo_node::boundary::read_request(&socket, &mut Default::default()).unwrap()
-            else {
-                panic!("expected FlightExec");
-            };
-            let call = node_blocking.block_on(node_pool.acquire()).unwrap();
-            let forms = shukuzo_sql::boundary::forms_for(
-                &node_store,
-                &call.request,
-                shukuzo_workers::pool::Request::socket,
-            );
-            let publication = Publication::capture(
-                node_store.read_view(),
-                exec.head.as_ref(),
-                forms,
-                node_reads.clone(),
-            )
-            .unwrap()
-            .unwrap();
-            let head = publication.head();
-            let (relay_node, relay_serving) = UnixStream::pair().unwrap();
-            shukuzo_node::boundary::reply_flight_open(
-                &mut frames,
-                Ok((&FlightExecReply { head }, relay_serving.as_fd())),
-            )
-            .unwrap();
-            drop(relay_serving);
-            let relay_node = Arc::new(relay_node);
-            let task = frame::read_request::<Task>(
-                &relay_node,
-                shukuzo_sql::boundary::MAX_REQUEST_BYTES,
-                &mut Default::default(),
-            )
-            .unwrap()
-            .unwrap();
-            let mut relay_frames = Frames::new(Arc::clone(&relay_node), |sock| sock);
-            let (tx, mut rx) = mpsc::channel(1);
-            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-            let worker_sock = Arc::clone(&call.request);
-            let serve_handle = node_blocking.spawn_blocking(move || {
-                let _ = shukuzo_sql::boundary::serve_call(
-                    worker_sock,
-                    shukuzo_workers::pool::Request::socket,
-                    publication,
-                    &task,
-                    &tx,
-                    &ready_rx,
-                );
-            });
-            while let Some(item) = node_blocking.block_on(rx.recv()) {
-                match item {
-                    Delivered::FlightData { data, charge } => {
-                        let frame = AnswerFrame::FlightData(FlightFrame::from_flight_data(&data));
-                        drop(data);
-                        drop(charge);
-                        let _ = ready_tx.try_send(());
-                        relay_frames.reply::<AnswerFrame, Failure>(Ok(&frame)).unwrap();
-                    }
-                    Delivered::End(terminal) => {
-                        relay_frames
-                            .reply::<AnswerFrame, Failure>(Ok(&AnswerFrame::End(terminal)))
-                            .unwrap();
-                        break;
-                    }
-                }
-            }
-            drop(ready_tx);
-            drop(relay_frames);
-            drop(relay_node);
-            node_blocking.block_on(serve_handle).unwrap();
-            let _ = node_blocking.block_on(call.status);
-            shukuzo_node::boundary::reply_flight_ending(
-                &mut frames,
-                &FlightEnding { exit: FlightExit::Exited(0), refusal: None },
-            )
-            .unwrap();
-        }
-    });
+    let admit = shukuzo_flight::flight::admitter(
+        Arc::clone(&store),
+        pool.clone(),
+        reads.clone(),
+        blocking.clone(),
+    );
+    let node_relay = shukuzo_node::service::spawn_flight_lane(flight_server, admit);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -471,7 +387,7 @@ async fn unread_flight_output_releases_its_statement() {
             .get_histogram()
             .get_sample_count()
     };
-    let (server, supervisor) = server_over(store, Some(metrics)).await;
+    let (server, supervisor, loopback) = server_over(store, Some(metrics)).await;
     let (address, task) = start(server, sockets::FIRST_REQUEST).await;
     let mut socket = open(address).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
@@ -509,13 +425,14 @@ async fn unread_flight_output_releases_its_statement() {
     drop(client);
     task.abort();
     let _ = task.await;
+    drop(loopback);
     let _ = supervisor.await;
 }
 
 async fn first_complete_message_keeps_a_stream_open() {
     let (_directory, store) = store();
     let first_request = Duration::from_millis(500);
-    let (server, supervisor) = server_over(store, None).await;
+    let (server, supervisor, loopback) = server_over(store, None).await;
     let descriptor = FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
     let expected =
         server.get_schema(tonic::Request::new(descriptor.clone())).await.unwrap().into_inner();
@@ -576,12 +493,13 @@ async fn first_complete_message_keeps_a_stream_open() {
     drop(client);
     task.abort();
     let _ = task.await;
+    drop(loopback);
     let _ = supervisor.await;
 }
 
 async fn answered_streams_keep_the_connection_for_a_later_request() {
     let (_directory, store) = store();
-    let (server, supervisor) = server_over(store, None).await;
+    let (server, supervisor, loopback) = server_over(store, None).await;
     let descriptor = FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
     let expected =
         server.get_schema(tonic::Request::new(descriptor.clone())).await.unwrap().into_inner();
@@ -610,5 +528,6 @@ async fn answered_streams_keep_the_connection_for_a_later_request() {
     }
     task.abort();
     let _ = task.await;
+    drop(loopback);
     let _ = supervisor.await;
 }

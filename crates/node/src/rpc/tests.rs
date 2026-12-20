@@ -3266,7 +3266,7 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
         chain_spec,
         impl_name: String::from("shukuzo"),
         impl_version: String::from("0.1.0"),
-        is_archive: true,
+        pruning: shukuzo_store::pruning::Pruning::default(),
         warp_sync_checkpoint_rpc: true,
         max_subs_per_conn: 16,
         clock,
@@ -3370,8 +3370,8 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
         ),
         (
             serde_json::json!({
-                "jsonrpc": "2.0", "id": 1, "method": "system_addLogFilter",
-                "params": ["info"]
+                "jsonrpc": "2.0", "id": 1, "method": "system_addReservedPeer",
+                "params": ["/ip4/127.0.0.1/tcp/30333/p2p/12D3KooWTest"]
             })
             .to_string(),
             rpc_unsafe,

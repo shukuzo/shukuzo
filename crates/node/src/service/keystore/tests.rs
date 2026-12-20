@@ -60,18 +60,17 @@ async fn request(keys: &Arc<Keys>, policy: DenyUnsafe, params: Value) -> Value {
         let budget =
             Arc::new(shukuzo_core::memory::Budget::try_new(crate::boundary::CALL_BYTES).unwrap());
         let mut charge = budget.charge(0).unwrap();
-        if let Ok(Some(crate::boundary::wire::Request::PqGenerateKeys(op))) =
-            crate::boundary::read_request(&ctrl, &mut charge)
-        {
-            let reply = if let Err(denied) =
-                unsafe_gate.check(&crate::boundary::wire::Request::PqGenerateKeys(op.clone()))
-            {
-                Err(denied)
-            } else {
-                crate::boundary::server::handle_pq_generate_keys(
+        if let Ok(Some(request)) = crate::boundary::read_request(&ctrl, &mut charge) {
+            let checked = unsafe_gate.check(&request);
+            let crate::boundary::wire::Request::PqGenerateKeys(op) = request else {
+                panic!("expected PqGenerateKeys request, got {request:?}");
+            };
+            let reply = match checked {
+                Err(denied) => Err(denied),
+                Ok(()) => crate::boundary::server::handle_pq_generate_keys(
                     &op,
                     Some(keys_for_server.as_ref()),
-                )
+                ),
             };
             let _ = crate::boundary::reply_op(&op, &mut frames, reply.as_ref());
         }

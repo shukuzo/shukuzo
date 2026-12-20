@@ -217,6 +217,7 @@ pub(crate) struct SqlServer {
     server: Option<shukuzo_sql::flight::Server>,
     pool: Option<shukuzo_workers::pool::Pool<shukuzo_sql::flight::DeclarationKey>>,
     supervisor: Option<tokio::task::JoinHandle<()>>,
+    loopback: Option<shukuzo_flight::flight::LocalFlight>,
 }
 
 impl SqlServer {
@@ -249,8 +250,20 @@ impl SqlServer {
             let mut stderr = std::io::stderr();
             let _ = running.run(|key| loader.load(key), |_| {}, &mut stderr).await;
         });
-        let server = shukuzo_sql::flight::Server::new(store, pool.clone(), gate, handle, metrics);
-        Self { server: Some(server), pool: Some(pool), supervisor: Some(supervisor) }
+        let (server, loopback) = shukuzo_flight::flight::loopback_server(
+            store,
+            pool.clone(),
+            gate,
+            handle,
+            limits.max_workers().unwrap_or(4),
+            metrics,
+        );
+        Self {
+            server: Some(server),
+            pool: Some(pool),
+            supervisor: Some(supervisor),
+            loopback: Some(loopback),
+        }
     }
 
     pub(crate) fn server(&self) -> shukuzo_sql::flight::Server {
@@ -325,6 +338,7 @@ impl SqlServer {
 
     pub(crate) async fn shutdown(mut self) {
         drop(self.server.take());
+        drop(self.loopback.take());
         drop(self.pool.take());
         if let Some(supervisor) = self.supervisor.take() {
             let _ = supervisor.await;
@@ -335,6 +349,7 @@ impl SqlServer {
 impl Drop for SqlServer {
     fn drop(&mut self) {
         drop(self.server.take());
+        drop(self.loopback.take());
         drop(self.pool.take());
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.abort();

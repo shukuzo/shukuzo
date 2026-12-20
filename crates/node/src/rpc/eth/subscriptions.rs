@@ -246,9 +246,41 @@ impl Subscriptions {
             }
             return Ok(next_floor);
         };
+        let (first, last) = self.log_bounds(ext, log_filter).await?;
+        for (presence, heads) in
+            [(LogInclusion::Removed, path.retracted), (LogInclusion::Included, path.enacted)]
+        {
+            for head in heads {
+                if presence.removed() && delivered.is_none_or(|kept| head.number < kept) {
+                    continue;
+                }
+                if head.number < first || last.is_some_and(|upper| head.number > upper) {
+                    continue;
+                }
+                if let Some(hash) = log_filter.block_hash()
+                    && block::ethereum_hash(&self.calls, ext, &head.hash).await? != *hash
+                {
+                    continue;
+                }
+                rows.check(ext)?;
+                let _ = rows.append(&self.calls, ext, log_filter, &head.hash, presence).await?;
+            }
+        }
+        rows.check(ext)?;
+        for row in rows.into_rows() {
+            send(sink, &row).await?;
+        }
+        Ok(next_floor)
+    }
+
+    async fn log_bounds(
+        &self,
+        ext: &Extensions,
+        log_filter: &Arc<Filter>,
+    ) -> Result<(u32, Option<u32>), RpcError> {
         let bounds_calls = self.calls.clone();
         let filter_bounds = Arc::clone(log_filter);
-        let (first, last) = concurrency::subscription_read(ext, move || {
+        concurrency::subscription_read(ext, move || {
             let info = bounds_calls.client.info();
             let first = if let Some(from) = filter_bounds.lower_bound() {
                 logs::bound(&bounds_calls, &info, Some(from))?.0
@@ -263,26 +295,7 @@ impl Subscriptions {
             };
             Ok((first, last))
         })
-        .await?;
-        for (presence, heads) in
-            [(LogInclusion::Removed, path.retracted), (LogInclusion::Included, path.enacted)]
-        {
-            for head in heads {
-                if presence.removed() && delivered.is_none_or(|kept| head.number < kept) {
-                    continue;
-                }
-                if head.number < first || last.is_some_and(|upper| head.number > upper) {
-                    continue;
-                }
-                rows.check(ext)?;
-                let _ = rows.append(&self.calls, ext, log_filter, &head.hash, presence).await?;
-            }
-        }
-        rows.check(ext)?;
-        for row in rows.into_rows() {
-            send(sink, &row).await?;
-        }
-        Ok(next_floor)
+        .await
     }
 
     async fn send_sync(
@@ -326,7 +339,8 @@ fn gap(error: &broadcast::error::RecvError) -> RpcError {
 
 async fn send<T: Serialize>(sink: &SubscriptionSink, item: &T) -> Result<(), RpcError> {
     let message = SubscriptionMessage::from_json(item).map_err(RpcError::Encode)?;
-    // reason: closed subscriber disconnects cleanly on the next `sink.is_closed()` check.
-    sink.send(message).await.unwrap_or(());
+    let Ok(()) = sink.send_timeout(message, logs::TIMEOUT).await else {
+        return Err(RpcError::from(EthError::Internal("Ethereum subscription delivery failed")));
+    };
     Ok(())
 }

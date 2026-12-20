@@ -1806,14 +1806,14 @@ fn bootstrap_configuration_round_trips_operator_flags() {
         chain_name: String::from("Finney"),
         chain_type: ChainType::Custom(String::from("Bittensor")),
         chain_properties: br#"{"tokenDecimals":9,"tokenSymbol":"TAO"}"#.to_vec(),
-        is_archive: true,
+        pruning: shukuzo_store::pruning::Pruning::default(),
         warp_sync_checkpoint_rpc: true,
         manual_seal: true,
-        offchain_runtime_slots: 8,
+        offchain_runtime_slots: NonZeroU32::new(8).unwrap(),
         filter_seed: [7, 19],
         hasher_seed: 99,
         log_directives: vec![String::from("shukuzo_node::listener=debug")],
-        log_color: LogColor::Colored,
+        log_colored: true,
     };
     let encoded = original.encode();
     let decoded = ServingConfiguration::decode(&encoded).unwrap();
@@ -1838,10 +1838,11 @@ fn bootstrap_configuration_round_trips_operator_flags() {
     assert_eq!(decoded.chain_name, original.chain_name);
     assert_eq!(decoded.chain_type, original.chain_type);
     assert_eq!(decoded.chain_properties, original.chain_properties);
-    assert_eq!(decoded.is_archive, original.is_archive);
+    assert_eq!(decoded.pruning, original.pruning);
     assert_eq!(decoded.warp_sync_checkpoint_rpc, original.warp_sync_checkpoint_rpc);
     assert_eq!(decoded.manual_seal, original.manual_seal);
     assert_eq!(decoded.offchain_runtime_slots, original.offchain_runtime_slots);
+    assert_eq!(decoded.log_colored, original.log_colored);
     assert_eq!(decoded.filter_seed, original.filter_seed);
     assert_eq!(decoded.hasher_seed, original.hasher_seed);
     let spec = decoded.chain_spec().unwrap();
