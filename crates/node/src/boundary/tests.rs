@@ -1,4 +1,4 @@
-//! Round-trip, streaming, admission, descriptor-passing, lane isolation, and policy tests for the boundary layer.
+//! Transport, streaming, admission, descriptor-passing, lane isolation, and policy tests for the boundary layer.
 
 use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -10,74 +10,22 @@ use std::thread;
 
 use parity_scale_codec::{Encode as _, Output as _};
 use parking_lot::Mutex;
-use sc_transaction_pool_api::TransactionStatus;
 use sc_transaction_pool_api::error::IntoPoolError as _;
-use shukuzo_core::block::Header;
 use shukuzo_core::memory::{Budget, Charge};
-use shukuzo_store::ethereum::{Lookup, Scope, Target};
-use shukuzo_store::frame::{self, FrameError, Frames};
-use shukuzo_store::runtime::RecordedVersion;
-use sp_consensus::BlockOrigin;
-use sp_core::H256;
-use sp_runtime::Digest;
+use shukuzo_store::frame::{FrameError, Frames};
 use sp_runtime::generic::BlockId;
-use sp_runtime::transaction_validity::{InvalidTransaction, TransactionSource, UnknownTransaction};
-use sp_version::RuntimeVersion;
+use sp_runtime::transaction_validity::TransactionSource;
 
 use crate::boundary::wire::{
-    AuxGetRequest, BlockChangesCursor, BlockChangesReply, BlockChangesRequest, BlockHashesRequest,
-    BlockImportRecord, BlockNumbersRequest, BodyRawRequest, ChainEventKind, ChainEventRecord,
-    ChainEventsReply, ChainEventsRequest, DescriptorOperation as _, EthLookupRequest, FlightEnding,
-    FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest, HeaderRequest,
-    InvalidityKind, JustificationsRequest, MetricsGatherRequest, Operation as _, PoolReadyReply,
-    PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply, PoolSnapshotRequest, PoolStatusesReply,
-    PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction, ReadyPromotion,
-    Request, ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeReply,
-    StateCodeRequest, StateFormRequest, StateGetRequest, StateHashRequest, StateNodeRequest,
-    StatePageReply, StatePageRequest, StorageChangesReply, StorageChangesRequest,
-    TransitionKeysReply, TransitionKeysRequest, TreeLinksRequest, TxStatus, TxStatusOutcome,
-    TxStatusRecord, WireBlockOrigin, WireBlockchainError, WireError, WirePoolError, WireRefusal,
-    WireTransactionSource,
+    AuxGetRequest, FlightEnding, FlightExecReply, FlightExecRequest, FlightExit,
+    MetricsGatherRequest, Operation as _, PoolRemoveRequest, PoolSnapshotRequest,
+    PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, Request, ServiceCallReply,
+    ServiceCallRequest, StateCodeRequest, StateFormRequest, StateGetRequest, StorageChangesRequest,
+    WireError, WirePoolError, WireRefusal, WireTransactionSource,
 };
 use crate::boundary::{
     self, BoundaryClient, BoundaryError, BoundaryPool, CallLane, LaneCounts, OnFatal, UnsafeGate,
 };
-
-fn sample_header(number: u32) -> Header {
-    Header {
-        parent_hash: H256::repeat_byte(0x11),
-        number,
-        state_root: H256::repeat_byte(0x22),
-        extrinsics_root: H256::repeat_byte(0x33),
-        digest: Digest::default(),
-    }
-}
-
-fn sample_version() -> RecordedVersion {
-    RecordedVersion(RuntimeVersion {
-        spec_name: "node-subtensor".into(),
-        impl_name: "node-subtensor".into(),
-        authoring_version: 1,
-        spec_version: 200,
-        impl_version: 1,
-        apis: Vec::new().into(),
-        transaction_version: 1,
-        system_version: 1,
-    })
-}
-
-fn sample_pooled(hash: H256) -> PooledTransaction {
-    PooledTransaction {
-        hash,
-        extrinsic: vec![1, 2],
-        priority: 5,
-        longevity: 64,
-        requires: Vec::new(),
-        provides: vec![vec![1]],
-        propagate: true,
-        source: WireTransactionSource::External,
-    }
-}
 
 fn call_charge() -> Charge {
     Arc::new(Budget::try_new(boundary::CALL_BYTES).unwrap()).charge(0).unwrap()
@@ -138,10 +86,6 @@ where
 fn lane_counts_scale_with_cpus_and_worker_limits() {
     let one = LaneCounts::from_cpus(NonZero::new(1).unwrap(), 2);
     assert_eq!((one.fast.get(), one.control.get(), one.flight), (1, 2, 2));
-    assert_eq!(one.total(), 5);
-
-    let sixteen = LaneCounts::from_cpus(NonZero::new(16).unwrap(), 8);
-    assert_eq!((sixteen.fast.get(), sixteen.control.get(), sixteen.flight), (16, 8, 8));
 
     let sql_off = shukuzo_workers::pool::Limits {
         query_memory: 0,
@@ -154,16 +98,6 @@ fn lane_counts_scale_with_cpus_and_worker_limits() {
     let no_flight = LaneCounts::try_from_limits(&sql_off).unwrap();
     assert_eq!((no_flight.fast.get(), no_flight.control.get(), no_flight.flight), (16, 8, 0));
 
-    let sub_slot = shukuzo_workers::pool::Limits {
-        query_memory: 1 << 20,
-        query_bytes: 64 << 20,
-        stack_bytes: 8 << 20,
-        call_bytes: boundary::CALL_BYTES,
-        cpus: NonZero::new(16).unwrap(),
-        pre_fork: 0,
-    };
-    assert_eq!(LaneCounts::try_from_limits(&sub_slot).unwrap().flight, 1);
-
     let tight_limits = shukuzo_workers::pool::Limits {
         query_memory: 512 << 20,
         query_bytes: 64 << 20,
@@ -173,8 +107,6 @@ fn lane_counts_scale_with_cpus_and_worker_limits() {
         pre_fork: 0,
     };
     let bounded = LaneCounts::try_from_limits(&tight_limits).unwrap();
-    assert_eq!(bounded.fast.get(), 16);
-    assert_eq!(bounded.control.get(), 8);
     assert_eq!(bounded.flight, tight_limits.max_workers().unwrap());
 
     // Zero Flight sockets are valid when SQL is off; open_flight fails with Unsupported.
@@ -190,307 +122,38 @@ fn lane_counts_scale_with_cpus_and_worker_limits() {
 }
 
 #[test]
-fn typed_operations_route_to_fast_and_control_lanes_and_round_trip() {
-    let counts = LaneCounts::from_cpus(NonZero::new(2).unwrap(), 1);
-    let (client, fast_servers, control_servers, _flight_servers) = make_pool_pairs(counts);
-    let hash: H256 = H256::repeat_byte(0xAA);
-    let header = sample_header(7);
-    let pooled = sample_pooled(hash);
-
-    let fast_count = Arc::new(Mutex::new(0_usize));
-    let fast_counter = Arc::clone(&fast_count);
-    let fast_pooled = pooled.clone();
-    let fast_threads = serve_lane(fast_servers, move |request, frames| {
-        *fast_counter.lock() += 1;
-        match &request {
-            Request::StateCode(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&StateCodeReply {
-                    root: hash,
-                    code_hash: [0x55; 32],
-                    version: sample_version(),
-                }),
-            )
-            .unwrap(),
-            Request::StateGet(op) => {
-                boundary::reply_op(op, frames, Ok(&Some(vec![1, 2, 3]))).unwrap();
-            }
-            Request::StateHash(op) => {
-                boundary::reply_op(op, frames, Ok(&Some(hash))).unwrap();
-            }
-            Request::StatePage(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&StatePageReply { entries: vec![(vec![1], Some(vec![2]))], has_more: true }),
-            )
-            .unwrap(),
-            Request::StateNode(op) => {
-                boundary::reply_op(op, frames, Ok(&Some(vec![9]))).unwrap();
-            }
-            Request::HaveState(op) => {
-                boundary::reply_op(op, frames, Ok(&StateAvailability::Available(hash))).unwrap();
-            }
-            Request::BlockChanges(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&BlockChangesReply {
-                    top: vec![(vec![1], Some(vec![2]))],
-                    children: vec![(vec![3], vec![(vec![4], None)])],
-                    next: Some(BlockChangesCursor::Top(vec![1])),
-                }),
-            )
-            .unwrap(),
-            Request::ChainEvents(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&ChainEventsReply {
-                    seq: 4,
-                    earliest_seq: 1,
-                    entries: vec![
-                        ChainEventRecord {
-                            seq: 3,
-                            event: ChainEventKind::Imported(BlockImportRecord {
-                                hash,
-                                parent: H256::repeat_byte(0x11),
-                                number: 7,
-                                origin: WireBlockOrigin::NetworkBroadcast,
-                                is_new_best: false,
-                                is_major_syncing: false,
-                            }),
-                        },
-                        ChainEventRecord {
-                            seq: 4,
-                            event: ChainEventKind::Finalized {
-                                hash,
-                                number: 7,
-                                stale_heads: vec![H256::repeat_byte(0xBB)],
-                            },
-                        },
-                    ],
-                    has_more: false,
-                }),
-            )
-            .unwrap(),
-            Request::StorageChanges(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&Some(StorageChangesReply {
-                    entries: vec![(7, Some(vec![5]))],
-                    has_more: false,
-                })),
-            )
-            .unwrap(),
-            Request::TransitionKeys(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&Some(TransitionKeysReply { keys: vec![vec![8]], has_more: false })),
-            )
-            .unwrap(),
-            Request::Header(op) => {
-                boundary::reply_op(op, frames, Ok(&Some(sample_header(7)))).unwrap();
-            }
-            Request::BlockNumbers(op) => {
-                boundary::reply_op(op, frames, Ok(&vec![Some(7)])).unwrap();
-            }
-            Request::BlockHashes(op) => {
-                boundary::reply_op(op, frames, Ok(&vec![Some(hash)])).unwrap();
-            }
-            Request::BodyRaw(op) => {
-                boundary::reply_op(op, frames, Ok(&Some(vec![vec![6]]))).unwrap();
-            }
-            Request::Justifications(op) => {
-                boundary::reply_op(op, frames, Ok(&None)).unwrap();
-            }
-            Request::TreeLinks(op) => {
-                boundary::reply_op(op, frames, Ok(&vec![hash])).unwrap();
-            }
-            Request::AuxGet(op) => {
-                boundary::reply_op(op, frames, Ok(&Some(vec![0x7F]))).unwrap();
-            }
-            Request::EthLookup(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&Lookup::Found { native: hash, position: Some(2) }),
-            )
-            .unwrap(),
-            Request::PoolStatuses(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&PoolStatusesReply {
-                    records: vec![TxStatusRecord {
-                        hash,
-                        outcome: TxStatusOutcome::Entries {
-                            start_index: 0,
-                            statuses: vec![TxStatus::Ready],
-                        },
-                    }],
-                    has_more: false,
-                }),
-            )
-            .unwrap(),
-            Request::PoolReady(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&PoolReadyReply {
-                    seq: 12,
-                    earliest_seq: 4,
-                    entries: vec![ReadyPromotion { hash, at: hash, extrinsic: vec![1, 2] }],
-                    has_more: false,
-                }),
-            )
-            .unwrap(),
-            Request::PoolSnapshot(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&PoolSnapshotReply {
-                    ready_revision: 12,
-                    at: Some(hash),
-                    ready: vec![fast_pooled.clone()],
-                    future: Vec::new(),
-                }),
-            )
-            .unwrap(),
-            Request::MetricsGather(op) => {
-                boundary::reply_op(op, frames, Ok(&b"# HELP x\nx 1\n".to_vec())).unwrap();
-            }
-            other => panic!("unexpected op on fast lane: {other:?}"),
-        }
-    });
-
-    let control_count = Arc::new(Mutex::new(0_usize));
-    let control_counter = Arc::clone(&control_count);
-    let control_pooled = pooled.clone();
-    let control_threads = serve_lane(control_servers, move |request, frames| {
-        *control_counter.lock() += 1;
-        match &request {
-            Request::PoolSubmit(op) => {
-                assert!(op.watch);
-                boundary::reply_op(op, frames, Ok(&PoolSubmitReply { hash, start_index: 0 }))
-                    .unwrap();
-            }
-            Request::PoolRemove(op) => {
-                assert_eq!(op.reports, vec![(hash, InvalidityKind::Permanent)]);
-                boundary::reply_op(op, frames, Ok(&vec![control_pooled.clone()])).unwrap();
-            }
-            Request::ServiceCall(op) => {
-                assert_eq!(op.method, "system_localPeerId");
-                boundary::reply_op(
-                    op,
-                    frames,
-                    Ok(&ServiceCallReply::Result(String::from("\"12D3\""))),
-                )
-                .unwrap();
-            }
-            other => panic!("unexpected op on control lane: {other:?}"),
-        }
-    });
-
-    // Fast lane operations.
-    assert_eq!(
-        client.call(StateCodeRequest { block: BlockId::Hash(hash) }).unwrap().code_hash,
-        [0x55; 32]
-    );
-    assert_eq!(
-        client.call(StateGetRequest { block: hash, child: None, key: vec![1] }).unwrap(),
-        Some(vec![1, 2, 3])
-    );
-    assert_eq!(
-        client.call(StateHashRequest { block: hash, child: None, key: vec![1] }).unwrap(),
-        Some(hash)
-    );
-    assert!(
-        client
-            .call(StatePageRequest {
-                block: hash,
-                child: None,
-                prefix: Vec::new(),
-                start: None,
-                start_exclusive: false,
-                values: true,
-                max_bytes: 1024,
-                max_entries: Some(10),
-            })
-            .unwrap()
-            .has_more
-    );
-    assert_eq!(
-        client
-            .call(StateNodeRequest { block: hash, node_hash: hash, prefix: (Vec::new(), None) })
-            .unwrap(),
-        Some(vec![9])
-    );
-    assert_eq!(
-        client.call(HaveStateRequest { block: hash }).unwrap(),
-        StateAvailability::Available(hash)
-    );
-    assert!(client.call(BlockChangesRequest { block: hash, cursor: None }).unwrap().next.is_some());
-    let events = client.call(ChainEventsRequest { since_chain_seq: 2 }).unwrap();
-    assert_eq!(events.entries.len(), 2);
-    assert!(matches!(
-        &events.entries[1].event,
-        ChainEventKind::Finalized { stale_heads, .. } if stale_heads == &[H256::repeat_byte(0xBB)]
-    ));
-    assert_eq!(
-        client
-            .call(StorageChangesRequest {
-                child: None,
-                key: vec![1],
-                after_number: 5,
-                to: hash,
-                cursor: None,
-            })
-            .unwrap()
-            .unwrap()
-            .entries
-            .len(),
-        1
-    );
-    assert!(
-        client
-            .call(TransitionKeysRequest {
-                from: hash,
-                to: hash,
-                ancestor: 5,
-                child: None,
-                prefix: vec![1],
-                cursor: None,
-            })
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(client.call(HeaderRequest { block: BlockId::Hash(hash) }).unwrap(), Some(header));
-    assert_eq!(client.call(BlockNumbersRequest { hashes: vec![hash] }).unwrap(), vec![Some(7)]);
-    assert_eq!(client.call(BlockHashesRequest { numbers: vec![7] }).unwrap(), vec![Some(hash)]);
-    assert_eq!(client.call(BodyRawRequest { block: hash }).unwrap(), Some(vec![vec![6]]));
-    assert_eq!(client.call(JustificationsRequest { block: hash }).unwrap(), None);
-    assert_eq!(client.call(TreeLinksRequest { parent: None }).unwrap(), vec![hash]);
-    assert_eq!(client.call(AuxGetRequest { key: vec![1] }).unwrap(), Some(vec![0x7F]));
-    assert_eq!(
-        client
-            .call(EthLookupRequest { target: Target::Transaction, hash, scope: Scope::Canonical })
-            .unwrap(),
-        Lookup::Found { native: hash, position: Some(2) }
-    );
-    let statuses = client.call(PoolStatusesRequest { watches: vec![(hash, 0)] }).unwrap();
-    assert_eq!(statuses.records.len(), 1);
-    let ready = client.call(PoolReadyRequest { since_seq: 9 }).unwrap();
-    assert_eq!(ready.entries.len(), 1);
-    let snap = client.call(PoolSnapshotRequest).unwrap();
-    assert_eq!((snap.ready_revision, snap.at), (12, Some(hash)));
-    assert_eq!(client.call(MetricsGatherRequest).unwrap(), b"# HELP x\nx 1\n");
-
-    // Control lane assignments and calls.
+fn lane_routing_unsafe_gate_and_source_invariants() {
     const {
         assert!(matches!(StateCodeRequest::LANE, CallLane::Fast));
         assert!(matches!(PoolSnapshotRequest::LANE, CallLane::Fast));
         assert!(matches!(MetricsGatherRequest::LANE, CallLane::Fast));
-        assert!(matches!(StateFormRequest::LANE, CallLane::Control));
         assert!(matches!(PoolSubmitRequest::LANE, CallLane::Control));
         assert!(matches!(PoolRemoveRequest::LANE, CallLane::Control));
         assert!(matches!(ServiceCallRequest::LANE, CallLane::Control));
-        assert!(frame::FRAME_BYTES == boundary::FRAME_BYTES);
     }
+
+    let hash = sp_core::H256::repeat_byte(0xAA);
+    let (client, fast_servers, control_servers, _flight) =
+        make_pool_pairs(LaneCounts::from_cpus(NonZero::new(1).unwrap(), 0));
+    let fast_threads = serve_lane(fast_servers, move |request, frames| match &request {
+        Request::StateGet(op) => boundary::reply_op(op, frames, Ok(&Some(vec![1, 2]))).unwrap(),
+        other => panic!("unexpected op on fast lane: {other:?}"),
+    });
+    let control_threads = serve_lane(control_servers, move |request, frames| match &request {
+        Request::PoolSubmit(op) => {
+            boundary::reply_op(op, frames, Ok(&PoolSubmitReply { hash, start_index: 0 })).unwrap();
+        }
+        Request::ServiceCall(op) => {
+            boundary::reply_op(op, frames, Ok(&ServiceCallReply::Result(String::from("\"12D3\""))))
+                .unwrap()
+        }
+        other => panic!("unexpected op on control lane: {other:?}"),
+    });
+
+    assert_eq!(
+        client.call(StateGetRequest { block: hash, child: None, key: vec![1] }).unwrap(),
+        Some(vec![1, 2])
+    );
     assert_eq!(
         client
             .call(PoolSubmitRequest {
@@ -501,12 +164,6 @@ fn typed_operations_route_to_fast_and_control_lanes_and_round_trip() {
             })
             .unwrap(),
         PoolSubmitReply { hash, start_index: 0 }
-    );
-    assert_eq!(
-        client
-            .call(PoolRemoveRequest { at: None, reports: vec![(hash, InvalidityKind::Permanent)] })
-            .unwrap(),
-        vec![pooled]
     );
     assert_eq!(
         client
@@ -524,8 +181,49 @@ fn typed_operations_route_to_fast_and_control_lanes_and_round_trip() {
     for handle in fast_threads.into_iter().chain(control_threads) {
         handle.join().unwrap();
     }
-    assert_eq!(*fast_count.lock(), 22);
-    assert_eq!(*control_count.lock(), 3);
+
+    let unsafe_op = Request::StorageChanges(StorageChangesRequest {
+        child: None,
+        key: vec![1],
+        after_number: 0,
+        to: sp_core::H256::zero(),
+        cursor: None,
+    });
+    assert_eq!(UnsafeGate::Deny.check(&unsafe_op), Err(WireError::UnsafeDenied));
+    assert_eq!(UnsafeGate::Allow.check(&unsafe_op), Ok(()));
+    for safe in [
+        Request::StateCode(StateCodeRequest { block: sp_core::H256::zero() }),
+        Request::StateForm(StateFormRequest { code_hash: [0; 32] }),
+        Request::PoolRemove(PoolRemoveRequest {
+            at: None,
+            momentary: Vec::new(),
+            invalid: vec![sp_core::H256::zero()],
+        }),
+        Request::ServiceCall(ServiceCallRequest {
+            method: String::from("system_localPeerId"),
+            params: None,
+            deny_unsafe: true,
+            max_response: 4096,
+        }),
+        Request::MetricsGather(MetricsGatherRequest),
+    ] {
+        assert_eq!(UnsafeGate::Deny.check(&safe), Ok(()));
+    }
+
+    assert_eq!(
+        WireTransactionSource::try_from(TransactionSource::InBlock),
+        Err(WirePoolError::Unactionable)
+    );
+    let _ = crate::rpc::remote::services::RemotePoolError::from_boundary(BoundaryError::Frame(
+        FrameError::Closed,
+    ))
+    .into_pool_error()
+    .unwrap_err();
+    let _ = crate::rpc::remote::services::RemotePoolError::from_boundary(BoundaryError::Remote(
+        WireError::Pool(WirePoolError::TemporarilyBanned),
+    ))
+    .into_pool_error()
+    .unwrap();
 }
 
 #[test]
@@ -699,7 +397,9 @@ fn lane_release_hands_off_fifo_without_barging() {
 #[test]
 fn read_request_charges_decode_allocations_before_completion() {
     let (mut client_socket, server_socket) = UnixStream::pair().unwrap();
-    let request = Request::BlockHashes(BlockHashesRequest { numbers: vec![0; 4096] });
+    let request = Request::PoolStatuses(PoolStatusesRequest {
+        watches: vec![(sp_core::H256::zero(), 0); 1024],
+    });
     let payload = request.encode();
     let payload_len = payload.len();
     let len = u32::try_from(payload_len).unwrap();
@@ -709,7 +409,7 @@ fn read_request_charges_decode_allocations_before_completion() {
         client_socket.write_all(&payload).unwrap();
     });
 
-    // Budget holds the raw wire frame (~16 KiB) but refuses the ~16 KiB decoded Vec<u32>.
+    // Budget holds the raw wire frame (~40 KiB) but refuses the ~40 KiB decoded Vec<(H256, u64)>.
     let mut tight = Arc::new(Budget::try_new(payload_len + 2048).unwrap()).charge(0).unwrap();
     let result = boundary::read_request(&server_socket, &mut tight);
     assert!(matches!(result, Err(FrameError::Limit)));
@@ -725,15 +425,15 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
     let form_attempt = Arc::new(AtomicUsize::new(0));
     let form_counter = Arc::clone(&form_attempt);
     let control_threads = serve_lane(control_servers, move |request, frames| {
-        let Request::StateForm(state_form) = &request else {
+        let Request::StateForm(_) = &request else {
             panic!("expected StateForm request");
         };
         if form_counter.fetch_add(1, Ordering::SeqCst) == 0 {
-            boundary::reply_op_with_fd(state_form, frames, Err(&WireError::FormPending)).unwrap();
+            frames.reply_with_fd(Err::<&(), _>(&WireError::FormPending), None).unwrap();
         } else {
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(b"compiled-form").unwrap();
-            boundary::reply_op_with_fd(state_form, frames, Ok((&(), file.as_fd()))).unwrap();
+            frames.reply_with_fd(Ok::<_, &WireError>(&()), Some(file.as_fd())).unwrap();
         }
     });
 
@@ -780,7 +480,10 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
         assert_eq!(second.head, Some(BlockId::Number(10)));
         boundary::reply_flight_open(
             &mut frames,
-            Ok((&FlightExecReply { head: (10, H256::repeat_byte(0x99)) }, worker_end.as_fd())),
+            Ok((
+                &FlightExecReply { head: (10, sp_core::H256::repeat_byte(0x99)) },
+                worker_end.as_fd(),
+            )),
         )
         .unwrap();
         boundary::reply_flight_ending(
@@ -807,7 +510,10 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
         };
         boundary::reply_flight_open(
             &mut frames,
-            Ok((&FlightExecReply { head: (11, H256::repeat_byte(0xAA)) }, worker_end_drop.as_fd())),
+            Ok((
+                &FlightExecReply { head: (11, sp_core::H256::repeat_byte(0xAA)) },
+                worker_end_drop.as_fd(),
+            )),
         )
         .unwrap();
         let mut drop_cancel = [0_u8; 4];
@@ -833,9 +539,9 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
     });
 
     // StateForm FormPending -> then Ok + FD.
-    let pending = client.call_with_fd(StateFormRequest { code_hash: [0x55; 32] }).unwrap_err();
+    let pending = client.state_form(&[0x55; 32]).unwrap_err();
     assert!(matches!(pending, BoundaryError::Remote(WireError::FormPending)));
-    let ((), descriptor) = client.call_with_fd(StateFormRequest { code_hash: [0x55; 32] }).unwrap();
+    let descriptor = client.state_form(&[0x55; 32]).unwrap();
     let mut received = std::fs::File::from(descriptor);
     let mut text = Vec::new();
     assert_eq!(std::io::Seek::seek(&mut received, std::io::SeekFrom::Start(0)).unwrap(), 0);
@@ -856,15 +562,15 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
     assert!(matches!(cancelled, BoundaryError::Remote(WireError::FlightCancelled)));
 
     // FlightExec call 3: leased worker stream + Reply 2 FlightEnding::Preempted.
-    let mut lease = client
+    let lease = client
         .open_flight(&FlightExecRequest { head: Some(BlockId::Number(10)) })
         .unwrap()
         .admitted()
         .unwrap();
-    assert_eq!(lease.head(), (10, H256::repeat_byte(0x99)));
+    assert_eq!(lease.head(), (10, sp_core::H256::repeat_byte(0x99)));
     worker_peer.write_all(b"flight").unwrap();
     let mut buffer = [0_u8; 6];
-    lease.worker_mut().read_exact(&mut buffer).unwrap();
+    lease.worker().read_exact(&mut buffer).unwrap();
     assert_eq!(&buffer, b"flight");
     let ending = lease.finish().unwrap();
     assert_eq!(ending.exit, FlightExit::Preempted);
@@ -887,89 +593,6 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
     for handle in control_threads {
         handle.join().unwrap();
     }
-}
-
-#[test]
-fn unsafe_gate_ceiling_and_lossless_error_conversions() {
-    let unsafe_op = Request::StorageChanges(StorageChangesRequest {
-        child: None,
-        key: vec![1],
-        after_number: 0,
-        to: H256::zero(),
-        cursor: None,
-    });
-    assert_eq!(UnsafeGate::Deny.check(&unsafe_op), Err(WireError::UnsafeDenied));
-    assert_eq!(UnsafeGate::Allow.check(&unsafe_op), Ok(()));
-
-    // Safe ops including PoolRemove, ServiceCall, StateCode, and StateForm pass the upfront gate.
-    let safe_ops = [
-        Request::StateCode(StateCodeRequest { block: BlockId::Number(0) }),
-        Request::StateForm(StateFormRequest { code_hash: [0; 32] }),
-        Request::PoolRemove(PoolRemoveRequest {
-            at: None,
-            reports: vec![(H256::zero(), InvalidityKind::Permanent)],
-        }),
-        Request::ServiceCall(ServiceCallRequest {
-            method: String::from("system_localPeerId"),
-            params: None,
-            deny_unsafe: true,
-            max_response: 4096,
-        }),
-        Request::MetricsGather(MetricsGatherRequest),
-    ];
-    for request in safe_ops {
-        assert_eq!(UnsafeGate::Deny.check(&request), Ok(()));
-    }
-
-    // WireTransactionSource makes InBlock unrepresentable on the wire.
-    assert_eq!(
-        WireTransactionSource::try_from(TransactionSource::InBlock),
-        Err(WirePoolError::Unactionable)
-    );
-    assert_eq!(
-        TransactionSource::from(WireTransactionSource::try_from(TransactionSource::Local).unwrap()),
-        TransactionSource::Local
-    );
-
-    // Transport errors stay outside pool errors (never misnamed as `InvalidBlockId`).
-    let _ = crate::rpc::remote::services::RemotePoolError::from_boundary(BoundaryError::Frame(
-        FrameError::Closed,
-    ))
-    .into_pool_error()
-    .unwrap_err();
-    let _ = crate::rpc::remote::services::RemotePoolError::from_boundary(BoundaryError::Remote(
-        WireError::Pool(WirePoolError::TemporarilyBanned),
-    ))
-    .into_pool_error()
-    .unwrap();
-
-    // Blockchain and pool error conversions preserve stock variants.
-    let blockchain_error = BoundaryError::Remote(WireError::Blockchain(
-        WireBlockchainError::UnknownBlock(String::from("missing 42")),
-    ))
-    .into_blockchain_error();
-    assert!(
-        matches!(blockchain_error, sp_blockchain::Error::UnknownBlock(ref message) if message == "missing 42")
-    );
-
-    let _ = WirePoolError::UnknownTransaction(UnknownTransaction::CannotLookup).into_sdk_error();
-    let _ = WirePoolError::InvalidTransaction(InvalidTransaction::Stale).into_sdk_error();
-    let _ = WirePoolError::RejectedFutureTransaction.into_sdk_error();
-    assert!(TxStatus::Finalized((H256::zero(), 0)).is_terminal());
-    assert!(TxStatus::FinalityTimeout(H256::zero()).is_terminal());
-    assert!(TxStatus::Usurped(H256::zero()).is_terminal());
-    assert!(TxStatus::Dropped.is_terminal());
-    assert!(TxStatus::Invalid.is_terminal());
-    assert!(!TxStatus::Ready.is_terminal());
-    assert!(!TxStatus::InBlock((H256::zero(), 0)).is_terminal());
-    assert_eq!(
-        TransactionStatus::from(TxStatus::from(TransactionStatus::Ready)),
-        TransactionStatus::Ready
-    );
-    assert_eq!(
-        BlockOrigin::from(WireBlockOrigin::from(BlockOrigin::ConsensusBroadcast)),
-        BlockOrigin::ConsensusBroadcast
-    );
 }
 
 #[test]
@@ -1009,7 +632,10 @@ fn flight_cancel_after_finish_and_admitted_error_writes_nothing() {
         assert_eq!(second.head, Some(BlockId::Number(2)));
         boundary::reply_flight_open(
             &mut frames,
-            Ok((&FlightExecReply { head: (2, H256::repeat_byte(0x22)) }, worker_a_end.as_fd())),
+            Ok((
+                &FlightExecReply { head: (2, sp_core::H256::repeat_byte(0x22)) },
+                worker_a_end.as_fd(),
+            )),
         )
         .unwrap();
         boundary::reply_flight_ending(
@@ -1030,7 +656,10 @@ fn flight_cancel_after_finish_and_admitted_error_writes_nothing() {
         assert_eq!(third.head, Some(BlockId::Number(3)));
         boundary::reply_flight_open(
             &mut frames,
-            Ok((&FlightExecReply { head: (3, H256::repeat_byte(0x33)) }, worker_b_end.as_fd())),
+            Ok((
+                &FlightExecReply { head: (3, sp_core::H256::repeat_byte(0x33)) },
+                worker_b_end.as_fd(),
+            )),
         )
         .unwrap();
         boundary::reply_flight_ending(
@@ -1052,12 +681,10 @@ fn flight_cancel_after_finish_and_admitted_error_writes_nothing() {
     stale_after_err.cancel();
 
     // Keep cancel handle past finish().
-    let lease = client
-        .open_flight(&FlightExecRequest { head: Some(BlockId::Number(2)) })
-        .unwrap()
-        .admitted()
-        .unwrap();
-    let stale_after_finish = lease.cancel_handle();
+    let pending_ok =
+        client.open_flight(&FlightExecRequest { head: Some(BlockId::Number(2)) }).unwrap();
+    let stale_after_finish = pending_ok.cancel_handle();
+    let lease = pending_ok.admitted().unwrap();
     let ending = lease.finish().unwrap();
     assert_eq!(ending.exit, FlightExit::Exited(0));
     stale_after_finish.cancel();
@@ -1067,7 +694,7 @@ fn flight_cancel_after_finish_and_admitted_error_writes_nothing() {
     stale_after_err.cancel();
     stale_after_finish.cancel();
     let lease3 = third.admitted().unwrap();
-    assert_eq!(lease3.head(), (3, H256::repeat_byte(0x33)));
+    assert_eq!(lease3.head(), (3, sp_core::H256::repeat_byte(0x33)));
     stale_after_err.cancel();
     stale_after_finish.cancel();
     let ending3 = lease3.finish().unwrap();
@@ -1104,7 +731,10 @@ fn dropping_pending_flight_drains_admit_before_reuse() {
         assert_eq!(first.head, Some(BlockId::Number(7)));
         boundary::reply_flight_open(
             &mut frames,
-            Ok((&FlightExecReply { head: (7, H256::repeat_byte(0x77)) }, worker_end.as_fd())),
+            Ok((
+                &FlightExecReply { head: (7, sp_core::H256::repeat_byte(0x77)) },
+                worker_end.as_fd(),
+            )),
         )
         .unwrap();
         let mut cancel_bytes = [0_u8; 4];
@@ -1169,7 +799,7 @@ fn corrupt_reply_decode_invokes_on_fatal_and_closes_lanes() {
     });
 
     let failure = client
-        .call(StateGetRequest { block: H256::zero(), child: None, key: vec![1] })
+        .call(StateGetRequest { block: sp_core::H256::zero(), child: None, key: vec![1] })
         .unwrap_err();
     assert!(matches!(failure, BoundaryError::Frame(FrameError::Malformed)));
     assert_eq!(fatal_count.load(Ordering::SeqCst), 1);

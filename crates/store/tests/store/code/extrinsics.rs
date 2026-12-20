@@ -45,7 +45,7 @@ pub(crate) fn runtime(spec: u32, system_version: u8, call: MetaType) -> Vec<u8> 
         v15::OuterEnums { call_enum_ty: call, event_enum_ty: unit, error_enum_ty: unit },
         v15::CustomMetadata { map: BTreeMap::new() },
     );
-    crate::code::metadata_code(spec, system_version, metadata.into())
+    shukuzo_test_support::runtime::metadata_code(spec, system_version, metadata.into())
 }
 
 pub(crate) fn bare<T: Encode>(call: Call<T>) -> OpaqueExtrinsic {
@@ -400,7 +400,7 @@ fn typed_extrinsic_files_preserve_bodies() {
             &bodies[index].1,
         );
     }
-    crate::code::settle(&source).unwrap();
+    crate::support::settle(&source);
     assert_eq!(identity(&old), identity(&new));
     for (at, kind, blocks) in [
         (0, Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics)), 1..=4),
@@ -466,7 +466,7 @@ fn typed_body_read_rejects_invalid_extrinsic() {
             &bodies[index].1,
         );
     }
-    crate::code::settle(&store).unwrap();
+    crate::support::settle(&store);
     let bytes = crate::code::file(
         &store,
         &Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics)),
@@ -519,11 +519,7 @@ fn extrinsic_files_cross_execution_schema_ranges() {
         );
     }
     let kind = Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics));
-    {
-        let _closing = store.import_lock().upgradable_read();
-        store.close().map(|closed| assert_eq!(closed, Some(4093..=4095)))
-    }
-    .unwrap();
+    assert_eq!(crate::support::close(&store).unwrap(), Some(4093..=4095));
     let bytes = crate::code::file(&store, &kind, 4092).unwrap();
     check(&store, bytes.clone(), true, &headers[1..], &bodies[1..]);
     let changes = store.changes(&kind, 4092).unwrap();

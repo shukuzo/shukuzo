@@ -23,8 +23,7 @@ use shukuzo_workers::shared_page::SharedPageReader;
 #[cfg(target_os = "linux")]
 use shukuzo_workers::shared_page::Snapshot;
 use sp_api::{
-    ApiError, ApiExt, ApiRef, CallApiAt, CallApiAtParams, ConstructRuntimeApi, Core,
-    ProvideRuntimeApi,
+    ApiError, ApiRef, CallApiAt, CallApiAtParams, ConstructRuntimeApi, ProvideRuntimeApi,
 };
 use sp_blockchain::{BlockStatus, CachedHeaderMetadata, HeaderMetadata, Info};
 use sp_consensus::BlockOrigin;
@@ -81,37 +80,8 @@ pub enum HeadRole {
     NewBest,
 }
 
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WakeSource {
-    SharedPage,
-    Watcher,
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct DomainFlags(u8);
-
 /// Capacity of the best-head broadcast channel driving Ethereum `newHeads` and `logs` subscriptions.
 const BEST_HEAD_ANNOUNCEMENTS: usize = 64;
-
-#[cfg(target_os = "linux")]
-impl DomainFlags {
-    const FORMS: u8 = 1 << 0;
-    const POOL_UPDATE: u8 = 1 << 1;
-    const CHAIN: u8 = 1 << 2;
-    const POOL_READY: u8 = 1 << 3;
-    const POOL_STATUSES: u8 = 1 << 4;
-    const SYNC: u8 = 1 << 5;
-
-    const fn contains(self, flag: u8) -> bool {
-        (self.0 & flag) == flag
-    }
-
-    fn set(&mut self, flag: u8) {
-        self.0 |= flag;
-    }
-}
 
 #[cfg(target_os = "linux")]
 pub(crate) struct ChainTracker {
@@ -172,22 +142,32 @@ pub struct WakeupThread {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatcherPoll {
+    OnChange,
+    Force,
+}
+
+#[cfg(target_os = "linux")]
 impl WakeupThread {
     /// Signals the wakeup thread to exit and joins it, returning its completion status.
     pub fn stop(mut self) -> Result<(), BoundaryError> {
-        self.shutdown = None;
-        match self.handle.take() {
+        match self.shutdown_and_take() {
             Some(handle) => handle.join().expect("remote wakeup thread panicked unexpectedly"),
             None => Ok(()),
         }
+    }
+
+    fn shutdown_and_take(&mut self) -> Option<std::thread::JoinHandle<Result<(), BoundaryError>>> {
+        self.shutdown = None;
+        self.handle.take()
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for WakeupThread {
     fn drop(&mut self) {
-        self.shutdown = None;
-        if let Some(handle) = self.handle.take() {
+        if let Some(handle) = self.shutdown_and_take() {
             let (Ok(_) | Err(_)) = handle.join();
         }
     }
@@ -259,48 +239,16 @@ impl RemoteClient {
     /// `trigger` returns before polling the iterator; when listeners exist, it polls once and
     /// returns without emitting an empty notification.
     pub fn has_storage_subscribers(&self) -> bool {
-        has_storage_subscribers_in(&self.storage_notifications.read())
-    }
-
-    /// Fetches all paged `BlockChanges` for live imported blocks (new-best and side forks,
-    /// matching stock) when storage subscribers exist, triggers storage notifications first, and
-    /// then broadcasts the imported block notification.
-    pub fn notify_block_import(
-        &self,
-        header: Header,
-        origin: BlockOrigin,
-        head_role: HeadRole,
-        tree_route: Option<Arc<sp_blockchain::TreeRoute<Block>>>,
-        sync: ImportSync,
-    ) -> Result<(), BoundaryError> {
-        let hash = header.hash();
-        if sync == ImportSync::Live && self.has_storage_subscribers() {
-            self.trigger_block_changes(&hash)?;
-        }
-
-        let number = header.number;
-        let notification = BlockImportNotification::new(
-            hash,
-            origin,
-            header,
-            head_role == HeadRole::NewBest,
-            tree_route,
-            self.unpin_tx.clone(),
+        let mut active = false;
+        self.storage_notifications.read().trigger(
+            &H256::zero(),
+            core::iter::from_fn(|| {
+                active = true;
+                None::<(Vec<u8>, Option<Vec<u8>>)>
+            }),
+            core::iter::empty::<(Vec<u8>, core::iter::Empty<(Vec<u8>, Option<Vec<u8>>)>)>(),
         );
-        broadcast_notification(&self.every_import_sinks, &notification);
-        if sync == ImportSync::Live {
-            broadcast_notification(&self.import_sinks, &notification);
-        }
-        if head_role == HeadRole::NewBest {
-            // reason: no active best-head subscriber is normal when no Ethereum subscription is open.
-            self.best_head_tx.lock().send((number, hash)).map(|_| ()).unwrap_or(());
-        }
-        Ok(())
-    }
-
-    /// Broadcasts a finality notification to active finality subscribers.
-    pub fn notify_finality(&self, notification: &FinalityNotification<Block>) {
-        broadcast_notification(&self.finality_sinks, notification);
+        active
     }
 
     /// Spawns a dedicated OS thread that owns `SharedPageReader::wakeup_fd()` and `RemotePool::wait_for_watcher()`.
@@ -339,6 +287,42 @@ impl RemoteClient {
         Ok(WakeupThread { shutdown: Some(shutdown_sender), handle: Some(handle) })
     }
 
+    /// Fetches all paged `BlockChanges` for live imported blocks (new-best and side forks,
+    /// matching stock) when storage subscribers exist, triggers storage notifications first, and
+    /// then broadcasts the imported block notification.
+    pub(crate) fn notify_block_import(
+        &self,
+        header: Header,
+        origin: BlockOrigin,
+        head_role: HeadRole,
+        tree_route: Option<Arc<sp_blockchain::TreeRoute<Block>>>,
+        sync: ImportSync,
+    ) -> Result<(), BoundaryError> {
+        let hash = header.hash();
+        if sync == ImportSync::Live && self.has_storage_subscribers() {
+            self.trigger_block_changes(&hash)?;
+        }
+
+        let number = header.number;
+        let notification = BlockImportNotification::new(
+            hash,
+            origin,
+            header,
+            head_role == HeadRole::NewBest,
+            tree_route,
+            self.unpin_tx.clone(),
+        );
+        broadcast_notification(&self.every_import_sinks, &notification);
+        if sync == ImportSync::Live {
+            broadcast_notification(&self.import_sinks, &notification);
+        }
+        if head_role == HeadRole::NewBest {
+            // reason: no active best-head subscriber is normal when no Ethereum subscription is open.
+            self.best_head_tx.lock().send((number, hash)).map(|_| ()).unwrap_or(());
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn dispatch_snapshot(
         &self,
@@ -346,37 +330,46 @@ impl RemoteClient {
         snapshot: &Snapshot,
         pool: &RemotePool,
         system: &RemoteSystem,
-        source: WakeSource,
+        watchers: WatcherPoll,
     ) -> Result<(), BoundaryError> {
-        let pending = pending_domains(tracker, snapshot, source);
+        let chain_changed = snapshot.chain_seq != tracker.chain_seq;
+        let maintained =
+            snapshot.pool_maintained().map(|(number, hash)| (number, H256::from(hash)));
 
-        if pending.contains(DomainFlags::SYNC) {
+        if snapshot.sync_seq != tracker.sync_seq {
             system.notify_sync_update(snapshot);
             tracker.sync_seq = snapshot.sync_seq;
         }
-        if pending.contains(DomainFlags::FORMS) {
+        if snapshot.forms_seq != tracker.forms_seq {
             self.executor.notify_forms_ready(snapshot.forms_seq);
             tracker.forms_seq = snapshot.forms_seq;
         }
-        if pending.contains(DomainFlags::POOL_UPDATE) {
+        if chain_changed
+            || snapshot.ready_revision != tracker.ready_revision
+            || maintained != tracker.pool_maintained
+        {
             pool.notify_pool_update();
             tracker.ready_revision = snapshot.ready_revision;
-            tracker.pool_maintained =
-                snapshot.pool_maintained().map(|(number, hash)| (number, H256::from(hash)));
+            tracker.pool_maintained = maintained;
         }
-        if pending.contains(DomainFlags::CHAIN) {
+        if chain_changed {
             self.dispatch_chain_events(tracker, snapshot)?;
         }
-        if pending.contains(DomainFlags::POOL_READY) {
-            let _ = pool.poll_ready()?;
+        if snapshot.pool_seq != tracker.pool_seq {
+            pool.poll_ready()?;
             tracker.pool_seq = snapshot.pool_seq;
         }
-        if pending.contains(DomainFlags::POOL_STATUSES) {
+        if watchers == WatcherPoll::Force || snapshot.status_seq != tracker.status_seq {
             pool.poll_statuses()?;
             tracker.status_seq = snapshot.status_seq;
         }
 
         Ok(())
+    }
+
+    /// Broadcasts a finality notification to active finality subscribers.
+    fn notify_finality(&self, notification: &FinalityNotification<Block>) {
+        broadcast_notification(&self.finality_sinks, notification);
     }
 
     #[cfg(target_os = "linux")]
@@ -458,14 +451,12 @@ impl RemoteClient {
         tracker: &mut ChainTracker,
         import: &BlockImportRecord,
     ) -> Result<ChainOutcome, BoundaryError> {
-        let header =
-            match self.backend.boundary().call(HeaderRequest { block: BlockId::Hash(import.hash) })
-            {
-                Ok(Some(header)) => header,
-                Ok(None) => return Ok(ChainOutcome::Lagged),
-                Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
-                Err(error) => return Err(error),
-            };
+        let header = match self.backend.boundary().call(HeaderRequest { block: import.hash }) {
+            Ok(Some(header)) => header,
+            Ok(None) => return Ok(ChainOutcome::Lagged),
+            Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
+            Err(error) => return Err(error),
+        };
         let RouteOutcome::Found(tree_route) =
             self.compute_import_tree_route(&tracker.best_hash, import)
         else {
@@ -510,13 +501,12 @@ impl RemoteClient {
         hash: &H256,
         stale_heads: Vec<H256>,
     ) -> Result<ChainOutcome, BoundaryError> {
-        let header =
-            match self.backend.boundary().call(HeaderRequest { block: BlockId::Hash(*hash) }) {
-                Ok(Some(header)) => header,
-                Ok(None) => return Ok(ChainOutcome::Lagged),
-                Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
-                Err(error) => return Err(error),
-            };
+        let header = match self.backend.boundary().call(HeaderRequest { block: *hash }) {
+            Ok(Some(header)) => header,
+            Ok(None) => return Ok(ChainOutcome::Lagged),
+            Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
+            Err(error) => return Err(error),
+        };
         let RouteOutcome::Found(finalized) = self.finalized_route(&tracker.finalized_hash, hash)
         else {
             return Ok(ChainOutcome::Lagged);
@@ -581,35 +571,6 @@ impl RemoteClient {
 }
 
 #[cfg(target_os = "linux")]
-fn pending_domains(tracker: &ChainTracker, snapshot: &Snapshot, source: WakeSource) -> DomainFlags {
-    let mut flags = DomainFlags::default();
-    let chain = snapshot.chain_seq != tracker.chain_seq;
-    let maintained = snapshot.pool_maintained().map(|(number, hash)| (number, H256::from(hash)));
-    if snapshot.sync_seq != tracker.sync_seq {
-        flags.set(DomainFlags::SYNC);
-    }
-    if snapshot.forms_seq != tracker.forms_seq {
-        flags.set(DomainFlags::FORMS);
-    }
-    if chain
-        || snapshot.ready_revision != tracker.ready_revision
-        || maintained != tracker.pool_maintained
-    {
-        flags.set(DomainFlags::POOL_UPDATE);
-    }
-    if chain {
-        flags.set(DomainFlags::CHAIN);
-    }
-    if snapshot.pool_seq != tracker.pool_seq {
-        flags.set(DomainFlags::POOL_READY);
-    }
-    if source == WakeSource::Watcher || snapshot.status_seq != tracker.status_seq {
-        flags.set(DomainFlags::POOL_STATUSES);
-    }
-    flags
-}
-
-#[cfg(target_os = "linux")]
 const fn is_block_gone(error: &BoundaryError) -> bool {
     matches!(
         error,
@@ -620,13 +581,6 @@ const fn is_block_gone(error: &BoundaryError) -> bool {
                 )
         )
     )
-}
-
-#[cfg(target_os = "linux")]
-enum WakeReason {
-    EventFd,
-    Watcher,
-    Shutdown,
 }
 
 #[cfg(target_os = "linux")]
@@ -671,82 +625,40 @@ async fn run_wakeup_inner(
     )
     .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
 
-    drain_wakeup_fd(&wakeup.client.shared_page)?;
-    wakeup.client.dispatch_snapshot(
-        &mut wakeup.tracker,
-        &wakeup.client.shared_page.snapshot(),
-        &wakeup.pool,
-        &wakeup.system,
-        WakeSource::SharedPage,
-    )?;
-
+    let mut drain_eventfd = true;
+    let mut watchers = WatcherPoll::OnChange;
     // Bound: exits when shutdown is signaled or a boundary error terminates the loop.
     loop {
-        match await_wakeup(&async_fd, &wakeup.pool, shutdown).await? {
-            WakeReason::Shutdown => return Ok(()),
-            WakeReason::EventFd => {
-                drain_wakeup_fd(&wakeup.client.shared_page)?;
-                wakeup.client.dispatch_snapshot(
-                    &mut wakeup.tracker,
-                    &wakeup.client.shared_page.snapshot(),
-                    &wakeup.pool,
-                    &wakeup.system,
-                    WakeSource::SharedPage,
-                )?;
+        if drain_eventfd {
+            wakeup.client.shared_page.drain_wakeup().map_err(errno_to_boundary)?;
+        }
+        wakeup.client.dispatch_snapshot(
+            &mut wakeup.tracker,
+            &wakeup.client.shared_page.snapshot(),
+            &wakeup.pool,
+            &wakeup.system,
+            watchers,
+        )?;
+        tokio::select! {
+            biased;
+            Ok(()) | Err(_) = &mut *shutdown => return Ok(()),
+            ready = async_fd.readable() => {
+                let mut guard = ready.map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
+                guard.clear_ready();
+                drain_eventfd = true;
+                watchers = WatcherPoll::OnChange;
             }
-            WakeReason::Watcher => {
-                wakeup.client.dispatch_snapshot(
-                    &mut wakeup.tracker,
-                    &wakeup.client.shared_page.snapshot(),
-                    &wakeup.pool,
-                    &wakeup.system,
-                    WakeSource::Watcher,
-                )?;
+            () = wakeup.pool.wait_for_watcher() => {
+                drain_eventfd = false;
+                watchers = WatcherPoll::Force;
             }
         }
-    }
-}
-
-#[cfg(target_os = "linux")]
-async fn await_wakeup(
-    async_fd: &tokio::io::unix::AsyncFd<std::os::fd::BorrowedFd<'_>>,
-    pool: &RemotePool,
-    shutdown: &mut tokio::sync::oneshot::Receiver<()>,
-) -> Result<WakeReason, BoundaryError> {
-    tokio::select! {
-        biased;
-        Ok(()) | Err(_) = &mut *shutdown => Ok(WakeReason::Shutdown),
-        ready = async_fd.readable() => {
-            let mut guard = ready.map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
-            guard.clear_ready();
-            Ok(WakeReason::EventFd)
-        }
-        () = pool.wait_for_watcher() => Ok(WakeReason::Watcher),
     }
 }
 
 #[cfg(target_os = "linux")]
 fn errno_to_boundary(errno: rustix::io::Errno) -> BoundaryError {
     BoundaryError::Frame(FrameError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error())))
-}
-
-#[cfg(target_os = "linux")]
-fn drain_wakeup_fd(shared_page: &SharedPageReader) -> Result<(), BoundaryError> {
-    shared_page.drain_wakeup().map_err(errno_to_boundary)
-}
-
-/// Probes `StorageNotifications::trigger` without emitting events to detect active listeners.
-pub(crate) fn has_storage_subscribers_in(notifications: &StorageNotifications<Block>) -> bool {
-    let mut active = false;
-    notifications.trigger(
-        &H256::zero(),
-        core::iter::from_fn(|| {
-            active = true;
-            None::<(Vec<u8>, Option<Vec<u8>>)>
-        }),
-        core::iter::empty::<(Vec<u8>, core::iter::Empty<(Vec<u8>, Option<Vec<u8>>)>)>(),
-    );
-    active
 }
 
 fn broadcast_notification<T: Clone>(sinks: &Mutex<Vec<TracingUnboundedSender<T>>>, event: &T) {
@@ -1113,6 +1025,3 @@ impl BlockchainEvents<Block> for RemoteClient {
         Ok(self.storage_notifications.read().listen(filter_keys, child_filter_keys))
     }
 }
-
-/// Compile-time check confirming `RemoteClient::Api` exposes `Core` and `ApiExt`.
-pub const fn assert_runtime_api_bounds<A: Core<Block> + ApiExt<Block>>() {}

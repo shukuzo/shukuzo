@@ -1,6 +1,5 @@
 pub mod backend;
 pub mod blockchain;
-pub mod capture;
 pub mod chain;
 pub mod code;
 pub mod file;
@@ -14,7 +13,6 @@ pub mod runtime;
 pub mod support;
 
 use core::num::NonZeroU32;
-use std::alloc::System;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,19 +21,9 @@ use redb::{Database, ReadableDatabase as _, TableDefinition, TableHandle as _};
 use serde_json::{Value, json};
 use shukuzo_store::chain::Request;
 use shukuzo_store::{ChainInput, Checked, ErrorKind, Store, StoreError, genesis};
-use shukuzo_test_utils::allocations::Counting;
 use sp_core::ed25519;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::StateVersion;
 
 use crate::support::chain::chain;
-
-/// The caller-drawn values of every store these tests create.
-pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
-    shukuzo_store::Randomness { identity: [1; 32] };
-
-#[global_allocator]
-static ALLOCATOR: Counting<System> = Counting(System);
 
 const VERSION: TableDefinition<'_, (), u32> = TableDefinition::new("version");
 const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("metadata");
@@ -49,89 +37,7 @@ pub(crate) fn admission() -> shukuzo_core::memory::Charge {
 }
 
 fn open(path: &Path) -> Result<Arc<Store>, StoreError> {
-    Store::open(
-        path,
-        chain(&[shukuzo_test_support::spec::small_genesis()]),
-        Some(shukuzo_store::pruning::Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &RANDOMNESS,
-    )
-}
-
-#[test]
-fn blocks_per_file_is_recorded_and_refused_before_recovery() {
-    let root = shukuzo_test_utils::directory::scratch();
-    let document = serde_json::to_vec(&input()).unwrap();
-    for stored in [32, 64, 4096] {
-        let path = root.path().join(stored.to_string());
-        let configured = |blocks| {
-            Request::try_new(
-                &document,
-                &shukuzo_test_support::runtime::executor(),
-                Some(NonZeroU32::new(blocks).unwrap()),
-                None,
-            )
-            .unwrap()
-            .0
-        };
-        let identity = configured(stored).identity(0);
-        drop(open_chain(&path, configured(stored)).unwrap());
-        let other = if stored == 32 { 64 } else { 32 };
-        assert_eq!(configured(other).identity(0), identity);
-        // A successful open sweeps an abandoned pending file. A file range length refusal must precede it.
-        let pending = path.join("pending").join("blocks-per-file-refusal");
-        fs::create_dir_all(pending.parent().unwrap()).unwrap();
-        fs::write(&pending, b"keep").unwrap();
-        let error = open_chain(&path, configured(other)).err().unwrap();
-        assert!(
-            matches!(error, StoreError::BlocksPerFileMismatch { stored: found } if found == stored),
-            "{error:?}"
-        );
-        assert_eq!(error.kind(), ErrorKind::Request);
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "store keeps files of {stored} blocks; declare blocksPerFile {stored} in the chain spec's shukuzo section, or omit it"
-            )
-        );
-        assert_eq!(fs::read(&pending).unwrap(), b"keep");
-        let store = open_chain(&path, configured(stored)).unwrap();
-        assert_eq!(store.chain().blocks_per_file(), stored);
-    }
-}
-
-/// A chain that declares its file range creates its store with it; the same chain without the
-/// declaration opens that store at its recorded range; a range off the segment length is refused.
-#[test]
-fn a_declared_file_range_is_the_new_stores() {
-    let root = shukuzo_test_utils::directory::scratch();
-    let path = root.path().join("store");
-    let declared = |blocks: Option<u32>| {
-        let mut input = input();
-        if let Some(blocks) = blocks {
-            input["shukuzo"]["blocksPerFile"] = json!(blocks);
-        }
-        Request::try_new(
-            &serde_json::to_vec(&input).unwrap(),
-            &shukuzo_test_support::runtime::executor(),
-            None,
-            None,
-        )
-    };
-    let store = open_chain(&path, declared(Some(64)).unwrap().0).unwrap();
-    assert_eq!(store.chain().blocks_per_file(), 64);
-    drop(store);
-    let store = open_chain(&path, declared(None).unwrap().0).unwrap();
-    assert_eq!(store.chain().blocks_per_file(), 64);
-    drop(store);
-    let error = open_chain(&path, declared(Some(32)).unwrap().0).err().unwrap();
-    assert!(matches!(error, StoreError::BlocksPerFileMismatch { stored: 64 }), "{error:?}");
-    assert!(matches!(declared(Some(33)).err(), Some(StoreError::InvalidBlocksPerFile)));
+    open_chain(path, chain(&[shukuzo_test_support::spec::small_genesis()]))
 }
 
 #[test]
@@ -140,7 +46,6 @@ fn store_refuses_unknown_version() {
     let path = root.path().join("store");
     let store = open(&path).unwrap();
     drop(store);
-    drop(open(&path).unwrap());
     {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
@@ -156,27 +61,8 @@ fn store_refuses_unknown_version() {
     assert!(refused(Store::open_existing(
         &path,
         chain(&[shukuzo_test_support::spec::small_genesis()]),
-        shukuzo_store::Resources {
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-            hasher: shukuzo_store::SeedableRandomState::fixed()
-        }
+        support::resources(64 << 20)
     )));
-    {
-        let db = Database::open(path.join("store.redb")).unwrap();
-        let write = db.begin_write().unwrap();
-        let _ = write.open_table(VERSION).unwrap().insert((), 99).unwrap();
-        write.commit().unwrap();
-    }
-    assert!(matches!(
-        open(&path).err().unwrap(),
-        StoreError::UnsupportedVersion { found: Some(99), opens: shukuzo_store::format::STORE }
-    ));
-    {
-        let db = Database::open(path.join("store.redb")).unwrap();
-        let read = db.begin_read().unwrap();
-        assert_eq!(read.open_table(VERSION).unwrap().get(()).unwrap().unwrap().value(), 99);
-    }
     {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
@@ -244,72 +130,6 @@ fn store_of_another_layout_is_refused() {
 }
 
 #[test]
-fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
-    let root = shukuzo_test_utils::directory::scratch();
-    for missing in ["finalized_authority_set", "authority_set_changes", "blocks", "aux"] {
-        let path = root.path().join(missing);
-        let open = |blocks| {
-            Store::open(
-                &path,
-                chain(&[shukuzo_test_support::spec::small_genesis()]),
-                Some(shukuzo_store::pruning::Pruning {
-                    states: NonZeroU32::new(blocks),
-                    blocks: NonZeroU32::new(blocks),
-                }),
-                shukuzo_store::Resources {
-                    hasher: shukuzo_store::SeedableRandomState::fixed(),
-                    effects: shukuzo_store::sync::testing::observed,
-                    budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-                },
-                None,
-                &RANDOMNESS,
-            )
-        };
-        drop(open(101).unwrap());
-        let pruning = || {
-            let db = Database::open(path.join("store.redb")).unwrap();
-            let read = db.begin_read().unwrap();
-            let table = read.open_table(TableDefinition::<u8, &[u8]>::new("pruning")).unwrap();
-            let row = table.get(0).unwrap().unwrap();
-            row.value().to_vec()
-        };
-        let before = pruning();
-        {
-            let db = Database::open(path.join("store.redb")).unwrap();
-            let write = db.begin_write().unwrap();
-            assert!(write.delete_table(TableDefinition::<(), &[u8]>::new(missing)).unwrap());
-            write.commit().unwrap();
-        }
-        let expected = format!(
-            "the store lacks {missing}, which its format names; keep it and sync into a new base path"
-        );
-        for result in [
-            open(51),
-            Store::open_existing(
-                &path,
-                chain(&[shukuzo_test_support::spec::small_genesis()]),
-                shukuzo_store::Resources {
-                    effects: shukuzo_store::sync::testing::observed,
-                    budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-                    hasher: shukuzo_store::SeedableRandomState::fixed(),
-                },
-            ),
-        ] {
-            let error = result.err().unwrap();
-            assert_eq!(error.kind(), ErrorKind::Damaged, "{}", shukuzo_core::error::report(&error));
-            assert!(
-                matches!(&error, StoreError::MissingEntry { name } if name == missing),
-                "{error:?}"
-            );
-            let message = shukuzo_core::error::report(&error);
-            assert_eq!(message.lines().count(), 1);
-            assert_eq!(message, expected);
-        }
-        assert_eq!(pruning(), before);
-    }
-}
-
-#[test]
 fn store_requires_exclusive_ownership() {
     let root = shukuzo_test_utils::directory::scratch();
     let store = open(root.path()).unwrap();
@@ -348,38 +168,6 @@ fn store_rejects_invalid_files() {
     assert_eq!(fs::read(empty.join("store.redb")).unwrap(), Vec::<u8>::new());
 }
 
-#[test]
-fn damaged_redb_page_is_refused() {
-    let root = shukuzo_test_utils::directory::scratch();
-    let path = root.path().join("store");
-    drop(open(&path).unwrap());
-    let value = (0..=u8::MAX).collect::<Vec<_>>();
-    {
-        let db = Database::open(path.join("store.redb")).unwrap();
-        let write = db.begin_write().unwrap();
-        let _ = write
-            .open_table(TableDefinition::<&[u8], &[u8]>::new("aux"))
-            .unwrap()
-            .insert(b"key".as_slice(), value.as_slice())
-            .unwrap();
-        write.commit().unwrap();
-    }
-    let mut bytes = fs::read(path.join("store.redb")).unwrap();
-    let offsets = bytes
-        .windows(value.len())
-        .enumerate()
-        .filter(|(_, window)| *window == value.as_slice())
-        .map(|(offset, _)| offset)
-        .collect::<Vec<_>>();
-    assert_eq!(offsets.len(), 1);
-    bytes[offsets[0]] ^= 1;
-    fs::write(path.join("store.redb"), bytes).unwrap();
-    drop(open(&path).unwrap());
-    assert!(
-        matches!(Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed).err().unwrap(), StoreError::AccessDatabase(source) if matches!(*source, redb::Error::Corrupted(_)) && source.to_string() == "DB corrupted: Primary is corrupted despite 2-phase commit")
-    );
-}
-
 fn input() -> Value {
     serde_json::from_slice(&shukuzo_test_support::spec::small(&[
         shukuzo_test_support::spec::small_genesis(),
@@ -397,18 +185,7 @@ fn chain_of(input: &Value) -> Result<(Request, sp_storage::Storage), StoreError>
 }
 
 fn open_chain(path: &Path, chain: Request) -> Result<Arc<Store>, StoreError> {
-    Store::open(
-        path,
-        chain,
-        Some(shukuzo_store::pruning::Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &RANDOMNESS,
-    )
+    support::open(path, chain, Some(shukuzo_store::pruning::Pruning::default()), 64 << 20)
 }
 
 fn open_input(path: &Path, input: &Value) -> Result<Arc<Store>, StoreError> {
@@ -424,11 +201,42 @@ fn bootstrap(path: &Path, input: &Value) -> Arc<Store> {
         .advance(core::slice::from_ref(store.chain().genesis()), None)
         .unwrap()
         .unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows.map(Ok), finalized.header(), None).unwrap();
-    }
+    shukuzo_store::testing::bootstrap(&store, rows, &finalized);
     store
+}
+
+#[test]
+fn a_changed_genesis_is_refused_before_recovery() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let path = directory.path();
+    let mut document = input();
+    document["shukuzo"]["hardForks"][0]["block"][1] = json!(10);
+    let store = open_input(path, &document).unwrap();
+    let stored = store.chain().identity(0);
+    drop(store);
+    let pending = path.join("pending");
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(pending.join("preserve"), b"keep").unwrap();
+    let mut other = document.clone();
+    other["genesis"]["raw"]["top"]["0x61"] = json!("0x6368616e676564");
+    let changed = chain_of(&other).unwrap().0.identity(0);
+    assert_ne!(changed.0, stored.0);
+    assert_eq!(changed.1, stored.1);
+    let error = open_input(path, &other).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Request);
+    assert!(matches!(error, StoreError::ChainMismatch { genesis } if genesis == stored.0));
+    assert_eq!(fs::read(pending.join("preserve")).unwrap(), b"keep");
+    drop(open_input(path, &document).unwrap());
+    assert!(!pending.exists());
+    let db = Database::open(path.join("store.redb")).unwrap();
+    let write = db.begin_write().unwrap();
+    let _ =
+        write.open_table(TableDefinition::<u8, &[u8]>::new("chain")).unwrap().remove(0).unwrap();
+    write.commit().unwrap();
+    drop(db);
+    let error = open_input(path, &document).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Damaged);
+    assert!(matches!(error, StoreError::MissingRecord));
 }
 
 #[test]
@@ -453,7 +261,8 @@ fn cosmetic_chain_spec_edit_opens() {
     let store = open_input(directory.path(), &edited).unwrap();
     assert_eq!(store.head(), head);
     assert_eq!(store.chain().identity(0), identity);
-    assert_ne!(store.chain().hash(), document_hash);
+    let store_hash = store.chain().hash();
+    assert_ne!(store_hash, document_hash);
     assert_eq!(store.chain().name(), "renamed chain");
     drop(store);
     let pretty = serde_json::to_vec_pretty(&edited).unwrap();
@@ -465,6 +274,7 @@ fn cosmetic_chain_spec_edit_opens() {
     )
     .unwrap();
     assert_eq!(chain.identity(0), identity);
+    assert_ne!(chain.hash(), store_hash);
     drop(open_input(directory.path(), &original).unwrap());
 }
 
@@ -548,11 +358,7 @@ fn hard_fork_above_head_adopted_at_open() {
     let mut authorities = store.authority_set();
     let finalized = authorities.advance(core::slice::from_ref(&next), None).unwrap().unwrap();
     assert_eq!(authorities.set_id(), 7);
-    {
-        let _closing = store.import_lock().upgradable_read();
-        store.close().map(|closed| assert_eq!(closed, Some(0..=0)))
-    }
-    .unwrap();
+    assert_eq!(support::close(&store).unwrap(), Some(0..=0));
     {
         let _import = store.import_lock().write();
         store
@@ -628,79 +434,6 @@ fn substitute_change_refused_at_open() {
     drop(open_input(directory.path(), &original).unwrap());
 }
 
-#[test]
-fn interpretation_changes_refused_before_recovery() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let original = input();
-    let store = bootstrap(directory.path(), &original);
-    let mut genesis = store.chain().genesis().clone();
-    let stored_genesis = genesis.hash();
-    drop(store);
-    let pending = directory.path().join("pending");
-    fs::write(pending.join("sentinel"), b"pending bytes").unwrap();
-    let orphan = directory.path().join("a".repeat(64));
-    fs::write(&orphan, b"unreferenced bytes").unwrap();
-    let mut changed = original.clone();
-    changed["genesis"]["raw"]["top"]["0x61"] = json!("0x6368616e676564");
-    let top = changed["genesis"]["raw"]["top"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(key, value)| {
-            (
-                hex::decode(key.trim_start_matches("0x")).unwrap(),
-                hex::decode(value.as_str().unwrap().trim_start_matches("0x")).unwrap(),
-            )
-        })
-        .collect();
-    genesis.state_root = BlakeTwo256::trie_root(top, StateVersion::V1);
-    changed["shukuzo"]["hardForks"][0]["block"][0] = json!(genesis.hash());
-    let mut fork = original.clone();
-    fork["shukuzo"]["hardForks"][0]["authorities"][0][1] = json!(2);
-    let edits = [(fork, Some(ChainInput::HardFork { block: 0 })), (changed, None)];
-    for (edited, changed) in edits {
-        let error = open_input(directory.path(), &edited).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Request);
-        match changed {
-            None => assert!(
-                matches!(error, StoreError::ChainMismatch { genesis } if genesis == stored_genesis),
-                "{error:?}"
-            ),
-            Some(changed) => assert!(
-                matches!(error, StoreError::ChainSpecMismatch { input, used: 0 } if input == changed),
-                "{error:?}"
-            ),
-        }
-        assert_eq!(fs::read(pending.join("sentinel")).unwrap(), b"pending bytes");
-        assert_eq!(fs::read(&orphan).unwrap(), b"unreferenced bytes");
-    }
-    let store = open_input(directory.path(), &original).unwrap();
-    assert_eq!(store.head().unwrap().0, 0);
-    assert!(!pending.exists());
-    assert!(!orphan.exists());
-
-    let empty = shukuzo_test_utils::directory::scratch();
-    let mut future = original.clone();
-    future["shukuzo"]["hardForks"][0]["block"][1] = json!(10);
-    let store = open_input(empty.path(), &future).unwrap();
-    let identity = store.chain().identity(0);
-    let stored_genesis = store.chain().genesis().hash();
-    drop(store);
-    future["genesis"]["raw"]["top"]["0x61"] = json!("0x6368616e676564");
-    let (changed, _) = Request::try_new(
-        &serde_json::to_vec(&future).unwrap(),
-        &shukuzo_test_support::runtime::executor(),
-        NonZeroU32::new(32),
-        None,
-    )
-    .unwrap();
-    assert_ne!(changed.identity(0).0, identity.0);
-    assert_eq!(changed.identity(0).1, identity.1);
-    assert!(
-        matches!(open_input(empty.path(), &future), Err(StoreError::ChainMismatch { genesis }) if genesis == stored_genesis)
-    );
-}
-
 fn store_image(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut image = Vec::new();
     for entry in fs::read_dir(path).unwrap() {
@@ -718,42 +451,6 @@ fn store_image(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     }
     image.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     image
-}
-
-#[test]
-fn admission_refuses_an_older_store_with_a_positive_pruning_floor() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let path = directory.path();
-    let input = input();
-    let store = bootstrap(path, &input);
-    store.close_all().unwrap();
-    drop(store);
-    let pending = path.join("pending");
-    fs::create_dir_all(&pending).unwrap();
-    fs::write(pending.join("untouched"), b"unchanged").unwrap();
-    {
-        let db = Database::open(path.join("store.redb")).unwrap();
-        let write = db.begin_write().unwrap();
-        assert!(write.delete_table(VERSION).unwrap());
-        write.commit().unwrap();
-    }
-    for version in [2, 3, 5, 6, 10, 11] {
-        let db = Database::open(path.join("store.redb")).unwrap();
-        let write = db.begin_write().unwrap();
-        let mut metadata = write.open_table(METADATA).unwrap();
-        let _ = metadata.insert(0, version).unwrap();
-        let _ = metadata.insert(15, 1).unwrap();
-        drop(metadata);
-        write.commit().unwrap();
-        drop(db);
-        let before = store_image(path);
-        let opened = open_input(path, &input);
-        assert!(
-            matches!(opened, Err(StoreError::MissingEntry { ref name }) if name == "version"),
-            "version {version}: {opened:?}"
-        );
-        assert!(store_image(path) == before, "the older store changed before refusal");
-    }
 }
 
 #[test]

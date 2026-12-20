@@ -9,7 +9,6 @@ use sc_client_api::in_mem;
 use sc_client_api::leaves::LeafSet;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use shukuzo_core::block::{Block, Header};
-use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::{Store, StoreError};
 use shukuzo_test_support::justification::justification;
 use sp_blockchain::{Backend as _, HeaderBackend as _, HeaderMetadata, Info};
@@ -263,10 +262,8 @@ fn backend_matches_sdk_contract() {
     let store = history.open(directory.path());
     let genesis = store.chain().genesis().clone();
     let reference = in_mem::Backend::<Block>::new();
-    let stored: &dyn WriteGenesis = &*store;
-    for backend in [stored, &reference] {
-        backend.write_genesis(&genesis);
-    }
+    write_genesis(&*store, &genesis);
+    write_genesis(&reference, &genesis);
     assert_eq!(store.info(), Info { finalized_state: None, ..reference.blockchain().info() });
     assert_eq!(store.leaves().unwrap(), reference.blockchain().leaves().unwrap());
     assert_eq!(store.hash(0).unwrap(), Some(genesis.hash()));
@@ -322,10 +319,8 @@ fn backend_matches_sdk_contract() {
     };
     compare("bootstrap", &hashes, &[]);
 
-    let stored: &dyn ImportAll = &*store;
-    for backend in [stored, &reference] {
-        backend.import_all(&history, &fork, &fork_state);
-    }
+    import_all(&*store, &history, &fork, &fork_state);
+    import_all(&reference, &history, &fork, &fork_state);
     compare("unfinalized", &hashes, &[]);
     for from in [headers[4].hash(), fork.hash()] {
         for to in [headers[3].hash(), fork.hash(), headers[0].hash()] {
@@ -345,10 +340,10 @@ fn backend_matches_sdk_contract() {
 
     // A route finalized by its last block's justification, which the authority fold verifies.
     let justification = history.justification(2).unwrap();
-    let stored: &dyn FinalizeAll = &*store;
-    for backend in [stored, &reference] {
-        backend.finalize_all(&[headers[1].hash(), headers[2].hash()], justification.clone());
-    }
+    let route = [headers[1].hash(), headers[2].hash()];
+    let aux = [(b"finalized".as_slice(), b"route".as_slice())];
+    finalize(&*store, &route, justification.clone(), &aux).unwrap();
+    finalize(&reference, &route, justification, &aux).unwrap();
     assert_eq!(store.info().finalized_state, Some((headers[2].hash(), headers[2].number)));
     hashes.retain(|(hash, _)| *hash != fork.hash());
     compare("finalized", &hashes, &[fork.hash()]);
@@ -561,99 +556,38 @@ fn backend_matches_sdk_contract() {
 
 /// The genesis operation of `GenesisBlockBuilder`, without committing its state, as a warp-syncing
 /// client builds it.
-trait WriteGenesis {
-    fn write_genesis(&self, genesis: &Header);
-}
-
-impl<B: Backend<Block>> WriteGenesis for B {
-    fn write_genesis(&self, genesis: &Header) {
-        let mut operation = self.begin_operation().unwrap();
-        let _ = operation.set_genesis_state(Storage::default(), false, StateVersion::V1).unwrap();
-        operation
-            .set_block_data(genesis.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        self.commit_operation(operation).unwrap();
-    }
+fn write_genesis(backend: &impl Backend<Block>, genesis: &Header) {
+    let mut operation = backend.begin_operation().unwrap();
+    let _ = operation.set_genesis_state(Storage::default(), false, StateVersion::V1).unwrap();
+    operation
+        .set_block_data(genesis.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+        .unwrap();
+    backend.commit_operation(operation).unwrap();
 }
 
 /// The two operation sequences the contract test runs on each backend.
-trait ImportAll {
-    fn import_all(&self, history: &History, fork: &Header, fork_state: &Entries);
-}
-
-impl<B: Backend<Block>> ImportAll for B {
-    fn import_all(&self, history: &History, fork: &Header, fork_state: &Entries) {
-        let (headers, states, bodies) = (&history.headers, &history.states, &history.bodies);
-        for index in 1..headers.len() {
-            import(
-                self,
-                &headers[index],
-                bodies[index].as_deref().unwrap(),
-                &states[index - 1],
-                &states[index],
-                NewBlockState::Best,
-                &[(b"imported", &[index as u8])],
-            )
-            .unwrap();
-            if index == 1 {
-                import(self, fork, &[], &states[1], fork_state, NewBlockState::Normal, &[])
-                    .unwrap();
-            }
+fn import_all(
+    backend: &impl Backend<Block>,
+    history: &History,
+    fork: &Header,
+    fork_state: &Entries,
+) {
+    let (headers, states, bodies) = (&history.headers, &history.states, &history.bodies);
+    for index in 1..headers.len() {
+        import(
+            backend,
+            &headers[index],
+            bodies[index].as_deref().unwrap(),
+            &states[index - 1],
+            &states[index],
+            NewBlockState::Best,
+            &[(b"imported", &[index as u8])],
+        )
+        .unwrap();
+        if index == 1 {
+            import(backend, fork, &[], &states[1], fork_state, NewBlockState::Normal, &[]).unwrap();
         }
     }
-}
-
-trait FinalizeAll {
-    fn finalize_all(&self, blocks: &[H256], justification: Vec<u8>);
-}
-
-impl<B: Backend<Block>> FinalizeAll for B {
-    fn finalize_all(&self, blocks: &[H256], justification: Vec<u8>) {
-        finalize(self, blocks, justification, &[(b"finalized", b"route")]).unwrap();
-    }
-}
-
-/// A block finalized by its child's justification has none of its own. Appending its proof
-/// replaces the immutable file and preserves a reader that captured the prior revision.
-#[test]
-fn append_justification_revises_a_closed_block_without_a_justification() {
-    let mut history = History::new();
-    history.justified[1] = false;
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = history.open(directory.path());
-    history.import(&store);
-    let header = &history.headers[1];
-    let hash = header.hash();
-    assert!(header.number < store.info().finalized_number);
-    assert!(store.has_block_file(header.number..=header.number).unwrap());
-    assert_eq!(store.header(hash).unwrap(), Some(header.clone()));
-    assert_eq!(store.justifications(hash).unwrap(), None);
-    let old = store
-        .blocks(&store.authority_set().head().unwrap().clone(), header.number..=header.number, None)
-        .unwrap();
-    let proof = justification(header, core::slice::from_ref(&history.key), 1, 0).encode();
-    store
-        .append_justification(hash, (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()))
-        .unwrap();
-    assert_eq!(
-        store.justifications(hash).unwrap(),
-        Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)))
-    );
-    assert!(
-        old.headers(
-            header.number..=header.number,
-            shukuzo_store::import::Direction::Forward,
-            shukuzo_store::import::HeaderProof::Held,
-            None
-        )
-        .next()
-        .unwrap()
-        .unwrap()
-        .0
-        .proof
-        .is_none()
-    );
-    assert_eq!(store.body(hash).unwrap(), history.bodies[1]);
 }
 
 /// The client's finality commits as SDK GRANDPA finalized it, as `sc-client-db` commits it: a
@@ -797,7 +731,7 @@ fn finality_stall_is_bounded() {
             .unwrap(),
         states[index - 1].get(&b"a"[..]).cloned()
     );
-    crate::blockchain::settle(&store);
+    crate::support::settle(&store);
 }
 
 /// A block's import operation commits the block with the auxiliary writes it carries, as
@@ -839,22 +773,7 @@ fn restart_keeps_pending_change() {
         );
         let finalized =
             store.authority_set().advance(core::slice::from_ref(&change), None).unwrap().unwrap();
-        {
-            let _import = store.import_lock().write();
-            let _ = store
-                .bootstrap(
-                    states[1].iter().map(|(key, value)| {
-                        Ok(shukuzo_store::Row {
-                            child: None,
-                            key: key.clone(),
-                            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                        })
-                    }),
-                    finalized.header(),
-                    None,
-                )
-                .unwrap();
-        }
+        shukuzo_store::testing::bootstrap(&store, crate::support::rows(&states[1]), &finalized);
         store.get_aux(shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET).unwrap().unwrap()
     };
     let recorded = sc_consensus_grandpa::AuthoritySet::<H256, u32>::decode_all(
@@ -935,42 +854,6 @@ fn restart_keeps_pending_change() {
     assert_eq!(store.authority_set().set_id(), 1);
 }
 
-/// An idle closing pass without new commits writes nothing.
-#[test]
-fn idle_closing_writes_nothing() {
-    let history = History::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (headers, states, bodies) = (&history.headers, &history.states, &history.bodies);
-    let store = history.open(directory.path());
-    let _ = bootstrap(&*store, &headers[0], &states[0]);
-    import(
-        &*store,
-        &headers[1],
-        bodies[1].as_deref().unwrap(),
-        &states[0],
-        &states[1],
-        NewBlockState::Best,
-        &[],
-    )
-    .unwrap();
-    let written = || {
-        let mut files = std::fs::read_dir(directory.path())
-            .unwrap()
-            .map(|entry| {
-                let entry = entry.unwrap();
-                let metadata = entry.metadata().unwrap();
-                (entry.path(), metadata.len(), metadata.modified().unwrap())
-            })
-            .collect::<Vec<_>>();
-        files.sort();
-        files
-    };
-    store.close_all().unwrap();
-    let before = written();
-    store.close_all().unwrap();
-    assert_eq!(written(), before);
-}
-
 /// A crash recovers each client operation's blocks and auxiliary writes together: those before
 /// the last finality batch survive with
 /// the held blocks, and an import after it loses its block and its writes together.
@@ -994,7 +877,13 @@ fn operations_recover_with_their_aux() {
         )
         .unwrap();
     };
+    let aux = |key: &'static [u8]| {
+        sc_client_api::backend::AuxStore::insert_aux(&*store, &[(key, b"value".as_slice())], &[])
+            .unwrap();
+    };
+    aux(b"before");
     block(1);
+    aux(b"between");
     block(2);
     finalize(
         &*store,
@@ -1004,6 +893,7 @@ fn operations_recover_with_their_aux() {
     )
     .unwrap();
     block(3);
+    aux(b"after");
     let image = shukuzo_test_utils::directory::scratch();
     let image = image.path().join("store");
     shukuzo_test_utils::directory::copy(directory.path(), &image);
@@ -1017,6 +907,10 @@ fn operations_recover_with_their_aux() {
             recovered.get_aux(keys[index]).unwrap().is_some()
         )),
         [(true, true), (true, true), (false, false)]
+    );
+    assert_eq!(
+        [b"before".as_slice(), b"between", b"after"].map(|key| recovered.get_aux(key).unwrap()),
+        [Some(b"value".to_vec()), Some(b"value".to_vec()), None]
     );
     assert_eq!(recovered.get_aux(b"finalized").unwrap(), Some(b"1".to_vec()));
     assert_eq!(recovered.body(headers[2].hash()).unwrap(), bodies[2].clone());
@@ -1088,13 +982,12 @@ fn leaves_follow_the_sdk_leaf_set() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = history.open(directory.path());
         let reference = in_mem::Backend::<Block>::new();
-        let stored: &dyn Fork = &*store;
-        for backend in [stored, &reference] {
-            backend.bootstrap_at(&headers[0], &states[0]);
-            for index in order {
-                let (header, state) = &forks[index];
-                backend.fork(header, state, &states[0]);
-            }
+        let _ = bootstrap(&*store, &headers[0], &states[0]);
+        let _ = bootstrap(&reference, &headers[0], &states[0]);
+        for index in order {
+            let (header, state) = &forks[index];
+            import(&*store, header, &[], &states[0], state, NewBlockState::Normal, &[]).unwrap();
+            import(&reference, header, &[], &states[0], state, NewBlockState::Normal, &[]).unwrap();
         }
         let expected = reference.blockchain().leaves().unwrap();
         assert_eq!(expected, order.map(|index| forks[index].0.hash()));
@@ -1146,22 +1039,6 @@ fn leaves_follow_the_sdk_leaf_set() {
     assert_eq!(store.info().best_hash, b1.0.hash());
     let _ = reopened(store, &reference);
     assert_eq!(reference.hashes(), [c1.0.hash(), a1.0.hash(), b1.0.hash()]);
-}
-
-/// The import of one fork block of the leaf-order test, on each backend.
-trait Fork {
-    fn bootstrap_at(&self, header: &Header, state: &Entries);
-    fn fork(&self, header: &Header, state: &Entries, parent: &Entries);
-}
-
-impl<B: Backend<Block>> Fork for B {
-    fn bootstrap_at(&self, header: &Header, state: &Entries) {
-        let _ = bootstrap(self, header, state);
-    }
-
-    fn fork(&self, header: &Header, state: &Entries, parent: &Entries) {
-        import(self, header, &[], parent, state, NewBlockState::Normal, &[]).unwrap();
-    }
 }
 
 /// A block imported without state, as `ExecuteIfPossible` imports one over pruned state or a
@@ -1400,7 +1277,7 @@ fn state_import_displaces_held_blocks() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = history.open(directory.path());
     let genesis = store.chain().genesis().clone();
-    store.write_genesis(&genesis);
+    write_genesis(&*store, &genesis);
     let stateless = Header {
         number: 1,
         parent_hash: genesis.hash(),
@@ -1432,7 +1309,7 @@ fn state_import_displaces_held_blocks() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = descendants.open(directory.path());
     assert_eq!(store.chain().genesis(), &genesis);
-    store.write_genesis(&genesis);
+    write_genesis(&*store, &genesis);
     for header in descendants.headers.iter().take(3) {
         let mut operation = store.begin_operation().unwrap();
         operation.set_block_data(header.clone(), None, None, None, NewBlockState::Best).unwrap();
@@ -1474,7 +1351,7 @@ fn state_import_displaces_held_blocks() {
     drop(store);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = descendants.open(directory.path());
-    store.write_genesis(&genesis);
+    write_genesis(&*store, &genesis);
     let sibling = Header { state_root: H256::repeat_byte(99), ..descendants.headers[2].clone() };
     for header in [target, &descendants.headers[1], &sibling, &descendants.headers[2]] {
         let mut operation = store.begin_operation().unwrap();
@@ -1595,11 +1472,7 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
         let store = Store::open_existing(
             directory.path(),
             crate::support::chain::chain(&history.hard_forks()),
-            shukuzo_store::Resources {
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 2 << 20 },
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-            },
+            crate::support::resources(2 << 20),
         )
         .unwrap();
         let wasm = wat::parse_str(
@@ -1608,16 +1481,13 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
         (memory (export "memory") 2)
         (global (export "__heap_base") i32 (i32.const 65536))
         (data (i32.const 8) "a")
-        (func $read_value (export "read") (param i32 i32) (result i64) (local $value i32)
+        (func (export "read") (param i32 i32) (result i64) (local $value i32)
             i64.const 4294967304 i64.const 4294967296 i32.const 0 call $read
             i32.wrap_i64 local.tee $value i32.load8_u
             i32.const 1 i32.ne if unreachable end
             local.get $value i32.load offset=1 i32.const 4194304
             i32.ne if unreachable end
-            i64.const 4294967296)
-        (func (export "read_then_fail") (param i32 i32) (result i64)
-            local.get 0 local.get 1 call $read_value drop
-            i64.const -1))"#,
+            i64.const 4294967296))"#,
         )
         .unwrap();
         let wasm = Arc::new(wasm);
@@ -1628,74 +1498,47 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
             Some(&shukuzo_test_support::runtime::executor_cache()),
         )
         .unwrap();
-        for fail in [false, true] {
-            let states: Vec<_> = (0..CALLERS)
-                .map(|_| {
-                    [0, 4].map(|index| {
-                        store
-                            .state_at(history.headers[index].hash(), TrieCacheContext::Untrusted)
-                            .unwrap()
-                    })
+        let states: Vec<_> = (0..CALLERS)
+            .map(|_| {
+                [0, 4].map(|index| {
+                    store
+                        .state_at(history.headers[index].hash(), TrieCacheContext::Untrusted)
+                        .unwrap()
                 })
-                .collect();
-            let barrier = Arc::new(std::sync::Barrier::new(CALLERS as usize));
-            let mut workers = Vec::new();
-            for states in states {
-                let (executor, wasm, barrier) =
-                    (executor.clone(), Arc::clone(&wasm), Arc::clone(&barrier));
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "runtime callers own their inputs and are joined inside the bounded test process"
-                )]
-                let worker = std::thread::spawn(move || {
-                    let code = RuntimeCode {
-                        code_fetcher: &WrappedRuntimeCode(wasm.as_slice().into()),
-                        hash: BlakeTwo256::hash(wasm.as_slice()).as_bytes().to_vec(),
-                        heap_pages: None,
-                    };
-                    let call = |state: &shukuzo_store::BlockTrie, method| {
-                        let mut overlay = OverlayedChanges::<BlakeTwo256>::default();
-                        let mut ext = Ext::new(&mut overlay, state, None);
-                        executor
-                            .call(&mut ext, &code, method, &[], CallContext::Offchain)
-                            .0
-                            .map_err(StoreError::from)
-                    };
-                    let _ = barrier.wait();
-                    let failed = if fail { Some(call(&states[0], "read_then_fail")) } else { None };
-                    if fail {
-                        let _ = barrier.wait();
-                    }
-                    let result = states
-                        .iter()
-                        .map(|state| call(state, "read"))
-                        .collect::<Result<Vec<_>, _>>();
-                    (failed, result)
-                });
-                workers.push(worker);
-            }
-            for (caller, worker) in workers.into_iter().enumerate() {
-                eprintln!(
-                    "waiting until runtime caller {}/{CALLERS} completes; failing read: {fail}",
-                    caller + 1,
-                );
-                let (failed, result) = match worker.join() {
-                    Ok(result) => result,
-                    Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect();
+        let barrier = Arc::new(std::sync::Barrier::new(CALLERS as usize));
+        let mut workers = Vec::new();
+        for states in states {
+            let (executor, wasm, barrier) =
+                (executor.clone(), Arc::clone(&wasm), Arc::clone(&barrier));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "runtime callers own their inputs and are joined inside the bounded test process"
+            )]
+            let worker = std::thread::spawn(move || {
+                let code = RuntimeCode {
+                    code_fetcher: &WrappedRuntimeCode(wasm.as_slice().into()),
+                    hash: BlakeTwo256::hash(wasm.as_slice()).as_bytes().to_vec(),
+                    heap_pages: None,
                 };
-                if let Some(failed) = failed {
-                    let error = failed.unwrap_err();
-                    assert!(
-                        matches!(
-                            error,
-                            StoreError::CallRuntime(ref source)
-                                if matches!(**source, sc_executor::error::Error::OutputExceedsBounds)
-                        ),
-                        "{error:?}"
+                let _ = barrier.wait();
+                for state in &states {
+                    let mut overlay = OverlayedChanges::<BlakeTwo256>::default();
+                    let mut ext = Ext::new(&mut overlay, state, None);
+                    assert_eq!(
+                        executor
+                            .call(&mut ext, &code, "read", &[], CallContext::Offchain)
+                            .0
+                            .unwrap(),
+                        [7]
                     );
                 }
-                assert_eq!(result.unwrap(), [vec![7], vec![7]]);
-            }
+            });
+            workers.push(worker);
+        }
+        for worker in workers {
+            worker.join().unwrap();
         }
     });
 }

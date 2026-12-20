@@ -1,4 +1,4 @@
-//! Compile-time SDK trait proofs and unit tests for remote serving-process types.
+//! Unit tests for remote serving-process types.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
@@ -9,46 +9,35 @@ use std::sync::Arc;
 use std::thread;
 
 use futures::StreamExt as _;
-use jsonrpsee::RpcModule;
 use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::Mutex;
-use sc_chain_spec::ChainSpec;
 use sc_client_api::backend::{Backend as _, StorageProvider as _, TrieCacheContext};
-use sc_client_api::notifications::StorageNotifications;
 use sc_client_api::{
     BlockBackend as _, BlockchainEvents as _, CallExecutor as _, HeaderBackend as _,
     ProofProvider as _,
 };
-use sc_rpc::system::Health;
-use sc_service::{BlocksPruning, PruningMode, SpawnTaskHandle};
-use sc_transaction_pool_api::{
-    InPoolTransaction as _, MaintainedTransactionPool, TransactionPool as _, TransactionStatus,
-};
-use sc_utils::mpsc::TracingUnboundedSender;
-use shukuzo_core::block::{Block, Header};
+use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _, TransactionStatus};
+use shukuzo_core::block::Header;
 use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::{self, SharedPageReader, Snapshot};
-use sp_api::{Metadata, ProvideRuntimeApi};
-use sp_blockchain::{BlockGap, BlockGapType, HeaderMetadata as _};
+use sp_blockchain::HeaderMetadata as _;
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
 use sp_core::traits::CallContext;
-use sp_keystore::KeystorePtr;
 use sp_runtime::traits::BlakeTwo256;
 use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionSource, TransactionValidityError,
 };
 use sp_runtime::{Digest, OpaqueExtrinsic};
-use sp_session::SessionKeys;
+use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _, TrieBackendStorage as _};
 use sp_storage::{ChildInfo, StorageKey};
 use sp_trie::{KeySpacedDBMut, LayoutV1, PrefixedMemoryDB, TrieDBMutBuilder, TrieMut as _};
 
 use crate::boundary::wire::{
-    BlockChangesCursor, BlockChangesReply, InvalidityKind, PoolReadyReply, PoolSnapshotReply,
-    PoolStatusesReply, PoolSubmitReply, PooledTransaction, ReadyPromotion, Request,
-    StateAvailability, StateCodeReply, StatePageReply, TxStatus, TxStatusOutcome, TxStatusRecord,
-    WireError, WireTransactionSource,
+    BlockChangesCursor, BlockChangesReply, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply,
+    PoolSubmitReply, PooledTransaction, ReadyPromotion, Request, StateAvailability, StateCodeReply,
+    StatePageReply, TxStatus, TxStatusOutcome, TxStatusRecord, WireError,
 };
 #[cfg(target_os = "linux")]
 use crate::boundary::wire::{
@@ -58,51 +47,21 @@ use crate::boundary::{
     BoundaryClient, BoundaryError, BoundaryTransport, CallLane, PendingFlightHandle,
 };
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
-use crate::rpc::remote::client::{self, HeadRole, ImportSync, RemoteClient};
 #[cfg(target_os = "linux")]
-use crate::rpc::remote::client::{ChainTracker, WakeSource};
+use crate::rpc::remote::client::{ChainTracker, WatcherPoll};
+use crate::rpc::remote::client::{HeadRole, ImportSync, RemoteClient};
 use crate::rpc::remote::executor::{self, RemoteCallExecutor};
 use crate::rpc::remote::services::{self, RemotePool, RemoteSystem};
 
-type Responder =
-    Box<dyn FnMut(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryError> + Send>;
-type ModuleBuilder = fn(
-    SpawnTaskHandle,
-    Arc<RemoteClient>,
-    Arc<RemotePool>,
-    KeystorePtr,
-    TracingUnboundedSender<sc_rpc::system::Request<Block>>,
-    &dyn ChainSpec,
-    Arc<RemoteBackend>,
-) -> Result<RpcModule<()>, Box<sc_service::Error>>;
+struct FnTransport<F>(F);
 
-struct ScriptedTransport {
-    responder: Mutex<Responder>,
-}
-
-impl ScriptedTransport {
-    fn new<F>(mut responder: F) -> Arc<Self>
-    where
-        F: FnMut(Request, CallLane) -> Result<Vec<u8>, BoundaryError> + Send + 'static,
-    {
-        Self::with_fd(move |request, lane| responder(request, lane).map(|bytes| (bytes, None)))
-    }
-
-    fn with_fd<F>(responder: F) -> Arc<Self>
-    where
-        F: FnMut(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryError>
-            + Send
-            + 'static,
-    {
-        Arc::new(Self { responder: Mutex::new(Box::new(responder)) })
-    }
-}
-
-impl BoundaryTransport for ScriptedTransport {
+impl<F: Fn(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryError> + Send + Sync>
+    BoundaryTransport for FnTransport<F>
+{
     fn exchange(&self, encoded_request: &[u8], lane: CallLane) -> Result<Vec<u8>, BoundaryError> {
         let request = Request::decode(&mut &encoded_request[..])
             .map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
-        let (bytes, _fd) = (self.responder.lock())(request, lane)?;
+        let (bytes, _fd) = (self.0)(request, lane)?;
         Ok(bytes)
     }
 
@@ -113,7 +72,7 @@ impl BoundaryTransport for ScriptedTransport {
     ) -> Result<(Vec<u8>, OwnedFd), BoundaryError> {
         let request = Request::decode(&mut &encoded_request[..])
             .map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
-        let (bytes, fd) = (self.responder.lock())(request, lane)?;
+        let (bytes, fd) = (self.0)(request, lane)?;
         let passed = fd.ok_or(BoundaryError::Frame(FrameError::Malformed))?;
         Ok((bytes, passed))
     }
@@ -128,6 +87,26 @@ impl BoundaryTransport for ScriptedTransport {
     fn notify_fatal(&self, _error: &BoundaryError) {}
 }
 
+fn scripted<F>(responder: F) -> Arc<dyn BoundaryTransport>
+where
+    F: FnMut(Request, CallLane) -> Result<Vec<u8>, BoundaryError> + Send + 'static,
+{
+    let responder = Mutex::new(responder);
+    Arc::new(FnTransport(move |request, lane| {
+        (responder.lock())(request, lane).map(|bytes| (bytes, None))
+    }))
+}
+
+fn scripted_with_fd<F>(responder: F) -> Arc<dyn BoundaryTransport>
+where
+    F: FnMut(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryError>
+        + Send
+        + 'static,
+{
+    let responder = Mutex::new(responder);
+    Arc::new(FnTransport(move |request, lane| (responder.lock())(request, lane)))
+}
+
 fn make_reader(snapshot: &Snapshot) -> Arc<SharedPageReader> {
     #[cfg(target_os = "linux")]
     {
@@ -140,127 +119,6 @@ fn make_reader(snapshot: &Snapshot) -> Arc<SharedPageReader> {
     }
 }
 
-fn assert_tcl_bounds<TCl, TBackend, TExPool>()
-where
-    TBackend: sc_client_api::backend::Backend<Block> + 'static,
-    TCl: ProvideRuntimeApi<Block>
-        + sp_api::CallApiAt<Block>
-        + sc_client_api::ExecutorProvider<Block>
-        + sc_client_api::HeaderBackend<Block>
-        + sp_blockchain::HeaderMetadata<Block, Error = sp_blockchain::Error>
-        + sc_client_api::BlockBackend<Block>
-        + sc_client_api::StorageProvider<Block, TBackend>
-        + sc_client_api::ProofProvider<Block>
-        + sc_client_api::BlockchainEvents<Block>
-        + Send
-        + Sync
-        + 'static,
-    <TCl as ProvideRuntimeApi<Block>>::Api: SessionKeys<Block> + Metadata<Block>,
-    TExPool: MaintainedTransactionPool<Block = Block, Hash = H256> + 'static,
-{
-}
-
-#[expect(
-    clippy::result_large_err,
-    reason = "sc_service::gen_rpc_module requires an extra-RPC builder returning sc_service::Error by value"
-)]
-fn empty_extra_rpc(
-    _executor: sc_rpc::SubscriptionTaskExecutor,
-) -> Result<RpcModule<()>, sc_service::Error> {
-    Ok(RpcModule::new(()))
-}
-
-fn build_remote_rpc_module(
-    spawn_handle: SpawnTaskHandle,
-    client: Arc<RemoteClient>,
-    transaction_pool: Arc<RemotePool>,
-    keystore: KeystorePtr,
-    system_rpc_tx: TracingUnboundedSender<sc_rpc::system::Request<Block>>,
-    chain_spec: &dyn ChainSpec,
-    backend: Arc<RemoteBackend>,
-) -> Result<RpcModule<()>, Box<sc_service::Error>> {
-    let state_pruning = Some(PruningMode::ArchiveCanonical);
-    sc_service::gen_rpc_module(
-        spawn_handle,
-        client,
-        transaction_pool,
-        keystore,
-        system_rpc_tx,
-        String::from("shukuzo"),
-        String::from("0.1.0"),
-        chain_spec,
-        &state_pruning,
-        BlocksPruning::KeepFinalized,
-        backend,
-        &empty_extra_rpc,
-        None,
-    )
-    .map_err(Box::new)
-}
-
-#[test]
-fn remote_types_satisfy_gen_rpc_module_bounds() {
-    assert_tcl_bounds::<RemoteClient, RemoteBackend, RemotePool>();
-    client::assert_runtime_api_bounds::<<RemoteClient as ProvideRuntimeApi<Block>>::Api>();
-    services::assert_pool_bounds::<RemotePool>();
-    let _builder: ModuleBuilder = build_remote_rpc_module;
-}
-
-#[test]
-fn shared_page_info_pool_status_health_and_storage_subscriber_probe_hold() {
-    let transport = ScriptedTransport::new(|_request, _lane| Err(BoundaryError::Unsupported));
-    let client = BoundaryClient::new(transport);
-    let genesis = [0x01; 32];
-    let flags = shared_page::HAS_FINALIZED_STATE
-        | shared_page::SHOULD_HAVE_PEERS
-        | shared_page::HAS_BLOCK_GAP;
-    let mut snap = Snapshot::initial(&genesis, flags);
-    snap.best_hash = [0x02; 32];
-    snap.best_number = 100;
-    snap.finalized_hash = [0x03; 32];
-    snap.finalized_number = 95;
-    snap.number_leaves = 4;
-    snap.block_gap_start = 10;
-    snap.block_gap_end = 20;
-    snap.ready = 7;
-    snap.ready_bytes = 700;
-    snap.future = 2;
-    snap.future_bytes = 120;
-    snap.connected_peers = 15;
-
-    let reader = make_reader(&snap);
-    let backend = Arc::new(RemoteBackend::new(client.clone(), Arc::clone(&reader)));
-    let info = backend.blockchain().info();
-    assert_eq!(info.best_hash, H256([0x02; 32]));
-    assert_eq!(info.best_number, 100);
-    assert_eq!(info.finalized_hash, H256([0x03; 32]));
-    assert_eq!(info.finalized_number, 95);
-    assert_eq!(info.finalized_state, Some((H256([0x03; 32]), 95)));
-    assert_eq!(info.number_leaves, 4);
-    assert_eq!(
-        info.block_gap,
-        Some(BlockGap { start: 10, end: 20, gap_type: BlockGapType::MissingHeaderAndBody })
-    );
-
-    // Health and pool status are read directly from the shared page with zero IPC.
-    let system = RemoteSystem::new(client.clone(), Arc::clone(&reader));
-    assert_eq!(system.health(), Health { peers: 15, is_syncing: false, should_have_peers: true });
-
-    let pool = RemotePool::new(client, reader);
-    let status = pool.status();
-    assert_eq!(
-        (status.ready, status.ready_bytes, status.future, status.future_bytes),
-        (7, 700, 2, 120)
-    );
-
-    let notifications = StorageNotifications::<Block>::new(None);
-    assert!(!client::has_storage_subscribers_in(&notifications));
-    let subscription = notifications.listen(None, None);
-    assert!(client::has_storage_subscribers_in(&notifications));
-    drop(subscription);
-    assert!(!client::has_storage_subscribers_in(&notifications));
-}
-
 #[test]
 fn remote_backend_pin_block_state_at_and_header_metadata_lru() {
     let available = H256::repeat_byte(0x01);
@@ -270,7 +128,7 @@ fn remote_backend_pin_block_state_at_and_header_metadata_lru() {
     let header_calls = Arc::new(Mutex::new(0_usize));
     let header_counter = Arc::clone(&header_calls);
 
-    let transport = ScriptedTransport::new(move |request, _lane| match request {
+    let transport = scripted(move |request, _lane| match request {
         Request::HaveState(have_request) if have_request.block == available => {
             Ok(StateAvailability::Available(root).encode())
         }
@@ -303,7 +161,10 @@ fn remote_backend_pin_block_state_at_and_header_metadata_lru() {
     assert!(!unknown_err.contains("State already discarded"));
 
     // state_at matches pin_block's distinction.
-    assert_eq!(backend.state_at(available, TrieCacheContext::Untrusted).unwrap().root(), root);
+    assert_eq!(
+        *backend.state_at(available, TrieCacheContext::Untrusted).unwrap().as_trie_backend().root(),
+        root
+    );
     assert!(
         format!("{}", backend.state_at(pruned, TrieCacheContext::Untrusted).unwrap_err())
             .contains("State already discarded")
@@ -331,6 +192,7 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     let block_at = H256::repeat_byte(0x44);
     let old_block = H256::repeat_byte(0x33);
     let extrinsic_bytes = 0_u8.encode();
+    let extrinsic = OpaqueExtrinsic::from_bytes(&extrinsic_bytes).unwrap();
     let removed_tx = PooledTransaction {
         hash: first_tx,
         extrinsic: extrinsic_bytes.clone(),
@@ -339,7 +201,6 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
         requires: Vec::new(),
         provides: vec![vec![1]],
         propagate: true,
-        source: WireTransactionSource::External,
     };
     let removed_reply = removed_tx.clone();
     let snapshot_calls = Arc::new(AtomicUsize::new(0));
@@ -347,7 +208,7 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     let mut submit_round = 0_u32;
     let mut poll_round = 0_u32;
 
-    let transport = ScriptedTransport::new(move |request, lane| match request {
+    let transport = scripted(move |request, lane| match request {
         Request::PoolSubmit(submit) => {
             assert_eq!(lane, CallLane::Control);
             assert!(submit.watch);
@@ -467,12 +328,8 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
         Request::PoolRemove(remove_request) => {
             assert_eq!(lane, CallLane::Control);
             assert_eq!(remove_request.at, Some(block_at));
-            let mut sorted = remove_request.reports;
-            sorted.sort_by_key(|(hash, _)| *hash);
-            assert_eq!(
-                sorted,
-                vec![(first_tx, InvalidityKind::Permanent), (second_tx, InvalidityKind::Momentary),]
-            );
+            assert_eq!(remove_request.momentary, vec![second_tx]);
+            assert_eq!(remove_request.invalid, vec![first_tx]);
             Ok(vec![removed_reply.clone()].encode())
         }
         other => panic!("unexpected request: {other:?}"),
@@ -489,7 +346,6 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
     // Reject InBlock before touching transport.
-    let extrinsic = OpaqueExtrinsic::from_bytes(&0_u8.encode()).unwrap();
     let in_block_err = runtime
         .block_on(pool.submit_one(H256::zero(), TransactionSource::InBlock, extrinsic.clone()))
         .unwrap_err();
@@ -501,15 +357,12 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     // PoolReady delivers decoded ReadyEvent and rotates broadcast channel on lag.
     let mut eth_ready = pool.subscribe_ready();
     let mut import_stream = pool.import_notification_stream();
-    let ready_outcome = pool.poll_ready().unwrap();
-    assert_eq!(ready_outcome.delivered, 1);
-    assert!(!ready_outcome.lagged);
+    pool.poll_ready().unwrap();
     let event = eth_ready.try_recv().unwrap();
     assert_eq!((event.hash, event.at), (first_tx, block_at));
     assert_eq!(runtime.block_on(import_stream.next()), Some(first_tx));
 
-    let lagged_outcome = pool.poll_ready().unwrap();
-    assert!(lagged_outcome.lagged);
+    pool.poll_ready().unwrap();
     assert!(matches!(
         eth_ready.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Closed)
@@ -592,12 +445,12 @@ fn remote_storage_iter_malformed_empty_page_and_direct_trie_db_forwarding() {
     let node_writer = Arc::clone(&node_seen);
     let child_info = ChildInfo::new_default(b"child-1");
 
-    let transport = ScriptedTransport::new(move |request, _lane| match request {
+    let transport = scripted(move |request, _lane| match request {
         Request::StatePage(page_request) => {
             seen_writer.lock().push((
                 page_request.start.clone(),
                 page_request.values,
-                page_request.max_entries,
+                page_request.max_bytes,
             ));
             if page_request.prefix == b"malformed" {
                 return Ok(StatePageReply { entries: Vec::new(), has_more: true }.encode());
@@ -619,8 +472,9 @@ fn remote_storage_iter_malformed_empty_page_and_direct_trie_db_forwarding() {
     let client = BoundaryClient::new(transport);
     let trie = RemoteTrie::new(client.clone(), &H256::zero(), &H256::zero());
 
-    // next_storage_key passes max_entries = Some(1).
+    // next_storage_key passes max_bytes = 0 (single-entry page).
     assert_eq!(trie.next_storage_key(b"k0").unwrap(), Some(b"k1".to_vec()));
+    assert_eq!(seen.lock()[0].2, 0);
 
     // Pairs iterator: was_complete() stays false until the last buffered entry is yielded.
     let mut pair_args = IterArgs::default();
@@ -667,6 +521,8 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     let broken_block = H256::repeat_byte(0x03);
     let have_state_calls = Arc::new(AtomicUsize::new(0));
     let have_state_counter = Arc::clone(&have_state_calls);
+    let state_code_calls = Arc::new(AtomicUsize::new(0));
+    let state_code_counter = Arc::clone(&state_code_calls);
     let state_form_calls = Arc::new(AtomicUsize::new(0));
     let state_form_counter = Arc::clone(&state_form_calls);
     let block_changes_pages = Arc::new(AtomicUsize::new(0));
@@ -692,7 +548,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     let worker =
         Arc::new(shukuzo_executor::Worker::in_process(Some((&head_hash, head_form))).unwrap());
 
-    let transport = ScriptedTransport::with_fd(move |request, lane| match request {
+    let transport = scripted_with_fd(move |request, lane| match request {
         Request::HaveState(_) => {
             let _ = have_state_counter.fetch_add(1, Ordering::SeqCst);
             Ok((StateAvailability::Discarded.encode(), None))
@@ -733,12 +589,13 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         }
         Request::StateCode(code_request) => {
             assert_eq!(lane, CallLane::Fast);
-            let code_hash = match code_request.block {
-                sp_runtime::generic::BlockId::Hash(hash) if hash == historical_block => {
-                    historical_hash
-                }
-                sp_runtime::generic::BlockId::Hash(hash) if hash == broken_block => broken_hash,
-                _ => head_hash,
+            let _ = state_code_counter.fetch_add(1, Ordering::SeqCst);
+            let code_hash = if code_request.block == historical_block {
+                historical_hash
+            } else if code_request.block == broken_block {
+                broken_hash
+            } else {
+                head_hash
             };
             Ok((
                 StateCodeReply {
@@ -833,7 +690,6 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     let head_resolved = executor.resolve_code(&head_block).unwrap();
     assert_eq!(head_resolved.version.0.spec_version, 7);
     assert_eq!(state_form_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(executor.cached_form_count(), 0);
 
     // Concurrent historical resolve_code deduplicates StateForm and wakes on notify_forms_ready.
     let exec_a = Arc::clone(&executor);
@@ -850,16 +706,17 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     let thread_b = thread::spawn(move || {
         exec_b.resolve_code(&historical_block).unwrap().version.0.spec_version
     });
-    // Bound: exits once thread_b attaches to the in-flight leader's FormLoad entry.
-    while executor::tests::form_load_refs(&executor, &historical_hash) < 3 {
+    // Bound: exits once thread_b finishes StateCode and enters load_form.
+    while state_code_calls.load(Ordering::SeqCst) < 3 {
         thread::yield_now();
     }
     executor.notify_forms_ready(1);
     assert_eq!(thread_a.join().unwrap(), 7);
     assert_eq!(thread_b.join().unwrap(), 7);
-    // 1 FormPending + 1 Ok = 2 total StateForm calls across both threads.
+    // 1 FormPending + 1 Ok = 2 total StateForm calls across both threads; cached thereafter.
     assert_eq!(state_form_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(executor.cached_form_count(), 1);
+    assert_eq!(executor.resolve_code(&historical_block).unwrap().version.0.spec_version, 7);
+    assert_eq!(state_form_calls.load(Ordering::SeqCst), 2);
 
     // FormCompileFailed propagates cleanly without looping.
     let compile_error = executor.resolve_code(&broken_block).unwrap_err();
@@ -996,42 +853,6 @@ fn build_header(parent_hash: H256, number: u32, state_root: H256) -> Header {
     }
 }
 
-struct ConcurrentTransport<F>(F);
-
-impl<F: Fn(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryError> + Send + Sync>
-    BoundaryTransport for ConcurrentTransport<F>
-{
-    fn exchange(&self, encoded_request: &[u8], lane: CallLane) -> Result<Vec<u8>, BoundaryError> {
-        let request = Request::decode(&mut &encoded_request[..])
-            .map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
-        let (bytes, _fd) = (self.0)(request, lane)?;
-        Ok(bytes)
-    }
-
-    fn exchange_with_fd(
-        &self,
-        encoded_request: &[u8],
-        lane: CallLane,
-    ) -> Result<(Vec<u8>, OwnedFd), BoundaryError> {
-        let request = Request::decode(&mut &encoded_request[..])
-            .map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
-        let (bytes, fd) = (self.0)(request, lane)?;
-        let Some(fd) = fd else {
-            return Err(BoundaryError::Frame(FrameError::Malformed));
-        };
-        Ok((bytes, fd))
-    }
-
-    fn open_flight(
-        &self,
-        _encoded_request: &[u8],
-    ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
-        Err(BoundaryError::Unsupported)
-    }
-
-    fn notify_fatal(&self, _error: &BoundaryError) {}
-}
-
 fn build_client_bundle(
     transport: Arc<dyn BoundaryTransport>,
     reader: Arc<SharedPageReader>,
@@ -1085,7 +906,7 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
     let server_beta = key_beta.clone();
     let server_gamma = key_gamma.clone();
 
-    let transport = ScriptedTransport::new(move |request, _lane| match request {
+    let transport = scripted(move |request, _lane| match request {
         Request::HaveState(have) => {
             let reply = if have.block == live_block {
                 StateAvailability::Available(root)
@@ -1124,10 +945,7 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
             let start = page.start.as_deref().unwrap_or(&[]);
             let matching: Vec<_> =
                 all.into_iter().filter(|(key, _)| key.as_slice() >= start).collect();
-            let limit = match page.max_entries {
-                Some(cap) => usize::try_from(cap).expect("entry cap fits usize"),
-                None => matching.len(),
-            };
+            let limit = if page.max_bytes == 0 { 1 } else { matching.len() };
             let has_more = matching.len() > limit;
             let entries: Vec<_> = matching.into_iter().take(limit).collect();
             Ok(StatePageReply { entries, has_more }.encode())
@@ -1241,59 +1059,50 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
     let wave_barrier = Arc::clone(&all_callers);
     let trie_source = Arc::clone(&memory_db);
 
-    let transport: Arc<dyn BoundaryTransport> =
-        Arc::new(ConcurrentTransport(move |request, _lane| {
-            match request {
-                Request::StateCode(code) => {
-                    let hash = match code.block {
-                        sp_runtime::generic::BlockId::Hash(hash) if hash == upgraded_block => {
-                            v2_hash
-                        }
-                        _ => v1_hash,
-                    };
-                    Ok((
-                        StateCodeReply { code_hash: hash, version: version.clone(), root }.encode(),
-                        None,
-                    ))
-                }
-                Request::StateForm(form_request) => {
-                    assert_eq!(form_request.code_hash, v2_hash);
-                    // reason: counting StateForm fetches in test transport.
-                    let _ = form_calls_seen.fetch_add(1, Ordering::Relaxed);
-                    let dummy = tempfile::tempfile().unwrap();
-                    Ok((().encode(), Some(OwnedFd::from(dummy))))
-                }
-                Request::BlockNumbers(numbers) => {
-                    let reply: Vec<Option<u32>> = numbers.hashes.iter().map(|_| Some(1)).collect();
-                    Ok((reply.encode(), None))
-                }
-                Request::StateGet(get) => {
-                    if get.block == pruned_block {
-                        return Err(BoundaryError::Remote(WireError::StateDiscarded {
-                            hash: pruned_block,
-                        }));
-                    }
-                    // reason: tracking concurrent callers inside runtime execution.
-                    let current = active_seen.fetch_add(1, Ordering::SeqCst) + 1;
-                    // reason: recording observed maximum concurrent instances in test.
-                    let _ = peak_seen.fetch_max(current, Ordering::SeqCst);
-                    // reason: test switch synchronizing all PARALLEL_CALLERS simultaneously.
-                    if parallel_seen.load(Ordering::Acquire) {
-                        let _ = wave_barrier.wait();
-                    }
-                    // reason: releasing active count on StateGet completion.
-                    let _ = active_seen.fetch_sub(1, Ordering::SeqCst);
-                    let value = (get.key.as_slice() == b"k").then(|| b"hello".to_vec());
-                    Ok((value.encode(), None))
-                }
-                Request::StateNode(node) => {
-                    let prefix = (node.prefix.0.as_slice(), node.prefix.1);
-                    let value = sp_trie::HashDB::get(&*trie_source, &node.node_hash, prefix);
-                    Ok((value.encode(), None))
-                }
-                other => panic!("unexpected request: {other:?}"),
+    let transport: Arc<dyn BoundaryTransport> = Arc::new(FnTransport(move |request, _lane| {
+        match request {
+            Request::StateCode(code) => {
+                let hash = if code.block == upgraded_block { v2_hash } else { v1_hash };
+                Ok((
+                    StateCodeReply { code_hash: hash, version: version.clone(), root }.encode(),
+                    None,
+                ))
             }
-        }));
+            Request::StateForm(form_request) => {
+                assert_eq!(form_request.code_hash, v2_hash);
+                // reason: counting StateForm fetches in test transport.
+                let _ = form_calls_seen.fetch_add(1, Ordering::Relaxed);
+                let dummy = tempfile::tempfile().unwrap();
+                Ok((().encode(), Some(OwnedFd::from(dummy))))
+            }
+            Request::BlockNumber(_) => Ok((Some(1_u32).encode(), None)),
+            Request::StateGet(get) => {
+                if get.block == pruned_block {
+                    return Err(BoundaryError::Remote(WireError::StateDiscarded {
+                        hash: pruned_block,
+                    }));
+                }
+                // reason: tracking concurrent callers inside runtime execution.
+                let current = active_seen.fetch_add(1, Ordering::SeqCst) + 1;
+                // reason: recording observed maximum concurrent instances in test.
+                let _ = peak_seen.fetch_max(current, Ordering::SeqCst);
+                // reason: test switch synchronizing all PARALLEL_CALLERS simultaneously.
+                if parallel_seen.load(Ordering::Acquire) {
+                    let _ = wave_barrier.wait();
+                }
+                // reason: releasing active count on StateGet completion.
+                let _ = active_seen.fetch_sub(1, Ordering::SeqCst);
+                let value = (get.key.as_slice() == b"k").then(|| b"hello".to_vec());
+                Ok((value.encode(), None))
+            }
+            Request::StateNode(node) => {
+                let prefix = (node.prefix.0.as_slice(), node.prefix.1);
+                let value = sp_trie::HashDB::get(&*trie_source, &node.node_hash, prefix);
+                Ok((value.encode(), None))
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }));
 
     let worker = Arc::new(shukuzo_executor::Worker::in_process(Some((&v1_hash, v1_form))).unwrap());
     let reader = make_reader(&Snapshot::initial(&H256::zero().0, 0));
@@ -1308,22 +1117,13 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
 
     let expected_read = Some(b"hello".to_vec()).encode();
 
-    // Head call runs on LinkedForm::Head with 0 StateForm IPCs.
+    // Head call runs on Worker::head() with 0 StateForm IPCs.
     let head_output = sc_client_api::ExecutorProvider::executor(&*client)
         .call(head_block, "read_k", &[], CallContext::Offchain)
         .unwrap();
     assert_eq!(head_output, expected_read);
     // reason: reading StateForm call count after head execution.
     assert_eq!(state_form_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(sc_client_api::ExecutorProvider::executor(&*client).cached_form_count(), 0);
-
-    // call_if_present distinguishes missing vs exported methods cleanly.
-    assert_eq!(
-        sc_client_api::ExecutorProvider::executor(&*client)
-            .call_if_present(&head_block, "missing_method", &[])
-            .unwrap(),
-        None
-    );
 
     // execution_proof returns runtime output plus verifiable StorageProof.
     let (proved_output, proof) = client.execution_proof(head_block, "read_k", &[]).unwrap();
@@ -1332,14 +1132,19 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
         sp_state_machine::read_proof_check::<BlakeTwo256, _>(root, proof, [b"k"]).unwrap();
     assert_eq!(checked.get(b"k".as_slice()).unwrap().as_deref(), Some(b"hello".as_slice()));
 
-    // Upgraded block fetches v2 form once via StateForm and invokes it on the same compiler-less Worker.
+    // Upgraded block fetches v2 form once via StateForm and caches it on the same Worker.
     let upgraded_output = sc_client_api::ExecutorProvider::executor(&*client)
         .call(upgraded_block, "version_tag", &[], CallContext::Offchain)
         .unwrap();
     assert_eq!(upgraded_output, b"v2");
-    // reason: upgraded form was fetched exactly once.
+    assert_eq!(
+        sc_client_api::ExecutorProvider::executor(&*client)
+            .call(upgraded_block, "version_tag", &[], CallContext::Offchain)
+            .unwrap(),
+        b"v2"
+    );
+    // reason: upgraded form was fetched once and reused from cache.
     assert_eq!(state_form_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(sc_client_api::ExecutorProvider::executor(&*client).cached_form_count(), 1);
 
     // Mid-call StateDiscarded surfaces stock's exact discarded-state error.
     let pruned_error = sc_client_api::ExecutorProvider::executor(&*client)
@@ -1397,7 +1202,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let changes_calls_seen = Arc::clone(&block_change_calls);
     let ready_calls_seen = Arc::clone(&pool_ready_calls);
 
-    let transport = ScriptedTransport::new(move |request, _lane| match request {
+    let transport = scripted(move |request, _lane| match request {
         Request::ChainEvents(events_request) => {
             // reason: counting ChainEvents polls in test transport.
             let _ = chain_calls_seen.fetch_add(1, Ordering::Relaxed);
@@ -1478,11 +1283,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
             Ok(reply.encode())
         }
         Request::Header(header_request) => {
-            let reply = match header_request.block {
-                sp_runtime::generic::BlockId::Hash(hash) => headers_for_server.get(&hash).cloned(),
-                sp_runtime::generic::BlockId::Number(_) => None,
-            };
-            Ok(reply.encode())
+            Ok(headers_for_server.get(&header_request.block).cloned().encode())
         }
         Request::BlockChanges(_) => {
             // reason: counting BlockChanges pulls in test transport.
@@ -1526,7 +1327,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let mut snap_unsubscribed = initial;
     snap_unsubscribed.chain_seq = 1;
     client
-        .dispatch_snapshot(&mut tracker, &snap_unsubscribed, &pool, &system, WakeSource::SharedPage)
+        .dispatch_snapshot(&mut tracker, &snap_unsubscribed, &pool, &system, WatcherPoll::OnChange)
         .unwrap();
     // reason: verifying zero ChainEvents IPCs when no subscriber exists.
     assert_eq!(chain_event_calls.load(Ordering::Relaxed), 0);
@@ -1543,7 +1344,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     snap_active.status_seq = 1;
     snap_active.forms_seq = 2;
     client
-        .dispatch_snapshot(&mut tracker, &snap_active, &pool, &system, WakeSource::SharedPage)
+        .dispatch_snapshot(&mut tracker, &snap_active, &pool, &system, WatcherPoll::OnChange)
         .unwrap();
     // reason: verifying PoolReady ran once.
     assert_eq!(pool_ready_calls.load(Ordering::Relaxed), 1);
@@ -1571,7 +1372,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     snap_missing.chain_seq = 5;
     snap_missing.finalized_hash = hash_two.0;
     client
-        .dispatch_snapshot(&mut tracker, &snap_missing, &pool, &system, WakeSource::SharedPage)
+        .dispatch_snapshot(&mut tracker, &snap_missing, &pool, &system, WatcherPoll::OnChange)
         .unwrap();
     assert!(runtime.block_on(imports.next()).is_none());
     assert!(runtime.block_on(finalities.next()).is_none());
@@ -1582,7 +1383,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let mut snap_retracted = snap_missing;
     snap_retracted.chain_seq = 6;
     client
-        .dispatch_snapshot(&mut tracker, &snap_retracted, &pool, &system, WakeSource::SharedPage)
+        .dispatch_snapshot(&mut tracker, &snap_retracted, &pool, &system, WatcherPoll::OnChange)
         .unwrap();
     assert!(runtime.block_on(retracted_finalities.next()).is_none());
 
@@ -1592,7 +1393,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let mut snap_lagged = snap_retracted;
     snap_lagged.chain_seq = 100;
     client
-        .dispatch_snapshot(&mut tracker, &snap_lagged, &pool, &system, WakeSource::SharedPage)
+        .dispatch_snapshot(&mut tracker, &snap_lagged, &pool, &system, WatcherPoll::OnChange)
         .unwrap();
     assert!(runtime.block_on(lag_imports.next()).is_none());
     assert!(runtime.block_on(lag_storage.next()).is_none());
@@ -1623,7 +1424,7 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
     let first_pending = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
     let pending_signal = Arc::clone(&first_pending);
 
-    let transport = ScriptedTransport::with_fd(move |request, _lane| match request {
+    let transport = scripted_with_fd(move |request, _lane| match request {
         Request::StateCode(_) => Ok((
             StateCodeReply { code_hash: v2_hash, version: version.clone(), root: H256::zero() }
                 .encode(),

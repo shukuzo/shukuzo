@@ -343,6 +343,10 @@ fn readers_keep_sources_while_drain_takes_payload() {
     let mut cursor = state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap();
     let mut read = pairs(cursor.by_ref().take(1));
     finalize(&store, &chain, &headers);
+    let finalized = versions::tests::opened(&store, top);
+    let mut finalized_cursor =
+        finalized.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap();
+    let mut finalized_rows = pairs(finalized_cursor.by_ref().take(2));
     // reason: the third block overwrites key 0 that the first wrote.
     let paused = pause(&store, OverlayEvent::Taken, 3);
     std::thread::scope(|scope| {
@@ -366,6 +370,9 @@ fn readers_keep_sources_while_drain_takes_payload() {
     });
     store.core.held.set_points(None);
     read.extend(pairs(cursor));
+    finalized_rows.extend(pairs(finalized_cursor));
+    assert_eq!(finalized_rows, all);
+    assert_eq!(values(&finalized), expected);
     assert_eq!(read, all);
     assert_eq!(values(&state), expected);
 }
@@ -443,31 +450,6 @@ fn observe(state: &BlockTrie, canonical: &BlockTrie, headers: &[Header]) -> Obse
         after = Some(key);
     }
     Observed { values: values(state), rows, versions: versions(state, headers[0].number), changed }
-}
-
-/// A finalized State and partly consumed cursor keep values and deletions through drain.
-#[test]
-fn finalized_state_and_cursor_survive_generation_clear() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let headers = held(&store, &chain.headers[0]);
-    let top = headers.last().unwrap();
-    let expected = values(&versions::tests::opened(&store, top));
-    let all = pairs(
-        versions::tests::opened(&store, top)
-            .flat()
-            .owned_rows(None, &(Bound::Unbounded, Bound::Unbounded))
-            .unwrap(),
-    );
-    finalize(&store, &chain, &headers);
-    let state = versions::tests::opened(&store, top);
-    let mut cursor = state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap();
-    let mut read = pairs(cursor.by_ref().take(2));
-    tests::drain_through(&store, top.number);
-    assert_eq!(values(&state), expected);
-    read.extend(pairs(cursor));
-    assert_eq!(read, all);
 }
 
 /// Every key transition keys of `previous` and `state` after `ancestor` return, none where their

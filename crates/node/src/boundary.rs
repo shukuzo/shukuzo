@@ -37,19 +37,16 @@ const fn u32_to_usize(value: u32) -> usize {
 /// Maximum wire frame size including its 4-byte length/flag prefix.
 pub const FRAME_BYTES: usize = frame::FRAME_BYTES;
 
-/// Node and kernel memory allowance for one boundary call, independent of other calls.
+/// Node per-call allowance for reply payloads.
 pub const CALL_BYTES: usize = frame::CALL_BYTES;
 
 /// Maximum wire request payload size in bytes, derived from `cli::RPC_MAX_REQUEST_MEGABYTES`.
 pub const MAX_REQUEST_BYTES: usize = u32_to_usize(crate::cli::RPC_MAX_REQUEST_MEGABYTES) << 20;
 
-/// Stock `--pool-limit` default count (`crates/node/src/pool.rs`), bounding pool batches.
-pub const DEFAULT_POOL_COUNT: usize = crate::pool::DEFAULT_POOL_COUNT;
-
 /// Stock `STORAGE_KEYS_PAGED_MAX_COUNT` (`crates/node/src/rpc/keys.rs`).
 ///
-/// Shared as the bound for `StatePage` key pages, `BlockNumbers`/`BlockHashes` batches,
-/// `ChainEvents` pages, and the `RemoteBlockchain` header-metadata LRU.
+/// Shared as the bound for `StatePage` key pages, `ChainEvents` pages, and the `RemoteBlockchain`
+/// header-metadata LRU.
 pub const PAGE: usize = u32_to_usize(crate::rpc::keys::PAGE);
 
 /// Zero-length prefix written on a leased Flight socket to cancel a queued or running statement.
@@ -78,7 +75,7 @@ impl UnsafeGate {
     }
 }
 
-/// Request/reply concurrency lane for non-leased boundary operations (`Operation` and `DescriptorOperation`).
+/// Request/reply concurrency lane for non-leased boundary operations (`Operation` and `StateForm`).
 ///
 /// Leased Flight SQL statements use the dedicated Flight lane exclusively through `BoundaryClient::open_flight`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,11 +106,6 @@ impl LaneCounts {
     /// Derives all three lane widths directly from `workers::pool::Limits` with one worker-bound formula.
     pub fn try_from_limits(limits: &shukuzo_workers::pool::Limits) -> std::io::Result<Self> {
         Ok(Self::from_cpus(limits.cpus, limits.max_workers()?))
-    }
-
-    /// Total boundary sockets opened across all three lanes.
-    pub const fn total(self) -> usize {
-        self.fast.get() + self.control.get() + self.flight
     }
 }
 
@@ -192,29 +184,7 @@ pub fn reply_op<Op: wire::Operation, S: Write>(
     frames: &mut Frames<S>,
     outcome: Result<&Op::Reply, &wire::WireError>,
 ) -> Result<(), FrameError> {
-    match outcome {
-        Ok(reply) => {
-            reply.encode_to(frames);
-            frames.finish_streamed::<wire::WireError>(Ok(()))
-        }
-        Err(error) => frames.finish_streamed(Err(error)),
-    }
-}
-
-/// Encodes and writes the typed reply for one `DescriptorOperation`, always attaching `descriptor` on `Ok`.
-pub fn reply_op_with_fd<Op: wire::DescriptorOperation, S: Write + std::os::fd::AsFd>(
-    _op: &Op,
-    frames: &mut Frames<S>,
-    outcome: Result<(&Op::Reply, BorrowedFd<'_>), &wire::WireError>,
-) -> Result<(), FrameError> {
-    match outcome {
-        Ok((reply, descriptor)) => {
-            reply.encode_to(frames);
-            frames.finish_streamed::<wire::WireError>(Ok(()))?;
-            frames.send_descriptor(descriptor)
-        }
-        Err(error) => frames.finish_streamed(Err(error)),
-    }
+    frames.reply(outcome)
 }
 
 /// Writes Reply 1 of a leased `FlightExec` call: `FlightExecReply` + worker `UnixStream` FD on `Ok`,
@@ -289,41 +259,13 @@ impl fmt::Debug for FlightCancel {
     }
 }
 
-/// Active transport-side lease for one admitted Flight statement awaiting Reply 2 (`FlightEnding`).
-pub trait FlightLeaseHandle: Send {
-    /// Returns a cloneable non-blocking cancel handle for this leased statement.
-    fn cancel_handle(&self) -> FlightCancel;
-
-    /// Reads Reply 2 (`FlightEnding`) after the worker stream has closed and returns the socket cleanly.
-    fn finish(self: Box<Self>) -> Result<wire::FlightEnding, BoundaryError>;
-
-    /// Writes `FLIGHT_CANCEL_PREFIX` once, reads Reply 2 (`FlightEnding`), and returns the socket cleanly.
-    fn cancel(self: Box<Self>) -> Result<wire::FlightEnding, BoundaryError>;
-}
-
-/// Admitted Reply 1 head, worker stream descriptor, cancel handle, and live lease for Reply 2.
-pub struct OpenedFlight {
-    /// Selected finalized head `(number, hash)` decoded from Reply 1.
-    pub head: (u32, sp_core::H256),
-    /// Inherited SQL worker `UnixStream` file descriptor delivered via `SCM_RIGHTS`.
-    pub worker: OwnedFd,
-    /// Leased Flight-lane socket handle awaiting Reply 2 (`FlightEnding`) or cancellation.
-    pub handle: Box<dyn FlightLeaseHandle>,
-}
-
-impl fmt::Debug for OpenedFlight {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OpenedFlight").field("head", &self.head).finish_non_exhaustive()
-    }
-}
-
 /// Transport-side pending Flight lease returned immediately after writing `FlightExec` (before Reply 1).
 pub trait PendingFlightHandle: Send {
     /// Returns a cloneable non-blocking cancel handle that cancels the statement even before Reply 1.
     fn cancel_handle(&self) -> FlightCancel;
 
-    /// Blocks until Reply 1 arrives, returning the admitted `OpenedFlight` or a structured error.
-    fn admitted(self: Box<Self>) -> Result<OpenedFlight, BoundaryError>;
+    /// Blocks until Reply 1 arrives, returning the admitted `FlightLease` or a structured error.
+    fn admitted(self: Box<Self>) -> Result<FlightLease, BoundaryError>;
 }
 
 /// Object-safe raw transport underneath `BoundaryClient`.
@@ -495,6 +437,13 @@ impl Lease {
             FlightDrain::Clean;
     }
 
+    fn read_raw_reply(&mut self) -> Result<Result<Vec<u8>, wire::WireError>, FrameError> {
+        match self.wire_mut().read_raw()? {
+            Ok(bytes) => Ok(Ok(bytes)),
+            Err(error_bytes) => frame::decode_error(&error_bytes).map(Err),
+        }
+    }
+
     fn release(mut self) {
         if let Some(mut slot) = self.slot.take() {
             slot.drain = FlightDrain::Clean;
@@ -534,28 +483,19 @@ impl PendingFlightHandle for PooledPendingFlight {
         self.cancel.clone()
     }
 
-    fn admitted(mut self: Box<Self>) -> Result<OpenedFlight, BoundaryError> {
+    fn admitted(mut self: Box<Self>) -> Result<FlightLease, BoundaryError> {
         let mut lease = self.lease.take().expect("pending flight holds lease until admitted");
-        let raw = match lease.wire_mut().read_raw() {
-            Ok(raw) => raw,
+        let bytes = match lease.read_raw_reply() {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(remote)) => {
+                self.cancel.disarm();
+                lease.release();
+                return Err(BoundaryError::Remote(remote));
+            }
             Err(error) => {
                 self.cancel.disarm();
                 return Err(lease.fail(error));
             }
-        };
-        let bytes = match raw {
-            Ok(bytes) => bytes,
-            Err(error_bytes) => match frame::decode_error(&error_bytes) {
-                Ok(remote) => {
-                    self.cancel.disarm();
-                    lease.release();
-                    return Err(BoundaryError::Remote(remote));
-                }
-                Err(error) => {
-                    self.cancel.disarm();
-                    return Err(lease.fail(error));
-                }
-            },
         };
         let reply: wire::FlightExecReply = match frame::decode_reply(&bytes) {
             Ok(reply) => reply,
@@ -571,10 +511,11 @@ impl PendingFlightHandle for PooledPendingFlight {
                 return Err(lease.fail(error));
             }
         };
-        Ok(OpenedFlight {
+        Ok(FlightLease {
             head: reply.head,
-            worker,
-            handle: Box::new(PooledFlightLease { lease: Some(lease), cancel: self.cancel.clone() }),
+            worker: Some(UnixStream::from(worker)),
+            lease: Some(lease),
+            cancel: self.cancel.clone(),
         })
     }
 }
@@ -584,77 +525,6 @@ impl Drop for PooledPendingFlight {
         if let Some(lease) = self.lease.take() {
             self.cancel.cancel();
             lease.release_with_drain(FlightDrain::PendingAdmit);
-        }
-    }
-}
-
-#[clippy::has_significant_drop]
-struct PooledFlightLease {
-    lease: Option<Lease>,
-    cancel: FlightCancel,
-}
-
-impl PooledFlightLease {
-    fn read_ending(
-        mut lease: Lease,
-        cancel: &FlightCancel,
-    ) -> Result<wire::FlightEnding, BoundaryError> {
-        let raw = match lease.wire_mut().read_raw() {
-            Ok(raw) => raw,
-            Err(error) => {
-                cancel.disarm();
-                return Err(lease.fail(error));
-            }
-        };
-        match raw {
-            Ok(bytes) => match frame::decode_reply(&bytes) {
-                Ok(ending) => {
-                    cancel.disarm();
-                    lease.release();
-                    Ok(ending)
-                }
-                Err(error) => {
-                    cancel.disarm();
-                    Err(lease.fail(error))
-                }
-            },
-            Err(error_bytes) => match frame::decode_error(&error_bytes) {
-                Ok(remote) => {
-                    cancel.disarm();
-                    lease.release();
-                    Err(BoundaryError::Remote(remote))
-                }
-                Err(error) => {
-                    cancel.disarm();
-                    Err(lease.fail(error))
-                }
-            },
-        }
-    }
-}
-
-impl FlightLeaseHandle for PooledFlightLease {
-    fn cancel_handle(&self) -> FlightCancel {
-        self.cancel.clone()
-    }
-
-    fn finish(mut self: Box<Self>) -> Result<wire::FlightEnding, BoundaryError> {
-        let lease = self.lease.take().expect("flight lease holds wire until finish or cancel");
-        Self::read_ending(lease, &self.cancel)
-    }
-
-    fn cancel(mut self: Box<Self>) -> Result<wire::FlightEnding, BoundaryError> {
-        self.cancel.cancel();
-        let lease = self.lease.take().expect("flight lease holds wire until finish or cancel");
-        Self::read_ending(lease, &self.cancel)
-    }
-}
-
-impl Drop for PooledFlightLease {
-    fn drop(&mut self) {
-        if let Some(lease) = self.lease.take() {
-            self.cancel.cancel();
-            lease.release_with_drain(FlightDrain::PendingEnding);
         }
     }
 }
@@ -818,12 +688,7 @@ impl PendingFlight {
     /// Blocks until the node answers Reply 1, returning the admitted `FlightLease` or an error
     /// (such as `WireError::EmptyPublication` or `WireError::FlightCancelled`).
     pub fn admitted(self) -> Result<FlightLease, BoundaryError> {
-        let opened = self.handle.admitted()?;
-        Ok(FlightLease {
-            head: opened.head,
-            worker: Some(UnixStream::from(opened.worker)),
-            handle: Some(opened.handle),
-        })
+        self.handle.admitted()
     }
 }
 
@@ -841,7 +706,8 @@ impl fmt::Debug for PendingFlight {
 pub struct FlightLease {
     head: (u32, sp_core::H256),
     worker: Option<UnixStream>,
-    handle: Option<Box<dyn FlightLeaseHandle>>,
+    lease: Option<Lease>,
+    cancel: FlightCancel,
 }
 
 impl FlightLease {
@@ -850,45 +716,64 @@ impl FlightLease {
         self.head
     }
 
-    /// Returns a cloneable non-blocking cancel handle for this running statement.
-    pub fn cancel_handle(&self) -> FlightCancel {
-        self.handle
-            .as_ref()
-            .expect("flight lease holds handle until finish or cancel")
-            .cancel_handle()
-    }
-
     /// Borrows the SQL worker stream attached to this statement.
     pub fn worker(&self) -> &UnixStream {
         self.worker.as_ref().expect("flight lease holds worker stream until finish or cancel")
     }
 
-    /// Mutably borrows the SQL worker stream attached to this statement.
-    pub fn worker_mut(&mut self) -> &mut UnixStream {
-        self.worker.as_mut().expect("flight lease holds worker stream until finish or cancel")
-    }
-
     /// Closes the worker stream and reads Reply 2 (`FlightEnding`) on the leased Flight socket.
     pub fn finish(mut self) -> Result<wire::FlightEnding, BoundaryError> {
         let _ = self.worker.take();
-        let handle = self.handle.take().expect("flight lease holds handle until finish or cancel");
-        handle.finish()
+        let lease = self.lease.take().expect("flight lease holds wire until finish or cancel");
+        Self::read_ending(lease, &self.cancel)
     }
 
     /// Cancels the running worker via `FLIGHT_CANCEL_PREFIX` and reads Reply 2 (`FlightEnding`).
     pub fn cancel(mut self) -> Result<wire::FlightEnding, BoundaryError> {
         let _ = self.worker.take();
-        let handle = self.handle.take().expect("flight lease holds handle until finish or cancel");
-        handle.cancel()
+        self.cancel.cancel();
+        let lease = self.lease.take().expect("flight lease holds wire until finish or cancel");
+        Self::read_ending(lease, &self.cancel)
+    }
+
+    fn read_ending(
+        mut lease: Lease,
+        cancel: &FlightCancel,
+    ) -> Result<wire::FlightEnding, BoundaryError> {
+        match lease.read_raw_reply() {
+            Ok(Ok(bytes)) => match frame::decode_reply(&bytes) {
+                Ok(ending) => {
+                    cancel.disarm();
+                    lease.release();
+                    Ok(ending)
+                }
+                Err(error) => {
+                    cancel.disarm();
+                    Err(lease.fail(error))
+                }
+            },
+            Ok(Err(remote)) => {
+                cancel.disarm();
+                lease.release();
+                Err(BoundaryError::Remote(remote))
+            }
+            Err(error) => {
+                cancel.disarm();
+                Err(lease.fail(error))
+            }
+        }
     }
 }
 
 impl Drop for FlightLease {
     fn drop(&mut self) {
-        // Drop the worker stream first so the worker observes EOF immediately; dropping the handle
+        // Drop the worker stream first so the worker observes EOF immediately; releasing the lease
         // then sends `FLIGHT_CANCEL_PREFIX` non-blockingly and schedules Reply 2 drain on reuse.
         let _ = self.worker.take();
-        let _ = self.handle.take();
+        if let Some(lease) = self.lease.take() {
+            self.cancel.cancel();
+            lease.release_with_drain(FlightDrain::PendingEnding);
+        }
     }
 }
 
@@ -924,7 +809,7 @@ impl BoundaryClient {
     /// }
     /// ```
     pub fn call<Op: wire::Operation>(&self, op: Op) -> Result<Op::Reply, BoundaryError> {
-        let request = op.into_request();
+        let request = (Op::REQUEST)(op);
         let zeroize_wire = matches!(request, wire::Request::ServiceCall(_));
         let mut encoded = request.encode();
         drop(request);
@@ -936,15 +821,30 @@ impl BoundaryClient {
         self.decode_reply(&bytes)
     }
 
-    /// Executes one non-leased descriptor operation (`StateFormRequest`), always returning an `OwnedFd` on `Ok`.
-    pub fn call_with_fd<Op: wire::DescriptorOperation>(
+    /// Runs one non-descriptor boundary operation on the blocking offload pool.
+    pub(crate) async fn call_blocking<Op: wire::Operation + Send + 'static>(
         &self,
         op: Op,
-    ) -> Result<(Op::Reply, OwnedFd), BoundaryError> {
-        let encoded = op.into_request().encode();
-        let (bytes, fd) = self.transport.exchange_with_fd(&encoded, Op::LANE)?;
-        let reply = self.decode_reply(&bytes)?;
-        Ok((reply, fd))
+    ) -> Result<Op::Reply, BoundaryError>
+    where
+        Op::Reply: Send + 'static,
+    {
+        let client = self.clone();
+        crate::blocking::run(move || client.call(op))
+            .await
+            .map_err(|_join| BoundaryError::Frame(FrameError::Closed))?
+    }
+
+    /// Requests the compiled runtime form descriptor for `code_hash` on `CallLane::Control`.
+    pub fn state_form(
+        &self,
+        code_hash: &[u8; wire::CODE_HASH_BYTES],
+    ) -> Result<OwnedFd, BoundaryError> {
+        let encoded =
+            wire::Request::StateForm(wire::StateFormRequest { code_hash: *code_hash }).encode();
+        let (bytes, fd) = self.transport.exchange_with_fd(&encoded, CallLane::Control)?;
+        let () = self.decode_reply(&bytes)?;
+        Ok(fd)
     }
 
     /// Writes `FlightExec` onto a Flight-lane socket and immediately returns a cancellable

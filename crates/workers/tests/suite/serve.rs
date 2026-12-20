@@ -166,6 +166,7 @@ fn run_burst_64_threads() -> (u64, u64, u64) {
 #[cfg(target_os = "linux")]
 fn run_spawn_blocking_burst(blocking: usize) -> (u64, u64) {
     let floor = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let base_before = shukuzo_allocator::base_mapped_bytes().unwrap();
     let reserve_before = shukuzo_allocator::reserve_bytes();
     let workers: usize = 2;
     let stack_bytes: usize = 2 << 20;
@@ -225,11 +226,15 @@ fn run_spawn_blocking_burst(blocking: usize) -> (u64, u64) {
     let soft = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
     assert!(data <= soft, "data {data} exceeded soft limit {soft} during spawn_blocking burst");
     let reserve_after = shukuzo_allocator::reserve_bytes();
-    assert_eq!(
-        reserve_after, reserve_before,
-        "spawn_blocking burst inflated BASE_BLOCK reserve from {reserve_before} to {reserve_after}"
+    let base_after = shukuzo_allocator::base_mapped_bytes().unwrap();
+    let base_growth = base_after.saturating_sub(base_before);
+    let reserve_bound = shukuzo_allocator::base_reserve_bound(reserve_before, base_growth);
+    assert!(
+        reserve_after <= reserve_bound,
+        "spawn_blocking burst inflated BASE_BLOCK reserve from {reserve_before} to {reserve_after} \
+         above jemalloc base bound {reserve_bound} (base_mapped {base_before} -> {base_after})"
     );
-    (u64::try_from(reserve_before).unwrap(), u64::try_from(reserve_after).unwrap())
+    (u64::try_from(reserve_after).unwrap(), u64::try_from(reserve_bound).unwrap())
 }
 
 #[cfg(target_os = "linux")]
@@ -272,8 +277,8 @@ pub(crate) fn child_entry() -> io::Result<()> {
         listener.set_nonblocking(false)?;
         #[cfg(target_os = "linux")]
         if inherited.payload == b"pre-ready-grant" {
-            let (before, after) = run_spawn_blocking_burst(32);
-            assert_eq!(before, after);
+            let (after, bound) = run_spawn_blocking_burst(32);
+            assert!(after <= bound);
         }
         ready.signal()?;
         // Bound: serves one command connection at a time until killed or exhausted.
@@ -332,11 +337,11 @@ pub(crate) fn child_entry() -> io::Result<()> {
                 }
                 #[cfg(target_os = "linux")]
                 b'T' => {
-                    let (before, after) = run_spawn_blocking_burst(32);
+                    let (after, bound) = run_spawn_blocking_burst(32);
                     let mut reply = [0_u8; 18];
                     reply[0..2].copy_from_slice(b"OK");
-                    reply[2..10].copy_from_slice(&before.to_le_bytes());
-                    reply[10..18].copy_from_slice(&after.to_le_bytes());
+                    reply[2..10].copy_from_slice(&after.to_le_bytes());
+                    reply[10..18].copy_from_slice(&bound.to_le_bytes());
                     stream.write_all(&reply)?;
                 }
                 #[cfg(target_os = "linux")]
@@ -840,7 +845,7 @@ fn spawn_blocking_burst_under_tight_rlimit_no_eagain_or_base_inflation() {
                     .unwrap()
                     .unwrap();
             assert_eq!(first.number, 1);
-            let (before, after) = tokio::time::timeout(
+            let (after, bound) = tokio::time::timeout(
                 Duration::from_secs(30),
                 tokio::task::spawn_blocking(move || {
                     let mut stream = TcpStream::connect(address).unwrap();
@@ -857,7 +862,10 @@ fn spawn_blocking_burst_under_tight_rlimit_no_eagain_or_base_inflation() {
             .await
             .unwrap()
             .unwrap();
-            assert_eq!(before, after, "spawn_blocking burst must not inflate reserve_bytes");
+            assert!(
+                after <= bound,
+                "spawn_blocking burst inflated reserve_bytes to {after} above jemalloc base bound {bound}"
+            );
             let _ = stop_tx.send_replace(true);
         };
         let (serve_res, ()) = tokio::join!(

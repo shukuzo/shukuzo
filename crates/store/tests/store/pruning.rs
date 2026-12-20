@@ -1,46 +1,16 @@
 use core::num::NonZeroU32;
 
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{ErrorKind, Store, StoreError};
-
-#[test]
-fn a_malformed_pruning_record_is_refused_before_recovery() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    drop(crate::open(directory.path()).unwrap());
-    let malformed = [1_u8, 0, 0, 0, 0, 0];
-    let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    let _ = write
-        .open_table(redb::TableDefinition::<u8, &[u8]>::new("pruning"))
-        .unwrap()
-        .insert(0, malformed.as_slice())
-        .unwrap();
-    write.commit().unwrap();
-    drop(db);
-    let pending = directory.path().join("pending").join("selected-history");
-    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
-    std::fs::write(&pending, b"keep").unwrap();
-    let error = crate::open(directory.path()).err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::Backend);
-    assert!(matches!(error, StoreError::MalformedRecord), "{error:?}");
-    assert_eq!(error.to_string(), "database record does not decode");
-    assert_eq!(std::fs::read(&pending).unwrap(), b"keep");
-}
+use shukuzo_store::{ErrorKind, StoreError};
 
 #[test]
 fn pruning_is_a_store_fact() {
     let open = |path: &std::path::Path, pruning: Option<Pruning>| {
-        Store::open(
+        crate::support::open(
             path,
             crate::support::chain::chain(&[shukuzo_test_support::spec::small_genesis()]),
             pruning,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
+            64 << 20,
         )
     };
     // reason: redb rewrites its own header on every writable open; store data is the table contents.

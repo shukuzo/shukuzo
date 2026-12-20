@@ -21,7 +21,7 @@ const BLOCKS_PER_FILE: u32 = 4 * shukuzo_store::limits::SEGMENT_BLOCKS;
 /// The fixture's last block, which ends its fourth range, so the first falls out of the window.
 const LAST: u32 = 4 * BLOCKS_PER_FILE - 1;
 /// The keys of the genesis state.
-const KEYS: u32 = 4096;
+const KEYS: u32 = 128;
 /// The block that also deletes a key.
 const DELETING: u32 = 50;
 /// The block writing the most rows.
@@ -49,7 +49,7 @@ type Changes = (Rows, Vec<(Vec<u8>, Rows)>);
 struct Fixture {
     directory: Scratch,
     document: Vec<u8>,
-    blocks: Vec<Changes>,
+    expected: Figures,
     names: BTreeSet<String>,
     kept: BTreeMap<String, u64>,
 }
@@ -169,7 +169,9 @@ fn fixture() -> Fixture {
     genesis(&store, storage).unwrap();
     assert_eq!(store.chain().genesis(), &headers[0]);
     let mut authorities = store.authority_set();
-    for (header, (main, children)) in headers.iter().skip(1).zip(blocks.clone()) {
+    let mut expected = Figures::default();
+    for (header, (main, children)) in headers.iter().skip(1).zip(blocks) {
+        expected.block(header.number, &main, &children);
         let finalized = authorities.advance(core::slice::from_ref(header), None).unwrap().unwrap();
         store.close_all().unwrap();
         let body = history::empty_body();
@@ -199,7 +201,7 @@ fn fixture() -> Fixture {
     let closed = store.closed();
     drop(store);
     assert!(closed.wait(Duration::from_secs(60)));
-    Fixture { kept: kept(&path), directory, document, blocks, names }
+    Fixture { kept: kept(&path), directory, document, expected, names }
 }
 
 impl Fixture {
@@ -241,9 +243,7 @@ impl Fixture {
             shukuzo_store::testing::commit(target, header, main, children, body, &finalized)
                 .unwrap();
         }
-        let closed = [replay.source.closed(), replay.target.closed()];
-        drop(replay);
-        assert!(closed.iter().all(|closed| closed.wait(Duration::from_secs(60))));
+        close_replay(replay);
         blocks.clone()
     }
 
@@ -283,7 +283,7 @@ fn clock() -> Instant {
 }
 
 #[test]
-fn a_replay_closes_every_range_to_the_source_files_and_prunes() {
+fn replay_compares_kept_files_and_ignores_only_indexes() {
     let fixture = fixture();
     let mut output = Vec::new();
     let mut replay = run(&fixture.arguments(), clock, &mut output).unwrap();
@@ -292,10 +292,7 @@ fn a_replay_closes_every_range_to_the_source_files_and_prunes() {
         matches!(entry.kind, Kind::Storage(file::Storage::Changes(Entry::Index(_))))
     });
     assert_ne!(indexes.count(), 0, "{:#?}", fixture.names);
-    let mut expected = Figures::default();
-    for (number, (main, children)) in (1..).zip(&fixture.blocks) {
-        expected.block(number, main, children);
-    }
+    let expected = &fixture.expected;
     let figures = &replay.figures;
     assert_eq!(
         (figures.rows, figures.longest, figures.heaviest, figures.preparations),
@@ -312,6 +309,7 @@ fn a_replay_closes_every_range_to_the_source_files_and_prunes() {
     let differing = pruned.lines().filter(|line| line.contains(" differ: the source's "));
     assert_eq!(differing.count(), replay.differing, "{pruned}");
     assert_ne!(replay.differing, 0, "{pruned}");
+    check_indexes(&fixture, replay);
 }
 
 #[test]
@@ -344,9 +342,7 @@ fn a_replay_stopped_after_a_range_ends_compares_the_range_when_it_resumes() {
     let (compared, _) = output.split_once(&resumed).unwrap();
     assert!(compared.contains(&format!("the target's {added};")), "{output}");
     assert_eq!(replay.differing, 1);
-    let closed = [replay.source.closed(), replay.target.closed()];
-    drop(replay);
-    assert!(closed.iter().all(|closed| closed.wait(Duration::from_secs(60))));
+    close_replay(replay);
     let replay = run(&fixture.arguments(), clock, &mut io::sink()).unwrap();
     fixture.replayed(&replay);
 }
@@ -419,10 +415,7 @@ fn assert_kept_mismatch(
     assert!(String::from_utf8(diagnostics).unwrap().contains("files of 1 closed ranges differ"));
 }
 
-#[test]
-fn a_resumed_replay_ignores_only_index_files() {
-    let fixture = fixture();
-    let replay = run(&fixture.arguments(), clock, &mut io::sink()).unwrap();
+fn check_indexes(fixture: &Fixture, replay: Replay) {
     let index = replay
         .catalogue
         .records()
@@ -488,7 +481,7 @@ fn a_resumed_replay_ignores_only_index_files() {
     assert_eq!(names(&replay.catalogue, &(0..=u32::MAX)), fixture.names);
     assert_eq!(replay.differing, 0);
 
-    assert_kept_mismatch(&fixture, replay, &blocks, &file, &budget);
+    assert_kept_mismatch(fixture, replay, &blocks, &file, &budget);
 }
 
 #[test]

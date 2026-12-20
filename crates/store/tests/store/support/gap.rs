@@ -77,13 +77,7 @@ pub(crate) fn warp(
             .collect(),
     )
     .unwrap();
-    // Bound: each close takes one pending snapshot or complete range until none remain.
-    while {
-        let _closing = store.import_lock().upgradable_read();
-        store.close().unwrap()
-    }
-    .is_some()
-    {}
+    crate::support::settle(store);
     let first = headers[0].number;
     for range in first / BLOCKS_PER_FILE..=last.number / BLOCKS_PER_FILE {
         let _ = shukuzo_store::testing::close_gap_blocks(

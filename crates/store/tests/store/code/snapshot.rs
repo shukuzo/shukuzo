@@ -67,7 +67,7 @@ fn runtime(typed: bool) -> Vec<u8> {
     } else {
         shukuzo_test_support::runtime::pallets_metadata(pallets)
     };
-    crate::code::metadata_code(1, 1, metadata)
+    shukuzo_test_support::runtime::metadata_code(1, 1, metadata)
 }
 
 #[test]
@@ -94,10 +94,13 @@ fn snapshot_counts_logical_writes() {
             .unwrap()
             .1
             .push(OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&vec![4])).unwrap());
-        let (_directory, store, headers, finalized, document) =
-            crate::code::signed_history(&states, 27, json!({}), &bodies, |_| {
-                shukuzo_store::pruning::Pruning::default()
-            });
+        let (_directory, store, headers, finalized, document) = crate::code::signed_history(
+            &states,
+            27,
+            json!({}),
+            &bodies,
+            shukuzo_store::pruning::Pruning::default(),
+        );
         for at in 1..states.len() {
             crate::code::commit_body(
                 &store,
@@ -133,11 +136,7 @@ fn snapshot_counts_logical_writes() {
                 let _ = written::storage(&store, &store, &bytes, &proven).unwrap();
             }
             if number == 31 {
-                {
-                    let _closing = store.import_lock().upgradable_read();
-                    store.close().map(|closed| assert_eq!(closed, Some(29..=31)))
-                }
-                .unwrap();
+                assert_eq!(crate::support::close(&store).unwrap(), Some(29..=31));
                 let changes = store
                     .changes(&Kind::Storage(file::Storage::Changes(entry.clone())), 28)
                     .unwrap();
@@ -156,11 +155,7 @@ fn snapshot_counts_logical_writes() {
                     Err(ref error) if error.kind() == ErrorKind::Unavailable
                 );
             } else if number == 63 {
-                {
-                    let _closing = store.import_lock().upgradable_read();
-                    store.close().map(|closed| assert_eq!(closed, Some(32..=63)))
-                }
-                .unwrap();
+                assert_eq!(crate::support::close(&store).unwrap(), Some(32..=63));
                 if store.pin(&Kind::Storage(file::Storage::Snapshot(entry.clone())), 63).is_ok() {
                     unexpected.push((typed, "storage", 64));
                 }
@@ -171,11 +166,7 @@ fn snapshot_counts_logical_writes() {
                     Err(ref error) if error.kind() == ErrorKind::Unavailable
                 );
             } else if number == 95 {
-                {
-                    let _closing = store.import_lock().upgradable_read();
-                    store.close().map(|closed| assert_eq!(closed, Some(64..=95)))
-                }
-                .unwrap();
+                assert_eq!(crate::support::close(&store).unwrap(), Some(64..=95));
                 if store.pin(&Kind::Storage(file::Storage::Snapshot(entry.clone())), 95).is_ok() {
                     unexpected.push((typed, "storage", 96));
                 }

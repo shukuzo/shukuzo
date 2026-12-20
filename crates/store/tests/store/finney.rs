@@ -106,19 +106,7 @@ fn finney_vectors_fold() {
     assert_eq!(headers.len(), 5_000);
 
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = shukuzo_store::Store::open(
-        directory.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let store = crate::support::open(directory.path(), chain, None, 8 << 20).unwrap();
     let mut state = store.authority_set();
     assert_eq!(state.set_id(), signing_set);
     let _ = state.advance(core::slice::from_ref(&header), None).unwrap().unwrap();
@@ -251,19 +239,7 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
         assert_eq!(chain.first_hard_fork(), (chain.genesis_hash(), 0));
         assert_eq!(chain.extension().hard_forks().len(), 1 + usize::from(checkpointed));
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = shukuzo_store::Store::open(
-            directory.path(),
-            chain,
-            None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-        .unwrap();
+        let store = crate::support::open(directory.path(), chain, None, 8 << 20).unwrap();
         let mut state = store.authority_set();
         let genesis = store.chain().genesis().clone();
         let _ = state.advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();

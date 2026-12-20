@@ -83,7 +83,7 @@ fn upgrade_block_storage_uses_executing_code() {
     ];
     let (_directory, store, headers, mut authority, _document) = history(&states, 4091, json!({}));
     crate::code::advance_through(&store, &mut authority, &headers, &states);
-    assert_eq!(crate::code::close(&store).unwrap(), Some(4093..=4095));
+    assert_eq!(crate::support::close(&store).unwrap(), Some(4093..=4095));
     assert_eq!(identity(&store, file::Storage::Changes(entry.clone()), 4092, 4092), before);
     assert_eq!(identity(&store, file::Storage::Changes(entry), 4092, 4094), after);
 }
@@ -101,10 +101,7 @@ fn history_begins_after_the_bootstrap_block() {
         state(&new, &stable, 3_u64.encode()),
     ];
     let (directory, store, headers, mut authority, document) = history(&states, 4093, json!({}));
-    let close = |store: &Store| {
-        let _closing = store.import_lock().upgradable_read();
-        store.close().unwrap()
-    };
+    let close = |store: &Store| crate::support::close(store).unwrap();
     let commit = |index: usize, finalized: &Finalized| {
         let changes = states[index]
             .iter()
@@ -263,7 +260,7 @@ fn first_range_reads_the_first_history_point() {
         }
     };
     check(false);
-    assert_eq!(crate::code::close(&store).unwrap(), Some(4095..=4095));
+    assert_eq!(crate::support::close(&store).unwrap(), Some(4095..=4095));
     check(true);
     let changes = store.changes(&Kind::Storage(file::Storage::Changes(code)), 4094).unwrap();
     assert_eq!(

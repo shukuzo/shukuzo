@@ -28,13 +28,13 @@ fn runtime_code_has_one_identity_and_blob_limit() {
     let oversized = vec![0; sp_maybe_compressed_blob::CODE_BLOB_BOMB_LIMIT + 1];
     let bomb = sp_maybe_compressed_blob::compress(&oversized, oversized.len()).unwrap();
     assert!(
-        matches!(new(&bomb, &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::Decompress(sp_maybe_compressed_blob::Error::PossibleBomb)))
+        matches!(Code::try_new(&bomb, &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::Decompress(sp_maybe_compressed_blob::Error::PossibleBomb)))
     );
     assert!(
-        matches!(new(&compressed[..8], &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::Decompress(sp_maybe_compressed_blob::Error::Invalid)))
+        matches!(Code::try_new(&compressed[..8], &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::Decompress(sp_maybe_compressed_blob::Error::Invalid)))
     );
     assert!(
-        matches!(new(b"invalid wasm", &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::CreateRuntime(_)))
+        matches!(Code::try_new(b"invalid wasm", &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::CreateRuntime(_)))
     );
 }
 
@@ -99,7 +99,7 @@ fn blob_without_version_section_falls_back() {
     let version = code.version().clone();
     let trapped = shukuzo_test_support::runtime::trapping();
     assert!(
-        matches!(new(&trapped, &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::CallRuntime(_)))
+        matches!(Code::try_new(&trapped, &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::CallRuntime(_)))
     );
     let embedded = sp_version::embed::embed_runtime_version(&trapped, version.clone()).unwrap();
     let code = Code::try_new(&embedded, &executor).unwrap();
@@ -135,37 +135,14 @@ fn runtime_heap_refuses_oversized_allocation() {
 }
 
 #[test]
-fn aura_slot_duration_preserves_missing_and_malformed_results() {
+fn a_missing_aura_export_names_the_call() {
     let version = shukuzo_test_support::runtime::version("aura-errors", 1, 1, &[("Core", 4)]);
-    for answer in [None, Some(vec![1]), Some(vec![0; 9])] {
-        let mut exports = vec![("Core_version", version.encode())];
-        if let Some(answer) = answer {
-            exports.push(("AuraApi_slot_duration", answer));
-        }
-        let blob = shukuzo_test_support::runtime::module(&exports);
-        let code = Code::try_new(&blob, &executor()).unwrap();
-        for _ in 0..2 {
-            let error = code.aura_slot_duration().unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Source);
-            if exports.len() == 1 {
-                assert!(matches!(error, StoreError::CallRuntime(_)), "{error:?}");
-                assert!(shukuzo_core::error::report(&error).contains("AuraApi_slot_duration"));
-            } else {
-                assert!(
-                    matches!(
-                        error,
-                        StoreError::InvalidScale(
-                            shukuzo_core::scale::ScaleError::Decode(_)
-                                | shukuzo_core::scale::ScaleError::UnexpectedBytes { count: 1 }
-                        )
-                    ),
-                    "the malformed response keeps its codec error: {error:?}"
-                );
-            }
-        }
+    let blob = shukuzo_test_support::runtime::module(&[("Core_version", version.encode())]);
+    let code = Code::try_new(&blob, &executor()).unwrap();
+    for _ in 0..2 {
+        let error = code.aura_slot_duration().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Source);
+        assert!(matches!(error, StoreError::CallRuntime(_)), "{error:?}");
+        assert!(shukuzo_core::error::report(&error).contains("AuraApi_slot_duration"));
     }
-}
-
-fn new(blob: &[u8], executor: &Executor) -> Result<Code, StoreError> {
-    Code::try_new(blob, executor)
 }

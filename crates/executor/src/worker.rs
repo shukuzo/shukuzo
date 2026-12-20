@@ -39,12 +39,7 @@ impl Worker {
     }
 
     /// The inherited form and its identity, even while a worker uses a different code.
-    pub fn head(&self) -> Option<(&[u8; form::HASH_BYTES], &Linked)> {
-        self.head.as_ref().map(|(hash, linked)| (hash, linked.as_ref()))
-    }
-
-    /// The inherited form as a shared handle, when pre-linked into this worker.
-    pub fn head_linked(&self) -> Option<(&[u8; form::HASH_BYTES], &Arc<Linked>)> {
+    pub fn head(&self) -> Option<(&[u8; form::HASH_BYTES], &Arc<Linked>)> {
         self.head.as_ref().map(|(hash, linked)| (hash, linked))
     }
 
@@ -139,8 +134,13 @@ fn initialize(config: &mut wasmtime::Config) -> Result<Linker<Bound<Guest, Growi
 fn attach(linker: &Linker<Bound<Guest, Growing>>, file: FormFile) -> Result<Linked, WasmError> {
     let metadata = file.file().metadata().map_err(form::access)?;
     let bytes = usize::try_from(metadata.len()).map_err(form::access)?;
-    let module = shukuzo_allocator::granted(bytes, || file.link(linker.engine()))
-        .map_err(|error| crate::format_module_error(&error))?;
+    let Some(linked) = shukuzo_allocator::try_granted(bytes, || file.link(linker.engine())) else {
+        return Err(WasmError::Other(format!(
+            "cannot create module: {}",
+            rustix::io::Errno::NOMEM
+        )));
+    };
+    let module = linked.map_err(|error| crate::format_module_error(&error))?;
     crate::instance_pre(linker, &module, MissingImports::Reject)
         .map(Linked)
         .map_err(crate::Refused::wasm)
@@ -228,7 +228,7 @@ mod tests {
 
         let worker = Arc::new(Worker::in_process(Some((&hash_v1, form_v1))).unwrap());
         let linked_v2 = Arc::new(worker.link(form_v2).unwrap());
-        let head = Arc::clone(worker.head_linked().unwrap().1);
+        let head = Arc::clone(worker.head().unwrap().1);
 
         assert!(head.exports("echo"));
         assert!(!head.exports("version_tag"));

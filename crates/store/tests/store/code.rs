@@ -4,7 +4,7 @@ use std::io::{Read as _, Seek as _, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array as _, ArrayRef, AsArray as _, FixedSizeBinaryBuilder, RecordBatch};
+use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, Field, Fields};
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::{Compact, Encode, Output};
@@ -12,11 +12,12 @@ use redb::ReadableDatabase as _;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_core::decode::program::Program;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration;
 use shukuzo_store::chain::Request;
-use shukuzo_store::code::declared::Held;
+use shukuzo_store::code::declared::{self, Definition, Held};
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::finality::AuthoritySet;
 use shukuzo_store::pruning::Pruning;
@@ -204,15 +205,7 @@ fn storage_runtime(
         },
         scale_info::meta_type::<()>(),
     );
-    metadata_code(spec, 1, RuntimeMetadataPrefixed::from(metadata))
-}
-
-fn metadata_code(
-    spec_version: u32,
-    system_version: u8,
-    metadata: RuntimeMetadataPrefixed,
-) -> Vec<u8> {
-    shukuzo_test_support::runtime::metadata_code(spec_version, system_version, metadata)
+    shukuzo_test_support::runtime::metadata_code(spec, 1, RuntimeMetadataPrefixed::from(metadata))
 }
 
 pub(crate) fn history(
@@ -220,12 +213,21 @@ pub(crate) fn history(
     first: u32,
     substitutes: Value,
 ) -> (Scratch, Arc<Store>, Vec<Header>, AuthoritySet, Vec<u8>) {
-    history_with_bodies(
-        states,
+    history_pruned(states, first, substitutes, Pruning::default())
+}
+
+fn history_pruned(
+    states: &[BTreeMap<Vec<u8>, Vec<u8>>],
+    first: u32,
+    substitutes: Value,
+    pruning: Pruning,
+) -> (Scratch, Arc<Store>, Vec<Header>, AuthoritySet, Vec<u8>) {
+    let headers = shukuzo_test_support::history::chain(
         first,
-        substitutes,
-        &vec![(StateVersion::V1, Vec::new()); states.len()],
-    )
+        H256::zero(),
+        states.iter().map(LayoutV1::<BlakeTwo256>::trie_root),
+    );
+    history_from_headers(states, headers, substitutes, pruning, hard_forks)
 }
 
 fn history_with_bodies(
@@ -234,37 +236,7 @@ fn history_with_bodies(
     substitutes: Value,
     bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
 ) -> (Scratch, Arc<Store>, Vec<Header>, AuthoritySet, Vec<u8>) {
-    history_keeping(states, first, substitutes, bodies, |_| Pruning::default())
-}
-
-/// Creates a keep-all store pruned to a recent window.
-fn history_window(
-    states: &[BTreeMap<Vec<u8>, Vec<u8>>],
-    first: u32,
-    substitutes: Value,
-    window: u32,
-) -> (Scratch, Arc<Store>, Vec<Header>, AuthoritySet, Vec<u8>) {
-    history_keeping(
-        states,
-        first,
-        substitutes,
-        &vec![(StateVersion::V1, Vec::new()); states.len()],
-        |_| Pruning {
-            states: Some(core::num::NonZeroU32::new(window).unwrap()),
-            blocks: Some(core::num::NonZeroU32::new(window).unwrap()),
-        },
-    )
-}
-
-/// Creates the store with the pruning the test declares; a store's pruning is fixed at creation.
-fn history_keeping(
-    states: &[BTreeMap<Vec<u8>, Vec<u8>>],
-    first: u32,
-    substitutes: Value,
-    bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
-    pruning: impl FnOnce(&Request) -> Pruning,
-) -> (Scratch, Arc<Store>, Vec<Header>, AuthoritySet, Vec<u8>) {
-    history_from(states, first, substitutes, bodies, pruning, hard_forks)
+    history_from(states, first, substitutes, bodies, Pruning::default(), hard_forks)
 }
 
 fn hard_forks(
@@ -285,7 +257,7 @@ fn history_from(
     first: u32,
     substitutes: Value,
     bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
-    pruning: impl FnOnce(&Request) -> Pruning,
+    pruning: Pruning,
     forks: impl FnOnce(
         &[Header],
     )
@@ -312,7 +284,7 @@ fn history_from_headers(
     states: &[BTreeMap<Vec<u8>, Vec<u8>>],
     headers: Vec<Header>,
     substitutes: Value,
-    pruning: impl FnOnce(&Request) -> Pruning,
+    pruning: Pruning,
     forks: impl FnOnce(
         &[Header],
     )
@@ -331,7 +303,6 @@ fn history_from_headers(
     .unwrap()
     .0;
     let directory = shukuzo_test_utils::directory::scratch();
-    let pruning = pruning(&chain);
     let store = shukuzo_store::testing::open(
         directory.path(),
         chain,
@@ -340,22 +311,7 @@ fn history_from_headers(
     );
     let mut authority = store.authority_set();
     let finalized = authority.advance(&headers[..1], None).unwrap().unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                states[0].iter().map(|(key, value)| {
-                    Ok(shukuzo_store::Row {
-                        child: None,
-                        key: key.clone(),
-                        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                    })
-                }),
-                finalized.header(),
-                None,
-            )
-            .unwrap();
-    }
+    shukuzo_store::testing::bootstrap(&store, crate::support::rows(&states[0]), &finalized);
     (directory, store, headers, authority, document)
 }
 
@@ -400,21 +356,17 @@ static RECORDED_STATES: std::sync::LazyLock<RecordedStates> = std::sync::LazyLoc
     }
 });
 
-fn recorded_states() -> &'static RecordedStates {
-    &RECORDED_STATES
-}
-
 fn recorded_history(
     states: &[BTreeMap<Vec<u8>, Vec<u8>>],
     first: u32,
 ) -> (Scratch, Arc<Store>, Vec<Header>, AuthoritySet, Vec<u8>) {
-    let recorded = recorded_states();
+    let recorded = &RECORDED_STATES;
     let roots = states.iter().map(|state| {
         let index = recorded.states.iter().position(|input| input == state).unwrap();
         (recorded.roots[index], recorded.body)
     });
     let headers = shukuzo_test_support::history::headers(first, H256::zero(), roots);
-    history_from_headers(states, headers, json!({}), |_| Pruning::default(), hard_forks)
+    history_from_headers(states, headers, json!({}), Pruning::default(), hard_forks)
 }
 
 /// One configured authority and one verified last-block proof, projected to its ancestors.
@@ -423,7 +375,7 @@ fn signed_history(
     first: u32,
     substitutes: Value,
     bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
-    pruning: impl FnOnce(&Request) -> Pruning,
+    pruning: Pruning,
 ) -> (Scratch, Arc<Store>, Vec<Header>, Vec<shukuzo_store::finality::Finalized>, Vec<u8>) {
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
     let (directory, store, headers, mut authority, document) =
@@ -497,18 +449,15 @@ fn attempt(
     extrinsics: &[OpaqueExtrinsic],
 ) -> Result<(), StoreError> {
     let changes = shukuzo_test_support::history::changes(before, after);
-    let _ = {
-        let _closing = store.import_lock().upgradable_read();
-        store.close()
-    }
-    .unwrap();
-    let _import = store.import_lock().write();
-    store.commit(
-        Materialized::received(&store.state()?, header.clone(), changes, Vec::new())?,
+    let _ = crate::support::close(store).unwrap();
+    shukuzo_store::testing::commit(
+        store,
+        header.clone(),
+        changes,
+        Vec::new(),
         extrinsics.encode(),
-        finalized.justification(),
-    )?;
-    Ok(())
+        finalized,
+    )
 }
 
 /// Opens the store at `path` over the chain `document` declares.
@@ -525,7 +474,7 @@ fn open_over(
     executor: &shukuzo_executor::Executor,
     cache_bytes: u64,
 ) -> Result<Arc<Store>, StoreError> {
-    Store::open(
+    crate::support::open(
         path,
         Request::try_new(
             document,
@@ -535,13 +484,7 @@ fn open_over(
         )?
         .0,
         pruning,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes },
-        },
-        None,
-        &crate::RANDOMNESS,
+        cache_bytes,
     )
 }
 
@@ -565,13 +508,14 @@ fn through_file_range(
     states: &[BTreeMap<Vec<u8>, Vec<u8>>],
     first: u32,
 ) -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
-    let blocks = 16;
-    let last = first + states.len() as u32 - 1;
-    let end = last / blocks * blocks + blocks - 1;
-    let mut states = states.to_vec();
-    let state = states.last().unwrap().clone();
-    states.resize(states.len() + (end - last) as usize, state);
-    states
+    let mut extended = states.to_vec();
+    extended.resize(through_length(first, states.len()), states.last().unwrap().clone());
+    extended
+}
+
+fn through_length(first: u32, length: usize) -> usize {
+    let end = first + length as u32;
+    length + (end.next_multiple_of(16) - end) as usize
 }
 
 /// `bodies` continued with empty bodies through the end of the file range holding their last
@@ -580,11 +524,8 @@ fn bodies_through_file_range(
     bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
     first: u32,
 ) -> Vec<(StateVersion, Vec<OpaqueExtrinsic>)> {
-    let blocks = 16;
-    let last = first + bodies.len() as u32 - 1;
-    let end = last / blocks * blocks + blocks - 1;
     let mut bodies = bodies.to_vec();
-    bodies.resize(bodies.len() + (end - last) as usize, (StateVersion::V1, Vec::new()));
+    bodies.resize(through_length(first, bodies.len()), (StateVersion::V1, Vec::new()));
     bodies
 }
 
@@ -673,15 +614,7 @@ fn bootstrapped_from(
         Some(finalized) => finalized[at].clone(),
         None => authority.advance(core::slice::from_ref(&headers[at]), None).unwrap().unwrap(),
     };
-    shukuzo_store::testing::bootstrap(
-        &store,
-        states[at].iter().map(|(key, value)| shukuzo_store::Row {
-            child: None,
-            key: key.clone(),
-            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-        }),
-        &bootstrap,
-    );
+    shukuzo_store::testing::bootstrap(&store, crate::support::rows(&states[at]), &bootstrap);
     for index in at + 1..states.len() {
         if let Some(finalized) = finalized {
             commit_body(
@@ -703,7 +636,7 @@ fn bootstrapped_from(
             );
         }
     }
-    settle(&store).unwrap();
+    crate::support::settle(&store);
     (directory, store)
 }
 
@@ -719,22 +652,6 @@ fn closed_file(
 ) -> Vec<u8> {
     let (_directory, store) = bootstrapped(document, headers, states, bodies, at);
     file(&store, kind, from).unwrap()
-}
-
-pub(crate) fn close(store: &Store) -> Result<Option<core::ops::RangeInclusive<u32>>, StoreError> {
-    let _closing = store.import_lock().upgradable_read();
-    store.close()
-}
-
-/// Closes every pending file range of `store`, as an import does after each block.
-fn settle(store: &Store) -> Result<(), StoreError> {
-    while {
-        let _closing = store.import_lock().upgradable_read();
-        store.close()?
-    }
-    .is_some()
-    {}
-    Ok(())
 }
 
 /// The snapshots of `entry` that a receiver holding no bootstrap imports before the changes of a
@@ -754,7 +671,7 @@ fn bootstrap_snapshots(store: &Arc<Store>, entry: &[u8], first: u32) -> [Vec<u8>
 /// A standalone input for typed-import tests, extracted from the recorded packed region.
 /// Closing completes before selection; none where closing wrote no region.
 fn file(store: &Arc<Store>, kind: &Kind, from: u32) -> Option<Vec<u8>> {
-    settle(store).unwrap();
+    crate::support::settle(store);
     match store.pin(kind, from) {
         Ok(pin) => {
             let mut bytes = Vec::new();
@@ -892,83 +809,39 @@ fn typed_batches(
     typed_rows(store, entry, native_rows(changes)?)
 }
 
-fn find_storage_in_pallets<F: scale_info::form::Form>(
-    pallets: &[v14::PalletMetadata<F>],
+fn storage_at(
+    view: &shukuzo_store::ReadView,
+    block: u32,
     prefix: &[u8; 32],
-) -> Option<(String, String)>
-where
-    F::String: AsRef<str>,
-{
-    for pallet in pallets {
-        if let Some(storage) = &pallet.storage {
-            for entry in &storage.entries {
-                if frame_decode::storage::encode_storage_key_prefix(
-                    storage.prefix.as_ref(),
-                    entry.name.as_ref(),
-                ) == *prefix
-                {
-                    return Some((
-                        String::from(pallet.name.as_ref()),
-                        String::from(entry.name.as_ref()),
-                    ));
-                }
-            }
+    charge: &mut Charge,
+) -> Result<Option<declared::Resolved>, StoreError> {
+    let state = code::state(block).0;
+    let mut names = declared::Definitions::try_new(view, declared::Kind::Storage, state, None)?;
+    while let Some(run) = names.next_run(charge)? {
+        if run.states().contains(&state)
+            && run.reason().is_none()
+            && let Definition::Storage { prefix: found, .. } = run.definition(charge)?
+            && found == *prefix
+        {
+            let (pallet, name) = run.name();
+            let name =
+                declared::StorageName { pallet: pallet.into(), name: name.into(), prefix: found };
+            return view.storage_at(&name, block, charge).map(Some);
         }
     }
-    None
-}
-
-macro_rules! find_storage_in {
-    ($meta:ident, $prefix:ident) => {{
-        let mut found = None;
-        for pallet in &$meta.pallets {
-            if let Some(storage) = &pallet.storage {
-                for entry in &storage.entries {
-                    if frame_decode::storage::encode_storage_key_prefix(
-                        &storage.prefix,
-                        &entry.name,
-                    ) == *$prefix
-                    {
-                        found = Some((pallet.name.clone(), entry.name.clone()));
-                        break;
-                    }
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-        found
-    }};
-}
-
-fn storage_name(
-    metadata: &frame_metadata::RuntimeMetadata,
-    prefix: &[u8; 32],
-) -> Option<(String, String)> {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "only V14 to V16 have portable pallets")]
-    match metadata {
-        frame_metadata::RuntimeMetadata::V14(meta) => {
-            find_storage_in_pallets(&meta.pallets, prefix)
-        }
-        frame_metadata::RuntimeMetadata::V15(meta) => find_storage_in!(meta, prefix),
-        frame_metadata::RuntimeMetadata::V16(meta) => find_storage_in!(meta, prefix),
-        _ => None,
-    }
+    Ok(None)
 }
 
 fn compile_body(
     view: &shukuzo_store::ReadView,
     state: u32,
-    definition: &code::declared::Definition,
-    charge: &mut shukuzo_core::memory::Charge,
+    definition: &Definition,
+    charge: &mut Charge,
 ) -> Result<shukuzo_core::extrinsic::table::DeclaredBody, StoreError> {
-    let code::declared::Definition::Extension(envelope) = definition else {
+    let Definition::Extension(envelope) = definition else {
         panic!("expected extension definition")
     };
-    let align_tree = |name: &str,
-                      tree: &declaration::Tree,
-                      charge: &mut shukuzo_core::memory::Charge| {
+    let align_tree = |name: &str, tree: &declaration::Tree, charge: &mut Charge| {
         let (_, outers) = view.outers_at(state, &[tree], &envelope.definitions, charge)?;
         let binding = shukuzo_core::decode::program::declared::Binding {
             tree,
@@ -1019,109 +892,41 @@ fn compile_body(
 }
 
 fn decode_declared_storage(
-    view: &shukuzo_store::ReadView,
-    state: u32,
-    definition: &code::declared::Definition,
+    resolved: &declared::Resolved,
     batch: &RecordBatch,
-    charge: &mut shukuzo_core::memory::Charge,
+    charge: &mut Charge,
 ) -> Result<RecordBatch, StoreError> {
-    let code::declared::Definition::Storage { entry: storage, prefix: _ } = definition else {
-        panic!("expected storage definition")
+    let storage = resolved.storage();
+    let compile = |name: &str, tree: &declaration::Tree, charge: &mut Charge| {
+        let binding = resolved.bind(tree, &storage.definitions)?;
+        let declaration = Declaration::bound(name, &binding, charge).unwrap();
+        let domain = Domain::new_charged(&[declaration], charge).unwrap();
+        Ok::<_, StoreError>(Program::declared(&binding, &domain.selection(), charge).unwrap())
     };
-    let rows = batch.num_rows();
+    let programs = storage
+        .root
+        .keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| compile(&format!("key_{index}"), key, charge))
+        .collect::<Result<Vec<_>, _>>()?;
     let suffixes = batch.column(0).as_binary::<i32>();
-    let mut slices: Vec<&[u8]> = (0..rows).map(|row| suffixes.value(row)).collect();
-    let mut fields = Vec::new();
-    let mut columns: Vec<ArrayRef> = Vec::new();
-
-    for (position, hasher) in storage.root.hashers.iter().enumerate() {
-        let name = format!("key_{position}");
-        let (hash_len, reversible) = match hasher {
-            v14::StorageHasher::Identity => (0_usize, true),
-            v14::StorageHasher::Twox64Concat => (8, true),
-            v14::StorageHasher::Blake2_128Concat => (16, true),
-            v14::StorageHasher::Blake2_128 | v14::StorageHasher::Twox128 => (16, false),
-            v14::StorageHasher::Blake2_256 | v14::StorageHasher::Twox256 => (32, false),
-        };
-        if reversible {
-            let key_tree = &storage.root.keys[position];
-            let (_, outers) = view.outers_at(state, &[key_tree], &storage.definitions, charge)?;
-            let binding = shukuzo_core::decode::program::declared::Binding {
-                tree: key_tree,
-                definitions: &storage.definitions,
-                outer: outers.each_ref().map(Option::as_ref),
-            };
-            let decl = Declaration::bound(&name, &binding, charge).unwrap();
-            let domain = Domain::new_charged(&[decl], charge).unwrap();
-            let program = Program::declared(&binding, &domain.selection(), charge).unwrap();
-            let mut decoder = program.decoder(rows, charge)?;
-            for slice in &mut slices {
-                let (_, tail) =
-                    slice.split_at_checked(hash_len).ok_or(StoreError::InvalidStorageKey(
-                        shukuzo_core::storage::StorageError::UnexpectedEnd {
-                            part: position,
-                            available: slice.len(),
-                        },
-                    ))?;
-                let (next, rest) = decoder.append(tail, charge)?;
-                *slice = rest;
-                decoder = next;
-            }
-            let column = decoder.finish(charge)?;
-            fields.push(domain.field().as_ref().clone());
-            columns.push(Arc::clone(column.value()));
-        } else {
-            let mut builder = FixedSizeBinaryBuilder::with_capacity(
-                rows,
-                i32::try_from(hash_len).expect("hash length fits i32"),
-            );
-            for slice in &mut slices {
-                let (head, tail) =
-                    slice.split_at_checked(hash_len).ok_or(StoreError::InvalidStorageKey(
-                        shukuzo_core::storage::StorageError::UnexpectedEnd {
-                            part: position,
-                            available: slice.len(),
-                        },
-                    ))?;
-                builder.append_value(head).expect("hash length matches");
-                *slice = tail;
-            }
-            fields.push(Field::new(
-                name,
-                DataType::FixedSizeBinary(i32::try_from(hash_len).expect("hash length fits i32")),
-                false,
-            ));
-            columns.push(Arc::new(builder.finish()));
-        }
-    }
-    for rest in slices {
-        if !rest.is_empty() {
-            return Err(StoreError::InvalidStorageKey(
-                shukuzo_core::storage::StorageError::UnexpectedBytes { count: rest.len() },
-            ));
-        }
-    }
-
-    fields.push(Field::new("block", DataType::UInt32, false));
-    columns.push(Arc::clone(batch.column(1)));
-    fields.push(Field::new("hashed", DataType::Boolean, true));
-    columns.push(Arc::clone(batch.column(2)));
-
-    let (_, outers) =
-        view.outers_at(state, &[&storage.root.value], &storage.definitions, charge)?;
-    let binding = shukuzo_core::decode::program::declared::Binding {
-        tree: &storage.root.value,
-        definitions: &storage.definitions,
-        outer: outers.each_ref().map(Option::as_ref),
-    };
-    let decl = Declaration::bound("value", &binding, charge).unwrap();
-    let domain = Domain::new_charged(&[decl], charge).unwrap();
-    let program = Program::declared(&binding, &domain.selection(), charge).unwrap();
+    let keys = shukuzo_core::storage::KeyBatch::try_new(
+        &programs,
+        &storage.root.hashers().collect::<Vec<_>>(),
+        &(0..batch.num_rows()).map(|row| suffixes.value(row)).collect::<Vec<_>>(),
+        charge,
+    )?;
+    let (mut fields, mut columns): (Vec<_>, Vec<_>) =
+        keys.columns().map(|(field, array)| (field, Arc::clone(array))).unzip();
+    fields.extend_from_slice(&batch.schema().fields()[1..3]);
+    columns.extend_from_slice(&batch.columns()[1..3]);
+    let program = compile("value", &storage.root.value, charge)?;
     let raw_values = batch.column(3).as_binary::<i32>();
-    let mut decoder = program.decoder(rows, charge)?;
-    for row in 0..rows {
-        if raw_values.is_valid(row) {
-            let (next, rest) = decoder.append(raw_values.value(row), charge)?;
+    let mut decoder = program.decoder(batch.num_rows(), charge)?;
+    for value in raw_values {
+        if let Some(value) = value {
+            let (next, rest) = decoder.append(value, charge)?;
             if !rest.is_empty() {
                 return Err(StoreError::UnexpectedBytes);
             }
@@ -1131,7 +936,7 @@ fn decode_declared_storage(
         }
     }
     let decoded = decoder.finish(charge)?;
-    fields.push(domain.field().as_ref().clone().with_nullable(true));
+    fields.push(Arc::new(decoded.field().as_ref().clone().with_nullable(true)));
     columns.push(Arc::clone(decoded.value()));
 
     Ok(RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)?)
@@ -1147,7 +952,8 @@ fn typed_rows(
         blocks.entry(row.block).or_default().push(row);
     }
     let mut output = Vec::new();
-    let mut charge = shukuzo_core::memory::Charge::default();
+    let mut charge = Charge::default();
+    let view = store.read_view();
     for (block, rows) in blocks {
         let batch = shukuzo_store::import::batch(
             entry,
@@ -1155,55 +961,31 @@ fn typed_rows(
             shukuzo_store::import::Keys::Suffix,
             shukuzo_store::import::Empty::Include,
         )?;
-        let state = code::state(block).0;
         if *entry == Entry::Extrinsics {
-            let view = store.read_view();
-            let found =
-                view.declarations(code::declared::Kind::Extension, "", "", state, &mut charge)?;
-            if let Some((_, Held::Typed { declared: Some((definition, _)), retained: _ })) =
-                found.last()
-            {
-                let body = compile_body(&view, state, definition, &mut charge)?;
-                let raw = batch.column(3).as_binary::<i32>();
-                let values: Vec<Option<&[u8]>> = (0..batch.num_rows())
-                    .map(|row| raw.is_valid(row).then(|| raw.value(row)))
-                    .collect();
+            let found = view.declaration_runs(
+                declared::Kind::Extension,
+                "",
+                "",
+                &(block..=block),
+                &mut charge,
+            )?;
+            if let Some((_, Held::Typed { declared: Some((definition, _)), .. })) = found.last() {
+                let body = compile_body(&view, code::state(block).0, definition, &mut charge)?;
+                let values: Vec<_> = batch.column(3).as_binary::<i32>().iter().collect();
                 let decoded = body.decode(&values, &mut charge)?;
+                let mut columns = batch.columns()[..3].to_vec();
+                columns.push(decoded);
                 output.push(RecordBatch::try_new(
                     shukuzo_store::schema::extrinsics(body.field()),
-                    vec![
-                        Arc::clone(batch.column(0)),
-                        Arc::clone(batch.column(1)),
-                        Arc::clone(batch.column(2)),
-                        decoded,
-                    ],
+                    columns,
                 )?);
                 continue;
             }
         } else if let Entry::Main(shukuzo_core::merkle::Key::Prefix(prefix)) = entry
-            && let Some(metadata) = declaration(store, block)?
-            && let Some((pallet, name)) = storage_name(&metadata.original().1, prefix)
+            && let Some(storage) = storage_at(&view, block, prefix, &mut charge)?
         {
-            let view = store.read_view();
-            let found = view.declarations(
-                code::declared::Kind::Storage,
-                &pallet,
-                &name,
-                state,
-                &mut charge,
-            )?;
-            if let Some((_, Held::Typed { declared: Some((definition, _)), retained: _ })) =
-                found.last()
-            {
-                output.push(decode_declared_storage(
-                    &view,
-                    state,
-                    definition,
-                    &batch,
-                    &mut charge,
-                )?);
-                continue;
-            }
+            output.push(decode_declared_storage(&storage, &batch, &mut charge)?);
+            continue;
         }
         output.push(batch);
     }
@@ -1231,8 +1013,7 @@ fn materialized_changes_require_their_parent() {
     let parent = store.state().unwrap();
     advance(&store, &mut authority, &headers[1], &initial, &first);
     {
-        let _closing = store.import_lock().upgradable_read();
-        assert_eq!(store.close().unwrap(), Some(101..=101));
+        assert_eq!(crate::support::close(&store).unwrap(), Some(101..=101));
     }
     let finalized = authority.advance(&headers[2..], None).unwrap().unwrap();
     let _import = store.import_lock().write();
@@ -1267,7 +1048,7 @@ fn materialized_changes_require_their_parent() {
 
 #[test]
 fn code_selection_pinned() {
-    let recorded = recorded_states();
+    let recorded = &RECORDED_STATES;
     // reason: the pinned SDK applies an upgrade by writing `:code`, which the next block executes.
     let states = [0, 1, 3, 3, 0].map(|index| recorded.states[index].clone());
     let (_directory, store, headers, mut authority, _document) = recorded_history(&states, 0);
@@ -1351,13 +1132,8 @@ fn code_selection_pinned() {
                 (BlakeTwo256::trie_root(pairs, version), body)
             }),
         );
-        let (_directory, store, headers, mut authority, document) = history_from_headers(
-            &states,
-            headers,
-            declarations,
-            |_| Pruning::default(),
-            hard_forks,
-        );
+        let (_directory, store, headers, mut authority, document) =
+            history_from_headers(&states, headers, declarations, Pruning::default(), hard_forks);
         let mut expected = [Vec::new(), Vec::new()];
         for (index, state) in states.iter().enumerate() {
             if index > 0 {
@@ -1529,9 +1305,16 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
         } else {
             json!({})
         };
-        let (directory, store, headers, mut authority, document) =
-            history_window(&states, 28, substitutes, 1);
-        assert_eq!(close(&store).unwrap(), Some(28..=28));
+        let (directory, store, headers, mut authority, document) = history_pruned(
+            &states,
+            28,
+            substitutes,
+            Pruning {
+                states: core::num::NonZeroU32::new(1),
+                blocks: core::num::NonZeroU32::new(1),
+            },
+        );
+        assert_eq!(crate::support::close(&store).unwrap(), Some(28..=28));
         let mut earlier = None;
         for index in 1..4 {
             advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
@@ -1545,7 +1328,7 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
             let captured = store
                 .code_history(&head, 28..=31, CallContext::Onchain, Some(&crate::budget()))
                 .unwrap();
-            assert_eq!(close(&store).unwrap(), Some(30..=31));
+            assert_eq!(crate::support::close(&store).unwrap(), Some(30..=31));
             let runs = code::prepare(
                 captured.sources(),
                 captured.context(),
@@ -1806,11 +1589,11 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
         for index in 5..states.len() {
             // reason: advancing block 64 would close the completed range before its import.
             if headers[index].number == 64 {
-                assert_eq!(close(&store).unwrap(), Some(32..=63));
+                assert_eq!(crate::support::close(&store).unwrap(), Some(32..=63));
             }
             advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
         }
-        assert_eq!(close(&store).unwrap(), None);
+        assert_eq!(crate::support::close(&store).unwrap(), None);
         let replacement = (snapshot.clone(), 63);
         let recorded = entry_records(&store, &snapshot, &changes);
         assert_eq!(recorded.get(&replacement), Some(&shukuzo_store::file::Range::Snapshot(63)));
@@ -1860,13 +1643,7 @@ fn a_substitute_added_past_the_head_is_read_once_reached() {
     let store = crate::open_input(directory.path(), &spec).unwrap();
     let declarations = store
         .read_view()
-        .declarations(
-            code::declared::Kind::Storage,
-            "Example",
-            "Encoded",
-            4,
-            &mut shukuzo_core::memory::Charge::default(),
-        )
+        .declarations(declared::Kind::Storage, "Example", "Encoded", 4, &mut Charge::default())
         .unwrap()
         .into_iter()
         .map(|(state, held)| match held {
@@ -1898,7 +1675,7 @@ fn a_substitute_added_past_the_head_is_read_once_reached() {
             vec![(2..=3, hashes[0], None), (4..=5, hashes[1], Some(4))]
         );
     }
-    settle(&store).unwrap();
+    crate::support::settle(&store);
     {
         let changes = store
             .changes(&Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))), 1)
@@ -1978,12 +1755,12 @@ fn kept_code_matches_imported_head() {
     // reason: a state above the committed head is not kept, so availability refuses its code.
     let refused = store.code_at(&future, CallContext::Offchain).err().unwrap();
     assert!(matches!(refused, StoreError::MissingCode { block: 33 }), "{refused:?}");
-    assert_eq!(close(&store).unwrap(), Some(30..=30));
+    assert_eq!(crate::support::close(&store).unwrap(), Some(30..=30));
     for index in 1..states.len() {
         advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
         imported.push(authority.head().unwrap().clone());
         if index == 1 {
-            assert_eq!(close(&store).unwrap(), Some(31..=31));
+            assert_eq!(crate::support::close(&store).unwrap(), Some(31..=31));
             let _ = store.pin(&Kind::Chain(shukuzo_store::file::Chain::Block), 29).unwrap();
         }
         for (point, head) in core::iter::once(&first).chain(&imported).enumerate() {
@@ -2238,11 +2015,9 @@ fn schema_range_partitions_by_entry() {
     let states = through_file_range(&states, first);
     let (_directory, store, headers, mut authority, _document) = history(&states, first, json!({}));
     advance_through(&store, &mut authority, &headers, &states);
-    settle(&store).unwrap();
-    let runs = store
-        .read_view()
-        .runtime_runs(&(first + 1..=first + 5), &mut shukuzo_core::memory::Charge::default())
-        .unwrap();
+    crate::support::settle(&store);
+    let runs =
+        store.read_view().runtime_runs(&(first + 1..=first + 5), &mut Charge::default()).unwrap();
     let identities: BTreeSet<_> =
         runs.iter().map(|run| run.resolution.as_ref().unwrap().identity).collect();
     assert_eq!(identities.len(), 3);
@@ -2251,14 +2026,14 @@ fn schema_range_partitions_by_entry() {
         let rows = store
             .read_view()
             .declarations(
-                code::declared::Kind::Storage,
+                declared::Kind::Storage,
                 "Example",
                 name,
                 first + 4,
-                &mut shukuzo_core::memory::Charge::default(),
+                &mut Charge::default(),
             )
             .unwrap();
-        let blocks: Vec<(u32, Arc<code::declared::Definition>)> = (first + 1..=first + 5)
+        let blocks: Vec<(u32, Arc<Definition>)> = (first + 1..=first + 5)
             .map(|block| {
                 let state = code::state(block).0;
                 let (_, held) = rows.iter().rev().find(|(at, _)| *at <= state).unwrap();
@@ -2302,7 +2077,7 @@ fn typed_file_rejects_invalid_rows() {
             history(&states, first, json!({}));
         advance_through(&store, &mut authority, &headers, &states);
         let canonical = last == Compact(7_u32).encode();
-        settle(&store).unwrap();
+        crate::support::settle(&store);
         let changes = store
             .changes(
                 &Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))),
@@ -2370,7 +2145,7 @@ fn typed_values_preserve_presence() {
             vec![Some(false)],
         ),
     ] {
-        settle(store).unwrap();
+        crate::support::settle(store);
         let changes = store.changes(&kind, from).unwrap();
         let batches = typed_batches(store, &changes).unwrap();
         let mut values = Vec::new();
@@ -2433,7 +2208,7 @@ fn typed_files_keep_recursive_values_opaque() {
     let states = through_file_range(&states, first);
     let (_directory, store, headers, mut authority, _document) = history(&states, first, json!({}));
     advance_through(&store, &mut authority, &headers, &states);
-    settle(&store).unwrap();
+    crate::support::settle(&store);
     let changes = store
         .changes(
             &Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))),
@@ -2457,7 +2232,7 @@ fn typed_files_keep_recursive_values_opaque() {
     let states = through_file_range(&states, first);
     let (_directory, store, headers, mut authority, _document) = history(&states, first, json!({}));
     advance_through(&store, &mut authority, &headers, &states);
-    settle(&store).unwrap();
+    crate::support::settle(&store);
     let changes = store
         .changes(
             &Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))),
@@ -2482,7 +2257,7 @@ fn typed_files_keep_recursive_values_opaque() {
     let states = through_file_range(&states, first);
     let (_directory, store, headers, mut authority, _document) = history(&states, first, json!({}));
     advance_through(&store, &mut authority, &headers, &states);
-    settle(&store).unwrap();
+    crate::support::settle(&store);
     let changes = store
         .changes(
             &Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))),
@@ -2542,7 +2317,7 @@ fn typed_keys_preserve_native_sdk_order() {
         let (_directory, store, headers, mut authority, _document) =
             history(&states, first_block, json!({}));
         advance_through(&store, &mut authority, &headers, &states);
-        settle(&store).unwrap();
+        crate::support::settle(&store);
         let changes = store
             .changes(
                 &Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned()))),
@@ -2577,7 +2352,7 @@ fn typed_keys_preserve_native_sdk_order() {
         let (_directory, store, headers, mut authority, _document) =
             history(&states, first_block, json!({}));
         advance_through(&store, &mut authority, &headers, &states);
-        settle(&store).unwrap();
+        crate::support::settle(&store);
         let changes = store
             .changes(
                 &Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned()))),
@@ -2608,7 +2383,7 @@ fn typed_keys_preserve_native_sdk_order() {
     let states = through_file_range(&states, first);
     let (_directory, store, headers, mut authority, _document) = history(&states, first, json!({}));
     advance_through(&store, &mut authority, &headers, &states);
-    settle(&store).unwrap();
+    crate::support::settle(&store);
     let changes = store
         .changes(
             &Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned()))),
@@ -2728,7 +2503,7 @@ fn native_and_typed_keys_reconstruct_all_sdk_hashers() {
         };
         let stored =
             stored.into_iter().filter(|key| key.starts_with(prefix)).cloned().collect::<Vec<_>>();
-        settle(store).unwrap();
+        crate::support::settle(store);
         let changes = store.changes(&Kind::Storage(kind.clone()), from).unwrap();
         let native = native_rows(&changes).unwrap();
         assert_eq!(native.len(), stored.len(), "{kind:?} native rows");
@@ -2788,13 +2563,13 @@ fn block_files_keep_the_file_range_at_bootstrap() {
     let code = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
     let states = vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]); 33];
     let (_directory, store, headers, mut authority, _document) = history(&states, 31, json!({}));
-    assert_eq!(close(&store).unwrap(), Some(31..=31));
+    assert_eq!(crate::support::close(&store).unwrap(), Some(31..=31));
     advance_through(&store, &mut authority, &headers, &states);
-    assert_eq!(close(&store).unwrap(), Some(33..=63));
+    assert_eq!(crate::support::close(&store).unwrap(), Some(33..=63));
     for (from, to) in [(31, 32), (32, 64)] {
         let pin = store.pin(&Kind::Chain(shukuzo_store::file::Chain::Block), from).unwrap();
         let captured = store.blocks(authority.head().unwrap(), from..=to - 1, None).unwrap();
-        let mut retained = shukuzo_core::memory::Charge::default();
+        let mut retained = Charge::default();
         let actual = captured
             .headers(
                 from..=to - 1,
@@ -2880,7 +2655,7 @@ fn closing_raw_files_cross_schema_ranges() {
         let (_directory, store, headers, mut authority, _document) =
             history(&states, 27, json!({}));
         advance_through(&store, &mut authority, &headers[..5], &states[..5]);
-        assert_eq!(close(&store).unwrap(), Some(29..=31));
+        assert_eq!(crate::support::close(&store).unwrap(), Some(29..=31));
         for prefix in [stable, encoded] {
             let entry = Entry::Main(Entry::of(&prefix).into_owned());
             for (kind, expected) in [
@@ -2927,7 +2702,7 @@ fn closing_raw_files_cross_schema_ranges() {
             );
         }
         advance_through(&store, &mut authority, &headers[4..], &states[4..]);
-        assert_eq!(close(&store).unwrap(), Some(32..=63));
+        assert_eq!(crate::support::close(&store).unwrap(), Some(32..=63));
         for entry in [stable, encoded] {
             assert_matches!(
                 store.pin(&Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(&entry).into_owned()))),
@@ -2992,17 +2767,11 @@ fn typed_declaration_errors_are_exact() {
             continue;
         }
         advance_through(&store, &mut authority, &headers, &states);
-        settle(&store).unwrap();
+        crate::support::settle(&store);
         let view = store.read_view();
         let state = first + 1;
         let rows = view
-            .declarations(
-                code::declared::Kind::Storage,
-                "Example",
-                entry,
-                state,
-                &mut shukuzo_core::memory::Charge::default(),
-            )
+            .declarations(declared::Kind::Storage, "Example", entry, state, &mut Charge::default())
             .unwrap();
         match expected {
             "metadata" => {
@@ -3044,7 +2813,7 @@ fn typed_declaration_errors_are_exact() {
 
 #[test]
 fn historical_code_is_bound_to_points() {
-    let recorded = recorded_states();
+    let recorded = &RECORDED_STATES;
     let states = [0, 1, 2, 3, 3].map(|index| recorded.states[index].clone());
     let states = after_bootstrap(&states);
     let first = first_before_file_end(states.len());
@@ -3097,7 +2866,7 @@ fn historical_code_is_bound_to_points() {
 
 #[test]
 fn code_pruning_is_required() {
-    let recorded = recorded_states();
+    let recorded = &RECORDED_STATES;
     let states = [0, 1, 3].map(|index| recorded.states[index].clone());
     let states = after_bootstrap(&states);
     let first = first_before_file_end(states.len());

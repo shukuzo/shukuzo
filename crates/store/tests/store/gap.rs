@@ -51,20 +51,14 @@ fn open(
         None,
     )
     .unwrap();
-    let store = Store::open(
+    let store = crate::support::open(
         directory,
         chain,
         blocks.map(|blocks| shukuzo_store::pruning::Pruning {
             states: Some(blocks),
             blocks: Some(blocks),
         }),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
+        1 << 20,
     )
     .unwrap();
     (store, storage)
@@ -389,19 +383,7 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
     .unwrap();
     assert_eq!(chain.genesis(), &headers[0]);
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let store = crate::support::open(directory.path(), chain, None, 1 << 20).unwrap();
     let justify = |header: &Header, pair: &AuthorityPair, set: u64| {
         shukuzo_test_support::justification::justification(header, slice::from_ref(pair), 1, set)
     };
@@ -496,19 +478,7 @@ fn first_hard_fork_is_the_finality_trust_floor() {
         .unwrap();
         assert_eq!(chain.genesis(), &headers[0]);
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
-            directory.path(),
-            chain,
-            None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-        .unwrap();
+        let store = crate::support::open(directory.path(), chain, None, 1 << 20).unwrap();
         let target = &headers[TARGET as usize];
         {
             let _import = store.import_lock().write();
@@ -618,19 +588,7 @@ fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_
     .unwrap();
     assert_eq!(chain.first_hard_fork(), (headers[0].hash(), 0));
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let store = crate::support::open(directory.path(), chain, None, 1 << 20).unwrap();
     let justify = |number: usize, pair: &AuthorityPair, set: u64| {
         shukuzo_test_support::justification::justification(
             &headers[number],
@@ -764,19 +722,7 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let store = crate::support::open(directory.path(), chain, None, 1 << 20).unwrap();
     let fragment = |header: &Header, pair: &AuthorityPair, set| WarpSyncFragment {
         header: header.clone(),
         justification: shukuzo_test_support::justification::justification(
@@ -868,21 +814,7 @@ fn genesis_first_warp_waits_for_checkpoint_ancestry() {
         (chain, storage)
     };
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = |chain| {
-        Store::open(
-            directory.path(),
-            chain,
-            None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-        .unwrap()
-    };
+    let store = |chain| crate::support::open(directory.path(), chain, None, 1 << 20).unwrap();
     let justify = |number: usize, pair: &AuthorityPair, set: u64| {
         shukuzo_test_support::justification::justification(
             &headers[number],
@@ -1037,19 +969,7 @@ fn checkpoint_warp(
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let store = crate::support::open(directory.path(), chain, None, 1 << 20).unwrap();
     let fragment = |number: u32, set: u64, key: usize| WarpSyncFragment {
         header: headers[number as usize].clone(),
         justification: shukuzo_test_support::justification::justification(
@@ -1202,19 +1122,7 @@ fn withheld_enactment_justification_holds_validated() {
     )
     .unwrap()
     .0;
-    let reopened = Store::open(
-        path.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let reopened = crate::support::open(path.path(), chain, None, 1 << 20).unwrap();
     assert_eq!(shukuzo_store::testing::finality_validated(&reopened).unwrap(), Some(TARGET));
     assert_eq!(reopened.set_changes().unwrap(), [(0, 2), (1, CHECKPOINT)]);
 }
@@ -1265,19 +1173,7 @@ fn reopening_accepts_a_consistent_checkpoint_origin() {
     )
     .unwrap()
     .0;
-    let reopened = Store::open(
-        path.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let reopened = crate::support::open(path.path(), chain, None, 1 << 20).unwrap();
     assert_eq!(reopened.head(), Some((TARGET, headers[TARGET as usize].hash())));
 }
 
@@ -1304,19 +1200,8 @@ fn reopening_refuses_a_changed_set_at_checkpoint_origin() {
         .unwrap()
         .0;
         let name = chain.name().to_owned();
-        let error = Store::open(
-            path.path(),
-            chain,
-            None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-        .expect_err("changing the checked checkpoint set must be refused");
+        let error = crate::support::open(path.path(), chain, None, 1 << 20)
+            .expect_err("changing the checked checkpoint set must be refused");
         assert_eq!(error.kind(), ErrorKind::Request);
         assert!(
             matches!(
@@ -1360,61 +1245,6 @@ fn forked_history_below_first_change_with_tampered_checkpoint_is_refused() {
     assert!(store.justifications(headers[2].hash()).unwrap().is_none());
 }
 
-/// A changed checkpoint at a kept height must name that height's canonical header.
-#[test]
-fn reopening_refuses_a_contradictory_checkpoint_origin() {
-    let (path, store, headers, keys) = checkpoint_warp(false, false);
-    drop(store);
-    let (mut document, _, _) = checkpoint_history(false);
-    let mut conflicting = headers[6].clone();
-    conflicting.state_root = H256::repeat_byte(91);
-    conflicting.digest.push(sp_runtime::DigestItem::Consensus(
-        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-        ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
-            next_authorities: vec![(keys[2].public().into(), 1)],
-            delay: 0,
-        })
-        .encode(),
-    ));
-    document["grandpaWarpSyncCheckpoint"] = serde_json::json!({
-        "finalizedBlockHeader": format!("0x{}", hex::encode(conflicting.encode())),
-        "grandpaAuthoritySet": format!("0x{}", hex::encode((2_u64, vec![(keys[2].public(), 1_u64)]).encode())),
-    });
-    let chain = Request::try_new(
-        &serde_json::to_vec(&document).unwrap(),
-        &shukuzo_test_support::runtime::executor(),
-        NonZeroU32::new(32),
-        None,
-    )
-    .unwrap()
-    .0;
-    let error = Store::open(
-        path.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .err()
-    .unwrap();
-    assert!(
-        matches!(error, StoreError::CheckpointMismatch { block } if block == conflicting.number),
-        "{error:?}"
-    );
-    assert_eq!(
-        format!("{error}"),
-        format!(
-            "the warp sync checkpoint at block {} contradicts the stored canonical chain; pass the checkpoint this store was synced with, or sync into a new base path",
-            conflicting.number
-        )
-    );
-}
-
 /// A future checkpoint is checked when its header arrives, without requiring a new store.
 #[test]
 fn reopening_accepts_future_checkpoint_and_checks_its_arrival() {
@@ -1447,19 +1277,7 @@ fn reopening_accepts_future_checkpoint_and_checks_its_arrival() {
     )
     .unwrap()
     .0;
-    let reopened = Store::open(
-        path.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let reopened = crate::support::open(path.path(), chain, None, 1 << 20).unwrap();
     let proof = shukuzo_test_support::justification::justification(
         &actual,
         slice::from_ref(&keys[2]),

@@ -733,9 +733,7 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
             None,
         )
         .unwrap();
-    // Each refusal after a point's reader exists records that reader: the refusals that record
-    // one are a suffix of the point's admissions.
-    let refusals = |block, query: &[u8]| {
+    for (block, query) in [(4092, key("Written", 0)), (4093, key("Written", 1))] {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
         let mut admit = crate::tests::observed_charge(move |_| {
@@ -744,71 +742,32 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
         });
         store.core().shared.cache.clear();
         let (value, reads) =
-            captured.point_row(&entry, block, query, Provenance::Applied, &mut admit);
+            captured.point_row(&entry, block, &query, Provenance::Applied, &mut admit);
         let row = value.unwrap().unwrap();
         assert_eq!(admit.bytes(), row.bytes(), "the readers' workspace ends with the read");
-        assert!(reads.iter().any(
-            |crate::import::cursor::FileReads {
-                 file: _,
-                 bytes,
-                 payloads: _,
-                 metadata: _,
-                 cached: _,
-             }| *bytes > 0
-        ));
+        assert!(reads.iter().any(|read| read.bytes > 0));
         assert_eq!(
-            reads
-                .iter()
-                .map(
-                    |crate::import::cursor::FileReads {
-                         file: _,
-                         bytes: _,
-                         payloads: pages,
-                         metadata: _,
-                         cached: _,
-                     }| pages
-                )
-                .sum::<u64>(),
+            reads.iter().map(|read| read.payloads).sum::<u64>(),
             1,
             "a point decodes the one page holding its run and its value"
         );
-        assert!(calls.load(Ordering::Relaxed) > 0);
-        let recorded: Vec<bool> = (1..=calls.load(Ordering::Relaxed))
-            .map(|refusal| {
-                let calls = AtomicUsize::new(0);
-                let mut admit = crate::tests::observed_charge(move |_| {
-                    calls.fetch_add(1, Ordering::Relaxed) + 1 != refusal
-                });
-                let (value, reads) =
-                    captured.point_row(&entry, block, query, Provenance::Applied, &mut admit);
-                let error = value.unwrap_err();
-                assert_eq!(error.kind(), ErrorKind::Exhausted);
-                assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
-                assert!(
-                    reads.len() <= 1
-                        && reads.iter().all(
-                            |crate::import::cursor::FileReads {
-                                 file: _,
-                                 bytes: _,
-                                 payloads: pages,
-                                 metadata: _,
-                                 cached: _,
-                             }| *pages <= 1
-                        ),
-                    "a refused point decodes at most the page holding its run: its value is on \
-                     that page, so no page is decoded after the search's charges: {reads:?}"
-                );
-                !reads.is_empty()
-            })
-            .collect();
-        let first = recorded.partition_point(|recorded| !recorded);
-        assert!(recorded[first..].iter().all(|recorded| *recorded), "{recorded:?}");
-        recorded.len() - first
-    };
-    // The snapshot point's reader exists only for its search charge.
-    assert_eq!(refusals(4092, &key("Written", 0)), 1);
-    // A recorded changes point opens its reader once and charges its decoded row in one step.
-    assert_eq!(refusals(4093, &key("Written", 1)), 1);
+        let calls = calls.load(Ordering::Relaxed);
+        assert!(calls > 0);
+        for refusal in 1..=calls {
+            let count = AtomicUsize::new(0);
+            let mut admit = crate::tests::observed_charge(move |_| {
+                count.fetch_add(1, Ordering::Relaxed) + 1 != refusal
+            });
+            let (value, reads) =
+                captured.point_row(&entry, block, &query, Provenance::Applied, &mut admit);
+            let error = value.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Exhausted);
+            assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
+            assert!(reads.len() <= 1 && reads.iter().all(|read| read.payloads <= 1), "{reads:?}");
+            // Only the last charge happens with a reader open.
+            assert_eq!(!reads.is_empty(), refusal == calls, "{block}: {refusal}");
+        }
+    }
     // reason: the files' identities keep their checked PageIndex, so an empty output records
     // each file whose kept fences hold its prefix, and a file whose fences do not is never opened.
     let searched = |block, prefix: Vec<u8>| {
@@ -827,15 +786,7 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
         let mut files = Vec::new();
         for (rows, reads) in rows {
             assert_eq!(rows.unwrap(), []);
-            files.extend(reads.into_iter().map(
-                |crate::import::cursor::FileReads {
-                     file,
-                     bytes,
-                     payloads: _,
-                     metadata: _,
-                     cached: _,
-                 }| (file, bytes),
-            ));
+            files.extend(reads.into_iter().map(|read| (read.file, read.bytes)));
         }
         files
     };

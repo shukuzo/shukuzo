@@ -33,15 +33,13 @@ use sp_core::H256;
 use sp_core::traits::SpawnNamed;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_runtime::transaction_validity::{
-    InvalidTransaction, TransactionSource, TransactionTag, TransactionValidityError,
-};
+use sp_runtime::transaction_validity::{TransactionSource, TransactionTag};
 use substrate_prometheus_endpoint::{Counter, PrometheusError, Registry, U64};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::boundary::wire::{
-    InvalidityKind, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
-    PooledTransaction, ReadyPromotion, WireTransactionSource,
+    PoolReadyReply, PoolRemoveRequest, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
+    PooledTransaction, ReadyPromotion,
 };
 use crate::pool::validation::Valid;
 use crate::pool::worker::{Chain, Maintenance, Metrics, StatusLog, Worker};
@@ -286,14 +284,15 @@ impl Snapshot {
 pub(crate) struct Report {
     /// The block whose fork alone gives up the stale and future transactions.
     pub at: Option<H256>,
-    /// The transactions reported stale or future.
+    /// Transactions reported stale or future.
     pub momentary: Vec<H256>,
+    /// Permanently invalid or operator-removed transactions.
     pub invalid: Vec<H256>,
 }
 
-impl Report {
-    fn is_noop(&self) -> bool {
-        self.invalid.is_empty() && (self.at.is_none() || self.momentary.is_empty())
+impl From<PoolRemoveRequest> for Report {
+    fn from(request: PoolRemoveRequest) -> Self {
+        Self { at: request.at, momentary: request.momentary, invalid: request.invalid }
     }
 }
 
@@ -485,22 +484,14 @@ pub(crate) fn pooled_transaction(
         transaction.provides().iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum();
     charge
         .grow(size_of::<PooledTransaction>() + extrinsic_len + requires_bytes + provides_bytes)?;
-    let mut extrinsic = Vec::with_capacity(extrinsic_len);
-    transaction.data().encode_to(&mut extrinsic);
     Ok(PooledTransaction {
         hash: *transaction.hash(),
-        extrinsic,
+        extrinsic: transaction.data().encode(),
         priority: *transaction.priority(),
         longevity: *transaction.longevity(),
         requires: Vec::from(transaction.requires()),
         provides: Vec::from(transaction.provides()),
         propagate: transaction.is_propagable(),
-        source: match transaction.source() {
-            TransactionSource::Local => WireTransactionSource::Local,
-            TransactionSource::External | TransactionSource::InBlock => {
-                WireTransactionSource::External
-            }
-        },
     })
 }
 
@@ -651,23 +642,12 @@ impl TransactionPool {
     /// Removes transactions reported invalid or momentarily stale/future on `at`.
     pub(crate) async fn remove_invalid(
         &self,
-        at: Option<&H256>,
-        reports: &[(H256, InvalidityKind)],
+        request: PoolRemoveRequest,
     ) -> Result<Vec<Arc<Valid>>, PoolStopped> {
-        let mut report = Report {
-            at: at.copied(),
-            momentary: Vec::new(),
-            invalid: Vec::with_capacity(reports.len()),
-        };
-        for &(hash, kind) in reports {
-            match kind {
-                InvalidityKind::Momentary => report.momentary.push(hash),
-                InvalidityKind::Permanent => report.invalid.push(hash),
-            }
-        }
-        if report.is_noop() {
+        if request.is_noop() {
             return Ok(Vec::new());
         }
+        let report = Report::from(request);
         let (reply, answer) = oneshot::channel();
         if self.commands.send(Command::Report { report, reply }).await.is_err() {
             return Err(PoolStopped);
@@ -797,27 +777,11 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
         at: Option<H256>,
         invalid_tx_errors: TxInvalidityReportMap<H256>,
     ) -> Vec<Arc<Valid>> {
-        let mut report = Report {
-            at,
-            momentary: Vec::new(),
-            invalid: Vec::with_capacity(invalid_tx_errors.len()),
-        };
-        for (hash, error) in &invalid_tx_errors {
-            let momentary = matches!(
-                error,
-                Some(TransactionValidityError::Invalid(
-                    InvalidTransaction::Future | InvalidTransaction::Stale
-                ))
-            );
-            if momentary {
-                report.momentary.push(*hash);
-            } else {
-                report.invalid.push(*hash);
-            }
-        }
-        if report.is_noop() {
+        let request = PoolRemoveRequest::from_invalidity(at.as_ref(), invalid_tx_errors);
+        if request.is_noop() {
             return Vec::new();
         }
+        let report = Report::from(request);
         self.synchronous(|reply| Command::Report { report, reply }).unwrap_or(Vec::new())
     }
 

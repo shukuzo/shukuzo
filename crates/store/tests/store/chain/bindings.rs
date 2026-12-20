@@ -21,8 +21,14 @@ static METADATA: std::sync::LazyLock<v14::RuntimeMetadataV14> = std::sync::LazyL
     metadata
 });
 
-fn recorded_metadata() -> v14::RuntimeMetadataV14 {
-    METADATA.clone()
+fn event_entry(pallet: &str, name: &str) -> Entry {
+    Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix(pallet, name)).into_owned(),
+    )
+}
+
+fn selected(metadata: RuntimeMetadata) -> Option<Entry> {
+    prepare(metadata).unwrap().resolution().as_ref().unwrap().event()
 }
 
 fn event_types(metadata: &v14::RuntimeMetadataV14) -> (usize, usize, u32, u32, u32, u32, u32) {
@@ -118,10 +124,7 @@ fn metadata_v15(metadata: v14::RuntimeMetadataV14) -> RuntimeMetadata {
 
 #[test]
 fn event_entry_selected_by_shape() {
-    let expected = Entry::Main(
-        Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
-            .into_owned(),
-    );
+    let expected = event_entry("System", "Events");
     let executor = shukuzo_test_support::runtime::executor();
     // These include Finney and Asset Hub runtime metadata without creating a parachain Store.
     for name in [
@@ -141,7 +144,7 @@ fn event_entry_selected_by_shape() {
     let (_, metadata) = crate::support::finney_metadata();
     assert_eq!(metadata.original().1.version(), 16);
     assert_eq!(metadata.resolution().as_ref().unwrap().event().as_ref(), Some(&expected));
-    let metadata = prepare(metadata_v15(recorded_metadata())).unwrap();
+    let metadata = prepare(metadata_v15(METADATA.clone())).unwrap();
     assert_eq!(metadata.resolution().as_ref().unwrap().event().as_ref(), Some(&expected));
     for name in [
         "37a9655b95082a5bf9e7edcbdb0c4d2972bae0b5cc58bdebdc7c41b64fca20fe",
@@ -159,121 +162,88 @@ fn event_entry_selected_by_shape() {
 
 #[test]
 fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
-    let original = recorded_metadata();
+    let original = METADATA.clone();
     let (system, events, sequence, record, phase, event, topics) = event_types(&original);
-    for case in 0..=16 {
-        let mut metadata = original.clone();
-        match case {
-            0 => {
-                let _ = metadata.pallets[system].storage.as_mut().unwrap().entries.remove(events);
-            }
-            1 => {
-                metadata.pallets[system].storage.as_mut().unwrap().entries[events].ty =
-                    v14::StorageEntryType::Map {
-                        hashers: vec![v14::StorageHasher::Identity],
-                        key: sequence.into(),
-                        value: sequence.into(),
-                    }
-            }
-            2 => {
-                metadata.types.types[sequence as usize].ty.type_def =
-                    TypeDef::Primitive(TypeDefPrimitive::U64)
-            }
-            3 => {
-                metadata.types.types[record as usize].ty.type_def =
-                    TypeDef::Primitive(TypeDefPrimitive::U64)
-            }
-            4 | 15 | 16 => {
-                let TypeDef::Variant(phase) = &mut metadata.types.types[phase as usize].ty.type_def
-                else {
-                    unreachable!()
-                };
-                phase.variants[0] = phase.variants[1].clone();
-                if case != 15 {
-                    phase.variants[0].index = 42;
-                }
-                if case == 4 {
-                    phase.variants[0].name = "Other".into();
-                }
-            }
-            5 => {
-                metadata.types.types[phase as usize].ty.type_def =
-                    TypeDef::Primitive(TypeDefPrimitive::U32)
-            }
-            6 => {
-                metadata.types.types[event as usize].ty.type_def =
-                    TypeDef::Primitive(TypeDefPrimitive::U32)
-            }
-            7 => {
-                metadata.types.types[topics as usize].ty.type_def =
-                    TypeDef::Primitive(TypeDefPrimitive::U32)
-            }
-            8 => {
-                let TypeDef::Composite(record) =
-                    &mut metadata.types.types[record as usize].ty.type_def
-                else {
-                    unreachable!()
-                };
-                record.fields.swap(0, 2);
-            }
-            14 => {
-                let storage = metadata.pallets[system].storage.as_mut().unwrap();
-                let mut duplicate = storage.entries[events].clone();
-                duplicate.name = "Other".into();
-                storage.entries.push(duplicate);
-            }
-            9..=13 => {
-                let TypeDef::Variant(phase) = &mut metadata.types.types[phase as usize].ty.type_def
-                else {
-                    unreachable!()
-                };
-                let field =
-                    phase.variants.iter().find(|variant| variant.index == 0).unwrap().fields[0]
-                        .clone();
-                let index = if case >= 12 { case - 11 } else { 0 };
-                let fields = &mut phase
-                    .variants
-                    .iter_mut()
-                    .find(|variant| variant.index == index)
-                    .unwrap()
-                    .fields;
-                match case {
-                    9 => fields[0].ty = topics.into(),
-                    10 => fields.clear(),
-                    11..=13 => fields.push(field),
-                    _ => unreachable!(),
-                }
-            }
-            _ => unreachable!(),
+    let check = |metadata: v14::RuntimeMetadataV14, expected: &[&str], both: bool| {
+        for version in both
+            .then(|| metadata_v15(metadata.clone()))
+            .into_iter()
+            .chain([RuntimeMetadata::V14(metadata)])
+        {
+            let metadata = prepare(version).unwrap();
+            let found = metadata.resolution().as_ref().unwrap().events.as_ref().unwrap();
+            assert_eq!(found.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), expected);
         }
-        if matches!(case, 15 | 16) {
+    };
+    let mut removed = original.clone();
+    let _ = removed.pallets[system].storage.as_mut().unwrap().entries.remove(events);
+    check(removed, &[], false);
+    let mut mapped = original.clone();
+    mapped.pallets[system].storage.as_mut().unwrap().entries[events].ty =
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Identity],
+            key: sequence.into(),
+            value: sequence.into(),
+        };
+    check(mapped, &[], false);
+    for (id, primitive, expected) in [
+        (sequence, TypeDefPrimitive::U64, &[][..]),
+        (record, TypeDefPrimitive::U64, &[]),
+        (event, TypeDefPrimitive::U32, &[]),
+        (phase, TypeDefPrimitive::U32, &["Events"]),
+        (topics, TypeDefPrimitive::U32, &["Events"]),
+    ] {
+        let mut metadata = original.clone();
+        metadata.types.types[id as usize].ty.type_def = TypeDef::Primitive(primitive);
+        check(metadata, expected, false);
+    }
+    let mut swapped = original.clone();
+    let TypeDef::Composite(fields) = &mut swapped.types.types[record as usize].ty.type_def else {
+        unreachable!()
+    };
+    fields.fields.swap(0, 2);
+    check(swapped, &["Events"], false);
+    let mut duplicate = original.clone();
+    let entries = &mut duplicate.pallets[system].storage.as_mut().unwrap().entries;
+    let mut other = entries[events].clone();
+    other.name = "Other".into();
+    entries.push(other);
+    check(duplicate, &["Events", "Other"], true);
+
+    for (index, rename) in [(Some(42), true), (None, false), (Some(42), false)] {
+        let mut metadata = original.clone();
+        let TypeDef::Variant(phase) = &mut metadata.types.types[phase as usize].ty.type_def else {
+            unreachable!()
+        };
+        phase.variants[0] = phase.variants[1].clone();
+        if let Some(index) = index {
+            phase.variants[0].index = index;
+        }
+        if rename {
+            phase.variants[0].name = "Other".into();
+            check(metadata, &["Events"], false);
+        } else {
             let metadata = prepare(RuntimeMetadata::V14(metadata)).unwrap();
             assert_eq!(
                 metadata.resolution().as_ref().unwrap().events,
                 Err(Unread::Invalid("System.Events: portable schema is invalid".into()))
             );
-            continue;
         }
-        let expected = match case {
-            0..=3 | 6 => Vec::new(),
-            4 | 5 | 7..=13 => vec!["Events"],
-            14 => vec!["Events", "Other"],
-            _ => unreachable!(),
+    }
+    for (index, count) in [(0, 0), (0, 1), (0, 2), (1, 1), (2, 1)] {
+        let mut metadata = original.clone();
+        let TypeDef::Variant(phase) = &mut metadata.types.types[phase as usize].ty.type_def else {
+            unreachable!()
         };
-        let mut versions = Vec::new();
-        if case >= 9 {
-            versions.push(metadata_v15(metadata.clone()));
+        let field =
+            phase.variants.iter().find(|variant| variant.index == 0).unwrap().fields[0].clone();
+        let fields =
+            &mut phase.variants.iter_mut().find(|variant| variant.index == index).unwrap().fields;
+        fields.resize(count, field);
+        if index == 0 && count == 1 {
+            fields[0].ty = topics.into();
         }
-        versions.push(RuntimeMetadata::V14(metadata));
-        for version in versions {
-            let metadata = prepare(version).unwrap();
-            let found = metadata.resolution().as_ref().unwrap().events.as_ref().unwrap();
-            assert_eq!(
-                found.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
-                expected,
-                "case {case}"
-            );
-        }
+        check(metadata, &["Events"], true);
     }
     let mut metadata = original.clone();
 
@@ -302,36 +272,15 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
     outer.variants.iter_mut().find(|variant| variant.name == "System").unwrap().name =
         metadata.pallets[system].name.clone();
     assert_eq!(
-        prepare(RuntimeMetadata::V14(metadata.clone()))
-            .unwrap()
-            .resolution()
-            .as_ref()
-            .unwrap()
-            .event()
-            .as_ref(),
-        Some(&Entry::Main(
-            Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
-                .into_owned()
-        ))
+        selected(RuntimeMetadata::V14(metadata.clone())),
+        Some(event_entry("System", "Events"))
     );
     let storage = metadata.pallets[system].storage.as_mut().unwrap();
     storage.prefix = "OtherPhysicalPrefix".into();
     storage.entries[events].name = "OtherEntry".into();
     assert_eq!(
-        prepare(RuntimeMetadata::V14(metadata))
-            .unwrap()
-            .resolution()
-            .as_ref()
-            .unwrap()
-            .event()
-            .as_ref(),
-        Some(&Entry::Main(
-            Entry::of(&frame_decode::storage::encode_storage_key_prefix(
-                "OtherPhysicalPrefix",
-                "OtherEntry"
-            ))
-            .into_owned()
-        ))
+        selected(RuntimeMetadata::V14(metadata)),
+        Some(event_entry("OtherPhysicalPrefix", "OtherEntry"))
     );
     let mut invalid = original.clone();
     invalid.pallets[system].storage.as_mut().unwrap().entries[events].ty =
@@ -340,46 +289,18 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
     missing_event_type(&missing);
     let RuntimeMetadata::V15(mut metadata) = metadata_v15(original) else { unreachable!() };
     metadata.outer_enums.event_enum_ty = sequence.into();
-    assert_eq!(
-        prepare(RuntimeMetadata::V15(metadata))
-            .unwrap()
-            .resolution()
-            .as_ref()
-            .unwrap()
-            .event()
-            .as_ref(),
-        None
-    );
+    assert_eq!(selected(RuntimeMetadata::V15(metadata)), None);
     let RuntimeMetadata::V16(metadata) = &crate::support::finney_metadata().1.original().1 else {
         unreachable!()
     };
     let mut metadata = metadata.clone();
-    let expected = Entry::Main(
-        Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
-            .into_owned(),
-    );
     assert_eq!(
-        prepare(RuntimeMetadata::V16(metadata.clone()))
-            .unwrap()
-            .resolution()
-            .as_ref()
-            .unwrap()
-            .event()
-            .as_ref(),
-        Some(&expected)
+        selected(RuntimeMetadata::V16(metadata.clone())),
+        Some(event_entry("System", "Events"))
     );
     assert_ne!(metadata.outer_enums.event_enum_ty, metadata.outer_enums.call_enum_ty);
     metadata.outer_enums.event_enum_ty = metadata.outer_enums.call_enum_ty;
-    assert_eq!(
-        prepare(RuntimeMetadata::V16(metadata))
-            .unwrap()
-            .resolution()
-            .as_ref()
-            .unwrap()
-            .event()
-            .as_ref(),
-        None
-    );
+    assert_eq!(selected(RuntimeMetadata::V16(metadata)), None);
 }
 
 fn declared(
@@ -392,13 +313,13 @@ fn declared(
     );
     let states = [BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), blob)])];
     let (directory, store, _, _, _) = crate::code::history(&states, 0, serde_json::json!({}));
-    assert_eq!(crate::code::close(&store).unwrap(), Some(0..=0));
+    assert_eq!(crate::support::close(&store).unwrap(), Some(0..=0));
     (directory, store)
 }
 
 #[test]
 fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
-    let original = recorded_metadata();
+    let original = METADATA.clone();
     let (.., event, _) = event_types(&original);
     let TypeDef::Variant(outer) = &original.types.types[event as usize].ty.type_def else {
         unreachable!()
@@ -411,10 +332,7 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
         .find(|ty| ty.ty.type_def == TypeDef::Primitive(TypeDefPrimitive::U32))
         .unwrap()
         .id;
-    let events = Entry::Main(
-        Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
-            .into_owned(),
-    );
+    let events = event_entry("System", "Events");
     let (_directory, store) = declared(RuntimeMetadata::V14(original.clone()));
     let account = "sp_core::crypto::AccountId32";
     let expected_rows = store
@@ -482,7 +400,7 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
 
 #[test]
 fn declaration_projections_preserve_independent_error_boundaries() {
-    let mut raw = recorded_metadata();
+    let mut raw = METADATA.clone();
     let (system, events, ..) = event_types(&raw);
     let storage = raw.pallets[system].storage.as_mut().unwrap();
     let mut broken = storage.entries[events].clone();
@@ -494,10 +412,7 @@ fn declaration_projections_preserve_independent_error_boundaries() {
     };
     storage.entries.insert(0, broken);
     let metadata = prepare(RuntimeMetadata::V14(raw.clone())).unwrap();
-    let event = Entry::Main(
-        Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
-            .into_owned(),
-    );
+    let event = event_entry("System", "Events");
     assert_eq!(metadata.resolution().as_ref().unwrap().event().as_ref(), Some(&event));
     let (_directory, store) = declared(RuntimeMetadata::V14(raw.clone()));
     let rows = store

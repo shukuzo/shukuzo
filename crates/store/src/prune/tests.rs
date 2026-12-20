@@ -1486,12 +1486,13 @@ fn a_client_state_below_the_kept_history_refuses() {
     assert_eq!(held.storage(b"a").unwrap(), read);
     drop(held);
     assert_eq!(store.prune().unwrap(), Some(8096));
-    assert_eq!(state_value(&store, 8096).unwrap(), expected);
-    refused_before_first_kept(state_value(&store, 8095).unwrap_err(), 8095);
+    let check = |store: &Store| {
+        assert_eq!(state_value(store, 8096).unwrap(), expected);
+        refused_before_first_kept(state_value(store, 8095).unwrap_err(), 8095);
+    };
+    check(&store);
     drop(store);
-    let store = reopened(directory.path());
-    assert_eq!(state_value(&store, 8096).unwrap(), expected);
-    refused_before_first_kept(state_value(&store, 8095).unwrap_err(), 8095);
+    check(&reopened(directory.path()));
 }
 
 /// A client's rows of `a`'s changes from `block` through 8100.
@@ -1620,20 +1621,26 @@ fn a_client_cursor_inside_the_window_reads_through_a_pass() {
     assert_eq!(found, expected);
 }
 
-/// A cursor whose lease is taken after block-window pruning selected the files under it, before
-/// the removal commits, reads their rows: the removal's claim meets the lease, and the next
-/// selection keeps what the lease reads until it drops.
+/// A lease taken before selection or before the selected removal commits keeps its rows.
 #[test]
-fn a_cursor_leased_between_selection_and_removal_reads_its_rows() {
-    for blocks in [4000..=4095, 8096..=8191] {
+fn leased_cursors_keep_their_history_through_removal() {
+    for (blocks, during) in
+        [(4000..=4095, false), (8000..=8100, false), (4000..=4095, true), (8096..=8191, true)]
+    {
         let directory = tempfile::tempdir().unwrap();
         let store = forgetting(directory.path());
         let expected = cursor_rows(cursor(&store, blocks.clone())).unwrap();
         assert_ne!(expected, Vec::<Read>::new());
         let first = *blocks.start();
-        let (start, leased) = paused(&store, || cursor(&store, blocks));
+        let (start, leased) = if during {
+            paused(&store, || cursor(&store, blocks))
+        } else {
+            let leased = cursor(&store, blocks);
+            (store.prune().unwrap(), leased)
+        };
         assert_eq!(start, Some(first));
         assert_eq!(has(&store, &changes_of_a(), 4000), first == 4000);
+        assert!(has(&store, &changes_of_a(), 8000));
         assert_eq!(cursor_rows(leased).unwrap(), expected);
         if first == 4000 {
             assert_eq!(store.prune().unwrap(), Some(8096));
@@ -1654,24 +1661,6 @@ fn a_lease_taken_after_the_removal_is_refused() {
     let refused = crate::availability::held(&store, &published.published, &(4000..=4095), &entry)
         .unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Unavailable);
-}
-
-/// A lease held below the window keeps the history from its block up, and pruning removes what
-/// only blocks below it read.
-#[test]
-fn a_held_lease_below_the_window_keeps_its_history_and_lets_pruning_remove_below_it() {
-    for blocks in [4000..=4095, 8000..=8100] {
-        let directory = tempfile::tempdir().unwrap();
-        let store = forgetting(directory.path());
-        let expected = cursor_rows(cursor(&store, blocks.clone())).unwrap();
-        assert_ne!(expected, Vec::<Read>::new());
-        let first = *blocks.start();
-        let leased = cursor(&store, blocks);
-        assert_eq!(store.prune().unwrap(), Some(first));
-        assert_eq!(has(&store, &changes_of_a(), 4000), first == 4000);
-        assert!(has(&store, &changes_of_a(), 8000));
-        assert_eq!(cursor_rows(leased).unwrap(), expected);
-    }
 }
 
 /// A directory holds a store only once its database exists: an empty directory, as an

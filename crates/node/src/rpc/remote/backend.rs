@@ -21,7 +21,6 @@ use sp_blockchain::{
 };
 use sp_core::H256;
 use sp_core::offchain::storage::InMemOffchainStorage;
-use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{Justification, Justifications, OpaqueExtrinsic};
 use sp_state_machine::backend::AsTrieBackend;
@@ -34,7 +33,7 @@ use sp_storage::{ChildInfo, StateVersion, Storage};
 use sp_trie::{DBValue, MerkleValue};
 
 use crate::boundary::wire::{
-    AuxGetRequest, BlockHashesRequest, BlockNumbersRequest, BodyRawRequest, HaveStateRequest,
+    AuxGetRequest, BlockHashRequest, BlockNumberRequest, BodyRawRequest, HaveStateRequest,
     HeaderRequest, JustificationsRequest, StateAvailability, StateGetRequest, StateHashRequest,
     StateNodeRequest, StatePageRequest, TreeLinksRequest, WireBlockchainError, WireError,
 };
@@ -159,13 +158,6 @@ impl StateFetch for RemoteFetch<'_> {
         start: &[u8],
         bytes: u32,
     ) -> Result<ladder::Page, Self::Error> {
-        let (max_bytes, max_entries) = if bytes == 0 {
-            let frame_limit =
-                u32::try_from(boundary::FRAME_BYTES).expect("boundary frame size fits u32");
-            (frame_limit, Some(1))
-        } else {
-            (bytes, None)
-        };
         let reply = self.client.call(StatePageRequest {
             block: self.block,
             child: child.map(|info| Vec::from(info.storage_key())),
@@ -173,8 +165,7 @@ impl StateFetch for RemoteFetch<'_> {
             start: Some(Vec::from(start)),
             start_exclusive: false,
             values: true,
-            max_bytes,
-            max_entries,
+            max_bytes: bytes,
         })?;
         let mut rows = Vec::with_capacity(reply.entries.len());
         for (key, value) in reply.entries {
@@ -207,20 +198,12 @@ pub struct RemoteStorageIter {
     prefix: Vec<u8>,
     cursor: Option<Vec<u8>>,
     start_exclusive: bool,
-    max_entries: Option<u32>,
-    buffered: Vec<(StorageKey, Option<StorageValue>)>,
-    offset: usize,
+    buffered: std::vec::IntoIter<(StorageKey, Option<StorageValue>)>,
     exhausted: bool,
     errored: bool,
 }
 
 impl RemoteStorageIter {
-    /// Limits each `StatePage` request to at most `max_entries` entries.
-    pub const fn with_max_entries(mut self, max_entries: u32) -> Self {
-        self.max_entries = Some(max_entries);
-        self
-    }
-
     fn new(args: &IterArgs<'_>) -> Self {
         let prefix = match args.prefix {
             Some(bytes) => Vec::from(bytes),
@@ -231,9 +214,7 @@ impl RemoteStorageIter {
             prefix,
             cursor: args.start_at.map(Vec::from),
             start_exclusive: args.start_at_exclusive,
-            max_entries: None,
-            buffered: Vec::new(),
-            offset: 0,
+            buffered: Vec::new().into_iter(),
             exhausted: false,
             errored: false,
         }
@@ -249,15 +230,13 @@ impl RemoteStorageIter {
             start_exclusive: self.start_exclusive,
             values: matches!(mode, PageMode::Pairs),
             max_bytes,
-            max_entries: self.max_entries,
         };
         let page = backend.client.call(request)?;
         if let Some((last_key, _)) = page.entries.last() {
             self.cursor = Some(last_key.clone());
             self.start_exclusive = true;
         }
-        self.buffered = page.entries;
-        self.offset = 0;
+        self.buffered = page.entries.into_iter();
         if !page.has_more {
             self.exhausted = true;
         }
@@ -272,25 +251,24 @@ impl RemoteStorageIter {
         if self.errored {
             return None;
         }
-        if self.offset >= self.buffered.len() {
-            if self.exhausted {
-                return None;
-            }
-            if let Err(error) = self.refill(backend, mode) {
-                self.errored = true;
-                return Some(Err(error));
-            }
-            if self.buffered.is_empty() {
-                if !self.exhausted {
-                    self.errored = true;
-                    return Some(Err(BoundaryError::Frame(FrameError::Malformed)));
-                }
-                return None;
-            }
+        if let Some(entry) = self.buffered.next() {
+            return Some(Ok(entry));
         }
-        let entry = self.buffered.get(self.offset).cloned()?;
-        self.offset += 1;
-        Some(Ok(entry))
+        if self.exhausted {
+            return None;
+        }
+        if let Err(error) = self.refill(backend, mode) {
+            self.errored = true;
+            return Some(Err(error));
+        }
+        match self.buffered.next() {
+            Some(entry) => Some(Ok(entry)),
+            None if !self.exhausted => {
+                self.errored = true;
+                Some(Err(BoundaryError::Frame(FrameError::Malformed)))
+            }
+            None => None,
+        }
     }
 }
 
@@ -320,7 +298,7 @@ impl StorageIterator<BlakeTwo256> for RemoteStorageIter {
     }
 
     fn was_complete(&self) -> bool {
-        self.exhausted && !self.errored && self.offset >= self.buffered.len()
+        self.exhausted && !self.errored && self.buffered.as_slice().is_empty()
     }
 }
 
@@ -346,16 +324,6 @@ impl RemoteTrie {
                     .expect("the call budget is positive"),
             )),
         }
-    }
-
-    /// Returns the block hash this state targets.
-    pub const fn block(&self) -> H256 {
-        self.block
-    }
-
-    /// Returns the committed state root for this block.
-    pub fn root(&self) -> H256 {
-        *self.trie.root()
     }
 
     /// Takes the first boundary error observed during state or trie lookups, if any.
@@ -646,7 +614,7 @@ impl fmt::Debug for RemoteBlockchain {
 impl HeaderBackend<Block> for RemoteBlockchain {
     fn header(&self, hash: H256) -> sp_blockchain::Result<Option<Header>> {
         self.client
-            .call(HeaderRequest { block: BlockId::Hash(hash) })
+            .call(HeaderRequest { block: hash })
             .map_err(BoundaryError::into_blockchain_error)
     }
 
@@ -687,14 +655,7 @@ impl HeaderBackend<Block> for RemoteBlockchain {
         if let Some(number) = cached {
             return Ok(Some(number));
         }
-        let numbers = self
-            .client
-            .call(BlockNumbersRequest { hashes: vec![hash] })
-            .map_err(BoundaryError::into_blockchain_error)?;
-        let [number] = numbers.as_slice() else {
-            return Err(BoundaryError::Frame(FrameError::Malformed).into_blockchain_error());
-        };
-        Ok(*number)
+        self.client.call(BlockNumberRequest { hash }).map_err(BoundaryError::into_blockchain_error)
     }
 
     fn hash(&self, number: u32) -> sp_blockchain::Result<Option<H256>> {
@@ -704,14 +665,7 @@ impl HeaderBackend<Block> for RemoteBlockchain {
                 return Ok(Some(genesis));
             }
         }
-        let hashes = self
-            .client
-            .call(BlockHashesRequest { numbers: vec![number] })
-            .map_err(BoundaryError::into_blockchain_error)?;
-        let [hash] = hashes.as_slice() else {
-            return Err(BoundaryError::Frame(FrameError::Malformed).into_blockchain_error());
-        };
-        Ok(*hash)
+        self.client.call(BlockHashRequest { number }).map_err(BoundaryError::into_blockchain_error)
     }
 }
 

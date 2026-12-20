@@ -279,6 +279,7 @@ fn a_finality_jump_drains_in_one_record() {
     assert!(store.core.published.load().published.generations.is_empty());
     assert_eq!(crate::store::drain::tests::merkle::inventory(store), expected);
     assert!(!store.drain(&closing, None).unwrap());
+    assert_eq!(store.core.published.load().commit, commit + 1);
     drop(closing);
     verify(&held);
 }

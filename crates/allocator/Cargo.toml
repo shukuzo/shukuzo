@@ -10,6 +10,9 @@ publish.workspace = true
 test = false
 doctest = false
 
+[features]
+testing = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "param", "process", "std"] }

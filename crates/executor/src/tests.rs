@@ -88,27 +88,6 @@ fn host_bounds_errors_allocate_only_their_message() {
 }
 
 #[test]
-fn exports_answer_as_a_call_finds_the_method_without_running_it() {
-    let executor = executor();
-    let wasm = wat::parse_str(MODULE).expect("module");
-    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
-    let code = code(&fetcher);
-    let mut ext = BasicExternalities::new_empty();
-    for (method, exported) in [("empty", true), ("write", true), ("absent", false)] {
-        for context in [CallContext::Offchain, CallContext::Onchain] {
-            assert_eq!(executor.exports(&mut ext, &code, method, context).unwrap(), exported);
-        }
-        let mut overlay = BasicExternalities::new_empty();
-        let called = executor
-            .call_if_present(&mut overlay, &code, method, &1_u32.encode(), CallContext::Offchain)
-            .unwrap();
-        assert_eq!(called.is_some(), exported, "{method}");
-        assert_eq!(overlay.storage(b"key").is_some(), method == "write", "{method}");
-    }
-    assert!(ext.storage(b"key").is_none(), "an export check runs no code");
-}
-
-#[test]
 fn runtime_cache_hits_allocate_nothing() {
     let executor = executor();
     let wasm = wat::parse_str(MODULE).expect("module");

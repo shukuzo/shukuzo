@@ -164,19 +164,8 @@ fn closed() -> Closed {
     let directory = shukuzo_test_utils::directory::scratch();
     let rows = shukuzo_store::genesis::rows(storage, chain.code().version().state_version())
         .collect::<Vec<_>>();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let store =
+        crate::support::open(directory.path(), chain, Some(Pruning::default()), 8 << 20).unwrap();
     let mut authorities = store.authority_set();
     let mut finalized = BTreeMap::<u32, Finalized>::new();
     let _ = finalized.insert(4087, authorities.advance(&headers[..1], None).unwrap().unwrap());
@@ -228,11 +217,7 @@ fn closed() -> Closed {
     assert!(
         matches!(proof::produce::interval(&store, 4087..=4087, &BTreeSet::new(), None), Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::InvalidRange))
     );
-    {
-        let _closing = store.import_lock().upgradable_read();
-        store.close().map(|closed| assert_eq!(closed, Some(4087..=4087)))
-    }
-    .unwrap();
+    assert_eq!(crate::support::close(&store).unwrap(), Some(4087..=4087));
     let keys = keys();
     let child_keys = child_keys();
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
@@ -266,8 +251,7 @@ fn closed() -> Closed {
             }
             if block == 4088 {
                 // History begins at 4088: its snapshot is closed before 4089 is committed.
-                let _closing = store.import_lock().upgradable_read();
-                assert_eq!(store.close().unwrap(), Some(4088..=4088));
+                assert_eq!(crate::support::close(&store).unwrap(), Some(4088..=4088));
             }
             continue;
         }
@@ -279,11 +263,7 @@ fn closed() -> Closed {
         proves_as_the_sdk(&store, block, None, &keys);
         proves_as_the_sdk(&store, block, Some(child.clone()), &child_keys);
         let from = 4089;
-        {
-            let _closing = store.import_lock().upgradable_read();
-            store.close().map(|closed| assert_eq!(closed, Some(from..=block)))
-        }
-        .unwrap();
+        assert_eq!(crate::support::close(&store).unwrap(), Some(from..=block));
         // reason: the bootstrap state is kept data, served from the flat tables and then from
         // its snapshots once the first range closing folds past it.
         for at in KEPT {
@@ -534,19 +514,8 @@ fn full_row_history_answers_without_commitment_table() {
     assert_eq!(tables(), Vec::<String>::new(), "closing records no commitments table");
     let (chain, _) =
         Request::try_new(&chain_bytes, &executor(), NonZeroU32::new(32), None).unwrap();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let store =
+        crate::support::open(directory.path(), chain, Some(Pruning::default()), 8 << 20).unwrap();
     assert_eq!(answers(&store), before);
     drop(store);
     assert_eq!(tables(), Vec::<String>::new(), "reopening recreates no commitments table");
@@ -583,19 +552,8 @@ fn proofs_below_the_kept_history_refuse() {
     drop(store);
     let (chain, _) =
         Request::try_new(&chain_bytes, &executor(), NonZeroU32::new(32), None).unwrap();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let store =
+        crate::support::open(directory.path(), chain, Some(Pruning::default()), 8 << 20).unwrap();
     assert_eq!(proofs(&store, 4092).map(Result::unwrap), before);
     refused(&store, 4091);
 }

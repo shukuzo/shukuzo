@@ -13,7 +13,8 @@ use sp_core::crypto::Zeroize as _;
 use sp_runtime::Justifications;
 use sp_runtime::generic::BlockId;
 use sp_runtime::transaction_validity::{
-    InvalidTransaction, TransactionPriority, TransactionSource, TransactionTag, UnknownTransaction,
+    InvalidTransaction, TransactionPriority, TransactionSource, TransactionTag,
+    TransactionValidityError, UnknownTransaction,
 };
 
 use crate::boundary::CallLane;
@@ -43,23 +44,8 @@ pub trait Operation: Sized {
     /// Concurrency lane isolating this operation class.
     const LANE: CallLane = CallLane::Fast;
 
-    /// Wraps this operation into the wire `Request` envelope.
-    fn into_request(self) -> Request;
-}
-
-/// Operations (`StateForm`) whose `Ok` reply always carries one `SCM_RIGHTS` FD by construction.
-///
-/// Intentionally disjoint from `Operation` so calling `BoundaryClient::call` on a descriptor
-/// operation is a compile-time error rather than a runtime framing desynchronization.
-pub trait DescriptorOperation: Sized {
-    /// Reply payload encoded by the node on success.
-    type Reply: Decode + Encode;
-
-    /// Concurrency lane isolating this operation class.
-    const LANE: CallLane = CallLane::Control;
-
-    /// Wraps this operation into the wire `Request` envelope.
-    fn into_request(self) -> Request;
+    /// Wraps this operation into its [`Request`] variant.
+    const REQUEST: fn(Self) -> Request;
 }
 
 /// All operations the serving process may request from the node over the boundary socket.
@@ -87,12 +73,12 @@ pub enum Request {
     StorageChanges(StorageChangesRequest),
     /// Bounded page of keys differing between two blocks sharing a common ancestor.
     TransitionKeys(TransitionKeysRequest),
-    /// Read a block header by hash or canonical number.
+    /// Read a block header by hash.
     Header(HeaderRequest),
-    /// Resolve up to `PAGE` block hashes to block numbers.
-    BlockNumbers(BlockNumbersRequest),
-    /// Resolve up to `PAGE` canonical block numbers to block hashes.
-    BlockHashes(BlockHashesRequest),
+    /// Resolve one block hash to its block number.
+    BlockNumber(BlockNumberRequest),
+    /// Resolve one canonical block number to its block hash.
+    BlockHash(BlockHashRequest),
     /// Read raw encoded extrinsics of a block body.
     BodyRaw(BodyRawRequest),
     /// Read finality justifications for a block.
@@ -137,8 +123,8 @@ impl Request {
             | Self::ChainEvents(_)
             | Self::TransitionKeys(_)
             | Self::Header(_)
-            | Self::BlockNumbers(_)
-            | Self::BlockHashes(_)
+            | Self::BlockNumber(_)
+            | Self::BlockHash(_)
             | Self::BodyRaw(_)
             | Self::Justifications(_)
             | Self::TreeLinks(_)
@@ -159,8 +145,8 @@ impl Request {
 /// Request for `StateCode` (non-descriptor read on `CallLane::Fast`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub struct StateCodeRequest {
-    /// Target block hash or canonical number.
-    pub block: BlockId<Block>,
+    /// Target block hash.
+    pub block: H256,
 }
 
 /// Reply payload for `StateCode`.
@@ -176,10 +162,7 @@ pub struct StateCodeReply {
 
 impl Operation for StateCodeRequest {
     type Reply = StateCodeReply;
-
-    fn into_request(self) -> Request {
-        Request::StateCode(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::StateCode;
 }
 
 /// Non-waiting request for a compiled runtime `FormFile` descriptor by `code_hash`.
@@ -195,15 +178,6 @@ pub struct StateFormRequest {
     pub code_hash: [u8; CODE_HASH_BYTES],
 }
 
-impl DescriptorOperation for StateFormRequest {
-    type Reply = ();
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::StateForm(self)
-    }
-}
-
 /// Request for `StateGet`.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct StateGetRequest {
@@ -217,10 +191,7 @@ pub struct StateGetRequest {
 
 impl Operation for StateGetRequest {
     type Reply = Option<Vec<u8>>;
-
-    fn into_request(self) -> Request {
-        Request::StateGet(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::StateGet;
 }
 
 /// Request for `StateHash`, returning the BLAKE2-256 hash of a storage value without copying value bytes.
@@ -236,10 +207,7 @@ pub struct StateHashRequest {
 
 impl Operation for StateHashRequest {
     type Reply = Option<H256>;
-
-    fn into_request(self) -> Request {
-        Request::StateHash(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::StateHash;
 }
 
 /// Request for `StatePage`.
@@ -257,10 +225,8 @@ pub struct StatePageRequest {
     pub start_exclusive: bool,
     /// Whether to include storage values alongside keys. When `true`, every returned entry carries `Some(value)`.
     pub values: bool,
-    /// Maximum encoded byte budget for this page (capped by `FRAME_BYTES`, except a single oversized value up to `CALL_BYTES`).
+    /// Maximum encoded byte budget for this page (capped by `FRAME_BYTES`, except a single oversized value up to `CALL_BYTES`; `0` returns one entry).
     pub max_bytes: u32,
-    /// Optional entry-count cap (e.g. `Some(1)` for `next_storage_key` or `Some(count)` for `state_getKeysPaged`).
-    pub max_entries: Option<u32>,
 }
 
 /// Reply for `StatePage`.
@@ -274,10 +240,7 @@ pub struct StatePageReply {
 
 impl Operation for StatePageRequest {
     type Reply = StatePageReply;
-
-    fn into_request(self) -> Request {
-        Request::StatePage(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::StatePage;
 }
 
 /// Request for `StateNode`, forwarding raw SDK `(node_hash, prefix)` for keyspaced resolution on `N`.
@@ -293,10 +256,7 @@ pub struct StateNodeRequest {
 
 impl Operation for StateNodeRequest {
     type Reply = Option<Vec<u8>>;
-
-    fn into_request(self) -> Request {
-        Request::StateNode(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::StateNode;
 }
 
 /// State availability of a block on the node.
@@ -319,10 +279,7 @@ pub struct HaveStateRequest {
 
 impl Operation for HaveStateRequest {
     type Reply = StateAvailability;
-
-    fn into_request(self) -> Request {
-        Request::HaveState(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::HaveState;
 }
 
 /// Continuation cursor resuming a paged `BlockChanges` scan across top-level and child tries.
@@ -361,10 +318,7 @@ pub struct BlockChangesReply {
 
 impl Operation for BlockChangesRequest {
     type Reply = BlockChangesReply;
-
-    fn into_request(self) -> Request {
-        Request::BlockChanges(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::BlockChanges;
 }
 
 /// Wire mirror of `sp_consensus::BlockOrigin`.
@@ -484,10 +438,7 @@ pub struct ChainEventsReply {
 
 impl Operation for ChainEventsRequest {
     type Reply = ChainEventsReply;
-
-    fn into_request(self) -> Request {
-        Request::ChainEvents(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::ChainEvents;
 }
 
 /// Request for `StorageChanges` (unsafe-gated; scans `(after_number + 1)..=to_number` on `to`'s lineage).
@@ -516,10 +467,7 @@ pub struct StorageChangesReply {
 
 impl Operation for StorageChangesRequest {
     type Reply = Option<StorageChangesReply>;
-
-    fn into_request(self) -> Request {
-        Request::StorageChanges(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::StorageChanges;
 }
 
 /// Request for `TransitionKeys`.
@@ -550,55 +498,43 @@ pub struct TransitionKeysReply {
 
 impl Operation for TransitionKeysRequest {
     type Reply = Option<TransitionKeysReply>;
-
-    fn into_request(self) -> Request {
-        Request::TransitionKeys(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::TransitionKeys;
 }
 
 /// Request for `Header`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub struct HeaderRequest {
-    /// Target block hash or canonical number.
-    pub block: BlockId<Block>,
+    /// Target block hash.
+    pub block: H256,
 }
 
 impl Operation for HeaderRequest {
     type Reply = Option<Header>;
-
-    fn into_request(self) -> Request {
-        Request::Header(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::Header;
 }
 
-/// Request for `BlockNumbers`.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct BlockNumbersRequest {
-    /// Up to `PAGE` block hashes to resolve.
-    pub hashes: Vec<H256>,
+/// Request for `BlockNumber`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub struct BlockNumberRequest {
+    /// Block hash to resolve.
+    pub hash: H256,
 }
 
-impl Operation for BlockNumbersRequest {
-    type Reply = Vec<Option<u32>>;
-
-    fn into_request(self) -> Request {
-        Request::BlockNumbers(self)
-    }
+impl Operation for BlockNumberRequest {
+    type Reply = Option<u32>;
+    const REQUEST: fn(Self) -> Request = Request::BlockNumber;
 }
 
-/// Request for `BlockHashes`.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct BlockHashesRequest {
-    /// Up to `PAGE` canonical block numbers to resolve.
-    pub numbers: Vec<u32>,
+/// Request for `BlockHash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub struct BlockHashRequest {
+    /// Canonical block number to resolve.
+    pub number: u32,
 }
 
-impl Operation for BlockHashesRequest {
-    type Reply = Vec<Option<H256>>;
-
-    fn into_request(self) -> Request {
-        Request::BlockHashes(self)
-    }
+impl Operation for BlockHashRequest {
+    type Reply = Option<H256>;
+    const REQUEST: fn(Self) -> Request = Request::BlockHash;
 }
 
 /// Request for `BodyRaw`.
@@ -610,10 +546,7 @@ pub struct BodyRawRequest {
 
 impl Operation for BodyRawRequest {
     type Reply = Option<Vec<Vec<u8>>>;
-
-    fn into_request(self) -> Request {
-        Request::BodyRaw(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::BodyRaw;
 }
 
 /// Request for `Justifications`.
@@ -625,10 +558,7 @@ pub struct JustificationsRequest {
 
 impl Operation for JustificationsRequest {
     type Reply = Option<Justifications>;
-
-    fn into_request(self) -> Request {
-        Request::Justifications(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::Justifications;
 }
 
 /// Request for `TreeLinks`.
@@ -640,10 +570,7 @@ pub struct TreeLinksRequest {
 
 impl Operation for TreeLinksRequest {
     type Reply = Vec<H256>;
-
-    fn into_request(self) -> Request {
-        Request::TreeLinks(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::TreeLinks;
 }
 
 /// Request for `AuxGet`.
@@ -655,10 +582,7 @@ pub struct AuxGetRequest {
 
 impl Operation for AuxGetRequest {
     type Reply = Option<Vec<u8>>;
-
-    fn into_request(self) -> Request {
-        Request::AuxGet(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::AuxGet;
 }
 
 /// Request for `EthLookup`, reusing `shukuzo_store::ethereum::{Target, Scope, Lookup}` directly.
@@ -674,10 +598,7 @@ pub struct EthLookupRequest {
 
 impl Operation for EthLookupRequest {
     type Reply = Lookup;
-
-    fn into_request(self) -> Request {
-        Request::EthLookup(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::EthLookup;
 }
 
 /// Wire subset of `sp_runtime::transaction_validity::TransactionSource` admissible over RPC.
@@ -737,10 +658,7 @@ pub struct PoolSubmitReply {
 impl Operation for PoolSubmitRequest {
     type Reply = PoolSubmitReply;
     const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::PoolSubmit(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::PoolSubmit;
 }
 
 /// Wire mirror of `sc_transaction_pool_api::TransactionStatus<H256, H256>`.
@@ -889,10 +807,7 @@ pub struct PoolStatusesReply {
 
 impl Operation for PoolStatusesRequest {
     type Reply = PoolStatusesReply;
-
-    fn into_request(self) -> Request {
-        Request::PoolStatuses(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::PoolStatuses;
 }
 
 /// One transaction promoted to the ready queue, carrying the native block context and raw extrinsic
@@ -942,10 +857,7 @@ pub struct PoolReadyReply {
 
 impl Operation for PoolReadyRequest {
     type Reply = PoolReadyReply;
-
-    fn into_request(self) -> Request {
-        Request::PoolReady(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::PoolReady;
 }
 
 /// Non-waiting request for the node's current published pool snapshot (`CallLane::Fast`).
@@ -972,8 +884,6 @@ pub struct PooledTransaction {
     pub provides: Vec<TransactionTag>,
     /// Whether the transaction may be gossiped.
     pub propagate: bool,
-    /// Origin classification of the transaction.
-    pub source: WireTransactionSource,
 }
 
 const _: () = assert!(
@@ -999,19 +909,7 @@ pub struct PoolSnapshotReply {
 
 impl Operation for PoolSnapshotRequest {
     type Reply = PoolSnapshotReply;
-
-    fn into_request(self) -> Request {
-        Request::PoolSnapshot(self)
-    }
-}
-
-/// Classification of why a transaction is reported invalid (`TransactionPool::report_invalid`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub enum InvalidityKind {
-    /// `InvalidTransaction::Future` or `InvalidTransaction::Stale`: remove only from fork `at`.
-    Momentary,
-    /// Permanent invalidity or stop/operator removal: remove from all forks and ban.
-    Permanent,
+    const REQUEST: fn(Self) -> Request = Request::PoolSnapshot;
 }
 
 /// Request for `PoolRemove` (`TransactionPool::report_invalid`, preserving `at` and momentary vs permanent).
@@ -1020,19 +918,47 @@ pub enum InvalidityKind {
 /// abort path removes and bans via `report_invalid`; `author_removeExtrinsic` enforces `check_if_safe` in `S`.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct PoolRemoveRequest {
-    /// Optional fork block hash context.
+    /// The block whose fork alone gives up the stale and future transactions.
     pub at: Option<H256>,
-    /// `(tx_hash, invalidity_kind)` reports; at most `DEFAULT_POOL_COUNT`.
-    pub reports: Vec<(H256, InvalidityKind)>,
+    /// Transactions reported stale or future.
+    pub momentary: Vec<H256>,
+    /// Permanently invalid or operator-removed transactions.
+    pub invalid: Vec<H256>,
+}
+
+impl PoolRemoveRequest {
+    /// Partitions SDK invalidity reports into momentary (`Future`/`Stale`) and permanent lists.
+    pub fn from_invalidity<I: IntoIterator<Item = (H256, Option<TransactionValidityError>)>>(
+        at: Option<&H256>,
+        reports: I,
+    ) -> Self {
+        let mut momentary = Vec::new();
+        let mut invalid = Vec::new();
+        for (hash, error) in reports {
+            if matches!(
+                error,
+                Some(TransactionValidityError::Invalid(
+                    InvalidTransaction::Future | InvalidTransaction::Stale
+                ))
+            ) {
+                momentary.push(hash);
+            } else {
+                invalid.push(hash);
+            }
+        }
+        Self { at: at.copied(), momentary, invalid }
+    }
+
+    /// Returns `true` when this report would remove nothing from any fork or the pool.
+    pub fn is_noop(&self) -> bool {
+        self.invalid.is_empty() && (self.at.is_none() || self.momentary.is_empty())
+    }
 }
 
 impl Operation for PoolRemoveRequest {
     type Reply = Vec<PooledTransaction>;
     const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::PoolRemove(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::PoolRemove;
 }
 
 /// Lossless mirror of the `sp_blockchain::Error` variants exchanged over the boundary.
@@ -1227,10 +1153,7 @@ pub enum ServiceCallReply {
 impl Operation for ServiceCallRequest {
     type Reply = ServiceCallReply;
     const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::ServiceCall(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::ServiceCall;
 }
 
 /// Request for `MetricsGather`, returning Prometheus exposition bytes from the node's registry.
@@ -1239,10 +1162,7 @@ pub struct MetricsGatherRequest;
 
 impl Operation for MetricsGatherRequest {
     type Reply = Vec<u8>;
-
-    fn into_request(self) -> Request {
-        Request::MetricsGather(self)
-    }
+    const REQUEST: fn(Self) -> Request = Request::MetricsGather;
 }
 
 /// Request for `FlightExec`, opened exclusively via `BoundaryClient::open_flight`.

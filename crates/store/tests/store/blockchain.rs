@@ -8,7 +8,7 @@ use sc_client_api::backend::{AuxStore, Backend as _, BlockImportOperation as _, 
 use sc_client_api::in_mem;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use shukuzo_core::block::{Block, Header};
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{Store, StoreError};
@@ -172,17 +172,13 @@ impl History {
         let finalized = self.finalized(store);
         shukuzo_store::testing::bootstrap(
             store,
-            self.states[0].iter().map(|(key, value)| shukuzo_store::Row {
-                child: None,
-                key: key.clone(),
-                value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-            }),
+            crate::support::rows(&self.states[0]),
             &finalized[0],
         );
-        settle(store);
+        crate::support::settle(store);
         for (index, finalized) in finalized.iter().enumerate().skip(1) {
             self.commit(store, index, finalized);
-            settle(store);
+            crate::support::settle(store);
         }
     }
 
@@ -190,20 +186,15 @@ impl History {
     pub(crate) fn commit(&self, store: &Store, index: usize, finalized: &Finalized) {
         let changes =
             shukuzo_test_support::history::changes(&self.states[index - 1], &self.states[index]);
-        let _import = store.import_lock().write();
-        store
-            .commit(
-                shukuzo_store::Materialized::received(
-                    &store.state().unwrap(),
-                    self.headers[index].clone(),
-                    changes,
-                    Vec::new(),
-                )
-                .unwrap(),
-                self.bodies[index].as_ref().unwrap().encode(),
-                finalized.justification(),
-            )
-            .unwrap();
+        shukuzo_store::testing::commit(
+            store,
+            self.headers[index].clone(),
+            changes,
+            Vec::new(),
+            self.bodies[index].as_ref().unwrap().encode(),
+            finalized,
+        )
+        .unwrap();
     }
 
     /// The SDK's in-memory blockchain holding the same finalized blocks.
@@ -224,15 +215,6 @@ impl History {
         }
         reference
     }
-}
-
-pub(crate) fn settle(store: &Store) {
-    while {
-        let _closing = store.import_lock().upgradable_read();
-        store.close().unwrap()
-    }
-    .is_some()
-    {}
 }
 
 /// What a header-metadata answer carries, comparable across backends.
@@ -485,72 +467,6 @@ fn header_metadata_is_cached() {
     );
 }
 
-use shukuzo_test_utils::wait;
-
-const CHILD: &str = "SHUKUZO_AUX_CHILD";
-const READY: &str = "AUX_READY";
-
-/// A crash keeps auxiliary data with the blocks of the same flushed commit: aux written before
-/// the last flushed commit survives, and aux and blocks after it are lost together.
-#[test]
-fn finalized_aux_survives_kill() {
-    let history = History::new();
-    let head = |store: &Store| store.info().finalized_state.map(|(_, number)| number);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the child opens the store its parent will recover"
-    )]
-    if let Some(path) = std::env::var_os(CHILD) {
-        let store = history.open(Path::new(&path));
-        let finalized = history.finalized(&store);
-        shukuzo_store::testing::bootstrap(
-            &store,
-            history.states[0].iter().map(|(key, value)| shukuzo_store::Row {
-                child: None,
-                key: key.clone(),
-                value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-            }),
-            &finalized[0],
-        );
-        settle(&store);
-        let aux = |key: &'static [u8]| [(key, b"value".as_slice())];
-        AuxStore::insert_aux(&*store, &aux(b"before"), &[]).unwrap();
-        // Each finality batch includes preceding auxiliary writes.
-        history.commit(&store, 1, &finalized[1]);
-        settle(&store);
-        AuxStore::insert_aux(&*store, &aux(b"between"), &[]).unwrap();
-        history.commit(&store, 2, &finalized[2]);
-        AuxStore::insert_aux(&*store, &aux(b"after"), &[]).unwrap();
-        assert_eq!(head(&store), Some(history.headers[2].number));
-        println!("{READY}");
-        std::io::Write::flush(&mut std::io::stdout()).unwrap();
-        loop {
-            std::thread::park();
-        }
-    }
-    let directory = shukuzo_test_utils::directory::scratch();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "blockchain::finalized_aux_survives_kill", "--nocapture"])
-        .env(CHILD, directory.path())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    wait::stdout(&mut child, READY, wait::START, |line| line.contains(READY));
-    child.kill().unwrap();
-    assert!(!child.wait().unwrap().success());
-    let recovered = history.open(directory.path());
-    assert_eq!(head(&recovered), Some(history.headers[2].number));
-    assert_eq!(
-        [b"before".as_slice(), b"between", b"after"]
-            .map(|key| AuxStore::get_aux(&*recovered, key).unwrap()),
-        [Some(b"value".to_vec()), Some(b"value".to_vec()), None]
-    );
-    assert_eq!(
-        recovered.header(history.headers[2].hash()).unwrap(),
-        Some(history.headers[2].clone())
-    );
-}
-
 /// The SDK's import of `history`'s block `index` with its state over its parent's, or only its
 /// header and body.
 fn import(store: &Store, history: &History, index: usize, state: bool) -> Result<(), StoreError> {
@@ -584,23 +500,8 @@ fn declared_at_second(history: &History, path: &Path) -> Arc<Store> {
     };
     let store = history.open_with(path, 32, &[origin, declared]);
     let first = store.authority_set().advance(&history.headers[..1], None).unwrap().unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                history.states[0].iter().map(|(key, value)| {
-                    Ok(shukuzo_store::Row {
-                        child: None,
-                        key: key.clone(),
-                        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                    })
-                }),
-                first.header(),
-                None,
-            )
-            .unwrap();
-    }
-    settle(&store);
+    shukuzo_store::testing::bootstrap(&store, crate::support::rows(&history.states[0]), &first);
+    crate::support::settle(&store);
     store
 }
 

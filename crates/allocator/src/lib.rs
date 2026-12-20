@@ -63,6 +63,17 @@ pub fn reserve_bytes() -> usize {
     next_base_reserve(BASE_BLOCK.load(Ordering::Acquire))
 }
 
+/// Upper bound on [`reserve_bytes`] after jemalloc maps `base_growth` additional `base` bytes.
+#[cfg(all(target_os = "linux", feature = "testing"))]
+#[must_use]
+pub const fn base_reserve_bound(before: usize, base_growth: usize) -> usize {
+    if base_growth == 0 {
+        return before;
+    }
+    let bound = next_base_reserve(base_growth.saturating_add(HUGEPAGE_BYTES));
+    if bound > before { bound } else { before }
+}
+
 /// Reserve kept above `count + want` for unhooked allocator metadata.
 #[cfg(not(target_os = "linux"))]
 #[must_use]
@@ -468,6 +479,39 @@ fn ctl(
 ) -> i32 {
     // SAFETY: name is a valid NUL-terminated jemalloc MIB string and output/input buffers match.
     unsafe { tikv_jemalloc_sys::mallctl(name.as_ptr(), old, old_len, new, new_len) }
+}
+
+#[cfg(all(target_os = "linux", feature = "testing"))]
+fn read_ctl_usize(name: &CStr) -> Option<usize> {
+    let mut value: usize = 0;
+    let mut size = size_of::<usize>();
+    let status = ctl(name, (&raw mut value).cast::<c_void>(), &raw mut size, ptr::null_mut(), 0);
+    if status == 0_i32 { Some(value) } else { None }
+}
+
+#[cfg(all(target_os = "linux", feature = "testing"))]
+/// Mapped jemalloc `base` bytes across all arenas (`MALLCTL_ARENAS_ALL = 4096`).
+#[must_use]
+pub fn base_mapped_bytes() -> Option<usize> {
+    let mut epoch: u64 = 1;
+    let mut size = size_of::<u64>();
+    let status = ctl(
+        c"epoch",
+        (&raw mut epoch).cast::<c_void>(),
+        &raw mut size,
+        (&raw mut epoch).cast::<c_void>(),
+        size_of::<u64>(),
+    );
+    if status != 0_i32 {
+        return None;
+    }
+    let mapped = read_ctl_usize(c"stats.arenas.4096.mapped")?;
+    let pactive = read_ctl_usize(c"stats.arenas.4096.pactive")?;
+    let pdirty = read_ctl_usize(c"stats.arenas.4096.pdirty")?;
+    let pmuzzy = read_ctl_usize(c"stats.arenas.4096.pmuzzy")?;
+    let extents =
+        pactive.checked_add(pdirty)?.checked_add(pmuzzy)?.checked_mul(param::page_size())?;
+    mapped.checked_sub(extents)
 }
 
 #[cfg(target_os = "linux")]

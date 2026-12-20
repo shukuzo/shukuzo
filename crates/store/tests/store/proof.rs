@@ -31,19 +31,8 @@ fn finalized(root: H256) -> (shukuzo_store::chain::Request, Finalized) {
     };
     let forks = [spec::fork(0, (header.hash(), 1))];
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = shukuzo_store::Store::open(
-        directory.path(),
-        chain::chain(&forks),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let store =
+        crate::support::open(directory.path(), chain::chain(&forks), None, 8 << 20).unwrap();
     let header = store.authority_set().advance(&[header], None).unwrap().unwrap();
     (chain::chain(&forks), header)
 }

@@ -1,6 +1,7 @@
 //! Compiled runtimes and the versions that commit them.
 
 use core::hash::{BuildHasher as _, BuildHasherDefault};
+use core::mem;
 use std::collections::VecDeque;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::hash::DefaultHasher;
@@ -150,7 +151,10 @@ pub(crate) struct Completion {
 }
 
 enum Status {
-    Pending(Option<(Arc<UnixStream>, UnixStream)>),
+    Pending {
+        signal: Option<(Arc<UnixStream>, UnixStream)>,
+        notifiers: Vec<Box<dyn FnOnce() + Send>>,
+    },
     Complete(Outcome),
 }
 
@@ -160,29 +164,49 @@ enum Outcome {
     Failed(Arc<WasmError>),
 }
 
+fn outcome_result(result: &Outcome) -> Result<(), Arc<WasmError>> {
+    match result {
+        Outcome::Ready => Ok(()),
+        Outcome::Refused(error) | Outcome::Failed(error) => Err(Arc::clone(error)),
+    }
+}
+
 impl PendingForm {
     /// Returns the compiled form if ready, `Some(Err(..))` if compilation failed or was refused,
     /// or `None` if compilation is still running on the background thread.
     pub fn try_ready(&self) -> Option<Result<FormFile, Arc<WasmError>>> {
-        let state = self.0.state.lock();
-        let Status::Complete(result) = &*state else { return None };
-        let outcome = match result {
-            Outcome::Ready => Ok(()),
-            Outcome::Refused(error) | Outcome::Failed(error) => Err(Arc::clone(error)),
+        let outcome = {
+            let state = self.0.state.lock();
+            let Status::Complete(result) = &*state else { return None };
+            outcome_result(result)
         };
-        drop(state);
-        match outcome {
-            Ok(()) => {
-                Some(self.0.directory.open(&self.0.name).map_err(|error| Arc::new(access(error))))
+        Some(self.open_outcome(outcome))
+    }
+
+    /// Returns the completed outcome if ready; otherwise registers `on_complete` under the
+    /// completion lock to run once compilation finishes (including compiler shutdown) and returns
+    /// `None`.
+    pub fn ready_or_notify<F: FnOnce() + Send + 'static>(
+        &self,
+        on_complete: F,
+    ) -> Option<Result<FormFile, Arc<WasmError>>> {
+        let outcome = {
+            let mut state = self.0.state.lock();
+            match &mut *state {
+                Status::Pending { signal: _, notifiers } => {
+                    notifiers.push(Box::new(on_complete));
+                    return None;
+                }
+                Status::Complete(result) => outcome_result(result),
             }
-            Err(error) => Some(Err(error)),
-        }
+        };
+        Some(self.open_outcome(outcome))
     }
 
     /// Wait for compilation or the end of the requesting connection.
     pub fn wait(&self, peer: Option<&UnixStream>) -> Result<FormFile, Arc<WasmError>> {
         let mut state = self.0.state.lock();
-        if let Status::Pending(signal) = &mut *state {
+        if let Status::Pending { signal, notifiers: _ } = &mut *state {
             // Publishing the result closes the writer and wakes every waiter.
             let ready = match signal {
                 Some((reader, _)) => Arc::clone(reader),
@@ -212,6 +236,16 @@ impl PendingForm {
             drop(state);
         }
         self.try_ready().expect("publication closes the completion socket")
+    }
+
+    fn open_outcome(
+        &self,
+        outcome: Result<(), Arc<WasmError>>,
+    ) -> Result<FormFile, Arc<WasmError>> {
+        match outcome {
+            Ok(()) => self.0.directory.open(&self.0.name).map_err(|error| Arc::new(access(error))),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -288,7 +322,7 @@ impl Forms {
             state: Mutex::new(if present {
                 Status::Complete(Outcome::Ready)
             } else {
-                Status::Pending(None)
+                Status::Pending { signal: None, notifiers: Vec::new() }
             }),
         });
         if !present {
@@ -378,7 +412,13 @@ fn compile(queue: &Queue, engine: &Engine, pages: u32, background: Background) {
 
 impl Completion {
     fn finish(&self, state: Outcome) {
-        *self.state.lock() = Status::Complete(state);
+        let previous = mem::replace(&mut *self.state.lock(), Status::Complete(state));
+        if let Status::Pending { signal, notifiers } = previous {
+            for notify in notifiers {
+                notify();
+            }
+            drop(signal);
+        }
     }
 
     fn prepare(&self, engine: &Engine, blob: &[u8], pages: u32) -> Outcome {

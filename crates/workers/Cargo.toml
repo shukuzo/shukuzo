@@ -19,6 +19,7 @@ signal-hook.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync"] }
 
 [dev-dependencies]
+shukuzo-allocator = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 

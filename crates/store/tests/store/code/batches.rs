@@ -131,7 +131,7 @@ fn raw_snapshot_batches_are_bounded() {
         let _ = expected.insert(key, value);
     }
     let (_directory, store, _, _, _document) = code::history(&[state], 0, json!({}));
-    assert_eq!(code::close(&store).unwrap(), Some(0..=0));
+    assert_eq!(crate::support::close(&store).unwrap(), Some(0..=0));
     let changes = store
         .changes(
             &Kind::Storage(shukuzo_store::file::Storage::Snapshot(Entry::Main(

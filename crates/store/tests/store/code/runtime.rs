@@ -73,17 +73,9 @@ fn typed_open_derives_nothing() {
         .collect();
     let (directory, store, headers, mut authority, document) =
         code::history(&states, 4092, json!({}));
-    {
-        let _closing = store.import_lock().upgradable_read();
-        store.close().map(|closed| assert_eq!(closed, Some(4092..=4092)))
-    }
-    .unwrap();
+    assert_eq!(crate::support::close(&store).unwrap(), Some(4092..=4092));
     code::advance_through(&store, &mut authority, &headers, &states);
-    {
-        let _closing = store.import_lock().upgradable_read();
-        store.close().map(|closed| assert_eq!(closed, Some(4094..=4095)))
-    }
-    .unwrap();
+    assert_eq!(crate::support::close(&store).unwrap(), Some(4094..=4095));
     drop(store);
     let closed = levels::logged_calls(target);
     let store = code::written::open(directory.path(), &document);
@@ -404,9 +396,14 @@ fn aura_slot_duration_does_not_memoize_malformed_results() {
         assert_eq!(levels::logged_calls(target), 1, "admission asks once");
         let code = store.runtime(&blob).unwrap();
         for _ in 0..2 {
+            let error = code.aura_slot_duration().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Source);
             assert_matches!(
-                code.aura_slot_duration(),
-                Err(ref error) if error.kind() == ErrorKind::Source
+                error,
+                shukuzo_store::StoreError::InvalidScale(
+                    shukuzo_core::scale::ScaleError::Decode(_)
+                        | shukuzo_core::scale::ScaleError::UnexpectedBytes { count: 1 }
+                )
             );
         }
         assert_eq!(levels::logged_calls(target), 3, "malformed Aura results are never memoized");
@@ -444,7 +441,7 @@ fn slot_starts_use_the_executing_codes_duration() {
         &states,
         headers,
         json!({}),
-        |_| shukuzo_store::pruning::Pruning::default(),
+        shukuzo_store::pruning::Pruning::default(),
         code::hard_forks,
     );
     let genesis = store.read_view().clock().unwrap();
@@ -553,7 +550,7 @@ fn a_duration_decrease_must_keep_the_slot_starts_in_order() {
             &states,
             headers,
             json!({}),
-            |_| shukuzo_store::pruning::Pruning::default(),
+            shukuzo_store::pruning::Pruning::default(),
             code::hard_forks,
         );
         for index in 1..states.len() {

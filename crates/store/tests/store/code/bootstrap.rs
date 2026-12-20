@@ -39,7 +39,7 @@ fn bootstrap_is_first_snapshot() {
                 error: None,
                 index: 0,
             }]);
-        let code = crate::code::metadata_code(1, version, metadata);
+        let code = shukuzo_test_support::runtime::metadata_code(1, version, metadata);
         let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Rows");
         let main = BTreeMap::from([
             (well_known_keys::CODE.to_vec(), code),
@@ -190,7 +190,7 @@ fn bootstrap_is_first_snapshot() {
         );
         let mut authority = store.authority_set();
         let finalized = authority.advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-        assert_eq!(crate::code::close(&store).unwrap(), None);
+        assert_eq!(crate::support::close(&store).unwrap(), None);
         let _ = {
             let _import = store.import_lock().write();
             store.bootstrap(rows.into_iter().map(Ok), finalized.header(), None)
@@ -200,7 +200,7 @@ fn bootstrap_is_first_snapshot() {
             store.availability(number..=number, number).unwrap().as_slice()[0].available.as_slice(),
             []
         );
-        assert_eq!(crate::code::close(&store).unwrap(), Some(number..=number));
+        assert_eq!(crate::support::close(&store).unwrap(), Some(number..=number));
         let commit = |store: &Store,
                       block: &shukuzo_core::block::Header,
                       authority: &mut shukuzo_store::finality::AuthoritySet| {
@@ -234,7 +234,7 @@ fn bootstrap_is_first_snapshot() {
                 assert_eq!(changes.range(), number..=number);
             }
             commit(&store, &next, &mut authority);
-            assert_eq!(crate::code::close(&store).unwrap(), Some(next.number..=next.number));
+            assert_eq!(crate::support::close(&store).unwrap(), Some(next.number..=next.number));
             next.number
         };
         let head = store.head();
@@ -360,7 +360,7 @@ fn bootstrap_is_first_snapshot() {
         if number < point {
             snapshots(&remote, number);
         }
-        assert_eq!(crate::code::close(&store).unwrap(), None);
+        assert_eq!(crate::support::close(&store).unwrap(), None);
         drop(store);
         let store = crate::code::open(directory.path(), &document, Some(pruning));
         assert_eq!(store.head(), head);
@@ -375,7 +375,7 @@ fn bootstrap_is_first_snapshot() {
         if number > 0 {
             // The first range keeps the merkle values and body of the first history point.
             commit(&store, &last, &mut authority);
-            assert_eq!(crate::code::close(&store).unwrap(), Some(last.number..=last.number));
+            assert_eq!(crate::support::close(&store).unwrap(), Some(last.number..=last.number));
             let available = store.availability(point..=last.number, last.number).unwrap();
             assert!(
                 available

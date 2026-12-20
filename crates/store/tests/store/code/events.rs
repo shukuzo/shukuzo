@@ -131,7 +131,7 @@ fn event_entry_moves_with_runtime_metadata() {
         .id;
     portable.pallets[0].name = "Emitted".into();
     portable.pallets[0].event = Some(frame_metadata::v14::PalletEventMetadata { ty: inner.into() });
-    let old = code::metadata_code(1, 1, declared);
+    let old = shukuzo_test_support::runtime::metadata_code(1, 1, declared);
     let original = Code::try_new(&old, &executor).unwrap().metadata().unwrap();
     let mut updated =
         <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
@@ -140,7 +140,7 @@ fn event_entry_moves_with_runtime_metadata() {
         .unwrap();
     let RuntimeMetadata::V14(portable) = &mut updated.1 else { unreachable!() };
     portable.pallets[0].storage.as_mut().unwrap().prefix = "Moved".into();
-    let new = code::metadata_code(2, 1, updated);
+    let new = shukuzo_test_support::runtime::metadata_code(2, 1, updated);
     let current = Code::try_new(&new, &executor).unwrap().metadata().unwrap();
     let old_key = frame_decode::storage::encode_storage_key_prefix("Physical", "Stable");
     let new_key = frame_decode::storage::encode_storage_key_prefix("Moved", "Stable");
@@ -177,9 +177,9 @@ fn event_entry_moves_with_runtime_metadata() {
         code::history(&all, 4091, json!({}));
     let headers = &all_headers[1..];
     code::advance(&store, &mut authority, &headers[0], &all[0], &states[0]);
-    assert_eq!(code::close(&store).unwrap(), Some(4092..=4092));
+    assert_eq!(crate::support::close(&store).unwrap(), Some(4092..=4092));
     code::advance_through(&store, &mut authority, headers, &states);
-    assert_eq!(code::close(&store).unwrap(), Some(4093..=4095));
+    assert_eq!(crate::support::close(&store).unwrap(), Some(4093..=4095));
     for (key, block, identity) in
         [(old_key, 4092, original.identity()), (new_key, 4094, current.identity())]
     {

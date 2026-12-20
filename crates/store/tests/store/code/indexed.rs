@@ -124,8 +124,8 @@ fn metadata_version_keeps_schema_range() {
     };
     assert_eq!(v14.types, v15.types);
     let codes = [
-        crate::code::metadata_code(1, 1, v14.clone().into()),
-        crate::code::metadata_code(1, 1, v15.clone().into()),
+        shukuzo_test_support::runtime::metadata_code(1, 1, v14.clone().into()),
+        shukuzo_test_support::runtime::metadata_code(1, 1, v15.clone().into()),
     ];
     let declarations = [RuntimeMetadataPrefixed::from(v14), v15.into()];
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");

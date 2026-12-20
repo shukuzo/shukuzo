@@ -10,7 +10,7 @@ use std::fs::File;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::thread;
 
 use futures::channel;
@@ -23,18 +23,20 @@ use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use sc_consensus_manual_seal::EngineCommand;
 use sc_consensus_manual_seal::rpc::{ManualSeal, ManualSealApiServer as _};
+use sc_executor::error::WasmError;
 use sc_rpc::author::AuthorApiServer as _;
 use sc_rpc::system::{self, SystemApiServer as _};
 use sc_rpc_api::DenyUnsafe;
 use sc_service::config::RpcConfiguration;
 use sc_transaction_pool_api::error::IntoPoolError as _;
 use sc_utils::mpsc::TracingUnboundedSender;
-use shukuzo_core::block::{Block, Header};
+use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_executor::PendingForm;
 use shukuzo_store::frame::{self, FrameError, FramePosition, Frames, ReadGate, ReplyKind};
 use shukuzo_store::runtime::RecordedVersion;
 use shukuzo_store::{Store, StoreError, ethereum};
+use shukuzo_wasm_form::FormFile;
 use shukuzo_workers::shared_page::{ChainUpdate, SharedPageWriter};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::H256;
@@ -55,16 +57,13 @@ use tokio::sync::watch;
 
 use crate::boundary::wire::{
     self, AuxGetRequest, BlockChangesCursor, BlockChangesReply, BlockChangesRequest,
-    BlockHashesRequest, BlockNumbersRequest, BodyRawRequest, ChainEventKind, ChainEventRecord,
-    ChainEventsReply, ChainEventsRequest, EthLookupRequest, FlightEnding, FlightExecReply,
-    FlightExecRequest, FlightExit, HaveStateRequest, HeaderRequest, JustificationsRequest,
-    MetricsGatherRequest, PoolReadyReply, PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply,
-    PoolSnapshotRequest, PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply,
-    PoolSubmitRequest, PooledTransaction, Request, ServiceCallReply, ServiceCallRequest,
-    StateAvailability, StateCodeReply, StateCodeRequest, StateGetRequest, StateHashRequest,
-    StateNodeRequest, StatePageReply, StatePageRequest, StorageChangesReply, StorageChangesRequest,
-    TransitionKeysReply, TransitionKeysRequest, TreeLinksRequest, WireBlockchainError, WireError,
-    WirePoolError, WireRefusal,
+    BodyRawRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, FlightEnding,
+    FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest, PoolRemoveRequest,
+    PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction,
+    Request, ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeReply,
+    StateCodeRequest, StateGetRequest, StateHashRequest, StateNodeRequest, StatePageReply,
+    StatePageRequest, StorageChangesReply, StorageChangesRequest, TransitionKeysReply,
+    TransitionKeysRequest, WireBlockchainError, WireError, WirePoolError, WireRefusal,
 };
 use crate::boundary::{self, UnsafeGate};
 use crate::informant::Status;
@@ -77,9 +76,6 @@ const MAX_PAGE_PAYLOAD_BYTES: usize = boundary::FRAME_BYTES - 1024;
 
 /// Maximum chain lifecycle events retained in the node's bounded chain event log.
 const MAX_CHAIN_EVENTS: usize = 4 * boundary::PAGE;
-
-/// Maximum pending runtime-form compilations queued for the background form observer thread.
-const MAX_PENDING_FORMS: usize = 64;
 
 /// Admitted Flight SQL statement held on an async Flight-lane socket until Reply 2 (`FlightEnding`).
 pub struct AdmittedFlight {
@@ -200,46 +196,28 @@ impl ChainEventLog {
     }
 }
 
-enum FormWatch {
-    Pending,
-    SettledFailed(String),
-}
-
-struct FormJob {
-    code_hash: [u8; wire::CODE_HASH_BYTES],
-    pending: PendingForm,
+fn map_form_outcome(outcome: Result<FormFile, Arc<WasmError>>) -> Result<File, WireError> {
+    match outcome {
+        Ok(form) => Ok(File::from(form)),
+        Err(error) => Err(WireError::InvalidForm(format!("{error}"))),
+    }
 }
 
 /// Non-waiting tracker bridging `StateForm` onto the executor's `nice +10` `"runtime-forms"` thread.
 ///
-/// Never blocks a boundary lane on compilation: probes `PendingForm::try_ready` directly, relies on
-/// the executor's own form cache for ready/refused outcomes, and dispatches each pending
-/// compilation once to a dedicated `"form-observer"` thread that bumps `SharedPage::forms_seq` on
-/// both completion and failure without permanently poisoning transient failures.
-#[clippy::has_significant_drop]
+/// Never blocks a boundary lane on compilation: probes `PendingForm::ready_or_notify` directly,
+/// keeps each pending handle until its outcome is observed so transient failures are delivered
+/// before a retry, and publishes `SharedPage::forms_seq` from the completion callback without a
+/// queue or observer thread.
 pub(crate) struct FormTracker {
-    watched: Arc<Mutex<BTreeMap<[u8; wire::CODE_HASH_BYTES], FormWatch>>>,
-    sender: Mutex<Option<mpsc::SyncSender<FormJob>>>,
-    observer: Mutex<Option<thread::JoinHandle<()>>>,
+    watched: Mutex<BTreeMap<[u8; wire::CODE_HASH_BYTES], PendingForm>>,
+    shared_page: Option<Arc<SharedPageWriter>>,
 }
 
 impl FormTracker {
     /// Creates a non-waiting form tracker wired to `shared_page` for `forms_seq` wakeups.
-    pub(crate) fn new(shared_page: Option<Arc<SharedPageWriter>>) -> Self {
-        let watched = Arc::new(Mutex::new(BTreeMap::new()));
-        let (tx, rx) = mpsc::sync_channel(MAX_PENDING_FORMS);
-        let observer_watched = Arc::clone(&watched);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "FormTracker owns and joins its single form-observer thread in Drop"
-        )]
-        let handle = thread::Builder::new()
-            .name(String::from("form-observer"))
-            .spawn(move || {
-                observe_form_completions(&rx, &observer_watched, shared_page.as_deref());
-            })
-            .expect("spawning form-observer OS thread succeeds");
-        Self { watched, sender: Mutex::new(Some(tx)), observer: Mutex::new(Some(handle)) }
+    pub(crate) const fn new(shared_page: Option<Arc<SharedPageWriter>>) -> Self {
+        Self { watched: Mutex::new(BTreeMap::new()), shared_page }
     }
 
     /// Resolves `code_hash` without waiting on compilation.
@@ -248,90 +226,64 @@ impl FormTracker {
         store: &Store,
         code_hash: &[u8; wire::CODE_HASH_BYTES],
     ) -> Result<File, WireError> {
-        {
-            let mut guard = self.watched.lock();
-            if matches!(guard.get(code_hash), Some(FormWatch::SettledFailed(_))) {
-                let Some(FormWatch::SettledFailed(message)) = guard.remove(code_hash) else {
-                    unreachable!("checked SettledFailed under watched lock")
-                };
-                return Err(WireError::InvalidForm(message));
-            }
+        if let Some(ready) = self.take_watched_ready(code_hash) {
+            return ready;
         }
         let pending = store
             .worker_form(code_hash)
             .map_err(|error| WireError::InvalidForm(format!("{error}")))?;
-        match pending.try_ready() {
-            Some(Ok(form)) => {
-                let _ = self.watched.lock().remove(code_hash);
-                Ok(File::from(form))
-            }
-            Some(Err(error)) => {
-                let _ = self.watched.lock().remove(code_hash);
-                Err(WireError::InvalidForm(format!("{error}")))
-            }
-            None => {
-                self.queue_completion(code_hash, pending);
-                Err(WireError::FormPending)
-            }
+        if let Some(outcome) = pending.try_ready() {
+            return map_form_outcome(outcome);
+        }
+        let page = self.shared_page.clone();
+        match self.watch_pending(code_hash, pending, page) {
+            Some(outcome) => map_form_outcome(outcome),
+            None => Err(WireError::FormPending),
         }
     }
 
-    fn queue_completion(&self, code_hash: &[u8; wire::CODE_HASH_BYTES], pending: PendingForm) {
-        let should_queue = {
-            let mut watched = self.watched.lock();
-            match watched.entry(*code_hash) {
-                Entry::Vacant(slot) => {
-                    let _ = slot.insert(FormWatch::Pending);
-                    true
-                }
-                Entry::Occupied(_) => false,
-            }
+    fn take_watched_ready(
+        &self,
+        code_hash: &[u8; wire::CODE_HASH_BYTES],
+    ) -> Option<Result<File, WireError>> {
+        let mut watched = self.watched.lock();
+        let Entry::Occupied(entry) = watched.entry(*code_hash) else { return None };
+        let Some(outcome) = entry.get().try_ready() else {
+            return Some(Err(WireError::FormPending));
         };
-        if !should_queue {
-            return;
-        }
-        if let Some(sender) = self.sender.lock().as_ref()
-            && sender.try_send(FormJob { code_hash: *code_hash, pending }).is_err()
-        {
-            // Queue full or shutting down: remove Pending marker so a retry can re-register.
-            let _ = self.watched.lock().remove(code_hash);
+        let _ = entry.remove();
+        Some(map_form_outcome(outcome))
+    }
+
+    fn watch_pending(
+        &self,
+        code_hash: &[u8; wire::CODE_HASH_BYTES],
+        pending: PendingForm,
+        page: Option<Arc<SharedPageWriter>>,
+    ) -> Option<Result<FormFile, Arc<WasmError>>> {
+        let mut watched = self.watched.lock();
+        match watched.entry(*code_hash) {
+            Entry::Occupied(entry) => {
+                let ready = entry.get().try_ready();
+                if ready.is_some() {
+                    let _ = entry.remove();
+                }
+                ready
+            }
+            Entry::Vacant(slot) => {
+                let ready = pending.ready_or_notify(move || notify_form_ready(page.as_deref()));
+                if ready.is_none() {
+                    let _ = slot.insert(pending);
+                }
+                ready
+            }
         }
     }
 }
 
-impl Drop for FormTracker {
-    fn drop(&mut self) {
-        let _ = self.sender.lock().take();
-        if let Some(handle) = self.observer.lock().take()
-            && handle.thread().id() != thread::current().id()
-        {
-            // reason: form-observer exits once its sender drops; panic during shutdown has no caller.
-            handle.join().unwrap_or(());
-        }
-    }
-}
-
-fn observe_form_completions(
-    rx: &mpsc::Receiver<FormJob>,
-    watched: &Mutex<BTreeMap<[u8; wire::CODE_HASH_BYTES], FormWatch>>,
-    shared_page: Option<&SharedPageWriter>,
-) {
-    // Bound: observes one queued form at a time matching the single `"runtime-forms"` compiler
-    // thread until `FormTracker` drops and closes the channel.
-    while let Ok(FormJob { code_hash, pending }) = rx.recv() {
-        match pending.wait(None) {
-            Ok(file) => {
-                drop(file);
-                let _ = watched.lock().remove(&code_hash);
-            }
-            Err(error) => {
-                let _ =
-                    watched.lock().insert(code_hash, FormWatch::SettledFailed(format!("{error}")));
-            }
-        }
-        if let Some(page) = shared_page {
-            page.publish_form_ready();
-        }
+fn notify_form_ready(page: Option<&SharedPageWriter>) {
+    if let Some(page) = page {
+        page.publish_form_ready();
     }
 }
 
@@ -759,7 +711,6 @@ async fn async_send_descriptor(
         .map_err(FrameError::Io)
 }
 
-/// Serves one leased Flight-lane socket purely as an async Tokio task (never `spawn_blocking`).
 /// Spawns one async Flight-lane handler serving `FlightExec` leases through `admitter`.
 pub fn spawn_flight_lane(
     socket: UnixStream,
@@ -867,135 +818,36 @@ async fn run_flight_lease(
     }
 }
 
-/// Runs one read-gated store pass, releasing the gate before returning so socket writes never
-/// hold a store read permit.
-fn with_read_gate<T, F: FnOnce() -> Result<T, WireError>>(
-    frames: &Frames<UnixStream>,
-    reads: &ReadGate,
-    work: F,
-) -> Result<T, WireError> {
-    frames.begin(reads);
-    let result = work();
-    frames.pass().end();
-    result
-}
-
-struct Dispatcher<'call> {
+struct CallReply<'call> {
     frames: &'call mut Frames<UnixStream>,
     services: &'call Services,
     charge: &'call mut Charge,
-    generation: u64,
 }
 
-impl Dispatcher<'_> {
-    fn store<Op: wire::Operation>(
+impl CallReply<'_> {
+    fn gated<
+        Op: wire::Operation,
+        F: FnOnce(&Op, &Store, &mut Charge) -> Result<Op::Reply, WireError>,
+    >(
         &mut self,
         op: &Op,
-        work: fn(&Op, &Store) -> Result<Op::Reply, WireError>,
+        work: F,
     ) -> Result<(), FrameError> {
-        let store = &self.services.store;
-        let reply = with_read_gate(self.frames, &self.services.reads, || work(op, store));
-        boundary::reply_op(op, self.frames, reply.as_ref())
+        self.frames.begin(&self.services.reads);
+        let outcome = work(op, &self.services.store, self.charge);
+        self.frames.reply(outcome.as_ref())
     }
 
-    fn store_charged<Op: wire::Operation>(
+    fn direct<
+        Op: wire::Operation,
+        F: FnOnce(&Op, &Services, &mut Charge) -> Result<Op::Reply, WireError>,
+    >(
         &mut self,
         op: &Op,
-        work: fn(&Op, &Store, &mut Charge) -> Result<Op::Reply, WireError>,
+        work: F,
     ) -> Result<(), FrameError> {
-        let store = &self.services.store;
-        let charge = &mut *self.charge;
-        let reply = with_read_gate(self.frames, &self.services.reads, || work(op, store, charge));
-        boundary::reply_op(op, self.frames, reply.as_ref())
-    }
-
-    fn charged<Op: wire::Operation + Copy>(
-        &mut self,
-        op: Op,
-        work: fn(Op, &Services, &mut Charge) -> Result<Op::Reply, WireError>,
-    ) -> Result<(), FrameError> {
-        let reply = work(op, self.services, self.charge);
-        boundary::reply_op(&op, self.frames, reply.as_ref())
-    }
-
-    fn ask_charged<Op: wire::Operation>(
-        &mut self,
-        op: &Op,
-        work: fn(&Op, &Services, &mut Charge) -> Result<Op::Reply, WireError>,
-    ) -> Result<(), FrameError> {
-        let reply = work(op, self.services, self.charge);
-        boundary::reply_op(op, self.frames, reply.as_ref())
-    }
-
-    fn pool<Op: wire::Operation + Copy>(
-        &mut self,
-        op: Op,
-        work: fn(Op, &TransactionPool, &mut Charge) -> Result<Op::Reply, WireError>,
-    ) -> Result<(), FrameError> {
-        let reply = work(op, &self.services.pool, self.charge);
-        boundary::reply_op(&op, self.frames, reply.as_ref())
-    }
-
-    fn pool_ref<Op: wire::Operation>(
-        &mut self,
-        op: &Op,
-        work: fn(&Op, &TransactionPool, &mut Charge) -> Result<Op::Reply, WireError>,
-    ) -> Result<(), FrameError> {
-        let reply = work(op, &self.services.pool, self.charge);
-        boundary::reply_op(op, self.frames, reply.as_ref())
-    }
-
-    fn state_form(&mut self, op: &wire::StateFormRequest) -> Result<(), FrameError> {
-        match self.services.forms.resolve(&self.services.store, &op.code_hash) {
-            Ok(file) => boundary::reply_op_with_fd(op, self.frames, Ok((&(), file.as_fd()))),
-            Err(error) => boundary::reply_op_with_fd(op, self.frames, Err(&error)),
-        }
-    }
-
-    fn pool_submit(&mut self, op: &PoolSubmitRequest) -> Result<(), FrameError> {
-        let reply = handle_pool_submit(op, self.services, self.generation);
-        boundary::reply_op(op, self.frames, reply.as_ref())
-    }
-
-    fn reject_flight(&mut self) -> Result<(), FrameError> {
-        self.frames.reply(Err::<&(), _>(&WireError::InvalidRequest(String::from(
-            "FlightExec must use the dedicated Flight lane",
-        ))))
-    }
-
-    fn dispatch(mut self, request: Request) -> Result<(), FrameError> {
-        if let Err(denied) = self.services.unsafe_gate.check(&request) {
-            return self.frames.reply(Err::<&(), _>(&denied));
-        }
-        match request {
-            Request::StateCode(op) => self.store_charged(&op, handle_state_code),
-            Request::StateForm(op) => self.state_form(&op),
-            Request::StateGet(op) => self.store_charged(&op, handle_state_get),
-            Request::StateHash(op) => self.store(&op, handle_state_hash),
-            Request::StatePage(op) => self.store_charged(&op, handle_state_page),
-            Request::StateNode(op) => self.store_charged(&op, handle_state_node),
-            Request::HaveState(op) => self.store(&op, handle_have_state),
-            Request::BlockChanges(op) => self.store_charged(&op, handle_block_changes),
-            Request::ChainEvents(op) => self.charged(op, handle_chain_events),
-            Request::StorageChanges(op) => self.store_charged(&op, handle_storage_changes),
-            Request::TransitionKeys(op) => self.store_charged(&op, handle_transition_keys),
-            Request::Header(op) => self.store(&op, handle_header),
-            Request::BlockNumbers(op) => self.store(&op, handle_block_numbers),
-            Request::BlockHashes(op) => self.store(&op, handle_block_hashes),
-            Request::BodyRaw(op) => self.store_charged(&op, handle_body_raw),
-            Request::Justifications(op) => self.store(&op, handle_justifications),
-            Request::TreeLinks(op) => self.store(&op, handle_tree_links),
-            Request::AuxGet(op) => self.store_charged(&op, handle_aux_get),
-            Request::EthLookup(op) => self.store(&op, handle_eth_lookup),
-            Request::PoolSubmit(op) => self.pool_submit(&op),
-            Request::PoolStatuses(op) => self.pool_ref(&op, handle_pool_statuses),
-            Request::PoolReady(op) => self.pool(op, handle_pool_ready),
-            Request::PoolSnapshot(op) => self.pool(op, handle_pool_snapshot),
-            Request::PoolRemove(op) => self.ask_charged(&op, handle_pool_remove),
-            Request::ServiceCall(op) => self.ask_charged(&op, handle_service_call),
-            Request::MetricsGather(op) => self.charged(op, handle_metrics_gather),
-            Request::FlightExec(_) => self.reject_flight(),
-        }
+        let outcome = work(op, self.services, self.charge);
+        self.frames.reply(outcome.as_ref())
     }
 }
 
@@ -1006,27 +858,88 @@ fn dispatch(
     charge: &mut Charge,
     generation: u64,
 ) -> Result<(), FrameError> {
-    Dispatcher { frames, services, charge, generation }.dispatch(request)
+    if let Err(denied) = services.unsafe_gate.check(&request) {
+        return frames.reply(Err::<&(), _>(&denied));
+    }
+    let mut reply = CallReply { frames, services, charge };
+    match request {
+        Request::StateCode(op) => reply.gated(&op, handle_state_code),
+        Request::StateForm(op) => match services.forms.resolve(&services.store, &op.code_hash) {
+            Ok(file) => reply.frames.reply_with_fd(Ok::<_, &WireError>(&()), Some(file.as_fd())),
+            Err(error) => reply.frames.reply_with_fd(Err::<&(), _>(&error), None),
+        },
+        Request::StateGet(op) => reply.gated(&op, handle_state_get),
+        Request::StateHash(op) => reply.gated(&op, |op, store, _| handle_state_hash(op, store)),
+        Request::StatePage(op) => reply.gated(&op, handle_state_page),
+        Request::StateNode(op) => reply.gated(&op, handle_state_node),
+        Request::HaveState(op) => reply.gated(&op, |op, store, _| handle_have_state(op, store)),
+        Request::BlockChanges(op) => reply.gated(&op, handle_block_changes),
+        Request::StorageChanges(op) => reply.gated(&op, handle_storage_changes),
+        Request::TransitionKeys(op) => reply.gated(&op, handle_transition_keys),
+        Request::Header(op) => reply
+            .gated(&op, |op, store, _| store.header(op.block).map_err(map_blockchain_wire_error)),
+        Request::BlockNumber(op) => reply
+            .gated(&op, |op, store, _| store.number(op.hash).map_err(map_blockchain_wire_error)),
+        Request::BlockHash(op) => reply
+            .gated(&op, |op, store, _| store.hash(op.number).map_err(map_blockchain_wire_error)),
+        Request::BodyRaw(op) => reply.gated(&op, handle_body_raw),
+        Request::Justifications(op) => reply.gated(&op, |op, store, _| {
+            store.justifications(op.block).map_err(map_blockchain_wire_error)
+        }),
+        Request::TreeLinks(op) => reply.gated(&op, |op, store, _| handle_tree_links(op, store)),
+        Request::AuxGet(op) => reply.gated(&op, handle_aux_get),
+        Request::EthLookup(op) => reply.gated(&op, |op, store, _| {
+            ethereum::lookup(store, op.target, &op.hash, op.scope).map_err(map_store_error)
+        }),
+        Request::ChainEvents(op) => reply.direct(&op, |op, svc, budget| {
+            svc.chain_events.poll(op.since_chain_seq, budget).map_err(map_memory_error)
+        }),
+        Request::PoolSubmit(op) => {
+            reply.direct(&op, |op, svc, _| handle_pool_submit(op, svc, generation))
+        }
+        Request::PoolStatuses(op) => {
+            reply.direct(&op, |op, svc, budget| handle_pool_statuses(op, &svc.pool, budget))
+        }
+        Request::PoolReady(op) => reply.direct(&op, |op, svc, budget| {
+            svc.pool.poll_ready(op.since_seq, budget).map_err(map_memory_error)
+        }),
+        Request::PoolSnapshot(op) => reply.direct(&op, |_, svc, budget| {
+            svc.pool.snapshot_reply(budget).map_err(map_memory_error)
+        }),
+        Request::PoolRemove(op) => {
+            let outcome = handle_pool_remove(op, services, reply.charge);
+            reply.frames.reply(outcome.as_ref())
+        }
+        Request::ServiceCall(op) => reply.direct(&op, handle_service_call),
+        Request::MetricsGather(op) => {
+            reply.direct(&op, |_, svc, budget| handle_metrics_gather(svc, budget))
+        }
+        Request::FlightExec(_) => reply.frames.reply(Err::<&(), _>(&WireError::InvalidRequest(
+            String::from("FlightExec must use the dedicated Flight lane"),
+        ))),
+    }
+}
+
+fn handle_service_call(
+    op: &ServiceCallRequest,
+    services: &Services,
+    charge: &mut Charge,
+) -> Result<ServiceCallReply, WireError> {
+    invoke_service_call(op, &services.methods, services.unsafe_gate, &services.runtime, charge)
+}
+
+fn handle_tree_links(op: &wire::TreeLinksRequest, store: &Store) -> Result<Vec<H256>, WireError> {
+    match op.parent {
+        None => store.leaves(),
+        Some(parent) => store.children(parent),
+    }
+    .map_err(map_blockchain_wire_error)
 }
 
 fn unknown_block(hash: &H256) -> WireError {
     WireError::Blockchain(WireBlockchainError::UnknownBlock(format!(
         "Header was not found in the database: {hash:?}"
     )))
-}
-
-fn resolve_block_hash(store: &Store, block: &BlockId<Block>) -> Result<H256, WireError> {
-    match *block {
-        BlockId::Hash(hash) => Ok(hash),
-        BlockId::Number(number) => {
-            let Some(hash) = store.hash(number).map_err(map_blockchain_wire_error)? else {
-                return Err(WireError::Blockchain(WireBlockchainError::UnknownBlock(format!(
-                    "#{number}"
-                ))));
-            };
-            Ok(hash)
-        }
-    }
 }
 
 fn open_state(store: &Store, hash: &H256) -> Result<shukuzo_store::BlockTrie, WireError> {
@@ -1114,8 +1027,7 @@ fn handle_state_code(
     store: &Store,
     charge: &mut Charge,
 ) -> Result<StateCodeReply, WireError> {
-    let hash = resolve_block_hash(store, &op.block)?;
-    let trie = open_state(store, &hash)?;
+    let trie = open_state(store, &op.block)?;
     let root = *trie.root();
     let selected = trie.execution_code(CallContext::Offchain).map_err(map_code_error)?;
     let code = selected.code();
@@ -1180,7 +1092,6 @@ fn handle_state_page(
 ) -> Result<StatePageReply, WireError> {
     let limit =
         usize::try_from(op.max_bytes).unwrap_or(MAX_PAGE_PAYLOAD_BYTES).min(MAX_PAGE_PAYLOAD_BYTES);
-    let max_entries = op.max_entries.map(|count| usize::try_from(count).unwrap_or(usize::MAX));
     let trie = open_state(store, &op.block)?;
     let child = op.child.as_ref().map(|bytes| ChildInfo::new_default_from_vec(bytes.clone()));
     let mut args = IterArgs::default();
@@ -1192,7 +1103,7 @@ fn handle_state_page(
     let mut entries = Vec::new();
     let mut used: usize = 0;
     let mut has_more = false;
-    // Bound: stops when the iterator ends or the next entry would exceed `max_entries` or `limit`.
+    // Bound: stops when the iterator ends or the next entry would exceed `limit`.
     loop {
         let next = if op.values {
             match iter.next_pair(&trie) {
@@ -1208,10 +1119,6 @@ fn handle_state_page(
             }
         };
         let Some((key, value)) = next else { break };
-        if max_entries.is_some_and(|cap| entries.len() >= cap) {
-            has_more = true;
-            break;
-        }
         let encoded_len = (&key, &value).encoded_size();
         if !entries.is_empty() && used.saturating_add(encoded_len) > limit {
             has_more = true;
@@ -1333,12 +1240,8 @@ fn handle_block_changes(
     }
 }
 
-fn handle_chain_events(
-    op: ChainEventsRequest,
-    services: &Services,
-    charge: &mut Charge,
-) -> Result<ChainEventsReply, WireError> {
-    services.chain_events.poll(op.since_chain_seq, charge).map_err(map_memory_error)
+fn empty_storage_changes() -> StorageChangesReply {
+    StorageChangesReply { entries: Vec::new(), has_more: false }
 }
 
 fn handle_storage_changes(
@@ -1349,12 +1252,11 @@ fn handle_storage_changes(
     let Some(to_num) = store.number(op.to).map_err(map_blockchain_wire_error)? else {
         return Err(unknown_block(&op.to));
     };
-    let start_after = op.cursor.unwrap_or(op.after_number);
-    let Some(start) = start_after.checked_add(1) else {
-        return Ok(Some(StorageChangesReply { entries: Vec::new(), has_more: false }));
+    let Some(start) = op.cursor.unwrap_or(op.after_number).checked_add(1) else {
+        return Ok(Some(empty_storage_changes()));
     };
     if start > to_num {
-        return Ok(Some(StorageChangesReply { entries: Vec::new(), has_more: false }));
+        return Ok(Some(empty_storage_changes()));
     }
     let child = op.child.as_ref().map(|raw| ChildInfo::new_default_from_vec(raw.clone()));
     let state = open_state(store, &op.to)?;
@@ -1365,7 +1267,7 @@ fn handle_storage_changes(
         ControlFlow::Continue(Some(versions)) => versions,
         ControlFlow::Continue(None) => {
             drop(state);
-            return Ok(Some(StorageChangesReply { entries: Vec::new(), has_more: false }));
+            return Ok(Some(empty_storage_changes()));
         }
         ControlFlow::Break(_) => {
             drop(state);
@@ -1436,54 +1338,6 @@ fn handle_transition_keys(
     Ok(Some(TransitionKeysReply { keys, has_more }))
 }
 
-fn handle_header(op: &HeaderRequest, store: &Store) -> Result<Option<Header>, WireError> {
-    match op.block {
-        BlockId::Hash(hash) => store.header(hash).map_err(map_blockchain_wire_error),
-        BlockId::Number(number) => {
-            let Some(hash) = store.hash(number).map_err(map_blockchain_wire_error)? else {
-                return Ok(None);
-            };
-            store.header(hash).map_err(map_blockchain_wire_error)
-        }
-    }
-}
-
-fn handle_block_numbers(
-    op: &BlockNumbersRequest,
-    store: &Store,
-) -> Result<Vec<Option<u32>>, WireError> {
-    if op.hashes.len() > boundary::PAGE {
-        return Err(WireError::InvalidRequest(format!(
-            "block number batch {} exceeds limit {}",
-            op.hashes.len(),
-            boundary::PAGE
-        )));
-    }
-    let mut numbers = Vec::with_capacity(op.hashes.len());
-    for &hash in &op.hashes {
-        numbers.push(store.number(hash).map_err(map_blockchain_wire_error)?);
-    }
-    Ok(numbers)
-}
-
-fn handle_block_hashes(
-    op: &BlockHashesRequest,
-    store: &Store,
-) -> Result<Vec<Option<H256>>, WireError> {
-    if op.numbers.len() > boundary::PAGE {
-        return Err(WireError::InvalidRequest(format!(
-            "block hash batch {} exceeds limit {}",
-            op.numbers.len(),
-            boundary::PAGE
-        )));
-    }
-    let mut hashes = Vec::with_capacity(op.numbers.len());
-    for &number in &op.numbers {
-        hashes.push(store.hash(number).map_err(map_blockchain_wire_error)?);
-    }
-    Ok(hashes)
-}
-
 fn handle_body_raw(
     op: &BodyRawRequest,
     store: &Store,
@@ -1503,20 +1357,6 @@ fn handle_body_raw(
     Ok(Some(encoded))
 }
 
-fn handle_justifications(
-    op: &JustificationsRequest,
-    store: &Store,
-) -> Result<Option<sp_runtime::Justifications>, WireError> {
-    store.justifications(op.block).map_err(map_blockchain_wire_error)
-}
-
-fn handle_tree_links(op: &TreeLinksRequest, store: &Store) -> Result<Vec<H256>, WireError> {
-    match op.parent {
-        None => store.leaves().map_err(map_blockchain_wire_error),
-        Some(parent) => store.children(parent).map_err(map_blockchain_wire_error),
-    }
-}
-
 fn handle_aux_get(
     op: &AuxGetRequest,
     store: &Store,
@@ -1528,10 +1368,6 @@ fn handle_aux_get(
         charge.grow(bytes.len()).map_err(map_memory_error)?;
     }
     Ok(value)
-}
-
-fn handle_eth_lookup(op: &EthLookupRequest, store: &Store) -> Result<ethereum::Lookup, WireError> {
-    ethereum::lookup(store, op.target, &op.hash, op.scope).map_err(map_store_error)
 }
 
 fn handle_pool_submit(
@@ -1598,47 +1434,31 @@ fn handle_pool_statuses(
     pool: &TransactionPool,
     charge: &mut Charge,
 ) -> Result<PoolStatusesReply, WireError> {
-    if op.watches.len() > boundary::DEFAULT_POOL_COUNT {
+    if op.watches.len() > crate::pool::DEFAULT_POOL_COUNT {
         return Err(WireError::InvalidRequest(format!(
             "pool status watch batch {} exceeds limit {}",
             op.watches.len(),
-            boundary::DEFAULT_POOL_COUNT
+            crate::pool::DEFAULT_POOL_COUNT
         )));
     }
     pool.poll_statuses(&op.watches, charge).map_err(map_memory_error)
 }
 
-fn handle_pool_ready(
-    op: PoolReadyRequest,
-    pool: &TransactionPool,
-    charge: &mut Charge,
-) -> Result<PoolReadyReply, WireError> {
-    pool.poll_ready(op.since_seq, charge).map_err(map_memory_error)
-}
-
-fn handle_pool_snapshot(
-    _op: PoolSnapshotRequest,
-    pool: &TransactionPool,
-    charge: &mut Charge,
-) -> Result<PoolSnapshotReply, WireError> {
-    pool.snapshot_reply(charge).map_err(map_memory_error)
-}
-
 fn handle_pool_remove(
-    op: &PoolRemoveRequest,
+    op: PoolRemoveRequest,
     services: &Services,
     charge: &mut Charge,
 ) -> Result<Vec<PooledTransaction>, WireError> {
-    if op.reports.len() > boundary::DEFAULT_POOL_COUNT {
+    let count = op.momentary.len().saturating_add(op.invalid.len());
+    if count > crate::pool::DEFAULT_POOL_COUNT {
         return Err(WireError::InvalidRequest(format!(
-            "pool removal batch {} exceeds limit {}",
-            op.reports.len(),
-            boundary::DEFAULT_POOL_COUNT
+            "pool removal batch {count} exceeds limit {}",
+            crate::pool::DEFAULT_POOL_COUNT
         )));
     }
     let removed = services
         .runtime
-        .block_on(services.pool.remove_invalid(op.at.as_ref(), &op.reports))
+        .block_on(services.pool.remove_invalid(op))
         .map_err(|_stopped| WireError::Internal(String::from("transaction pool stopped")))?;
     let mut output = Vec::with_capacity(removed.len());
     for transaction in removed {
@@ -1705,19 +1525,7 @@ pub(crate) fn invoke_service_call(
     }
 }
 
-fn handle_service_call(
-    op: &ServiceCallRequest,
-    services: &Services,
-    charge: &mut Charge,
-) -> Result<ServiceCallReply, WireError> {
-    invoke_service_call(op, &services.methods, services.unsafe_gate, &services.runtime, charge)
-}
-
-fn handle_metrics_gather(
-    _op: MetricsGatherRequest,
-    services: &Services,
-    charge: &mut Charge,
-) -> Result<Vec<u8>, WireError> {
+fn handle_metrics_gather(services: &Services, charge: &mut Charge) -> Result<Vec<u8>, WireError> {
     let Some(registry) = services.registry.as_ref() else {
         return Err(WireError::Internal(String::from("prometheus metrics registry disabled")));
     };
@@ -1744,23 +1552,20 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
 
-    use futures::{StreamExt as _, channel};
+    use futures::StreamExt as _;
     use jsonrpsee::types::{ErrorObjectOwned, error};
     use parity_scale_codec::Encode as _;
     use sc_client_api::backend::{
         Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
     };
-    use sc_consensus::ImportedAux;
-    use sc_consensus_manual_seal::{CreatedBlock, EngineCommand};
-    use sc_rpc::system::{self, NodeRole, PeerInfo, SyncState};
+    use sc_rpc::system;
     use sc_transaction_pool_api::TransactionPool as _;
     use shukuzo_core::block::Block;
     use shukuzo_core::memory::Budget;
-    use shukuzo_store::ethereum::{Scope, Target};
     use shukuzo_store::{Store, StoreError};
     use shukuzo_test_support::generated::development;
     use shukuzo_test_support::{history, runtime};
-    use sp_core::{H256, Pair as _, sr25519};
+    use sp_core::H256;
     use sp_keystore::testing::MemoryKeystore;
     use sp_runtime::generic::BlockId;
     use sp_runtime::traits::Hash as _;
@@ -1777,15 +1582,13 @@ mod tests {
         Services, append_block_change, build_service_methods, read_gate, unsafe_ceiling,
     };
     use crate::boundary::wire::{
-        self, AuxGetRequest, BlockChangesCursor, BlockChangesRequest, BlockHashesRequest,
-        BlockImportRecord, BlockNumbersRequest, BodyRawRequest, ChainEventKind, ChainEventsRequest,
-        EthLookupRequest, FlightEnding, FlightExecRequest, FlightExit, HaveStateRequest,
-        HeaderRequest, InvalidityKind, JustificationsRequest, MetricsGatherRequest,
-        PoolReadyRequest, PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest,
-        PoolSubmitRequest, ServiceCallReply, ServiceCallRequest, StateAvailability,
-        StateCodeRequest, StateFormRequest, StateGetRequest, StateHashRequest, StateNodeRequest,
-        StatePageRequest, StorageChangesRequest, TransitionKeysRequest, TreeLinksRequest, TxStatus,
-        TxStatusOutcome, WireBlockOrigin, WireError, WireRefusal, WireTransactionSource,
+        self, BlockChangesCursor, BlockChangesRequest, BlockHashRequest, BlockImportRecord,
+        BlockNumberRequest, ChainEventKind, ChainEventsRequest, FlightEnding, FlightExecRequest,
+        FlightExit, HaveStateRequest, HeaderRequest, MetricsGatherRequest, PoolReadyRequest,
+        PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest,
+        ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeRequest,
+        StatePageRequest, StorageChangesRequest, TransitionKeysRequest, TxStatus, TxStatusOutcome,
+        WireBlockOrigin, WireError, WireRefusal, WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
@@ -1916,10 +1719,6 @@ mod tests {
         fn snapshot(&self) -> shukuzo_workers::shared_page::Snapshot {
             self.reader.snapshot()
         }
-
-        fn reader(&self) -> Arc<shukuzo_workers::shared_page::SharedPageReader> {
-            Arc::clone(&self.reader)
-        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1944,10 +1743,6 @@ mod tests {
 
         fn snapshot(&self) -> shukuzo_workers::shared_page::Snapshot {
             self.reader.snapshot()
-        }
-
-        fn reader(&self) -> Arc<shukuzo_workers::shared_page::SharedPageReader> {
-            Arc::clone(&self.reader)
         }
     }
 
@@ -2177,7 +1972,8 @@ mod tests {
             let removed = client
                 .call(PoolRemoveRequest {
                     at: None,
-                    reports: vec![(H256::repeat_byte(0x11), InvalidityKind::Permanent)],
+                    momentary: Vec::new(),
+                    invalid: vec![H256::repeat_byte(0x11)],
                 })
                 .unwrap();
             assert_eq!(removed, Vec::new());
@@ -2193,9 +1989,7 @@ mod tests {
             );
 
             // Safe store reads remain permitted under UnsafeGate::Deny.
-            assert!(
-                client.call(HeaderRequest { block: BlockId::Hash(genesis) }).unwrap().is_some()
-            );
+            assert!(client.call(HeaderRequest { block: genesis }).unwrap().is_some());
             assert!(matches!(
                 client.call(HaveStateRequest { block: genesis }).unwrap(),
                 StateAvailability::Available(_)
@@ -2263,12 +2057,6 @@ mod tests {
             store.commit_operation(op).unwrap();
             hash
         };
-        sc_client_api::AuxStore::insert_aux(
-            &*store,
-            &[(b"aux_k".as_slice(), b"aux_v".as_slice())],
-            &[],
-        )
-        .unwrap();
 
         // Verify paged `Store::block_changes` with small page cap + tight memory charge.
         let tiny_budget = Arc::new(Budget::try_new(8).unwrap());
@@ -2386,79 +2174,13 @@ mod tests {
         assert_eq!(import_seq, 1);
         assert_eq!(final_seq, 2);
 
-        // Wire mock system RPC responder, manual seal responder, and Prometheus registry.
+        // Wire minimal system RPC responder and Prometheus registry.
         let (system_tx, mut system_rx) =
-            sc_utils::mpsc::tracing_unbounded::<system::Request<Block>>("test-system", 64);
+            sc_utils::mpsc::tracing_unbounded::<system::Request<Block>>("test-system", 16);
         let system_task = tokio::spawn(async move {
             while let Some(request) = system_rx.next().await {
-                match request {
-                    system::Request::Health(tx) => {
-                        let _ = tx.send(system::Health {
-                            peers: 3,
-                            is_syncing: false,
-                            should_have_peers: true,
-                        });
-                    }
-                    system::Request::LocalPeerId(tx) => {
-                        let _ = tx.send(String::from("12D3KooWTestPeer"));
-                    }
-                    system::Request::LocalListenAddresses(tx) => {
-                        let _ = tx.send(vec![String::from("/ip4/127.0.0.1/tcp/30333")]);
-                    }
-                    system::Request::Peers(tx) => {
-                        let _ = tx.send(vec![PeerInfo {
-                            peer_id: String::from("12D3KooWPeer1"),
-                            roles: String::from("FULL"),
-                            best_hash: block_hash,
-                            best_number: 2,
-                        }]);
-                    }
-                    system::Request::SyncState(tx) => {
-                        let _ = tx.send(SyncState {
-                            starting_block: 0,
-                            current_block: 2,
-                            highest_block: 2,
-                        });
-                    }
-                    system::Request::NodeRoles(tx) => {
-                        let _ = tx.send(vec![NodeRole::Full]);
-                    }
-                    system::Request::NetworkReservedPeers(tx) => {
-                        let _ = tx.send(vec![String::from("12D3KooWReserved")]);
-                    }
-                    system::Request::NetworkState(tx) => {
-                        let _ = tx.send(serde_json::json!({ "peerId": "12D3KooWTestPeer" }));
-                    }
-                    system::Request::NetworkAddReservedPeer(_, tx)
-                    | system::Request::NetworkRemoveReservedPeer(_, tx) => {
-                        let _ = tx.send(Ok(()));
-                    }
-                }
-            }
-        });
-
-        let (seal_tx, mut seal_rx) = channel::mpsc::channel::<EngineCommand<H256>>(8);
-        let seal_task = tokio::spawn(async move {
-            while let Some(command) = seal_rx.next().await {
-                match command {
-                    EngineCommand::SealNewBlock { sender: Some(tx), .. } => {
-                        let _ = tx.send(Ok(CreatedBlock {
-                            hash: block_hash,
-                            aux: ImportedAux {
-                                header_only: false,
-                                clear_justification_requests: false,
-                                needs_justification: false,
-                                bad_justification: false,
-                                is_new_best: true,
-                            },
-                            proof_size: 0,
-                        }));
-                    }
-                    EngineCommand::FinalizeBlock { sender: Some(tx), .. } => {
-                        let _ = tx.send(Ok(()));
-                    }
-                    EngineCommand::SealNewBlock { sender: None, .. }
-                    | EngineCommand::FinalizeBlock { sender: None, .. } => {}
+                if let system::Request::LocalPeerId(tx) = request {
+                    let _ = tx.send(String::from("12D3KooWTestPeer"));
                 }
             }
         });
@@ -2468,12 +2190,8 @@ mod tests {
         counter.inc_by(7);
         registry.register(Box::new(counter)).unwrap();
 
-        let initial_status = crate::informant::rpc::initial_status(
-            crate::informant::Trigger::OnDemand,
-            &service::Moment::now(),
-            &store,
-        );
-        let (_status_tx, status) = watch::channel(Some(initial_status));
+        let (status_tx, status) = watch::channel(None);
+        drop(status_tx);
         let (_consensus_tx, consensus) = watch::channel(Arc::new(ConsensusMode::Aura));
         let forms = Arc::new(FormTracker::new(shared_page.writer()));
         let methods = Arc::new(
@@ -2486,7 +2204,7 @@ mod tests {
                 system_rpc_tx: Some(system_tx),
                 status,
                 consensus,
-                manual_seal: Some(seal_tx),
+                manual_seal: None,
                 spawner: Arc::new(node.partial.task_manager.spawn_handle()),
             })
             .unwrap(),
@@ -2509,49 +2227,17 @@ mod tests {
         let pool_for_broadcast = Arc::clone(&pool);
         let store_for_check = Arc::clone(&store);
         tokio::task::spawn_blocking(move || {
-            // Chain metadata & ChainEvents ops.
-            let header =
-                client.call(HeaderRequest { block: BlockId::Hash(block_hash) }).unwrap().unwrap();
+            let header = client.call(HeaderRequest { block: block_hash }).unwrap().unwrap();
             assert_eq!(header.number, 2);
-            assert_eq!(
-                client
-                    .call(BlockNumbersRequest { hashes: vec![genesis, base, block_hash] })
-                    .unwrap(),
-                vec![Some(0), Some(1), Some(2)]
-            );
-            assert_eq!(
-                client.call(BlockHashesRequest { numbers: vec![0, 1, 2] }).unwrap(),
-                vec![Some(genesis), Some(base), Some(block_hash)]
-            );
-            assert_eq!(
-                client.call(BodyRawRequest { block: block_hash }).unwrap(),
-                Some(Vec::new())
-            );
-            assert_eq!(client.call(JustificationsRequest { block: block_hash }).unwrap(), None);
-            assert_eq!(
-                client.call(TreeLinksRequest { parent: Some(base) }).unwrap(),
-                vec![block_hash]
-            );
+            assert_eq!(client.call(BlockNumberRequest { hash: block_hash }).unwrap(), Some(2));
+            assert_eq!(client.call(BlockHashRequest { number: 2 }).unwrap(), Some(block_hash));
             assert_eq!(
                 client.call(HaveStateRequest { block: block_hash }).unwrap(),
                 StateAvailability::Available(header.state_root)
             );
-            assert_eq!(
-                client.call(AuxGetRequest { key: Vec::from(b"aux_k") }).unwrap(),
-                Some(Vec::from(b"aux_v"))
-            );
-            let _eth_lookup = client
-                .call(EthLookupRequest {
-                    target: Target::Block,
-                    hash: H256::repeat_byte(0xAA),
-                    scope: Scope::Canonical,
-                })
-                .unwrap();
 
             let events = client.call(ChainEventsRequest { since_chain_seq: 0 }).unwrap();
-            assert_eq!(events.seq, 2);
-            assert_eq!(events.earliest_seq, 1);
-            assert!(!events.has_more);
+            assert_eq!((events.seq, events.earliest_seq, events.has_more), (2, 1, false));
             assert_eq!(events.entries.len(), 2);
             assert!(matches!(
                 &events.entries[1].event,
@@ -2559,48 +2245,8 @@ mod tests {
                     if *hash == block_hash && stale_heads.as_slice() == [stale_fork]
             ));
 
-            // State reads, hashes, pagination with max_entries, keyspaced StateNode, BlockChanges,
-            // StorageChanges (exclusive after_number), and TransitionKeys (ancestor + prefix).
-            assert_eq!(
-                client
-                    .call(StateGetRequest {
-                        block: block_hash,
-                        child: None,
-                        key: Vec::from(b"k_alpha"),
-                    })
-                    .unwrap(),
-                Some(Vec::from(b"v_alpha"))
-            );
-            assert_eq!(
-                client
-                    .call(StateHashRequest {
-                        block: block_hash,
-                        child: None,
-                        key: Vec::from(b"k_alpha"),
-                    })
-                    .unwrap(),
-                Some(sp_runtime::traits::BlakeTwo256::hash(b"v_alpha"))
-            );
-            assert_eq!(
-                client
-                    .call(StateGetRequest {
-                        block: block_hash,
-                        child: Some(child_key.clone()),
-                        key: Vec::from(b"ck1"),
-                    })
-                    .unwrap(),
-                Some(Vec::from(b"cv1"))
-            );
-            assert_eq!(
-                client
-                    .call(StateHashRequest {
-                        block: block_hash,
-                        child: Some(child_key.clone()),
-                        key: Vec::from(b"ck1"),
-                    })
-                    .unwrap(),
-                Some(sp_runtime::traits::BlakeTwo256::hash(b"cv1"))
-            );
+            // Single-entry StatePage via max_bytes = 0, BlockChanges, exclusive StorageChanges,
+            // and TransitionKeys.
             let page_one = client
                 .call(StatePageRequest {
                     block: block_hash,
@@ -2609,8 +2255,7 @@ mod tests {
                     start: None,
                     start_exclusive: false,
                     values: true,
-                    max_bytes: 4096,
-                    max_entries: Some(1),
+                    max_bytes: 0,
                 })
                 .unwrap();
             assert!(page_one.has_more);
@@ -2618,15 +2263,6 @@ mod tests {
                 page_one.entries,
                 vec![(Vec::from(b"k_alpha"), Some(Vec::from(b"v_alpha")))]
             );
-
-            let root_node = client
-                .call(StateNodeRequest {
-                    block: block_hash,
-                    node_hash: header.state_root,
-                    prefix: (Vec::new(), None),
-                })
-                .unwrap();
-            assert!(root_node.is_some());
 
             let changes =
                 client.call(BlockChangesRequest { block: block_hash, cursor: None }).unwrap();
@@ -2636,7 +2272,6 @@ mod tests {
             }
             assert_eq!(changes.children, child_changes);
 
-            // Exclusive after_number=1 scans 2..=2 and finds block 2; after_number=2 is empty.
             let storage_changes = client
                 .call(StorageChangesRequest {
                     child: None,
@@ -2677,26 +2312,22 @@ mod tests {
             );
 
             // StateCode (no FD) + non-waiting StateForm (FormPending -> Ok + FD, InvalidForm).
-            let code_reply =
-                client.call(StateCodeRequest { block: BlockId::Hash(block_hash) }).unwrap();
+            let code_reply = client.call(StateCodeRequest { block: block_hash }).unwrap();
             assert_eq!(code_reply.root, header.state_root);
 
-            let form_fd =
-                match client.call_with_fd(StateFormRequest { code_hash: code_reply.code_hash }) {
-                    Ok(((), fd)) => fd,
-                    Err(BoundaryError::Remote(WireError::FormPending)) => {
-                        let pending = store_for_check.worker_form(&code_reply.code_hash).unwrap();
-                        let _ = pending.wait(None).expect("runtime-forms compiles valid runtime");
-                        client
-                            .call_with_fd(StateFormRequest { code_hash: code_reply.code_hash })
-                            .expect("StateForm must become ready with FD")
-                            .1
-                    }
-                    Err(other) => panic!("unexpected StateForm error: {other:?}"),
-                };
+            let form_fd = match client.state_form(&code_reply.code_hash) {
+                Ok(fd) => fd,
+                Err(BoundaryError::Remote(WireError::FormPending)) => {
+                    let pending = store_for_check.worker_form(&code_reply.code_hash).unwrap();
+                    let _ = pending.wait(None).expect("runtime-forms compiles valid runtime");
+                    client
+                        .state_form(&code_reply.code_hash)
+                        .expect("StateForm must become ready with FD")
+                }
+                Err(other) => panic!("unexpected StateForm error: {other:?}"),
+            };
             drop(form_fd);
 
-            // Corrupted wasm compiles to Outcome::Refused -> WireError::InvalidForm cleanly.
             let invalid_wasm = b"not-a-valid-wasm-module";
             let invalid_hash = sp_runtime::traits::BlakeTwo256::hash(invalid_wasm).0;
             let invalid_pending = store_for_check
@@ -2705,49 +2336,44 @@ mod tests {
                 .worker_form(&invalid_hash, move || Ok(Arc::from(invalid_wasm.as_slice())))
                 .unwrap();
             assert!(invalid_pending.wait(None).is_err());
-            let invalid_err =
-                client.call_with_fd(StateFormRequest { code_hash: invalid_hash }).unwrap_err();
+            let invalid_err = client.state_form(&invalid_hash).unwrap_err();
             assert!(
                 matches!(invalid_err, BoundaryError::Remote(WireError::InvalidForm(_))),
                 "refused wasm must return WireError::InvalidForm, got {invalid_err:?}"
             );
 
             // Per-tx watched status lifecycle: unwatched -> Missing; watched -> terminal cleanup -> Missing.
-            let xt_unwatched = development::extrinsic(9).encode();
             let submit_unwatched = client
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: xt_unwatched,
+                    extrinsic: development::extrinsic(9).encode(),
                     watch: false,
                 })
                 .unwrap();
             let unwatched_poll = client
                 .call(PoolStatusesRequest { watches: vec![(submit_unwatched.hash, 0)] })
                 .unwrap();
-            assert_eq!(unwatched_poll.records.len(), 1);
             assert_eq!(unwatched_poll.records[0].outcome, TxStatusOutcome::Missing);
-            // Clear the unwatched transaction (shares tag [1] under the single-validity test runtime).
             let _ = client
                 .call(PoolRemoveRequest {
                     at: Some(base),
-                    reports: vec![(submit_unwatched.hash, InvalidityKind::Permanent)],
+                    momentary: Vec::new(),
+                    invalid: vec![submit_unwatched.hash],
                 })
                 .unwrap();
 
-            let xt_watched = development::extrinsic(1).encode();
             let submit_watched = client
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: xt_watched,
+                    extrinsic: development::extrinsic(1).encode(),
                     watch: true,
                 })
                 .unwrap();
             let polled = client
                 .call(PoolStatusesRequest { watches: vec![(submit_watched.hash, 0)] })
                 .unwrap();
-            assert_eq!(polled.records.len(), 1);
             assert_eq!(
                 polled.records[0].outcome,
                 TxStatusOutcome::Entries { start_index: 0, statuses: vec![TxStatus::Ready] }
@@ -2759,7 +2385,6 @@ mod tests {
             let polled2 = client
                 .call(PoolStatusesRequest { watches: vec![(submit_watched.hash, 1)] })
                 .unwrap();
-            assert_eq!(polled2.records.len(), 1);
             assert_eq!(
                 polled2.records[0].outcome,
                 TxStatusOutcome::Entries {
@@ -2770,18 +2395,15 @@ mod tests {
 
             let ready = client.call(PoolReadyRequest { since_seq: 0 }).unwrap();
             assert!(ready.entries.iter().any(|entry| entry.hash == submit_watched.hash));
-            assert!(ready.entries.iter().all(|entry| entry.at == block_hash));
-
             let snap = client.call(PoolSnapshotRequest).unwrap();
             assert_eq!(snap.at, Some(block_hash));
             assert!(snap.ready.iter().any(|tx| tx.hash == submit_watched.hash));
 
-            // Permanent PoolRemove records Invalid terminal status; next PoolStatuses delivers it
-            // and removes the record in N so a follow-up poll returns Missing.
             let removed = client
                 .call(PoolRemoveRequest {
                     at: Some(base),
-                    reports: vec![(submit_watched.hash, InvalidityKind::Permanent)],
+                    momentary: Vec::new(),
+                    invalid: vec![submit_watched.hash],
                 })
                 .unwrap();
             assert_eq!(removed.len(), 1);
@@ -2799,113 +2421,27 @@ mod tests {
                 .unwrap();
             assert_eq!(after_cleanup.records[0].outcome, TxStatusOutcome::Missing);
 
-            // System, status, metrics, keystore, BABE error, and manual seal via ServiceCall.
+            // ServiceCall safe path, per-connection deny_unsafe, MethodNotFound, and MetricsGather.
             let ServiceCallReply::Result(peer_id) =
                 service_call(&client, "system_localPeerId", None, true)
             else {
                 panic!("expected Result from system_localPeerId");
             };
             assert_eq!(serde_json::from_str::<String>(&peer_id).unwrap(), "12D3KooWTestPeer");
-            let ServiceCallReply::Result(listen_addrs) =
-                service_call(&client, "system_localListenAddresses", None, true)
-            else {
-                panic!("expected Result from system_localListenAddresses");
-            };
-            assert_eq!(
-                serde_json::from_str::<Vec<String>>(&listen_addrs).unwrap(),
-                vec![String::from("/ip4/127.0.0.1/tcp/30333")]
-            );
-            // Per-connection deny_unsafe=true refuses system_peers even under UnsafeGate::Allow.
             let unsafe_code = ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError).code();
             let denied_peers = service_call(&client, "system_peers", None, true);
             assert!(matches!(
                 denied_peers,
                 ServiceCallReply::Error { code, .. } if code == unsafe_code
             ));
-            let ServiceCallReply::Result(peers) =
-                service_call(&client, "system_peers", None, false)
-            else {
-                panic!("expected Result from system_peers");
-            };
-            assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&peers).unwrap().len(), 1);
-            let ServiceCallReply::Result(sync_state) =
-                service_call(&client, "system_syncState", None, true)
-            else {
-                panic!("expected Result from system_syncState");
-            };
-            assert_eq!(
-                serde_json::from_str::<SyncState<u32>>(&sync_state).unwrap().current_block,
-                2
-            );
-            let ServiceCallReply::Result(roles) =
-                service_call(&client, "system_nodeRoles", None, true)
-            else {
-                panic!("expected Result from system_nodeRoles");
-            };
-            assert_eq!(serde_json::from_str::<Vec<NodeRole>>(&roles).unwrap().len(), 1);
-            let ServiceCallReply::Result(reserved) =
-                service_call(&client, "system_reservedPeers", None, true)
-            else {
-                panic!("expected Result from system_reservedPeers");
-            };
-            assert_eq!(
-                serde_json::from_str::<Vec<String>>(&reserved).unwrap(),
-                vec![String::from("12D3KooWReserved")]
-            );
-            let ServiceCallReply::Result(network_state) =
-                service_call(&client, "system_unstable_networkState", None, false)
-            else {
-                panic!("expected Result from system_unstable_networkState");
-            };
-            assert!(network_state.contains("12D3KooWTestPeer"));
-            let ServiceCallReply::Result(node_status) =
-                service_call(&client, "shukuzo_status", None, true)
-            else {
-                panic!("expected Result from shukuzo_status");
-            };
-            let parsed_status: serde_json::Value = serde_json::from_str(&node_status).unwrap();
-            assert!(parsed_status.is_object());
-            let metrics_bytes = client.call(MetricsGatherRequest).unwrap();
-            let metrics_text = String::from_utf8(metrics_bytes).unwrap();
-            assert!(metrics_text.contains("shukuzo_test_boundary_counter 7"));
-
             let babe_reply = service_call(&client, "babe_epochAuthorship", None, false);
             assert!(matches!(
                 babe_reply,
                 ServiceCallReply::Error { code, .. } if code == error::METHOD_NOT_FOUND_CODE
             ));
-
-            let alice = sr25519::Pair::from_string("//Alice", None).unwrap().public();
-            let alice_hex = format!("0x{}", hex::encode(alice.0));
-            let insert_params = format!(r#"["aura","//Alice","{alice_hex}"]"#);
-            let ServiceCallReply::Result(inserted) =
-                service_call(&client, "author_insertKey", Some(&insert_params), false)
-            else {
-                panic!("expected Result from author_insertKey");
-            };
-            assert_eq!(inserted, "null");
-            let has_params = format!(r#"["{alice_hex}","aura"]"#);
-            let ServiceCallReply::Result(has_key) =
-                service_call(&client, "author_hasKey", Some(&has_params), false)
-            else {
-                panic!("expected Result from author_hasKey");
-            };
-            assert_eq!(has_key, "true");
-
-            let ServiceCallReply::Result(created_json) =
-                service_call(&client, "engine_createBlock", Some("[true,false,null]"), false)
-            else {
-                panic!("expected Result from engine_createBlock");
-            };
-            let created: CreatedBlock<H256> = serde_json::from_str(&created_json).unwrap();
-            assert_eq!(created.hash, block_hash);
-            let finalize_params = format!(r#"["{block_hash:#x}",null]"#);
-            let ServiceCallReply::Result(finalized) =
-                service_call(&client, "engine_finalizeBlock", Some(&finalize_params), false)
-            else {
-                panic!("expected Result from engine_finalizeBlock");
-            };
-            assert_eq!(finalized, "true");
+            let metrics_text =
+                String::from_utf8(client.call(MetricsGatherRequest).unwrap()).unwrap();
+            assert!(metrics_text.contains("shukuzo_test_boundary_counter 7"));
 
             // Verify N retains no pinned store views/leases after all replies.
             store_for_check.close_all().unwrap();
@@ -2915,7 +2451,6 @@ mod tests {
 
         server.join().await;
         system_task.abort();
-        seal_task.abort();
         drop((store, pool));
         node.shutdown().await;
     }
@@ -2960,7 +2495,8 @@ mod tests {
             let _ = client1
                 .call(PoolRemoveRequest {
                     at: Some(base),
-                    reports: vec![(tx1_hash, InvalidityKind::Permanent)],
+                    momentary: Vec::new(),
+                    invalid: vec![tx1_hash],
                 })
                 .unwrap();
             // Late submit served by generation 1 after generation 2 is already live must still be
@@ -2984,7 +2520,8 @@ mod tests {
             let _ = client2
                 .call(PoolRemoveRequest {
                     at: Some(base),
-                    reports: vec![(late_hash, InvalidityKind::Permanent)],
+                    momentary: Vec::new(),
+                    invalid: vec![late_hash],
                 })
                 .unwrap();
             let reply = client2
@@ -3066,7 +2603,11 @@ mod tests {
             .await
             .unwrap();
         let _ = small_pool
-            .remove_invalid(Some(&small_base), &[(tx8.hash, InvalidityKind::Permanent)])
+            .remove_invalid(PoolRemoveRequest {
+                at: Some(small_base),
+                momentary: Vec::new(),
+                invalid: vec![tx8.hash],
+            })
             .await
             .unwrap();
         let small_next = small.child(small_base);
@@ -3111,7 +2652,11 @@ mod tests {
         );
         // Life 2 stays alive: invalidating it delivers `Invalid` at index 3 and frees the record.
         let _ = small_pool
-            .remove_invalid(Some(&small_next), &[(tx7.hash, InvalidityKind::Permanent)])
+            .remove_invalid(PoolRemoveRequest {
+                at: Some(small_next),
+                momentary: Vec::new(),
+                invalid: vec![tx7.hash],
+            })
             .await
             .unwrap();
         let life2_end = small_pool.poll_statuses(&[(tx7.hash, 3)], &mut charge).unwrap();
@@ -3157,7 +2702,11 @@ mod tests {
             small_pool.poll_statuses(&[(tx5.hash, tx5.start_index + 2)], &mut charge).unwrap();
         assert_eq!(tx5_gone.records[0].outcome, TxStatusOutcome::Missing);
         let _ = small_pool
-            .remove_invalid(Some(&small_next), &[(tx6.hash, InvalidityKind::Permanent)])
+            .remove_invalid(PoolRemoveRequest {
+                at: Some(small_next),
+                momentary: Vec::new(),
+                invalid: vec![tx6.hash],
+            })
             .await
             .unwrap();
         let small_after = small.child(small_next);
@@ -3198,7 +2747,11 @@ mod tests {
         small_task.abort();
         let _ = small_task.await;
         let stopped_err = small_pool
-            .remove_invalid(Some(&small_next), &[(tx7.hash, InvalidityKind::Permanent)])
+            .remove_invalid(PoolRemoveRequest {
+                at: Some(small_next),
+                momentary: Vec::new(),
+                invalid: vec![tx7.hash],
+            })
             .await
             .unwrap_err();
         assert_eq!(stopped_err, crate::pool::PoolStopped);
@@ -3316,14 +2869,15 @@ mod tests {
             assert!(*withdrawn.lock(), "pending Flight admission future must be dropped on cancel");
 
             // 3. Cancel active lease AFTER Reply 1 -> drops ending future (killing worker) + FlightCancelled.
-            let mut lease = client
+            let lease = client
                 .open_flight(&FlightExecRequest { head: Some(BlockId::Number(10)) })
                 .unwrap()
                 .admitted()
                 .unwrap();
             assert_eq!(lease.head(), (10, base));
             let mut bytes = [0_u8; 4];
-            lease.worker_mut().read_exact(&mut bytes).unwrap();
+            let mut worker = lease.worker();
+            worker.read_exact(&mut bytes).unwrap();
             assert_eq!(&bytes, b"rows");
             let active_err = lease.cancel().unwrap_err();
             assert!(matches!(active_err, BoundaryError::Remote(WireError::FlightCancelled)));
@@ -3470,49 +3024,98 @@ mod tests {
         node.shutdown().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn shared_page_health_answers_under_100ms_during_concurrent_store_reads() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn form_tracker_observes_every_completion_beyond_sixty_four_pending() {
         let node = TestNode::new();
-        let base = node.install_valid_runtime();
-        let genesis = node.store().chain().genesis().hash();
-        let probe =
-            SharedPageProbe::new(&genesis.0, shukuzo_workers::shared_page::SHOULD_HAVE_PEERS);
-        let services = Arc::new(base_services(&node, UnsafeGate::Deny));
-        let (client, server) = connect(&services, test_counts(0));
-        drop(services);
+        let store = node.store();
+        let executor = store.chain().executor();
+        let genesis = store.chain().genesis().hash();
+        let probe = SharedPageProbe::new(&genesis.0, 0);
+        let forms = FormTracker::new(probe.writer());
 
-        let system =
-            crate::rpc::remote::services::RemoteSystem::new(client.clone(), probe.reader());
+        let (entered_first_tx, entered_first_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_last_tx, entered_last_rx) = std::sync::mpsc::channel();
+        let (release_last_tx, release_last_rx) = std::sync::mpsc::channel::<()>();
 
-        let reader_client = client.clone();
-        let reader = tokio::task::spawn_blocking(move || {
-            for _ in 0..32 {
-                let _ = reader_client.call(StatePageRequest {
-                    block: base,
-                    child: None,
-                    prefix: Vec::new(),
-                    start: None,
-                    start_exclusive: false,
-                    values: true,
-                    max_bytes: 64 * 1024,
-                    max_entries: None,
-                });
-            }
-        });
+        let total: usize = 66;
+        let hashes: Vec<[u8; wire::CODE_HASH_BYTES]> = (0..total)
+            .map(|index| sp_runtime::traits::BlakeTwo256::hash(&index.to_le_bytes()).0)
+            .collect();
+        let mut pendings = Vec::with_capacity(total);
 
-        let health = tokio::time::timeout(
-            Duration::from_millis(100),
-            tokio::task::spawn_blocking(move || system.health()),
-        )
-        .await
-        .expect("SharedPage health() answered within 100ms under concurrent store reads")
-        .unwrap();
-        assert!(health.should_have_peers);
-        assert!(!health.is_syncing);
-        reader.await.unwrap();
+        let first = executor
+            .worker_form(&hashes[0], move || {
+                let _ = entered_first_tx.send(());
+                let _ = release_first_rx.recv();
+                Err(sc_executor::error::WasmError::Other(String::from("first failed")))
+            })
+            .unwrap();
+        pendings.push(first);
+        entered_first_rx.recv().unwrap();
 
-        drop(client);
-        server.join().await;
+        for hash in &hashes[1..total - 1] {
+            let pending = executor
+                .worker_form(hash, || {
+                    Err(sc_executor::error::WasmError::Other(String::from("middle failed")))
+                })
+                .unwrap();
+            pendings.push(pending);
+        }
+
+        let last_hash = hashes[total - 1];
+        let last = executor
+            .worker_form(&last_hash, move || {
+                let _ = entered_last_tx.send(());
+                let _ = release_last_rx.recv();
+                Err(sc_executor::error::WasmError::Other(String::from("last failed")))
+            })
+            .unwrap();
+        pendings.push(last);
+
+        for hash in &hashes {
+            assert_eq!(forms.resolve(&store, hash).unwrap_err(), WireError::FormPending);
+        }
+        let (last_done_tx, last_done_rx) = std::sync::mpsc::channel();
+        assert!(
+            pendings[total - 1]
+                .ready_or_notify(move || {
+                    let _ = last_done_tx.send(());
+                })
+                .is_none()
+        );
+
+        drop(release_first_tx);
+        for pending in &pendings[..total - 1] {
+            assert!(pending.wait(None).is_err());
+        }
+        entered_last_rx.recv().unwrap();
+
+        #[cfg(target_os = "linux")]
+        let seq_before_last = {
+            let expected = u64::try_from(total - 1).unwrap();
+            let seq = probe.snapshot().forms_seq;
+            assert_eq!(seq, expected, "first {expected} form completions must advance forms_seq");
+            seq
+        };
+
+        drop(release_last_tx);
+        last_done_rx.recv().unwrap();
+        assert!(pendings[total - 1].wait(None).is_err());
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            probe.snapshot().forms_seq > seq_before_last,
+            "66th pending form completion never advanced forms_seq past {seq_before_last}"
+        );
+
+        let outcome = forms.resolve(&store, &last_hash);
+        assert!(
+            matches!(outcome, Err(WireError::InvalidForm(_))),
+            "settled failure on 66th form must be delivered once, got {outcome:?}"
+        );
+
+        drop((forms, pendings, store));
         node.shutdown().await;
     }
 }

@@ -142,6 +142,9 @@ fn survive_reopen_and_forks() {
     assert_eq!(second.hash(), reverted.hash());
     assert_eq!(read_at(&reopened, &second, &child), reverted_pairs);
     tests::finalize(&reopened, &[&first, &second], chain.justify(&second), Vec::new()).unwrap();
+    assert!(reopened.core.published.load().published.drained() < second.number);
+    let head = reopened.state().unwrap().uncached();
+    assert_eq!(read(&head, &child), reverted_pairs);
     assert!(matches!(
         Backend::state_at(&*reopened, sibling.hash(), TrieCacheContext::Untrusted).unwrap_err(),
         sp_blockchain::Error::UnknownBlock(_)
@@ -149,81 +152,9 @@ fn survive_reopen_and_forks() {
     assert_eq!(read_at(&reopened, &second, &child), reverted_pairs);
     crate::store::tests::drain(&reopened);
     assert_eq!(reopened.core.published.load().published.drained(), second.number);
+    assert_eq!(read(&head, &child), reverted_pairs);
+    assert_eq!(read(&reopened.state().unwrap().uncached(), &child), reverted_pairs);
     assert_eq!(read_at(&reopened, &second, &child), reverted_pairs);
-}
-
-/// A State opened after its sibling's finality on a pinned displaced block reads the block's
-/// and its displaced parent's main and child nodes from their tries, before and after the drain
-/// past their common parent; once unpinned, the block's state is refused.
-#[test]
-fn pinned_fork_opens_after_displacement() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let child = ChildInfo::new_default(b"pinned");
-    let genesis = chain.headers[0].clone();
-    let (canonical, _) =
-        import_child(&store, &genesis, rows(7, 16), &child, rows(8, 16), NewBlockState::Best);
-    let (parent, _) =
-        import_child(&store, &genesis, rows(9, 24), &child, rows(10, 24), NewBlockState::Normal);
-    let (tip, _) =
-        import_child(&store, &parent, rows(11, 24), &child, rows(12, 24), NewBlockState::Normal);
-    let expected = read_both(&store, [&parent, &tip], &child);
-    Backend::pin_block(&*store, tip.hash()).unwrap();
-    tests::finalize(&store, &[&canonical], chain.justify(&canonical), Vec::new()).unwrap();
-    assert_eq!(read_both(&store, [&parent, &tip], &child), expected);
-    crate::store::tests::drain(&store);
-    assert_eq!(store.core.published.load().published.drained(), canonical.number);
-    assert_eq!(read_both(&store, [&parent, &tip], &child), expected);
-    Backend::unpin_block(&*store, tip.hash());
-    assert!(matches!(
-        Backend::state_at(&*store, tip.hash(), TrieCacheContext::Untrusted).unwrap_err(),
-        sp_blockchain::Error::UnknownBlock(_)
-    ));
-    let (next, _) =
-        import_child(&store, &canonical, rows(13, 4), &child, rows(14, 4), NewBlockState::Best);
-    tests::finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
-    crate::store::tests::drain(&store);
-}
-
-/// A value read answers a pinned block its sibling's finality displaced as the block's state
-/// does, before and after the drain past their common parent, and refuses it as `state_at` does
-/// once it is unpinned.
-#[test]
-fn a_value_read_answers_a_displaced_block_as_its_state() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let child = ChildInfo::new_default(b"pinned");
-    let genesis = chain.headers[0].clone();
-    let (canonical, _) =
-        import_child(&store, &genesis, rows(7, 16), &child, rows(8, 16), NewBlockState::Best);
-    let (displaced, _) =
-        import_child(&store, &genesis, rows(9, 24), &child, rows(10, 24), NewBlockState::Normal);
-    Backend::pin_block(&*store, displaced.hash()).unwrap();
-    tests::finalize(&store, &[&canonical], chain.justify(&canonical), Vec::new()).unwrap();
-    let keys: Vec<Vec<u8>> = rows(9, 24)
-        .into_iter()
-        .chain(rows(7, 16))
-        .map(|(key, _)| key)
-        .chain([Vec::from(b"absent")])
-        .collect();
-    assert_values_match_state(&store, &displaced, &keys);
-    crate::store::tests::drain(&store);
-    assert_eq!(store.core.published.load().published.drained(), canonical.number);
-    assert_values_match_state(&store, &displaced, &keys);
-    Backend::unpin_block(&*store, displaced.hash());
-    let Err(refused) = Backend::state_at(&*store, displaced.hash(), TrieCacheContext::Untrusted)
-    else {
-        panic!("an unpinned displaced block keeps its state")
-    };
-    assert_eq!(
-        format!(
-            "{}",
-            sp_blockchain::Error::from(store.value(&displaced.hash(), &keys[0]).unwrap_err())
-        ),
-        format!("{refused}")
-    );
 }
 
 /// Asserts that a value read at `header` answers each of `keys` as the State at `header` does.
@@ -236,37 +167,6 @@ fn assert_values_match_state(store: &Store, header: &Header, keys: &[Vec<u8>]) {
             "{key:?}"
         );
     }
-}
-
-/// The finalized head opened right after finality, before its drain, reads its main and child
-/// nodes from its tries. After drain the captured State still reads them and a new State reads
-/// the committed base.
-#[test]
-fn finalized_head_reads_its_tries_before_the_drain() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let child = ChildInfo::new_default(b"head");
-    let (header, _) = import_child(
-        &store,
-        &chain.headers[0],
-        rows(15, 32),
-        &child,
-        rows(16, 32),
-        NewBlockState::Best,
-    );
-    let expected = {
-        let state = opened(&store, &header);
-        read(&state, &child)
-    };
-    tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
-    assert!(store.core.published.load().published.drained() < header.number);
-    let head = store.state().unwrap().uncached();
-    assert_eq!(read(&head, &child), expected);
-    crate::store::tests::drain(&store);
-    assert_eq!(store.core.published.load().published.drained(), header.number);
-    assert_eq!(read(&head, &child), expected);
-    assert_eq!(read(&store.state().unwrap().uncached(), &child), expected);
 }
 
 /// Main and child read proofs of a held and of a pinned displaced root, paused across finality
@@ -397,17 +297,27 @@ fn fork_state_outlives_discard_and_unpin() {
     let retired = [&parent, &tip].map(|header| {
         crate::store::tests::handle(&store, &crate::block::tests::key(header)).unwrap().stored()
     });
-    let expected = read(&state, &child);
-    assert_eq!(rows_in(&expected.0, 33), rows(33, 24));
+    let expected = read_both(&store, [&parent, &tip], &child);
+    assert_eq!(rows_in(&expected[1].0, 33), rows(33, 24));
+    let keys: Vec<_> = rows(31, 24)
+        .into_iter()
+        .chain(rows(29, 16))
+        .map(|(key, _)| key)
+        .chain([Vec::from(b"absent")])
+        .collect();
     tests::finalize(&store, &[&canonical], chain.justify(&canonical), Vec::new()).unwrap();
+    assert_eq!(read_both(&store, [&parent, &tip], &child), expected);
+    assert_values_match_state(&store, &tip, &keys);
     crate::store::tests::drain(&store);
     assert_eq!(store.core.published.load().published.drained(), canonical.number);
+    assert_eq!(read_both(&store, [&parent, &tip], &child), expected);
+    assert_values_match_state(&store, &tip, &keys);
     Backend::unpin_block(&*store, tip.hash());
-    assert!(matches!(
-        Backend::state_at(&*store, tip.hash(), TrieCacheContext::Untrusted).unwrap_err(),
-        sp_blockchain::Error::UnknownBlock(_)
-    ));
-    assert_eq!(read(&state, &child), expected);
+    let refused = Backend::state_at(&*store, tip.hash(), TrieCacheContext::Untrusted).unwrap_err();
+    assert!(matches!(refused, sp_blockchain::Error::UnknownBlock(_)));
+    let error = sp_blockchain::Error::from(store.value(&tip.hash(), &keys[0]).unwrap_err());
+    assert_eq!(format!("{error}"), format!("{refused}"));
+    assert_eq!(read(&state, &child), expected[1]);
     for (tag, count) in [(31, 24), (33, 24)] {
         for (key, value) in rows(tag, count) {
             assert_eq!(state.storage(&key).unwrap(), value);
@@ -421,6 +331,10 @@ fn fork_state_outlives_discard_and_unpin() {
     assert!(retired.iter().all(|stored| stored.upgrade().is_some()), "the State keeps its chain");
     drop(state);
     assert!(retired.iter().all(|stored| stored.upgrade().is_none()), "freed with the State");
+    let (next, _) =
+        import_child(&store, &canonical, rows(13, 4), &child, rows(14, 4), NewBlockState::Best);
+    tests::finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
+    crate::store::tests::drain(&store);
 }
 
 const ANSWER: core::time::Duration = core::time::Duration::from_secs(30);

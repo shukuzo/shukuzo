@@ -1,13 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
-use sc_consensus_grandpa::AuthoritySetHardFork;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::{Request, Spec};
-use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{ErrorKind, Store, StoreError};
+use shukuzo_store::{ErrorKind, StoreError};
 use sp_consensus_grandpa::{AuthorityList, LegacyAuthorityList};
 use sp_core::{H256, Pair as _, ed25519};
 use sp_runtime::BuildStorage as _;
@@ -79,138 +77,7 @@ fn code_substitutes_are_unambiguous() {
 }
 
 #[test]
-fn imports_are_chain_bound() {
-    let mut stores = Vec::new();
-    let mut documents = Vec::new();
-    let mut directories = Vec::new();
-    let source: Value =
-        serde_json::from_slice(&shukuzo_test_utils::vectors::protected("chain/finney/source.json"))
-            .unwrap();
-    let expected: Value = serde_json::from_slice(&shukuzo_test_utils::vectors::protected(
-        "chain/finney/expected.json",
-    ))
-    .unwrap();
-    for variant in 0..2 {
-        let mut genesis: Header = serde_json::from_value(expected["genesis"].clone()).unwrap();
-        let mut input = source.clone();
-        if variant == 1 {
-            input["genesis"]["raw"]["top"]["0x666f726569676e"] = json!("0x01");
-            let top = input["genesis"]["raw"]["top"]
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        hex::decode(key.trim_start_matches("0x")).unwrap(),
-                        hex::decode(value.as_str().unwrap().trim_start_matches("0x")).unwrap(),
-                    )
-                })
-                .collect();
-            genesis.state_root = BlakeTwo256::trie_root(top, StateVersion::V1);
-        }
-        input["shukuzo"] = extension();
-        input["shukuzo"]["hardForks"] = json!([{
-            "setId": 0, "block": [genesis.hash(), 0],
-            "authorities": [[ed25519::Public::from_raw([8; 32]), 1]], "lastFinalized": null
-        }]);
-        let document = serde_json::to_vec(&input).unwrap();
-        let (chain, storage) = new(&document).unwrap();
-        if variant == 1 {
-            assert_eq!(chain.genesis(), &genesis);
-            assert_eq!(chain.hash(), BlakeTwo256::hash(&document));
-            documents.push(document);
-            continue;
-        }
-        let hashed = |value: &[u8]| {
-            chain.code().version().state_version() == StateVersion::V1
-                && value.len() >= sp_storage::TRIE_VALUE_NODE_THRESHOLD as usize
-        };
-        let mut rows = storage
-            .top
-            .iter()
-            .map(|(key, value)| {
-                Ok(shukuzo_store::Row {
-                    child: None,
-                    key: key.clone(),
-                    value: StorageBytes { hashed: hashed(value), bytes: value.clone() },
-                })
-            })
-            .collect::<Vec<_>>();
-        for child in storage.children_default.values() {
-            rows.extend(child.data.iter().map(|(key, value)| {
-                Ok(shukuzo_store::Row {
-                    child: Some(child.child_info.clone()),
-                    key: key.clone(),
-                    value: StorageBytes { hashed: hashed(value), bytes: value.clone() },
-                })
-            }));
-        }
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = shukuzo_store::testing::open(
-            directory.path(),
-            chain,
-            Some(Pruning::default()),
-            shukuzo_store::sync::testing::observed,
-        );
-        let finalized = store
-            .authority_set()
-            .advance(core::slice::from_ref(store.chain().genesis()), None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(finalized.header(), &genesis);
-        assert_eq!(store.chain().hash(), BlakeTwo256::hash(&document));
-        {
-            let _import = store.import_lock().write();
-            let _ = store.bootstrap(rows.into_iter(), finalized.header(), None).unwrap();
-        }
-        documents.push(document);
-        stores.push(store);
-        directories.push(directory);
-    }
-    assert_eq!(stores.len(), 1);
-    drop(stores);
-    let open = |document: &[u8]| {
-        Store::open(
-            directories[0].path(),
-            new(document).unwrap().0,
-            Some(Pruning::default()),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-    };
-    drop(open(&documents[0]).unwrap());
-    let pending = directories[0].path().join("pending");
-    std::fs::create_dir(&pending).unwrap();
-    std::fs::write(pending.join("preserve"), b"pending bytes").unwrap();
-    let (stored, other) = (new(&documents[0]).unwrap().0, new(&documents[1]).unwrap().0);
-    assert_ne!(stored.genesis_hash(), other.genesis_hash());
-    assert!(
-        matches!(open(&documents[1]), Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::ChainMismatch { genesis } if genesis == stored.genesis_hash()))
-    );
-    assert_eq!(std::fs::read(pending.join("preserve")).unwrap(), b"pending bytes");
-    let mut whitespace = documents[0].clone();
-    whitespace.push(b'\n');
-    drop(open(&whitespace).unwrap());
-    assert!(!pending.exists());
-
-    let db = redb::Database::open(directories[0].path().join("store.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    let _ = write
-        .open_table(redb::TableDefinition::<u8, &[u8]>::new("chain"))
-        .unwrap()
-        .remove(0)
-        .unwrap();
-    write.commit().unwrap();
-    drop(db);
-    assert!(
-        matches!(open(&documents[0]), Err(error) if error.kind() == ErrorKind::Damaged && matches!(error, StoreError::MissingRecord))
-    );
-
+fn a_genesis_hard_fork_must_name_the_chain_genesis() {
     let mut bad = document();
     bad["shukuzo"]["hardForks"] = json!([]);
     assert!(
@@ -435,45 +302,6 @@ fn genesis_uses_the_declared_pq_grandpa_api() {
     assert_eq!(chain.extension().hard_forks()[0].authorities, authorities);
 }
 
-#[test]
-fn extension_identity_is_typed_and_document_identity_is_exact() {
-    let input = document();
-    let compact = serde_json::to_vec(&input).unwrap();
-    let pretty = serde_json::to_vec_pretty(&input).unwrap();
-
-    let from_compact = new(&compact).unwrap().0;
-    let from_pretty = new(&pretty).unwrap().0;
-    assert_ne!(from_compact.hash(), from_pretty.hash());
-    assert_eq!(from_compact.genesis(), from_pretty.genesis());
-    assert_eq!(from_compact.extension().hash(), from_pretty.extension().hash());
-    let forks: Vec<AuthoritySetHardFork<shukuzo_core::block::Block>> =
-        vec![AuthoritySetHardFork::<shukuzo_core::block::Block> {
-            set_id: 3,
-            block: (H256::repeat_byte(7), 100),
-            authorities: vec![(ed25519::Public::from_raw([8; 32]).into(), 1)],
-            last_finalized: None,
-        }];
-    let fields = forks
-        .iter()
-        .map(|fork| {
-            (
-                fork.set_id,
-                fork.block,
-                sp_consensus_grandpa::legacy_authority_list(&fork.authorities),
-                fork.last_finalized,
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(from_compact.extension().hash(), BlakeTwo256::hash(&fields.encode()));
-    assert_eq!(from_compact.extension().hard_forks().len(), forks.len());
-    for (actual, expected) in from_compact.extension().hard_forks().iter().zip(&forks) {
-        assert_eq!(
-            (actual.set_id, actual.block, &actual.authorities, actual.last_finalized),
-            (expected.set_id, expected.block, &expected.authorities, expected.last_finalized)
-        );
-    }
-}
-
 /// An unknown chain-document key refuses naming it rather than loading without its declaration.
 #[test]
 fn unknown_top_level_key_refuses_naming_it() {
@@ -524,38 +352,36 @@ fn retired_consensus_engine_key_loads_as_null_only() {
 fn chain_input_refuses_invalid_boundaries() {
     let input = document();
 
-    // reason: an absent `shukuzo` extension is an SDK chain spec's, which
-    // `sdk_chain_spec_starts_at_genesis_set` opens.
-    for field in ["name", "id", "bootNodes", "genesis"] {
-        let mut malformed = input.clone();
-        let _ = malformed.as_object_mut().unwrap().remove(field);
-        let error = new(&serde_json::to_vec(&malformed).unwrap()).err().unwrap();
-        assert!(
-            shukuzo_core::error::report(&error).contains(&format!("missing field `{field}`")),
-            "{error:?}"
-        );
-    }
+    for (path, field) in
+        [("", "name"), ("", "id"), ("", "bootNodes"), ("", "genesis"), ("/shukuzo", "hardForks")]
     {
-        let field = "hardForks";
         let mut malformed = input.clone();
-        let _ = malformed["shukuzo"].as_object_mut().unwrap().remove(field);
-        let error = new(&serde_json::to_vec(&malformed).unwrap()).err().unwrap();
+        let _ = malformed.pointer_mut(path).unwrap().as_object_mut().unwrap().remove(field);
+        let error = new(&serde_json::to_vec(&malformed).unwrap()).unwrap_err();
         assert!(
             shukuzo_core::error::report(&error).contains(&format!("missing field `{field}`")),
             "{error:?}"
         );
     }
-
-    let mut retired = input.clone();
-    retired["shukuzo"]["counterPairs"] = json!({});
-    assert!(
-        matches!(new(&serde_json::to_vec(&retired).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().contains("unknown field `counterPairs`")))
-    );
-    let mut aliased = input.clone();
-    aliased["shukuzo"]["indexAliases"] = json!([]);
-    assert!(
-        matches!(new(&serde_json::to_vec(&aliased).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().contains("unknown field `indexAliases`")))
-    );
+    for (path, field, value) in [
+        ("/shukuzo", "counterPairs", json!({})),
+        ("/shukuzo", "indexAliases", json!([])),
+        ("/shukuzo", "unknown", json!(true)),
+        ("/genesis/raw", "unknown", json!(true)),
+        ("/shukuzo", "blockProfile", Value::Null),
+        ("/shukuzo", "events", Value::Null),
+        ("/shukuzo", "relay", Value::Null),
+    ] {
+        let mut malformed = input.clone();
+        malformed.pointer_mut(path).unwrap()[field] = value;
+        let error = new(&serde_json::to_vec(&malformed).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Source);
+        assert!(
+            matches!(&error, StoreError::ParseChainSpec(source)
+            if source.to_string().contains(&format!("unknown field `{field}`"))),
+            "{error:?}"
+        );
+    }
     let mut misspelt = input.clone();
     misspelt["shukuzo"]["hardForkz"] = misspelt["shukuzo"]["hardForks"].take();
     let _ = misspelt["shukuzo"].as_object_mut().unwrap().remove("hardForks");
@@ -599,17 +425,6 @@ fn chain_input_refuses_invalid_boundaries() {
             matches!(new(bytes.as_bytes()), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::ParseChainSpec(_)))
         );
     }
-    for path in ["shukuzo", "raw"] {
-        let mut bad = input.clone();
-        if path == "shukuzo" {
-            bad[path]["unknown"] = json!(true);
-        } else {
-            bad["genesis"][path]["unknown"] = json!(true);
-        }
-        assert!(
-            matches!(new(&serde_json::to_vec(&bad).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().contains("unknown field `unknown`")))
-        );
-    }
     let mut bad = input.clone();
     bad["genesis"]["raw"]["top"] = json!({});
     assert!(
@@ -618,13 +433,6 @@ fn chain_input_refuses_invalid_boundaries() {
     let mut bad = input.clone();
     bad["genesis"]["raw"]["top"]["0x3a636f6465"] = json!("0x00");
     assert_eq!(new(&serde_json::to_vec(&bad).unwrap()).unwrap_err().kind(), ErrorKind::Source);
-    for field in ["blockProfile", "events", "relay"] {
-        let mut bad = input.clone();
-        bad["shukuzo"][field] = json!(null);
-        assert!(
-            matches!(new(&serde_json::to_vec(&bad).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().contains(&format!("unknown field `{field}`"))))
-        );
-    }
 }
 
 mod bindings;

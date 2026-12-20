@@ -631,38 +631,6 @@ impl Executor {
         self.shared.instances.take(CallContext::Offchain)
     }
 
-    /// Executes a runtime export, returning absence only if the selected module does not export
-    /// the method. Invalid signatures, runtime traps, and storage/compilation faults are errors.
-    pub fn call_if_present(
-        &self,
-        ext: &mut dyn Externalities,
-        runtime_code: &RuntimeCode<'_>,
-        method: &str,
-        data: &[u8],
-        context: CallContext,
-    ) -> Result<Option<Vec<u8>>, Box<Error>> {
-        match self.contextual_call(ext, runtime_code, method, data, context) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(CallError::MissingExport) => Ok(None),
-            Err(source) => Err(Box::new(sdk(source, method))),
-        }
-    }
-
-    /// Whether the module `runtime_code` selects exports `method`, read from the prepared module
-    /// without instantiating it.
-    pub fn exports(
-        &self,
-        ext: &mut dyn Externalities,
-        runtime_code: &RuntimeCode<'_>,
-        method: &str,
-        context: CallContext,
-    ) -> Result<bool, Box<Error>> {
-        let runtime = self
-            .runtime(ext, runtime_code, self.context_heap_pages(runtime_code, context))
-            .map_err(|source| Box::new(sdk(source, method)))?;
-        Ok(runtime.instance_pre.module().get_export(method).is_some())
-    }
-
     /// `WasmExecutor::uncached_call` (`executor.rs:378-449`): `export_name` of `runtime_blob`,
     /// compiled for this one call with the executor's heap in an engine of its own, whose instance
     /// takes no shared slot, and with stubs for the imports the host lacks where

@@ -3,7 +3,6 @@
 use core::fmt;
 use core::pin::Pin;
 use core::time::Duration;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -22,20 +21,16 @@ use shukuzo_workers::shared_page::SharedPageReader;
 use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_runtime::transaction_validity::{
-    InvalidTransaction, TransactionPriority, TransactionSource, TransactionTag,
-    TransactionValidityError,
-};
+use sp_runtime::transaction_validity::{TransactionPriority, TransactionSource, TransactionTag};
 use tokio::sync::{Notify, broadcast, watch};
 
 use crate::boundary::wire::{
-    InvalidityKind, Operation, PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply,
-    PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest, PooledTransaction, ReadyPromotion,
-    ServiceCallReply, ServiceCallRequest, TxStatusOutcome, TxStatusRecord, WireError,
-    WireTransactionSource,
+    PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply, PoolSnapshotRequest,
+    PoolStatusesRequest, PoolSubmitRequest, PooledTransaction, ReadyPromotion, ServiceCallReply,
+    ServiceCallRequest, TxStatusOutcome, TxStatusRecord, WireError, WireTransactionSource,
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
-use crate::{blocking, pool};
+use crate::pool;
 
 /// One decoded ready-queue promotion fanned out to Ethereum pending subscriptions and filters.
 #[derive(Debug, Clone)]
@@ -67,16 +62,6 @@ pub struct PoolInventory {
     pub transactions: Vec<Arc<RemoteTransaction>>,
 }
 
-/// Outcome of one `RemotePool::poll_ready` round.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadyPoll {
-    /// Number of newly-ready transactions fanned out.
-    pub delivered: usize,
-    /// `true` when the bounded ready log evicted entries before `since_seq + 1` and existing
-    /// ready-broadcast subscribers were closed to signal lag.
-    pub lagged: bool,
-}
-
 /// Transaction record held by `RemotePool` snapshots and removal replies.
 #[derive(Debug, Clone)]
 pub struct RemoteTransaction {
@@ -95,8 +80,8 @@ const _: () = assert!(
 );
 
 impl RemoteTransaction {
-    /// Converts a wire `PooledTransaction` into a `RemoteTransaction`.
-    pub fn try_from_wire(wire: PooledTransaction) -> Result<Self, BoundaryError> {
+    /// Decodes a wire `PooledTransaction` into a `RemoteTransaction`.
+    pub fn decode(wire: PooledTransaction) -> Result<Self, BoundaryError> {
         let data = OpaqueExtrinsic::from_bytes(&wire.extrinsic)
             .map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
         Ok(Self {
@@ -170,28 +155,30 @@ struct CachedSnapshot {
 }
 
 impl CachedSnapshot {
-    fn try_from_reply(reply: PoolSnapshotReply) -> Result<Self, BoundaryError> {
-        let mut ready = Vec::with_capacity(reply.ready.len());
-        for entry in reply.ready {
-            ready.push(Arc::new(RemoteTransaction::try_from_wire(entry)?));
-        }
-        let mut future = Vec::with_capacity(reply.future.len());
-        for entry in reply.future {
-            future.push(RemoteTransaction::try_from_wire(entry)?);
-        }
-        Ok(Self { ready_revision: reply.ready_revision, at: reply.at, ready, future })
+    fn decode(reply: PoolSnapshotReply) -> Result<Self, BoundaryError> {
+        let ready: Result<Vec<_>, _> = reply
+            .ready
+            .into_iter()
+            .map(|entry| RemoteTransaction::decode(entry).map(Arc::new))
+            .collect();
+        let future: Result<Vec<_>, _> =
+            reply.future.into_iter().map(RemoteTransaction::decode).collect();
+        Ok(Self {
+            ready_revision: reply.ready_revision,
+            at: reply.at,
+            ready: ready?,
+            future: future?,
+        })
     }
 }
 
 struct Watcher {
-    hash: H256,
     next_index: u64,
     sink: UnboundedSender<TransactionStatus<H256, H256>>,
 }
 
 struct PoolCache {
-    next_watcher_id: u64,
-    watchers: BTreeMap<u64, Watcher>,
+    watchers: BTreeMap<H256, Vec<Watcher>>,
     cached_snapshot: Option<Arc<CachedSnapshot>>,
     ready_cursor: u64,
     ready_tx: broadcast::Sender<ReadyEvent>,
@@ -213,7 +200,6 @@ impl RemotePool {
         let ready_cursor = shared_page.snapshot().pool_seq;
         let (ready_tx, _) = broadcast::channel(pool::ANNOUNCEMENTS);
         let cache = PoolCache {
-            next_watcher_id: 0,
             watchers: BTreeMap::new(),
             cached_snapshot: None,
             ready_cursor,
@@ -288,21 +274,27 @@ impl RemotePool {
         }
     }
 
-    /// Polls per-transaction `PoolStatuses` records for all watched transactions, deduplicating
-    /// hashes across all watchers before chunking at `DEFAULT_POOL_COUNT`.
+    /// Polls per-transaction `PoolStatuses` records for all watched transactions, requesting each
+    /// hash's minimum next index in chunks of `DEFAULT_POOL_COUNT`.
     ///
     /// Watchers whose client sinks closed remain active until their terminal status (or explicit
     /// `TxStatusOutcome::Missing`) so the node frees every watched record without leaking.
     pub fn poll_statuses(&self) -> Result<(), BoundaryError> {
-        let deduplicated = {
+        let watches: Vec<(H256, u64)> = {
             let cache = self.cache.lock();
-            deduplicate_watchers(&cache.watchers)
+            cache
+                .watchers
+                .iter()
+                .filter_map(|(&hash, entries)| {
+                    entries.iter().map(|entry| entry.next_index).min().map(|min| (hash, min))
+                })
+                .collect()
         };
-        if deduplicated.is_empty() {
+        if watches.is_empty() {
             return Ok(());
         }
 
-        let (chunks, remainder) = deduplicated.as_chunks::<{ boundary::DEFAULT_POOL_COUNT }>();
+        let (chunks, remainder) = watches.as_chunks::<{ pool::DEFAULT_POOL_COUNT }>();
         for chunk in chunks {
             self.poll_status_chunk(chunk)?;
         }
@@ -316,15 +308,12 @@ impl RemotePool {
     ///
     /// When the bounded ready log evicts entries before `since_seq + 1`, rotates the ready
     /// broadcast channel so existing subscribers observe lag (`RecvError::Closed`).
-    pub fn poll_ready(&self) -> Result<ReadyPoll, BoundaryError> {
-        let mut delivered: usize = 0;
-        let mut lagged = false;
+    pub fn poll_ready(&self) -> Result<(), BoundaryError> {
         // Bound: each `has_more` page must advance `ready_cursor`.
         loop {
             let since_seq = self.cache.lock().ready_cursor;
             let reply = self.client.call(PoolReadyRequest { since_seq })?;
             let page_lagged = since_seq.saturating_add(1) < reply.earliest_seq;
-            lagged |= page_lagged;
 
             let mut decoded = Vec::with_capacity(reply.entries.len());
             for entry in &reply.entries {
@@ -343,12 +332,11 @@ impl RemotePool {
                     // reason: no active broadcast receiver is normal when no pending subscription exists.
                     cache.ready_tx.send(event).map(|_| ()).unwrap_or(());
                     fanout_import(&mut cache.import_sinks, &hash);
-                    delivered += 1;
                 }
             }
 
             if !reply.has_more {
-                return Ok(ReadyPoll { delivered, lagged });
+                return Ok(());
             }
             if reply.seq <= since_seq {
                 return Err(BoundaryError::Frame(FrameError::Malformed));
@@ -393,7 +381,7 @@ impl RemotePool {
 
             for record in reply.records {
                 let requested = requested_watch_index(&watches, &record.hash)?;
-                progressed |= deliver_status_record(&mut cache, requested, record)?;
+                progressed |= deliver_status_record(&mut cache.watchers, requested, record)?;
             }
 
             if !reply.has_more {
@@ -402,74 +390,54 @@ impl RemotePool {
             if !progressed {
                 return Err(BoundaryError::Frame(FrameError::Malformed));
             }
-            watches = collect_remaining_watches(&cache.watchers, &watches);
+            watches.retain_mut(|watch| advance_watch(&cache.watchers, watch));
         }
         Ok(())
     }
 
     fn try_cached_snapshot(&self) -> Result<Arc<CachedSnapshot>, BoundaryError> {
-        let revision = self.shared_page.snapshot().ready_revision;
-        if let Some(cached) = self.cached_snapshot_at(revision) {
+        if let Some(cached) = self.cached_snapshot_current() {
             return Ok(cached);
         }
         let reply = self.client.call(PoolSnapshotRequest)?;
-        let snapshot = Arc::new(CachedSnapshot::try_from_reply(reply)?);
-        self.store_snapshot(&snapshot);
-        Ok(snapshot)
+        self.install_snapshot(reply)
     }
 
     async fn cached_snapshot_async(&self) -> Result<Arc<CachedSnapshot>, BoundaryError> {
-        let revision = self.shared_page.snapshot().ready_revision;
-        if let Some(cached) = self.cached_snapshot_at(revision) {
+        if let Some(cached) = self.cached_snapshot_current() {
             return Ok(cached);
         }
-        let reply = self.call_blocking(PoolSnapshotRequest).await?;
-        let snapshot = Arc::new(CachedSnapshot::try_from_reply(reply)?);
-        self.store_snapshot(&snapshot);
-        Ok(snapshot)
+        let reply = self.client.call_blocking(PoolSnapshotRequest).await?;
+        self.install_snapshot(reply)
     }
 
-    fn cached_snapshot_at(&self, ready_revision: u64) -> Option<Arc<CachedSnapshot>> {
+    fn cached_snapshot_current(&self) -> Option<Arc<CachedSnapshot>> {
+        let revision = self.shared_page.snapshot().ready_revision;
         let cache = self.cache.lock();
-        cache.cached_snapshot.as_ref().filter(|snap| snap.ready_revision == ready_revision).cloned()
+        cache.cached_snapshot.as_ref().filter(|snap| snap.ready_revision == revision).cloned()
     }
 
-    fn store_snapshot(&self, snapshot: &Arc<CachedSnapshot>) {
+    fn install_snapshot(
+        &self,
+        reply: PoolSnapshotReply,
+    ) -> Result<Arc<CachedSnapshot>, BoundaryError> {
+        let snapshot = Arc::new(CachedSnapshot::decode(reply)?);
         let mut cache = self.cache.lock();
-        let should_store = cache
+        if cache
             .cached_snapshot
             .as_ref()
-            .is_none_or(|existing| snapshot.ready_revision >= existing.ready_revision);
-        if should_store {
-            cache.cached_snapshot = Some(Arc::clone(snapshot));
+            .is_none_or(|existing| snapshot.ready_revision >= existing.ready_revision)
+        {
+            cache.cached_snapshot = Some(Arc::clone(&snapshot));
         }
-    }
-
-    fn ready_iterator(&self) -> Box<dyn ReadyTransactions<Item = Arc<RemoteTransaction>> + Send> {
-        let snapshot = self
-            .try_cached_snapshot()
-            .expect("boundary pool snapshot call succeeds on live connection");
-        Box::new(RemoteReadyIterator { inner: snapshot.ready.clone().into_iter() })
-    }
-
-    async fn call_blocking<Op: Operation + Send + 'static>(
-        &self,
-        op: Op,
-    ) -> Result<Op::Reply, BoundaryError>
-    where
-        Op::Reply: Send + 'static,
-    {
-        let client = self.client.clone();
-        blocking::run(move || client.call(op))
-            .await
-            .map_err(|_join| BoundaryError::Frame(FrameError::Closed))?
+        Ok(snapshot)
     }
 }
 
-#[derive(Clone, Copy)]
-enum StatusLife {
-    Ongoing,
-    Terminal,
+fn ready_iterator_from(
+    snapshot: &CachedSnapshot,
+) -> Box<dyn ReadyTransactions<Item = Arc<RemoteTransaction>> + Send> {
+    Box::new(RemoteReadyIterator { inner: snapshot.ready.clone().into_iter() })
 }
 
 fn requested_watch_index(watches: &[(H256, u64)], target: &H256) -> Result<u64, BoundaryError> {
@@ -481,113 +449,68 @@ fn requested_watch_index(watches: &[(H256, u64)], target: &H256) -> Result<u64, 
     Err(BoundaryError::Frame(FrameError::Malformed))
 }
 
+fn advance_watch(watchers: &BTreeMap<H256, Vec<Watcher>>, watch: &mut (H256, u64)) -> bool {
+    let Some(next) = watchers
+        .get(&watch.0)
+        .and_then(|entries| entries.iter().map(|entry| entry.next_index).min())
+    else {
+        return false;
+    };
+    watch.1 = next;
+    true
+}
+
+struct StatusStep {
+    index: u64,
+    next_index: u64,
+    terminal: bool,
+    status: TransactionStatus<H256, H256>,
+}
+
+fn deliver_step(watcher: &mut Watcher, step: &StatusStep, progressed: &mut bool) -> bool {
+    if watcher.next_index != step.index {
+        return true;
+    }
+    watcher.next_index = step.next_index;
+    *progressed = true;
+    // reason: a disconnected subscriber's closed sink must not drop the watcher
+    // before terminal delivery so the node always frees its status record.
+    let _ = watcher.sink.unbounded_send(step.status.clone()).ok();
+    !step.terminal
+}
+
 fn deliver_status_record(
-    cache: &mut PoolCache,
+    watchers: &mut BTreeMap<H256, Vec<Watcher>>,
     requested_index: u64,
     record: TxStatusRecord,
 ) -> Result<bool, BoundaryError> {
-    match record.outcome {
-        TxStatusOutcome::Missing => {
-            let before = cache.watchers.len();
-            cache.watchers.retain(|_, watcher| watcher.hash != record.hash);
-            Ok(cache.watchers.len() < before)
-        }
-        TxStatusOutcome::Entries { start_index, statuses } => {
-            deliver_status_entries(cache, &record.hash, requested_index, start_index, statuses)
-        }
-    }
-}
-
-fn deliver_status_entries(
-    cache: &mut PoolCache,
-    record_hash: &H256,
-    requested_index: u64,
-    start_index: u64,
-    statuses: Vec<boundary::wire::TxStatus>,
-) -> Result<bool, BoundaryError> {
+    let TxStatusOutcome::Entries { start_index, statuses } = record.outcome else {
+        return Ok(watchers.remove(&record.hash).is_some());
+    };
     if start_index > requested_index {
         return Err(BoundaryError::Frame(FrameError::Malformed));
     }
+    let Some(entries) = watchers.get_mut(&record.hash) else { return Ok(false) };
     let mut progressed = false;
     for (offset, wire_status) in statuses.into_iter().enumerate() {
-        let step =
+        let step_offset =
             u64::try_from(offset).map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
-        let index =
-            start_index.checked_add(step).ok_or(BoundaryError::Frame(FrameError::Malformed))?;
+        let index = start_index
+            .checked_add(step_offset)
+            .ok_or(BoundaryError::Frame(FrameError::Malformed))?;
         let next_index = index.checked_add(1).ok_or(BoundaryError::Frame(FrameError::Malformed))?;
-        let life =
-            if wire_status.is_terminal() { StatusLife::Terminal } else { StatusLife::Ongoing };
-        let status = TransactionStatus::from(wire_status);
-        progressed |= deliver_status_step(cache, record_hash, index, next_index, &status, life);
+        let step = StatusStep {
+            index,
+            next_index,
+            terminal: wire_status.is_terminal(),
+            status: TransactionStatus::from(wire_status),
+        };
+        entries.retain_mut(|watcher| deliver_step(watcher, &step, &mut progressed));
+    }
+    if entries.is_empty() {
+        let _ = watchers.remove(&record.hash);
     }
     Ok(progressed)
-}
-
-fn deliver_status_step(
-    cache: &mut PoolCache,
-    record_hash: &H256,
-    index: u64,
-    next_index: u64,
-    status: &TransactionStatus<H256, H256>,
-    life: StatusLife,
-) -> bool {
-    let mut progressed = false;
-    let mut completed = Vec::new();
-    for (&id, watcher) in &mut cache.watchers {
-        if watcher.hash != *record_hash || watcher.next_index != index {
-            continue;
-        }
-        watcher.next_index = next_index;
-        progressed = true;
-        // reason: a disconnected subscriber's closed sink must not drop the watcher before
-        // terminal delivery so the node always frees its status record without leaking.
-        let _ = watcher.sink.unbounded_send(status.clone()).ok();
-        if matches!(life, StatusLife::Terminal) {
-            completed.push(id);
-        }
-    }
-    for id in completed {
-        let _ = cache.watchers.remove(&id);
-    }
-    progressed
-}
-
-fn collect_remaining_watches(
-    watchers: &BTreeMap<u64, Watcher>,
-    previous: &[(H256, u64)],
-) -> Vec<(H256, u64)> {
-    let mut per_hash: BTreeMap<H256, u64> = BTreeMap::new();
-    for watcher in watchers.values() {
-        if !previous.iter().any(|&(hash, _)| hash == watcher.hash) {
-            continue;
-        }
-        match per_hash.entry(watcher.hash) {
-            Entry::Vacant(slot) => {
-                let _ = slot.insert(watcher.next_index);
-            }
-            Entry::Occupied(mut slot) => {
-                let value = slot.get_mut();
-                *value = (*value).min(watcher.next_index);
-            }
-        }
-    }
-    per_hash.into_iter().collect()
-}
-
-fn deduplicate_watchers(watchers: &BTreeMap<u64, Watcher>) -> Vec<(H256, u64)> {
-    let mut per_hash: BTreeMap<H256, u64> = BTreeMap::new();
-    for watcher in watchers.values() {
-        match per_hash.entry(watcher.hash) {
-            Entry::Vacant(slot) => {
-                let _ = slot.insert(watcher.next_index);
-            }
-            Entry::Occupied(mut slot) => {
-                let value = slot.get_mut();
-                *value = (*value).min(watcher.next_index);
-            }
-        }
-    }
-    per_hash.into_iter().collect()
 }
 
 fn deliver_import(sink: &mut mpsc::Sender<H256>, hash: &H256) -> bool {
@@ -714,7 +637,8 @@ impl TransactionPool for RemotePool {
             .map_err(|error| RemotePoolError::Pool(error.into_sdk_error()))?;
         let request =
             PoolSubmitRequest { at, source: wire_source, extrinsic: xt.encode(), watch: false };
-        self.call_blocking(request)
+        self.client
+            .call_blocking(request)
             .await
             .map(|reply| reply.hash)
             .map_err(RemotePoolError::from_boundary)
@@ -735,16 +659,13 @@ impl TransactionPool for RemotePool {
         let watcher_notify = Arc::clone(&self.watcher_notify);
         let rx = tokio::task::spawn_blocking(move || {
             let submitted = client.call(request).map_err(RemotePoolError::from_boundary)?;
-            let next_index = submitted.start_index;
             let (tx, rx) = mpsc::unbounded();
-            {
-                let mut guard = cache.lock();
-                guard.next_watcher_id = guard.next_watcher_id.wrapping_add(1);
-                let id = guard.next_watcher_id;
-                let _ = guard
-                    .watchers
-                    .insert(id, Watcher { hash: submitted.hash, next_index, sink: tx });
-            }
+            cache
+                .lock()
+                .watchers
+                .entry(submitted.hash)
+                .or_insert(Vec::new())
+                .push(Watcher { next_index: submitted.start_index, sink: tx });
             watcher_notify.notify_one();
             Ok::<_, RemotePoolError>(rx)
         })
@@ -762,11 +683,14 @@ impl TransactionPool for RemotePool {
             .cached_snapshot_async()
             .await
             .expect("boundary pool snapshot call succeeds on live connection");
-        Box::new(RemoteReadyIterator { inner: snapshot.ready.clone().into_iter() })
+        ready_iterator_from(&snapshot)
     }
 
     fn ready(&self) -> Box<dyn ReadyTransactions<Item = Arc<Self::InPoolTransaction>> + Send> {
-        self.ready_iterator()
+        let snapshot = self
+            .try_cached_snapshot()
+            .expect("boundary pool snapshot call succeeds on live connection");
+        ready_iterator_from(&snapshot)
     }
 
     fn futures(&self) -> Vec<Self::InPoolTransaction> {
@@ -797,7 +721,7 @@ impl TransactionPool for RemotePool {
     fn on_broadcasted(&self, _propagations: HashMap<Self::Hash, Vec<String>>) {}
 
     fn hash_of(&self, xt: &OpaqueExtrinsic) -> Self::Hash {
-        BlakeTwo256::hash(&xt.encode())
+        BlakeTwo256::hash_of(xt)
     }
 
     fn ready_transaction(&self, hash: &Self::Hash) -> Option<Arc<Self::InPoolTransaction>> {
@@ -812,20 +736,32 @@ impl TransactionPool for RemotePool {
         at: Option<H256>,
         invalid_tx_errors: TxInvalidityReportMap<Self::Hash>,
     ) -> Vec<Arc<Self::InPoolTransaction>> {
-        let reports: Vec<(H256, InvalidityKind)> = invalid_tx_errors
-            .into_iter()
-            .map(|(hash, error)| (hash, classify_invalidity(error)))
-            .collect();
-        if reports.is_empty() {
+        let report = PoolRemoveRequest::from_invalidity(at.as_ref(), invalid_tx_errors);
+        if report.is_noop() {
             return Vec::new();
         }
         let mut output = Vec::new();
-        let (chunks, remainder) = reports.as_chunks::<{ boundary::DEFAULT_POOL_COUNT }>();
-        for chunk in chunks {
-            remove_chunk(&self.client, at.as_ref(), chunk, &mut output);
-        }
-        if !remainder.is_empty() {
-            remove_chunk(&self.client, at.as_ref(), remainder, &mut output);
+        let mut momentary = report.momentary.into_iter().peekable();
+        let mut invalid = report.invalid.into_iter().peekable();
+        // Bound: each iteration drains up to DEFAULT_POOL_COUNT hashes across both lists.
+        while momentary.peek().is_some() || invalid.peek().is_some() {
+            let chunk_momentary: Vec<H256> =
+                momentary.by_ref().take(pool::DEFAULT_POOL_COUNT).collect();
+            let remaining = pool::DEFAULT_POOL_COUNT - chunk_momentary.len();
+            let chunk_invalid: Vec<H256> = invalid.by_ref().take(remaining).collect();
+            let removed = self
+                .client
+                .call(PoolRemoveRequest {
+                    at: report.at,
+                    momentary: chunk_momentary,
+                    invalid: chunk_invalid,
+                })
+                .expect("boundary pool remove call succeeds on live connection");
+            for wire in removed {
+                let tx = RemoteTransaction::decode(wire)
+                    .expect("boundary pool remove reply carries valid encoded extrinsics");
+                output.push(Arc::new(tx));
+            }
         }
         output
     }
@@ -840,45 +776,13 @@ impl TransactionPool for RemotePool {
             .cached_snapshot_async()
             .await
             .expect("boundary pool snapshot call succeeds on live connection");
-        Box::new(RemoteReadyIterator { inner: snapshot.ready.clone().into_iter() })
+        ready_iterator_from(&snapshot)
     }
 }
 
 #[jsonrpsee::core::async_trait]
 impl MaintainedTransactionPool for RemotePool {
     async fn maintain(&self, _event: ChainEvent<Self::Block>) {}
-}
-
-/// Marker proving `RemotePool` implements `MaintainedTransactionPool` over `Block`.
-pub const fn assert_pool_bounds<P: MaintainedTransactionPool<Block = Block, Hash = H256>>() {}
-
-const fn classify_invalidity(error: Option<TransactionValidityError>) -> InvalidityKind {
-    if matches!(
-        error,
-        Some(TransactionValidityError::Invalid(
-            InvalidTransaction::Future | InvalidTransaction::Stale
-        ))
-    ) {
-        InvalidityKind::Momentary
-    } else {
-        InvalidityKind::Permanent
-    }
-}
-
-fn remove_chunk(
-    client: &BoundaryClient,
-    at: Option<&H256>,
-    chunk: &[(H256, InvalidityKind)],
-    output: &mut Vec<Arc<RemoteTransaction>>,
-) {
-    let removed = client
-        .call(PoolRemoveRequest { at: at.copied(), reports: Vec::from(chunk) })
-        .expect("boundary pool remove call succeeds on live connection");
-    for wire in removed {
-        let decoded = RemoteTransaction::try_from_wire(wire)
-            .expect("node pool remove reply contains valid SCALE extrinsic");
-        output.push(Arc::new(decoded));
-    }
 }
 
 /// Serving-process reader of node health, listener/peer counts, and sync transitions.
@@ -940,16 +844,13 @@ impl RemoteSystem {
 
     /// Reads the node's current sync progress from N's `system_syncState` service method.
     pub async fn sync_state(&self) -> Result<SyncState<u32>, BoundaryError> {
-        let client = self.client.clone();
         let request = ServiceCallRequest {
             method: String::from("system_syncState"),
             params: None,
             deny_unsafe: true,
             max_response: u32::try_from(boundary::CALL_BYTES).expect("CALL_BYTES fits in u32"),
         };
-        let reply = blocking::run(move || client.call(request))
-            .await
-            .map_err(|_join| BoundaryError::Frame(FrameError::Closed))??;
+        let reply = self.client.call_blocking(request).await?;
         match reply {
             ServiceCallReply::Result(raw) => serde_json::from_str(&raw)
                 .map_err(|_error| BoundaryError::Frame(FrameError::Malformed)),

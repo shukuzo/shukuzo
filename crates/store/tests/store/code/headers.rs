@@ -36,12 +36,16 @@ fn captured_headers_preserve_head() {
     );
     let states: Vec<_> =
         (0..5).map(|_| BTreeMap::from([(well_known_keys::CODE.to_vec(), bytes.clone())])).collect();
-    let (directory, store, headers, mut authority, document) =
-        crate::code::history_window(&states, 4092, json!({}), 1);
+    let (directory, store, headers, mut authority, document) = crate::code::history_pruned(
+        &states,
+        4092,
+        json!({}),
+        Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) },
+    );
     {
         let head = authority.head().unwrap().clone();
         let captured = store.blocks(&head, 4092..=4092, None).unwrap();
-        assert_eq!(crate::code::close(&store).unwrap(), Some(4092..=4092));
+        assert_eq!(crate::support::close(&store).unwrap(), Some(4092..=4092));
         assert_eq!(
             rows(&captured),
             [shukuzo_store::finality::Row {
@@ -55,7 +59,7 @@ fn captured_headers_preserve_head() {
     {
         let head = authority.head().unwrap().clone();
         let captured = store.blocks(&head, 0..=4095, None).unwrap();
-        assert_eq!(crate::code::close(&store).unwrap(), Some(4094..=4095));
+        assert_eq!(crate::support::close(&store).unwrap(), Some(4094..=4095));
         crate::code::advance(&store, &mut authority, &headers[4], &states[3], &states[4]);
         let expected: Vec<_> = core::iter::once(shukuzo_store::finality::Row {
             header: store.chain().genesis().clone(),
@@ -183,15 +187,21 @@ fn captured_bodies_preserve_bytes_and_availability() {
             ),
             (StateVersion::V1, vec![extrinsics::bare(Call::Example(ExampleCall::Value(29_u32)))]),
         ];
-        let (directory, store, headers, mut authority, document) =
-            crate::code::history_keeping(&states, 4092, json!({}), &bodies, |_| Pruning {
+        let (directory, store, headers, mut authority, document) = crate::code::history_from(
+            &states,
+            4092,
+            json!({}),
+            &bodies,
+            Pruning {
                 states: Some(NonZeroU32::new(3).unwrap()),
                 blocks: Some(NonZeroU32::new(3).unwrap()),
-            });
+            },
+            crate::code::hard_forks,
+        );
         {
             let head = authority.head().unwrap().clone();
             let bootstrap = store.blocks(&head, 0..=4092, None).unwrap();
-            assert_eq!(crate::code::close(&store).unwrap(), Some(4092..=4092));
+            assert_eq!(crate::support::close(&store).unwrap(), Some(4092..=4092));
             assert!(
                 bootstrap.bodies(bootstrap.blocks(), &mut crate::admission()).unwrap().is_empty()
             );
@@ -228,7 +238,7 @@ fn captured_bodies_preserve_bytes_and_availability() {
                 captured.bodies(captured.blocks(), &mut crate::admission()).unwrap(),
                 expected
             );
-            assert_eq!(crate::code::close(&store).unwrap(), Some(4094..=4095));
+            assert_eq!(crate::support::close(&store).unwrap(), Some(4094..=4095));
             crate::code::advance_body(
                 &store,
                 &mut authority,
