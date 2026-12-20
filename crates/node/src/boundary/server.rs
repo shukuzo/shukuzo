@@ -3466,7 +3466,7 @@ mod tests {
         }
 
         drop(pool);
-        worker_task.await.unwrap();
+        worker_task.await.unwrap().unwrap();
         node.shutdown().await;
     }
 

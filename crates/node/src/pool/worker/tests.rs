@@ -400,7 +400,7 @@ async fn finality_before_import_releases_the_former_view_and_transaction() {
     assert!(own.status().is_empty());
     assert!(data.upgrade().is_none(), "the pool released the finalized transaction");
     drop(own);
-    within(worker).await.unwrap();
+    within(worker).await.unwrap().unwrap();
     node.shutdown().await;
 }
 
@@ -1385,7 +1385,7 @@ async fn the_pool_enforces_its_limits_as_the_sdk_pool_does() {
         Err(Error::InvalidTransaction(InvalidTransaction::Call))
     ));
     drop((own, theirs));
-    within(worker).await.unwrap();
+    within(worker).await.unwrap().unwrap();
     node.shutdown().await;
 }
 
@@ -1532,7 +1532,7 @@ async fn pool_submission_waits_for_a_validation_permit_and_succeeds() {
         let _ = within(crate::pool::validation::Validation::wait(pending)).await.unwrap();
     }
     drop((at, queue, own));
-    within(worker_task).await.unwrap();
+    within(worker_task).await.unwrap().unwrap();
     node.shutdown().await;
 }
 
@@ -1603,6 +1603,252 @@ async fn finality_mempool_recheck_is_not_starved_by_continuous_commands() {
         within(flood).await.unwrap();
     }
     drop((watched, own));
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_pruning_route_exceeding_workspace_defers_without_stopping_worker() {
+    let node = Node::new();
+    let base = node
+        .runtime_table(&[(37, sdk::validity(10, &[], &[10])), (38, sdk::validity(5, &[], &[20]))]);
+    let limits = crate::pool::Limits {
+        ready: PoolLimit { count: 4, total_bytes: 1024 },
+        future: PoolLimit { count: 4, total_bytes: 1024 },
+        ban_time: Duration::from_secs(1),
+    };
+    let (own, mut worker) = node.pool_within(node.spawn(), limits).unwrap();
+    let initial =
+        crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let answered = worker
+        .submit(
+            &base,
+            crate::pool::forks::Submission::Checked(TransactionSource::External),
+            initial,
+            WatchMode::Unwatched,
+        )
+        .await;
+    assert_eq!(answered.result.unwrap().hash, hash(37));
+    let workspace_remaining = worker.forks.as_ref().unwrap().workspace().remaining();
+    // Build a catch-up route whose enacted extrinsic hashes exceed the entire maintenance
+    // workspace budget so pruning defers instead of stopping the pool worker.
+    let blocks = 12_usize;
+    let per_block = workspace_remaining / (10 * size_of::<H256>()) + 1;
+    let mut tip = base;
+    for block_index in 0..blocks {
+        let mut body = Vec::with_capacity(per_block);
+        for tx_index in 0..per_block {
+            let id = u32::try_from(1_000 + block_index * per_block + tx_index).unwrap();
+            body.push(development::extrinsic(id));
+        }
+        tip = node.block(tip, body);
+    }
+    let store = node.store();
+    let worker_task = tokio::spawn(crate::service::supervised(
+        Arc::downgrade(&store),
+        "transaction-pool",
+        worker.run(),
+    ));
+    within(own.maintain(ChainEvent::NewBestBlock { hash: tip, tree_route: None })).await;
+    assert!(
+        store.closed().end().is_none(),
+        "a catch-up route exceeding workspace budget must defer pruning without stopping the worker"
+    );
+    assert_eq!(submit(&own, tip, 38).await.unwrap(), hash(38));
+    let after = node.child(tip);
+    within(own.maintain(ChainEvent::NewBestBlock { hash: after, tree_route: None })).await;
+    assert!(store.closed().end().is_none());
+    assert!(ready(&own).contains(&hash(38)));
+    drop((store, own));
+    within(worker_task).await.unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_budget_refusal_during_advance_defers_without_stopping_worker() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let initial =
+        crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let answered = worker
+        .submit(
+            &base,
+            crate::pool::forks::Submission::Checked(TransactionSource::External),
+            initial,
+            WatchMode::Unwatched,
+        )
+        .await;
+    assert_eq!(answered.result.unwrap().hash, hash(37));
+    let next = node.child(base);
+    let after = node.child(next);
+    let budget = Arc::clone(worker.forks.as_ref().unwrap().budget());
+    let held = budget.charge(budget.remaining()).unwrap();
+    let store = node.store();
+    let worker_task = tokio::spawn(crate::service::supervised(
+        Arc::downgrade(&store),
+        "transaction-pool",
+        worker.run(),
+    ));
+    within(own.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
+    assert!(
+        store.closed().end().is_none(),
+        "memory refusal during fork advance must defer without stopping the worker"
+    );
+    drop(held);
+    within(own.maintain(ChainEvent::NewBestBlock { hash: after, tree_route: None })).await;
+    assert!(store.closed().end().is_none());
+    assert_eq!(ready(&own), [hash(37)]);
+    drop((store, own));
+    within(worker_task).await.unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_removal_budget_refusal_defers_and_recovers() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let incoming =
+        crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let answered = worker
+        .submit(
+            &base,
+            crate::pool::forks::Submission::Checked(TransactionSource::External),
+            incoming,
+            WatchMode::Unwatched,
+        )
+        .await;
+    assert_eq!(answered.result.unwrap().hash, hash(37));
+    let included = node.block(base, vec![development::extrinsic(37)]);
+    let measure = node.runtime_table_at(included, &[(1, sdk::validity(1, &[], &[1]))]);
+    let measure2 = node.runtime_table_at(included, &[(2, sdk::validity(1, &[], &[2]))]);
+    assert_ne!(measure, measure2);
+    let mut tip = node.child(included);
+    assert_ne!(tip, measure);
+    assert_ne!(tip, measure2);
+    for _ in 0..crate::pool::worker::FINALITY_TIMEOUT {
+        tip = node.child(tip);
+    }
+    let after = node.child(tip);
+    assert_eq!(worker.best(&included, &[], &[]).unwrap(), []);
+    assert_eq!(worker.best(&measure, &[], &[]).unwrap(), []);
+    worker.forks.as_mut().unwrap().forget(u32::MAX);
+    // `measure` and `measure2` are sibling leaves with cleared `Recent` tags: advancing from
+    // `measure` to `measure2` retains `measure` in `others` and keeps `inactive` empty, giving
+    // the exact shared-budget cost of `advance`.
+    let budget = Arc::clone(worker.forks.as_ref().unwrap().budget());
+    let measure_ready = worker.forks.as_ref().unwrap().ready();
+    let before = budget.remaining();
+    assert_eq!(worker.best(&measure2, &[], &[]).unwrap(), []);
+    let advance_cost = before - budget.remaining();
+    assert!(advance_cost > 0);
+    drop(measure_ready);
+    // Advance from leaf `measure2` to `tip`: `measure2` stays in `others`, `inactive` stays empty,
+    // so `advance` uses `advance_cost` and `forks.remove(&stalled)` sees zero remaining bytes.
+    let pinned_ready = worker.forks.as_ref().unwrap().ready();
+    let held = budget.charge(budget.remaining() - advance_cost).unwrap();
+    assert_eq!(worker.best(&tip, &[], &[]).unwrap(), []);
+    assert_eq!(
+        worker.watchers.included.len(),
+        1,
+        "deferred stalled removal keeps the inclusion record for retry"
+    );
+    drop((pinned_ready, held));
+    assert_eq!(worker.best(&after, &[], &[]).unwrap(), []);
+    assert_eq!(worker.watchers.included.len(), 0);
+    drop((worker, own));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_read_fault_stops_worker_with_error() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let initial =
+        crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let answered = worker
+        .submit(
+            &base,
+            crate::pool::forks::Submission::Checked(TransactionSource::External),
+            initial,
+            WatchMode::Unwatched,
+        )
+        .await;
+    assert_eq!(answered.result.unwrap().hash, hash(37));
+    let missing_body = node.block_without_body(base);
+    let store = node.store();
+    let worker_task = tokio::spawn(crate::service::supervised(
+        Arc::downgrade(&store),
+        "transaction-pool",
+        worker.run(),
+    ));
+    within(own.maintain(ChainEvent::NewBestBlock { hash: missing_body, tree_route: None })).await;
+    within(worker_task).await.unwrap();
+    assert!(
+        matches!(store.closed().end(), Some(shukuzo_store::End::Failed(_))),
+        "a missing block body fault must stop the pool worker and fail the store"
+    );
+    drop((store, own));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seventeenth_ready_waiter_is_refused_by_name() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let future_block = H256::repeat_byte(0xAA);
+    assert_ne!(future_block, base);
+    let (own, worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let worker_task = tokio::spawn(worker.run());
+    let mut receivers = Vec::new();
+    for _ in 0..crate::pool::worker::WAITING {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        within(own.commands.send(crate::pool::Command::Ready { at: future_block, reply }))
+            .await
+            .unwrap();
+        receivers.push(receiver);
+    }
+    let refused = within(own.awaited(&future_block)).await;
+    assert_eq!(
+        refused.err(),
+        Some(crate::pool::ReadyWaitError::TooManyWaiters { limit: crate::pool::worker::WAITING })
+    );
+    drop(own);
+    for receiver in receivers {
+        assert!(within(receiver).await.is_err());
+    }
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn obsolete_discarded_block_event_is_skipped_without_stopping_worker() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let side = node.block(base, vec![development::extrinsic(1)]);
+    let canonical = node.block(base, vec![development::extrinsic(2)]);
+    node.finalize(canonical);
+    let unknown = H256::repeat_byte(0xBB);
+    let (own, worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let store = node.store();
+    let worker_task = tokio::spawn(crate::service::supervised(
+        Arc::downgrade(&store),
+        "transaction-pool",
+        worker.run(),
+    ));
+    assert_eq!(submit(&own, canonical, 37).await.unwrap(), hash(37));
+    within(own.maintain(ChainEvent::NewBestBlock { hash: side, tree_route: None })).await;
+    within(own.maintain(ChainEvent::NewBestBlock { hash: unknown, tree_route: None })).await;
+    assert!(
+        store.closed().end().is_none(),
+        "obsolete discarded or unknown block events must not stop the worker"
+    );
+    let next = node.child(canonical);
+    within(own.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
+    assert!(store.closed().end().is_none());
+    drop((store, own));
     within(worker_task).await.unwrap();
     node.shutdown().await;
 }

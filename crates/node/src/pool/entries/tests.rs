@@ -16,7 +16,7 @@ use crate::pool::validation::tests::Node;
 impl Entries {
     fn remove(&mut self, hashes: &[sp_core::H256]) -> Result<crate::pool::entries::Removed, Error> {
         let count = self.iter().filter(|entry| hashes.contains(&entry.transaction.hash)).count();
-        let mut removed = self.removed(count)?;
+        let mut removed = Self::removed(count, &self.budget)?;
         self.remove_into(hashes, &mut removed);
         Ok(removed)
     }
@@ -30,7 +30,12 @@ fn now() -> Instant {
 fn new(count: usize, bytes: usize) -> (Entries, Arc<Budget>) {
     let budget = Arc::new(Budget::try_new(4 << 20).unwrap());
     (
-        Entries::try_new(PoolLimit { count, total_bytes: bytes }, Arc::clone(&budget)).unwrap(),
+        Entries::try_new(
+            PoolLimit { count, total_bytes: bytes },
+            Arc::clone(&budget),
+            shukuzo_store::SeedableRandomState::fixed(),
+        )
+        .unwrap(),
         budget,
     )
 }
@@ -216,8 +221,12 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
     let hash_b = second.block().hash;
     let queue = node.queue();
     let budget = Arc::clone(queue.budget());
-    let mut entries =
-        Entries::try_new(PoolLimit { count: 4, total_bytes: 1024 }, Arc::clone(&budget)).unwrap();
+    let mut entries = Entries::try_new(
+        PoolLimit { count: 4, total_bytes: 1024 },
+        Arc::clone(&budget),
+        shukuzo_store::SeedableRandomState::fixed(),
+    )
+    .unwrap();
     let transaction = transaction(development::extrinsic(37));
     let hash = transaction.hash;
     let canonical = Arc::downgrade(&transaction);

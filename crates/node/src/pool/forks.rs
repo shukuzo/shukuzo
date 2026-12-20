@@ -1,4 +1,3 @@
-use core::fmt::{self, Write as _};
 use core::{iter, mem, slice};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use shukuzo_core::memory::{Budget, Charge};
 use sp_blockchain::{HashAndNumber, TreeRoute};
 use sp_core::H256;
 use sp_runtime::transaction_validity::{
-    InvalidTransaction, TransactionSource, TransactionTag, TransactionValidityError,
+    InvalidTransaction, TransactionSource, TransactionValidityError,
 };
 
 use crate::pool::bans::Bans;
@@ -31,6 +30,37 @@ const MEMPOOL_REVALIDATION_PERIOD: u64 = 10;
 const MAX_MEMPOOL_REVALIDATIONS: usize = 1000;
 /// The SDK's limit on candidates taken from the mempool when building a new view.
 const MAX_MEMPOOL_IMPORTS: usize = 7000;
+/// Bounded inactive views retained for `ready_at` lookups within the finality window.
+const MAX_INACTIVE_VIEWS: usize =
+    crate::cast::widen_u32_to_usize(crate::pool::worker::FINALITY_TIMEOUT);
+/// Headroom for pruned block tag slices and route hashes during one maintenance pass.
+const MAINTENANCE_TAG_BYTES: usize = 256 << 10;
+
+/// Pre-reserved slice of the metadata budget used exclusively by pool maintenance.
+struct Workspace {
+    #[expect(
+        dead_code,
+        reason = "holds the maintenance reservation on the shared metadata budget"
+    )]
+    held: Charge,
+    budget: Arc<Budget>,
+    #[expect(dead_code, reason = "keeps the pre-allocated inactive view ring charged")]
+    inactive: Charge,
+    others: Charge,
+}
+
+pub(crate) fn maintenance_bytes(ready_count: usize, future_count: usize) -> usize {
+    let total = ready_count + future_count;
+    let removed = total * size_of::<Entry>();
+    let statuses =
+        3 * (total + 1) * size_of::<(H256, Status)>() + 2 * total * size_of::<Arc<Valid>>();
+    let stale = total * (size_of::<StaleTransaction>() + size_of::<(H256, Completed)>())
+        + 4 * (total + 1) * size_of::<H256>()
+        + (total + 1) * size_of::<usize>();
+    let views =
+        MAX_INACTIVE_VIEWS * (2 * size_of::<Fork>() + size_of::<Arc<Ready>>() + size_of::<H256>());
+    removed + statuses + stale + views + MAINTENANCE_TAG_BYTES
+}
 
 struct Fork {
     at: Arc<At>,
@@ -125,10 +155,11 @@ pub(crate) struct Forks {
     inactive: VecDeque<Fork>,
     queue: Arc<Queue>,
     entries: Entries,
-    context_hashes: Vec<H256>,
     ready: Arc<Ready>,
     role: Role,
+    #[expect(dead_code, reason = "keeps the fork container charged for its lifetime")]
     charge: Charge,
+    workspace: Workspace,
 }
 
 #[derive(Clone, Copy)]
@@ -159,8 +190,22 @@ enum Room {
     Full,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Precedence {
+    Alternative,
+    Best,
+    Unjudged,
+    Operational,
+}
+
+impl Precedence {
+    fn for_fork(index: usize) -> Self {
+        if index == 0 { Self::Best } else { Self::Alternative }
+    }
+}
+
 struct Pass {
-    failure: Option<(u8, SdkError)>,
+    failure: Option<(Precedence, SdkError)>,
     admitted_priority: Option<u64>,
     evicted: Vec<H256>,
     hashes: Vec<H256>,
@@ -188,14 +233,23 @@ impl Forks {
         };
         let limit = PoolLimit { count, total_bytes };
         let expected = limit.count;
-        let entries = Entries::try_new(limit, Arc::clone(&budget))?;
-        let charge = budget.charge(
-            size_of::<Self>()
-                + others.len() * size_of::<Fork>()
-                + (others.len() + 1) * size_of::<H256>(),
-        )?;
-        let context_hashes = Vec::with_capacity(others.len() + 1);
-        let graph = Graph::try_new(ready.clone(), future.clone(), Arc::clone(&budget))?;
+        let entries = Entries::try_new(limit, Arc::clone(&budget), hasher)?;
+        let charge = budget.charge(size_of::<Self>() + others.len() * size_of::<Fork>())?;
+        let maintenance = maintenance_bytes(ready.count, future.count);
+        let held = budget.charge(maintenance)?;
+        let workspace_budget =
+            Arc::new(Budget::try_new(maintenance).map_err(shukuzo_store::StoreError::from)?);
+        let inactive_charge = workspace_budget
+            .charge(MAX_INACTIVE_VIEWS * size_of::<Fork>())
+            .map_err(shukuzo_store::StoreError::from)?;
+        let others_charge = workspace_budget.charge(0).map_err(shukuzo_store::StoreError::from)?;
+        let workspace = Workspace {
+            held,
+            budget: workspace_budget,
+            inactive: inactive_charge,
+            others: others_charge,
+        };
+        let graph = Graph::try_new(ready.clone(), future.clone(), Arc::clone(&budget), hasher)?;
         let mut best = Fork {
             at: best,
             graph,
@@ -206,7 +260,7 @@ impl Forks {
         for at in others {
             forks.push(Fork {
                 at: Arc::clone(at),
-                graph: Graph::try_new(ready.clone(), future.clone(), Arc::clone(&budget))?,
+                graph: Graph::try_new(ready.clone(), future.clone(), Arc::clone(&budget), hasher)?,
                 bans: Bans::try_new(expected, *ban_time, Arc::clone(&budget), hasher)?,
                 inactive_ready: None,
             });
@@ -223,13 +277,13 @@ impl Forks {
         Ok(Self {
             best,
             others: forks,
-            inactive: VecDeque::new(),
+            inactive: VecDeque::with_capacity(MAX_INACTIVE_VIEWS),
             queue: Arc::new(queue),
             entries,
-            context_hashes,
             ready: Arc::new(published),
             role,
             charge,
+            workspace,
         })
     }
 
@@ -243,7 +297,7 @@ impl Forks {
         if count == 0 {
             return FormerReady::EMPTY;
         }
-        let Ok(charge) = self.queue.budget().charge(count * size_of::<Arc<Ready>>()) else {
+        let Ok(charge) = self.workspace().charge(count * size_of::<Arc<Ready>>()) else {
             return FormerReady::EMPTY;
         };
         let mut views = Vec::with_capacity(count);
@@ -253,6 +307,10 @@ impl Forks {
 
     pub(crate) fn budget(&self) -> &Arc<Budget> {
         self.queue.budget()
+    }
+
+    pub(crate) fn workspace(&self) -> &Arc<Budget> {
+        &self.workspace.budget
     }
 
     pub(crate) fn validator(&self) -> Arc<Queue> {
@@ -299,7 +357,7 @@ impl Forks {
         let missing = self.unplaced(origin).filter(|entry| !excluded(&entry.transaction().hash));
         let selected = missing.take(MAX_MEMPOOL_IMPORTS);
         let count = selected.clone().count();
-        let budget = self.queue.budget();
+        let budget = self.workspace();
         let Ok(charge) = budget.charge(count * size_of::<StaleTransaction>()) else {
             return Err(error::Error::ImmediatelyDropped);
         };
@@ -372,7 +430,7 @@ impl Forks {
         let status = self.best.graph.status();
         let count = self.entries.len() + status.ready;
         let bytes = count * (size_of::<StaleTransaction>() + size_of::<(H256, Completed)>());
-        let Ok(charge) = self.queue.budget().charge(bytes) else {
+        let Ok(charge) = self.workspace().charge(bytes) else {
             return Err(error::Error::ImmediatelyDropped);
         };
         let mut transactions = Vec::with_capacity(count);
@@ -396,13 +454,14 @@ impl Forks {
     }
 
     pub(crate) fn finalized_candidates(&self, number: u32) -> Result<Stale, error::Error> {
-        let eligible = self.entries.iter().enumerate().filter(|(_, entry)| {
-            entry.validated_at + MEMPOOL_REVALIDATION_PERIOD < u64::from(number)
-        });
+        let eligible = self
+            .entries
+            .iter()
+            .filter(|entry| entry.validated_at + MEMPOOL_REVALIDATION_PERIOD < u64::from(number));
         let count = eligible.clone().count();
         let selected = count.min(MAX_MEMPOOL_REVALIDATIONS);
-        let budget = self.queue.budget();
-        let Ok(_sorting_guard) = budget.charge(count * size_of::<(usize, &Entry)>()) else {
+        let budget = self.workspace();
+        let Ok(_sorting_guard) = budget.charge(count * size_of::<&Entry>()) else {
             return Err(error::Error::ImmediatelyDropped);
         };
         let Ok(charge) = budget.charge(selected * size_of::<StaleTransaction>()) else {
@@ -410,9 +469,9 @@ impl Forks {
         };
         let mut by_age = Vec::with_capacity(count);
         by_age.extend(eligible);
-        by_age.sort_unstable_by_key(|(order, entry)| (entry.validated_at, *order));
+        by_age.sort_unstable_by_key(|entry| (entry.validated_at, entry.admission));
         let mut transactions = Vec::with_capacity(selected);
-        for (_, entry) in by_age.into_iter().take(selected) {
+        for entry in by_age.into_iter().take(selected) {
             transactions.push(StaleTransaction {
                 transaction: Arc::clone(entry.transaction()),
                 source: entry.source(),
@@ -469,16 +528,20 @@ impl Forks {
             removed: Vec::with_capacity(affected),
             charge: reserved,
         };
-        let mut discarded = self.entries.removed(1)?;
+        let mut discarded = Entries::removed(1, &budget)?;
         #[expect(clippy::disallowed_methods, reason = "the transaction pool owns admission time")]
         let now = Instant::now();
         let mut entry = Entry::try_new(Arc::clone(&transaction), source, now, contexts, &budget)?;
-        if matches!(room, Room::Full)
-            && !self.preflight(&transaction, submission, &mut entry).await?
-        {
-            submitted.result = Err(SdkError::from(error::Error::ImmediatelyDropped));
-            return Ok(submitted);
-        }
+        let preflight = if matches!(room, Room::Full) {
+            let Some(validated) = self.preflight(&transaction, submission, &mut entry).await?
+            else {
+                submitted.result = Err(SdkError::from(error::Error::ImmediatelyDropped));
+                return Ok(submitted);
+            };
+            Some(validated)
+        } else {
+            None
+        };
         if !self.make_room(entry, room, contexts, &mut submitted, &mut hashes)? {
             return Ok(submitted);
         }
@@ -492,21 +555,7 @@ impl Forks {
             removed,
             charge,
         };
-        for (index, fork) in iter::once(&mut self.best).chain(&mut self.others).enumerate() {
-            let Some(completed) =
-                pass.validate(&self.queue, fork, index, &transaction, submission).await
-            else {
-                continue;
-            };
-            pass.import(fork, index, &completed, submission, self.role);
-            // reason: insert owns the candidate until every captured fork is settled;
-            // try_new reserved one validity answer per fork, including the best preflight.
-            self.entries
-                .entry_mut(&hash)
-                .expect("the pending canonical entry")
-                .remember(completed)
-                .expect("one validity answer per captured fork");
-        }
+        self.apply_pass(&mut pass, &transaction, submission, preflight).await;
         let concluded = self.conclude(pass, &transaction, &mut discarded);
         self.publish_submission(&concluded, published);
         Ok(concluded)
@@ -532,14 +581,20 @@ impl Forks {
         }
     }
     pub(crate) fn retire(&mut self, retained: &[H256]) {
+        let before = self.others.len();
         self.others.retain(|fork| retained.contains(&fork.at.block().hash));
-        self.context_hashes.clear();
-        self.context_hashes.push(self.best.at.block().hash);
-        for fork in &self.others {
-            self.context_hashes.push(fork.at.block().hash);
+        let dropped = before - self.others.len();
+        if dropped > 0 {
+            let released = (dropped * (size_of::<Fork>() + size_of::<H256>()))
+                .min(self.workspace.others.bytes());
+            self.workspace.others.shrink(released);
         }
-        self.entries.retire(&self.context_hashes);
-        self.context_hashes.clear();
+        let mut contexts = Vec::with_capacity(self.others.len() + 1);
+        contexts.push(self.best.at.block().hash);
+        for fork in &self.others {
+            contexts.push(fork.at.block().hash);
+        }
+        self.entries.retire(&contexts);
     }
     /// Retires views below finality or past the finality-stall window.
     pub(crate) fn forget(&mut self, floor: u32) {
@@ -583,7 +638,7 @@ impl Forks {
         enactment: &Enactment<'_>,
     ) -> Result<Changed, error::Error> {
         let mut removed = Vec::with_capacity(self.entries.len());
-        let mut discarded = self.entries.removed(1)?;
+        let mut discarded = Entries::removed(1, self.workspace())?;
         let statuses = if self.select(&at.block().hash)? {
             Vec::new()
         } else {
@@ -611,19 +666,14 @@ impl Forks {
             .chain(&mut self.inactive)
             .find(|fork| fork.at.block().hash == *at);
         let Some(fork) = captured else { return Ok(()) };
-        let mut updates = fork.graph.updates()?;
         if !best {
-            fork.graph.remove_into(hashes, &mut updates);
+            fork.graph.remove_roots(hashes);
             fork.inactive_ready = None;
             return Ok(());
         }
-        let mut published = Ready {
-            at: Arc::clone(&fork.at),
-            transactions: fork.graph.next_ready()?,
-            _charge: published_charge(self.queue.budget())?,
-        };
-        fork.graph.remove_into(hashes, &mut updates);
-        fork.graph.fill_ready(&mut published.transactions);
+        let mut published = self.prepare_best_publication()?;
+        self.best.graph.remove_roots(hashes);
+        self.best.graph.fill_ready(&mut published.transactions);
         self.ready = Arc::new(published);
         Ok(())
     }
@@ -647,22 +697,17 @@ impl Forks {
         let status = self.best.graph.status();
         let count = status.ready + status.future;
         let Ok(_removed_guard) = self
-            .queue
-            .budget()
+            .workspace()
             .charge((count + 1) * (size_of::<H256>() + size_of::<(H256, Status)>()))
         else {
             return Err(error::Error::ImmediatelyDropped);
         };
         changed.removed = Vec::with_capacity(count + 1);
         let mut doomed = Vec::with_capacity(count + 1);
-        let mut discarded = self.entries.removed(1)?;
-        let mut updates = self.best.graph.updates()?;
+        let mut discarded = Entries::removed(1, self.workspace())?;
+        let mut updates = self.best.graph.updates(self.workspace())?;
         self.best.bans.reserve(status.ready + status.future + 1)?;
-        let mut published = Ready {
-            at: Arc::clone(&self.best.at),
-            transactions: self.best.graph.next_ready()?,
-            _charge: published_charge(self.queue.budget())?,
-        };
+        let mut published = self.prepare_best_publication()?;
         let refused = match completed.result() {
             Ok(valid) => {
                 let changes = self.best.graph.submit(
@@ -716,13 +761,10 @@ impl Forks {
         answers: &[(H256, Completed)],
     ) -> Result<Changed, error::Error> {
         let best = self.best.at.block().hash;
-        let mut published = Ready {
-            at: Arc::clone(&self.best.at),
-            transactions: self.best.graph.next_ready()?,
-            _charge: published_charge(self.queue.budget())?,
-        };
-        if self.best.graph.renew_independent(&best, answers) {
-            self.remember_answers(&best, answers);
+        let mut published = self.prepare_best_publication()?;
+        let workspace = Arc::clone(self.workspace());
+        if self.best.graph.renew_independent(&best, answers, &workspace) {
+            self.entries.remember_answers(&best, answers);
             self.best.graph.fill_ready(&mut published.transactions);
             self.ready = Arc::new(published);
             return Ok(Changed { statuses: Vec::new(), removed: Vec::new() });
@@ -733,21 +775,11 @@ impl Forks {
     /// Removes `hashes` from the pool and every fork. The transactions that need them leave the
     /// forks too and stay in the pool for `stale` to name, as the SDK keeps them in its mempool.
     pub(crate) fn remove(&mut self, hashes: &[H256]) -> Result<(), error::Error> {
-        let mut discarded = self.entries.removed(hashes.len())?;
-        let mut removals = Vec::with_capacity(self.others.len() + 1);
-        for fork in iter::once(&self.best).chain(&self.others) {
-            removals.push(fork.graph.updates()?);
-        }
-        let mut published = Ready {
-            at: Arc::clone(&self.best.at),
-            transactions: self.best.graph.next_ready()?,
-            _charge: published_charge(self.queue.budget())?,
-        };
+        let mut discarded = Entries::removed(hashes.len(), self.workspace())?;
+        let mut published = self.prepare_best_publication()?;
         self.entries.remove_into(hashes, &mut discarded);
-        // reason: `removals` holds one buffer per fork, reserved above in this chain's order.
-        for (fork, mut updates) in iter::once(&mut self.best).chain(&mut self.others).zip(removals)
-        {
-            fork.graph.remove_into(hashes, &mut updates);
+        for fork in iter::once(&mut self.best).chain(&mut self.others) {
+            fork.graph.remove_roots(hashes);
         }
         self.best.graph.fill_ready(&mut published.transactions);
         self.ready = Arc::new(published);
@@ -775,18 +807,14 @@ impl Forks {
         }
         let count = self.entries.len();
         let bytes = size_of::<H256>() * (roots + count) + size_of::<Arc<Valid>>() * largest;
-        let Ok(_guard) = self.queue.budget().charge(bytes) else {
+        let Ok(_guard) = self.workspace().charge(bytes) else {
             return Err(error::Error::ImmediatelyDropped);
         };
         let mut invalidated = Vec::with_capacity(roots + count);
         invalidated.extend(invalid.clone().copied());
-        let mut discarded = self.entries.removed(count)?;
+        let mut discarded = Entries::removed(count, self.workspace())?;
         let mut left = Vec::with_capacity(largest);
-        let mut published = Ready {
-            at: Arc::clone(&self.best.at),
-            transactions: self.best.graph.next_ready()?,
-            _charge: published_charge(self.queue.budget())?,
-        };
+        let mut published = self.prepare_best_publication()?;
         self.entries.rechecked(number, answers);
         let views = iter::once(&mut self.best).chain(&mut self.others).chain(&mut self.inactive);
         for view in views {
@@ -815,12 +843,8 @@ impl Forks {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut discarded = self.entries.removed(hashes.len())?;
-        let mut published = Ready {
-            at: Arc::clone(&self.best.at),
-            transactions: self.best.graph.next_ready()?,
-            _charge: published_charge(self.queue.budget())?,
-        };
+        let mut discarded = Entries::removed(hashes.len(), self.workspace())?;
+        let mut published = self.prepare_best_publication()?;
         let reserved_views =
             iter::once(&mut self.best).chain(&mut self.others).chain(&mut self.inactive);
         for view in reserved_views {
@@ -850,6 +874,43 @@ impl Forks {
         self.best.graph.fill_ready(&mut published.transactions);
         self.ready = Arc::new(published);
         Ok(removed)
+    }
+
+    async fn apply_pass(
+        &mut self,
+        pass: &mut Pass,
+        transaction: &Arc<Transaction>,
+        submission: Submission,
+        mut preflight: Option<Validated>,
+    ) {
+        let hash = transaction.hash;
+        for (index, fork) in iter::once(&mut self.best).chain(&mut self.others).enumerate() {
+            let completed = if index == 0
+                && let Some(validated) = preflight.take()
+            {
+                let pool_status = fork.graph.status();
+                if let Err(error) = fork.bans.reserve(pool_status.ready + pool_status.future + 1) {
+                    choose(&mut pass.failure, Precedence::Operational, SdkError::from(error));
+                    continue;
+                }
+                validated
+            } else {
+                let Some(completed) =
+                    pass.validate(&self.queue, fork, index, transaction, submission).await
+                else {
+                    continue;
+                };
+                completed
+            };
+            pass.import(fork, index, &completed, submission, self.role);
+            // reason: insert owns the candidate until every captured fork is settled;
+            // try_new reserved one validity answer per fork, including the best preflight.
+            self.entries
+                .entry_mut(&hash)
+                .expect("the pending canonical entry")
+                .remember(completed)
+                .expect("one validity answer per captured fork");
+        }
     }
 
     fn duplicate(&self, hash: &H256) -> Result<Submitted, error::Error> {
@@ -919,41 +980,40 @@ impl Forks {
         transaction: &Arc<Transaction>,
         submission: Submission,
         entry: &mut Entry,
-    ) -> Result<bool, error::Error> {
+    ) -> Result<Option<Validated>, error::Error> {
         if submission.checks_bans() && self.best.bans.contains(&transaction.hash) {
-            return Ok(false);
+            return Ok(None);
         }
         // reason: SDK global replacement obtains priority at best before mutating any view;
         // failed validation and missing tags are refused as pool capacity here.
         let Ok(validation) =
             self.queue.validate(transaction, submission.source(), Arc::clone(&self.best.at)).await
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        let Ok(completed) = Validation::wait(validation).await else { return Ok(false) };
-        let Ok(completed) = completed.validated() else { return Ok(false) };
+        let Ok(completed) = Validation::wait(validation).await else { return Ok(None) };
+        let Ok(completed) = completed.validated() else { return Ok(None) };
         match completed.result() {
             Ok(valid) => {
                 if submission.checks_bans() && valid.provides().is_empty() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 entry.priority = Some(*valid.priority());
             }
             Err(TransactionValidityError::Invalid(error)) => {
                 return match submission {
-                    Submission::Checked(_) => Ok(false),
+                    Submission::Checked(_) => Ok(None),
                     Submission::Local => Err(error::Error::InvalidTransaction(*error)),
                 };
             }
             Err(TransactionValidityError::Unknown(error)) => {
                 return match submission {
-                    Submission::Checked(_) => Ok(false),
+                    Submission::Checked(_) => Ok(None),
                     Submission::Local => Err(error::Error::UnknownTransaction(*error)),
                 };
             }
         }
-        entry.remember(completed)?;
-        Ok(true)
+        Ok(Some(completed))
     }
 
     fn make_room(
@@ -973,7 +1033,7 @@ impl Forks {
             for fork in iter::once(&mut self.best).chain(&mut self.others) {
                 let status = fork.graph.status();
                 fork.bans.reserve(status.ready + status.future + 1)?;
-                removals.push(fork.graph.updates()?);
+                removals.push(fork.graph.updates(self.queue.budget())?);
             }
         }
         let removed = match self.entries.insert(entry) {
@@ -1070,10 +1130,7 @@ impl Forks {
         &'fork self,
         origin: &'fork Fork,
     ) -> impl Iterator<Item = &'fork Entry> + Clone {
-        let hashes = origin.graph.hashes();
-        let all_placed = hashes.len() == self.entries.len() && hashes.eq(self.entries.hashes());
-        let count = if all_placed { 0 } else { self.entries.len() };
-        self.entries.iter().take(count).filter(|entry| {
+        self.entries.iter().filter(|entry| {
             !origin.graph.contains(&entry.transaction().hash)
                 && !origin.bans.contains(&entry.transaction().hash)
         })
@@ -1098,21 +1155,39 @@ impl Forks {
             graph.remember_pruned(&[])?;
             return Ok((graph, Vec::new()));
         }
-        let facts = included.iter().filter_map(|hash| graph.fact(hash)).chain(provided);
-        let bytes = facts
-            .clone()
-            .flat_map(|fact| fact.provides())
-            .map(|tag| size_of::<TransactionTag>() + tag.len())
-            .sum();
-        let Ok(_tags_guard) = self.queue.budget().charge(bytes) else {
+        let facts = included.iter().filter_map(|hash| parent.graph.fact(hash)).chain(provided);
+        let count: usize = facts.clone().map(|fact| fact.provides().len()).sum();
+        let Ok(_tags_guard) = self.workspace().charge(count * size_of::<&[u8]>()) else {
             return Err(error::Error::ImmediatelyDropped);
         };
-        let mut tags = Vec::new();
+        let mut tags = Vec::with_capacity(count);
         for fact in facts {
-            tags.extend_from_slice(fact.provides());
+            tags.extend(fact.provides().iter().map(Vec::as_slice));
         }
-        let updates = graph.prune_tags(&tags, drop)?;
+        let updates = graph.prune_tags(&tags, self.workspace(), drop)?;
         Ok((graph, updates.statuses))
+    }
+
+    fn prepare_best_publication(&mut self) -> Result<Ready, error::Error> {
+        // Bound: each retry drops one inactive view until none remain.
+        loop {
+            let transactions = self.best.graph.next_ready();
+            let charge = published_charge(self.queue.budget());
+            match (transactions, charge) {
+                (Ok(transactions), Ok(charge)) => {
+                    return Ok(Ready {
+                        at: Arc::clone(&self.best.at),
+                        transactions,
+                        _charge: charge,
+                    });
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    if self.inactive.pop_front().is_none() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
     }
 
     /// Makes a new fork at `at` the best fork and returns the statuses its transactions took.
@@ -1138,7 +1213,7 @@ impl Forks {
             }
         };
         if kept {
-            let Ok(()) = self.charge.grow(size_of::<Fork>() + size_of::<H256>()) else {
+            let Ok(()) = self.workspace.others.grow(size_of::<Fork>() + size_of::<H256>()) else {
                 return Err(error::Error::ImmediatelyDropped);
             };
             self.others.reserve(1);
@@ -1179,7 +1254,7 @@ impl Forks {
         restored: &[Arc<Valid>],
     ) -> Result<Charge, error::Error> {
         let width = size_of::<(H256, Status)>();
-        let Ok(mut charge) = self.queue.budget().charge(statuses.capacity() * width) else {
+        let Ok(mut charge) = self.workspace().charge(statuses.capacity() * width) else {
             return Err(error::Error::ImmediatelyDropped);
         };
         for fact in restored {
@@ -1206,11 +1281,8 @@ impl Forks {
         if former.graph.facts().next().is_none() {
             return;
         }
-        if self.inactive.len() == self.inactive.capacity() {
-            let old = self.inactive.capacity();
-            let slots = old.max(1);
-            let Ok(()) = self.charge.grow(slots * size_of::<Fork>()) else { return };
-            self.inactive.reserve_exact(slots);
+        if self.inactive.len() == MAX_INACTIVE_VIEWS {
+            let _ = self.inactive.pop_front();
         }
         former.inactive_ready = Some(self.ready());
         self.inactive.push_back(former);
@@ -1225,7 +1297,7 @@ impl Forks {
         let status = self.best.graph.status();
         let count = status.ready + status.future;
         let mut changed = Changed { statuses: Vec::new(), removed: Vec::new() };
-        let Ok(_removed_guard) = self.queue.budget().charge(
+        let Ok(_removed_guard) = self.workspace().charge(
             (count + 1)
                 * (3 * size_of::<H256>() + size_of::<(H256, Status)>() + size_of::<Arc<Valid>>()),
         ) else {
@@ -1235,8 +1307,8 @@ impl Forks {
         let mut doomed = Vec::with_capacity(count + 1);
         let mut refused = Vec::with_capacity(count + 1);
         let mut left_queues = Vec::with_capacity(count + 1);
-        let mut discarded = self.entries.removed(1)?;
-        let mut updates = self.best.graph.updates()?;
+        let mut discarded = Entries::removed(1, self.workspace())?;
+        let mut updates = self.best.graph.updates(self.workspace())?;
         self.best.bans.reserve(status.ready + status.future + 1)?;
         let mut ready = Vec::with_capacity(count + 1);
         for fact in self.ready.transactions() {
@@ -1262,7 +1334,7 @@ impl Forks {
             let changes = self.best.graph.import_validated(Arc::clone(validity));
             self.record_admission(validity.hash(), changes, &mut updates, &mut doomed);
         }
-        self.remember_answers(best, answers);
+        self.entries.remember_answers(best, answers);
         for (index, candidate) in doomed.iter().enumerate() {
             if self.unadmitted(candidate) {
                 self.entries.remove_into(slice::from_ref(candidate), &mut discarded);
@@ -1283,18 +1355,6 @@ impl Forks {
         self.best.graph.fill_ready(&mut published.transactions);
         self.ready = Arc::new(published);
         Ok(changed)
-    }
-
-    fn remember_answers(&mut self, best: &H256, answers: &[(H256, Completed)]) {
-        let Ok(_guard) =
-            self.queue.budget().charge(answers.len() * size_of::<&(H256, Completed)>())
-        else {
-            return;
-        };
-        let mut ordered: Vec<_> =
-            answers.iter().filter(|(_, answer)| answer.at() == *best).collect();
-        ordered.sort_unstable_by_key(|(hash, _)| *hash);
-        self.entries.remember_answers(&ordered);
     }
 
     fn remove_refused<'answer, I: Iterator<Item = &'answer (H256, Completed)>>(
@@ -1360,28 +1420,32 @@ impl Pass {
             ban(&mut fork.bans, &[hash]).expect("an existing ban record");
             choose(
                 &mut self.failure,
-                u8::from(index == 0),
+                Precedence::for_fork(index),
                 SdkError::from(error::Error::TemporarilyBanned),
             );
             return None;
         }
         let pool_status = fork.graph.status();
         if let Err(error) = fork.bans.reserve(pool_status.ready + pool_status.future + 1) {
-            choose(&mut self.failure, 3, SdkError::from(error));
+            choose(&mut self.failure, Precedence::Operational, SdkError::from(error));
             return None;
         }
         let validation =
             match queue.validate(transaction, submission.source(), Arc::clone(&fork.at)).await {
                 Ok(validation) => Validation::wait(validation).await,
                 Err(error) => {
-                    choose(&mut self.failure, 3, SdkError::from(error));
+                    choose(&mut self.failure, Precedence::Operational, SdkError::from(error));
                     return None;
                 }
             };
         let completed = match validation {
             Ok(completed) => completed,
             Err(error) => {
-                choose(&mut self.failure, 3, unavailable(&error, &mut self.charge));
+                choose(
+                    &mut self.failure,
+                    Precedence::Operational,
+                    SdkError::RuntimeApi(format!("{error}")),
+                );
                 return None;
             }
         };
@@ -1390,7 +1454,11 @@ impl Pass {
             Err(failed) => {
                 // reason: validated returns its input only for an operational failure.
                 let error = failed.result().as_ref().expect_err("a failed runtime call");
-                choose(&mut self.failure, 3, unavailable(error, &mut self.charge));
+                choose(
+                    &mut self.failure,
+                    Precedence::Operational,
+                    SdkError::RuntimeApi(format!("{error}")),
+                );
                 None
             }
         }
@@ -1414,9 +1482,9 @@ impl Pass {
                         ban(&mut fork.bans, &[hash]).expect("a reserved missing-tag ban");
                     }
                     let precedence = if matches!(error, error::Error::ImmediatelyDropped) {
-                        3
+                        Precedence::Operational
                     } else {
-                        u8::from(index == 0)
+                        Precedence::for_fork(index)
                     };
                     choose(&mut self.failure, precedence, SdkError::from(error));
                 }
@@ -1428,14 +1496,14 @@ impl Pass {
                 }
                 choose(
                     &mut self.failure,
-                    u8::from(index == 0),
+                    Precedence::for_fork(index),
                     SdkError::from(error::Error::InvalidTransaction(*error)),
                 );
             }
             Err(TransactionValidityError::Unknown(error)) => {
                 choose(
                     &mut self.failure,
-                    2,
+                    Precedence::Unjudged,
                     SdkError::from(error::Error::UnknownTransaction(*error)),
                 );
             }
@@ -1449,7 +1517,7 @@ impl Pass {
                 let _ = self.admitted_priority.get_or_insert_with(|| *valid.priority());
             }
             Err(error) => {
-                choose(&mut self.failure, u8::from(index == 0), SdkError::from(error));
+                choose(&mut self.failure, Precedence::for_fork(index), SdkError::from(error));
             }
         }
         record_evictions(&mut fork.bans, &updates, &mut self.evicted, &mut self.hashes);
@@ -1489,7 +1557,7 @@ fn record_evictions(
     }
 }
 
-fn choose(failure: &mut Option<(u8, SdkError)>, priority: u8, error: SdkError) {
+fn choose(failure: &mut Option<(Precedence, SdkError)>, priority: Precedence, error: SdkError) {
     if failure.as_ref().is_none_or(|(previous, _)| priority > *previous) {
         *failure = Some((priority, error));
     }
@@ -1547,28 +1615,6 @@ fn last(changes: &[(H256, Updates)], hash: &H256) -> Status {
         .iter()
         .any(|(_, updates)| matches!(left(&updates.statuses, hash), TransactionStatus::Dropped));
     if dropped { TransactionStatus::Dropped } else { TransactionStatus::Invalid }
-}
-
-struct Length(usize);
-
-impl fmt::Write for Length {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.0 += s.len();
-        Ok(())
-    }
-}
-
-fn unavailable(error: &dyn fmt::Display, charge: &mut Charge) -> SdkError {
-    let mut length = Length(0);
-    // reason: write_str on Length always returns Ok.
-    write!(length, "{error}").expect("count runtime error text");
-    if charge.grow(length.0).is_err() {
-        return SdkError::from(error::Error::ImmediatelyDropped);
-    }
-    let mut text = String::with_capacity(length.0);
-    // reason: write_str on String always returns Ok.
-    write!(text, "{error}").expect("write admitted runtime error text");
-    SdkError::RuntimeApi(text)
 }
 
 #[cfg(test)]

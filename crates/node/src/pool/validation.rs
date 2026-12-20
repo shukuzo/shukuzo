@@ -1,6 +1,5 @@
 use core::fmt;
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
 use futures::FutureExt as _;
 use parity_scale_codec::{Decode as _, Encode as _, Input};
@@ -11,7 +10,7 @@ use sc_transaction_pool_api::InPoolTransaction;
 use sc_transaction_pool_api::error::Error;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
-use shukuzo_store::{SeedableRandomState, Store};
+use shukuzo_store::Store;
 use sp_api::{ApiError, ApiExt as _, Core as _, ProvideRuntimeApi};
 use sp_blockchain::HashAndNumber;
 use sp_core::H256;
@@ -36,18 +35,6 @@ const JOBS: usize = WORKERS * 2;
 const PEERS_NICE: i32 = 10;
 // reason: includes completion, watch state, shared validity and their Arc allocations.
 const COMPLETION_BYTES: usize = 1024;
-// reason: weak completions retain their allocation; table growth also overlaps its old slots.
-#[expect(clippy::disallowed_types, reason = "the cache must not keep a validation alive")]
-const CACHE_ENTRY_BYTES: usize = COMPLETION_BYTES + 4 * size_of::<(Key, Weak<Validation>)>();
-// reason: provisional common ceiling for validation facts, fork admissions and ready publications.
-const METADATA_BYTES: usize = 64 << 20;
-// reason: a wasm32 return fits u32; SDK initialization can clone it into a decoding error.
-const OUTPUT_BYTES: usize = 2 * crate::cast::widen_u32_to_usize(u32::MAX);
-// reason: older transaction APIs initialize a child header before encoding the transaction.
-const ARGUMENT_BYTES: usize = size_of::<Header>() + 1 + size_of::<H256>();
-const METHOD: &str = "TaggedTransactionQueue_validate_transaction";
-/// First version of the transaction queue API that validates without an initialized block.
-const INITIALIZATION_FREE_VERSION: u32 = 3;
 const _: () = assert!(
     COMPLETION_BYTES
         >= size_of::<Validation>()
@@ -56,6 +43,17 @@ const _: () = assert!(
             + 6 * size_of::<usize>(),
     "a completion covers Validation, Valid, the shared charge and their three Arc headers"
 );
+// reason: provisional common ceiling for validation facts, fork admissions and ready publications.
+const METADATA_BYTES: usize = 64 << 20;
+// reason: a wasm32 return fits u32; SDK initialization can clone it into a decoding error.
+const OUTPUT_BYTES: usize = 2 * crate::cast::widen_u32_to_usize(u32::MAX);
+// reason: older transaction APIs initialize a child header before encoding the transaction.
+const ARGUMENT_BYTES: usize = size_of::<Header>() + 1 + size_of::<H256>();
+const METHOD: &str = "TaggedTransactionQueue_validate_transaction";
+/// Minimum supported version of the transaction queue API.
+const MIN_API_VERSION: u32 = 2;
+/// First version of the transaction queue API that validates without an initialized block.
+const INITIALIZATION_FREE_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
@@ -230,14 +228,6 @@ impl Validation {
             charge: Arc::clone(&self.charge),
         }
     }
-
-    fn reusable(&self) -> bool {
-        match self.result.get() {
-            Some(Ok(_)) => true,
-            Some(Err(_)) => false,
-            None => self.completed.has_changed().is_ok(),
-        }
-    }
 }
 
 impl Completed {
@@ -280,26 +270,6 @@ impl Validated {
     }
 }
 
-struct Cache {
-    #[expect(clippy::disallowed_types, reason = "the cache must not keep a validation alive")]
-    values: HashMap<Key, Weak<Validation>, SeedableRandomState>,
-    charge: Charge,
-}
-
-impl Cache {
-    fn reserve(&mut self) -> Result<(), PoolError> {
-        if self.values.len() == self.values.capacity() {
-            self.values.retain(|_, value| value.strong_count() != 0);
-        }
-        if self.values.len() == self.values.capacity() {
-            let bytes = (self.values.len() + 1).next_power_of_two().max(4) * CACHE_ENTRY_BYTES;
-            self.charge.grow(bytes.saturating_sub(self.charge.bytes()))?;
-            let Ok(()) = self.values.try_reserve(1) else { return Err(PoolError::OutOfMemory) };
-        }
-        Ok(())
-    }
-}
-
 /// Owns at most two runtime calls and four admitted jobs. A wait may last until the runtime
 /// returns: the executor bounds memory and concurrency, not instructions or elapsed time.
 #[clippy::has_significant_drop]
@@ -307,7 +277,6 @@ pub(crate) struct Queue {
     spawn: Arc<dyn SpawnNamed>,
     validators: Arc<rayon::ThreadPool>,
     max_input_bytes: usize,
-    cache: Mutex<Cache>,
     jobs: Arc<Semaphore>,
     work: Arc<Semaphore>,
     metadata: Arc<Budget>,
@@ -350,7 +319,6 @@ impl Queue {
         spawn: Arc<dyn SpawnNamed>,
         validators: Arc<rayon::ThreadPool>,
         max_input_bytes: usize,
-        hasher: SeedableRandomState,
     ) -> Result<Self, PoolError> {
         let Some(workspace) = OUTPUT_BYTES
             .checked_add(max_input_bytes)
@@ -361,13 +329,10 @@ impl Queue {
         };
         let metadata =
             Arc::new(Budget::try_new(METADATA_BYTES).map_err(shukuzo_store::StoreError::from)?);
-        let values = HashMap::with_hasher(hasher);
-        let cache = Cache { values, charge: metadata.charge(0)? };
         Ok(Self {
             spawn,
             validators,
             max_input_bytes,
-            cache: Mutex::new(cache),
             jobs: Arc::new(Semaphore::new(JOBS)),
             work: Arc::new(Semaphore::new(WORKERS)),
             metadata,
@@ -390,13 +355,10 @@ impl Queue {
         at: Arc<At>,
     ) -> Result<Arc<Validation>, Error> {
         let key = self.key(transaction, source, &at)?;
-        if let Some(cached) = self.cached(&key) {
-            return Ok(cached);
-        }
         let Ok(job) = Arc::clone(&self.jobs).acquire_owned().await else {
             return Err(Error::ImmediatelyDropped);
         };
-        self.admit(&key, transaction, at, Some(job))
+        self.admit(&key, transaction, at, job)
     }
 
     /// Starts validation of `transaction` at `at` without waiting when all job permits are busy.
@@ -407,7 +369,10 @@ impl Queue {
         at: Arc<At>,
     ) -> Result<Arc<Validation>, Error> {
         let key = self.key(transaction, source, &at)?;
-        self.admit(&key, transaction, at, None)
+        let Ok(job) = Arc::clone(&self.jobs).try_acquire_owned() else {
+            return Err(Error::ImmediatelyDropped);
+        };
+        self.admit(&key, transaction, at, job)
     }
 
     fn key(
@@ -422,82 +387,32 @@ impl Queue {
         Ok(Key { hash: transaction.hash, source, at: at.block.hash })
     }
 
-    fn cached(&self, key: &Key) -> Option<Arc<Validation>> {
-        #[expect(clippy::disallowed_types, reason = "the cache must not keep a validation alive")]
-        let cached = {
-            let cache = self.cache.lock();
-            cache.values.get(key).and_then(Weak::upgrade)
-        };
-        match cached {
-            Some(value) if value.reusable() => Some(value),
-            Some(_) | None => None,
-        }
-    }
-
     fn admit(
         &self,
         key: &Key,
         transaction: &Arc<Transaction>,
         at: Arc<At>,
-        permit: Option<OwnedSemaphorePermit>,
+        job: OwnedSemaphorePermit,
     ) -> Result<Arc<Validation>, Error> {
-        let mut expired = None;
-        let (validation, completed, job) = {
-            let mut cache = self.cache.lock();
-            #[expect(
-                clippy::disallowed_types,
-                reason = "the cache must not keep a validation alive"
-            )]
-            let cached = cache.values.get(key).and_then(Weak::upgrade);
-            if let Some(value) = cached {
-                if value.reusable() {
-                    drop(cache);
-                    drop(permit);
-                    return Ok(value);
-                }
-                expired = Some(value);
-            }
-            let job = match permit {
-                Some(job) => job,
-                None => {
-                    let Ok(job) = Arc::clone(&self.jobs).try_acquire_owned() else {
-                        drop(cache);
-                        drop(expired);
-                        return Err(Error::ImmediatelyDropped);
-                    };
-                    job
-                }
-            };
-            let Ok(charge) = self.metadata.charge(COMPLETION_BYTES) else {
-                drop(cache);
-                drop(expired);
-                return Err(Error::ImmediatelyDropped);
-            };
-            let Ok(()) = cache.reserve() else {
-                drop(cache);
-                drop(expired);
-                return Err(Error::ImmediatelyDropped);
-            };
-            let (sender, receiver) = watch::channel(());
-            #[expect(
-                clippy::disallowed_types,
-                reason = "the blocking job sets each result once and waiters read it"
-            )]
-            let validation = Arc::new(Validation {
-                key: *key,
-                at,
-                transaction: Arc::clone(transaction),
-                result: OnceLock::new(),
-                completed: receiver,
-                charge: Arc::new(Mutex::new(charge)),
-                retained_workspace: OnceLock::new(),
-                counts: self.shared_counts(),
-            });
-            let _ = cache.values.insert(*key, Arc::downgrade(&validation));
-            (validation, sender, job)
+        let Ok(charge) = self.metadata.charge(COMPLETION_BYTES) else {
+            return Err(Error::ImmediatelyDropped);
         };
-        drop(expired);
-        self.dispatch(&validation, completed, job);
+        let (sender, receiver) = watch::channel(());
+        #[expect(
+            clippy::disallowed_types,
+            reason = "the blocking job sets each result once and waiters read it"
+        )]
+        let validation = Arc::new(Validation {
+            key: *key,
+            at,
+            transaction: Arc::clone(transaction),
+            result: OnceLock::new(),
+            completed: receiver,
+            charge: Arc::new(Mutex::new(charge)),
+            retained_workspace: OnceLock::new(),
+            counts: self.shared_counts(),
+        });
+        self.dispatch(&validation, sender, job);
         Ok(validation)
     }
 
@@ -533,6 +448,9 @@ impl Queue {
                     // reason: waiters can start another validation as soon as they see this result.
                     running.result.set(result).expect("one validation completion per job");
                     completed.send_replace(());
+                    // reason: release the worker's Arc before waking the task so callers observing
+                    // task completion see no leftover transaction reference on this thread.
+                    drop(running);
                     // reason: a dropped receiver means the supervised task ended on shutdown.
                     done.send(()).unwrap_or(());
                 });
@@ -585,6 +503,7 @@ fn validate(validation: &Validation) -> Result<TransactionValidity, PoolError> {
     let Some(version) = api
         .api_version::<dyn TaggedTransactionQueue<Block>>(at.block.hash)
         .map_err(|error| PoolError::ReadVersion(Box::new(error)))?
+        .filter(|&version| version >= MIN_API_VERSION)
     else {
         return Err(PoolError::MissingApi);
     };
@@ -601,7 +520,6 @@ fn validate(validation: &Validation) -> Result<TransactionValidity, PoolError> {
             .map_err(|error| PoolError::InitializeBlock(Box::new(error)))?;
     }
     let arguments = match version {
-        0 | 1 => validation.transaction.data.as_ref().encode(),
         2 => (validation.key.source, validation.transaction.data.as_ref()).encode(),
         _ => (validation.key.source, validation.transaction.data.as_ref(), at.block.hash).encode(),
     };

@@ -225,6 +225,28 @@ pub(crate) enum WatchMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PoolStopped;
 
+/// Why waiting for ready transactions at a block failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadyWaitError {
+    /// The pool task stopped before answering.
+    Stopped,
+    /// The pool already holds the maximum number of pending ready waiters.
+    TooManyWaiters { limit: usize },
+}
+
+impl fmt::Display for ReadyWaitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("transaction pool stopped before answering"),
+            Self::TooManyWaiters { limit } => {
+                write!(f, "too many ready waiters: limit is {limit}")
+            }
+        }
+    }
+}
+
+impl error::Error for ReadyWaitError {}
+
 /// What the handle asks of the pool's task.
 pub(crate) enum Command {
     Submit {
@@ -237,7 +259,7 @@ pub(crate) enum Command {
     /// A local transaction, whose submitter's thread waits for the answer.
     Local { at: H256, transaction: Incoming, reply: oneshot::Sender<Result<H256, SdkError>> },
     /// The ready transactions at a block, once the pool has a fork there.
-    Ready { at: H256, reply: oneshot::Sender<Arc<Ready>> },
+    Ready { at: H256, reply: oneshot::Sender<Result<Arc<Ready>, ReadyWaitError>> },
     /// The ready transactions at a block from what the pool holds now.
     Light { at: H256, reply: oneshot::Sender<Arc<Ready>> },
     /// An invalidity report takes effect before the caller receives the removed transactions.
@@ -665,6 +687,19 @@ impl TransactionPool {
         self.shared.status_log.clear_watched(generation);
     }
 
+    /// The ready transactions at block `at`, once the pool has a fork there.
+    pub(crate) async fn awaited(&self, at: &H256) -> Result<Arc<Ready>, ReadyWaitError> {
+        if let Some(ready) = self.shared.ready_at(at) {
+            return Ok(ready);
+        }
+        let (reply, ready) = oneshot::channel();
+        let Ok(()) = self.commands.send(Command::Ready { at: *at, reply }).await else {
+            return Err(ReadyWaitError::Stopped);
+        };
+        let Ok(answer) = ready.await else { return Err(ReadyWaitError::Stopped) };
+        answer
+    }
+
     fn incoming(&self, data: OpaqueExtrinsic) -> Result<Incoming, Error> {
         if let Some(submitted) = &self.submitted {
             submitted.inc();
@@ -688,16 +723,6 @@ impl TransactionPool {
             self.commands.blocking_send(command).ok()?;
             answer.blocking_recv().ok()
         })
-    }
-
-    /// The ready transactions at block `at`, once the pool has a fork there.
-    async fn awaited(&self, at: &H256) -> Option<Arc<Ready>> {
-        if let Some(ready) = self.shared.ready_at(at) {
-            return Some(ready);
-        }
-        let (reply, ready) = oneshot::channel();
-        self.commands.send(Command::Ready { at: *at, reply }).await.ok()?;
-        ready.await.ok()
     }
 
     /// The ready transactions at block `at` from what the pool holds now.
@@ -750,7 +775,14 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
     }
 
     async fn ready_at(&self, at: H256) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {
-        transactions(self.awaited(&at).await, self.hasher)
+        let ready = match self.awaited(&at).await {
+            Ok(ready) => Some(ready),
+            Err(error) => {
+                tracing::warn!(target: "txpool", ?at, %error, "Ready wait refused");
+                None
+            }
+        };
+        transactions(ready, self.hasher)
     }
 
     fn ready(&self) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {
@@ -826,7 +858,11 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
         timeout: Duration,
     ) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {
         match tokio::time::timeout(timeout, self.awaited(&at)).await {
-            Ok(ready) => transactions(ready, self.hasher),
+            Ok(Ok(ready)) => transactions(Some(ready), self.hasher),
+            Ok(Err(error)) => {
+                tracing::warn!(target: "txpool", ?at, %error, "Ready wait refused");
+                transactions(None, self.hasher)
+            }
             Err(_) => transactions(self.light(&at).await, self.hasher),
         }
     }

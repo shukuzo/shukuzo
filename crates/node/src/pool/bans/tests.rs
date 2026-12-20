@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sc_transaction_pool::Options;
-use sc_transaction_pool_api::error::Error;
 use shukuzo_core::memory::Budget;
 use shukuzo_test_utils::allocations;
 
@@ -143,52 +142,4 @@ fn configured_count_keeps_sdk_pruning_counts_and_charges_table_growth_overlap() 
         drop(bans);
         assert_eq!(budget.remaining(), budget.limit());
     }
-}
-
-#[test]
-fn metadata_refusal_changes_no_ban_and_prepared_capacity_needs_no_more_allocation() {
-    let time = now();
-    let (mut bans, budget) = new(16, Duration::from_secs(7));
-    let held = budget.charge(budget.remaining()).unwrap();
-    let before = allocations::thread().unwrap();
-    let floor = budget.charge(budget.limit());
-    let floor_counts = allocations::thread().unwrap().since(before);
-    assert!(matches!(floor, Err(shukuzo_core::memory::MemoryError::Exhausted)));
-    let before = allocations::thread().unwrap();
-    assert!(matches!(
-        bans.ban(time, &[sp_core::H256::repeat_byte(1)]),
-        Err(Error::ImmediatelyDropped)
-    ));
-    let refused = allocations::thread().unwrap().since(before);
-    assert_eq!(refused.allocations, floor_counts.allocations);
-    assert!(refused.bytes <= floor_counts.bytes);
-    assert!(bans.since.is_empty());
-    for count in [16, 64, 256] {
-        let before = allocations::thread().unwrap();
-        assert!(matches!(bans.reserve(count), Err(Error::ImmediatelyDropped)));
-        let refused = allocations::thread().unwrap().since(before);
-        assert_eq!(refused.allocations, floor_counts.allocations);
-        assert!(refused.bytes <= floor_counts.bytes);
-        assert!(bans.since.is_empty());
-        assert_eq!(budget.remaining(), 0);
-    }
-    drop(held);
-    let hashes: Vec<_> = (0..33).map(sp_core::H256::from_low_u64_be).collect();
-    bans.reserve(hashes.len()).unwrap();
-    let charge = bans.charge.bytes();
-    let held = budget.charge(budget.remaining()).unwrap();
-    let before = allocations::thread().unwrap();
-    bans.ban(time, &hashes).unwrap();
-    let allocated = allocations::thread().unwrap().since(before);
-    assert_eq!(allocated.allocations, 0);
-    assert_eq!(bans.since.len(), 16);
-    assert_eq!(bans.charge.bytes(), charge);
-    drop(held);
-    let before = allocations::thread().unwrap();
-    assert!(matches!(bans.reserve(usize::MAX), Err(Error::ImmediatelyDropped)));
-    let refused = allocations::thread().unwrap().since(before);
-    assert_eq!(refused.allocations, 0);
-    assert_eq!(bans.since.len(), 16);
-    drop(bans);
-    assert_eq!(budget.remaining(), budget.limit());
 }

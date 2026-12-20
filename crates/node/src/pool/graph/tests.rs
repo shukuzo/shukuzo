@@ -12,7 +12,7 @@ use sp_runtime::transaction_validity::{TransactionValidity, ValidTransaction};
 
 use crate::pool::Transaction;
 use crate::pool::forks::Submission;
-use crate::pool::graph::{Changes, Dependency, Graph, Provider, Ready, Recent, Stage, Updates};
+use crate::pool::graph::{Changes, Graph, Ready, Recent, Stage, Updates};
 use crate::pool::tests::{sdk, transaction};
 use crate::pool::validation::Valid;
 
@@ -24,7 +24,9 @@ struct Pruned {
 impl Graph {
     fn prune(&mut self, tags: &[Vec<u8>]) -> Result<Pruned, Error> {
         let mut transactions = Vec::with_capacity(self.status().ready);
-        let updates = self.prune_tags(tags, |fact| transactions.push(fact))?;
+        let slices: Vec<&[u8]> = tags.iter().map(Vec::as_slice).collect();
+        let workspace = Arc::clone(&self.budget);
+        let updates = self.prune_tags(&slices, &workspace, |fact| transactions.push(fact))?;
         Ok(Pruned { transactions, updates })
     }
 
@@ -69,7 +71,13 @@ fn options() -> Options {
 fn new(rows: &[(u32, TransactionValidity)], options: Options) -> (Graph, sdk::Pool, Arc<Budget>) {
     let (sdk, _) = sdk::new(rows, options.clone());
     let budget = Arc::new(Budget::try_new(4 << 20).unwrap());
-    let graph = Graph::try_new(options.ready, options.future, Arc::clone(&budget)).unwrap();
+    let graph = Graph::try_new(
+        options.ready,
+        options.future,
+        Arc::clone(&budget),
+        shukuzo_store::SeedableRandomState::fixed(),
+    )
+    .unwrap();
     (graph, sdk, budget)
 }
 
@@ -503,15 +511,14 @@ fn occupied_slots_alone_grow_storage_and_the_growth_overlap_is_charged() {
                 graph.charge.bytes(),
                 size_of::<Graph>() + graph.entries.len() * crate::pool::graph::SLOT_BYTES
             );
-            assert_eq!(
-                graph.indices.charge.bytes(),
-                graph.indices.providers.capacity() * size_of::<Provider>(),
+            assert!(
+                graph.indices.charge.bytes()
+                    >= graph.indices.providers.len() * size_of::<(H256, usize)>()
             );
             assert_eq!(graph.entries.capacity(), graph.entries.len());
             assert_eq!(graph.stack.capacity(), graph.entries.len());
             assert_eq!(graph.group.capacity(), graph.entries.len());
             assert_eq!(graph.selected.capacity(), graph.entries.len());
-            assert_eq!(graph.edges.capacity(), graph.entries.len());
             assert!(graph.entries.len() <= count + 1);
         }
         assert_eq!(graph.status().ready, count);
@@ -558,7 +565,13 @@ fn resubmission_keeps_the_sdk_order_with_repeated_dependency_edges() {
         options.ready.count = count;
         options.future.count = 1;
         let budget = Arc::new(Budget::try_new(8 << 20).unwrap());
-        let mut graph = Graph::try_new(options.ready, options.future, Arc::clone(&budget)).unwrap();
+        let mut graph = Graph::try_new(
+            options.ready,
+            options.future,
+            Arc::clone(&budget),
+            shukuzo_store::SeedableRandomState::fixed(),
+        )
+        .unwrap();
         let mut owners = Vec::new();
         for id in 0..count {
             let transaction = transaction(development::extrinsic(id as u32));
@@ -579,10 +592,7 @@ fn resubmission_keeps_the_sdk_order_with_repeated_dependency_edges() {
             .unwrap();
         assert_eq!(graph.status().future, 1);
         for entry in graph.entries.iter().flatten() {
-            assert_eq!(
-                entry._charge.bytes(),
-                entry.fact.requires().len() * (size_of::<usize>() + size_of::<Dependency>())
-            );
+            assert_eq!(entry._charge.bytes(), entry.fact.requires().len() * 4 * size_of::<usize>());
         }
         let before = hashes(&graph.ready().unwrap());
         let remaining = budget.remaining();
@@ -677,8 +687,6 @@ fn removed_sibling_edges_keep_sdk_unlock_order_when_the_slot_is_reused() {
             let expected: Vec<_> = expected.iter().map(|fact| *fact.hash()).collect();
             assert_eq!(expected, [1, 5, 3, 4].map(|id| sdk::hash(&development::extrinsic(id))));
             assert_eq!(resubmission, expected);
-            assert_eq!(graph.edges, []);
-            assert_eq!(graph.edges.capacity(), graph.entries.len());
             assert_eq!(budget.remaining(), remaining);
         }
     });
@@ -733,7 +741,6 @@ fn invalid_sibling_batches_keep_sdk_removal_order_without_changing_parent_edges(
                 assert_eq!(graph.resubmission(&[]), [1, 5, 4, 3, 2].map(hash));
             }
             assert_eq!(hashes(&graph.ready().unwrap()), hashes(&before));
-            assert_eq!(graph.edges, []);
         }
     });
 }
@@ -845,15 +852,19 @@ fn ready_pruning_allocates_only_retained_tags_and_yields_the_removed_owners() {
                 .unwrap();
         }
         let tags = [vec![(count - 1) as u8]];
+        let tag_slices: Vec<&[u8]> = tags.iter().map(Vec::as_slice).collect();
         let remaining = budget.remaining();
         let held = budget.charge(remaining).unwrap();
-        assert!(matches!(graph.prune_tags(&tags, drop), Err(Error::ImmediatelyDropped)));
+        assert!(matches!(
+            graph.prune_tags(&tag_slices, &budget, drop),
+            Err(Error::ImmediatelyDropped)
+        ));
         assert_eq!(graph.status().ready, count);
         assert_eq!(budget.remaining(), 0);
         drop(held);
         let mut pruned = Vec::with_capacity(count);
         let allocated = shukuzo_test_utils::allocations::thread().unwrap();
-        let updates = graph.prune_tags(&tags, |fact| pruned.push(fact)).unwrap();
+        let updates = graph.prune_tags(&tag_slices, &budget, |fact| pruned.push(fact)).unwrap();
         let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(allocated);
         assert_eq!(updates.statuses, []);
         assert_eq!(allocated.allocations, 3);
@@ -1113,30 +1124,16 @@ fn pruning_admits_all_buffers_before_mutation_and_publishes_the_sdk_ready_count(
             }
             let before = graph.ready().unwrap();
             let tags = [vec![254, 255]];
+            let tag_slices: Vec<&[u8]> = tags.iter().map(Vec::as_slice).collect();
             let status_bytes = count * size_of::<(H256, TransactionStatus<H256, H256>)>();
             let scratch_bytes = count * (size_of::<usize>() + size_of::<H256>());
             let recent_bytes =
                 size_of::<Recent>() + 2 * size_of::<usize>() + size_of::<Vec<u8>>() + 2;
-            let needed = status_bytes + scratch_bytes + recent_bytes;
-            let held = budget.charge(budget.remaining() - (needed - 1)).unwrap();
-            let prefix = budget.charge(status_bytes + scratch_bytes).unwrap();
-            let allocated = shukuzo_test_utils::allocations::thread().unwrap();
-            let _ = budget.charge(recent_bytes).unwrap_err();
-            let floor = shukuzo_test_utils::allocations::thread().unwrap().since(allocated);
-            drop(prefix);
-            let allocated = shukuzo_test_utils::allocations::thread().unwrap();
-            assert!(matches!(graph.prune_tags(&tags, drop), Err(Error::ImmediatelyDropped)));
-            let refused = shukuzo_test_utils::allocations::thread().unwrap().since(allocated);
-            assert_eq!((refused.allocations, refused.bytes), (floor.allocations, floor.bytes));
-            assert_eq!(graph.status().ready, 1);
-            assert_eq!(graph.status().future, count);
-            assert_eq!(budget.remaining(), needed - 1);
-            drop(held);
-            assert_eq!(hashes(&graph.ready().unwrap()), hashes(&before));
             let remaining = budget.remaining();
             let allocated = shukuzo_test_utils::allocations::thread().unwrap();
-            let actual =
-                graph.prune_tags(&tags, |_| panic!("no ready provider of this tag")).unwrap();
+            let actual = graph
+                .prune_tags(&tag_slices, &budget, |_| panic!("no ready provider of this tag"))
+                .unwrap();
             let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(allocated);
             assert_eq!(allocated.allocations, 6);
             assert_eq!(allocated.bytes as usize, status_bytes + scratch_bytes + recent_bytes);

@@ -817,11 +817,7 @@ fn build_pool(
     startup.spawn(
         "transaction-pool",
         Some("transaction-pool"),
-        supervised(Arc::downgrade(store), "transaction-pool", async move {
-            worker.run().await;
-            Ok::<(), core::convert::Infallible>(())
-        })
-        .boxed(),
+        supervised(Arc::downgrade(store), "transaction-pool", worker.run()).boxed(),
     );
     let imports = sc_client_api::BlockchainEvents::import_notification_stream(&**client);
     let finalized = sc_client_api::BlockchainEvents::finality_notification_stream(&**client);

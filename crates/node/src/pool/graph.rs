@@ -1,17 +1,19 @@
 use core::cmp::Reverse;
 use core::mem;
-use core::num::NonZeroUsize;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use sc_service::Role;
 use sc_transaction_pool::PoolLimit;
 use sc_transaction_pool_api::error::Error;
 use sc_transaction_pool_api::{InPoolTransaction as _, PoolStatus, TransactionStatus};
-use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_store::{SeedableRandomState, StoreError};
 use sp_core::H256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::TransactionTag;
 
+use crate::pool::entries;
 use crate::pool::forks::Submission;
 use crate::pool::graph::ready::{Ready, Row, Traversal};
 use crate::pool::validation::{Completed, Valid};
@@ -23,14 +25,11 @@ const NO_WAITER: usize = usize::MAX;
 const SLOT_BYTES: usize = size_of::<Option<Entry>>()
     + 2 * size_of::<usize>()
     + size_of::<bool>()
-    + size_of::<(NonZeroUsize, usize, usize)>()
+    + 4 * size_of::<usize>()
     + size_of::<(u64, Reverse<u64>, usize)>()
-    + 2 * size_of::<usize>()
+    + size_of::<usize>()
+    + entries::HASH_ENTRY_BYTES
     + size_of::<(u64, u64, usize)>();
-const _: () = assert!(
-    size_of::<Dependency>() == 3 * size_of::<usize>(),
-    "a dependency is three words, the work position using the niche of zero",
-);
 
 #[derive(Clone, Copy)]
 enum Stage {
@@ -39,19 +38,13 @@ enum Stage {
     Ready(u64),
 }
 
-struct Dependency {
-    provider: usize,
-    order: usize,
-    // reason: staged removals must leave the parent's unlock positions unchanged.
-    work: Option<NonZeroUsize>,
-}
-
 struct Entry {
     fact: Arc<Valid>,
     admission: u64,
     stage: Stage,
     missing: Vec<usize>,
-    dependencies: Vec<Dependency>,
+    providers: Vec<usize>,
+    unlocks: Vec<usize>,
     // plainstyle-allow(underscore-item): the charge is held for the value's lifetime and read only by tests; a role name needs a dead_code expectation the test target leaves unfulfilled.
     _charge: Charge,
 }
@@ -74,11 +67,13 @@ fn take(
     entries: &mut [Option<Entry>],
     status: &mut PoolStatus,
     indices: &mut Indices,
+    edge_count: &mut usize,
     index: usize,
 ) -> Entry {
     indices.remove(entries, index);
     let entry =
         entries.get_mut(index).and_then(Option::take).expect("an occupied transaction slot");
+    *edge_count -= entry.providers.len();
     remove_from_status(status, &entry);
     entry
 }
@@ -98,26 +93,12 @@ fn remove_from_status(status: &mut PoolStatus, entry: &Entry) {
     }
 }
 
-fn dependency_mut(entries: &mut [Option<Entry>], index: usize, edge: usize) -> &mut Dependency {
-    let entry = occupied_mut(entries, index);
-    entry.dependencies.get_mut(edge).expect("an existing dependency of an occupied slot")
-}
-
 fn flag(flags: &[bool], index: usize) -> bool {
     *flags.get(index).expect("a selection flag for every slot")
 }
 
 fn mark(flags: &mut [bool], index: usize) {
     *flags.get_mut(index).expect("a selection flag for every slot") = true;
-}
-
-fn commit(dependency: &mut Dependency, selected: &[bool]) -> bool {
-    if flag(selected, dependency.provider) {
-        return false;
-    }
-    // reason: only removed transactions lose incoming edges to surviving providers.
-    dependency.order = dependency.work.expect("a surviving unlock position").get() - 1;
-    true
 }
 
 fn ready_candidate(candidate: (usize, &Option<Entry>)) -> Option<((u64, u64), usize)> {
@@ -135,155 +116,115 @@ fn future_candidate(candidate: (usize, &Option<Entry>)) -> Option<(u64, usize)> 
     if matches!(entry.stage, Stage::Future) { Some((entry.admission, index)) } else { None }
 }
 
-#[derive(Clone, Copy)]
-struct Provider {
-    slot: usize,
-    tag: usize,
-}
-
-const _: () = assert!(
-    size_of::<Provider>() == 2 * size_of::<usize>(),
-    "a provider holds one word each for its slot and tag index"
-);
-
-fn provided(entries: &[Option<Entry>], provider: Provider) -> &[u8] {
-    occupied(entries, provider.slot)
-        .fact
-        .provides()
-        .get(provider.tag)
-        .expect("an indexed provider names its tag")
+fn tag_key(tag: &[u8]) -> H256 {
+    BlakeTwo256::hash(tag)
 }
 
 struct Indices {
-    hashes: Vec<usize>,
-    vacant: BinaryHeap<Reverse<usize>>,
+    hashes: HashMap<H256, usize, SeedableRandomState>,
+    vacant: Vec<usize>,
     eviction: BinaryHeap<Reverse<(u64, u64, usize)>>,
-    providers: Vec<Provider>,
+    providers: HashMap<H256, usize, SeedableRandomState>,
     tags: usize,
     charge: Charge,
 }
 
 impl Indices {
-    fn try_new(budget: &Arc<Budget>, slots: usize) -> Result<Self, shukuzo_store::StoreError> {
-        let charge = budget.charge(slots * size_of::<Provider>())?;
+    fn try_new(
+        budget: &Arc<Budget>,
+        slots: usize,
+        hasher: SeedableRandomState,
+    ) -> Result<Self, crate::pool::PoolError> {
+        let capacity = slots.next_power_of_two().max(INITIAL_SLOTS);
+        let charge = budget.charge(capacity * entries::HASH_ENTRY_BYTES)?;
+        let mut providers = HashMap::with_hasher(hasher);
+        let Ok(()) = providers.try_reserve(slots) else {
+            return Err(crate::pool::PoolError::OutOfMemory);
+        };
         Ok(Self {
-            hashes: Vec::new(),
-            vacant: BinaryHeap::new(),
+            hashes: HashMap::with_hasher(hasher),
+            vacant: Vec::new(),
             eviction: BinaryHeap::new(),
-            providers: Vec::with_capacity(slots),
+            providers,
             tags: 0,
             charge,
         })
     }
 
     fn duplicate(&self, slots: usize, budget: &Arc<Budget>) -> Result<Self, Error> {
-        let capacity = self.providers.capacity();
-        let Ok(charge) = budget.charge(capacity * size_of::<Provider>()) else {
+        let Ok(charge) = budget.charge(self.charge.bytes()) else {
             return Err(Error::ImmediatelyDropped);
         };
-        let mut hashes = Vec::with_capacity(slots);
-        hashes.extend_from_slice(&self.hashes);
-        let mut vacant = BinaryHeap::with_capacity(slots);
-        vacant.extend(self.vacant.iter().copied());
+        let hashes = self.hashes.clone();
+        let providers = self.providers.clone();
+        let mut vacant = Vec::with_capacity(slots);
+        vacant.extend_from_slice(&self.vacant);
         let mut eviction = BinaryHeap::with_capacity(slots);
         eviction.extend(self.eviction.iter().copied());
-        let mut providers = Vec::with_capacity(capacity);
-        providers.extend_from_slice(&self.providers);
         Ok(Self { hashes, vacant, eviction, providers, tags: self.tags, charge })
     }
 
-    fn grow(&mut self, old: usize, count: usize) {
-        let mut hashes = Vec::with_capacity(count);
-        hashes.append(&mut self.hashes);
-        self.hashes = hashes;
-        let mut vacant = BinaryHeap::with_capacity(count);
-        vacant.extend(mem::take(&mut self.vacant));
-        vacant.extend((old..count).map(Reverse));
+    fn grow(&mut self, old: usize, count: usize) -> Result<(), StoreError> {
+        let Ok(()) = self.hashes.try_reserve(count - self.hashes.len()) else {
+            return Err(StoreError::from(MemoryError::Exhausted));
+        };
+        let mut vacant = Vec::with_capacity(count);
+        vacant.extend((old..count).rev());
+        vacant.append(&mut self.vacant);
         self.vacant = vacant;
         let mut eviction = BinaryHeap::with_capacity(count);
         eviction.extend(mem::take(&mut self.eviction));
         self.eviction = eviction;
-    }
-
-    fn reserve_tags(&mut self, count: usize) -> Result<(), Error> {
-        let old = self.providers.capacity();
-        let needed = self.tags + count;
-        if needed <= old {
-            return Ok(());
-        }
-        let capacity = needed.next_power_of_two().max(INITIAL_SLOTS);
-        let Ok(()) = self.charge.grow(capacity * size_of::<Provider>()) else {
-            return Err(Error::ImmediatelyDropped);
-        };
-        let mut providers = Vec::with_capacity(capacity);
-        providers.append(&mut self.providers);
-        self.providers = providers;
-        self.charge.shrink(old * size_of::<Provider>());
         Ok(())
     }
 
-    fn hash_bound(&self, entries: &[Option<Entry>], hash: &H256) -> usize {
-        self.hashes.partition_point(|slot| occupied(entries, *slot).fact.hash() < hash)
+    fn reserve_tags(&mut self, count: usize) -> Result<(), Error> {
+        let needed = self.tags + count;
+        let capacity = needed.next_power_of_two().max(INITIAL_SLOTS);
+        let bytes = capacity * entries::HASH_ENTRY_BYTES;
+        if needed <= self.providers.capacity() && bytes <= self.charge.bytes() {
+            return Ok(());
+        }
+        let old = self.charge.bytes();
+        let Ok(()) = self.charge.grow(bytes) else { return Err(Error::ImmediatelyDropped) };
+        let Ok(()) = self.providers.try_reserve(needed.saturating_sub(self.providers.len())) else {
+            self.charge.shrink(bytes);
+            return Err(Error::ImmediatelyDropped);
+        };
+        self.charge.shrink(old);
+        Ok(())
     }
 
-    fn slot(&self, entries: &[Option<Entry>], hash: &H256) -> Option<usize> {
-        let index = self.hash_bound(entries, hash);
-        let slot = *self.hashes.get(index)?;
-        if occupied(entries, slot).fact.hash() == hash { Some(slot) } else { None }
+    fn slot(&self, hash: &H256) -> Option<usize> {
+        self.hashes.get(hash).copied()
     }
 
-    fn provider(&self, entries: &[Option<Entry>], tag: &[u8]) -> Option<usize> {
-        let index =
-            self.providers.binary_search_by(|entry| provided(entries, *entry).cmp(tag)).ok()?;
-        self.providers.get(index).map(|provider| provider.slot)
+    fn provider(&self, tag: &[u8]) -> Option<usize> {
+        self.providers.get(&tag_key(tag)).copied()
     }
 
     fn insert(&mut self, entries: &[Option<Entry>], slot: usize) {
         let fact = &occupied(entries, slot).fact;
-        let position = self.hash_bound(entries, fact.hash());
-        #[expect(clippy::disallowed_methods, reason = "the partition point is in the hash index")]
-        self.hashes.insert(position, slot);
+        let _ = self.hashes.insert(*fact.hash(), slot);
         self.tags += fact.provides().len();
     }
 
     fn remove(&mut self, entries: &[Option<Entry>], slot: usize) {
         let entry = occupied(entries, slot);
-        let position = self.hash_bound(entries, entry.fact.hash());
-        #[expect(clippy::disallowed_methods, reason = "the transaction is in the hash index")]
-        let _ = self.hashes.remove(position);
+        let _ = self.hashes.remove(entry.fact.hash());
         self.tags -= entry.fact.provides().len();
         if matches!(entry.stage, Stage::Ready(_)) {
-            self.remove_provided(entries, &entry.fact);
+            for tag in entry.fact.provides() {
+                let _ = self.providers.remove(&tag_key(tag));
+            }
         }
-        self.vacant.push(Reverse(slot));
-    }
-
-    /// A provided tag can belong to only one ready transaction, even if it lists it twice.
-    fn remove_provided(&mut self, entries: &[Option<Entry>], fact: &Valid) {
-        for tag in fact.provides() {
-            let start =
-                self.providers.partition_point(|other| provided(entries, *other) < tag.as_slice());
-            let end =
-                self.providers.partition_point(|other| provided(entries, *other) <= tag.as_slice());
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "both bounds are positions in this index"
-            )]
-            drop(self.providers.drain(start..end));
-        }
+        self.vacant.push(slot);
     }
 
     fn promoted(&mut self, entries: &[Option<Entry>], slot: usize, promotion: u64) {
         let entry = occupied(entries, slot);
-        for (tag, bytes) in entry.fact.provides().iter().enumerate() {
-            let position = self
-                .providers
-                .partition_point(|other| provided(entries, *other) <= bytes.as_slice());
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the partition point is in the provider index"
-            )]
-            self.providers.insert(position, Provider { slot, tag });
+        for tag in entry.fact.provides() {
+            let _ = self.providers.insert(tag_key(tag), slot);
         }
         if self.eviction.len() == self.eviction.capacity() {
             self.rebuild_eviction(entries);
@@ -355,13 +296,12 @@ pub(crate) struct Graph {
     stack: Vec<usize>,
     group: Vec<usize>,
     selected: Vec<bool>,
-    edges: Vec<(NonZeroUsize, usize, usize)>,
     ranked: BinaryHeap<(u64, Reverse<u64>, usize)>,
     recent: [Option<Arc<Recent>>; 2],
     max_slots: usize,
     admission: u64,
     insertion: u64,
-    has_dependencies: bool,
+    edge_count: usize,
     ready_limit: PoolLimit,
     future_limit: PoolLimit,
     status: PoolStatus,
@@ -374,6 +314,7 @@ impl Graph {
         ready_limit: PoolLimit,
         future_limit: PoolLimit,
         budget: Arc<Budget>,
+        hasher: SeedableRandomState,
     ) -> Result<Self, crate::pool::PoolError> {
         // reason: the extra slot admits one candidate before the SDK's queue eviction.
         let Some(slots) = ready_limit
@@ -391,17 +332,16 @@ impl Graph {
         let charge = budget.charge(size_of::<Self>())?;
         let mut graph = Self {
             entries: Vec::new(),
-            indices: Indices::try_new(&budget, slots.min(INITIAL_SLOTS))?,
+            indices: Indices::try_new(&budget, slots.min(INITIAL_SLOTS), hasher)?,
             stack: Vec::new(),
             group: Vec::new(),
             selected: Vec::new(),
-            edges: Vec::new(),
             ranked: BinaryHeap::new(),
             recent: [None, None],
             max_slots: slots,
             admission: 0,
             insertion: 0,
-            has_dependencies: false,
+            edge_count: 0,
             ready_limit,
             future_limit,
             status: PoolStatus { ready: 0, ready_bytes: 0, future: 0, future_bytes: 0 },
@@ -425,43 +365,37 @@ impl Graph {
                 continue;
             };
             let requires = entry.fact.requires().len();
-            let Ok(entry_charge) =
-                self.budget.charge(requires * (size_of::<usize>() + size_of::<Dependency>()))
-            else {
+            let Ok(entry_charge) = self.budget.charge(requires * 4 * size_of::<usize>()) else {
                 return Err(Error::ImmediatelyDropped);
             };
             let mut missing = Vec::with_capacity(requires);
             missing.extend_from_slice(&entry.missing);
-            let mut dependencies = Vec::with_capacity(requires);
-            for dependency in &entry.dependencies {
-                dependencies.push(Dependency {
-                    provider: dependency.provider,
-                    order: dependency.order,
-                    work: dependency.work,
-                });
-            }
+            let mut providers = Vec::with_capacity(requires);
+            providers.extend_from_slice(&entry.providers);
+            let unlocks = entry.unlocks.clone();
             entries.push(Some(Entry {
                 fact: Arc::clone(&entry.fact),
                 admission: entry.admission,
                 stage: entry.stage,
                 missing,
-                dependencies,
+                providers,
+                unlocks,
                 _charge: entry_charge,
             }));
         }
+        let indices = self.indices.duplicate(slots, &self.budget)?;
         Ok(Self {
             entries,
-            indices: self.indices.duplicate(slots, &self.budget)?,
+            indices,
             stack: Vec::with_capacity(slots),
             group: Vec::with_capacity(slots),
             selected: vec![false; slots],
-            edges: Vec::with_capacity(slots),
             ranked: BinaryHeap::with_capacity(slots),
             recent: self.recent.clone(),
             max_slots: self.max_slots,
             admission: self.admission,
             insertion: self.insertion,
-            has_dependencies: self.has_dependencies,
+            edge_count: self.edge_count,
             ready_limit: self.ready_limit.clone(),
             future_limit: self.future_limit.clone(),
             status: self.status.clone(),
@@ -470,8 +404,8 @@ impl Graph {
         })
     }
 
-    pub(crate) fn updates(&self) -> Result<Updates, Error> {
-        Ok(self.changes(2 * self.entries.len())?.updates)
+    pub(crate) fn updates(&self, budget: &Arc<Budget>) -> Result<Updates, Error> {
+        Ok(Self::changes_in(2 * self.entries.len(), budget)?.updates)
     }
 
     /// The exact bound on the status changes an admission can make without future promotions or
@@ -486,7 +420,7 @@ impl Graph {
             return Some(2);
         }
         // reason: count pressure removes at most one old root and the candidate that needs it.
-        if self.has_dependencies { None } else { Some(3) }
+        if self.edge_count > 0 { None } else { Some(3) }
     }
 
     pub(crate) fn entries_and_candidate(&self) -> usize {
@@ -505,10 +439,6 @@ impl Graph {
     /// Every transaction of the graph, in slot order.
     pub(crate) fn facts(&self) -> impl Iterator<Item = &Arc<Valid>> {
         self.entries.iter().flatten().map(|entry| &entry.fact)
-    }
-
-    pub(crate) fn hashes(&self) -> impl ExactSizeIterator<Item = &H256> {
-        self.indices.hashes.iter().map(|slot| self.entry(*slot).fact.hash())
     }
 
     /// The future transactions, in slot order.
@@ -547,7 +477,7 @@ impl Graph {
         let Some(slot) = self.slot(hash) else { return false };
         let added = self.entry(slot);
         let Stage::Ready(promotion) = added.stage else { return false };
-        if !added.dependencies.is_empty() {
+        if !added.providers.is_empty() {
             return false;
         }
         ready.update_status(self.status());
@@ -580,10 +510,7 @@ impl Graph {
             .admission_statuses(fact.transaction().encoded_len())
             .unwrap_or(2 * self.entries.len());
         let mut changes = self.changes(statuses)?;
-        let Ok(charge) = self
-            .budget
-            .charge(fact.requires().len() * (size_of::<usize>() + size_of::<Dependency>()))
-        else {
+        let Ok(charge) = self.budget.charge(fact.requires().len() * 4 * size_of::<usize>()) else {
             return Err(Error::ImmediatelyDropped);
         };
         let mut missing = Vec::with_capacity(fact.requires().len());
@@ -597,16 +524,17 @@ impl Graph {
         }
         self.indices.reserve_tags(fact.provides().len())?;
         // reason: eviction completes each import; construction reserves one additional slot.
-        let Reverse(index) = self.indices.vacant.pop().expect("one candidate slot remains free");
+        let index = self.indices.vacant.pop().expect("one candidate slot remains free");
         self.admission += 1;
         let future = !missing.is_empty();
-        let dependencies = Vec::with_capacity(fact.requires().len());
+        let providers = Vec::with_capacity(fact.requires().len());
         *self.entries.get_mut(index).expect("a position found among the slots") = Some(Entry {
             fact,
             admission: self.admission,
             stage: if future { Stage::Future } else { Stage::Pending },
             missing,
-            dependencies,
+            providers,
+            unlocks: Vec::new(),
             _charge: charge,
         });
         self.indices.insert(&self.entries, index);
@@ -632,11 +560,32 @@ impl Graph {
         self.drop_selected(updates);
     }
 
+    pub(crate) fn remove_roots(&mut self, hashes: &[H256]) {
+        self.select(hashes);
+        #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
+        let removed = self.group.drain(..);
+        for index in removed {
+            // reason: the removal traversal records each occupied slot once.
+            let _ = take(
+                &mut self.entries,
+                &mut self.status,
+                &mut self.indices,
+                &mut self.edge_count,
+                index,
+            );
+        }
+    }
+
     /// Replaces a batch of independent ready transactions in place when its dependencies and
     /// provided tags are unchanged. Their new insertion order is the order of the SDK's
     /// remove and reimport pass.
-    pub(crate) fn renew_independent(&mut self, at: &H256, answers: &[(H256, Completed)]) -> bool {
-        let Ok(_guard) = self.budget.charge(answers.len() * size_of::<Renewal<'_>>()) else {
+    pub(crate) fn renew_independent(
+        &mut self,
+        at: &H256,
+        answers: &[(H256, Completed)],
+        workspace: &Arc<Budget>,
+    ) -> bool {
+        let Ok(_guard) = workspace.charge(answers.len() * size_of::<Renewal<'_>>()) else {
             return false;
         };
         let mut renewals = Vec::with_capacity(answers.len());
@@ -685,17 +634,29 @@ impl Graph {
     /// Removes a reported root and its subtree, returning the root.
     pub(crate) fn remove_root(&mut self, hash: &H256) -> Option<Arc<Valid>> {
         let index = self.slot(hash)?;
-        self.reset_edges();
+        self.reset_selection();
         self.select_subtree(index);
-        let root = take(&mut self.entries, &mut self.status, &mut self.indices, index).fact;
+        let root = take(
+            &mut self.entries,
+            &mut self.status,
+            &mut self.indices,
+            &mut self.edge_count,
+            index,
+        )
+        .fact;
         #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
         let removed = self.group.drain(..);
         for child in removed {
             if child != index {
-                drop(take(&mut self.entries, &mut self.status, &mut self.indices, child));
+                drop(take(
+                    &mut self.entries,
+                    &mut self.status,
+                    &mut self.indices,
+                    &mut self.edge_count,
+                    child,
+                ));
             }
         }
-        self.commit_edges();
         Some(root)
     }
 
@@ -705,7 +666,7 @@ impl Graph {
         hashes: I,
         left: &mut Vec<Arc<Valid>>,
     ) {
-        self.reset_edges();
+        self.reset_selection();
         for hash in hashes {
             let index = self.slot(hash);
             if let Some(index) = index
@@ -718,9 +679,17 @@ impl Graph {
         let removed = self.group.drain(..);
         for index in removed {
             // reason: the removal traversal records each occupied slot once.
-            left.push(take(&mut self.entries, &mut self.status, &mut self.indices, index).fact);
+            left.push(
+                take(
+                    &mut self.entries,
+                    &mut self.status,
+                    &mut self.indices,
+                    &mut self.edge_count,
+                    index,
+                )
+                .fact,
+            );
         }
-        self.commit_edges();
     }
 
     pub(crate) fn clear_pruned(&mut self) {
@@ -728,7 +697,7 @@ impl Graph {
     }
 
     /// Advances the SDK's two batches of recently pruned tags.
-    pub(crate) fn remember_pruned(&mut self, tags: &[TransactionTag]) -> Result<(), Error> {
+    pub(crate) fn remember_pruned(&mut self, tags: &[&[u8]]) -> Result<(), Error> {
         let next = if tags.is_empty() {
             None
         } else {
@@ -738,7 +707,8 @@ impl Graph {
             let Ok(charge) = self.budget.charge(bytes) else {
                 return Err(Error::ImmediatelyDropped);
             };
-            Some(Arc::new(Recent { tags: Vec::from(tags), charge }))
+            let copied: Vec<TransactionTag> = tags.iter().map(|tag| Vec::from(*tag)).collect();
+            Some(Arc::new(Recent { tags: copied, charge }))
         };
         let [newest, oldest] = &mut self.recent;
         *oldest = mem::replace(newest, next);
@@ -747,25 +717,26 @@ impl Graph {
 
     pub(crate) fn prune_tags<F: FnMut(Arc<Valid>)>(
         &mut self,
-        tags: &[TransactionTag],
+        tags: &[&[u8]],
+        workspace: &Arc<Budget>,
         observe: F,
     ) -> Result<Updates, Error> {
-        self.reset_edges();
-        for tag in tags {
-            self.select_pruned(tag);
-        }
         let future = self.status().future;
         let Ok(updates_charge) =
-            self.budget.charge(future * size_of::<(H256, TransactionStatus<H256, H256>)>())
+            workspace.charge(future * size_of::<(H256, TransactionStatus<H256, H256>)>())
         else {
             return Err(Error::ImmediatelyDropped);
         };
         let Ok(_workspace_guard) =
-            self.budget.charge(future * (size_of::<usize>() + size_of::<H256>()))
+            workspace.charge(future * (size_of::<usize>() + size_of::<H256>()))
         else {
             return Err(Error::ImmediatelyDropped);
         };
         self.remember_pruned(tags)?;
+        self.reset_selection();
+        for tag in tags {
+            self.select_pruned(tag);
+        }
         let mut pending = Vec::with_capacity(future);
         let mut failed = Vec::with_capacity(future);
         let mut updates = Updates { statuses: Vec::with_capacity(future), charge: updates_charge };
@@ -773,9 +744,19 @@ impl Graph {
             let entry = self.entries.get(slot).and_then(Option::as_ref);
             if entry.is_some_and(|entry| {
                 matches!(entry.stage, Stage::Future)
-                    && entry.fact.provides().iter().any(|provided| tags.contains(provided))
+                    && entry
+                        .fact
+                        .provides()
+                        .iter()
+                        .any(|provided| tags.contains(&provided.as_slice()))
             }) {
-                let removed = take(&mut self.entries, &mut self.status, &mut self.indices, slot);
+                let removed = take(
+                    &mut self.entries,
+                    &mut self.status,
+                    &mut self.indices,
+                    &mut self.edge_count,
+                    slot,
+                );
                 failed.push(*removed.fact.hash());
             }
         }
@@ -834,11 +815,8 @@ impl Graph {
         // Bound: drain the heap. A slot waits at most once per unselected provider.
         while let Some((_, Reverse(promotion), index)) = ranked.pop() {
             let entry = occupied(&self.entries, index);
-            let awaited = entry
-                .dependencies
-                .iter()
-                .map(|dependency| dependency.provider)
-                .find(|provider| !flag(&self.selected, *provider));
+            let awaited =
+                entry.providers.iter().copied().find(|provider| !flag(&self.selected, *provider));
             if let Some(provider) = awaited {
                 let first = self.stack.get_mut(provider).expect("a first waiter for every slot");
                 let next = mem::replace(first, index);
@@ -863,31 +841,36 @@ impl Graph {
         self.group.clear();
         self.ranked = ranked;
         let traversal =
-            if self.has_dependencies { Traversal::Dependent } else { Traversal::Independent };
+            if self.edge_count > 0 { Traversal::Dependent } else { Traversal::Independent };
         ready.finish(traversal);
     }
 
-    fn grow(&mut self) -> Result<(), shukuzo_store::StoreError> {
+    fn grow(&mut self) -> Result<(), StoreError> {
         let old = self.entries.len();
         let slots = old + (self.max_slots - old).min(old.max(INITIAL_SLOTS));
         self.charge.grow(slots * SLOT_BYTES)?;
+        if let Err(error) = self.indices.grow(old, slots) {
+            self.charge.shrink(slots * SLOT_BYTES);
+            return Err(error);
+        }
         let mut entries = Vec::with_capacity(slots);
         entries.append(&mut self.entries);
         entries.resize_with(slots, || None);
         self.entries = entries;
-        self.indices.grow(old, slots);
         self.stack = Vec::with_capacity(slots);
         self.group = Vec::with_capacity(slots);
         self.selected = vec![false; slots];
-        self.edges = Vec::with_capacity(slots);
         self.ranked = BinaryHeap::with_capacity(slots);
         self.charge.shrink(old * SLOT_BYTES);
         Ok(())
     }
 
     fn changes(&self, count: usize) -> Result<Changes, Error> {
-        let Ok(charge) =
-            self.budget.charge(count * size_of::<(H256, TransactionStatus<H256, H256>)>())
+        Self::changes_in(count, &self.budget)
+    }
+
+    fn changes_in(count: usize, budget: &Arc<Budget>) -> Result<Changes, Error> {
+        let Ok(charge) = budget.charge(count * size_of::<(H256, TransactionStatus<H256, H256>)>())
         else {
             return Err(Error::ImmediatelyDropped);
         };
@@ -898,11 +881,11 @@ impl Graph {
     }
 
     fn slot(&self, hash: &H256) -> Option<usize> {
-        self.indices.slot(&self.entries, hash)
+        self.indices.slot(hash)
     }
 
     fn provider(&self, tag: &[u8]) -> Option<usize> {
-        self.indices.provider(&self.entries, tag)
+        self.indices.provider(tag)
     }
 
     fn entry(&self, index: usize) -> &Entry {
@@ -921,7 +904,13 @@ impl Graph {
                 self.entry(current).fact.provides().iter().any(|tag| self.provider(tag).is_some());
             if conflict {
                 // reason: pending slots have been removed from the future set by unlock.
-                let entry = take(&mut self.entries, &mut self.status, &mut self.indices, current);
+                let entry = take(
+                    &mut self.entries,
+                    &mut self.status,
+                    &mut self.indices,
+                    &mut self.edge_count,
+                    current,
+                );
                 if current == root {
                     self.discard_pending();
                     return Err(Error::TemporarilyBanned);
@@ -959,20 +948,10 @@ impl Graph {
                 .get(required)
                 .expect("a required tag below the requirement count");
             if let Some(provider) = self.provider(tag) {
-                self.has_dependencies = true;
-                let order = self
-                    .entries
-                    .iter()
-                    .flatten()
-                    .flat_map(|entry| &entry.dependencies)
-                    .filter(|dependency| dependency.provider == provider)
-                    .count();
+                self.edge_count += 1;
                 // reason: current remains occupied until this transition completes.
-                occupied_mut(&mut self.entries, current).dependencies.push(Dependency {
-                    provider,
-                    order,
-                    work: None,
-                });
+                occupied_mut(&mut self.entries, current).providers.push(provider);
+                occupied_mut(&mut self.entries, provider).unlocks.push(current);
             }
         }
         let insertion = self.insertion;
@@ -1029,150 +1008,67 @@ impl Graph {
         #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
         let pending = self.stack.drain(..);
         for index in pending {
-            drop(take(&mut self.entries, &mut self.status, &mut self.indices, index));
+            drop(take(
+                &mut self.entries,
+                &mut self.status,
+                &mut self.indices,
+                &mut self.edge_count,
+                index,
+            ));
         }
     }
 
-    fn reset_edges(&mut self) {
+    fn reset_selection(&mut self) {
         self.selected.fill(false);
         self.group.clear();
-        if !self.has_dependencies {
-            return;
-        }
-        for dependency in
-            self.entries.iter_mut().flatten().flat_map(|entry| &mut entry.dependencies)
-        {
-            dependency.work = NonZeroUsize::new(dependency.order + 1);
-        }
     }
 
-    fn unlock_positions(
-        &self,
-        index: usize,
-        provider: usize,
-    ) -> impl Iterator<Item = (NonZeroUsize, usize)> {
-        self.entry(index)
-            .dependencies
-            .iter()
-            .enumerate()
-            .filter(move |(_, dependency)| dependency.provider == provider)
-            .filter_map(|(edge, dependency)| dependency.work.map(|order| (order, edge)))
-    }
-
-    fn detach_edges(&mut self, index: usize) {
-        for position in 0..self.entry(index).dependencies.len() {
-            let slot = self
-                .entry(index)
-                .dependencies
+    fn detach(&mut self, child: usize) {
+        let len = self.entry(child).providers.len();
+        for position in 0..len {
+            let provider = *self
+                .entry(child)
+                .providers
                 .get(position)
-                .expect("a dependency below the dependency count");
-            let provider = slot.provider;
-            if flag(&self.selected, provider) || slot.work.is_none() {
-                continue;
-            }
-            let removed = self
-                .entry(index)
-                .dependencies
-                .iter()
-                .filter(|dependency| dependency.provider == provider && dependency.work.is_some())
-                .count();
-            let remaining = self
-                .entries
-                .iter()
-                .flatten()
-                .flat_map(|entry| &entry.dependencies)
-                .filter(|dependency| dependency.provider == provider && dependency.work.is_some())
-                .count()
-                - removed;
-            let mut edges = BinaryHeap::from(mem::take(&mut self.edges));
-            for (child, entry) in self.entries.iter().enumerate() {
-                if entry.is_some()
-                    && child != index
-                    && let Some((order, edge)) = self.unlock_positions(child, provider).max()
-                {
-                    edges.push((order, child, edge));
-                }
-            }
-            self.refill(index, provider, remaining, &mut edges);
-            self.edges = edges.into_vec();
-            self.edges.clear();
-        }
-    }
-
-    fn refill(
-        &mut self,
-        index: usize,
-        provider: usize,
-        remaining: usize,
-        edges: &mut BinaryHeap<(NonZeroUsize, usize, usize)>,
-    ) {
-        // Bound: clear one position for this entry and provider until none remain.
-        while let Some((order, edge)) = self.unlock_positions(index, provider).min() {
-            // reason: index remains occupied for the whole staged removal.
-            dependency_mut(&mut self.entries, index, edge).work = None;
-            if order.get() <= remaining {
-                // reason: each removed position below the final length has a surviving tail edge.
-                let (_, child, child_edge) =
-                    edges.pop().expect("an unlock edge filling the removed position");
-                // reason: heap positions refer to occupied transactions and their existing dependencies.
-                dependency_mut(&mut self.entries, child, child_edge).work = Some(order);
-                if let Some((next_order, next_edge)) = self.unlock_positions(child, provider).max()
-                {
-                    edges.push((next_order, child, next_edge));
-                }
+                .expect("a provider below the provider count");
+            if !flag(&self.selected, provider) {
+                self.detach_one(provider, child);
             }
         }
     }
 
-    fn child(&self, provider: usize) -> Option<usize> {
-        let mut best = None;
-        for (index, slot) in self.entries.iter().enumerate() {
-            let Some(entry) = slot else { continue };
-            if flag(&self.selected, index) || !matches!(entry.stage, Stage::Ready(_)) {
-                continue;
-            }
-            let order = entry
-                .dependencies
-                .iter()
-                .filter(|dependency| dependency.provider == provider)
-                .filter_map(|dependency| dependency.work)
-                .max()
-                .map(|order| (order, index));
-            best = best.max(order);
+    fn detach_one(&mut self, provider: usize, child: usize) {
+        let unlocks = &mut occupied_mut(&mut self.entries, provider).unlocks;
+        if let Some(position) = unlocks.iter().position(|&slot| slot == child) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "position is an index found in this provider's unlock list"
+            )]
+            let _ = unlocks.swap_remove(position);
         }
-        best.map(|(_, index)| index)
     }
 
     fn select_subtree(&mut self, root: usize) {
         mark(&mut self.selected, root);
         self.group.push(root);
-        if !self.has_dependencies {
+        if self.edge_count == 0 {
             return;
         }
-        self.detach_edges(root);
+        self.detach(root);
         self.stack.push(root);
-        // Bound: push each child once and pop spent parents until the stack empties.
+        // Bound: each slot is marked once and popped once its unlock list empties.
         while let Some(&parent) = self.stack.last() {
-            if let Some(child) = self.child(parent) {
-                mark(&mut self.selected, child);
-                self.detach_edges(child);
-                self.group.push(child);
-                self.stack.push(child);
-            } else {
+            let Some(child) = occupied_mut(&mut self.entries, parent).unlocks.pop() else {
                 let _ = self.stack.pop();
+                continue;
+            };
+            if flag(&self.selected, child) {
+                continue;
             }
-        }
-    }
-
-    fn commit_edges(&mut self) {
-        if !self.has_dependencies {
-            return;
-        }
-        self.has_dependencies = false;
-        let selected = &self.selected;
-        for entry in self.entries.iter_mut().flatten() {
-            entry.dependencies.retain_mut(|dependency| commit(dependency, selected));
-            self.has_dependencies |= !entry.dependencies.is_empty();
+            mark(&mut self.selected, child);
+            self.detach(child);
+            self.group.push(child);
+            self.stack.push(child);
         }
     }
 
@@ -1181,16 +1077,21 @@ impl Graph {
         let removed = self.group.drain(..);
         for index in removed {
             // reason: the removal traversal records each occupied slot once.
-            let entry = take(&mut self.entries, &mut self.status, &mut self.indices, index);
+            let entry = take(
+                &mut self.entries,
+                &mut self.status,
+                &mut self.indices,
+                &mut self.edge_count,
+                index,
+            );
             updates.statuses.push((*entry.fact.hash(), TransactionStatus::Dropped));
         }
-        self.commit_edges();
     }
 
     /// Selects `hashes` and the transactions that need them into the group, in the order the
     /// SDK removes them.
     fn select(&mut self, hashes: &[H256]) {
-        self.reset_edges();
+        self.reset_selection();
         for hash in hashes.iter().rev() {
             if let Some(index) = self.slot(hash)
                 && matches!(self.entry(index).stage, Stage::Ready(_))
@@ -1227,11 +1128,17 @@ impl Graph {
             };
             // reason: an exceeded queue contains at least one entry of that queue.
             let worst = worst.expect("an entry exceeding its queue limit");
-            if !self.has_dependencies || matches!(self.entry(worst).stage, Stage::Future) {
-                let entry = take(&mut self.entries, &mut self.status, &mut self.indices, worst);
+            if self.edge_count == 0 || matches!(self.entry(worst).stage, Stage::Future) {
+                let entry = take(
+                    &mut self.entries,
+                    &mut self.status,
+                    &mut self.indices,
+                    &mut self.edge_count,
+                    worst,
+                );
                 changes.updates.statuses.push((*entry.fact.hash(), TransactionStatus::Dropped));
             } else {
-                self.reset_edges();
+                self.reset_selection();
                 self.select_subtree(worst);
                 self.drop_selected(&mut changes.updates);
             }
@@ -1246,36 +1153,27 @@ impl Graph {
         }
         // Bound: pop the root, then each parent freed by its last child, until empty.
         while let Some(index) = self.stack.pop() {
+            if flag(&self.selected, index) {
+                continue;
+            }
             mark(&mut self.selected, index);
-            self.detach_edges(index);
             self.group.push(index);
-            let dependencies = &occupied(&self.entries, index).dependencies;
-            for (required, dependency) in dependencies.iter().enumerate() {
-                let parent = dependency.provider;
-                // reason: the SDK's repeated unlock edges release a parent only at the last tag.
-                let repeated =
-                    dependencies.iter().skip(required + 1).any(|later| later.provider == parent);
-                if flag(&self.selected, parent) || repeated {
+            let len = self.entry(index).providers.len();
+            for position in 0..len {
+                let parent = *self
+                    .entry(index)
+                    .providers
+                    .get(position)
+                    .expect("a provider below the provider count");
+                if flag(&self.selected, parent) {
                     continue;
                 }
-                if self.unlocked(parent) {
+                self.detach_one(parent, index);
+                if self.entry(parent).unlocks.is_empty() {
                     self.stack.push(parent);
                 }
             }
         }
-    }
-
-    fn unlocked(&self, parent: usize) -> bool {
-        self.entries.iter().enumerate().all(|(child, entry)| {
-            flag(&self.selected, child)
-                || entry.as_ref().is_none_or(|entry| {
-                    !matches!(entry.stage, Stage::Ready(_))
-                        || !entry
-                            .dependencies
-                            .iter()
-                            .any(|dependency| dependency.provider == parent)
-                })
-        })
     }
 
     fn take_pruned<F: FnMut(Arc<Valid>)>(&mut self, mut observe: F) {
@@ -1283,10 +1181,22 @@ impl Graph {
         let pruned = self.group.drain(..);
         for index in pruned {
             // reason: the traversal records each ready slot once, before any slot is removed.
-            let entry = take(&mut self.entries, &mut self.status, &mut self.indices, index);
+            let entry = take(
+                &mut self.entries,
+                &mut self.status,
+                &mut self.indices,
+                &mut self.edge_count,
+                index,
+            );
+            for child in entry.unlocks {
+                if let Some(live) = self.entries.get_mut(child).and_then(Option::as_mut) {
+                    let before = live.providers.len();
+                    live.providers.retain(|&provider| provider != index);
+                    self.edge_count -= before - live.providers.len();
+                }
+            }
             observe(entry.fact);
         }
-        self.commit_edges();
     }
 }
 

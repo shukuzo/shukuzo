@@ -299,7 +299,7 @@ impl RemoteFixture {
                 .unwrap();
                 bg_tasks.push(handle.spawn(async move {
                     let _tasks_guard = service_tasks;
-                    worker.run().await;
+                    worker.run().await.unwrap();
                 }));
                 Arc::new(tx_pool)
             }

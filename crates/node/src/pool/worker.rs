@@ -1,4 +1,4 @@
-use core::{error, future, iter, mem};
+use core::{error, fmt, future, iter, mem};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -37,17 +37,171 @@ use crate::pool::forks::{
 };
 use crate::pool::validation::{At, Completed, Queue, Valid, Validation};
 use crate::pool::{
-    self, Command, Incoming, Limits, PoolError, Report, Shared, Snapshot, Transaction, WatchMode,
+    self, Command, Incoming, Limits, PoolError, ReadyWaitError, Report, Shared, Snapshot,
+    Transaction, WatchMode,
 };
 use crate::service::Client;
 
 /// The SDK's count of blocks after which an included transaction that is not finalized leaves
 /// the pool.
-const FINALITY_TIMEOUT: u32 = 128;
+pub(crate) const FINALITY_TIMEOUT: u32 = 128;
 /// How many requests may wait for the ready transactions of a block that is not best yet.
 const WAITING: usize = 16;
 /// How many finalized blocks can wait for a mempool validation to finish.
 const FINALITY_BACKLOG: usize = 16;
+
+/// Why the pool worker stopped instead of serving further commands or maintenance.
+#[derive(Debug)]
+pub(crate) enum WorkerError {
+    Advance(Box<sc_transaction_pool_api::error::Error>),
+    Banish(Box<sc_transaction_pool_api::error::Error>),
+    FinalizeMempool(Box<sc_transaction_pool_api::error::Error>),
+    MissingBlockBody { hash: H256 },
+    PinBlock { hash: H256, source: Box<PoolError> },
+    Prepare(Box<PoolError>),
+    ReadBody { hash: H256, source: Box<sp_blockchain::Error> },
+    ReadLeaves(Box<sp_blockchain::Error>),
+    ReadNumber { hash: H256, source: Box<sp_blockchain::Error> },
+    ReadRoute(Box<sp_blockchain::Error>),
+    ReadyAt(Box<sc_transaction_pool_api::error::Error>),
+    RemoveFinalized(Box<sc_transaction_pool_api::error::Error>),
+    RemoveStalled(Box<sc_transaction_pool_api::error::Error>),
+    Unqueue(Box<sc_transaction_pool_api::error::Error>),
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Advance(source) => write!(f, "pool maintenance failed to advance fork: {source}"),
+            Self::Banish(source) => {
+                write!(f, "pool failed to banish invalid transactions: {source}")
+            }
+            Self::FinalizeMempool(source) => {
+                write!(f, "pool maintenance failed to finalize mempool: {source}")
+            }
+            Self::MissingBlockBody { hash } => {
+                write!(f, "pool maintenance found missing body for known block {hash}")
+            }
+            Self::PinBlock { hash, source } => {
+                write!(f, "pool maintenance failed to pin block {hash}: {source}")
+            }
+            Self::Prepare(source) => write!(f, "pool maintenance failed to prepare: {source}"),
+            Self::ReadBody { hash, source } => {
+                write!(f, "pool maintenance failed to read body of {hash}: {source}")
+            }
+            Self::ReadLeaves(source) => {
+                write!(f, "pool maintenance failed to read leaves: {source}")
+            }
+            Self::ReadNumber { hash, source } => {
+                write!(f, "pool maintenance failed to read number of {hash}: {source}")
+            }
+            Self::ReadRoute(source) => write!(f, "pool maintenance failed to read route: {source}"),
+            Self::ReadyAt(source) => write!(f, "pool failed to read ready view: {source}"),
+            Self::RemoveFinalized(source) => {
+                write!(f, "pool maintenance failed to remove finalized transactions: {source}")
+            }
+            Self::RemoveStalled(source) => {
+                write!(f, "pool maintenance failed to remove stalled transactions: {source}")
+            }
+            Self::Unqueue(source) => {
+                write!(f, "pool failed to unqueue reported transactions: {source}")
+            }
+        }
+    }
+}
+
+impl error::Error for WorkerError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Prepare(source) | Self::PinBlock { hash: _, source } => Some(source),
+            Self::ReadRoute(source)
+            | Self::ReadBody { hash: _, source }
+            | Self::ReadLeaves(source)
+            | Self::ReadNumber { hash: _, source } => Some(source),
+            Self::Advance(source)
+            | Self::Banish(source)
+            | Self::FinalizeMempool(source)
+            | Self::ReadyAt(source)
+            | Self::RemoveFinalized(source)
+            | Self::RemoveStalled(source)
+            | Self::Unqueue(source) => Some(source),
+            Self::MissingBlockBody { hash: _ } => None,
+        }
+    }
+}
+
+fn is_unknown_block(error: &sp_blockchain::Error) -> bool {
+    matches!(error, sp_blockchain::Error::UnknownBlock(_))
+}
+
+fn is_memory_refusal(error: &sc_transaction_pool_api::error::Error) -> bool {
+    matches!(error, sc_transaction_pool_api::error::Error::ImmediatelyDropped)
+}
+
+fn is_pool_memory_refusal(error: &PoolError) -> bool {
+    match error {
+        PoolError::OutOfMemory => true,
+        PoolError::GatherRoute(source) | PoolError::PublishReady(source) => {
+            is_memory_refusal(source)
+        }
+        PoolError::Store(source) => matches!(
+            source,
+            shukuzo_store::StoreError::InsufficientMemory | shukuzo_store::StoreError::OutOfMemory
+        ),
+        PoolError::InitializeBlock(_)
+        | PoolError::LimitOverflow
+        | PoolError::MalformedValidity(_)
+        | PoolError::MissingApi
+        | PoolError::PinBlock(_)
+        | PoolError::ReadBlockNumber(_)
+        | PoolError::ReadTreeRoute(_)
+        | PoolError::ReadVersion(_)
+        | PoolError::RegisterMetrics(_)
+        | PoolError::StartValidationThreads(_)
+        | PoolError::UnknownBlock { hash: _ }
+        | PoolError::ValidateTransaction(_)
+        | PoolError::ValidationClosed => false,
+    }
+}
+
+fn is_obsolete_block(error: &PoolError) -> bool {
+    match error {
+        PoolError::UnknownBlock { hash: _ } => true,
+        PoolError::PinBlock(source) => is_unknown_block(source),
+        PoolError::GatherRoute(_)
+        | PoolError::InitializeBlock(_)
+        | PoolError::LimitOverflow
+        | PoolError::MalformedValidity(_)
+        | PoolError::MissingApi
+        | PoolError::OutOfMemory
+        | PoolError::PublishReady(_)
+        | PoolError::ReadBlockNumber(_)
+        | PoolError::ReadTreeRoute(_)
+        | PoolError::ReadVersion(_)
+        | PoolError::RegisterMetrics(_)
+        | PoolError::StartValidationThreads(_)
+        | PoolError::Store(_)
+        | PoolError::ValidateTransaction(_)
+        | PoolError::ValidationClosed => false,
+    }
+}
+
+fn read_block_body(
+    client: &Client,
+    hash: &H256,
+) -> Result<Option<Vec<sp_runtime::OpaqueExtrinsic>>, WorkerError> {
+    match client.block_body(*hash) {
+        Ok(Some(body)) => Ok(Some(body)),
+        Ok(None) => match client.number(*hash) {
+            Ok(Some(_)) => Err(WorkerError::MissingBlockBody { hash: *hash }),
+            Ok(None) => Ok(None),
+            Err(error) if is_unknown_block(&error) => Ok(None),
+            Err(error) => Err(WorkerError::ReadNumber { hash: *hash, source: Box::new(error) }),
+        },
+        Err(error) if is_unknown_block(&error) => Ok(None),
+        Err(error) => Err(WorkerError::ReadBody { hash: *hash, source: Box::new(error) }),
+    }
+}
 
 /// The SDK pool's metrics whose events this pool has, under the SDK's names.
 pub(crate) struct Metrics {
@@ -163,7 +317,7 @@ struct RouteInputs {
 }
 
 impl RouteInputs {
-    fn reserve(&mut self, count: usize) -> Result<(), PoolError> {
+    fn reserve(&mut self, count: usize) -> Result<(), MemoryError> {
         let bytes = count * (size_of::<PruningInput>() + size_of::<Arc<Valid>>());
         self.charge.grow(bytes)?;
         self.transactions.reserve_exact(count);
@@ -209,8 +363,13 @@ impl Chain {
     /// state while the node receives it.
     fn start(&self) -> Result<Forks, PoolError> {
         let best = self.client.info().best_hash;
+        let leaves = self
+            .store
+            .blockchain()
+            .leaves()
+            .map_err(|source| PoolError::ReadTreeRoute(Box::new(source)))?;
         let mut others = Vec::new();
-        for leaf in self.leaves() {
+        for leaf in leaves {
             // reason: a leaf without state has nothing to validate in.
             if leaf != best
                 && let Ok(at) = self.at(&leaf)
@@ -227,83 +386,83 @@ impl Chain {
             Arc::clone(&self.spawn),
             Arc::clone(&self.validators),
             self.limits.ready.total_bytes,
-            hasher,
         )?;
         Forks::try_new(self.at(best)?, others, &self.limits, queue, self.role, hasher)
     }
 
-    fn leaves(&self) -> Vec<H256> {
-        // reason: without the leaves the pool keeps its best fork only.
-        let Ok(leaves) = self.store.blockchain().leaves() else { return Vec::new() };
-        leaves
+    fn leaves(&self) -> Result<Vec<H256>, WorkerError> {
+        self.store.blockchain().leaves().map_err(|source| WorkerError::ReadLeaves(Box::new(source)))
     }
 
     /// Gathers enacted extrinsics for their tags, retracted extrinsics to restore, and
     /// canonical transactions the origin view lacks. The new view waits for these inputs;
-    /// `None` where the route leaves nothing to prune.
+    /// `None` where the route leaves nothing to prune, the target block is obsolete, or the
+    /// route exceeds the maintenance memory budget.
     fn pruning_inputs(
         &self,
         new_best: &H256,
         forks: &Forks,
         bytes: &Arc<Budget>,
         included: &[Included],
-    ) -> Result<Option<RouteInputs>, PoolError> {
+    ) -> Result<Option<RouteInputs>, WorkerError> {
         if forks.captured(new_best) {
             return Ok(None);
         }
-        let route = sp_blockchain::tree_route(&*self.client, forks.best().hash, *new_best)
-            .map_err(|source| PoolError::ReadTreeRoute(Box::new(source)))?;
+        let route = match sp_blockchain::tree_route(&*self.client, forks.best().hash, *new_best) {
+            Ok(route) => route,
+            Err(error) if is_unknown_block(&error) => return Ok(None),
+            Err(error) => return Err(WorkerError::ReadRoute(Box::new(error))),
+        };
         let origin = forks.parent(&route);
         let has_retractions = !route.retracted().is_empty();
-        let has_transactions = forks.needs_pruning(&origin);
-        if !has_retractions && !has_transactions && forks.is_empty() {
+        if !has_retractions && !forks.needs_pruning(&origin) && forks.is_empty() {
             return Ok(None);
         }
-        let mut charge = forks.budget().charge(0)?;
-        let mut inputs =
-            RouteInputs { transactions: Vec::new(), charge: forks.budget().charge(0)? };
-        let mut enacted = Vec::new();
-        let parents = iter::once(route.common_block()).chain(route.enacted());
-        // reason: the extra parent is the new tip, which has no enacted child.
-        for (parent, block) in parents.zip(route.enacted()) {
-            let Ok(Some(mut body)) = self.client.block_body(block.hash) else { continue };
-            if has_retractions || !forks.is_empty() {
-                charge.grow(body.len() * size_of::<H256>())?;
-                enacted.reserve_exact(body.len());
-                enacted.extend(body.iter().map(BlakeTwo256::hash_of));
+        let Ok(charge) = forks.workspace().charge(0) else {
+            tracing::warn!(target: "txpool", ?new_best, "Pruning deferred on memory budget");
+            return Ok(None);
+        };
+        let mut inputs = RouteInputs { transactions: Vec::new(), charge };
+        let Some(enacted) = self.enacted_inputs(&route, &origin, forks, bytes, &mut inputs)? else {
+            tracing::warn!(target: "txpool", ?new_best, "Pruning deferred on memory budget");
+            return Ok(None);
+        };
+        let missing = forks.missing_at(&origin, |hash| {
+            enacted.binary_search(hash).is_ok()
+                || included.iter().any(|record| record.transaction == *hash)
+        });
+        let missing = match missing {
+            Ok(missing) => missing,
+            Err(error) if is_memory_refusal(&error) => {
+                tracing::warn!(target: "txpool", ?new_best, %error, "Pruning deferred on memory budget");
+                return Ok(None);
             }
-            body.retain(|extrinsic| {
-                has_transactions && !forks.placed_at(&origin, &BlakeTwo256::hash_of(extrinsic))
-            });
-            if body.is_empty() {
-                continue;
+            Err(error) => {
+                return Err(WorkerError::Prepare(Box::new(PoolError::GatherRoute(Box::new(
+                    error,
+                )))));
             }
-            let Ok(at) = self.at(&parent.hash) else { continue };
-            inputs.reserve(body.len())?;
-            for extrinsic in body {
-                let transaction = Transaction::try_new(extrinsic, bytes, forks.budget())
-                    .map_err(|source| PoolError::GatherRoute(Box::new(source)))?;
-                inputs.transactions.push(PruningInput {
-                    at: Arc::clone(&at),
-                    transaction,
-                    source: TransactionSource::InBlock,
-                    restore: false,
-                });
-            }
-        }
-        enacted.sort_unstable();
-        let missing = forks
-            .missing_at(&origin, |hash| {
-                enacted.binary_search(hash).is_ok()
-                    || included.iter().any(|record| record.transaction == *hash)
-            })
-            .map_err(|source| PoolError::GatherRoute(Box::new(source)))?;
+        };
         if !has_retractions && missing.transactions.is_empty() {
             return Ok(if inputs.transactions.is_empty() { None } else { Some(inputs) });
         }
-        let at = self.at(new_best)?;
-        self.retraction_inputs(&route, &at, forks, bytes, &enacted, &mut inputs)?;
-        inputs.reserve(missing.transactions.len())?;
+        let at = match self.at(new_best) {
+            Ok(at) => at,
+            Err(error) if is_obsolete_block(&error) => return Ok(None),
+            Err(error) if is_pool_memory_refusal(&error) => {
+                tracing::warn!(target: "txpool", ?new_best, %error, "Pruning deferred on memory budget");
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(WorkerError::PinBlock { hash: *new_best, source: Box::new(error) });
+            }
+        };
+        if !self.retraction_inputs(&route, &at, forks, bytes, &enacted, &mut inputs)?
+            || inputs.reserve(missing.transactions.len()).is_err()
+        {
+            tracing::warn!(target: "txpool", ?new_best, "Pruning deferred on memory budget");
+            return Ok(None);
+        }
         for StaleTransaction { transaction, source } in missing.transactions {
             inputs.transactions.push(PruningInput {
                 at: Arc::clone(&at),
@@ -315,6 +474,71 @@ impl Chain {
         Ok(if inputs.transactions.is_empty() { None } else { Some(inputs) })
     }
 
+    fn enacted_inputs(
+        &self,
+        route: &TreeRoute<Block>,
+        origin: &H256,
+        forks: &Forks,
+        bytes: &Arc<Budget>,
+        inputs: &mut RouteInputs,
+    ) -> Result<Option<Vec<H256>>, WorkerError> {
+        let has_retractions = !route.retracted().is_empty();
+        let has_transactions = forks.needs_pruning(origin);
+        let Ok(mut charge) = forks.workspace().charge(0) else { return Ok(None) };
+        let mut enacted = Vec::new();
+        let parents = iter::once(route.common_block()).chain(route.enacted());
+        // reason: the extra parent is the new tip, which has no enacted child.
+        for (parent, block) in parents.zip(route.enacted()) {
+            let Some(mut body) = read_block_body(&self.client, &block.hash)? else { continue };
+            if has_retractions || !forks.is_empty() {
+                if charge.grow(body.len() * size_of::<H256>()).is_err() {
+                    return Ok(None);
+                }
+                enacted.reserve_exact(body.len());
+                enacted.extend(body.iter().map(BlakeTwo256::hash_of));
+            }
+            body.retain(|extrinsic| {
+                has_transactions && !forks.placed_at(origin, &BlakeTwo256::hash_of(extrinsic))
+            });
+            if body.is_empty() {
+                continue;
+            }
+            let at = match self.at(&parent.hash) {
+                Ok(at) => at,
+                Err(error) if is_obsolete_block(&error) => continue,
+                Err(error) if is_pool_memory_refusal(&error) => return Ok(None),
+                Err(error) => {
+                    return Err(WorkerError::PinBlock {
+                        hash: parent.hash,
+                        source: Box::new(error),
+                    });
+                }
+            };
+            if inputs.reserve(body.len()).is_err() {
+                return Ok(None);
+            }
+            for extrinsic in body {
+                let transaction = match Transaction::try_new(extrinsic, bytes, forks.budget()) {
+                    Ok(transaction) => transaction,
+                    Err(error) if is_memory_refusal(&error) => return Ok(None),
+                    Err(error) => {
+                        return Err(WorkerError::Prepare(Box::new(PoolError::GatherRoute(
+                            Box::new(error),
+                        ))));
+                    }
+                };
+                inputs.transactions.push(PruningInput {
+                    at: Arc::clone(&at),
+                    transaction,
+                    source: TransactionSource::InBlock,
+                    restore: false,
+                });
+            }
+        }
+        enacted.sort_unstable();
+        Ok(Some(enacted))
+    }
+
     fn retraction_inputs(
         &self,
         route: &TreeRoute<Block>,
@@ -323,10 +547,12 @@ impl Chain {
         bytes: &Arc<Budget>,
         enacted: &[H256],
         inputs: &mut RouteInputs,
-    ) -> Result<(), PoolError> {
+    ) -> Result<bool, WorkerError> {
         for block in route.retracted() {
-            let Ok(Some(body)) = self.client.block_body(block.hash) else { continue };
-            inputs.reserve(body.len())?;
+            let Some(body) = read_block_body(&self.client, &block.hash)? else { continue };
+            if inputs.reserve(body.len()).is_err() {
+                return Ok(false);
+            }
             for extrinsic in body {
                 let hash = BlakeTwo256::hash_of(&extrinsic);
                 if enacted.binary_search(&hash).is_ok() {
@@ -334,11 +560,15 @@ impl Chain {
                 }
                 let (transaction, source) = match forks.transaction(&hash) {
                     Some(known) => known,
-                    None => (
-                        Transaction::try_new(extrinsic, bytes, forks.budget())
-                            .map_err(|source| PoolError::GatherRoute(Box::new(source)))?,
-                        TransactionSource::External,
-                    ),
+                    None => match Transaction::try_new(extrinsic, bytes, forks.budget()) {
+                        Ok(transaction) => (transaction, TransactionSource::External),
+                        Err(error) if is_memory_refusal(&error) => return Ok(false),
+                        Err(error) => {
+                            return Err(WorkerError::Prepare(Box::new(PoolError::GatherRoute(
+                                Box::new(error),
+                            ))));
+                        }
+                    },
                 };
                 inputs.transactions.push(PruningInput {
                     at: Arc::clone(at),
@@ -348,7 +578,7 @@ impl Chain {
                 });
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -427,6 +657,11 @@ impl WatchedTx {
         self.start_index.saturating_add(u64::try_from(self.statuses.len()).unwrap_or(u64::MAX))
     }
 
+    fn push(&mut self, status: TxStatus) {
+        self.terminal = status.is_terminal();
+        self.statuses.push_back(status);
+    }
+
     fn trim_before(&mut self, next_index: u64) {
         let drop_count = usize::try_from(next_index.saturating_sub(self.start_index))
             .unwrap_or(usize::MAX)
@@ -440,14 +675,9 @@ impl WatchedTx {
     }
 }
 
-struct ReadyEntry {
-    seq: u64,
-    promotion: ReadyPromotion,
-}
-
 const _: () = assert!(
-    size_of::<ReadyEntry>() <= 128,
-    "ReadyEntry stays compact inside bounded ready promotion queues"
+    size_of::<ReadyPromotion>() <= 128,
+    "ReadyPromotion stays compact inside bounded ready promotion queues"
 );
 
 struct StatusRecords {
@@ -459,7 +689,7 @@ struct StatusRecords {
     counts: PoolStatus,
     ready_limit_count: usize,
     ready_limit_bytes: usize,
-    ready_entries: VecDeque<ReadyEntry>,
+    ready_entries: VecDeque<ReadyPromotion>,
     ready_log_bytes: usize,
     records: HashMap<H256, WatchedTx, SeedableRandomState>,
     shared_page: Option<Arc<SharedPageWriter>>,
@@ -467,10 +697,8 @@ struct StatusRecords {
 
 impl StatusRecords {
     fn earliest_ready_seq(&self) -> u64 {
-        match self.ready_entries.front() {
-            Some(entry) => entry.seq,
-            None => self.pool_seq.saturating_add(1),
-        }
+        let retained = u64::try_from(self.ready_entries.len()).unwrap_or(u64::MAX);
+        self.pool_seq.saturating_add(1).saturating_sub(retained)
     }
 
     fn begin_watch(&mut self, hash: &H256, generation: u64) -> u64 {
@@ -511,30 +739,26 @@ impl StatusRecords {
                 && self.ready_log_bytes.saturating_add(added) > self.ready_limit_bytes)
         {
             if let Some(evicted) = self.ready_entries.pop_front() {
-                self.ready_log_bytes =
-                    self.ready_log_bytes.saturating_sub(evicted.promotion.extrinsic.len());
+                self.ready_log_bytes = self.ready_log_bytes.saturating_sub(evicted.extrinsic.len());
             }
         }
         self.ready_log_bytes = self.ready_log_bytes.saturating_add(added);
-        self.ready_entries.push_back(ReadyEntry { seq: self.pool_seq, promotion });
+        self.ready_entries.push_back(promotion);
     }
 
-    fn append_status(&mut self, hash: &H256, status: TxStatus) -> bool {
-        let Some(watched) = self.records.get_mut(hash) else { return false };
+    fn append_status(&mut self, hash: &H256, status: TxStatus) {
+        let Some(watched) = self.records.get_mut(hash) else { return };
         if watched.terminal {
-            return false;
+            return;
         }
-        let terminal = status.is_terminal();
-        watched.statuses.push_back(status);
-        watched.terminal = terminal;
+        watched.push(status);
         self.status_seq = self.status_seq.saturating_add(1);
-        true
     }
 
-    fn progress(&mut self, hash: &H256, status: &Status) -> bool {
-        let Some(watched) = self.records.get_mut(hash) else { return false };
+    fn progress(&mut self, hash: &H256, status: &Status) {
+        let Some(watched) = self.records.get_mut(hash) else { return };
         if watched.terminal {
-            return false;
+            return;
         }
         let next = match status {
             TransactionStatus::Ready if watched.seen != Seen::Ready => Seen::Ready,
@@ -548,14 +772,15 @@ impl StatusRecords {
             | TransactionStatus::Finalized(_)
             | TransactionStatus::Usurped(_)
             | TransactionStatus::Dropped
-            | TransactionStatus::Invalid => return false,
+            | TransactionStatus::Invalid => return,
         };
         watched.seen = next;
-        self.append_status(hash, TxStatus::from(status.clone()))
+        watched.push(TxStatus::from(status.clone()));
+        self.status_seq = self.status_seq.saturating_add(1);
     }
 
-    fn end(&mut self, hash: &H256, status: Status) -> bool {
-        self.append_status(hash, TxStatus::from(status))
+    fn end(&mut self, hash: &H256, status: Status) {
+        self.append_status(hash, TxStatus::from(status));
     }
 
     fn publish_shared_page(&self) {
@@ -666,7 +891,7 @@ impl StatusLog {
         let mut state = self.state.lock();
         let before = state.status_seq;
         for (hash, recipients) in ordered {
-            let _ = state.append_status(&hash, TxStatus::Broadcast(recipients));
+            state.append_status(&hash, TxStatus::Broadcast(recipients));
         }
         if state.status_seq != before {
             state.publish_shared_page();
@@ -761,8 +986,8 @@ impl StatusLog {
         let mut page_bytes: usize = 0;
         let mut last_seq = latest_seq;
         let mut has_more = false;
-        for entry in state.ready_entries.iter().skip(start_idx) {
-            let entry_bytes = size_of::<ReadyPromotion>() + entry.promotion.extrinsic.len();
+        for (offset, promotion) in state.ready_entries.iter().skip(start_idx).enumerate() {
+            let entry_bytes = size_of::<ReadyPromotion>() + promotion.extrinsic.len();
             if !entries.is_empty()
                 && page_bytes.saturating_add(entry_bytes) > crate::boundary::FRAME_BYTES
             {
@@ -770,9 +995,9 @@ impl StatusLog {
                 break;
             }
             charge.grow(entry_bytes)?;
-            entries.push(entry.promotion.clone());
+            entries.push(promotion.clone());
             page_bytes = page_bytes.saturating_add(entry_bytes);
-            last_seq = entry.seq;
+            last_seq = start_seq.saturating_add(u64::try_from(offset).unwrap_or(u64::MAX));
         }
         let seq = if has_more { last_seq } else { latest_seq };
         Ok(PoolReadyReply { seq, earliest_seq, entries, has_more })
@@ -828,8 +1053,7 @@ fn poll_watched_tx(
     if requested < watched.start_index {
         return Ok(PollRecord::Missing);
     }
-    let offset = usize::try_from(requested - watched.start_index).unwrap_or(usize::MAX);
-    if offset >= watched.statuses.len() {
+    if requested > watched.start_index || watched.statuses.is_empty() {
         return Ok(if watched.terminal {
             PollRecord::MissingTerminal
         } else {
@@ -839,7 +1063,7 @@ fn poll_watched_tx(
     let mut batch = Vec::new();
     let mut record_bytes = size_of::<TxStatusRecord>();
     let mut truncated = false;
-    for status in watched.statuses.iter().skip(offset) {
+    for status in &watched.statuses {
         let status_bytes = tx_status_bytes(status);
         if (matches!(fill, PageFill::NonEmpty) || !batch.is_empty())
             && page_bytes.saturating_add(record_bytes).saturating_add(status_bytes)
@@ -908,14 +1132,14 @@ impl Watchers {
         let mut announced = Vec::new();
         for (fork, updates) in changes {
             for (changed, status) in &updates.statuses {
-                let _ = state.progress(changed, status);
+                state.progress(changed, status);
                 if *fork == *best && matches!(status, TransactionStatus::Ready) {
                     announced.push(*changed);
                 }
             }
         }
         for (left, status) in removed {
-            let _ = state.end(&left, status);
+            state.end(&left, status);
             self.included.retain(|record| record.transaction != left);
         }
         if state.status_seq != before {
@@ -927,8 +1151,9 @@ impl Watchers {
     /// Ends the lifecycle of a transaction that left the pool and forgets where it was included.
     fn end(&mut self, hash: &H256, status: Status) {
         let mut state = self.log.state.lock();
-        let changed = state.end(hash, status);
-        if changed {
+        let before = state.status_seq;
+        state.end(hash, status);
+        if state.status_seq != before {
             state.publish_shared_page();
         }
         drop(state);
@@ -941,10 +1166,10 @@ impl Watchers {
         let mut state = self.log.state.lock();
         let before = state.status_seq;
         for (hash, status) in &statuses {
-            let _ = state.progress(hash, status);
+            state.progress(hash, status);
         }
         for (hash, status) in removed {
-            let _ = state.end(&hash, status);
+            state.end(&hash, status);
             self.included.retain(|record| record.transaction != hash);
         }
         if state.status_seq != before {
@@ -960,7 +1185,7 @@ impl Watchers {
         let before = state.status_seq;
         for record in &self.included {
             if let Some(answer) = status(record) {
-                let _ = state.end(&record.transaction, answer);
+                state.end(&record.transaction, answer);
                 left.push(record.transaction);
             }
         }
@@ -973,8 +1198,13 @@ impl Watchers {
     }
 
     /// Records the pool's transactions that `block` holds and logs each one included.
-    fn include(&mut self, client: &Client, forks: &Forks, block: &HashAndNumber<Block>) {
-        let Ok(Some(body)) = client.block_body(block.hash) else { return };
+    fn include(
+        &mut self,
+        client: &Client,
+        forks: &Forks,
+        block: &HashAndNumber<Block>,
+    ) -> Result<(), WorkerError> {
+        let Some(body) = read_block_body(client, &block.hash)? else { return Ok(()) };
         let mut state = self.log.state.lock();
         let before = state.status_seq;
         for (index, extrinsic) in body.iter().enumerate() {
@@ -997,7 +1227,7 @@ impl Watchers {
                 // reason: the SDK's listener reports no queue after an inclusion.
                 watched.seen = Seen::Ready;
             }
-            let _ = state.append_status(
+            state.append_status(
                 &transaction,
                 TxStatus::from(TransactionStatus::InBlock((block.hash, index))),
             );
@@ -1005,6 +1235,7 @@ impl Watchers {
         if state.status_seq != before {
             state.publish_shared_page();
         }
+        Ok(())
     }
 
     /// Follows the route from the pool's best block to `hash`: the inclusions of retracted
@@ -1016,24 +1247,24 @@ impl Watchers {
         forks: &Forks,
         hash: &H256,
         validated: &'route [Arc<Valid>],
-    ) -> Enactment<'route> {
-        let Ok(route) = sp_blockchain::tree_route(client, forks.best().hash, *hash) else {
-            // reason: without a route no transaction is known to stay included.
-            self.included.clear();
-            return Enactment { parent: forks.best().hash, reorg: true, restored: validated };
+    ) -> Result<Option<Enactment<'route>>, WorkerError> {
+        let route = match sp_blockchain::tree_route(client, forks.best().hash, *hash) {
+            Ok(route) => route,
+            Err(error) if is_unknown_block(&error) => return Ok(None),
+            Err(error) => return Err(WorkerError::ReadRoute(Box::new(error))),
         };
         let retracted = route.retracted();
         self.included.retain(|record| !retracted.iter().any(|block| block.hash == record.block));
         if !forks.is_empty() {
             for block in route.enacted() {
-                self.include(client, forks, block);
+                self.include(client, forks, block)?;
             }
         }
-        Enactment {
+        Ok(Some(Enactment {
             parent: forks.parent(&route),
             reorg: !retracted.is_empty(),
             restored: validated,
-        }
+        }))
     }
 }
 
@@ -1052,15 +1283,38 @@ impl Background {
     const EMPTY: Self = Self { stale: None, running: None, answers: Vec::new(), timer: None };
 
     /// Names the transactions to validate at the best block the pool has just reached.
-    fn start(&mut self, forks: &Forks, included: &[Included], metrics: Option<&Metrics>) {
+    fn start(
+        &mut self,
+        forks: &Forks,
+        included: &[Included],
+        metrics: Option<&Metrics>,
+    ) -> Result<(), WorkerError> {
+        self.stale = None;
         let included: Vec<H256> = included.iter().map(|record| record.transaction).collect();
-        // reason: without the list the transactions wait for the next best block.
-        self.stale = forks.stale(&included).ok();
-        if let Some(stale) = &self.stale {
-            self.answers = Vec::with_capacity(stale.transactions.len());
-        }
+        let gathered = forks.stale(&included);
+        let stale = match gathered {
+            Ok(stale) => stale,
+            Err(error) if is_memory_refusal(&error) => {
+                tracing::warn!(
+                    target: "txpool",
+                    %error,
+                    "Background revalidation deferred on memory budget"
+                );
+                self.answers.clear();
+                self.timer = None;
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(WorkerError::Prepare(Box::new(PoolError::GatherRoute(Box::new(
+                    error,
+                )))));
+            }
+        };
+        self.answers = Vec::with_capacity(stale.transactions.len());
+        self.stale = Some(stale);
         self.timer = metrics.map(|registered| registered.revalidation.start_timer());
         self.observe_finished();
+        Ok(())
     }
 
     fn has_work(&self) -> bool {
@@ -1074,6 +1328,8 @@ impl Background {
     }
 }
 
+type ReadyReply = oneshot::Sender<Result<Arc<forks::Ready>, ReadyWaitError>>;
+
 /// The task that owns the pool's transactions and serves its handle's commands in order.
 pub(crate) struct Worker {
     chain: Chain,
@@ -1082,7 +1338,7 @@ pub(crate) struct Worker {
     bytes: Arc<Budget>,
     forks: Option<Forks>,
     watchers: Watchers,
-    waiting: Vec<(H256, oneshot::Sender<Arc<forks::Ready>>)>,
+    waiting: Vec<(H256, ReadyReply)>,
     shared: Arc<Shared>,
     metrics: Option<Metrics>,
     background: Background,
@@ -1129,7 +1385,7 @@ impl Worker {
     /// validating the best block's remaining transactions between them. Chain maintenance and
     /// finalized-mempool checks take priority over queued commands; a command behind a
     /// submission waits through that submission's permit wait and validation.
-    pub(crate) async fn run(mut self) {
+    pub(crate) async fn run(mut self) -> Result<(), WorkerError> {
         // Bound: serve one event or background step until a closed channel drains.
         loop {
             let running =
@@ -1161,17 +1417,17 @@ impl Worker {
                 pruned = pruning_result => {
                     let Pruning { event, validation: _, timer } =
                         self.pruning.take().expect("the block whose tags are ready");
-                    self.maintain(event, &pruned.provided, &pruned.restored, timer);
+                    self.maintain(event, &pruned.provided, &pruned.restored, timer)?;
                 }
-                checked = mempool => self.finish_mempool_revalidation(&checked),
-                () = future::ready(()), if can_recheck => self.start_mempool_revalidation(),
+                checked = mempool => self.finish_mempool_revalidation(&checked)?,
+                () = future::ready(()), if can_recheck => self.start_mempool_revalidation()?,
                 event = self.maintenance.recv(), if can_maintain => {
-                    let Some(event) = event else { return };
-                    self.begin_maintenance(event);
+                    let Some(event) = event else { return Ok(()) };
+                    self.begin_maintenance(event)?;
                 }
                 command = self.commands.recv() => {
-                    let Some(command) = command else { return };
-                    self.handle(command).await;
+                    let Some(command) = command else { return Ok(()) };
+                    self.handle(command).await?;
                 }
                 completed = validated => {
                     self.revalidated(completed);
@@ -1182,33 +1438,89 @@ impl Worker {
         }
     }
 
-    fn start_mempool_revalidation(&mut self) {
-        let Some(block) = self.mempool.blocks.pop_front() else { return };
-        let Some(forks) = &self.forks else { return };
-        let Ok(candidates) = forks.finalized_candidates(block.number) else { return };
+    fn start_mempool_revalidation(&mut self) -> Result<(), WorkerError> {
+        let Some(block) = self.mempool.blocks.pop_front() else { return Ok(()) };
+        let Some(forks) = &self.forks else { return Ok(()) };
+        let gathered = forks.finalized_candidates(block.number);
+        let candidates = match gathered {
+            Ok(candidates) => candidates,
+            Err(error) if is_memory_refusal(&error) => {
+                tracing::warn!(
+                    target: "txpool",
+                    hash = %block.hash,
+                    %error,
+                    "Finalized mempool recheck deferred on memory budget"
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(WorkerError::Prepare(Box::new(PoolError::GatherRoute(Box::new(
+                    error,
+                )))));
+            }
+        };
         let count = candidates.transactions.len();
         if count == 0 {
-            return;
+            return Ok(());
         }
-        let Ok(at) = self.chain.at(&block.hash) else { return };
-        let Ok(charge) = forks.budget().charge(count * size_of::<(H256, bool)>()) else { return };
+        let at = match self.chain.at(&block.hash) {
+            Ok(at) => at,
+            Err(error) if is_obsolete_block(&error) => return Ok(()),
+            Err(error) if is_pool_memory_refusal(&error) => {
+                tracing::warn!(
+                    target: "txpool",
+                    hash = %block.hash,
+                    %error,
+                    "Finalized mempool recheck deferred on memory budget"
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(WorkerError::PinBlock { hash: block.hash, source: Box::new(error) });
+            }
+        };
+        let charged = forks.workspace().charge(count * size_of::<(H256, bool)>());
+        let charge = match charged {
+            Ok(charge) => charge,
+            Err(error) => {
+                tracing::warn!(
+                    target: "txpool",
+                    hash = %block.hash,
+                    %error,
+                    "Finalized mempool recheck deferred on memory budget"
+                );
+                return Ok(());
+            }
+        };
         let queue = forks.validator();
         self.mempool.checked = Some(check_finalized_mempool(queue, at, candidates, charge).boxed());
+        Ok(())
     }
 
-    fn finish_mempool_revalidation(&mut self, checked: &CheckedMempool) {
+    fn finish_mempool_revalidation(&mut self, checked: &CheckedMempool) -> Result<(), WorkerError> {
         self.mempool.checked = None;
-        let Some(forks) = &mut self.forks else { return };
-        let Ok(invalidated) = forks.finalize_mempool(checked.number, &checked.answers) else {
-            return;
+        let Some(forks) = &mut self.forks else { return Ok(()) };
+        let invalidated = match forks.finalize_mempool(checked.number, &checked.answers) {
+            Ok(invalidated) => invalidated,
+            Err(error) if is_memory_refusal(&error) => {
+                tracing::warn!(
+                    target: "txpool",
+                    number = checked.number,
+                    %error,
+                    "Finalized mempool update deferred on memory budget"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(WorkerError::FinalizeMempool(Box::new(error))),
         };
         if invalidated.is_empty() {
-            return;
+            return Ok(());
         }
         self.rest_with_former(&[]);
         for hash in invalidated {
             self.watchers.end(&hash, TransactionStatus::Invalid);
         }
+        Ok(())
     }
 
     /// Starts the next validation the best block allows and observes when the batch ends.
@@ -1275,7 +1587,7 @@ impl Worker {
         self.rest(&announced, None);
     }
 
-    async fn handle(&mut self, command: Command) {
+    async fn handle(&mut self, command: Command) -> Result<(), WorkerError> {
         match command {
             Command::Submit { at, source, transaction, watch, reply } => {
                 let answered =
@@ -1297,14 +1609,15 @@ impl Worker {
                 // reason: a dropped receiver means the caller no longer waits for the answer.
                 reply.send(result).unwrap_or(());
             }
-            Command::Ready { at, reply } => self.ready(&at, reply),
-            Command::Light { at, reply } => self.light(&at, reply),
+            Command::Ready { at, reply } => self.ready(&at, reply)?,
+            Command::Light { at, reply } => self.light(&at, reply)?,
             Command::Report { report, reply } => {
-                let removed = self.report(report);
+                let removed = self.report(report)?;
                 // reason: a dropped receiver means the caller no longer waits for the answer.
                 reply.send(removed).unwrap_or(());
             }
         }
+        Ok(())
     }
 
     async fn submit(
@@ -1354,35 +1667,38 @@ impl Worker {
         }
     }
 
-    fn begin_maintenance(&mut self, event: Maintenance) {
+    fn begin_maintenance(&mut self, event: Maintenance) -> Result<(), WorkerError> {
         let timer = self.metrics.as_ref().map(|metrics| metrics.maintain.start_timer());
         self.conclude();
         if self.forks.is_none()
             && let ChainEvent::NewBestBlock { hash: _, tree_route: Some(route) } = &event.event
             && let Some(former) = route.retracted().first()
         {
-            self.forks = self.chain.capture(&former.hash, &[]).ok();
+            let captured = self.chain.capture(&former.hash, &[]);
+            match captured {
+                Ok(forks) => self.forks = Some(forks),
+                Err(error) if is_obsolete_block(&error) => {}
+                Err(error) if is_pool_memory_refusal(&error) => {
+                    tracing::warn!(
+                        target: "txpool",
+                        hash = %former.hash,
+                        %error,
+                        "Fork capture deferred on memory budget"
+                    );
+                }
+                Err(error) => return Err(WorkerError::Prepare(Box::new(error))),
+            }
         }
         if let ChainEvent::NewBestBlock { hash, tree_route: _ } = &event.event
             && let Some(forks) = &self.forks
-            && let Some(inputs) = match self.chain.pruning_inputs(
-                hash,
-                forks,
-                &self.bytes,
-                &self.watchers.included,
-            ) {
-                Ok(inputs) => inputs,
-                Err(error) => {
-                    let deferred: &dyn error::Error = &error;
-                    tracing::warn!(target: "txpool", ?hash, error = deferred, "Pruning deferred");
-                    None
-                }
-            }
+            && let Some(inputs) =
+                self.chain.pruning_inputs(hash, forks, &self.bytes, &self.watchers.included)?
         {
             let validation = validate_route(forks.validator(), inputs).boxed();
             self.pruning = Some(Pruning { event, validation, timer });
+            Ok(())
         } else {
-            self.maintain(event, &[], &[], timer);
+            self.maintain(event, &[], &[], timer)
         }
     }
 
@@ -1392,17 +1708,18 @@ impl Worker {
         provided: &[Arc<Valid>],
         restored: &[Arc<Valid>],
         _timer: Option<HistogramTimer>,
-    ) {
+    ) -> Result<(), WorkerError> {
         let Maintenance { event, done } = maintenance;
         let announced = match event {
             ChainEvent::NewBestBlock { hash, tree_route: _ } => {
-                self.best(&hash, provided, restored)
+                self.best(&hash, provided, restored)?
             }
-            ChainEvent::Finalized { hash, tree_route: _ } => self.finalized(&hash),
+            ChainEvent::Finalized { hash, tree_route: _ } => self.finalized(&hash)?,
         };
         self.rest_with_former(&announced);
         // reason: a dropped receiver means the caller no longer waits for the answer.
         done.send(()).unwrap_or(());
+        Ok(())
     }
 
     /// Publishes the pool after a change and announces the transactions that became ready. A
@@ -1430,7 +1747,12 @@ impl Worker {
     /// there. The transactions the best chain includes leave the best fork with those their
     /// tags make stale, one included too long without finality leaves the pool, and the next
     /// set of validations runs between commands.
-    fn best(&mut self, hash: &H256, provided: &[Arc<Valid>], restored: &[Arc<Valid>]) -> Vec<H256> {
+    fn best(
+        &mut self,
+        hash: &H256,
+        provided: &[Arc<Valid>],
+        restored: &[Arc<Valid>],
+    ) -> Result<Vec<H256>, WorkerError> {
         let Self {
             chain,
             commands: _,
@@ -1446,41 +1768,48 @@ impl Worker {
             mempool: _,
         } = self
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if forks.best().hash == *hash {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let Ok(at) = chain.at(hash) else { return Vec::new() };
+        let at = match chain.at(hash) {
+            Ok(at) => at,
+            Err(error) if is_obsolete_block(&error) => return Ok(Vec::new()),
+            Err(error) if is_pool_memory_refusal(&error) => {
+                tracing::warn!(target: "txpool", ?hash, %error, "Fork advance deferred on memory budget");
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                return Err(WorkerError::PinBlock { hash: *hash, source: Box::new(error) });
+            }
+        };
         let floor = at.block().number.saturating_sub(FINALITY_TIMEOUT);
         forks.forget(floor.max(chain.client.info().finalized_number));
-        let enactment = watchers.reroute(&chain.client, forks, hash, restored);
-        let retained = chain.leaves();
+        let Some(enactment) = watchers.reroute(&chain.client, forks, hash, restored)? else {
+            return Ok(Vec::new());
+        };
+        let retained = chain.leaves()?;
         let included: Vec<H256> =
             watchers.included.iter().map(|record| record.transaction).collect();
         #[expect(clippy::disallowed_methods, reason = "the transaction pool owns ban time")]
         let now = Instant::now();
         forks.clear_timeouts(now);
-        let Ok(changed) = forks.advance(&at, &included, provided, &retained, &enactment) else {
-            return Vec::new();
+        let advanced = forks.advance(&at, &included, provided, &retained, &enactment);
+        let changed = match advanced {
+            Ok(changed) => changed,
+            Err(error) if is_memory_refusal(&error) => {
+                tracing::warn!(target: "txpool", ?hash, %error, "Fork advance deferred on memory budget");
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(WorkerError::Advance(Box::new(error))),
         };
         let announced = entered(&changed);
         watchers.settle(changed);
-        let number = forks.best().number;
-        let stalled = watchers.leave(|record| {
-            if number.saturating_sub(record.number) > FINALITY_TIMEOUT {
-                Some(TransactionStatus::FinalityTimeout(record.block))
-            } else {
-                None
-            }
-        });
-        if !stalled.is_empty() {
-            // reason: a removal the budget refuses is made by the next best block.
-            forks.remove(&stalled).unwrap_or(());
-        }
-        background.start(forks, &watchers.included, metrics.as_ref());
+        remove_stalled(forks, watchers, forks.best().number, hash)?;
+        background.start(forks, &watchers.included, metrics.as_ref())?;
         answer(waiting, &forks.ready());
-        announced
+        Ok(announced)
     }
 
     /// Whether the pool's best block is `hash` or descends from it.
@@ -1492,19 +1821,26 @@ impl Worker {
 
     /// Reports the transactions included up to the finalized block `hash` finalized and
     /// removes them, then retires the forks that are no longer leaves.
-    fn finalized(&mut self, hash: &H256) -> Vec<H256> {
+    fn finalized(&mut self, hash: &H256) -> Result<Vec<H256>, WorkerError> {
         let mut announced = Vec::new();
-        let Ok(Some(number)) = self.chain.client.number(*hash) else { return announced };
-        let Some(active) = &mut self.forks else { return announced };
+        let number = match self.chain.client.number(*hash) {
+            Ok(Some(number)) => number,
+            Ok(None) => return Ok(announced),
+            Err(error) if is_unknown_block(&error) => return Ok(announced),
+            Err(error) => {
+                return Err(WorkerError::ReadNumber { hash: *hash, source: Box::new(error) });
+            }
+        };
+        let Some(active) = &mut self.forks else { return Ok(announced) };
         if active.is_empty() {
             active.forget(number);
-            return announced;
+            return Ok(announced);
         }
         if !self.follows(hash) {
             // reason: finality can be reported before the best block it is on.
-            announced = self.best(hash, &[], &[]);
+            announced = self.best(hash, &[], &[])?;
             if !self.follows(hash) {
-                return announced;
+                return Ok(announced);
             }
         }
         let Self {
@@ -1522,55 +1858,72 @@ impl Worker {
             mempool,
         } = self
         else {
-            return announced;
+            return Ok(announced);
         };
         // reason: following a finality event ahead of import may have just archived the former view.
         forks.forget(number);
-        let finalized = watchers.leave(|record| {
-            if record.number <= number {
-                Some(TransactionStatus::Finalized((record.block, record.index)))
-            } else {
-                None
-            }
-        });
-        if let Some(metrics) = metrics {
-            for _ in &finalized {
-                metrics.finalized.inc();
-            }
-        }
-        if !finalized.is_empty() {
-            // reason: a removal the budget refuses leaves the transactions to the pool's limits.
-            forks.remove(&finalized).unwrap_or(());
-        }
-        forks.retire(&chain.leaves());
+        remove_finalized(forks, watchers, metrics.as_ref(), number, hash)?;
+        forks.retire(&chain.leaves()?);
         if !forks.is_empty() {
             mempool.blocks.push_back(HashAndNumber { number, hash: *hash });
         }
-        announced
+        Ok(announced)
     }
 
-    fn ready(&mut self, at: &H256, reply: oneshot::Sender<Arc<forks::Ready>>) {
-        let Ok(forks) = started(&mut self.forks, &self.chain) else { return };
-        match forks.ready_at(at) {
+    fn ready(&mut self, at: &H256, reply: ReadyReply) -> Result<(), WorkerError> {
+        let started_forks = started(&mut self.forks, &self.chain);
+        let forks = match started_forks {
+            Ok(forks) => forks,
+            Err(error) if is_obsolete_block(&error) => return Ok(()),
+            Err(error) if is_pool_memory_refusal(&error) => {
+                tracing::warn!(target: "txpool", ?at, %error, "Ready wait deferred on memory budget");
+                return Ok(());
+            }
+            Err(error) => return Err(WorkerError::Prepare(Box::new(error))),
+        };
+        let current = forks.ready_at(at);
+        match current {
             Ok(Some(ready)) => {
                 // reason: a dropped receiver means the caller no longer waits for the answer.
-                reply.send(ready).unwrap_or(());
+                reply.send(Ok(ready)).unwrap_or(());
             }
             Ok(None) => {
                 self.waiting.retain(|(_, waiter)| !waiter.is_closed());
-                if self.waiting.len() < WAITING {
+                if self.waiting.len() >= WAITING {
+                    // reason: a dropped receiver means the caller no longer waits for the refusal.
+                    reply
+                        .send(Err(ReadyWaitError::TooManyWaiters { limit: WAITING }))
+                        .unwrap_or(());
+                } else {
                     self.waiting.push((*at, reply));
                 }
             }
-            Err(_) => {}
+            Err(error) if is_memory_refusal(&error) => {
+                tracing::warn!(target: "txpool", ?at, %error, "Ready view deferred on memory budget");
+            }
+            Err(error) => return Err(WorkerError::ReadyAt(Box::new(error))),
         }
+        Ok(())
     }
 
     /// Answers with the ready transactions at `at` from what the pool holds now, as the SDK
     /// answers an author that cannot wait: those of the fork there, or else those the nearest
     /// fork before `at` leaves after the blocks between them, or else the best fork's.
-    fn light(&mut self, at: &H256, reply: oneshot::Sender<Arc<forks::Ready>>) {
-        let Ok(forks) = started(&mut self.forks, &self.chain) else { return };
+    fn light(
+        &mut self,
+        at: &H256,
+        reply: oneshot::Sender<Arc<forks::Ready>>,
+    ) -> Result<(), WorkerError> {
+        let started_forks = started(&mut self.forks, &self.chain);
+        let forks = match started_forks {
+            Ok(forks) => forks,
+            Err(error) if is_obsolete_block(&error) => return Ok(()),
+            Err(error) if is_pool_memory_refusal(&error) => {
+                tracing::warn!(target: "txpool", ?at, %error, "Ready view deferred on memory budget");
+                return Ok(());
+            }
+            Err(error) => return Err(WorkerError::Prepare(Box::new(error))),
+        };
         let ready = match forks.ready_at(at) {
             Ok(Some(ready)) => ready,
             Ok(None) | Err(_) => match ahead(&self.chain, forks, at) {
@@ -1581,21 +1934,30 @@ impl Worker {
         // reason: a dropped receiver means the caller no longer waits for the answer.
         reply.send(ready).unwrap_or(());
         self.rest(&[], None);
+        Ok(())
     }
 
-    fn report(&mut self, report: Report) -> Vec<Arc<Valid>> {
+    fn report(&mut self, report: Report) -> Result<Vec<Arc<Valid>>, WorkerError> {
         let Report { at, momentary, invalid } = report;
-        let Some(forks) = &mut self.forks else { return Vec::new() };
+        let Some(forks) = &mut self.forks else { return Ok(Vec::new()) };
         if let Some(block) = at
             && !momentary.is_empty()
         {
-            // reason: a removal the budget refuses leaves the transactions to the next block.
-            forks.unqueue(&block, &momentary).unwrap_or(());
+            match forks.unqueue(&block, &momentary) {
+                Ok(()) => {}
+                Err(error) if is_memory_refusal(&error) => {
+                    tracing::warn!(target: "txpool", ?block, %error, "Unqueue deferred on memory budget");
+                }
+                Err(error) => return Err(WorkerError::Unqueue(Box::new(error))),
+            }
         }
-        // reason: a removal the budget refuses leaves the transactions to their validation.
-        let Ok(removed) = forks.banish(&invalid) else {
-            self.rest_with_former(&[]);
-            return Vec::new();
+        let removed = match forks.banish(&invalid) {
+            Ok(removed) => removed,
+            Err(error) if is_memory_refusal(&error) => {
+                tracing::warn!(target: "txpool", %error, "Banish deferred on memory budget");
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(WorkerError::Banish(Box::new(error))),
         };
         for hash in &invalid {
             self.watchers.end(hash, TransactionStatus::Invalid);
@@ -1604,7 +1966,81 @@ impl Worker {
             metrics.invalid.inc_by(count);
         }
         self.rest_with_former(&[]);
-        removed
+        Ok(removed)
+    }
+}
+
+fn remove_stalled(
+    forks: &mut Forks,
+    watchers: &mut Watchers,
+    number: u32,
+    hash: &H256,
+) -> Result<(), WorkerError> {
+    let stalled: Vec<H256> = watchers
+        .included
+        .iter()
+        .filter(|record| number.saturating_sub(record.number) > FINALITY_TIMEOUT)
+        .map(|record| record.transaction)
+        .collect();
+    if stalled.is_empty() {
+        return Ok(());
+    }
+    match forks.remove(&stalled) {
+        Ok(()) => {
+            let _ = watchers.leave(|record| {
+                if number.saturating_sub(record.number) > FINALITY_TIMEOUT {
+                    Some(TransactionStatus::FinalityTimeout(record.block))
+                } else {
+                    None
+                }
+            });
+            Ok(())
+        }
+        Err(error) if is_memory_refusal(&error) => {
+            tracing::warn!(target: "txpool", ?hash, %error, "Stalled transaction removal deferred on memory budget");
+            Ok(())
+        }
+        Err(error) => Err(WorkerError::RemoveStalled(Box::new(error))),
+    }
+}
+
+fn remove_finalized(
+    forks: &mut Forks,
+    watchers: &mut Watchers,
+    metrics: Option<&Metrics>,
+    number: u32,
+    hash: &H256,
+) -> Result<(), WorkerError> {
+    let finalized: Vec<H256> = watchers
+        .included
+        .iter()
+        .filter(|record| record.number <= number)
+        .map(|record| record.transaction)
+        .collect();
+    if finalized.is_empty() {
+        return Ok(());
+    }
+    match forks.remove(&finalized) {
+        Ok(()) => {
+            let left = watchers.leave(|record| {
+                if record.number <= number {
+                    Some(TransactionStatus::Finalized((record.block, record.index)))
+                } else {
+                    None
+                }
+            });
+            if let Some(metrics) = metrics {
+                for _ in &left {
+                    metrics.finalized.inc();
+                }
+            }
+            Ok(())
+        }
+        Err(error) if is_memory_refusal(&error) => {
+            tracing::warn!(target: "txpool", ?hash, %error, "Finalized transaction removal deferred on memory budget");
+            Ok(())
+        }
+        Err(error) => Err(WorkerError::RemoveFinalized(Box::new(error))),
     }
 }
 
@@ -1646,10 +2082,7 @@ fn ahead(chain: &Chain, forks: &Forks, at: &H256) -> Option<forks::Ready> {
 }
 
 /// Answers the requests that waited for the ready transactions of the block `ready` is at.
-fn answer(
-    waiting: &mut Vec<(H256, oneshot::Sender<Arc<forks::Ready>>)>,
-    ready: &Arc<forks::Ready>,
-) {
+fn answer(waiting: &mut Vec<(H256, ReadyReply)>, ready: &Arc<forks::Ready>) {
     if waiting.is_empty() {
         return;
     }
@@ -1657,7 +2090,7 @@ fn answer(
     for (at, reply) in mem::take(waiting) {
         if at == ready.at() {
             // reason: a dropped receiver means the caller no longer waits for the answer.
-            reply.send(Arc::clone(ready)).unwrap_or(());
+            reply.send(Ok(Arc::clone(ready))).unwrap_or(());
         } else if !reply.is_closed() {
             kept.push((at, reply));
         }

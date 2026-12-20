@@ -856,27 +856,33 @@ async fn fork_selection_reserves_its_complete_publication_before_changing_best()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn current_and_uncaptured_fork_selection_allocate_nothing_and_keep_ready() {
+async fn maintenance_workspace_reservation_serves_maintenance_under_exhausted_shared_budget() {
     let node = Node::new();
-    let best = node.at(node.runtime(Some(sdk::validity(1, &[], &[10])), 3));
-    let hash = best.block().hash;
-    let unknown = sp_core::H256::repeat_byte(204);
-    assert_ne!(unknown, hash);
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let next = node.child(base);
     let options = Options::default();
-    let mut forks = new_forks(best, &[], &options, node.queue());
-    let ready = forks.ready();
-    let budget = Arc::clone(forks.queue.budget());
+    let queue = node.queue();
+    let budget = Arc::clone(queue.budget());
+    let before = budget.remaining();
+    let mut forks = new_forks(node.at(base), &[], &options, queue);
+    let expected = crate::pool::forks::maintenance_bytes(options.ready.count, options.future.count);
+    assert!(before - budget.remaining() >= expected);
+    assert_eq!(
+        submit(&mut forks, 37).await.result.unwrap(),
+        sdk::hash(&development::extrinsic(37))
+    );
+    let enactment = Enactment { parent: base, reorg: false, restored: &[] };
+    let _ = forks.advance(&node.at(next), &[], &[], &[], &enactment).unwrap();
+    // Exhaust the shared metadata budget completely: transient maintenance operations draw from
+    // the pre-reserved workspace and still succeed without touching shared headroom.
     let held = budget.charge(budget.remaining()).unwrap();
-    for (hash, expected) in [(hash, true), (unknown, false)] {
-        let before = shukuzo_test_utils::allocations::thread().unwrap();
-        let selected = forks.select(&hash);
-        let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
-        assert_eq!(selected.unwrap(), expected);
-        assert_eq!(allocated.allocations, 0);
-        assert!(Arc::ptr_eq(&ready, &forks.ready()));
-        assert_eq!(forks.queue.calls(), 0);
-    }
-    drop((held, ready, forks));
+    assert_eq!(budget.remaining(), 0);
+    assert!(!forks.stale(&[]).unwrap().transactions.is_empty());
+    assert!(forks.finalized_candidates(100).unwrap().transactions.len() <= 1);
+    assert!(!forks.former_ready().views.is_empty());
+    assert!(forks.missing_at(&next, |_| false).unwrap().transactions.is_empty());
+    drop((held, forks));
+    assert_eq!(budget.remaining(), before);
     node.shutdown().await;
 }
 
