@@ -11,18 +11,19 @@ use datafusion::catalog::{
     MemoryCatalogProviderList, MemorySchemaProvider, SchemaProvider, TableFunctionArgs,
     TableFunctionImpl, TableProvider,
 };
-use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
+use datafusion::common::tree_node::{
+    Transformed, TreeNode as _, TreeNodeRecursion, TreeNodeRewriter,
+};
 use datafusion::common::{
     Column, Constraint, Constraints, DFSchema, DataFusionError, ParamValues, Result, ScalarValue,
     TableReference,
 };
 use datafusion::datasource;
-use datafusion::datasource::empty::EmptyTable;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{
-    Expr, Filter, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableScan,
-    TableType, utils,
+    BinaryExpr, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Operator,
+    TableProviderFilterPushDown, TableScan, TableType, utils,
 };
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
@@ -626,10 +627,70 @@ pub(crate) fn materialize(
     statement: &Statement,
     plan: LogicalPlan,
 ) -> Result<LogicalPlan> {
-    let pushed = push_filters_and_projections(state, plan)?;
+    let pushed = balance_boolean_chains(push_filters_and_projections(state, plan)?)?;
     let mut collected = Vec::new();
     collect_scans(state, statement, &pushed, None, &[], &mut collected)?;
     replace_scans(statement, pushed, collected.into_iter())
+}
+
+/// Rebuilds every AND and OR chain as a balanced tree preserving written term order.
+/// Deep chains from SQL or filter pushdown (`utils::disjunction`) make the analyzer's
+/// type check walk each child's full subtree quadratically unless balanced to logarithmic depth.
+fn balance_boolean_chains(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let mut balancer = ChainBalancer;
+    Ok(plan
+        .transform_up_with_subqueries(|node| {
+            node.map_expressions(|expr| expr.rewrite(&mut balancer))
+        })?
+        .data)
+}
+
+struct ChainBalancer;
+
+impl TreeNodeRewriter for ChainBalancer {
+    type Node = Expr;
+
+    fn f_down(&mut self, node: Expr) -> Result<Transformed<Expr>> {
+        let Expr::BinaryExpr(binary) = &node else { return Ok(Transformed::no(node)) };
+        if !matches!(binary.op, Operator::And | Operator::Or) {
+            return Ok(Transformed::no(node));
+        }
+        let op = binary.op;
+        let chained = matches!(binary.left.as_ref(), Expr::BinaryExpr(inner) if inner.op == op)
+            || matches!(binary.right.as_ref(), Expr::BinaryExpr(inner) if inner.op == op);
+        if !chained {
+            return Ok(Transformed::no(node));
+        }
+        let raw = utils::split_binary_owned(node, op);
+        let mut terms = Vec::with_capacity(raw.len());
+        for term in raw {
+            terms.push(term.rewrite(self)?.data);
+        }
+        Ok(Transformed::new(balanced_binary(terms, op), true, TreeNodeRecursion::Jump))
+    }
+}
+
+fn balanced_binary(mut terms: Vec<Expr>, op: Operator) -> Expr {
+    // Bound: each pass pairs adjacent terms, halving the list until one expression remains.
+    while terms.len() > 1 {
+        let mut next = Vec::with_capacity(terms.len().div_ceil(2));
+        let mut iter = terms.into_iter();
+        // Bound: advances the iterator by one or two terms per step until exhausted.
+        while let Some(left) = iter.next() {
+            match iter.next() {
+                Some(right) => {
+                    next.push(Expr::BinaryExpr(BinaryExpr::new(
+                        Box::new(left),
+                        op,
+                        Box::new(right),
+                    )));
+                }
+                None => next.push(left),
+            }
+        }
+        terms = next;
+    }
+    terms.pop().expect("split_binary_owned returns at least one term")
 }
 
 /// Keep a contradiction and its block bounds until the scans have recorded their inputs.
@@ -1064,7 +1125,7 @@ struct ScanReplacer<'state> {
     depths: Vec<usize>,
 }
 
-impl datafusion::common::tree_node::TreeNodeRewriter for ScanReplacer<'_> {
+impl TreeNodeRewriter for ScanReplacer<'_> {
     type Node = LogicalPlan;
 
     fn f_down(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
@@ -1127,17 +1188,82 @@ struct ScanFilters<'plan> {
     projected_time: TimeProjection,
 }
 
-fn fold_scan_filter(simplifier: &ExprSimplifier, empty: &DFSchema, filter: Expr) -> Result<Expr> {
-    Ok(filter
-        .transform_down(|node| {
-            if node.column_refs().is_empty() && !matches!(node, Expr::Literal(_, _)) {
-                let coerced = simplifier.coerce(node, empty)?;
-                let folded = simplifier.simplify(coerced)?;
-                return Ok(Transformed::new(folded, true, TreeNodeRecursion::Jump));
+fn simplify_constant(simplifier: &ExprSimplifier, empty: &DFSchema, expr: Expr) -> Result<Expr> {
+    let coerced = simplifier.coerce(expr, empty)?;
+    simplifier.simplify(coerced)
+}
+
+struct FilterFrame {
+    child_base: usize,
+    has_column: bool,
+}
+
+const _: () = assert!(
+    size_of::<FilterFrame>() <= 16,
+    "filter folding frames stay compact while walking expression trees"
+);
+
+struct FilterFolder<'filter> {
+    simplifier: &'filter ExprSimplifier,
+    empty: &'filter DFSchema,
+    frames: Vec<FilterFrame>,
+    child_foldable: Vec<bool>,
+}
+
+impl TreeNodeRewriter for FilterFolder<'_> {
+    type Node = Expr;
+
+    fn f_down(&mut self, node: Expr) -> Result<Transformed<Expr>> {
+        self.frames.push(FilterFrame {
+            child_base: self.child_foldable.len(),
+            has_column: matches!(node, Expr::Column(_)),
+        });
+        Ok(Transformed::no(node))
+    }
+
+    fn f_up(&mut self, node: Expr) -> Result<Transformed<Expr>> {
+        let frame = self.frames.pop().expect("every visited expression pushed a frame");
+        let child_flags = self
+            .child_foldable
+            .get(frame.child_base..)
+            .expect("frame child_base stays within child_foldable");
+        let (node, transformed) = if frame.has_column && child_flags.iter().any(|flag| *flag) {
+            let mut flags = child_flags.iter().copied();
+            let mapped = node
+                .map_children(|child| {
+                    if flags.next() == Some(true) {
+                        Ok(Transformed::yes(simplify_constant(self.simplifier, self.empty, child)?))
+                    } else {
+                        Ok(Transformed::no(child))
+                    }
+                })?
+                .data;
+            (mapped, true)
+        } else if self.frames.is_empty()
+            && !frame.has_column
+            && !matches!(node, Expr::Literal(_, _))
+        {
+            (simplify_constant(self.simplifier, self.empty, node)?, true)
+        } else {
+            (node, false)
+        };
+        self.child_foldable.truncate(frame.child_base);
+        if let Some(parent) = self.frames.last_mut() {
+            if frame.has_column {
+                parent.has_column = true;
+                self.child_foldable.push(false);
+            } else {
+                self.child_foldable.push(!matches!(node, Expr::Literal(_, _)));
             }
-            Ok(Transformed::no(node))
-        })?
-        .data)
+        }
+        Ok(if transformed { Transformed::yes(node) } else { Transformed::no(node) })
+    }
+}
+
+fn fold_scan_filter(simplifier: &ExprSimplifier, empty: &DFSchema, filter: Expr) -> Result<Expr> {
+    let mut folder =
+        FilterFolder { simplifier, empty, frames: Vec::new(), child_foldable: Vec::new() };
+    Ok(filter.rewrite(&mut folder)?.data)
 }
 
 fn fold_scan_filters(
@@ -1460,7 +1586,7 @@ fn build_provider(
     let name = &scan.table_name;
     let mut writes = None;
     let provider: Arc<dyn TableProvider> = match prepared {
-        PlannedScan::Empty { schema } => Arc::new(EmptyTable::new(schema)),
+        PlannedScan::Empty { schema } => Arc::new(table::Empty::new(schema)),
         PlannedScan::Fixed(fixed) => build_fixed(statement, name, fixed)?,
         PlannedScan::Blocks { blocks } => build_blocks(statement, name, blocks)?,
         PlannedScan::Events { blocks, arm, fields } => Arc::new(events::ordinary(
@@ -1564,7 +1690,7 @@ fn build_blocks(
     blocks: RangeInclusive<u32>,
 ) -> Result<Arc<dyn TableProvider>> {
     if blocks.is_empty() {
-        return Ok(Arc::new(EmptyTable::new(block::fields())));
+        return Ok(Arc::new(table::Empty::new(block::fields())));
     }
     let table = block::provider(Arc::clone(&statement.client), name.clone(), blocks.clone())?;
     Ok(Arc::new(status::table(
@@ -1690,6 +1816,9 @@ fn code_entries() -> BTreeSet<Entry> {
 pub(crate) mod tests {
     use core::assert_matches;
 
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr;
+
     use super::*;
 
     type Backfill = Box<dyn FnOnce() + Send>;
@@ -1713,6 +1842,124 @@ pub(crate) mod tests {
         );
         assert_matches!(availability::require_kept(&held, &(11..=14)), Ok(()));
         assert_matches!(availability::require_kept(&held, &(17..=19)), Ok(()));
+    }
+
+    #[test]
+    fn fold_scan_filter_folds_only_maximal_constant_subtrees() {
+        let empty = Arc::new(DFSchema::empty());
+        let context = SimplifyContext::builder().with_schema(Arc::clone(&empty)).build();
+        let simplifier = ExprSimplifier::new(context);
+
+        let mixed =
+            logical_expr::col("block").eq(logical_expr::lit(1_i64) + logical_expr::lit(2_i64));
+        assert_eq!(
+            fold_scan_filter(&simplifier, &empty, mixed).unwrap(),
+            logical_expr::col("block").eq(logical_expr::lit(3_i64))
+        );
+
+        let constant =
+            (logical_expr::lit(1_i64) + logical_expr::lit(2_i64)) + logical_expr::lit(3_i64);
+        assert_eq!(
+            fold_scan_filter(&simplifier, &empty, constant).unwrap(),
+            logical_expr::lit(6_i64)
+        );
+
+        let dead_division =
+            logical_expr::col("block").eq(logical_expr::case(logical_expr::lit(true))
+                .when(logical_expr::lit(false), logical_expr::lit(1_i64) / logical_expr::lit(0_i64))
+                .otherwise(logical_expr::lit(42_i64))
+                .unwrap());
+        assert_eq!(
+            fold_scan_filter(&simplifier, &empty, dead_division).unwrap(),
+            logical_expr::col("block").eq(logical_expr::lit(42_i64))
+        );
+
+        let mut chain = logical_expr::col("block");
+        for _ in 0..1024 {
+            chain = chain + logical_expr::lit(1_i64);
+        }
+        let expr = chain.clone().eq(logical_expr::lit(10_i64) + logical_expr::lit(20_i64));
+        assert_eq!(
+            fold_scan_filter(&simplifier, &empty, expr).unwrap(),
+            chain.eq(logical_expr::lit(30_i64))
+        );
+    }
+
+    fn op_depth(expr: &Expr, target: Operator) -> usize {
+        let mut stack = vec![(expr, 0_usize)];
+        let mut max_depth = 0_usize;
+        // Bound: visits each node of the finite expression tree once.
+        while let Some((node, depth)) = stack.pop() {
+            if let Expr::BinaryExpr(binary) = node
+                && binary.op == target
+            {
+                let next = depth + 1;
+                max_depth = max_depth.max(next);
+                stack.push((&binary.left, next));
+                stack.push((&binary.right, next));
+            }
+        }
+        max_depth
+    }
+
+    #[test]
+    fn balance_boolean_chains_preserves_order_and_logarithmic_depth() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key_0", DataType::UInt32, false),
+            Field::new("key_1", DataType::UInt32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let base = table::empty(schema).unwrap();
+
+        let expected: Vec<Expr> = (0..4096_u32)
+            .map(|index| {
+                logical_expr::col("empty.key_0")
+                    .eq(logical_expr::lit(index))
+                    .and(logical_expr::col("empty.key_1").eq(logical_expr::lit(index + 1)))
+            })
+            .collect();
+        let left_deep = utils::disjunction(expected.clone()).unwrap();
+        assert_eq!(op_depth(&left_deep, Operator::Or), 4095);
+
+        let plan =
+            LogicalPlanBuilder::from(base.clone()).filter(left_deep).unwrap().build().unwrap();
+        let LogicalPlan::Filter(filter) = balance_boolean_chains(plan).unwrap() else {
+            panic!("expected filter plan");
+        };
+        assert_eq!(op_depth(&filter.predicate, Operator::Or), 12);
+        assert_eq!(utils::split_binary_owned(filter.predicate, Operator::Or), expected);
+
+        let nested_and = utils::conjunction(
+            (0..8_u32).map(|index| logical_expr::col("empty.key_0").gt(logical_expr::lit(index))),
+        )
+        .unwrap();
+        let mixed = nested_and
+            .or(logical_expr::col("empty.key_1").eq(logical_expr::lit(1_u32)))
+            .or(logical_expr::col("empty.key_1").eq(logical_expr::lit(2_u32)));
+        let plan = LogicalPlanBuilder::from(base.clone()).filter(mixed).unwrap().build().unwrap();
+        let LogicalPlan::Filter(filter) = balance_boolean_chains(plan).unwrap() else {
+            panic!("expected filter plan");
+        };
+        let terms = utils::split_binary_owned(filter.predicate, Operator::Or);
+        assert_eq!(op_depth(terms.first().unwrap(), Operator::And), 3);
+
+        let mut add = logical_expr::col("empty.key_0");
+        let mut concat = logical_expr::col("empty.text");
+        for _ in 0..15 {
+            add = add + logical_expr::lit(1_u32);
+            concat = Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(concat),
+                Operator::StringConcat,
+                Box::new(logical_expr::lit("a")),
+            ));
+        }
+        let untouched = add.eq(logical_expr::lit(0_u32)).and(concat.eq(logical_expr::lit("x")));
+        let plan =
+            LogicalPlanBuilder::from(base).filter(untouched.clone()).unwrap().build().unwrap();
+        let LogicalPlan::Filter(filter) = balance_boolean_chains(plan).unwrap() else {
+            panic!("expected filter plan");
+        };
+        assert_eq!(filter.predicate, untouched);
     }
 
     impl Statement {

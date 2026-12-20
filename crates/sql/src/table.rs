@@ -3,11 +3,14 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt8Array, UInt16Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::catalog::MemTable;
+use datafusion::catalog::{MemTable, Session, TableProvider};
 use datafusion::common::Result;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::{
+    Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
+};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
 use crate::boundary::Open;
@@ -121,10 +124,57 @@ impl<F, I> Batches<F, I> {
     }
 }
 
+/// A relation without rows. Every filter holds on it, so planning over it does not add a
+/// residual filter step.
+#[derive(Debug)]
+pub(crate) struct Empty(EmptyTable);
+
+impl Empty {
+    pub(crate) fn new(schema: SchemaRef) -> Self {
+        Self(EmptyTable::new(schema))
+    }
+}
+
+impl TableProvider for Empty {
+    fn schema(&self) -> SchemaRef {
+        self.0.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.0.table_type()
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
+    }
+
+    fn scan<
+        'scan: 'async_trait,
+        'state: 'async_trait,
+        'proj: 'async_trait,
+        'filt: 'async_trait,
+        'async_trait,
+    >(
+        &'scan self,
+        state: &'state dyn Session,
+        projection: Option<&'proj [usize]>,
+        filters: &'filt [Expr],
+        limit: Option<usize>,
+    ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn ExecutionPlan>>> + Send + 'async_trait>>
+    where
+        Self: 'async_trait,
+    {
+        self.0.scan(state, projection, filters, limit)
+    }
+}
+
 pub(crate) fn empty(schema: SchemaRef) -> Result<LogicalPlan> {
     LogicalPlanBuilder::scan(
         "empty",
-        datafusion::datasource::provider_as_source(Arc::new(EmptyTable::new(schema))),
+        datafusion::datasource::provider_as_source(Arc::new(Empty::new(schema))),
         None,
     )?
     .build()
@@ -198,5 +248,17 @@ pub(crate) mod tests {
         if let Some(record) = observation {
             record(rows);
         }
+    }
+
+    #[test]
+    fn empty_relation_absorbs_filters_exactly() {
+        let schema = Arc::new(Schema::new(vec![Field::new("block", DataType::UInt32, false)]));
+        let provider = Empty::new(schema);
+        let filter =
+            datafusion::logical_expr::col("block").eq(datafusion::logical_expr::lit(1_u32));
+        assert_eq!(
+            provider.supports_filters_pushdown(&[&filter]).unwrap(),
+            vec![TableProviderFilterPushDown::Exact]
+        );
     }
 }

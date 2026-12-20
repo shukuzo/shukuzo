@@ -304,6 +304,7 @@ fn missing_state(directory: &Path, state: u32) {
 /// Removes every imported file record of `kinds` from a closed store directory and returns how
 /// many it removed.
 fn forget(directory: &Path, kinds: &[Kind]) -> usize {
+    crate::boundary::tests::drain();
     let database = redb::Database::open(directory.join("store.redb")).unwrap();
     let write = database.begin_write().unwrap();
     let mut removed = 0;

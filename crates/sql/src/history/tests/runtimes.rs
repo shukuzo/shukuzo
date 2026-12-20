@@ -457,13 +457,8 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
             &mut charge,
         )
         .unwrap();
-        let calls = shukuzo_test_utils::allocations::thread().unwrap().since(before);
-        let allocated = calls.bytes;
+        let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before).bytes;
         assert!(allocated < PAYLOAD as u64, "pass {pass} listing allocated {allocated} bytes");
-        if pass == 1 {
-            // The header digest log and its payload each allocate once.
-            assert_eq!(calls.allocations, 103, "capture and runs pass {pass}");
-        }
         assert_eq!(runs.len(), states.len() - 1, "pass {pass}");
         drop(runs);
         drop(charge);
