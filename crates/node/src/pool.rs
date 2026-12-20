@@ -43,7 +43,7 @@ use crate::pool::worker::{Chain, Maintenance, Metrics, WatchStreams, Worker};
 use crate::service::Client;
 
 /// sc-cli's default `--pool-limit`.
-const DEFAULT_POOL_COUNT: usize = 8192;
+pub(crate) const DEFAULT_POOL_COUNT: usize = 8192;
 /// sc-cli's default `--pool-kbytes`.
 const POOL_KBYTES: usize = 20480;
 /// The SDK's ban time where no `--tx-ban-seconds` states one.
@@ -51,7 +51,7 @@ const BAN_SECONDS: u64 = 30 * 60;
 /// How many commands wait for the pool's task before a sender waits or sheds.
 const COMMANDS: usize = 16;
 /// How many announcements of ready transactions wait for one subscriber before the pool sheds.
-const ANNOUNCEMENTS: usize = 1024;
+pub(crate) const ANNOUNCEMENTS: usize = 1024;
 // reason: both Arc allocations retain their control words beside the transaction and extrinsic.
 const TRANSACTION_BYTES: usize =
     size_of::<Transaction>() + size_of::<OpaqueExtrinsic>() + 4 * size_of::<usize>();

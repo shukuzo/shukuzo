@@ -19,7 +19,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [[test]]
 name = "suite"

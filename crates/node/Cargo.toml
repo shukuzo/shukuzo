@@ -32,6 +32,8 @@ sp-panic-handler.workspace = true
 shukuzo-store = { path = "../store" }
 shukuzo-executor.workspace = true
 shukuzo-kernel.workspace = true
+shukuzo-wasm-form.workspace = true
+shukuzo-workers = { path = "../workers" }
 sc-executor-common.workspace = true
 futures = { workspace = true, features = ["std", "executor"] }
 tempfile.workspace = true

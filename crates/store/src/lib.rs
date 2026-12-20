@@ -93,6 +93,7 @@ pub mod execution;
 pub mod file;
 pub mod finality;
 pub mod format;
+pub mod frame;
 mod generation;
 pub mod genesis;
 pub mod import;

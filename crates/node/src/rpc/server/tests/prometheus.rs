@@ -503,3 +503,98 @@ async fn http2_head_completes_without_the_sdk_protocol_error() {
         );
     }
 }
+
+struct MockMetricsTransport {
+    payload: Vec<u8>,
+}
+
+impl crate::boundary::BoundaryTransport for MockMetricsTransport {
+    fn exchange(
+        &self,
+        _encoded_request: &[u8],
+        lane: crate::boundary::CallLane,
+    ) -> Result<Vec<u8>, crate::boundary::BoundaryError> {
+        assert_eq!(lane, crate::boundary::CallLane::Fast);
+        Ok(parity_scale_codec::Encode::encode(&self.payload))
+    }
+
+    fn exchange_with_fd(
+        &self,
+        _encoded_request: &[u8],
+        _lane: crate::boundary::CallLane,
+    ) -> Result<(Vec<u8>, std::os::fd::OwnedFd), crate::boundary::BoundaryError> {
+        Err(crate::boundary::BoundaryError::Unsupported)
+    }
+
+    fn open_flight(
+        &self,
+        _encoded_request: &[u8],
+    ) -> Result<Box<dyn crate::boundary::PendingFlightHandle>, crate::boundary::BoundaryError> {
+        Err(crate::boundary::BoundaryError::Unsupported)
+    }
+}
+
+#[tokio::test]
+async fn serve_remote_merges_node_metrics_with_local_registry() {
+    let local_registry = Registry::new();
+    let local_counter = IntCounter::new("serving_rpc_calls", "Local serving counter").unwrap();
+    local_counter.inc_by(11);
+    local_registry.register(Box::new(local_counter)).unwrap();
+    let duplicate = IntCounter::new("node_blocks_imported", "Duplicate family").unwrap();
+    duplicate.inc_by(999);
+    local_registry.register(Box::new(duplicate)).unwrap();
+
+    let node_text = b"# HELP node_blocks_imported Blocks imported\n# TYPE node_blocks_imported counter\nnode_blocks_imported 42\n";
+    let boundary =
+        crate::boundary::BoundaryClient::new(std::sync::Arc::new(MockMetricsTransport {
+            payload: node_text.to_vec(),
+        }));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut tasks = JoinSet::new();
+    let _ = tasks.spawn(async move {
+        crate::rpc::server::prometheus::serve_remote(
+            listener,
+            local_registry,
+            Some(boundary),
+            crate::sockets::FIRST_REQUEST,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        )
+        .await
+        .unwrap();
+    });
+
+    let response = answer(&address, http::Method::GET, "/metrics", Protocol::Http1).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let body = core::str::from_utf8(response.body().as_ref().unwrap()).unwrap();
+    assert!(
+        body.contains("node_blocks_imported 42"),
+        "missing node metric in merged output: {body}"
+    );
+    assert!(body.contains("serving_rpc_calls 11"), "missing local metric in merged output: {body}");
+    assert_eq!(
+        body.matches("# HELP node_blocks_imported ").count(),
+        1,
+        "duplicate # HELP header emitted for shared metric family: {body}"
+    );
+    assert_eq!(
+        body.matches("# TYPE node_blocks_imported ").count(),
+        1,
+        "duplicate # TYPE header emitted for shared metric family: {body}"
+    );
+    assert!(
+        !body.contains("node_blocks_imported 999"),
+        "duplicate local sample leaked into merged output: {body}"
+    );
+
+    let head = answer(&address, http::Method::HEAD, "/metrics", Protocol::Http1).await;
+    assert_eq!(head.status(), http::StatusCode::OK);
+    assert!(head.body().as_ref().unwrap().is_empty());
+    assert_eq!(
+        head.headers().get(http::header::CONTENT_LENGTH).unwrap().to_str().unwrap(),
+        body.len().to_string()
+    );
+    stop(&mut tasks).await;
+}

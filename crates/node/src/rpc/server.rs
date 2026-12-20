@@ -1,6 +1,7 @@
-//! Shukuzo's JSON-RPC server over the SDK's method table: one acceptor per listener hands each
-//! connection to the serving thread with the fewest, where one task reads, answers and writes it.
-//! It answers as `sc-rpc-server`'s `start_server` does.
+//! Shukuzo's JSON-RPC server over the SDK's method table.
+//!
+//! One acceptor per listener hands each connection to the serving thread with the fewest, where
+//! one task reads, answers and writes it. It answers as `sc-rpc-server`'s `start_server` does.
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::{NonZero, NonZeroU32};
@@ -9,9 +10,11 @@ use core::time::Duration;
 use std::sync::{Arc, Weak};
 
 use forwarded_header_value::ForwardedStanza;
+use futures::FutureExt as _;
 use jsonrpsee::core::BoxError;
 use jsonrpsee::core::traits::IdProvider;
 use jsonrpsee::{Methods, RpcModule};
+use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_server::{IpNetwork, RpcEndpoint, SubscriptionIdProvider};
 use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
@@ -30,8 +33,11 @@ mod framing;
 mod idle;
 mod input;
 mod metrics;
-pub(crate) mod prometheus;
+pub mod prometheus;
 mod websocket;
+
+/// Stack size of each JSON-RPC serving thread, bounded so serving-child grants account for it once.
+pub const RPC_THREAD_STACK_BYTES: usize = 2 << 20;
 
 const MEGABYTE: u32 = 1024 * 1024;
 const ID_LENGTH: usize = size_of::<u128>();
@@ -276,11 +282,12 @@ fn first_address(value: Option<&http::HeaderValue>, header: ProxyHeader) -> Opti
     first
 }
 
-/// The running server: its addresses, stopped when dropped.
+/// The running server: its addresses and live method table, stopped when dropped.
 #[clippy::has_significant_drop]
-pub(crate) struct Server {
+pub struct Server {
     addresses: Vec<SocketAddr>,
     stop: Stopped,
+    methods: Arc<Methods>,
 }
 
 /// Waits for a stopped server's acceptors, serving threads and connections to end.
@@ -288,8 +295,14 @@ pub(crate) struct Server {
 pub(crate) struct Stopped(Arc<watch::Sender<bool>>);
 
 impl Server {
-    pub(crate) fn listen_addrs(&self) -> &[SocketAddr] {
+    /// Bound socket addresses currently served by this server.
+    #[must_use]
+    pub fn listen_addrs(&self) -> &[SocketAddr] {
         &self.addresses
+    }
+
+    pub(crate) fn methods(&self) -> &Arc<Methods> {
+        &self.methods
     }
 }
 
@@ -320,20 +333,137 @@ struct Thread {
 }
 
 /// The node's bound RPC endpoints and the one input allowance they share with the method table.
-pub(crate) struct Bound {
+pub struct Bound {
     width: NonZero<usize>,
     endpoints: Vec<EndpointListener>,
     input: Arc<Budget>,
 }
 
 impl Bound {
-    pub(crate) const fn width(&self) -> NonZero<usize> {
+    /// Number of dedicated JSON-RPC serving threads started for these bound listeners.
+    #[must_use]
+    pub const fn width(&self) -> NonZero<usize> {
         self.width
     }
 
     pub(crate) fn input(&self) -> &Arc<Budget> {
         &self.input
     }
+}
+
+const RPC_METHODS_AUTO: u8 = 0;
+const RPC_METHODS_SAFE: u8 = 1;
+const RPC_METHODS_UNSAFE: u8 = 2;
+
+const BATCH_DISABLED: u8 = 0;
+const BATCH_BOUNDED: u8 = 1;
+const BATCH_UNBOUNDED: u8 = 2;
+
+#[derive(Decode, Encode)]
+struct WireRpcConfiguration {
+    methods: u8,
+    max_connections: u32,
+    cors: Option<Vec<String>>,
+    max_request_size: u32,
+    max_response_size: u32,
+    max_subs_per_conn: u32,
+    port: u16,
+    message_buffer_capacity: u32,
+    batch_mode: u8,
+    batch_limit: u32,
+    rate_limit: Option<u32>,
+    rate_limit_whitelisted_ips: Vec<String>,
+    rate_limit_trust_proxy_headers: bool,
+}
+
+/// Serializes the node's operator-configured `RpcConfiguration` for the serving-child bootstrap
+/// payload so `N` remains the single home of every RPC policy flag.
+#[must_use]
+pub fn encode_configuration(config: &RpcConfiguration) -> Vec<u8> {
+    let methods = match config.methods {
+        sc_service::config::RpcMethods::Auto => RPC_METHODS_AUTO,
+        sc_service::config::RpcMethods::Safe => RPC_METHODS_SAFE,
+        sc_service::config::RpcMethods::Unsafe => RPC_METHODS_UNSAFE,
+    };
+    let (batch_mode, batch_limit) = match config.batch_config {
+        RpcBatchRequestConfig::Disabled => (BATCH_DISABLED, 0),
+        RpcBatchRequestConfig::Limit(limit) => (BATCH_BOUNDED, limit),
+        RpcBatchRequestConfig::Unlimited => (BATCH_UNBOUNDED, 0),
+    };
+    WireRpcConfiguration {
+        methods,
+        max_connections: config.max_connections,
+        cors: config.cors.clone(),
+        max_request_size: config.max_request_size,
+        max_response_size: config.max_response_size,
+        max_subs_per_conn: config.max_subs_per_conn,
+        port: config.port,
+        message_buffer_capacity: config.message_buffer_capacity,
+        batch_mode,
+        batch_limit,
+        rate_limit: config.rate_limit.map(NonZeroU32::get),
+        rate_limit_whitelisted_ips: config
+            .rate_limit_whitelisted_ips
+            .iter()
+            .map(|network| format!("{network}"))
+            .collect(),
+        rate_limit_trust_proxy_headers: config.rate_limit_trust_proxy_headers,
+    }
+    .encode()
+}
+
+/// Decodes the node's bootstrap `RpcConfiguration` payload inside the serving child.
+pub fn decode_configuration(mut bytes: &[u8]) -> Result<RpcConfiguration, BoxError> {
+    let wire = WireRpcConfiguration::decode_all(&mut bytes)?;
+    let methods = match wire.methods {
+        RPC_METHODS_AUTO => sc_service::config::RpcMethods::Auto,
+        RPC_METHODS_SAFE => sc_service::config::RpcMethods::Safe,
+        RPC_METHODS_UNSAFE => sc_service::config::RpcMethods::Unsafe,
+        _ => {
+            return Err(BoxError::from(parity_scale_codec::Error::from("invalid RPC methods tag")));
+        }
+    };
+    let batch_config = match wire.batch_mode {
+        BATCH_DISABLED => RpcBatchRequestConfig::Disabled,
+        BATCH_BOUNDED => RpcBatchRequestConfig::Limit(wire.batch_limit),
+        BATCH_UNBOUNDED => RpcBatchRequestConfig::Unlimited,
+        _ => return Err(BoxError::from(parity_scale_codec::Error::from("invalid RPC batch tag"))),
+    };
+    let rate_limit = match wire.rate_limit {
+        Some(limit) => {
+            let Some(nonzero) = NonZeroU32::new(limit) else {
+                return Err(BoxError::from(parity_scale_codec::Error::from("zero RPC rate limit")));
+            };
+            Some(nonzero)
+        }
+        None => None,
+    };
+    let mut whitelist = Vec::with_capacity(wire.rate_limit_whitelisted_ips.len());
+    for entry in wire.rate_limit_whitelisted_ips {
+        whitelist.push(entry.parse::<IpNetwork>()?);
+    }
+    Ok(RpcConfiguration {
+        addr: None,
+        methods,
+        max_connections: wire.max_connections,
+        cors: wire.cors,
+        max_request_size: wire.max_request_size,
+        max_response_size: wire.max_response_size,
+        id_provider: None,
+        max_subs_per_conn: wire.max_subs_per_conn,
+        port: wire.port,
+        message_buffer_capacity: wire.message_buffer_capacity,
+        batch_config,
+        rate_limit,
+        rate_limit_whitelisted_ips: whitelist,
+        rate_limit_trust_proxy_headers: wire.rate_limit_trust_proxy_headers,
+    })
+}
+
+/// Returns an empty JSON-RPC module for serving child listeners before remote method tables mount.
+#[must_use]
+pub fn empty_module() -> RpcModule<()> {
+    RpcModule::new(())
 }
 
 /// One JSON-RPC endpoint and its listener.
@@ -352,6 +482,25 @@ const _: () = assert!(
     "the endpoint, socket and address fill EndpointListener up to alignment padding"
 );
 
+fn endpoint_for(config: &RpcConfiguration, listen_addr: &SocketAddr) -> RpcEndpoint {
+    RpcEndpoint {
+        listen_addr: *listen_addr,
+        is_optional: false,
+        retry_random_port: false,
+        batch_config: config.batch_config,
+        max_connections: config.max_connections,
+        max_payload_in_mb: config.max_request_size,
+        max_payload_out_mb: config.max_response_size,
+        max_subscriptions_per_connection: config.max_subs_per_conn,
+        max_buffer_capacity_per_connection: config.message_buffer_capacity,
+        rate_limit: config.rate_limit,
+        rate_limit_trust_proxy_headers: config.rate_limit_trust_proxy_headers,
+        rate_limit_whitelisted_ips: config.rate_limit_whitelisted_ips.clone(),
+        cors: config.cors.clone(),
+        rpc_methods: config.methods,
+    }
+}
+
 /// Reserves `config`'s addresses, or sc-rpc-server's localhost pair at its port where it states
 /// none (`lib.rs:130-140`), each through `listener::bind`: an optional address the host has no
 /// interface for is left out, and any other refusal names the listener and its address. Every
@@ -366,7 +515,7 @@ pub(crate) fn bind(config: &RpcConfiguration, cpus: NonZero<usize>) -> Result<Bo
             (SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), config.port), true),
         ],
     };
-    let mut bound = Vec::new();
+    let mut listeners = Vec::with_capacity(addresses.len());
     for (listen_addr, is_optional) in addresses {
         let presence = if is_optional { Presence::Optional } else { Presence::Required };
         let Some(listener) = listener::bind("JSON-RPC", "--rpc-port", &listen_addr, presence)?
@@ -374,23 +523,21 @@ pub(crate) fn bind(config: &RpcConfiguration, cpus: NonZero<usize>) -> Result<Bo
             tracing::debug!(target: "rpc", "Optional RPC address {listen_addr} unavailable");
             continue;
         };
+        listeners.push(listener);
+    }
+    try_from_listeners(config, listeners, cpus)
+}
+
+/// Adopts already-bound TCP listeners inherited by the serving process under `config`'s limits.
+pub fn try_from_listeners(
+    config: &RpcConfiguration,
+    listeners: Vec<std::net::TcpListener>,
+    cpus: NonZero<usize>,
+) -> Result<Bound, BoxError> {
+    let mut bound = Vec::with_capacity(listeners.len());
+    for listener in listeners {
         let address = listener.local_addr()?;
-        let endpoint = RpcEndpoint {
-            listen_addr,
-            is_optional,
-            retry_random_port: false,
-            batch_config: config.batch_config,
-            max_connections: config.max_connections,
-            max_payload_in_mb: config.max_request_size,
-            max_payload_out_mb: config.max_response_size,
-            max_subscriptions_per_connection: config.max_subs_per_conn,
-            max_buffer_capacity_per_connection: config.message_buffer_capacity,
-            rate_limit: config.rate_limit,
-            rate_limit_trust_proxy_headers: config.rate_limit_trust_proxy_headers,
-            rate_limit_whitelisted_ips: config.rate_limit_whitelisted_ips.clone(),
-            cors: config.cors.clone(),
-            rpc_methods: config.methods,
-        };
+        let endpoint = endpoint_for(config, &address);
         bound.push(EndpointListener { endpoint, listener, address });
     }
     if bound.is_empty() {
@@ -404,16 +551,34 @@ pub(crate) fn bind(config: &RpcConfiguration, cpus: NonZero<usize>) -> Result<Bo
     Ok(Bound { width, endpoints: bound, input: input()? })
 }
 
+/// Starts serving `bound` endpoints without holding any `Store` reference, reporting any acceptor
+/// failure over the returned channel so a serving process can exit and respawn cleanly.
+pub fn start_serving(
+    bound: Bound,
+    registry: Option<&Registry>,
+    runtime: &tokio::runtime::Handle,
+    module: RpcModule<()>,
+    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
+    serving: Arc<Semaphore>,
+    first_request: Duration,
+) -> Result<(Server, mpsc::Receiver<BoxError>), BoxError> {
+    start_serving_with_entries(
+        bound,
+        registry,
+        runtime,
+        module,
+        Vec::new(),
+        id_provider,
+        serving,
+        first_request,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "the bound endpoints, the node's runtime and module, and the serving pool"
+    reason = "the bound endpoints, runtime, module, entries, and serving pool"
 )]
-#[expect(
-    clippy::disallowed_types,
-    reason = "the supervised endpoints must not keep the store alive past its owner"
-)]
-pub(crate) fn start(
-    store: &Weak<shukuzo_store::Store>,
+pub(crate) fn start_serving_with_entries(
     bound: Bound,
     registry: Option<&Registry>,
     runtime: &tokio::runtime::Handle,
@@ -422,7 +587,7 @@ pub(crate) fn start(
     id_provider: Option<Box<dyn SubscriptionIdProvider>>,
     serving: Arc<Semaphore>,
     first_request: Duration,
-) -> Result<(Server, Arc<Methods>), BoxError> {
+) -> Result<(Server, mpsc::Receiver<BoxError>), BoxError> {
     let Bound { width, endpoints, input } = bound;
     for listener in &endpoints {
         let maximum =
@@ -467,14 +632,60 @@ pub(crate) fn start(
     });
     let (stop, stopping) = watch::channel(false);
     let threads = spawn_threads(width, &endpoints, &shared, &stopping)?;
+    let (failed_tx, failed_rx) = mpsc::channel(endpoints.len().max(1));
     let mut addresses = Vec::with_capacity(endpoints.len());
     for item in endpoints {
         addresses.push(item.address);
         let maximum = widen(item.endpoint.max_connections);
         let sockets = crate::sockets::Sockets::new(maximum, first_request);
-        serve_endpoint(store, &shared, &methods, &threads, &stopping, item, sockets)?;
+        serve_endpoint(&shared, &methods, &threads, &stopping, &failed_tx, item, sockets)?;
     }
-    Ok((Server { addresses, stop: Stopped(Arc::new(stop)) }, methods))
+    Ok((Server { addresses, stop: Stopped(Arc::new(stop)), methods }, failed_rx))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the bound endpoints, the node's runtime and module, and the serving pool"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the supervised endpoints must not keep the store alive past its owner"
+)]
+pub(crate) fn start(
+    store: &Weak<shukuzo_store::Store>,
+    bound: Bound,
+    registry: Option<&Registry>,
+    runtime: &tokio::runtime::Handle,
+    module: RpcModule<()>,
+    entries: Entries,
+    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
+    serving: Arc<Semaphore>,
+    first_request: Duration,
+) -> Result<(Server, Arc<Methods>), BoxError> {
+    let (server, mut failed) = start_serving_with_entries(
+        bound,
+        registry,
+        runtime,
+        module,
+        entries,
+        id_provider,
+        serving,
+        first_request,
+    )?;
+    let methods = Arc::clone(server.methods());
+    #[expect(
+        clippy::disallowed_types,
+        reason = "bridges legacy in-node callers until RPC module wiring merges"
+    )]
+    let store = Weak::clone(store);
+    drop(runtime.spawn(async move {
+        if let Some(error) = failed.recv().await
+            && let Some(store) = store.upgrade()
+        {
+            let _ = store.end(shukuzo_store::End::Failed(Arc::from(error)));
+        }
+    }));
+    Ok((server, methods))
 }
 
 /// The largest answer, in whole MiB, whose completion for requests of up to `request` MiB takes no
@@ -544,22 +755,19 @@ fn spawn_threads(
         )]
         let _ = std::thread::Builder::new()
             .name(format!("shukuzo-rpc-{index}"))
+            .stack_size(RPC_THREAD_STACK_BYTES)
             .spawn(move || serve(&worker, receiver, &shared, &stopping))?;
     }
     Ok(Arc::<[Thread]>::from(threads))
 }
 
-/// Spawns the supervised acceptor of one bound endpoint.
-#[expect(
-    clippy::disallowed_types,
-    reason = "the supervised endpoints must not keep the store alive past its owner"
-)]
+/// Spawns the acceptor of one bound endpoint, reporting any failure or panic on `failed`.
 fn serve_endpoint(
-    store: &Weak<shukuzo_store::Store>,
     shared: &Shared,
     methods: &Arc<Methods>,
     threads: &Arc<[Thread]>,
     stopping: &watch::Receiver<bool>,
+    failed: &mpsc::Sender<BoxError>,
     item: EndpointListener,
     sockets: crate::sockets::Sockets,
 ) -> Result<(), BoxError> {
@@ -586,24 +794,33 @@ fn serve_endpoint(
         trust_proxy_headers: endpoint.rate_limit_trust_proxy_headers,
         whitelist: endpoint.rate_limit_whitelisted_ips,
     });
-    // reason: an endpoint the node serves on is a task it cannot run without; its failure
-    // ends the node instead of the endpoint going silently.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the supervised endpoints must not keep the store alive past its owner"
-    )]
-    drop(shared.node.spawn(crate::service::supervised(
-        Weak::clone(store),
-        "json-rpc",
-        accept(
-            listener,
-            endpoint,
-            Arc::downgrade(methods),
-            Arc::clone(threads),
-            shared.metrics.clone(),
-            stopping.clone(),
-        ),
-    )));
+    let task = accept(
+        listener,
+        endpoint,
+        Arc::downgrade(methods),
+        Arc::clone(threads),
+        shared.metrics.clone(),
+        stopping.clone(),
+    );
+    let failed = failed.clone();
+    drop(shared.node.spawn(async move {
+        let ended = {
+            let caught = core::panic::AssertUnwindSafe(task).catch_unwind();
+            futures::pin_mut!(caught);
+            futures::future::poll_fn(|cx| {
+                let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
+                caught.as_mut().poll(cx)
+            })
+            .await
+        };
+        let error: BoxError = match ended {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => BoxError::from(error),
+            Err(_) => BoxError::from("task `json-rpc` panicked"),
+        };
+        // reason: the server may already be stopping with the failure receiver dropped.
+        drop(failed.try_send(error));
+    }));
     Ok(())
 }
 

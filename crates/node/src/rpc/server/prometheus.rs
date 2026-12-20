@@ -3,6 +3,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
+use core::{error, fmt};
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 
@@ -14,12 +16,15 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use jsonrpsee::core::BoxError;
-use substrate_prometheus_endpoint::prometheus::{Encoder as _, TextEncoder};
-use substrate_prometheus_endpoint::{Error, Registry};
+use substrate_prometheus_endpoint::Registry;
+use substrate_prometheus_endpoint::prometheus::{self, Encoder as _, TextEncoder};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::JoinError;
 
+use crate::boundary::wire::MetricsGatherRequest;
+use crate::boundary::{BoundaryClient, BoundaryError};
 use crate::rpc::concurrency;
 
 /// Scrapers hold their places between requests; excess sockets close before HTTP parsing.
@@ -39,16 +44,126 @@ enum Route {
 
 struct Scrape {
     registry: Registry,
+    boundary: Option<BoundaryClient>,
     serving: Arc<Semaphore>,
     collecting: Arc<Semaphore>,
 }
 
+#[derive(Debug)]
+enum ScrapeError {
+    Boundary(BoundaryError),
+    Encode(prometheus::Error),
+    Http(http::Error),
+    Join(JoinError),
+    OutputsFull,
+    Utf8(core::str::Utf8Error),
+}
+
+impl fmt::Display for ScrapeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Boundary(source) => fmt::Display::fmt(source, f),
+            Self::Encode(source) => fmt::Display::fmt(source, f),
+            Self::Http(source) => fmt::Display::fmt(source, f),
+            Self::Join(source) => fmt::Display::fmt(source, f),
+            Self::OutputsFull => f.write_str("Prometheus response channel full"),
+            Self::Utf8(source) => fmt::Display::fmt(source, f),
+        }
+    }
+}
+
+impl error::Error for ScrapeError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Boundary(source) => Some(source),
+            Self::Encode(source) => Some(source),
+            Self::Http(source) => Some(source),
+            Self::Join(source) => Some(source),
+            Self::OutputsFull => None,
+            Self::Utf8(source) => Some(source),
+        }
+    }
+}
+
+impl From<BoundaryError> for ScrapeError {
+    fn from(source: BoundaryError) -> Self {
+        Self::Boundary(source)
+    }
+}
+
+impl From<prometheus::Error> for ScrapeError {
+    fn from(source: prometheus::Error) -> Self {
+        Self::Encode(source)
+    }
+}
+
+impl From<http::Error> for ScrapeError {
+    fn from(source: http::Error) -> Self {
+        Self::Http(source)
+    }
+}
+
+impl From<JoinError> for ScrapeError {
+    fn from(source: JoinError) -> Self {
+        Self::Join(source)
+    }
+}
+
+impl From<core::str::Utf8Error> for ScrapeError {
+    fn from(source: core::str::Utf8Error) -> Self {
+        Self::Utf8(source)
+    }
+}
+
+fn remote_family_names(remote: &[u8]) -> Result<BTreeSet<&str>, ScrapeError> {
+    let text = core::str::from_utf8(remote)?;
+    let mut names = BTreeSet::new();
+    for line in text.lines() {
+        let rest = match line.strip_prefix("# HELP ") {
+            Some(rest) => Some(rest),
+            None => line.strip_prefix("# TYPE "),
+        };
+        if let Some(name) = rest.and_then(|value| value.split_ascii_whitespace().next()) {
+            let _ = names.insert(name);
+        }
+    }
+    Ok(names)
+}
+
+fn encode_metrics(
+    registry: &Registry,
+    boundary: Option<&BoundaryClient>,
+    bytes: &mut Vec<u8>,
+) -> Result<(), ScrapeError> {
+    let remote = match boundary {
+        Some(client) => client.call(MetricsGatherRequest)?,
+        None => Vec::new(),
+    };
+    let existing = remote_family_names(&remote)?;
+    if !remote.is_empty() {
+        bytes.extend_from_slice(&remote);
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+    }
+    let local: Vec<_> = registry
+        .gather()
+        .into_iter()
+        .filter(|family| !existing.contains(family.get_name()))
+        .collect();
+    TextEncoder::new().encode(&local, bytes)?;
+    Ok(())
+}
+
 impl Scrape {
-    fn new(registry: Registry, serving: Arc<Semaphore>) -> Self {
-        Self { registry, serving, collecting: Arc::new(Semaphore::new(1)) }
+    fn new(registry: Registry, boundary: Option<BoundaryClient>, serving: Arc<Semaphore>) -> Self {
+        Self { registry, boundary, serving, collecting: Arc::new(Semaphore::new(1)) }
     }
 
-    async fn bytes(&self, route: Route) -> Result<(Bytes, Option<OwnedSemaphorePermit>), Error> {
+    async fn bytes(
+        &self,
+        route: Route,
+    ) -> Result<(Bytes, Option<OwnedSemaphorePermit>), ScrapeError> {
         let Route::Metrics = route else {
             let _serving_guard = concurrency::owned_permit(&self.serving).await;
             return Ok((Bytes::from_static(b"Not found."), None));
@@ -56,18 +171,16 @@ impl Scrape {
         let collecting = concurrency::owned_permit(&self.collecting).await;
         let serving = concurrency::owned_permit(&self.serving).await;
         let registry = self.registry.clone();
+        let boundary = self.boundary.clone();
         crate::blocking::run(move || {
             // reason: a collector panic must unwind into the join and the listener's supervisor.
             let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
             let _serving_guard = serving;
             let mut bytes = Vec::new();
-            // plainstyle-allow(io-error-constructor): the endpoint has only its I/O variant for encoding errors.
-            TextEncoder::new().encode(&registry.gather(), &mut bytes).map_err(io::Error::other)?;
+            encode_metrics(&registry, boundary.as_ref(), &mut bytes)?;
             Ok((Bytes::from(bytes), Some(collecting)))
         })
-        .await
-        // plainstyle-allow(io-error-constructor): the endpoint has only its I/O variant for join errors.
-        .map_err(io::Error::other)?
+        .await?
     }
 }
 
@@ -137,8 +250,20 @@ pub(crate) async fn serve(
     first_request: Duration,
     serving: Arc<Semaphore>,
 ) -> Result<(), BoxError> {
+    serve_remote(listener, registry, None, first_request, serving).await
+}
+
+/// Serves Prometheus metrics over an inherited listener, merging remote node exposition gathered
+/// via `MetricsGather` with the serving process's local `registry`.
+pub async fn serve_remote(
+    listener: std::net::TcpListener,
+    registry: Registry,
+    boundary: Option<BoundaryClient>,
+    first_request: Duration,
+    serving: Arc<Semaphore>,
+) -> Result<(), BoxError> {
     let listener = TcpListener::from_std(listener)?;
-    let scrape = Arc::new(Scrape::new(registry, serving));
+    let scrape = Arc::new(Scrape::new(registry, boundary, serving));
     let sockets = crate::sockets::Sockets::new(MAX_CONNECTIONS, first_request);
     let (sender, mut receiver) = mpsc::channel(MAX_CONNECTIONS * usize::from(STREAMS));
     let mut server = hyper_util::server::conn::auto::Builder::new(Executor(sender));
@@ -192,12 +317,11 @@ async fn answer(
     request: http::Request<Incoming>,
     scrape: Arc<Scrape>,
     outputs: mpsc::Sender<tokio::time::Timeout<oneshot::Receiver<()>>>,
-) -> Result<http::Response<Full<Bytes>>, Error> {
+) -> Result<http::Response<Full<Bytes>>, ScrapeError> {
     let head = request.method() == http::Method::HEAD;
     let route = if request.uri().path() == "/metrics" { Route::Metrics } else { Route::Missing };
     drop(request);
-    // plainstyle-allow(io-error-constructor): the endpoint has only its I/O variant for reservation errors.
-    let output = outputs.try_reserve().map_err(io::Error::other)?;
+    let output = outputs.try_reserve().map_err(|_full| ScrapeError::OutputsFull)?;
     let mut response = http::Response::builder();
     match route {
         Route::Metrics => {

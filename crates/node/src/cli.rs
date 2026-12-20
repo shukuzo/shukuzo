@@ -77,8 +77,9 @@ pub const REPAIRED: u8 = 3;
 /// `--rpc-max-connections` raises or lowers it, with eviction at the limit.
 pub const RPC_MAX_CONNECTIONS: u32 = 100;
 
-/// The subscriptions each JSON-RPC connection holds.
-pub const RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 10_000;
+/// The subscriptions each JSON-RPC connection holds: Substrate's default (sc-cli
+/// `RPC_DEFAULT_MAX_SUBS_PER_CONN`).
+pub const RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 1024;
 
 /// The largest JSON-RPC request, in MiB: the SDK's default (sc-cli `RPC_DEFAULT_MAX_REQUEST_SIZE_MB`).
 pub const RPC_MAX_REQUEST_MEGABYTES: u32 = 15;

@@ -28,7 +28,7 @@ use crate::rpc::server::{Entries, Entry};
 use crate::service::Client;
 
 /// The SDK's `STORAGE_KEYS_PAGED_MAX_COUNT` (`substrate/client/rpc/src/state/mod.rs:45`).
-const PAGE: u32 = 1000;
+pub(crate) const PAGE: u32 = 1000;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Method {

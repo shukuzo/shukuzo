@@ -9796,6 +9796,8 @@ dependencies = [
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",
+ "shukuzo-wasm-form",
+ "shukuzo-workers",
  "signal-hook",
  "smallvec",
  "soketto",

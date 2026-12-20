@@ -4,6 +4,7 @@
 
 pub mod backfill;
 pub mod blocking;
+pub mod boundary;
 mod cast;
 pub mod cli;
 mod closing;
@@ -16,7 +17,7 @@ mod pool;
 mod prepared;
 mod probe;
 pub mod request;
-mod rpc;
+pub mod rpc;
 pub mod service;
 pub mod sockets;
 pub mod warp;

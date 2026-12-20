@@ -155,20 +155,20 @@ fn install_stack_handler() -> io::Result<Box<[u8]>> {
 }
 
 #[cfg(target_os = "linux")]
-fn limit(resource: Resource, soft: usize, hard: usize) -> io::Result<()> {
+pub(crate) fn apply_rlimit(resource: Resource, soft: usize, hard: usize) -> io::Result<()> {
     let current = Some(u64::try_from(soft).map_err(Error::other)?);
     let maximum = Some(u64::try_from(hard).map_err(Error::other)?);
     Ok(process::setrlimit(resource, Rlimit { current, maximum })?)
 }
 
 #[cfg(target_os = "linux")]
-fn inherited(name: &str) -> io::Result<usize> {
+pub(crate) fn read_env_usize(name: &str) -> io::Result<usize> {
     #[expect(clippy::disallowed_methods, reason = "the node passes its limits before startup")]
     let text = std::env::var(name).map_err(|error| Error::other(format!("{name}: {error}")))?;
     text.parse().map_err(|error| Error::other(format!("{name}: {error}")))
 }
 
-fn close_inherited() -> io::Result<()> {
+pub(crate) fn close_inherited() -> io::Result<()> {
     let linux = cfg!(target_os = "linux");
     let path = if linux { "/proc/self/fd" } else { "/dev/fd" };
     let mut descriptors = Dir::new(File::open(path)?)?;
@@ -189,7 +189,7 @@ fn close_inherited() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn map_probe(query_bytes: usize) -> io::Result<()> {
+pub(crate) fn map_probe(query_bytes: usize) -> io::Result<()> {
     let size = query_bytes + rustix::param::page_size();
     let protection = ProtFlags::READ | ProtFlags::WRITE;
     // SAFETY: the kernel chooses an unused address for a private anonymous mapping.
@@ -205,7 +205,7 @@ fn map_probe(query_bytes: usize) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe(query_bytes: usize) -> io::Result<()> {
+pub(crate) fn apply_scheduling_and_oom() -> io::Result<()> {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: pid 0 targets the calling process; param is a valid sched_param for SCHED_IDLE.
     let status = unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) };
@@ -213,7 +213,7 @@ fn probe(query_bytes: usize) -> io::Result<()> {
         return Err(Error::last_os_error());
     }
     File::options().write(true).open("/proc/self/oom_score_adj")?.write_all(b"1000")?;
-    map_probe(query_bytes)
+    Ok(())
 }
 
 fn redirect_output() -> io::Result<()> {
@@ -224,7 +224,7 @@ fn redirect_output() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn isolate_child(parent: Pid) -> io::Result<()> {
+pub(crate) fn harden_child(parent: Pid) -> io::Result<()> {
     // SAFETY: PR_SET_DUMPABLE takes an integer flag and sets only the calling process.
     let status = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     if status != 0_i32 {
@@ -235,11 +235,11 @@ fn isolate_child(parent: Pid) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn isolate_child(parent: Pid) -> io::Result<()> {
+pub(crate) fn harden_child(parent: Pid) -> io::Result<()> {
     check_parent(parent)
 }
 
-fn check_parent(parent: Pid) -> io::Result<()> {
+pub(crate) fn check_parent(parent: Pid) -> io::Result<()> {
     if process::getppid() != Some(parent) {
         return Err(Error::from(ErrorKind::BrokenPipe));
     }
@@ -278,12 +278,13 @@ fn declare<T, E: core::fmt::Display>(
 ) -> io::Result<(T, Box<[u8]>)> {
     cfg_select! {
         target_os = "linux" => {
-            let query = inherited(QUERY)?;
-            let stack = inherited(STACK)?;
-            limit(Resource::Data, query, inherited(BUDGET)?)?;
-            limit(Resource::Stack, stack, stack)?;
+            let query = read_env_usize(QUERY)?;
+            let stack = read_env_usize(STACK)?;
+            apply_rlimit(Resource::Data, query, read_env_usize(BUDGET)?)?;
+            apply_rlimit(Resource::Stack, stack, stack)?;
+            apply_scheduling_and_oom()?;
             let altstack = install_stack_handler()?;
-            probe(query)?;
+            map_probe(query)?;
             shukuzo_allocator::install(grants, query)?;
             let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
             Ok((declaration, altstack))
@@ -331,7 +332,7 @@ fn prepare_child(
     grants: UnixStream,
 ) -> io::Result<bool> {
     redirect_output()?;
-    isolate_child(parent)?;
+    harden_child(parent)?;
     // reason: the Linux kernel inherits `sigaltstack` across `fork`, while Darwin resets it to `SS_DISABLE`.
     if cfg!(not(target_os = "linux")) {
         arm_altstack(altstack)?;

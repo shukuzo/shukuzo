@@ -361,10 +361,7 @@ async fn a_bare_command_line_configures_the_derived_values() {
     assert_eq!(config.executor.runtime_cache_size, 16);
     assert_eq!(config.rpc.max_connections, cli::RPC_MAX_CONNECTIONS);
     assert_eq!(config.rpc.max_subs_per_conn, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION);
-    assert_eq!(
-        (cli::RPC_MAX_CONNECTIONS, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION),
-        (100, 10_000)
-    );
+    assert_eq!((cli::RPC_MAX_CONNECTIONS, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION), (100, 1024));
     assert_eq!(config.rpc.max_request_size, cli::RPC_MAX_REQUEST_MEGABYTES);
     assert!(config.rpc.rate_limit.is_none());
     assert_eq!(config.rpc.rate_limit_whitelisted_ips, Vec::<IpNetwork>::new());

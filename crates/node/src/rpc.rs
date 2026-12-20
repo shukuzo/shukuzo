@@ -1,3 +1,5 @@
+//! The node's JSON-RPC surface.
+//!
 //! The node's JSON-RPC: the SDK's `spawn_tasks` (`substrate/client/service/src/builder.rs:467-659`)
 //! serving the module `gen_rpc_module` builds over the store, with `state_queryStorage` and
 //! `state_queryStorageAt` answered by `QueryStorage`, `archive_v1_storageDiff` by `StorageDiff`
@@ -17,7 +19,8 @@ pub(crate) mod memo;
 mod payment;
 pub(crate) mod point;
 pub(crate) mod pq_author;
-pub(crate) mod server;
+pub mod remote;
+pub mod server;
 mod subtensor;
 
 use core::borrow::Borrow;
@@ -70,7 +73,7 @@ use crate::service::{Client, TransactionPool};
 /// Even on one CPU, each server starts at least two workers.
 const MIN_WORKERS: NonZero<usize> = NonZero::new(2).unwrap();
 
-fn serving_width(cpus: NonZero<usize>) -> NonZero<usize> {
+pub(crate) fn serving_width(cpus: NonZero<usize>) -> NonZero<usize> {
     NonZero::new(cpus.get() / 2).unwrap_or(MIN_WORKERS).max(MIN_WORKERS)
 }
 

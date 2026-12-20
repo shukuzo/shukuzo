@@ -417,7 +417,7 @@ pub(crate) struct RuntimeRow<T> {
 const COMPLETE: u32 = 4;
 
 /// A recorded version includes every field even for runtimes predating that field.
-#[derive(Debug, parity_scale_codec::Encode)]
+#[derive(Debug, Clone, PartialEq, Eq, parity_scale_codec::Encode)]
 pub struct RecordedVersion(pub RuntimeVersion);
 
 impl Decode for RecordedVersion {

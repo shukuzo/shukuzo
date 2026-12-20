@@ -20,6 +20,8 @@ use tokio::runtime::Builder;
 
 #[cfg(target_os = "linux")]
 mod linux;
+mod serve;
+mod shared_page;
 
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
@@ -334,12 +336,22 @@ fn main() {
         clippy::disallowed_methods,
         reason = "the test binary reads its inherited role before starting threads"
     )]
+    if std::env::var_os(shukuzo_workers::serve::SOCKET).is_some_and(|fd| fd == "0") {
+        serve::child_entry().unwrap();
+        return;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test binary reads its inherited role before starting threads"
+    )]
     if std::env::var_os(zygote::SOCKET).is_some_and(|fd| fd == "0") {
         zygote::run(load, serve).unwrap();
         return;
     }
     let mode = std::env::args().nth(1).unwrap_or_default();
     if mode != "node" {
+        shared_page::run();
+        serve::run();
         if cfg!(target_os = "linux") {
             check_minimum_budget();
         }

@@ -1713,3 +1713,71 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn start_serving_adopts_inherited_listeners_without_store() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let bound =
+        try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN).unwrap();
+    let mut module = RpcModule::new(());
+    let _ = module.register_method("ping", |_, _, _| "pong").unwrap();
+    let (server, _failed) = start_serving(
+        bound,
+        None,
+        &tokio::runtime::Handle::current(),
+        module,
+        None,
+        Arc::new(Semaphore::new(2)),
+        sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    assert_eq!(server.listen_addrs(), &[address]);
+    let body = Bytes::from(r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":[]}"#);
+    let response = http(address, http::Method::POST, "/", &address.to_string(), body).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(response.body()).unwrap(),
+        json!({"jsonrpc": "2.0", "id": 7, "result": "pong"})
+    );
+    drop(server);
+}
+
+#[test]
+fn bootstrap_configuration_round_trips_operator_flags() {
+    let original = RpcConfiguration {
+        addr: None,
+        methods: sc_rpc_server::RpcMethods::Safe,
+        max_connections: 7,
+        cors: Some(vec![String::from("http://allowed.example")]),
+        max_request_size: 15,
+        max_response_size: 20,
+        id_provider: None,
+        max_subs_per_conn: 1024,
+        port: 9944,
+        message_buffer_capacity: 64,
+        batch_config: RpcBatchRequestConfig::Limit(4),
+        rate_limit: Some(NonZeroU32::new(12).unwrap()),
+        rate_limit_whitelisted_ips: vec!["10.0.0.0/8".parse::<IpNetwork>().unwrap()],
+        rate_limit_trust_proxy_headers: true,
+    };
+    let encoded = encode_configuration(&original);
+    let decoded = decode_configuration(&encoded).unwrap();
+    assert!(matches!(decoded.methods, sc_rpc_server::RpcMethods::Safe));
+    assert_eq!(decoded.max_connections, original.max_connections);
+    assert_eq!(decoded.cors, original.cors);
+    assert_eq!(decoded.max_request_size, original.max_request_size);
+    assert_eq!(decoded.max_response_size, original.max_response_size);
+    assert_eq!(decoded.max_subs_per_conn, original.max_subs_per_conn);
+    assert_eq!(decoded.port, original.port);
+    assert_eq!(decoded.message_buffer_capacity, original.message_buffer_capacity);
+    assert!(matches!(decoded.batch_config, RpcBatchRequestConfig::Limit(4)));
+    assert_eq!(decoded.rate_limit, original.rate_limit);
+    assert_eq!(decoded.rate_limit_whitelisted_ips, original.rate_limit_whitelisted_ips);
+    assert_eq!(decoded.rate_limit_trust_proxy_headers, original.rate_limit_trust_proxy_headers);
+    let _ = decode_configuration(&[]).unwrap_err();
+    let mut trailing = encoded;
+    trailing.push(0);
+    let _ = decode_configuration(&trailing).unwrap_err();
+}

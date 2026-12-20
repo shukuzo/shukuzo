@@ -2,7 +2,7 @@
 
 use core::future;
 use core::num::NonZero;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use std::collections::BTreeMap;
 use std::io::{self, Error, ErrorKind, Write};
@@ -85,6 +85,30 @@ pub struct Limits {
     pub pre_fork: usize,
 }
 
+impl Limits {
+    /// Maximum concurrent workers this pool configuration can admit (`0` when SQL is disabled).
+    ///
+    /// When `query_memory > 0` is below one worker slot, returns `1` so the serving process still
+    /// opens one Flight socket and receives the node's structured four-figure refusal instead of
+    /// `Unsupported`.
+    pub fn max_workers(&self) -> io::Result<usize> {
+        if self.query_memory == 0 {
+            return Ok(0);
+        }
+        let cpu_cap = max_workers(self.cpus)?;
+        let Some((slot, _)) =
+            slot_and_minimum(self.query_bytes, self.stack_bytes, self.call_bytes, 0)
+        else {
+            return Err(Error::other("slot budget overflow"));
+        };
+        Ok(self
+            .query_memory
+            .checked_div(slot)
+            .map(|fit| cpu_cap.min(fit.max(1)))
+            .unwrap_or(cpu_cap))
+    }
+}
+
 /// The node's exact ledger at the statement's first refused ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refusal {
@@ -98,13 +122,25 @@ pub struct Refusal {
     pub query_memory: usize,
 }
 
-/// The worker's kernel status and first refused request.
+/// The worker's kernel status, first refused request, and whether the serving process preempted it.
 #[derive(Debug)]
 pub struct Ending {
     /// Unmodified wait status.
     pub status: ExitStatus,
     /// The first refusal, preserved through later grants and releases.
     pub refusal: Option<Refusal>,
+    /// Whether the serving process preempted this statement worker for pool memory.
+    pub preempted: bool,
+}
+
+impl Ending {
+    /// Whether this statement worker ended due to pool exhaustion or serving-process preemption.
+    #[must_use]
+    pub fn is_resource_exhausted(&self) -> bool {
+        self.preempted
+            || self.status.code() == Some(shukuzo_allocator::EXIT_ALLOCATION)
+            || self.refusal.is_some()
+    }
 }
 
 #[clippy::has_significant_drop]
@@ -199,6 +235,27 @@ impl Drop for Reservation {
     }
 }
 
+#[clippy::has_significant_drop]
+struct RequestTracker {
+    memory: Arc<Memory>,
+}
+
+impl RequestTracker {
+    fn new(memory: Arc<Memory>) -> Self {
+        // reason: tracks live SQL request guards so serving priority waits only while one exists.
+        let _ = memory.active_requests.fetch_add(1, Ordering::AcqRel);
+        Self { memory }
+    }
+}
+
+impl Drop for RequestTracker {
+    fn drop(&mut self) {
+        // reason: runs after `Request::slot` drops so every released byte is already visible.
+        let _ = self.memory.active_requests.fetch_sub(1, Ordering::AcqRel);
+        self.memory.freed.notify_waiters();
+    }
+}
+
 /// One call's socket, grant channel, pool charge and worker place, held until both sides finish.
 pub struct Request {
     socket: UnixStream,
@@ -206,6 +263,11 @@ pub struct Request {
     slot: Reservation,
     #[expect(dead_code, reason = "keeps the worker place held until both sides finish")]
     permit: OwnedSemaphorePermit,
+    #[expect(
+        dead_code,
+        reason = "dropped last so slot bytes return before active_requests decrements"
+    )]
+    tracker: RequestTracker,
 }
 
 impl Request {
@@ -228,7 +290,7 @@ pub struct Call {
 pub struct Pool<K> {
     requests: mpsc::Sender<oneshot::Sender<Call>>,
     key: watch::Sender<K>,
-    stack_bytes: Option<usize>,
+    memory: Arc<Memory>,
 }
 
 impl<K> Clone for Pool<K> {
@@ -236,7 +298,7 @@ impl<K> Clone for Pool<K> {
         Self {
             requests: self.requests.clone(),
             key: self.key.clone(),
-            stack_bytes: self.stack_bytes,
+            memory: Arc::clone(&self.memory),
         }
     }
 }
@@ -244,8 +306,152 @@ impl<K> Clone for Pool<K> {
 impl<K> Pool<K> {
     /// Main stack limit applied to each worker process (`None` off Linux).
     #[must_use]
-    pub const fn stack_bytes(&self) -> Option<usize> {
-        self.stack_bytes
+    pub fn stack_bytes(&self) -> Option<usize> {
+        self.memory.applied_stack
+    }
+
+    /// Returns a serving-process handle sharing this pool's `query_memory` with strict priority.
+    #[must_use]
+    pub fn serving(&self) -> ServingPool {
+        ServingPool { memory: Arc::clone(&self.memory) }
+    }
+}
+
+/// Handle sharing the `query_memory` pool with the serving-child supervisor.
+#[derive(Clone)]
+pub struct ServingPool {
+    memory: Arc<Memory>,
+}
+
+impl ServingPool {
+    /// Creates a standalone serving memory pool when no SQL worker pool is running.
+    pub fn try_standalone(limits: &Limits) -> io::Result<Self> {
+        Ok(Self { memory: Memory::try_new(limits, None)? })
+    }
+
+    /// Initial writable data floor passed to the serving child (`RLIMIT_DATA` soft limit).
+    #[must_use]
+    pub fn query_bytes(&self) -> usize {
+        self.memory.query
+    }
+
+    /// Stack limit passed to the serving child (`RLIMIT_STACK`).
+    #[must_use]
+    pub fn stack_bytes(&self) -> usize {
+        self.memory.stack
+    }
+
+    /// Total `query_memory` budget (`RLIMIT_DATA` hard limit).
+    #[must_use]
+    pub fn budget_bytes(&self) -> usize {
+        self.memory.budget
+    }
+
+    /// Reserves the serving child's initial floor, preempting active SQL workers if needed.
+    pub async fn reserve_initial(&self) -> io::Result<ServingReservation> {
+        if self.memory.budget == 0 {
+            return Ok(ServingReservation {
+                reservation: Reservation::new(Arc::clone(&self.memory), 0),
+            });
+        }
+        let Some(initial) = charge(self.memory.query) else {
+            return Err(Error::other("serving memory charge overflow"));
+        };
+        if initial > self.memory.budget {
+            return Err(Error::other(format!(
+                "query memory {} bytes is below the {initial} bytes required to start serving",
+                self.memory.budget
+            )));
+        }
+        let reservation =
+            ServingReservation { reservation: Reservation::new(Arc::clone(&self.memory), 0) };
+        if reservation.up(self.memory.query, self.memory.query).await == 0 {
+            return Err(Error::other("query memory exhausted before serving child could start"));
+        }
+        Ok(reservation)
+    }
+}
+
+#[clippy::has_significant_drop]
+struct ServingWaiter {
+    memory: Arc<Memory>,
+}
+
+impl ServingWaiter {
+    fn enter(memory: Arc<Memory>) -> Self {
+        // reason: blocks new SQL admissions and grants while the serving process waits for room.
+        let _ = memory.serving_waiters.fetch_add(1, Ordering::AcqRel);
+        Self { memory }
+    }
+}
+
+impl Drop for ServingWaiter {
+    fn drop(&mut self) {
+        // reason: resumes queued SQL admissions once the serving process finishes its ask.
+        let _ = self.memory.serving_waiters.fetch_sub(1, Ordering::AcqRel);
+        self.memory.freed.notify_waiters();
+    }
+}
+
+/// Dynamic `query_memory` reservation held by one live serving child with strict SQL preemption.
+pub struct ServingReservation {
+    reservation: Reservation,
+}
+
+impl ServingReservation {
+    /// Grows the serving child's grant to `wanted` (falling back to `needed`), preempting the
+    /// youngest active SQL statement workers whenever the pool lacks room.
+    ///
+    /// Returns `0` only when `needed` cannot fit even after every SQL statement worker is gone.
+    pub async fn up(&self, needed: usize, wanted: usize) -> usize {
+        let Some(needed_cost) = charge(needed) else { return 0 };
+        if needed_cost > self.reservation.memory.budget {
+            return 0;
+        }
+        if let Ok(granted) = self.reservation.try_up(0, needed, wanted) {
+            return granted;
+        }
+        let _waiter_guard = ServingWaiter::enter(Arc::clone(&self.reservation.memory));
+        // Bound: each pass either satisfies the grant, preempts one SQL worker, waits for a
+        // draining SQL worker/request to release its bytes, or refuses once none remain.
+        loop {
+            let notified = self.reservation.memory.freed.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if let Ok(granted) = self.reservation.try_up(0, needed, wanted) {
+                return granted;
+            }
+            match self.reservation.memory.preempt_one(needed).await {
+                PreemptOutcome::Preempted | PreemptOutcome::Draining => {
+                    notified.await;
+                }
+                PreemptOutcome::Empty => {
+                    if let Ok(granted) = self.reservation.try_up(0, needed, wanted) {
+                        return granted;
+                    }
+                    let remaining_requests = self.reservation.memory.active_requests();
+                    if remaining_requests == 0 {
+                        return 0;
+                    }
+                    let max_possible = self
+                        .reservation
+                        .held()
+                        .saturating_add(self.reservation.memory.free())
+                        .saturating_add(
+                            remaining_requests.saturating_mul(self.reservation.memory.call_cost),
+                        );
+                    if needed_cost > max_possible {
+                        return 0;
+                    }
+                    notified.await;
+                }
+            }
+        }
+    }
+
+    /// Lowers the serving child's grant to `target`, releasing freed bytes back to the pool.
+    pub fn down(&self, target: usize) -> io::Result<usize> {
+        self.reservation.down(0, target)
     }
 }
 
@@ -278,6 +484,7 @@ pub struct Supervisor<K> {
     pre_fork: usize,
     memory: Arc<Memory>,
     binary: Option<PathBuf>,
+    preempt: mpsc::Receiver<PreemptRequest>,
 }
 
 /// Initial pool state once the first zygote has loaded and frozen.
@@ -301,17 +508,46 @@ pub struct Running<K> {
     parent: Parent,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreemptOutcome {
+    Preempted,
+    Draining,
+    Empty,
+}
+
+struct PreemptRequest {
+    needed: usize,
+    reply: oneshot::Sender<PreemptOutcome>,
+}
+
 struct Memory {
     budget: usize,
     query: usize,
     stack: usize,
     applied_stack: Option<usize>,
     call: usize,
+    call_cost: usize,
     #[expect(
         clippy::disallowed_types,
-        reason = "one pool counter shared by the current and retiring zygotes and slot drops"
+        reason = "one pool counter shared by the current and retiring zygotes, serving process, and slot drops"
     )]
     remaining: AtomicUsize,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "counts serving-process grant waiters so SQL admissions and grow asks yield"
+    )]
+    serving_waiters: AtomicUsize,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "counts live SQL Request guards holding call_bytes until dropped by callers"
+    )]
+    active_requests: AtomicUsize,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "monotonic admission order for selecting the youngest active SQL statement"
+    )]
+    admissions: AtomicU64,
+    preempt: Option<mpsc::Sender<PreemptRequest>>,
     freed: Notify,
 }
 
@@ -321,9 +557,64 @@ enum Reserve {
 }
 
 impl Memory {
+    fn try_new(
+        limits: &Limits,
+        preempt: Option<mpsc::Sender<PreemptRequest>>,
+    ) -> io::Result<Arc<Self>> {
+        let bounded = cfg!(target_os = "linux");
+        let budget = if bounded { limits.query_memory } else { 0 };
+        let applied_stack = if bounded { Some(limits.stack_bytes) } else { None };
+        let call = if bounded { limits.call_bytes } else { 0 };
+        let Some(call_cost) = charge(call) else {
+            return Err(Error::other("call memory charge overflow"));
+        };
+        #[expect(
+            clippy::disallowed_types,
+            reason = "one shared pool counter for zygotes and serving"
+        )]
+        Ok(Arc::new(Self {
+            budget,
+            query: if bounded { limits.query_bytes } else { 0 },
+            stack: if bounded { limits.stack_bytes } else { 0 },
+            applied_stack,
+            call,
+            call_cost,
+            remaining: AtomicUsize::new(budget),
+            serving_waiters: AtomicUsize::new(0),
+            active_requests: AtomicUsize::new(0),
+            admissions: AtomicU64::new(0),
+            preempt,
+            freed: Notify::new(),
+        }))
+    }
+
     fn free(&self) -> usize {
         // reason: reads the current pool balance.
         self.remaining.load(Ordering::Acquire)
+    }
+
+    fn serving_waiters(&self) -> usize {
+        // reason: synchronizes with ServingWaiter enter/drop.
+        self.serving_waiters.load(Ordering::Acquire)
+    }
+
+    fn active_requests(&self) -> usize {
+        // reason: synchronizes with RequestTracker creation and drop.
+        self.active_requests.load(Ordering::Acquire)
+    }
+
+    fn next_admission(&self) -> u64 {
+        // reason: strictly monotonic sequence identifying the youngest admitted statement.
+        self.admissions.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    async fn preempt_one(&self, needed: usize) -> PreemptOutcome {
+        let Some(preempt) = &self.preempt else { return PreemptOutcome::Empty };
+        let (reply, outcome) = oneshot::channel();
+        if preempt.send(PreemptRequest { needed, reply }).await.is_err() {
+            return PreemptOutcome::Empty;
+        }
+        outcome.await.unwrap_or(PreemptOutcome::Empty)
     }
 
     fn try_reserve(self: &Arc<Self>, bytes: usize) -> Reserve {
@@ -396,19 +687,8 @@ impl Abnormal {
 pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Supervisor<K>)> {
     let max_workers = max_workers(limits.cpus)?;
     let pre_fork = limits.pre_fork.min(max_workers);
-    let bounded = cfg!(target_os = "linux");
-    let budget = if bounded { limits.query_memory } else { 0 };
-    let applied_stack = if bounded { Some(limits.stack_bytes) } else { None };
-    #[expect(clippy::disallowed_types, reason = "one shared pool counter for both zygotes")]
-    let memory = Arc::new(Memory {
-        budget,
-        query: if bounded { limits.query_bytes } else { 0 },
-        stack: if bounded { limits.stack_bytes } else { 0 },
-        applied_stack,
-        call: if bounded { limits.call_bytes } else { 0 },
-        remaining: AtomicUsize::new(budget),
-        freed: Notify::new(),
-    });
+    let (preempt_tx, preempt_rx) = mpsc::channel(4);
+    let memory = Memory::try_new(limits, Some(preempt_tx))?;
     let (requests, receiver) = mpsc::channel(max_workers);
     let (key, changes) = watch::channel(initial);
     let supervisor = Supervisor {
@@ -417,13 +697,14 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
         key: changes,
         max_workers,
         pre_fork,
-        memory,
+        memory: Arc::clone(&memory),
         binary: None,
+        preempt: preempt_rx,
     };
-    Ok((Pool { requests, key, stack_bytes: applied_stack }, supervisor))
+    Ok((Pool { requests, key, memory }, supervisor))
 }
 
-const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
+pub(crate) const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
 
 enum Phase {
     Starting(
@@ -431,7 +712,14 @@ enum Phase {
         (UnixStream, UnixStream),
     ),
     Waiting,
-    Serving(oneshot::Sender<Ending>),
+    Serving {
+        send: oneshot::Sender<Ending>,
+        admitted: u64,
+    },
+    Preempting {
+        send: oneshot::Sender<Ending>,
+        refusal: Refusal,
+    },
     Stopping,
 }
 
@@ -439,6 +727,7 @@ struct Worker {
     request: Arc<Request>,
     state: Phase,
     refusal: Option<Refusal>,
+    pending_up: Option<(usize, usize)>,
     grant_buf: [u8; shukuzo_allocator::MESSAGE_BYTES],
     grant_len: usize,
     grants_open: bool,
@@ -490,12 +779,14 @@ async fn write_bytes(stream: &net::UnixStream, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-async fn write_reply(stream: &net::UnixStream, value: usize) -> io::Result<()> {
+pub(crate) async fn write_reply(stream: &net::UnixStream, value: usize) -> io::Result<()> {
     let encoded = u64::try_from(value).map_err(Error::other)?.to_le_bytes();
     write_bytes(stream, &encoded).await
 }
 
-fn decode_message(buffer: &[u8; shukuzo_allocator::MESSAGE_BYTES]) -> (u8, usize, usize) {
+pub(crate) fn decode_message(
+    buffer: &[u8; shukuzo_allocator::MESSAGE_BYTES],
+) -> (u8, usize, usize) {
     let &[op, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7] = buffer;
     let first =
         usize::try_from(u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7])).unwrap_or(usize::MAX);
@@ -561,12 +852,12 @@ async fn action(workers: &mut [Option<Worker>], cursor: &mut usize) -> Action {
     future::poll_fn(|context| {
         for index in (*cursor..workers.len()).chain(0..*cursor) {
             let Some(Some(worker)) = workers.get_mut(index) else { continue };
-            let Phase::Serving(sender) = &mut worker.state else { continue };
+            let Phase::Serving { send: sender, admitted: _ } = &mut worker.state else { continue };
             if sender.poll_closed(context).is_ready() {
                 *cursor = index + 1;
                 return Poll::Ready(Action::Kill(index));
             }
-            if !worker.grants_open {
+            if !worker.grants_open || worker.pending_up.is_some() {
                 continue;
             }
             if let Poll::Ready(event) = poll_grants(worker, index, context) {
@@ -829,13 +1120,20 @@ impl Parent {
         let (grants_node, worker_grants) = UnixStream::pair()?;
         grants_node.set_nonblocking(true)?;
         let grants_node = net::UnixStream::from_std(grants_node)?;
-        let request = Arc::new(Request { socket, grants: grants_node, slot: pages, permit });
+        let request = Arc::new(Request {
+            socket,
+            grants: grants_node,
+            slot: pages,
+            permit,
+            tracker: RequestTracker::new(Arc::clone(&self.memory)),
+        });
         let slot = u32::try_from(index).map_err(Error::other)?;
         pass(&self.pipe, slot, &[worker_calls.as_fd(), worker_grants.as_fd()]).await?;
         *entry = Some(Worker {
             request,
             state: Phase::Starting((worker_calls, worker_grants)),
             refusal: None,
+            pending_up: None,
             grant_buf: [0_u8; shukuzo_allocator::MESSAGE_BYTES],
             grant_len: 0,
             grants_open: true,
@@ -860,7 +1158,8 @@ impl Parent {
             return Ok(Some(caller));
         }
         let (sender, status) = oneshot::channel();
-        worker.state = Phase::Serving(sender);
+        let admitted = self.memory.next_admission();
+        worker.state = Phase::Serving { send: sender, admitted };
         let call = Call { request: Arc::clone(&worker.request), status };
         // reason: losing the caller drops its receiver and cancels the slot.
         caller.send(call).unwrap_or(());
@@ -877,13 +1176,127 @@ impl Parent {
         }
         let status = ExitStatus::from_raw(self.pipe.read_i32_le().await?);
         let exited = entry.take().ok_or(ErrorKind::InvalidData)?;
-        if let Phase::Serving(send) = exited.state {
-            let ending = Ending { status, refusal: exited.refusal };
-            // reason: a cancelled call has no receiver.
-            send.send(ending).unwrap_or(());
-            return Ok(if Abnormal::is_abnormal(status) { Some(status) } else { None });
+        match exited.state {
+            Phase::Serving { send, admitted: _ } => {
+                let ending = Ending { status, refusal: exited.refusal, preempted: false };
+                // reason: a cancelled call has no receiver.
+                send.send(ending).unwrap_or(());
+                return Ok(if Abnormal::is_abnormal(status) { Some(status) } else { None });
+            }
+            Phase::Preempting { send, refusal } => {
+                // Worker process is dead and reaped; return its worker-side bytes immediately,
+                // keeping only the node-side call charge until the caller drops `Call.request`.
+                let release = exited.request.slot.held().saturating_sub(self.memory.call_cost);
+                exited.request.slot.release(release);
+                let preempted = status.signal() == Some(libc::SIGKILL);
+                let ending = Ending {
+                    status,
+                    refusal: if preempted {
+                        Some(exited.refusal.unwrap_or(refusal))
+                    } else {
+                        exited.refusal
+                    },
+                    preempted,
+                };
+                // reason: a cancelled call has no receiver.
+                send.send(ending).unwrap_or(());
+                return Ok(if !preempted && Abnormal::is_abnormal(status) {
+                    Some(status)
+                } else {
+                    None
+                });
+            }
+            Phase::Starting(_) | Phase::Waiting | Phase::Stopping => {}
         }
         Ok(None)
+    }
+
+    async fn preempt_youngest(&mut self, asked_bytes: usize) -> io::Result<PreemptOutcome> {
+        let mut youngest: Option<(usize, u64)> = None;
+        for (index, entry) in self.workers.iter().enumerate() {
+            let Some(worker) = entry.as_ref() else { continue };
+            match worker.state {
+                Phase::Serving { send: _, admitted } => {
+                    if youngest.is_none_or(|(_, best)| admitted > best) {
+                        youngest = Some((index, admitted));
+                    }
+                }
+                Phase::Starting(_)
+                | Phase::Waiting
+                | Phase::Preempting { send: _, refusal: _ }
+                | Phase::Stopping => {}
+            }
+        }
+        if let Some((index, _)) = youngest {
+            let worker = self
+                .workers
+                .get_mut(index)
+                .and_then(Option::as_mut)
+                .ok_or(ErrorKind::InvalidData)?;
+            let base = self.memory.stack + self.memory.call;
+            let held = worker.request.slot.held();
+            let current = (held - held / (PAGE_ENTRIES + 1)).saturating_sub(base);
+            let refusal = Refusal {
+                asked_bytes,
+                limit_bytes: current,
+                free_bytes: self.memory.free(),
+                query_memory: self.memory.budget,
+            };
+            let previous = core::mem::replace(&mut worker.state, Phase::Stopping);
+            let Phase::Serving { send, admitted: _ } = previous else {
+                return Err(Error::from(ErrorKind::InvalidData));
+            };
+            worker.state = Phase::Preempting { send, refusal };
+            worker.pending_up = None;
+            worker.grants_open = false;
+            self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
+            return Ok(PreemptOutcome::Preempted);
+        }
+        let draining = self.workers.iter().any(|entry| {
+            entry.as_ref().is_some_and(|worker| {
+                matches!(worker.state, Phase::Preempting { send: _, refusal: _ } | Phase::Stopping)
+            })
+        });
+        if draining {
+            return Ok(PreemptOutcome::Draining);
+        }
+        let mut killed_prefork = false;
+        for (index, entry) in self.workers.iter_mut().enumerate() {
+            if let Some(worker) = entry.as_mut()
+                && worker.is_pre_forked()
+            {
+                worker.state = Phase::Stopping;
+                worker.pending_up = None;
+                worker.grants_open = false;
+                self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
+                killed_prefork = true;
+            }
+        }
+        if killed_prefork { Ok(PreemptOutcome::Preempted) } else { Ok(PreemptOutcome::Empty) }
+    }
+
+    async fn flush_pending_ups(&mut self) -> io::Result<()> {
+        for index in 0..self.workers.len() {
+            if self.memory.serving_waiters() > 0 {
+                break;
+            }
+            let Some(Some(worker)) = self.workers.get_mut(index) else { continue };
+            let Some((first, second)) = worker.pending_up.take() else { continue };
+            if !matches!(worker.state, Phase::Serving { send: _, admitted: _ }) {
+                continue;
+            }
+            let Some(answer) =
+                handle_worker_settle(&self.memory, worker, shukuzo_allocator::OP_UP, first, second)
+            else {
+                continue;
+            };
+            if write_reply(&worker.request.grants, answer).await.is_err() {
+                worker.grants_open = false;
+                worker.state = Phase::Stopping;
+                self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn handle(&mut self, command: Action) -> io::Result<()> {
@@ -895,6 +1308,10 @@ impl Parent {
                     .get_mut(index)
                     .and_then(Option::as_mut)
                     .ok_or(ErrorKind::InvalidData)?;
+                if op == shukuzo_allocator::OP_UP && self.memory.serving_waiters() > 0 {
+                    worker.pending_up = Some((first, second));
+                    return Ok(());
+                }
                 if let Some(answer) = handle_worker_settle(&self.memory, worker, op, first, second)
                 {
                     if write_reply(&worker.request.grants, answer).await.is_ok() {
@@ -907,6 +1324,7 @@ impl Parent {
         };
         self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
         if let Some(Some(worker)) = self.workers.get_mut(index) {
+            worker.pending_up = None;
             worker.state = Phase::Stopping;
         }
         Ok(())
@@ -926,8 +1344,11 @@ impl Parent {
         Ok(status)
     }
 
-    async fn retire(mut self) -> io::Result<Vec<ExitStatus>> {
-        let drained = self.drain().await;
+    async fn retire(
+        mut self,
+        mut preempt: Option<mpsc::Receiver<PreemptRequest>>,
+    ) -> io::Result<Vec<ExitStatus>> {
+        let drained = self.drain(&mut preempt).await;
         let status = self.finish().await?;
         if !status.success() {
             return Err(Error::other(format!("query zygote ended with {status}")));
@@ -935,26 +1356,74 @@ impl Parent {
         drained
     }
 
-    async fn drain(&mut self) -> io::Result<Vec<ExitStatus>> {
+    async fn drain(
+        &mut self,
+        preempt: &mut Option<mpsc::Receiver<PreemptRequest>>,
+    ) -> io::Result<Vec<ExitStatus>> {
         let mut abnormal = Vec::new();
         for (index, worker) in self.workers.iter().enumerate() {
             if worker.as_ref().is_some_and(Worker::is_pre_forked) {
                 self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
             }
         }
+        let memory = Arc::clone(&self.memory);
         // Bound: each exit removes one slot and no slot is refilled here.
         while self.workers.iter().any(Option::is_some) {
+            let notified = memory.freed.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if memory.serving_waiters() == 0 {
+                self.flush_pending_ups().await?;
+            }
             tokio::select! {
+                Some(request) = next_preempt(preempt) => {
+                    let outcome = self.preempt_youngest(request.needed).await?;
+                    // reason: caller may have cancelled while waiting for preemption.
+                    request.reply.send(outcome).unwrap_or(());
+                }
                 command = action(&mut self.workers, &mut self.cursor) => self.handle(command).await?,
                 slot = read_slot(&mut self.pipe, &mut self.report_slot, &mut self.report_len) => {
                     if let Some(status) = self.report(slot?).await? {
                         abnormal.push(status);
                     }
                 }
+                () = &mut notified => {}
             }
         }
         Ok(abnormal)
     }
+}
+
+async fn next_preempt(
+    preempt: &mut Option<mpsc::Receiver<PreemptRequest>>,
+) -> Option<PreemptRequest> {
+    match preempt {
+        Some(receiver) => receiver.recv().await,
+        None => future::pending().await,
+    }
+}
+
+async fn forward_preempt(
+    retiring_preempt: &mut Option<mpsc::Sender<PreemptRequest>>,
+    request: PreemptRequest,
+) {
+    if let Some(sender) = retiring_preempt {
+        match sender.send(request).await {
+            Ok(()) => return,
+            Err(failed) => {
+                *retiring_preempt = None;
+                // reason: retiring parent ended; caller receives Empty below.
+                failed.0.reply.send(PreemptOutcome::Empty).unwrap_or(());
+                return;
+            }
+        }
+    }
+    // reason: no active or retiring SQL parent exists to preempt.
+    request.reply.send(PreemptOutcome::Empty).unwrap_or(());
+}
+
+fn count_pre_forked(workers: &[Option<Worker>]) -> usize {
+    workers.iter().filter(|worker| worker.as_ref().is_some_and(Worker::is_pre_forked)).count()
 }
 
 fn record_retiring<W: Write>(
@@ -1005,11 +1474,38 @@ impl<K> Supervisor<K> {
         Ok((started, Running { supervisor: self, parent }))
     }
 
+    /// Start the initial zygote, log startup sizing, and drive generations until shutdown.
+    pub async fn run<F: FnMut(&K) -> io::Result<UnixStream>, W: Write + Send>(
+        self,
+        mut load: F,
+        output: &mut W,
+    ) -> io::Result<()> {
+        let (started, running) = self.start(&mut load).await?;
+        write_started(&started, output)?;
+        running.run(load, |_| {}, output).await
+    }
+
+    async fn handle_preempt(
+        parent: &mut Parent,
+        retiring_preempt: &mut Option<mpsc::Sender<PreemptRequest>>,
+        request: PreemptRequest,
+    ) -> io::Result<()> {
+        let outcome = parent.preempt_youngest(request.needed).await?;
+        if outcome == PreemptOutcome::Empty && retiring_preempt.is_some() {
+            forward_preempt(retiring_preempt, request).await;
+        } else {
+            // reason: caller may have cancelled while waiting for preemption.
+            request.reply.send(outcome).unwrap_or(());
+        }
+        Ok(())
+    }
+
     async fn serve<W: Write + Send>(
         &mut self,
         permits: &Arc<Semaphore>,
         parent: &mut Parent,
         retiring: &mut JoinSet<io::Result<Vec<ExitStatus>>>,
+        retiring_preempt: &mut Option<mpsc::Sender<PreemptRequest>>,
         abnormal: &mut Abnormal,
         output: &mut W,
     ) -> io::Result<bool> {
@@ -1030,7 +1526,11 @@ impl<K> Supervisor<K> {
             let notified = self.memory.freed.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
-            if !changed
+            if self.memory.serving_waiters() == 0 {
+                parent.flush_pending_ups().await?;
+            }
+            let open = !changed && self.memory.serving_waiters() == 0;
+            if open
                 && self.pending.is_some()
                 && let Some(index) = free
                 && let Reserve::Taken(guard) = self.memory.try_reserve(parent.slot_cost)
@@ -1039,18 +1539,18 @@ impl<K> Supervisor<K> {
                 self.pending = parent.admit(index, caller, guard).await?;
                 continue;
             }
-            let pre_forked = parent
-                .workers
-                .iter()
-                .filter(|worker| worker.as_ref().is_some_and(Worker::is_pre_forked))
-                .count();
+            let pre_forked = count_pre_forked(&parent.workers);
             // Leave room to admit one waiting worker even at the minimum budget.
             let pages = parent.image / PAGE_ENTRIES;
-            let can_fork = !changed
+            let can_fork = open
                 && pre_forked < self.pre_fork
                 && self.memory.free() >= pages + parent.slot_cost;
             tokio::select! {
+                Some(request) = self.preempt.recv() => {
+                    Self::handle_preempt(parent, retiring_preempt, request).await?;
+                }
                 Some(previous) = retiring.join_next(), if !retiring.is_empty() => {
+                    *retiring_preempt = None;
                     record_retiring(previous, abnormal, output)?;
                 }
                 update = self.key.changed(), if retiring.is_empty() => return Ok(update.is_ok()),
@@ -1080,6 +1580,22 @@ impl<K> Supervisor<K> {
     }
 }
 
+fn write_started<W: Write>(started: &Started, output: &mut W) -> io::Result<()> {
+    if cfg!(target_os = "linux") {
+        writeln!(
+            output,
+            "query memory {} bytes, image {} bytes, {} pool bytes, {} max workers, limit enforced",
+            started.budget, started.image, started.pool, started.max_workers
+        )
+    } else {
+        writeln!(
+            output,
+            "query memory is not bounded on this platform, {} max workers",
+            started.max_workers
+        )
+    }
+}
+
 impl<K> Running<K> {
     /// Drive the started zygote and every subsequent declaration generation until shutdown.
     /// Calls `on_started` whenever a replacement zygote generation finishes starting.
@@ -1095,20 +1611,30 @@ impl<K> Running<K> {
     ) -> io::Result<()> {
         let permits = Arc::new(Semaphore::new(self.supervisor.max_workers));
         let mut retiring = JoinSet::new();
+        let mut retiring_preempt: Option<mpsc::Sender<PreemptRequest>> = None;
         let mut abnormal = Abnormal::default();
         let mut parent = self.parent;
         // Bound: each generation ends on shutdown, a key change or loss of the control connection.
         loop {
             match self
                 .supervisor
-                .serve(&permits, &mut parent, &mut retiring, &mut abnormal, output)
+                .serve(
+                    &permits,
+                    &mut parent,
+                    &mut retiring,
+                    &mut retiring_preempt,
+                    &mut abnormal,
+                    output,
+                )
                 .await
             {
                 Ok(true) => {
-                    let _ = retiring.spawn(parent.retire());
+                    let (tx, rx) = mpsc::channel(4);
+                    retiring_preempt = Some(tx);
+                    let _ = retiring.spawn(parent.retire(Some(rx)));
                 }
                 Ok(false) => {
-                    let stopped = parent.retire().await;
+                    let stopped = parent.retire(None).await;
                     if let Some(previous) = retiring.join_next().await {
                         abnormal.record_all(&previous??, output)?;
                     }
@@ -1121,13 +1647,23 @@ impl<K> Running<K> {
                 }
             }
             let declaration = load(&self.supervisor.key.borrow_and_update())?;
-            parent = Parent::start(
+            let start = Parent::start(
                 self.supervisor.max_workers,
                 declaration,
                 Arc::clone(&self.supervisor.memory),
                 self.supervisor.binary.as_deref(),
-            )
-            .await?;
+            );
+            tokio::pin!(start);
+            // Bound: polls preemption requests while waiting for the new zygote to start so the
+            // serving process cannot deadlock against `Parent::start`.
+            parent = loop {
+                tokio::select! {
+                    started = &mut start => break started?,
+                    Some(request) = self.supervisor.preempt.recv() => {
+                        forward_preempt(&mut retiring_preempt, request).await;
+                    }
+                }
+            };
             let started =
                 Started::new(&self.supervisor.memory, &parent, self.supervisor.max_workers);
             on_started(&started);

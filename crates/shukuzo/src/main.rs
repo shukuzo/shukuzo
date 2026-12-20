@@ -11,6 +11,8 @@ use core::time::Duration;
 use core::{error, fmt};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal as _, Stderr, Stdout, Write as _};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -29,6 +31,7 @@ use sc_network::multiaddr::Protocol;
 use sc_service::{Configuration, RpcHandlers, TaskManager};
 use shukuzo_core::block::Block;
 use shukuzo_node::blocking;
+use shukuzo_node::boundary::{BoundaryClient, BoundaryError, BoundaryPool, OnFatal};
 use shukuzo_node::cli::logging::{LoggingError, event};
 use shukuzo_node::cli::output::OutputError;
 use shukuzo_node::cli::proof::ProofError;
@@ -37,6 +40,9 @@ use shukuzo_node::cli::query::Query;
 use shukuzo_node::cli::status::StatusError;
 use shukuzo_node::cli::{self, Command, ConfigurationError, Format, Interfaces, stop};
 use shukuzo_node::listener::{self, Presence};
+use shukuzo_node::rpc::remote::backend::RemoteBackend;
+use shukuzo_node::rpc::remote::services::{RemoteKeystore, RemotePool, RemoteSystem};
+use shukuzo_node::rpc::server;
 use shukuzo_node::service::{self, OpenError};
 use shukuzo_sql::boundary::ReadGate;
 use shukuzo_sql::flight::{self, DeclarationKey, Server};
@@ -287,28 +293,58 @@ impl From<StoreError> for CommandError {
     }
 }
 
-fn main() -> ExitCode {
+fn maybe_serve() -> Option<ExitCode> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the inherited control socket selects the process role before CLI startup"
+    )]
+    if std::env::var_os(shukuzo_workers::serve::SOCKET).is_some_and(|fd| fd == "0") {
+        return Some(match shukuzo_workers::serve::run(run_serving_child) {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(error)) => {
+                report_child_error("serving child", &error);
+                ExitCode::FAILURE
+            }
+            Err(error) => {
+                report_child_error("serving child", &error);
+                ExitCode::FAILURE
+            }
+        });
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "the inherited control socket selects the process role before CLI startup"
     )]
     if std::env::var_os(shukuzo_workers::zygote::SOCKET).is_some_and(|fd| fd == "0") {
-        return match shukuzo_workers::zygote::run(
-            shukuzo_sql::worker::load,
-            shukuzo_sql::worker::serve,
-        ) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "the zygote inherits the node's standard error"
-                )]
-                let mut stderr = io::stderr();
-                // reason: there is no logger or other error channel before the node starts.
-                writeln!(stderr, "query zygote: {error}").unwrap_or(());
-                ExitCode::FAILURE
-            }
-        };
+        return Some(
+            match shukuzo_workers::zygote::run(
+                shukuzo_sql::worker::load,
+                shukuzo_sql::worker::serve,
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    report_child_error("query zygote", &error);
+                    ExitCode::FAILURE
+                }
+            },
+        );
+    }
+    None
+}
+
+fn report_child_error(role: &str, error: &dyn fmt::Display) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the child process inherits the node's standard error"
+    )]
+    let mut stderr = io::stderr();
+    // reason: there is no logger or other error channel before startup completes.
+    writeln!(stderr, "{role}: {error}").unwrap_or(());
+}
+
+fn main() -> ExitCode {
+    if let Some(code) = maybe_serve() {
+        return code;
     }
     #[expect(
         clippy::disallowed_methods,
@@ -348,6 +384,351 @@ fn main() -> ExitCode {
         writeln!(stderr, "{report}").unwrap_or(());
     }
     ExitCode::FAILURE
+}
+
+/// Worker and blocking thread stack size pre-granted by the serving child before spawning threads.
+const SERVING_WORKER_STACK_BYTES: usize = server::RPC_THREAD_STACK_BYTES;
+
+/// Keepalive long enough that fixed serving blocking threads are never retired and respawned.
+const SERVING_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// Errors raised while assembling or running the isolated serving child process.
+#[derive(Debug)]
+enum ServingError {
+    Allocation,
+    Boundary(BoundaryError),
+    BoundaryFatal,
+    Io(io::Error),
+    Server(Box<dyn error::Error + Send + Sync>),
+    SharedPage { detail: &'static str, errno: Option<i32> },
+}
+
+impl fmt::Display for ServingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allocation => f.write_str("query memory refused serving thread stack grant"),
+            Self::Boundary(source) => fmt::Display::fmt(source, f),
+            Self::BoundaryFatal => f.write_str("boundary transport failed; exiting for respawn"),
+            Self::Io(source) => fmt::Display::fmt(source, f),
+            Self::Server(source) => fmt::Display::fmt(source, f),
+            Self::SharedPage { detail, errno: None } => f.write_str(detail),
+            Self::SharedPage { detail, errno: Some(errno) } => {
+                write!(f, "{detail} (errno {errno})")
+            }
+        }
+    }
+}
+
+impl error::Error for ServingError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Boundary(source) => Some(source),
+            Self::Io(source) => Some(source),
+            Self::Server(source) => Some(&**source),
+            Self::Allocation | Self::BoundaryFatal | Self::SharedPage { detail: _, errno: _ } => {
+                None
+            }
+        }
+    }
+}
+
+impl From<BoundaryError> for ServingError {
+    fn from(source: BoundaryError) -> Self {
+        Self::Boundary(source)
+    }
+}
+
+impl From<io::Error> for ServingError {
+    fn from(source: io::Error) -> Self {
+        Self::Io(source)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_shared_page(
+    descriptors: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
+) -> Result<Arc<shukuzo_workers::shared_page::SharedPageReader>, ServingError> {
+    let Some((page, wakeup)) = descriptors else {
+        return Err(ServingError::SharedPage {
+            detail: "missing shared status page descriptors",
+            errno: None,
+        });
+    };
+    let reader = shukuzo_workers::shared_page::SharedPageReader::try_from_fds(page.as_fd(), wakeup)
+        .map_err(|errno| ServingError::SharedPage {
+            detail: "failed to map shared status page",
+            errno: Some(errno.raw_os_error()),
+        })?;
+    Ok(Arc::new(reader))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_shared_page(
+    _descriptors: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
+) -> Result<Arc<shukuzo_workers::shared_page::SharedPageReader>, ServingError> {
+    Err(ServingError::SharedPage { detail: "serving child requires Linux", errno: None })
+}
+
+fn adopt_listeners(listeners: Vec<std::net::TcpListener>) -> io::Result<Vec<TcpListener>> {
+    let mut adopted = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        adopted.push(TcpListener::from_std(listener)?);
+    }
+    Ok(adopted)
+}
+
+fn prewarm_blocking_pool(
+    runtime: &tokio::runtime::Runtime,
+    count: usize,
+) -> Result<(), ServingError> {
+    runtime.block_on(async move {
+        let mut entered = Vec::with_capacity(count);
+        let mut releases = Vec::with_capacity(count);
+        let mut handles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let (go_tx, go_rx) = oneshot::channel();
+            entered.push(ready_rx);
+            releases.push(go_tx);
+            handles.push(tokio::task::spawn_blocking(move || {
+                // reason: pre-warm cancellation drops the readiness receiver and exits cleanly.
+                ready_tx.send(()).unwrap_or(());
+                // reason: releasing or dropping the gate unblocks this pre-warm thread.
+                go_rx.blocking_recv().unwrap_or(());
+            }));
+        }
+        for ready_rx in entered {
+            ready_rx.await.map_err(|error| ServingError::Server(Box::new(error)))?;
+        }
+        for go_tx in releases {
+            // reason: a pre-warm thread may have already exited on runtime cancellation.
+            go_tx.send(()).unwrap_or(());
+        }
+        for handle in handles {
+            handle.await.map_err(|error| ServingError::Server(Box::new(error)))?;
+        }
+        Ok(())
+    })
+}
+
+struct StartedServing {
+    runtime: tokio::runtime::Runtime,
+    rpc_server: Option<server::Server>,
+    rpc_failed: Option<tokio::sync::mpsc::Receiver<Box<dyn error::Error + Send + Sync>>>,
+    prometheus_failed: Option<oneshot::Receiver<Box<dyn error::Error + Send + Sync>>>,
+    flight_listeners: Vec<TcpListener>,
+    registry: substrate_prometheus_endpoint::Registry,
+}
+
+fn spawn_prometheus_server(
+    runtime: &tokio::runtime::Runtime,
+    listener: std::net::TcpListener,
+    registry: substrate_prometheus_endpoint::Registry,
+    boundary: BoundaryClient,
+    serving: Arc<tokio::sync::Semaphore>,
+) -> oneshot::Receiver<Box<dyn error::Error + Send + Sync>> {
+    let (sender, receiver) = oneshot::channel();
+    drop(runtime.spawn(async move {
+        if let Err(error) = server::prometheus::serve_remote(
+            listener,
+            registry,
+            Some(boundary),
+            shukuzo_node::sockets::FIRST_REQUEST,
+            serving,
+        )
+        .await
+        {
+            // reason: parent loop may have already exited on another fatal error.
+            drop(sender.send(error));
+        }
+    }));
+    receiver
+}
+
+fn start_serving_runtime(
+    worker_threads: usize,
+    blocking_threads: usize,
+    rpc_bound: Option<server::Bound>,
+    flight: Vec<std::net::TcpListener>,
+    prometheus: Option<std::net::TcpListener>,
+    boundary: &BoundaryClient,
+) -> Result<StartedServing, ServingError> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let _ = builder
+        .worker_threads(worker_threads)
+        .max_blocking_threads(blocking_threads)
+        .thread_keep_alive(SERVING_THREAD_KEEP_ALIVE);
+    let runtime = builder
+        .thread_name("shukuzo-serve")
+        .thread_stack_size(SERVING_WORKER_STACK_BYTES)
+        .enable_all()
+        .build()?;
+    prewarm_blocking_pool(&runtime, blocking_threads)?;
+    let registry = substrate_prometheus_endpoint::Registry::new();
+    let serving = Arc::new(tokio::sync::Semaphore::new(blocking_threads));
+    let (rpc_server, rpc_failed) = match rpc_bound {
+        Some(bound) => {
+            let (rpc_server, failed) = server::start_serving(
+                bound,
+                Some(&registry),
+                runtime.handle(),
+                server::empty_module(),
+                None,
+                Arc::clone(&serving),
+                shukuzo_node::sockets::FIRST_REQUEST,
+            )
+            .map_err(ServingError::Server)?;
+            (Some(rpc_server), Some(failed))
+        }
+        None => (None, None),
+    };
+    let flight_listeners = {
+        let _runtime_guard = runtime.enter();
+        adopt_listeners(flight)?
+    };
+    let prometheus_failed = prometheus.map(|listener| {
+        spawn_prometheus_server(&runtime, listener, registry.clone(), boundary.clone(), serving)
+    });
+    Ok(StartedServing {
+        runtime,
+        rpc_server,
+        rpc_failed,
+        prometheus_failed,
+        flight_listeners,
+        registry,
+    })
+}
+
+async fn next_rpc_failure(
+    failed: &mut Option<tokio::sync::mpsc::Receiver<Box<dyn error::Error + Send + Sync>>>,
+) -> Option<Box<dyn error::Error + Send + Sync>> {
+    match failed {
+        Some(receiver) => receiver.recv().await,
+        None => core::future::pending().await,
+    }
+}
+
+async fn next_prometheus_failure(
+    failed: &mut Option<oneshot::Receiver<Box<dyn error::Error + Send + Sync>>>,
+) -> Box<dyn error::Error + Send + Sync> {
+    match failed {
+        Some(receiver) => match receiver.await {
+            Ok(error) => error,
+            Err(error) => Box::new(error),
+        },
+        None => core::future::pending().await,
+    }
+}
+
+fn drive_serving_child(
+    started: StartedServing,
+    mut fatal_rx: tokio::sync::watch::Receiver<bool>,
+    boundary: BoundaryClient,
+    shared_page: Arc<shukuzo_workers::shared_page::SharedPageReader>,
+) -> Result<(), ServingError> {
+    let backend = Arc::new(RemoteBackend::new(boundary.clone(), Arc::clone(&shared_page)));
+    let tx_pool = Arc::new(RemotePool::new(boundary.clone(), Arc::clone(&shared_page)));
+    let keystore = Arc::new(RemoteKeystore::new(boundary.clone()));
+    let system = Arc::new(RemoteSystem::new(boundary.clone(), Arc::clone(&shared_page)));
+    let StartedServing {
+        runtime,
+        rpc_server,
+        mut rpc_failed,
+        mut prometheus_failed,
+        flight_listeners,
+        registry,
+    } = started;
+    let outcome = runtime.block_on(async move {
+        let result = tokio::select! {
+            _ = fatal_rx.wait_for(|failed| *failed) => Err(ServingError::BoundaryFatal),
+            Some(error) = next_rpc_failure(&mut rpc_failed) => Err(ServingError::Server(error)),
+            error = next_prometheus_failure(&mut prometheus_failed) => Err(ServingError::Server(error)),
+        };
+        drop(rpc_server);
+        drop(flight_listeners);
+        drop(backend);
+        drop(tx_pool);
+        drop(keystore);
+        drop(system);
+        drop(registry);
+        drop(boundary);
+        drop(shared_page);
+        result
+    });
+    runtime.shutdown_background();
+    outcome
+}
+
+fn serve_inherited<F: FnOnce() -> io::Result<()>>(
+    inherited: shukuzo_workers::serve::Inherited,
+    signal_ready: F,
+) -> Result<(), ServingError> {
+    let shared_page = open_shared_page(inherited.shared_page)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the serving child sizes its worker runtime to the CPUs it may use"
+    )]
+    let cpus = std::thread::available_parallelism()?;
+    let boundary_lanes = inherited
+        .fast
+        .len()
+        .saturating_add(inherited.control.len())
+        .saturating_add(inherited.flight_sockets.len());
+    let blocking_threads =
+        boundary_lanes.saturating_add(usize::from(inherited.prometheus.is_some())).max(1);
+    let (fatal_tx, fatal_rx) = tokio::sync::watch::channel(false);
+    let on_fatal: OnFatal = Arc::new(move |error| {
+        report_child_error("serving child boundary", error);
+        let _ = fatal_tx.send_replace(true);
+    });
+    let pool = BoundaryPool::try_new(
+        inherited.fast,
+        inherited.control,
+        inherited.flight_sockets,
+        on_fatal,
+    )?;
+    let boundary = BoundaryClient::new(Arc::new(pool));
+    let rpc_bound = if inherited.rpc.is_empty() {
+        None
+    } else {
+        let rpc_config =
+            server::decode_configuration(&inherited.payload).map_err(ServingError::Server)?;
+        Some(
+            server::try_from_listeners(&rpc_config, inherited.rpc, cpus)
+                .map_err(ServingError::Server)?,
+        )
+    };
+    let rpc_threads = rpc_bound.as_ref().map(|bound| bound.width().get()).unwrap_or(0);
+    let total_threads = cpus.get().saturating_add(blocking_threads).saturating_add(rpc_threads);
+    let stack_grant =
+        total_threads.checked_mul(SERVING_WORKER_STACK_BYTES).ok_or(ServingError::Allocation)?;
+    let started = shukuzo_allocator::try_granted(stack_grant, || {
+        start_serving_runtime(
+            cpus.get(),
+            blocking_threads,
+            rpc_bound,
+            inherited.flight,
+            inherited.prometheus,
+            &boundary,
+        )
+    })
+    .ok_or(ServingError::Allocation)??;
+    drop(inherited.payload);
+    signal_ready()?;
+    drive_serving_child(started, fatal_rx, boundary, shared_page)
+}
+
+/// Entry point of the isolated serving child process `S`.
+///
+/// Maps the shared status page, wires the three-lane `BoundaryPool` directly from the inherited
+/// descriptors, grants and pre-warms its fixed thread set, starts RPC/Prometheus servers on the
+/// inherited listeners, signals `ready` only after setup succeeds, and stays alive until a fatal
+/// boundary error or server failure triggers clean supervisor respawn.
+fn run_serving_child(
+    inherited: shukuzo_workers::serve::Inherited,
+    ready: shukuzo_workers::serve::Ready,
+) -> Result<(), ServingError> {
+    serve_inherited(inherited, || ready.signal())
 }
 
 /// The clock and values drawn for one service start.
@@ -1810,5 +2191,189 @@ mod tests {
             ))),
         )));
         assert_eq!(shukuzo_core::error::report(&stream), "table 'missing' not found");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn serving_child_refuses_non_linux_before_ready() {
+        let (fast_node, fast_child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (control_node, control_child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let inherited = shukuzo_workers::serve::Inherited {
+            rpc: Vec::new(),
+            flight: Vec::new(),
+            prometheus: None,
+            fast: vec![fast_child],
+            control: vec![control_child],
+            flight_sockets: Vec::new(),
+            shared_page: None,
+            payload: Vec::new(),
+        };
+        let mut signaled = false;
+        let result = crate::serve_inherited(inherited, || {
+            signaled = true;
+            Ok(())
+        });
+        drop((fast_node, control_node));
+        assert!(!signaled, "ready must not be signaled when setup fails");
+        assert!(
+            matches!(
+                result,
+                Err(crate::ServingError::SharedPage {
+                    detail: "serving child requires Linux",
+                    errno: None
+                })
+            ),
+            "expected explicit Linux-only SharedPage error, got {result:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serving_child_stays_alive_serving_adopted_listeners_until_fatal() {
+        let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        rpc_listener.set_nonblocking(true).unwrap();
+        let rpc_address = rpc_listener.local_addr().unwrap();
+
+        let prometheus_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        prometheus_listener.set_nonblocking(true).unwrap();
+        let prometheus_address = prometheus_listener.local_addr().unwrap();
+
+        let (fast_node, fast_child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (control_node, control_child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(
+            &shukuzo_workers::shared_page::Snapshot::initial(
+                &[0x11_u8; 32],
+                shukuzo_workers::shared_page::IS_BABE,
+            ),
+        )
+        .unwrap();
+        let page_fds = writer.open_readonly().unwrap();
+        let rpc_config = sc_service::config::RpcConfiguration {
+            addr: None,
+            methods: sc_rpc_server::RpcMethods::Safe,
+            max_connections: 7,
+            cors: Some(vec![String::from("http://allowed.example")]),
+            max_request_size: 15,
+            max_response_size: 20,
+            id_provider: None,
+            max_subs_per_conn: 1024,
+            port: 9944,
+            message_buffer_capacity: 64,
+            batch_config: sc_service::config::RpcBatchRequestConfig::Unlimited,
+            rate_limit: None,
+            rate_limit_whitelisted_ips: Vec::new(),
+            rate_limit_trust_proxy_headers: false,
+        };
+        let inherited = shukuzo_workers::serve::Inherited {
+            rpc: vec![rpc_listener],
+            flight: Vec::new(),
+            prometheus: Some(prometheus_listener),
+            fast: vec![fast_child],
+            control: vec![control_child],
+            flight_sockets: Vec::new(),
+            shared_page: Some(page_fds),
+            payload: shukuzo_node::rpc::server::encode_configuration(&rpc_config),
+        };
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let outcome = crate::serve_inherited(inherited, || {
+                ready_tx.send(()).unwrap();
+                Ok(())
+            });
+            drop(done_tx.send(outcome));
+        });
+        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Serving child must stay alive serving listeners instead of exiting in a hot loop.
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "serving child exited immediately after ready"
+        );
+
+        // Exercise the adopted JSON-RPC listener with an allowed Origin from the bootstrap payload.
+        let mut rpc_client = std::net::TcpStream::connect(rpc_address).unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[]}"#;
+        let rpc_request = format!(
+            "POST / HTTP/1.1\r\nHost: {rpc_address}\r\nOrigin: http://allowed.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::io::Write::write_all(&mut rpc_client, rpc_request.as_bytes()).unwrap();
+        let mut rpc_reply = String::new();
+        let _ = std::io::Read::read_to_string(&mut rpc_client, &mut rpc_reply).unwrap();
+        assert!(
+            rpc_reply.starts_with("HTTP/1.1 200 OK")
+                && rpc_reply.contains("\"jsonrpc\":\"2.0\"")
+                && rpc_reply.contains("access-control-allow-origin: http://allowed.example"),
+            "unexpected RPC response from serving child: {rpc_reply}"
+        );
+
+        // Verify a disallowed Origin receives no access-control-allow-origin header (proving
+        // operator Cors::Listed policy reached S instead of opening Cors::Any).
+        let mut blocked_client = std::net::TcpStream::connect(rpc_address).unwrap();
+        let blocked_request = format!(
+            "POST / HTTP/1.1\r\nHost: {rpc_address}\r\nOrigin: http://blocked.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::io::Write::write_all(&mut blocked_client, blocked_request.as_bytes()).unwrap();
+        let mut blocked_reply = String::new();
+        let _ = std::io::Read::read_to_string(&mut blocked_client, &mut blocked_reply).unwrap();
+        assert!(
+            blocked_reply.starts_with("HTTP/1.1 200 OK")
+                && !blocked_reply.to_ascii_lowercase().contains("access-control-allow-origin"),
+            "disallowed CORS origin must not receive access-control-allow-origin: {blocked_reply}"
+        );
+
+        // Answer one MetricsGather on the fast lane, then close fast_node to trigger fatal exit.
+        let metrics_server = std::thread::spawn(move || {
+            let socket = std::sync::Arc::new(fast_node);
+            let mut frames =
+                shukuzo_store::frame::Frames::new(std::sync::Arc::clone(&socket), |stream| stream);
+            let mut charge = std::sync::Arc::new(
+                shukuzo_core::memory::Budget::try_new(shukuzo_node::boundary::CALL_BYTES).unwrap(),
+            )
+            .charge(0)
+            .unwrap();
+            let request = shukuzo_node::boundary::read_request(&socket, &mut charge)
+                .unwrap()
+                .expect("expected MetricsGatherRequest");
+            let shukuzo_node::boundary::wire::Request::MetricsGather(operation) = request else {
+                panic!("expected MetricsGatherRequest, got {request:?}");
+            };
+            let node_text =
+                b"# HELP node_height Height\n# TYPE node_height counter\nnode_height 9\n".to_vec();
+            shukuzo_node::boundary::reply_op(&operation, &mut frames, Ok(&node_text)).unwrap();
+            drop(frames);
+            drop(socket);
+        });
+
+        let mut prometheus_client = std::net::TcpStream::connect(prometheus_address).unwrap();
+        let metrics_request = format!(
+            "GET /metrics HTTP/1.1\r\nHost: {prometheus_address}\r\nConnection: close\r\n\r\n"
+        );
+        std::io::Write::write_all(&mut prometheus_client, metrics_request.as_bytes()).unwrap();
+        let mut prometheus_reply = String::new();
+        let _ =
+            std::io::Read::read_to_string(&mut prometheus_client, &mut prometheus_reply).unwrap();
+        metrics_server.join().unwrap();
+        assert!(
+            prometheus_reply.starts_with("HTTP/1.1 200 OK")
+                && prometheus_reply.contains("node_height 9"),
+            "unexpected Prometheus response from serving child: {prometheus_reply}"
+        );
+
+        // Trigger a second scrape against the closed fast lane so on_fatal terminates S cleanly.
+        let mut second = std::net::TcpStream::connect(prometheus_address).unwrap();
+        std::io::Write::write_all(&mut second, metrics_request.as_bytes()).unwrap();
+        let mut ignored = Vec::new();
+        drop(std::io::Read::read_to_end(&mut second, &mut ignored));
+
+        let outcome = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        handle.join().unwrap();
+        drop((control_node, writer));
+        assert!(
+            matches!(outcome, Err(crate::ServingError::BoundaryFatal)),
+            "expected clean BoundaryFatal exit on closed boundary wire, got {outcome:?}"
+        );
     }
 }

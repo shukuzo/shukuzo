@@ -40,41 +40,15 @@ pub(crate) fn api_version(code: &crate::runtime::Code) -> Option<u32> {
     code.version().api_version(&sp_core::hashing::blake2_64(b"EthereumRuntimeRPCApi"))
 }
 
-/// Which Ethereum identity a caller is finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Target {
-    /// An Ethereum block header hash.
-    Block,
-    /// A signed Ethereum transaction hash.
-    Transaction,
-}
-
-/// Which retained native branches an Ethereum hash may name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    /// Only the canonical best chain.
-    Canonical,
-    /// Canonical history and retained forks.
-    Retained,
-}
-
-/// A query over one native publication and the forks it holds.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Lookup {
-    /// No source in the selected history contains the hash.
-    Absent,
-    /// Some native headers or Ethereum identities in them are unavailable.
-    Incomplete,
-    /// A unique occurrence in kept sources. Its transaction position is absent for a block.
-    Found {
-        /// The native header that commits the occurrence.
-        native: H256,
-        /// The Ethereum transaction index when looking up a transaction.
-        position: Option<u32>,
-    },
-    /// Two different occurrences of the same identity are visible.
-    Ambiguous,
-}
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod tags;
+pub use tags::{Lookup, Scope, Target};
 
 // The suffix is empty for a finalized header (whose number identifies it), or the displaced
 // native hash. Eight hash bytes select candidate headers; the complete digest resolves collisions.

@@ -59,8 +59,8 @@ const HEAD_DIVISOR: usize = 128;
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn reserve_bytes() -> usize {
-    // reason: single-threaded process reads its largest observed base block.
-    next_base_reserve(BASE_BLOCK.load(Ordering::Relaxed))
+    // reason: synchronizes with the largest base block published under the grant mutex.
+    next_base_reserve(BASE_BLOCK.load(Ordering::Acquire))
 }
 
 /// Reserve kept above `count + want` for unhooked allocator metadata.
@@ -102,6 +102,15 @@ pub fn granted<T, E, F: FnOnce() -> Result<T, E>>(_bytes: usize, attempt: F) -> 
     attempt()
 }
 
+#[cfg(not(target_os = "linux"))]
+/// Run a mapping attempt without a kernel data account, propagating grant refusal on Linux.
+pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
+    _bytes: usize,
+    attempt: F,
+) -> Option<Result<T, E>> {
+    Some(attempt())
+}
+
 // reason: barrier keeping the failure path out of successful allocations under LTO.
 #[cold]
 #[inline(never)]
@@ -109,7 +118,7 @@ fn failed() -> *mut u8 {
     cfg_select! {
         target_os = "linux" => {
             // reason: only allocation failure observes the socket outside settlement.
-            if GRANTS.load(Ordering::Relaxed) >= 0_i32 {
+            if GRANTS.load(Ordering::Acquire) >= 0_i32 {
                 // SAFETY: _exit takes any status and runs no cleanup that might allocate.
                 unsafe { libc::_exit(EXIT_ALLOCATION) }
             }
@@ -201,27 +210,20 @@ const fn initial_base_block(data: usize) -> usize {
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
-    reason = "standalone largest observed unhooked jemalloc base block of the single-threaded process"
+    reason = "standalone largest observed unhooked jemalloc base block, updated under GRANT"
 )]
 static BASE_BLOCK: AtomicUsize = AtomicUsize::new(INITIAL_BASE_BLOCK);
 
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
-    reason = "standalone expected writable data bytes after accounted mappings"
-)]
-static TRACKED_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_types,
-    reason = "standalone high-water writable data bytes of the single-threaded worker"
+    reason = "standalone high-water writable data bytes updated under GRANT"
 )]
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_os = "linux")]
 fn record_peak(bytes: usize) {
-    // reason: single-threaded process tracks its high-water writable data bytes.
+    // reason: tracks high-water writable data bytes across allocations.
     let _ = PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
 }
 
@@ -230,7 +232,7 @@ fn record_peak(bytes: usize) {
 #[must_use]
 pub fn peak_bytes() -> Option<usize> {
     let current = data_bytes()?;
-    // reason: single-threaded process reads and updates its high-water writable data bytes.
+    // reason: reads and updates high-water writable data bytes.
     Some(PEAK_BYTES.fetch_max(current, Ordering::Relaxed).max(current))
 }
 
@@ -244,12 +246,15 @@ pub const fn peak_bytes() -> Option<usize> {
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
-    reason = "standalone /proc/self/statm descriptor owned by the single-threaded process"
+    reason = "standalone /proc/self/statm descriptor published once at install or arm"
 )]
 static STATM: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(target_os = "linux")]
-#[expect(clippy::disallowed_types, reason = "grant socket of the single-threaded process")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "grant socket descriptor read lock-free on allocation failure, mutated under GRANT"
+)]
 static GRANTS: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(target_os = "linux")]
@@ -266,13 +271,6 @@ static FLOOR_BYTES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
-    reason = "standalone current soft RLIMIT_DATA bytes tracked by the single-threaded process"
-)]
-static SOFT_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_types,
     reason = "standalone cached system page bytes read once when installing hooks"
 )]
 static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -283,6 +281,181 @@ static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
     reason = "standalone pointer to jemalloc's default arena-0 extent hooks"
 )]
 static DEFAULT_HOOKS: AtomicPtr<extent_hooks_t> = AtomicPtr::new(ptr::null_mut());
+
+#[cfg(target_os = "linux")]
+struct Ledger {
+    tracked_bytes: usize,
+    soft_bytes: usize,
+    in_flight: usize,
+}
+
+#[cfg(target_os = "linux")]
+struct GrantMutex {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "zero-allocation pthread_mutex_t serializes extent hooks, settle, and grant socket I/O"
+    )]
+    mutex: core::cell::UnsafeCell<libc::pthread_mutex_t>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "grant ledger mutated solely while holding the enclosing pthread_mutex_t"
+    )]
+    state: core::cell::UnsafeCell<Ledger>,
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: every read and write of `state` holds `mutex` via `pthread_mutex_lock` / `pthread_mutex_unlock`.
+unsafe impl Sync for GrantMutex {}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "zero-allocation process-global mutex serializing grant settlement across threads"
+)]
+static GRANT: GrantMutex = GrantMutex {
+    mutex: core::cell::UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
+    state: core::cell::UnsafeCell::new(Ledger { tracked_bytes: 0, soft_bytes: 0, in_flight: 0 }),
+};
+
+#[cfg(target_os = "linux")]
+#[clippy::has_significant_drop]
+struct GrantGuard {
+    mutex: *mut libc::pthread_mutex_t,
+    state: *mut Ledger,
+}
+
+#[cfg(target_os = "linux")]
+impl GrantMutex {
+    fn lock(&self) -> GrantGuard {
+        let mutex = self.mutex.get();
+        // SAFETY: `mutex` is statically initialized with PTHREAD_MUTEX_INITIALIZER and never moved.
+        let status = unsafe { libc::pthread_mutex_lock(mutex) };
+        if status != 0_i32 {
+            exit_grant();
+        }
+        GrantGuard { mutex, state: self.state.get() }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl GrantGuard {
+    fn ledger(&self) -> &Ledger {
+        // SAFETY: `GrantGuard` holds exclusive ownership of the locked mutex.
+        unsafe { &*self.state }
+    }
+
+    fn ledger_mut(&mut self) -> &mut Ledger {
+        // SAFETY: `GrantGuard` holds exclusive ownership of the locked mutex.
+        unsafe { &mut *self.state }
+    }
+
+    fn apply_limit(&mut self, soft: usize) -> io::Result<()> {
+        let current = Some(u64::try_from(soft).map_err(|_overflow| io::ErrorKind::InvalidInput)?);
+        // reason: the setup path published the hard limit before installing the hooks.
+        let maximum = Some(HARD_BYTES.load(Ordering::Acquire));
+        process::setrlimit(Resource::Data, Rlimit { current, maximum })?;
+        self.ledger_mut().soft_bytes = soft;
+        Ok(())
+    }
+
+    fn open_statm(&mut self) -> io::Result<usize> {
+        let statm = fs::open(c"/proc/self/statm", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+        // reason: publishes the opened statm descriptor before enabling multi-threaded grants.
+        STATM.store(statm.into_raw_fd(), Ordering::Release);
+        let Some(current) = data_bytes() else {
+            return Err(Error::from(io::ErrorKind::InvalidData));
+        };
+        self.ledger_mut().tracked_bytes = current;
+        Ok(current)
+    }
+
+    fn settle_inner(&mut self, want: usize) -> Settlement {
+        // reason: reads the grant socket while serialized under `GRANT`.
+        let grants_fd = GRANTS.load(Ordering::Acquire);
+        if grants_fd < 0_i32 {
+            return Settlement::Inactive;
+        }
+        let Some(count) = data_bytes() else { exit_grant() };
+        record_peak(count);
+        let current = self.ledger().soft_bytes;
+        // Any jemalloc `base` mapping runs under `RLIMIT_DATA`, so `count > current` can only come
+        // from an external mapping (such as `MAP_FIXED` over `PROT_NONE`), never a `base` block.
+        if count <= current {
+            observe_base_rise(count, self.ledger().tracked_bytes);
+        }
+        let effective = if self.ledger().in_flight == 0 {
+            count
+        } else {
+            count.max(self.ledger().tracked_bytes)
+        };
+        let Some(sum) = effective.checked_add(want) else { return Settlement::Refused };
+        let Some(head) = head_bytes(effective) else { return Settlement::Refused };
+        let reserve = if want == 0 { 0 } else { reserve_bytes() };
+        let Some(minimum) = sum.checked_add(reserve) else { return Settlement::Refused };
+        // reason: reads the process floor published before enabling grants.
+        let floor = FLOOR_BYTES.load(Ordering::Acquire);
+        if current >= minimum && (want != 0 || current == floor) {
+            return Settlement::Settled(count);
+        }
+        let Some(min_rounded) = minimum.checked_next_multiple_of(GRANT_BYTES) else {
+            return Settlement::Refused;
+        };
+        let Some(wanted) =
+            sum.checked_next_multiple_of(GRANT_BYTES).and_then(|rounded| rounded.checked_add(head))
+        else {
+            return Settlement::Refused;
+        };
+        let needed = min_rounded.max(floor);
+        let target = wanted.max(floor);
+        // SAFETY: `GRANTS` owns this descriptor until `freeze` closes it under `GRANT`.
+        let socket = unsafe { BorrowedFd::borrow_raw(grants_fd) };
+        if current < needed {
+            let Some(granted) = exchange(socket, OP_UP, needed, target) else { exit_grant() };
+            if granted == 0 {
+                return Settlement::Refused;
+            }
+            if self.apply_limit(granted).is_err() {
+                exit_grant();
+            }
+        } else if current > target && current >= sum.saturating_add(head.saturating_mul(2)) {
+            if self.ledger().in_flight != 0 {
+                return Settlement::Settled(count);
+            }
+            if self.apply_limit(target).is_err() || exchange(socket, OP_DOWN, target, 0).is_none() {
+                exit_grant();
+            }
+        }
+        Settlement::Settled(count)
+    }
+
+    fn update_tracked(&mut self, count: usize, added: usize) {
+        let ledger = self.ledger_mut();
+        let base = if ledger.in_flight == 0 { count } else { ledger.tracked_bytes.max(count) };
+        ledger.tracked_bytes = base.saturating_add(added);
+    }
+
+    fn settle(&mut self, want: usize) -> bool {
+        match self.settle_inner(want) {
+            Settlement::Inactive => true,
+            Settlement::Refused => false,
+            Settlement::Settled(count) => {
+                self.update_tracked(count, want);
+                true
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GrantGuard {
+    fn drop(&mut self) {
+        // SAFETY: `GrantGuard` holds the lock acquired by `pthread_mutex_lock`.
+        let status = unsafe { libc::pthread_mutex_unlock(self.mutex) };
+        if status != 0_i32 {
+            exit_grant();
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 struct HooksTable(
@@ -330,30 +503,30 @@ fn ctl(
 /// Read writable data and stack bytes from this process's statm descriptor.
 #[must_use]
 pub fn data_bytes() -> Option<usize> {
-    // reason: only the owning process reads its descriptor.
-    let raw = STATM.load(Ordering::Relaxed);
+    // reason: synchronizes with the descriptor published at install or arm.
+    let raw = STATM.load(Ordering::Acquire);
     if raw < 0_i32 {
         return None;
     }
-    // SAFETY: open_statm owns the descriptor until freeze on the same thread.
+    // SAFETY: `STATM` stays open for the lifetime of the process until single-threaded `freeze`.
     let fd = unsafe { BorrowedFd::borrow_raw(raw) };
     let mut buffer = [0_u8; STATM_BYTES];
     let read = rustix::io::retry_on_intr(|| rustix::io::pread(fd, &mut buffer, 0)).ok()?;
     let slice = buffer.get(..read)?;
     let text = core::str::from_utf8(slice).ok()?;
     let pages: usize = text.split_ascii_whitespace().nth(STATM_DATA_FIELD)?.parse().ok()?;
-    // reason: single-threaded process reads its cached page size.
-    pages.checked_mul(PAGE_BYTES.load(Ordering::Relaxed))
+    // reason: page size is published once before enabling hooks.
+    pages.checked_mul(PAGE_BYTES.load(Ordering::Acquire))
 }
 
 #[cfg(target_os = "linux")]
-/// Wrap the zygote's arena before loading its declaration.
+/// Wrap arena 0 before loading a declaration or spawning serving threads.
 pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
     let hard = process::getrlimit(Resource::Data).maximum.ok_or(io::ErrorKind::InvalidInput)?;
-    // reason: fork preserves this hard limit.
-    HARD_BYTES.store(hard, Ordering::Relaxed);
-    // reason: single-threaded setup publishes page size before enabling hooks.
-    PAGE_BYTES.store(param::page_size(), Ordering::Relaxed);
+    // reason: fork and serving threads read this hard limit unchanged.
+    HARD_BYTES.store(hard, Ordering::Release);
+    // reason: publishes page size before enabling hooks.
+    PAGE_BYTES.store(param::page_size(), Ordering::Release);
     let mut default: *mut extent_hooks_t = ptr::null_mut();
     let mut len = size_of::<*mut extent_hooks_t>();
     let status = ctl(
@@ -369,8 +542,8 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
     if default.is_null() {
         return Err(Error::from_raw_os_error(libc::EFAULT));
     }
-    // reason: single-threaded setup publishes the default hooks pointer before registration.
-    DEFAULT_HOOKS.store(default, Ordering::Relaxed);
+    // reason: publishes the default hooks pointer before registration.
+    DEFAULT_HOOKS.store(default, Ordering::Release);
     // SAFETY: default is non-null and points to jemalloc's static extent_hooks_t table.
     let mut table = unsafe { *default };
     table.alloc = Some(extent_alloc);
@@ -389,42 +562,31 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
     if installed != 0_i32 {
         return Err(Error::from_raw_os_error(installed));
     }
-    // reason: the zygote starts under the inherited query allowance.
-    FLOOR_BYTES.store(floor, Ordering::Relaxed);
-    // reason: the initial kernel limit is in force before the first grant.
-    SOFT_BYTES.store(floor, Ordering::Relaxed);
-    let current = open_statm()?;
-    // reason: single-threaded setup bounds the largest base block before enabling grants.
-    BASE_BLOCK.store(initial_base_block(current), Ordering::Relaxed);
-    // reason: publish the socket after setting the floor and tracking state.
-    GRANTS.store(grants.into_raw_fd(), Ordering::Relaxed);
+    let mut lock = GRANT.lock();
+    // reason: publishes the floor before enabling grants.
+    FLOOR_BYTES.store(floor, Ordering::Release);
+    lock.ledger_mut().soft_bytes = floor;
+    let current = lock.open_statm()?;
+    // reason: publishes the initial base-block bound before enabling grants.
+    BASE_BLOCK.store(initial_base_block(current), Ordering::Release);
+    // reason: publishes the socket after setting the floor and tracking state.
+    GRANTS.store(grants.into_raw_fd(), Ordering::Release);
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 /// Arm a newly admitted worker after fork.
 pub fn arm(grants: UnixStream) -> io::Result<()> {
+    let mut lock = GRANT.lock();
     // reason: the zygote set the worker floor before fork.
-    apply_limit(FLOOR_BYTES.load(Ordering::Relaxed))?;
-    let current = open_statm()?;
+    let floor = FLOOR_BYTES.load(Ordering::Acquire);
+    lock.apply_limit(floor)?;
+    let current = lock.open_statm()?;
     // reason: reset the high-water mark to this worker's starting mapped image.
     PEAK_BYTES.store(current, Ordering::Relaxed);
-    // reason: publish the socket after setting the floor and tracking state.
-    GRANTS.store(grants.into_raw_fd(), Ordering::Relaxed);
+    // reason: publishes the socket after setting the floor and tracking state.
+    GRANTS.store(grants.into_raw_fd(), Ordering::Release);
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn open_statm() -> io::Result<usize> {
-    let statm = fs::open(c"/proc/self/statm", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
-    // reason: the zygote and its children each open their own statm.
-    STATM.store(statm.into_raw_fd(), Ordering::Relaxed);
-    let Some(current) = data_bytes() else {
-        return Err(Error::other("cannot read /proc/self/statm"));
-    };
-    // reason: single-threaded process records its starting data count before enabling grants.
-    TRACKED_BYTES.store(current, Ordering::Relaxed);
-    Ok(current)
 }
 
 #[cfg(target_os = "linux")]
@@ -439,26 +601,26 @@ pub fn freeze() -> io::Result<usize> {
     if purge != 0_i32 {
         return Err(Error::from_raw_os_error(purge));
     }
+    let mut lock = GRANT.lock();
     let Some(image) = data_bytes() else {
-        return Err(Error::other("cannot read /proc/self/statm"));
+        return Err(Error::from(io::ErrorKind::InvalidData));
     };
     for descriptor in [&GRANTS, &STATM] {
-        // reason: stop using both descriptors before forking.
-        let fd = descriptor.swap(-1, Ordering::Relaxed);
+        // reason: stops using both descriptors before forking.
+        let fd = descriptor.swap(-1, Ordering::AcqRel);
         if fd >= 0_i32 {
             // SAFETY: install, arm, or open_statm transferred ownership of the descriptor to this process.
             drop(unsafe { OwnedFd::from_raw_fd(fd) });
         }
     }
     // reason: the zygote alone converts its allowance into the inherited worker floor.
-    let Some(floor) = image.checked_add(FLOOR_BYTES.load(Ordering::Relaxed)) else {
-        return Err(Error::other("worker limit overflow"));
+    let Some(floor) = image.checked_add(FLOOR_BYTES.load(Ordering::Acquire)) else {
+        return Err(Error::from(io::ErrorKind::InvalidInput));
     };
     // reason: each child inherits the frozen image and its own query allowance.
-    FLOOR_BYTES.store(floor, Ordering::Relaxed);
-    // reason: workers start from the frozen image count.
-    TRACKED_BYTES.store(image, Ordering::Relaxed);
-    apply_limit(image)?;
+    FLOOR_BYTES.store(floor, Ordering::Release);
+    lock.ledger_mut().tracked_bytes = image;
+    lock.apply_limit(image)?;
     Ok(image)
 }
 
@@ -501,55 +663,54 @@ fn exchange(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Opti
 }
 
 #[cfg(target_os = "linux")]
-fn apply_limit(soft: usize) -> io::Result<()> {
-    let current = Some(u64::try_from(soft).map_err(|_overflow| io::ErrorKind::InvalidInput)?);
-    // reason: the zygote published its hard limit before installing the hooks.
-    let maximum = Some(HARD_BYTES.load(Ordering::Relaxed));
-    process::setrlimit(Resource::Data, Rlimit { current, maximum })?;
-    // reason: only the process changing its limit reads it during settlement.
-    SOFT_BYTES.store(soft, Ordering::Relaxed);
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-// A link can allocate and free metadata before mapping the file it asked for.
-#[expect(
-    clippy::disallowed_types,
-    reason = "the single-threaded worker's extent hooks observe nested mapping attempts"
-)]
-static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(target_os = "linux")]
 #[clippy::has_significant_drop]
 struct InFlight;
 
 #[cfg(target_os = "linux")]
-impl InFlight {
-    fn enter() -> Self {
-        // reason: only the worker thread enters and leaves a mapping attempt.
-        let _ = IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
-        Self
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut lock = GRANT.lock();
+        lock.ledger_mut().in_flight -= 1;
+        let _ = lock.settle(0);
     }
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        // reason: each attempt ends once, including on unwind.
-        let _ = IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+#[derive(Clone, Copy)]
+enum GrantPolicy {
+    BestEffort,
+    Required,
+}
+
+#[cfg(target_os = "linux")]
+fn enter_in_flight(bytes: usize, policy: GrantPolicy) -> Option<InFlight> {
+    let mut lock = GRANT.lock();
+    let settled = lock.settle(bytes);
+    if matches!(policy, GrantPolicy::Required) && !settled {
+        return None;
     }
+    lock.ledger_mut().in_flight += 1;
+    Some(InFlight)
 }
 
 #[cfg(target_os = "linux")]
 /// Keep the mapping's grant through allocations made while linking the file.
 pub fn granted<T, E, F: FnOnce() -> Result<T, E>>(bytes: usize, attempt: F) -> Result<T, E> {
-    let _ = settle(bytes);
-    let outcome = {
-        let _guard = InFlight::enter();
-        attempt()
-    };
-    let _ = settle(0);
-    outcome
+    let _in_flight_guard = enter_in_flight(bytes, GrantPolicy::BestEffort);
+    attempt()
+}
+
+#[cfg(target_os = "linux")]
+/// Reserve `bytes` up front, returning `None` if refused, and hold the grant across `attempt`.
+///
+/// Unhooked mappings created during `attempt` (such as fixed thread stacks) stay inside
+/// `tracked_bytes` instead of inflating `BASE_BLOCK` or failing with `EAGAIN`.
+pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
+    bytes: usize,
+    attempt: F,
+) -> Option<Result<T, E>> {
+    let _in_flight_guard = enter_in_flight(bytes, GrantPolicy::Required)?;
+    Some(attempt())
 }
 
 #[cfg(target_os = "linux")]
@@ -563,93 +724,16 @@ enum Settlement {
 fn observe_base_rise(count: usize, expected: usize) {
     let rise = count.saturating_sub(expected);
     if rise >= HUGEPAGE_BYTES {
-        // reason: single-threaded process tracks the largest unhooked jemalloc base block.
-        let _ = BASE_BLOCK.fetch_max(rise, Ordering::Relaxed);
+        // reason: publishes the largest unhooked jemalloc base block while holding `GRANT`.
+        let _ = BASE_BLOCK.fetch_max(rise, Ordering::Release);
     }
-}
-
-#[cfg(target_os = "linux")]
-fn settle_inner(want: usize) -> Settlement {
-    // reason: single-threaded process reads its own grant descriptor.
-    let grants_fd = GRANTS.load(Ordering::Relaxed);
-    if grants_fd < 0_i32 {
-        return Settlement::Inactive;
-    }
-    let Some(count) = data_bytes() else { exit_grant() };
-    record_peak(count);
-    // reason: single-threaded process reads its own current soft limit.
-    let current = SOFT_BYTES.load(Ordering::Relaxed);
-    // Any jemalloc `base` mapping runs under `RLIMIT_DATA`, so `count > current` can only come
-    // from an external mapping (such as `MAP_FIXED` over `PROT_NONE`), never a `base` block.
-    if count <= current {
-        // reason: single-threaded process compares statm against accounted mappings.
-        observe_base_rise(count, TRACKED_BYTES.load(Ordering::Relaxed));
-    }
-    let Some(sum) = count.checked_add(want) else { return Settlement::Refused };
-    let Some(head) = head_bytes(count) else { return Settlement::Refused };
-    let reserve = if want == 0 { 0 } else { reserve_bytes() };
-    let Some(minimum) = sum.checked_add(reserve) else { return Settlement::Refused };
-    // reason: single-threaded process reads its own floor limit.
-    let floor = FLOOR_BYTES.load(Ordering::Relaxed);
-    if current >= minimum && (want != 0 || current == floor) {
-        return Settlement::Settled(count);
-    }
-    let Some(min_rounded) = minimum.checked_next_multiple_of(GRANT_BYTES) else {
-        return Settlement::Refused;
-    };
-    let Some(wanted) =
-        sum.checked_next_multiple_of(GRANT_BYTES).and_then(|rounded| rounded.checked_add(head))
-    else {
-        return Settlement::Refused;
-    };
-    let needed = min_rounded.max(floor);
-    let target = wanted.max(floor);
-    // SAFETY: install or arm owns the socket until freeze on the same thread.
-    let socket = unsafe { BorrowedFd::borrow_raw(grants_fd) };
-    if current < needed {
-        let Some(granted) = exchange(socket, OP_UP, needed, target) else { exit_grant() };
-        if granted == 0 {
-            return Settlement::Refused;
-        }
-        if apply_limit(granted).is_err() {
-            exit_grant();
-        }
-    } else if current > target && current >= sum.saturating_add(head.saturating_mul(2)) {
-        // reason: a nested free cannot return the grant of a mapping still in progress.
-        if IN_FLIGHT.load(Ordering::Relaxed) != 0 {
-            return Settlement::Settled(count);
-        }
-        if apply_limit(target).is_err() || exchange(socket, OP_DOWN, target, 0).is_none() {
-            exit_grant();
-        }
-    }
-    Settlement::Settled(count)
-}
-
-#[cfg(target_os = "linux")]
-fn update_tracked(count: usize, added: usize) {
-    // reason: single-threaded process checks whether an outer granted mapping is in progress.
-    let base = if IN_FLIGHT.load(Ordering::Relaxed) == 0 {
-        count
-    } else {
-        // reason: single-threaded process keeps outer in-flight mapping bytes accounted.
-        TRACKED_BYTES.load(Ordering::Relaxed).max(count)
-    };
-    // reason: single-threaded process publishes updated accounted bytes.
-    TRACKED_BYTES.store(base.saturating_add(added), Ordering::Relaxed);
 }
 
 #[cfg(target_os = "linux")]
 /// Ask for the kernel count plus the next mapping, or release unused headroom.
 pub fn settle(want: usize) -> bool {
-    match settle_inner(want) {
-        Settlement::Inactive => true,
-        Settlement::Refused => false,
-        Settlement::Settled(count) => {
-            update_tracked(count, want);
-            true
-        }
-    }
+    let mut lock = GRANT.lock();
+    lock.settle(want)
 }
 
 #[cfg(target_os = "linux")]
@@ -669,17 +753,18 @@ unsafe extern "C" fn extent_alloc(
     arena_ind: c_uint,
 ) -> *mut c_void {
     // reason: default hooks pointer was published before registration.
-    let default = DEFAULT_HOOKS.load(Ordering::Relaxed);
+    let default = DEFAULT_HOOKS.load(Ordering::Acquire);
     // SAFETY: jemalloc's default extent_hooks_t lives for the process lifetime.
     let Some(alloc_fn) = (unsafe { (*default).alloc }) else { return ptr::null_mut() };
     let extra = if new_addr.is_null() {
-        // reason: single-threaded process reads its cached page size.
-        alignment.saturating_sub(PAGE_BYTES.load(Ordering::Relaxed))
+        // reason: page size was published before registration.
+        alignment.saturating_sub(PAGE_BYTES.load(Ordering::Acquire))
     } else {
         0
     };
     let Some(want) = size.checked_add(extra) else { return ptr::null_mut() };
-    let settled = match settle_inner(want) {
+    let mut lock = GRANT.lock();
+    let settled = match lock.settle_inner(want) {
         Settlement::Refused => return ptr::null_mut(),
         Settlement::Inactive => None,
         Settlement::Settled(count) => Some(count),
@@ -691,9 +776,9 @@ unsafe extern "C" fn extent_alloc(
         if added > 0 {
             record_peak(count.saturating_add(added));
         }
-        update_tracked(count, added);
+        lock.update_tracked(count, added);
         if mapped.is_null() {
-            let _ = settle(0);
+            let _ = lock.settle(0);
         }
     }
     mapped
@@ -714,20 +799,19 @@ unsafe extern "C" fn extent_dalloc(
     arena_ind: c_uint,
 ) -> bool {
     // reason: default hooks pointer was published before registration.
-    let default = DEFAULT_HOOKS.load(Ordering::Relaxed);
+    let default = DEFAULT_HOOKS.load(Ordering::Acquire);
     // SAFETY: jemalloc's default extent_hooks_t lives for the process lifetime.
     let Some(dalloc_fn) = (unsafe { (*default).dalloc }) else { return true };
+    let mut lock = GRANT.lock();
     // SAFETY: forwards jemalloc's arena-0 extent deallocation request to its default hook.
     let opted_out = unsafe { dalloc_fn(default, addr, size, committed, arena_ind) };
     if opted_out {
         return true;
     }
-    // reason: single-threaded process subtracts the unmapped extent before observing base rises.
-    let previous = TRACKED_BYTES.load(Ordering::Relaxed);
-    // reason: single-threaded process records the unmapped extent size.
-    TRACKED_BYTES.store(previous.saturating_sub(size), Ordering::Relaxed);
-    if let Settlement::Settled(count) = settle_inner(0) {
-        update_tracked(count, 0);
+    let ledger = lock.ledger_mut();
+    ledger.tracked_bytes = ledger.tracked_bytes.saturating_sub(size);
+    if let Settlement::Settled(count) = lock.settle_inner(0) {
+        lock.update_tracked(count, 0);
     }
     false
 }

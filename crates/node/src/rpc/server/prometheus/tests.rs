@@ -47,7 +47,7 @@ fn counted(slots: usize, pause: Option<Pause>) -> (Scrape, Arc<AtomicUsize>, Arc
     let calls = Arc::new(AtomicUsize::new(0));
     registry.register(Box::new(Counted { metric, calls: Arc::clone(&calls), pause })).unwrap();
     let serving = Arc::new(Semaphore::new(slots));
-    (Scrape::new(registry, Arc::clone(&serving)), calls, serving)
+    (Scrape::new(registry, None, Arc::clone(&serving)), calls, serving)
 }
 
 #[tokio::test]
@@ -97,7 +97,7 @@ async fn collection_panics_return_capacity() {
         .register(Box::new(Panics(IntCounter::new("collections", "Collections").unwrap())))
         .unwrap();
     let serving = Arc::new(Semaphore::new(1));
-    let scrape = Scrape::new(registry, Arc::clone(&serving));
+    let scrape = Scrape::new(registry, None, Arc::clone(&serving));
     let collecting = Arc::clone(&scrape.collecting);
     let work = tokio::spawn(async move { scrape.bytes(Route::Metrics).await });
     let error = tokio::time::timeout(Duration::from_secs(3), work).await.unwrap().unwrap_err();

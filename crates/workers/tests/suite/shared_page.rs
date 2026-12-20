@@ -1,0 +1,248 @@
+//! Tests for the shared status page seqlock and wakeup descriptor.
+
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd as _;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::thread;
+
+#[cfg(target_os = "linux")]
+use rustix::fs::{self, Mode, OFlags};
+use rustix::io::Errno;
+#[cfg(target_os = "linux")]
+use rustix::mm::{self, MapFlags, ProtFlags};
+use shukuzo_workers::shared_page::{self, SharedPageWriter, Snapshot};
+
+fn pattern_hash(seed: u32) -> [u8; shared_page::HASH_BYTES] {
+    let bytes = seed.to_le_bytes();
+    let mut output = [0_u8; shared_page::HASH_BYTES];
+    let (chunks, _) = output.as_chunks_mut::<4>();
+    for (index, chunk) in chunks.iter_mut().enumerate() {
+        let tag = u8::try_from(index).unwrap();
+        *chunk = [bytes[0] ^ tag, bytes[1], bytes[2], bytes[3]];
+    }
+    output
+}
+
+pub(crate) fn run() {
+    initial_snapshot_flags();
+    #[cfg(target_os = "linux")]
+    {
+        round_trip_and_flags();
+        wakeup_drain_and_rearm();
+        concurrent_seqlock_consistency();
+        readonly_descriptor_rejects_write_mapping();
+    }
+    #[cfg(not(target_os = "linux"))]
+    non_linux_refuses_writer();
+}
+
+fn initial_snapshot_flags() {
+    assert_eq!(shared_page::PAGE_BYTES, 4096);
+    let genesis = pattern_hash(1);
+    let initial =
+        Snapshot::initial(&genesis, shared_page::IS_BABE | shared_page::SHOULD_HAVE_PEERS);
+    assert_eq!(initial.genesis_hash, genesis);
+    assert_eq!(initial.best_hash, genesis);
+    assert_eq!(initial.finalized_hash, genesis);
+    assert_eq!(initial.number_leaves, 1);
+    assert!(initial.is_babe());
+    assert!(initial.should_have_peers());
+    assert!(!initial.is_major_syncing());
+    assert!(!initial.has_finalized_state());
+    assert!(!initial.is_listening());
+    assert_eq!(initial.pool_maintained(), None);
+    assert_eq!(initial.block_gap(), None);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn non_linux_refuses_writer() {
+    let genesis = pattern_hash(2);
+    let initial = Snapshot::initial(&genesis, shared_page::IS_LISTENING);
+    assert_eq!(SharedPageWriter::try_new(&initial).unwrap_err(), Errno::NOSYS);
+    let reader = shared_page::SharedPageReader::from_snapshot(&initial);
+    assert_eq!(reader.snapshot(), initial);
+    assert_eq!(reader.drain_wakeup().unwrap_err(), Errno::NOSYS);
+}
+
+#[cfg(target_os = "linux")]
+fn round_trip_and_flags() {
+    let genesis = pattern_hash(1);
+    let initial = Snapshot::initial(&genesis, shared_page::SHOULD_HAVE_PEERS);
+    let writer = SharedPageWriter::try_new(&initial).unwrap();
+    let reader = writer.reader().unwrap();
+    assert_eq!(reader.snapshot(), initial);
+    assert!(!reader.snapshot().is_babe());
+
+    // Transition Aura -> BABE dynamically with block gap and explicit chain_seq.
+    writer.publish_chain(&shared_page::ChainUpdate {
+        seq: 1,
+        best_hash: pattern_hash(2),
+        best_number: 42,
+        finalized_hash: pattern_hash(3),
+        finalized_number: 40,
+        number_leaves: 3,
+        block_gap: Some((10, 20)),
+        has_finalized_state: true,
+        is_babe: true,
+    });
+    writer.publish_pool(&shared_page::PoolUpdate {
+        seq: 7,
+        status_seq: 11,
+        ready_revision: 3,
+        maintained: Some((42, pattern_hash(2))),
+        ready: 5,
+        ready_bytes: 512,
+        future: 2,
+        future_bytes: 128,
+    });
+    writer.publish_form_ready();
+    writer.publish_sync(shared_page::SyncUpdate {
+        is_major_syncing: true,
+        is_listening: true,
+        connected_peers: 12,
+    });
+
+    let got = reader.snapshot();
+    assert_eq!(got.chain_seq, 1);
+    assert_eq!(got.pool_seq, 7);
+    assert_eq!(got.status_seq, 11);
+    assert_eq!(got.ready_revision, 3);
+    assert_eq!(got.forms_seq, 1);
+    assert_eq!(got.sync_seq, 1);
+    assert_eq!(got.best_hash, pattern_hash(2));
+    assert_eq!(got.best_number, 42);
+    assert_eq!(got.finalized_hash, pattern_hash(3));
+    assert_eq!(got.finalized_number, 40);
+    assert_eq!(got.number_leaves, 3);
+    assert_eq!(got.genesis_hash, genesis);
+    assert_eq!(got.pool_maintained(), Some((42, pattern_hash(2))));
+    assert_eq!(got.block_gap(), Some((10, 20)));
+    assert_eq!((got.ready, got.ready_bytes, got.future, got.future_bytes), (5, 512, 2, 128));
+    assert_eq!(got.connected_peers, 12);
+    assert!(got.is_babe());
+    assert!(got.should_have_peers());
+    assert!(got.is_major_syncing());
+    assert!(got.has_finalized_state());
+    assert!(got.is_listening());
+    assert_eq!(writer.snapshot(), got);
+}
+
+#[cfg(target_os = "linux")]
+fn wakeup_drain_and_rearm() {
+    let writer = SharedPageWriter::try_new(&Snapshot::initial(&pattern_hash(7), 0)).unwrap();
+    let reader = writer.reader().unwrap();
+    let _ = reader.wakeup_fd();
+
+    reader.drain_wakeup().unwrap();
+    let pool_update = shared_page::PoolUpdate {
+        seq: 1,
+        status_seq: 1,
+        ready_revision: 1,
+        maintained: None,
+        ready: 1,
+        ready_bytes: 64,
+        future: 0,
+        future_bytes: 0,
+    };
+    writer.publish_pool(&pool_update);
+    writer.publish_pool(&shared_page::PoolUpdate {
+        seq: 2,
+        status_seq: 2,
+        ready_revision: 2,
+        ..pool_update
+    });
+    reader.drain_wakeup().unwrap();
+    reader.drain_wakeup().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn concurrent_seqlock_consistency() {
+    let genesis = pattern_hash(99);
+    let writer = SharedPageWriter::try_new(&Snapshot::initial(&genesis, 0)).unwrap();
+    let reader = Arc::new(writer.reader().unwrap());
+    let rounds: u32 = 20_000;
+
+    thread::scope(|scope| {
+        for _ in 0..4_usize {
+            let reader = Arc::clone(&reader);
+            let _ = scope.spawn(move || {
+                // Bound: exits once the writer publishes round `rounds`.
+                loop {
+                    let snap = reader.snapshot();
+                    assert_eq!(snap.genesis_hash, genesis);
+                    if snap.best_number > 0 {
+                        assert_eq!(snap.best_hash, pattern_hash(snap.best_number));
+                        assert_eq!(snap.finalized_hash, pattern_hash(snap.finalized_number));
+                        assert_eq!(snap.finalized_number, snap.best_number - 1);
+                        assert_eq!(snap.chain_seq, u64::from(snap.best_number));
+                        assert_eq!(snap.number_leaves, (snap.best_number % 4) + 1);
+                    }
+                    if snap.best_number == rounds {
+                        break;
+                    }
+                }
+            });
+        }
+
+        for step in 1..=rounds {
+            writer.publish_chain(&shared_page::ChainUpdate {
+                seq: u64::from(step),
+                best_hash: pattern_hash(step),
+                best_number: step,
+                finalized_hash: pattern_hash(step - 1),
+                finalized_number: step - 1,
+                number_leaves: (step % 4) + 1,
+                block_gap: None,
+                has_finalized_state: step & 1 != 0,
+                is_babe: step & 2 != 0,
+            });
+        }
+    });
+
+    let final_snap = reader.snapshot();
+    assert_eq!(final_snap.best_number, rounds);
+    assert_eq!(final_snap.best_hash, pattern_hash(rounds));
+}
+
+#[cfg(target_os = "linux")]
+fn readonly_descriptor_rejects_write_mapping() {
+    let writer = SharedPageWriter::try_new(&Snapshot::initial(&pattern_hash(9), 0)).unwrap();
+    let (page_fd, wakeup_fd) = writer.open_readonly().unwrap();
+    drop(wakeup_fd);
+    // SAFETY: probing read-write mmap against an O_RDONLY + F_SEAL_FUTURE_WRITE memfd expects EACCES/EPERM.
+    let attempt = unsafe {
+        mm::mmap(
+            core::ptr::null_mut(),
+            shared_page::PAGE_BYTES,
+            ProtFlags::READ | ProtFlags::WRITE,
+            MapFlags::SHARED,
+            &page_fd,
+            0,
+        )
+    };
+    assert!(matches!(attempt.unwrap_err(), Errno::ACCESS | Errno::PERM));
+
+    // Reopening via /proc/self/fd with O_RDWR and trying to write or mmap RW must also fail under F_SEAL_FUTURE_WRITE.
+    let proc_path = format!("/proc/self/fd/{}", page_fd.as_raw_fd());
+    match fs::open(proc_path.as_str(), OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()) {
+        Err(error) => assert!(matches!(error, Errno::ACCESS | Errno::PERM)),
+        Ok(rw_fd) => {
+            let write_error = rustix::io::write(&rw_fd, &[0_u8; 8]).unwrap_err();
+            assert_eq!(write_error, Errno::PERM);
+            // SAFETY: probing read-write mmap against an F_SEAL_FUTURE_WRITE memfd expects EPERM.
+            let rw_mmap = unsafe {
+                mm::mmap(
+                    core::ptr::null_mut(),
+                    shared_page::PAGE_BYTES,
+                    ProtFlags::READ | ProtFlags::WRITE,
+                    MapFlags::SHARED,
+                    &rw_fd,
+                    0,
+                )
+            };
+            assert_eq!(rw_mmap.unwrap_err(), Errno::PERM);
+        }
+    }
+}
