@@ -404,8 +404,8 @@ pub struct ServingConfiguration {
     pub pruning: shukuzo_store::pruning::Pruning,
     /// Whether `grandpa_genRecoveryWarpSyncCheckpoint` is mounted.
     pub warp_sync_checkpoint_rpc: bool,
-    /// Whether `--sealing` manual-seal RPC methods are mounted.
-    pub manual_seal: bool,
+    /// Method names answered directly by N's service table and forwarded by S.
+    pub service_methods: Vec<String>,
     /// Maximum concurrent off-chain runtime calls (`S` runs no block import, so all configured
     /// runtime instances are available to off-chain RPC calls).
     pub offchain_runtime_slots: NonZeroU32,
@@ -463,7 +463,7 @@ impl ServingConfiguration {
             chain_properties,
             pruning,
             warp_sync_checkpoint_rpc: run.warp_sync_checkpoint_rpc.is_some(),
-            manual_seal: run.sealing.is_some(),
+            service_methods: Vec::new(),
             offchain_runtime_slots,
             filter_seed,
             hasher_seed,
@@ -501,7 +501,7 @@ impl ServingConfiguration {
             chain_properties: wire.chain_properties,
             pruning,
             warp_sync_checkpoint_rpc: wire.warp_sync_checkpoint_rpc,
-            manual_seal: wire.manual_seal,
+            service_methods: wire.service_methods,
             offchain_runtime_slots,
             filter_seed: wire.filter_seed,
             hasher_seed: wire.hasher_seed,
@@ -556,7 +556,7 @@ impl ServingConfiguration {
             pruning_states: self.pruning.states.map(NonZeroU32::get),
             pruning_blocks: self.pruning.blocks.map(NonZeroU32::get),
             warp_sync_checkpoint_rpc: self.warp_sync_checkpoint_rpc,
-            manual_seal: self.manual_seal,
+            service_methods: self.service_methods.clone(),
             offchain_runtime_slots: self.offchain_runtime_slots.get(),
             filter_seed: self.filter_seed,
             hasher_seed: self.hasher_seed,

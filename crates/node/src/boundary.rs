@@ -925,11 +925,11 @@ impl BoundaryClient {
     /// ```
     pub fn call<Op: wire::Operation>(&self, op: Op) -> Result<Op::Reply, BoundaryError> {
         let request = op.into_request();
-        let secret = request.contains_secret();
+        let zeroize_wire = matches!(request, wire::Request::ServiceCall(_));
         let mut encoded = request.encode();
         drop(request);
         let exchanged = self.transport.exchange(&encoded, Op::LANE);
-        if secret {
+        if zeroize_wire {
             encoded.zeroize();
         }
         let bytes = exchanged?;

@@ -375,6 +375,15 @@ fn status(rpc: &str, prometheus: &str) {
             let _ = documented.insert((name.split('{').next().unwrap(), kind));
         }
     }
+    let mut type_names = BTreeSet::new();
+    for (name, _) in
+        exposition.lines().filter_map(|line| line.strip_prefix("# TYPE ")?.split_once(' '))
+    {
+        assert!(
+            type_names.insert(name),
+            "duplicate Prometheus family `{name}` in exposition: {exposition}"
+        );
+    }
     let exposed: BTreeSet<(&str, &str)> = exposition
         .lines()
         .filter_map(|line| line.strip_prefix("# TYPE ")?.split_once(' '))
@@ -439,14 +448,13 @@ fn status(rpc: &str, prometheus: &str) {
     // the call memo holds the answer of the call above beside the store's caches.
     assert!(descriptors("shukuzo_publications") >= 1, "{phases}");
     assert!(sample("shukuzo_cache_entries{cache=\"codes\"") >= 1.0, "{phases}");
-    assert!(sample("shukuzo_cache_bytes{cache=\"call_memo\"") > 0.0, "{phases}");
+    assert!(descriptors("shukuzo_call_memo_bytes") > 0, "{phases}");
     for series in [
         "shukuzo_generations{status=\"active\"",
         "shukuzo_generations{status=\"frozen\"",
         "shukuzo_generations{status=\"borrowed\"",
         "shukuzo_cache_bytes{cache=\"nodes\"",
         "shukuzo_cache_bytes{cache=\"files\"",
-        "shukuzo_cache_bytes{cache=\"call_memo\"",
         "shukuzo_cache_entries{cache=\"preparations\"",
     ] {
         assert!(sample(series) >= 0.0, "{series}: {phases}");

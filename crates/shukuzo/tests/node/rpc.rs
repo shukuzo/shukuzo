@@ -153,11 +153,23 @@ impl core::ops::Deref for ServingRpc {
 
 pub(crate) fn start_serving_node(
     listeners: service::Listeners,
+    config: sc_service::Configuration,
+    run: &cli::Run,
+    partial: service::Service,
+    started: &service::Moment,
+    sealing: Option<cli::Sealing>,
+) -> (service::Started, ServingRpc) {
+    start_serving_node_with_registry(listeners, config, run, partial, started, sealing, None)
+}
+
+fn start_serving_node_with_registry(
+    listeners: service::Listeners,
     mut config: sc_service::Configuration,
     run: &cli::Run,
     partial: service::Service,
     started: &service::Moment,
     sealing: Option<cli::Sealing>,
+    serving_registry: Option<&Registry>,
 ) -> (service::Started, ServingRpc) {
     let store = Arc::clone(&partial.parts.backend);
     let width = listeners.width();
@@ -249,8 +261,6 @@ pub(crate) fn start_serving_node(
         client_boundary.clone(),
         Arc::clone(&shared_page),
     ));
-    let remote_keystore =
-        Arc::new(shukuzo_node::rpc::remote::services::RemoteKeystore::new(client_boundary.clone()));
     let remote_system = Arc::new(shukuzo_node::rpc::remote::services::RemoteSystem::new(
         client_boundary.clone(),
         shared_page,
@@ -262,15 +272,8 @@ pub(crate) fn start_serving_node(
             .unwrap(),
     );
     let spawner = started.task_manager.spawn_handle();
-    let system_rpc_tx = remote_system.spawn(&spawner, 2);
-    let manual_seal_tx = if serving_config.manual_seal {
-        Some(shukuzo_node::rpc::remote::services::RemoteManualSeal::spawn(
-            client_boundary.clone(),
-            &spawner,
-        ))
-    } else {
-        None
-    };
+    let service_methods = boundary.static_service_methods();
+    let control_permits = Arc::new(tokio::sync::Semaphore::new(2));
     let bound = shukuzo_node::rpc::server::try_from_listeners(
         &serving_config.rpc,
         rpc_listeners,
@@ -282,13 +285,13 @@ pub(crate) fn start_serving_node(
         usize::try_from(serving_config.offchain_runtime_slots.get()).unwrap(),
     ));
     let input = Arc::clone(bound.input());
+    let rpc_registry = serving_registry.or(node_registry.as_ref());
     let remote_rpc = shukuzo_node::rpc::build(shukuzo_node::rpc::RemoteRpcParams {
         client: Arc::clone(&remote_client),
         pool: remote_pool,
-        keystore: remote_keystore,
         system: remote_system,
-        system_rpc_tx,
-        manual_seal_tx,
+        service_methods: &service_methods,
+        control_permits,
         spawner,
         serving: Arc::clone(&serving),
         runtime_slots: Arc::clone(&runtime_slots),
@@ -302,14 +305,14 @@ pub(crate) fn start_serving_node(
         clock: || tokio::time::Instant::now().into_std(),
         filter_seed: serving_config.filter_seed,
         hasher: shukuzo_store::SeedableRandomState::fixed(),
-        prometheus_registry: node_registry.as_ref(),
+        prometheus_registry: rpc_registry,
     })
     .unwrap();
     let mut rpc_module = remote_rpc.module().clone();
     let _ = rpc_module.extensions_mut().insert(DenyUnsafe::No);
     let (server, _failed) = shukuzo_node::rpc::server::start_serving(
         bound,
-        node_registry.as_ref(),
+        rpc_registry,
         &runtime,
         remote_rpc,
         id_provider,
@@ -1110,6 +1113,64 @@ async fn metrics_keep_the_published_status_while_the_store_advances() {
             "{family}{{status={status}}} must use the published observation"
         );
     }
+}
+
+#[tokio::test]
+async fn node_and_serving_prometheus_registries_are_disjoint() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = document(genesis());
+    let (mut config, command) =
+        node::configuration(&document, directory.path(), &["--sync=full"], 32);
+    let node_registry = Registry::new();
+    config.prometheus_config = Some(PrometheusConfig {
+        port: "127.0.0.1:0".parse().unwrap(),
+        registry: node_registry.clone(),
+    });
+    let (store, genesis_rooted) = node::store(&config, &command, &document).unwrap();
+    let partial = service::new_partial(&config, Arc::clone(&store), genesis_rooted).unwrap();
+    let serving_registry = Registry::new();
+    let _flight_metrics = shukuzo_sql::flight::Metrics::register(&serving_registry).unwrap();
+    let run = command.run();
+    let (started, rpc) = start_serving_node_with_registry(
+        rpc_listeners(&config, run),
+        config,
+        run,
+        partial,
+        &service::Moment::now(),
+        None,
+        Some(&serving_registry),
+    );
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "state_call",
+        "params": ["AuraApi_slot_duration", "0x"],
+    })
+    .to_string();
+    let (answer, _) = rpc.rpc_query(&call).await.unwrap();
+    assert!(answer.contains("\"result\""), "{answer}");
+
+    let node_families: BTreeSet<String> =
+        node_registry.gather().into_iter().map(|family| String::from(family.get_name())).collect();
+    let serving_families: BTreeSet<String> = serving_registry
+        .gather()
+        .into_iter()
+        .map(|family| String::from(family.get_name()))
+        .collect();
+    let closed = store.closed();
+    drop((rpc, store, started.network, started.shutdown));
+    shukuzo_test_support::service::shutdown(started.task_manager).await;
+    shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
+
+    assert!(node_families.contains("shukuzo_cache_bytes"), "{node_families:?}");
+    assert!(node_families.contains("substrate_node_roles"), "{node_families:?}");
+    assert!(serving_families.contains("shukuzo_call_memo_bytes"), "{serving_families:?}");
+    assert!(serving_families.contains("shukuzo_flight_call_seconds"), "{serving_families:?}");
+    let overlap: Vec<&String> = node_families.intersection(&serving_families).collect();
+    assert!(
+        overlap.is_empty(),
+        "node and serving registries must be disjoint; overlap={overlap:?}"
+    );
 }
 
 struct Sync;

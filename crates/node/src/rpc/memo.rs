@@ -339,7 +339,10 @@ pub(crate) fn occupancy(registry: &Registry, memo: &Memo) -> Result<(), Promethe
     let payload = Arc::downgrade(&memo.entries.lock().answers.limiter().payload);
     registry.register(Box::new(Occupancy {
         payload,
-        bytes: shukuzo_store::metrics::cache_bytes("call_memo")?,
+        bytes: Gauge::new(
+            "shukuzo_call_memo_bytes",
+            "Payload bytes held by the JSON-RPC call memo",
+        )?,
     }))
 }
 

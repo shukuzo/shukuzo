@@ -13,15 +13,20 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use futures::{SinkExt as _, channel};
+use futures::channel;
+use jsonrpsee::core::RegisterMethodError;
+use jsonrpsee::core::server::{ConnectionId, MethodCallback, Methods};
+use jsonrpsee::types::{ErrorCode, Id, Params, ResponsePayload};
+use jsonrpsee::{Extensions, RpcModule};
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
-use sc_consensus_babe::Epoch;
-use sc_consensus_epochs::ViableEpochDescriptor;
 use sc_consensus_manual_seal::EngineCommand;
-use sc_rpc::system;
-use sc_service::config::{RpcConfiguration, RpcMethods};
+use sc_consensus_manual_seal::rpc::{ManualSeal, ManualSealApiServer as _};
+use sc_rpc::author::AuthorApiServer as _;
+use sc_rpc::system::{self, SystemApiServer as _};
+use sc_rpc_api::DenyUnsafe;
+use sc_service::config::RpcConfiguration;
 use sc_transaction_pool_api::error::IntoPoolError as _;
 use sc_utils::mpsc::TracingUnboundedSender;
 use shukuzo_core::block::{Block, Header};
@@ -32,11 +37,8 @@ use shukuzo_store::runtime::RecordedVersion;
 use shukuzo_store::{Store, StoreError, ethereum};
 use shukuzo_workers::shared_page::{ChainUpdate, SharedPageWriter};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
-use sp_consensus_babe::digests::PreDigest;
-use sp_consensus_babe::{AuthorityId, Slot};
-use sp_core::crypto::{ByteArray as _, KeyTypeId, key_types};
+use sp_core::H256;
 use sp_core::traits::CallContext;
-use sp_core::{H256, ecdsa, ed25519, sr25519};
 use sp_keystore::KeystorePtr;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::BlockId;
@@ -52,37 +54,26 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use crate::boundary::wire::{
-    self, AuxGetRequest, BabeClaim, BabeEpochAuthorshipRequest, BlockChangesCursor,
-    BlockChangesReply, BlockChangesRequest, BlockHashesRequest, BlockNumbersRequest,
-    BodyRawRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, ChainEventsRequest,
-    EthLookupRequest, FlightEnding, FlightExecReply, FlightExecRequest, FlightExit,
-    HaveStateRequest, HeaderRequest, JustificationsRequest, KeyScheme, KeystoreError,
-    KeystoreGenerateNewRequest, KeystoreHasKeysRequest, KeystoreInsertRequest,
-    KeystorePublicKeysRequest, KeystoreRawKeysRequest, KeystoreSignRequest,
-    ManualSealCreateBlockRequest, ManualSealError, ManualSealFinalizeBlockRequest,
-    MetricsGatherRequest, NodeStatusRequest, PeerRecord, PoolReadyReply, PoolReadyRequest,
-    PoolRemoveRequest, PoolSnapshotReply, PoolSnapshotRequest, PoolStatusesReply,
-    PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction,
-    PqGenerateKeysRequest, Request, StateAvailability, StateCodeReply, StateCodeRequest,
-    StateGetRequest, StateHashRequest, StateNodeRequest, StatePageReply, StatePageRequest,
-    StorageChangesReply, StorageChangesRequest, SystemAddReservedPeerRequest, SystemError,
-    SystemLocalListenAddressesRequest, SystemLocalPeerIdRequest, SystemNetworkStateRequest,
-    SystemNodeRolesRequest, SystemPeersRequest, SystemRemoveReservedPeerRequest,
-    SystemReservedPeersRequest, SystemSyncStateReply, SystemSyncStateRequest, TransitionKeysReply,
-    TransitionKeysRequest, TreeLinksRequest, WireBabeError, WireBlockchainError, WireCreatedBlock,
-    WireError, WireImportResult, WireNodeRole, WirePoolError, WireRefusal,
+    self, AuxGetRequest, BlockChangesCursor, BlockChangesReply, BlockChangesRequest,
+    BlockHashesRequest, BlockNumbersRequest, BodyRawRequest, ChainEventKind, ChainEventRecord,
+    ChainEventsReply, ChainEventsRequest, EthLookupRequest, FlightEnding, FlightExecReply,
+    FlightExecRequest, FlightExit, HaveStateRequest, HeaderRequest, JustificationsRequest,
+    MetricsGatherRequest, PoolReadyReply, PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply,
+    PoolSnapshotRequest, PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply,
+    PoolSubmitRequest, PooledTransaction, Request, ServiceCallReply, ServiceCallRequest,
+    StateAvailability, StateCodeReply, StateCodeRequest, StateGetRequest, StateHashRequest,
+    StateNodeRequest, StatePageReply, StatePageRequest, StorageChangesReply, StorageChangesRequest,
+    TransitionKeysReply, TransitionKeysRequest, TreeLinksRequest, WireBlockchainError, WireError,
+    WirePoolError, WireRefusal,
 };
 use crate::boundary::{self, UnsafeGate};
 use crate::informant::Status;
 use crate::pool::{SdkError, TransactionPool, WatchMode};
 use crate::service::consensus::ConsensusMode;
-use crate::service::keystore::{Keys, Role};
+use crate::service::keystore::Keys;
 
 /// Maximum serialized payload bytes packed into one paginated reply, leaving frame envelope room.
 const MAX_PAGE_PAYLOAD_BYTES: usize = boundary::FRAME_BYTES - 1024;
-
-/// Length in bytes of a prehashed ECDSA message digest.
-const PREHASHED_DIGEST_BYTES: usize = 32;
 
 /// Maximum chain lifecycle events retained in the node's bounded chain event log.
 const MAX_CHAIN_EVENTS: usize = 4 * boundary::PAGE;
@@ -360,6 +351,99 @@ pub fn map_worker_ending(ending: &shukuzo_workers::pool::Ending) -> FlightEnding
     FlightEnding { exit, refusal: ending.refusal.map(WireRefusal::from) }
 }
 
+/// System methods kept in the serving process so static info, lock-free health, and log-filter
+/// directive memory stay under S's limit.
+const SYSTEM_CLIENT_METHODS: [&str; 8] = [
+    "system_name",
+    "system_version",
+    "system_chain",
+    "system_chainType",
+    "system_properties",
+    "system_health",
+    "system_addLogFilter",
+    "system_resetLogFilter",
+];
+
+/// Stock `Author` keystore methods served directly from N's keystore and executor.
+const AUTHOR_KEYSTORE_METHODS: [&str; 4] =
+    ["author_insertKey", "author_rotateKeys", "author_hasKey", "author_hasSessionKeys"];
+
+/// Node-owned services assembled into N's single `Methods` table.
+pub(crate) struct ServiceMethods {
+    /// Local client backing `author_rotateKeys`, `author_hasSessionKeys`, and BABE epoch start.
+    pub client: Arc<crate::service::Client>,
+    /// Store backing BABE epoch resolution.
+    pub store: Arc<Store>,
+    /// Transaction pool required by stock `Author::new` (its pool methods are stripped).
+    pub pool: Arc<TransactionPool>,
+    /// Node keystore backing `Author`'s keystore methods and BABE VRF claims.
+    pub keystore: KeystorePtr,
+    /// Optional PQ authority key manager backing `author_generatePqConsensusKeys`.
+    pub pq_keys: Option<Arc<Keys>>,
+    /// Optional `sc_rpc::system::Request` sink wired to the node's networking task.
+    pub system_rpc_tx: Option<TracingUnboundedSender<system::Request<Block>>>,
+    /// Seeded informant status watch backing `shukuzo_status`.
+    pub status: watch::Receiver<Option<Arc<Status>>>,
+    /// Active consensus mode (`Aura` vs `Babe`) backing `babe_epochAuthorship`.
+    pub consensus: watch::Receiver<Arc<ConsensusMode>>,
+    /// Optional manual-seal command channel present only under `--sealing`.
+    pub manual_seal: Option<channel::mpsc::Sender<EngineCommand<H256>>>,
+    /// Task spawner required by stock `Author::new` (subscriptions are stripped).
+    pub spawner: sc_rpc::SubscriptionTaskExecutor,
+}
+
+/// Builds N's single service `Methods` table over its real services, excluding S-owned system
+/// methods, all transaction-pool methods, and all subscriptions.
+pub(crate) fn build_service_methods(parts: ServiceMethods) -> Result<Methods, RegisterMethodError> {
+    let ServiceMethods {
+        client,
+        store,
+        pool,
+        keystore,
+        pq_keys,
+        system_rpc_tx,
+        status,
+        consensus,
+        manual_seal,
+        spawner,
+    } = parts;
+    let mut module = RpcModule::new(());
+    if let Some(system_tx) = system_rpc_tx {
+        let info = system::SystemInfo {
+            chain_name: String::new(),
+            impl_name: String::new(),
+            impl_version: String::new(),
+            properties: sc_chain_spec::Properties::new(),
+            chain_type: sc_chain_spec::ChainType::Live,
+        };
+        let mut system_module = system::System::<Block>::new(info, system_tx).into_rpc();
+        for name in SYSTEM_CLIENT_METHODS {
+            let _ = system_module.remove_method(name);
+        }
+        module.merge(system_module)?;
+    }
+    let mut author_module =
+        sc_rpc::author::Author::new(Arc::clone(&client), pool, Arc::clone(&keystore), spawner)
+            .into_rpc();
+    let drop_author: Vec<_> = author_module
+        .method_names()
+        .filter(|name| !AUTHOR_KEYSTORE_METHODS.contains(name))
+        .collect();
+    for name in drop_author {
+        let _ = author_module.remove_method(name);
+    }
+    module.merge(author_module)?;
+    module.merge(crate::rpc::babe::module(client, store, keystore, consensus)?)?;
+    if let Some(keys) = pq_keys {
+        crate::rpc::pq_author::register(&mut module, keys)?;
+    }
+    if let Some(sink) = manual_seal {
+        module.merge(ManualSeal::new(sink).into_rpc())?;
+    }
+    module.merge(crate::informant::rpc::module(status)?)?;
+    Ok(Methods::from(module))
+}
+
 /// Node-side services shared across all stateless boundary handler tasks.
 #[derive(Clone)]
 pub(crate) struct Services {
@@ -371,25 +455,15 @@ pub(crate) struct Services {
     pub chain_events: Arc<ChainEventLog>,
     /// Non-waiting runtime form tracker backing `StateForm`.
     pub forms: Arc<FormTracker>,
-    /// Keystore serving unsafe-gated signing and key management.
-    pub keystore: KeystorePtr,
-    /// Optional PQ authority key manager backing `author_generatePqConsensusKeys`.
-    pub pq_keys: Option<Arc<Keys>>,
     /// Operator-derived ceiling allowing or denying unsafe boundary operations.
     pub unsafe_gate: UnsafeGate,
     /// Fair store read-pass gate shared across boundary connections.
     pub reads: ReadGate,
-    /// Node Tokio runtime used for async Flight sockets and pool/system/seal calls.
+    /// Node Tokio runtime used for async Flight sockets and async service methods.
     pub runtime: Handle,
-    /// Optional `sc_rpc::system::Request` sink wired to the node's networking task.
-    pub system_rpc_tx: Option<TracingUnboundedSender<system::Request<Block>>>,
-    /// Informant status watch channel backing `NodeStatus`.
-    pub status: watch::Receiver<Option<Arc<Status>>>,
-    /// Active consensus mode (`Aura` vs `Babe`) backing `BabeEpochAuthorship`.
-    pub consensus: watch::Receiver<Arc<ConsensusMode>>,
-    /// Optional manual-seal command channel present only under `--sealing`.
-    pub manual_seal: Option<channel::mpsc::Sender<EngineCommand<H256>>>,
-    /// Optional Prometheus registry backing `MetricsGather`.
+    /// Single table of node-owned service methods answered over `ServiceCall`.
+    pub methods: Arc<Methods>,
+    /// Optional Prometheus registry gathered via `MetricsGather`.
     pub registry: Option<Registry>,
     /// Optional async Flight SQL worker admission bridge backing `FlightExec`.
     pub flight: Option<FlightAdmitter>,
@@ -404,16 +478,25 @@ impl Services {
     }
 }
 
-/// Derives `UnsafeGate` from `--rpc-methods`, enforcing the node's operator ceiling.
-///
-/// Returns `UnsafeGate::Deny` only under `--rpc-methods=safe` and `UnsafeGate::Allow` under
-/// `Auto` and `Unsafe`, so loopback calls admitted by the serving process under `Auto` are never
-/// rejected by the node ceiling.
-pub(crate) const fn unsafe_gate_for(config: &RpcConfiguration) -> UnsafeGate {
-    match config.methods {
-        RpcMethods::Safe => UnsafeGate::Deny,
-        RpcMethods::Auto | RpcMethods::Unsafe => UnsafeGate::Allow,
-    }
+/// Derives the node's unsafe ceiling from stock `deny_unsafe` over every configured listener
+/// (`Allow` if any configured listener answers `DenyUnsafe::No`, otherwise `Deny`).
+pub(crate) fn unsafe_ceiling(config: &RpcConfiguration) -> UnsafeGate {
+    let allows = match &config.addr {
+        Some(endpoints) => endpoints.iter().any(|endpoint| {
+            matches!(
+                sc_rpc_server::utils::deny_unsafe(&endpoint.listen_addr, &endpoint.rpc_methods),
+                DenyUnsafe::No
+            )
+        }),
+        None => {
+            let loopback = core::net::SocketAddr::new(
+                core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST),
+                config.port,
+            );
+            matches!(sc_rpc_server::utils::deny_unsafe(&loopback, &config.methods), DenyUnsafe::No)
+        }
+    };
+    if allows { UnsafeGate::Allow } else { UnsafeGate::Deny }
 }
 
 #[clippy::has_significant_drop]
@@ -826,24 +909,6 @@ impl Dispatcher<'_> {
         boundary::reply_op(op, self.frames, reply.as_ref())
     }
 
-    fn service<Op: wire::Operation + Copy>(
-        &mut self,
-        op: Op,
-        work: fn(Op, &Services) -> Result<Op::Reply, WireError>,
-    ) -> Result<(), FrameError> {
-        let reply = work(op, self.services);
-        boundary::reply_op(&op, self.frames, reply.as_ref())
-    }
-
-    fn ask<Op: wire::Operation>(
-        &mut self,
-        op: &Op,
-        work: fn(&Op, &Services) -> Result<Op::Reply, WireError>,
-    ) -> Result<(), FrameError> {
-        let reply = work(op, self.services);
-        boundary::reply_op(op, self.frames, reply.as_ref())
-    }
-
     fn charged<Op: wire::Operation + Copy>(
         &mut self,
         op: Op,
@@ -877,47 +942,6 @@ impl Dispatcher<'_> {
         work: fn(&Op, &TransactionPool, &mut Charge) -> Result<Op::Reply, WireError>,
     ) -> Result<(), FrameError> {
         let reply = work(op, &self.services.pool, self.charge);
-        boundary::reply_op(op, self.frames, reply.as_ref())
-    }
-
-    fn keystore<Op: wire::Operation>(
-        &mut self,
-        op: &Op,
-        work: fn(&Op, &KeystorePtr) -> Result<Op::Reply, WireError>,
-    ) -> Result<(), FrameError> {
-        let reply = work(op, &self.services.keystore);
-        boundary::reply_op(op, self.frames, reply.as_ref())
-    }
-
-    fn keystore_val<Op: wire::Operation + Copy>(
-        &mut self,
-        op: Op,
-        work: fn(Op, &KeystorePtr) -> Result<Op::Reply, WireError>,
-    ) -> Result<(), FrameError> {
-        let reply = work(op, &self.services.keystore);
-        boundary::reply_op(&op, self.frames, reply.as_ref())
-    }
-
-    fn keystore_ok<Op: wire::Operation>(
-        &mut self,
-        op: &Op,
-        work: fn(&Op, &KeystorePtr) -> Op::Reply,
-    ) -> Result<(), FrameError> {
-        let reply = Ok(work(op, &self.services.keystore));
-        boundary::reply_op(op, self.frames, reply.as_ref())
-    }
-
-    fn keystore_val_ok<Op: wire::Operation + Copy>(
-        &mut self,
-        op: Op,
-        work: fn(Op, &KeystorePtr) -> Op::Reply,
-    ) -> Result<(), FrameError> {
-        let reply = Ok(work(op, &self.services.keystore));
-        boundary::reply_op(&op, self.frames, reply.as_ref())
-    }
-
-    fn pq_keys(&mut self, op: &PqGenerateKeysRequest) -> Result<(), FrameError> {
-        let reply = handle_pq_generate_keys(op, self.services.pq_keys.as_deref());
         boundary::reply_op(op, self.frames, reply.as_ref())
     }
 
@@ -968,34 +992,9 @@ impl Dispatcher<'_> {
             Request::PoolReady(op) => self.pool(op, handle_pool_ready),
             Request::PoolSnapshot(op) => self.pool(op, handle_pool_snapshot),
             Request::PoolRemove(op) => self.ask_charged(&op, handle_pool_remove),
-            Request::SystemLocalPeerId(op) => self.service(op, handle_system_local_peer_id),
-            Request::SystemLocalListenAddresses(op) => {
-                self.service(op, handle_system_listen_addresses)
-            }
-            Request::SystemPeers(op) => self.service(op, handle_system_peers),
-            Request::SystemNetworkState(op) => self.charged(op, handle_system_network_state),
-            Request::SystemAddReservedPeer(op) => self.ask(&op, handle_system_add_reserved_peer),
-            Request::SystemRemoveReservedPeer(op) => {
-                self.ask(&op, handle_system_remove_reserved_peer)
-            }
-            Request::SystemNodeRoles(op) => self.service(op, handle_system_node_roles),
-            Request::SystemSyncState(op) => self.service(op, handle_system_sync_state),
-            Request::SystemReservedPeers(op) => self.service(op, handle_system_reserved_peers),
-            Request::NodeStatus(op) => self.charged(op, handle_node_status),
+            Request::ServiceCall(op) => self.ask_charged(&op, handle_service_call),
             Request::MetricsGather(op) => self.charged(op, handle_metrics_gather),
             Request::FlightExec(_) => self.reject_flight(),
-            Request::KeystorePublicKeys(op) => {
-                self.keystore_val_ok(op, handle_keystore_public_keys)
-            }
-            Request::KeystoreRawKeys(op) => self.keystore_val(op, handle_keystore_raw_keys),
-            Request::KeystoreGenerateNew(op) => self.keystore(&op, handle_keystore_generate_new),
-            Request::KeystoreSign(op) => self.keystore(&op, handle_keystore_sign),
-            Request::KeystoreInsert(op) => self.keystore(&op, handle_keystore_insert),
-            Request::KeystoreHasKeys(op) => self.keystore_ok(&op, handle_keystore_has_keys),
-            Request::PqGenerateKeys(op) => self.pq_keys(&op),
-            Request::BabeEpochAuthorship(op) => self.ask(&op, handle_babe_epoch_authorship),
-            Request::ManualSealCreateBlock(op) => self.ask(&op, handle_manual_seal_create),
-            Request::ManualSealFinalizeBlock(op) => self.ask(&op, handle_manual_seal_finalize),
         }
     }
 }
@@ -1649,142 +1648,69 @@ fn handle_pool_remove(
     Ok(output)
 }
 
-fn system_call<T, F: FnOnce(channel::oneshot::Sender<T>) -> system::Request<Block>>(
-    services: &Services,
-    build: F,
-) -> Result<T, WireError> {
-    let Some(sender) = &services.system_rpc_tx else {
-        return Err(WireError::System(SystemError::Rejected(String::from(
-            "system RPC channel unavailable",
-        ))));
+pub(crate) fn invoke_service_call(
+    op: &ServiceCallRequest,
+    methods: &Methods,
+    unsafe_gate: UnsafeGate,
+    runtime: &Handle,
+    charge: &mut Charge,
+) -> Result<ServiceCallReply, WireError> {
+    let Some(callback) = methods.method(&op.method) else {
+        return Ok(ServiceCallReply::Error {
+            code: ErrorCode::MethodNotFound.code(),
+            message: String::from(ErrorCode::MethodNotFound.message()),
+            data: None,
+        });
     };
-    let (reply_tx, reply_rx) = channel::oneshot::channel();
-    sender.unbounded_send(build(reply_tx)).map_err(|_error| {
-        WireError::System(SystemError::Rejected(String::from("system RPC closed")))
-    })?;
-    services.runtime.block_on(reply_rx).map_err(|_error| {
-        WireError::System(SystemError::Rejected(String::from("system RPC canceled")))
-    })
-}
-
-fn handle_system_local_peer_id(
-    _op: SystemLocalPeerIdRequest,
-    services: &Services,
-) -> Result<String, WireError> {
-    system_call(services, system::Request::LocalPeerId)
-}
-
-fn handle_system_listen_addresses(
-    _op: SystemLocalListenAddressesRequest,
-    services: &Services,
-) -> Result<Vec<String>, WireError> {
-    system_call(services, system::Request::LocalListenAddresses)
-}
-
-fn handle_system_peers(
-    _op: SystemPeersRequest,
-    services: &Services,
-) -> Result<Vec<PeerRecord>, WireError> {
-    let peers = system_call(services, system::Request::Peers)?;
-    Ok(peers.into_iter().map(PeerRecord::from).collect())
-}
-
-fn handle_system_network_state(
-    _op: SystemNetworkStateRequest,
-    services: &Services,
-    charge: &mut Charge,
-) -> Result<Vec<u8>, WireError> {
-    let value = system_call(services, system::Request::NetworkState)?;
-    let bytes = serde_json::to_vec(&value)
-        .map_err(|error| WireError::Internal(format!("encode network state: {error}")))?;
-    charge.grow(bytes.len()).map_err(map_memory_error)?;
-    Ok(bytes)
-}
-
-fn map_reserved_peer_result(result: Result<(), system::error::Error>) -> Result<(), WireError> {
-    result.map_err(|error| match error {
-        system::error::Error::MalformattedPeerArg(message) => {
-            WireError::System(SystemError::InvalidAddress(message))
+    let effective = if op.deny_unsafe || matches!(unsafe_gate, UnsafeGate::Deny) {
+        DenyUnsafe::Yes
+    } else {
+        DenyUnsafe::No
+    };
+    let mut ext = Extensions::new();
+    let _ = ext.insert(effective);
+    let max_response =
+        usize::try_from(op.max_response).unwrap_or(usize::MAX).min(boundary::CALL_BYTES);
+    let params = Params::new(op.params.as_deref());
+    let response = match callback {
+        MethodCallback::Sync(sync_cb) => sync_cb(Id::Number(0), params, max_response, ext),
+        MethodCallback::Async(async_cb) => {
+            let owned = params.into_owned();
+            runtime.block_on(async_cb(Id::Number(0), owned, ConnectionId(0), max_response, ext))
         }
-        system::error::Error::NotHealthy(_)
-        | system::error::Error::UnsafeRpcCalled(_)
-        | system::error::Error::Internal(_) => {
-            WireError::System(SystemError::Rejected(format!("{error}")))
+        MethodCallback::Subscription(_) | MethodCallback::Unsubscription(_) => {
+            return Err(WireError::Internal(String::from(
+                "subscriptions are not served on N's service table",
+            )));
         }
-    })
-}
-
-fn handle_system_add_reserved_peer(
-    op: &SystemAddReservedPeerRequest,
-    services: &Services,
-) -> Result<(), WireError> {
-    let peer = op.peer.clone();
-    let result = system_call(services, |tx| system::Request::NetworkAddReservedPeer(peer, tx))?;
-    map_reserved_peer_result(result)
-}
-
-fn handle_system_remove_reserved_peer(
-    op: &SystemRemoveReservedPeerRequest,
-    services: &Services,
-) -> Result<(), WireError> {
-    let peer = op.peer.clone();
-    let result = system_call(services, |tx| system::Request::NetworkRemoveReservedPeer(peer, tx))?;
-    map_reserved_peer_result(result)
-}
-
-fn handle_system_node_roles(
-    _op: SystemNodeRolesRequest,
-    services: &Services,
-) -> Result<Vec<WireNodeRole>, WireError> {
-    let roles = system_call(services, system::Request::NodeRoles)?;
-    Ok(roles.into_iter().map(WireNodeRole::from).collect())
-}
-
-fn handle_system_sync_state(
-    _op: SystemSyncStateRequest,
-    services: &Services,
-) -> Result<SystemSyncStateReply, WireError> {
-    let state = system_call(services, system::Request::SyncState)?;
-    Ok(SystemSyncStateReply::from(&state))
-}
-
-fn handle_system_reserved_peers(
-    _op: SystemReservedPeersRequest,
-    services: &Services,
-) -> Result<Vec<String>, WireError> {
-    system_call(services, system::Request::NetworkReservedPeers)
-}
-
-fn handle_node_status(
-    _op: NodeStatusRequest,
-    services: &Services,
-    charge: &mut Charge,
-) -> Result<Vec<u8>, WireError> {
-    let module = crate::informant::rpc::module(services.status.clone())
-        .map_err(|error| WireError::Internal(format!("{error}")))?;
-    let (raw, _) = services
-        .runtime
-        .block_on(module.raw_json_request(
-            r#"{"jsonrpc":"2.0","id":1,"method":"shukuzo_status","params":[]}"#,
-            1,
-        ))
-        .map_err(|error| WireError::Internal(format!("{error}")))?;
-    let envelope: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|error| WireError::Internal(format!("decode informant status: {error}")))?;
-    if let Some(error) = envelope.get("error") {
-        let message = error
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("status publisher ended");
-        return Err(WireError::Internal(String::from(message)));
+    };
+    let is_success = response.is_success();
+    let (raw, notify) = response.into_parts();
+    if let Some(notifier) = notify {
+        notifier.notify(is_success);
     }
-    let Some(result) = envelope.get("result") else {
-        return Err(WireError::Internal(String::from("missing informant status payload")));
-    };
-    let bytes = serde_json::to_vec(result)
-        .map_err(|error| WireError::Internal(format!("encode informant status: {error}")))?;
-    charge.grow(bytes.len()).map_err(map_memory_error)?;
-    Ok(bytes)
+    charge.grow(raw.len()).map_err(map_memory_error)?;
+    let parsed: jsonrpsee::types::Response<'_, &serde_json::value::RawValue> =
+        serde_json::from_str(&raw)
+            .map_err(|error| WireError::Internal(format!("decode service reply: {error}")))?;
+    match parsed.payload {
+        ResponsePayload::Success(result) => {
+            Ok(ServiceCallReply::Result(String::from(result.get())))
+        }
+        ResponsePayload::Error(error) => Ok(ServiceCallReply::Error {
+            code: error.code(),
+            message: String::from(error.message()),
+            data: error.data().map(|raw_data| String::from(raw_data.get())),
+        }),
+    }
+}
+
+fn handle_service_call(
+    op: &ServiceCallRequest,
+    services: &Services,
+    charge: &mut Charge,
+) -> Result<ServiceCallReply, WireError> {
+    invoke_service_call(op, &services.methods, services.unsafe_gate, &services.runtime, charge)
 }
 
 fn handle_metrics_gather(
@@ -1792,7 +1718,7 @@ fn handle_metrics_gather(
     services: &Services,
     charge: &mut Charge,
 ) -> Result<Vec<u8>, WireError> {
-    let Some(registry) = &services.registry else {
+    let Some(registry) = services.registry.as_ref() else {
         return Err(WireError::Internal(String::from("prometheus metrics registry disabled")));
     };
     let mut bytes = Vec::new();
@@ -1801,365 +1727,6 @@ fn handle_metrics_gather(
         .map_err(|error| WireError::Internal(format!("encode prometheus metrics: {error}")))?;
     charge.grow(bytes.len()).map_err(map_memory_error)?;
     Ok(bytes)
-}
-
-fn map_keystore_error(error: sp_keystore::Error) -> WireError {
-    let mapped = match error {
-        sp_keystore::Error::Other(message) => KeystoreError::Internal(message),
-        sp_keystore::Error::ValidationError(message) => KeystoreError::InvalidInput(message),
-        sp_keystore::Error::KeyNotSupported(id) => KeystoreError::KeyNotSupported(id.0),
-        sp_keystore::Error::Unavailable => KeystoreError::Unavailable,
-    };
-    WireError::Keystore(mapped)
-}
-
-fn handle_keystore_public_keys(
-    op: KeystorePublicKeysRequest,
-    keystore: &KeystorePtr,
-) -> Vec<Vec<u8>> {
-    let key_type = KeyTypeId(op.key_type);
-    match op.scheme {
-        KeyScheme::Sr25519 => keystore
-            .sr25519_public_keys(key_type)
-            .into_iter()
-            .map(|public| public.to_raw_vec())
-            .collect(),
-        KeyScheme::Ed25519 => keystore
-            .ed25519_public_keys(key_type)
-            .into_iter()
-            .map(|public| public.to_raw_vec())
-            .collect(),
-        KeyScheme::Ecdsa => keystore
-            .ecdsa_public_keys(key_type)
-            .into_iter()
-            .map(|public| public.to_raw_vec())
-            .collect(),
-    }
-}
-
-fn handle_keystore_raw_keys(
-    op: KeystoreRawKeysRequest,
-    keystore: &KeystorePtr,
-) -> Result<Vec<Vec<u8>>, WireError> {
-    keystore.keys(KeyTypeId(op.key_type)).map_err(map_keystore_error)
-}
-
-fn handle_keystore_generate_new(
-    op: &KeystoreGenerateNewRequest,
-    keystore: &KeystorePtr,
-) -> Result<Vec<u8>, WireError> {
-    let key_type = KeyTypeId(op.key_type);
-    let seed = op.seed.as_deref();
-    let bytes = match op.scheme {
-        KeyScheme::Sr25519 => {
-            keystore.sr25519_generate_new(key_type, seed).map_err(map_keystore_error)?.to_raw_vec()
-        }
-        KeyScheme::Ed25519 => {
-            keystore.ed25519_generate_new(key_type, seed).map_err(map_keystore_error)?.to_raw_vec()
-        }
-        KeyScheme::Ecdsa => {
-            keystore.ecdsa_generate_new(key_type, seed).map_err(map_keystore_error)?.to_raw_vec()
-        }
-    };
-    Ok(bytes)
-}
-
-fn handle_keystore_sign(
-    op: &KeystoreSignRequest,
-    keystore: &KeystorePtr,
-) -> Result<Option<Vec<u8>>, WireError> {
-    let key_type = KeyTypeId(op.key_type);
-    match (op.scheme, op.prehashed) {
-        (KeyScheme::Sr25519, false) => {
-            let public = sr25519::Public::from_slice(&op.public).map_err(|()| {
-                WireError::Keystore(KeystoreError::InvalidInput(String::from(
-                    "invalid sr25519 public key length",
-                )))
-            })?;
-            let signature = keystore
-                .sr25519_sign(key_type, &public, &op.message)
-                .map_err(map_keystore_error)?;
-            Ok(signature.map(|sig| sig.to_raw_vec()))
-        }
-        (KeyScheme::Ed25519, false) => {
-            let public = ed25519::Public::from_slice(&op.public).map_err(|()| {
-                WireError::Keystore(KeystoreError::InvalidInput(String::from(
-                    "invalid ed25519 public key length",
-                )))
-            })?;
-            let signature = keystore
-                .ed25519_sign(key_type, &public, &op.message)
-                .map_err(map_keystore_error)?;
-            Ok(signature.map(|sig| sig.to_raw_vec()))
-        }
-        (KeyScheme::Ecdsa, false) => {
-            let public = ecdsa::Public::from_slice(&op.public).map_err(|()| {
-                WireError::Keystore(KeystoreError::InvalidInput(String::from(
-                    "invalid ecdsa public key length",
-                )))
-            })?;
-            let signature =
-                keystore.ecdsa_sign(key_type, &public, &op.message).map_err(map_keystore_error)?;
-            Ok(signature.map(|sig| sig.to_raw_vec()))
-        }
-        (KeyScheme::Ecdsa, true) => {
-            let public = ecdsa::Public::from_slice(&op.public).map_err(|()| {
-                WireError::Keystore(KeystoreError::InvalidInput(String::from(
-                    "invalid ecdsa public key length",
-                )))
-            })?;
-            let digest = <[u8; PREHASHED_DIGEST_BYTES]>::try_from(op.message.as_slice()).map_err(
-                |_error| {
-                    WireError::Keystore(KeystoreError::InvalidInput(String::from(
-                        "prehashed ecdsa digest must be 32 bytes",
-                    )))
-                },
-            )?;
-            let signature = keystore
-                .ecdsa_sign_prehashed(key_type, &public, &digest)
-                .map_err(map_keystore_error)?;
-            Ok(signature.map(|sig| sig.to_raw_vec()))
-        }
-        (KeyScheme::Sr25519 | KeyScheme::Ed25519, true) => Err(WireError::Keystore(
-            KeystoreError::InvalidInput(String::from("prehashed signing requires ecdsa")),
-        )),
-    }
-}
-
-fn handle_keystore_insert(
-    op: &KeystoreInsertRequest,
-    keystore: &KeystorePtr,
-) -> Result<(), WireError> {
-    keystore.insert(KeyTypeId(op.key_type), &op.suri, &op.public).map_err(|()| {
-        WireError::Keystore(KeystoreError::Internal(String::from("keystore insert failed")))
-    })
-}
-
-fn handle_keystore_has_keys(op: &KeystoreHasKeysRequest, keystore: &KeystorePtr) -> bool {
-    let pairs: Vec<(Vec<u8>, KeyTypeId)> =
-        op.keys.iter().map(|(raw, id)| (raw.clone(), KeyTypeId(*id))).collect();
-    keystore.has_keys(&pairs)
-}
-
-#[derive(parity_scale_codec::Encode)]
-struct PqGeneratedKeys<Public, Proof> {
-    aura: Public,
-    grandpa: Public,
-    aura_proof: Proof,
-    grandpa_proof: Proof,
-}
-
-pub(crate) fn handle_pq_generate_keys(
-    op: &PqGenerateKeysRequest,
-    keys: Option<&Keys>,
-) -> Result<Vec<u8>, WireError> {
-    let Some(keys) = keys else { return Err(WireError::Keystore(KeystoreError::Unavailable)) };
-    if let Some(base) = &op.suri
-        && base.bytes().all(|byte| byte.is_ascii_whitespace())
-    {
-        return Err(WireError::Keystore(KeystoreError::InvalidInput(String::from(
-            "secret URI cannot be empty; omit suri to generate random keys",
-        ))));
-    }
-    let Some(algorithm) =
-        crate::service::keystore::SCHEMES.iter().find(|(scheme, _)| *scheme == op.scheme)
-    else {
-        return Err(WireError::Keystore(KeystoreError::InvalidInput(String::from(
-            "unsupported PQ consensus scheme",
-        ))));
-    };
-    let suri = op.suri.as_deref();
-    let aura = keys.generate(Role::Aura, algorithm, suri).map_err(|source| {
-        WireError::Keystore(KeystoreError::InvalidInput(format!("generate Aura key: {source}")))
-    })?;
-    let grandpa = keys.generate(Role::Grandpa, algorithm, suri).map_err(map_keystore_error)?;
-    if aura == grandpa {
-        return Err(WireError::Keystore(KeystoreError::InvalidInput(String::from(
-            "derived Aura and GRANDPA keys must be distinct",
-        ))));
-    }
-    let Some(aura_proof) =
-        keys.proof(Role::Aura, &aura, &op.account).map_err(map_keystore_error)?
-    else {
-        return Err(WireError::Keystore(KeystoreError::InvalidInput(String::from(
-            "generated Aura key is unavailable",
-        ))));
-    };
-    let Some(grandpa_proof) =
-        keys.proof(Role::Grandpa, &grandpa, &op.account).map_err(map_keystore_error)?
-    else {
-        return Err(WireError::Keystore(KeystoreError::InvalidInput(String::from(
-            "generated GRANDPA key is unavailable",
-        ))));
-    };
-    Ok(PqGeneratedKeys { aura, grandpa, aura_proof, grandpa_proof }.encode())
-}
-
-fn resolve_babe_epoch(
-    store: &Store,
-    link: &sc_consensus_babe::BabeLink<Block>,
-    best: &H256,
-    epoch_start: u64,
-) -> Result<Epoch, WireError> {
-    let Some(best_number) = store.number(*best).map_err(map_blockchain_wire_error)? else {
-        return Err(unknown_block(best));
-    };
-    let changes = link.epoch_changes().shared_data();
-    let descriptor = match changes.epoch_descriptor_for_child_of(
-        sc_consensus_epochs::descendent_query(store),
-        best,
-        best_number,
-        Slot::from(epoch_start),
-    ) {
-        Ok(Some(descriptor)) => descriptor,
-        Ok(None) => return Err(WireError::Babe(WireBabeError::MissingEpoch)),
-        Err(error) => {
-            return Err(WireError::Blockchain(WireBlockchainError::Backend(format!("{error}"))));
-        }
-    };
-    match descriptor {
-        ViableEpochDescriptor::UnimportedGenesis(slot) => Ok(Epoch::genesis(link.config(), slot)),
-        ViableEpochDescriptor::Signaled(identifier, _) => {
-            let Some(epoch) = changes.epoch(&identifier) else {
-                return Err(WireError::Babe(WireBabeError::MissingEpoch));
-            };
-            Ok(epoch.clone())
-        }
-    }
-}
-
-fn handle_babe_epoch_authorship(
-    op: &BabeEpochAuthorshipRequest,
-    services: &Services,
-) -> Result<Vec<(AuthorityId, BabeClaim)>, WireError> {
-    let selected = Arc::clone(&*services.consensus.borrow());
-    let link = match selected.as_ref() {
-        ConsensusMode::Aura => {
-            return Err(WireError::Babe(WireBabeError::UnsupportedConsensus));
-        }
-        ConsensusMode::Babe(link) => link.clone(),
-    };
-    let epoch = resolve_babe_epoch(&services.store, &link, &op.best, op.epoch_start)?;
-    let local: Vec<(AuthorityId, usize)> = epoch
-        .authorities
-        .iter()
-        .enumerate()
-        .filter(|(_, authority)| {
-            services.keystore.has_keys(&[(authority.0.to_raw_vec(), key_types::BABE)])
-        })
-        .map(|(index, authority)| (authority.0.clone(), index))
-        .collect();
-    let mut claims = BTreeMap::<AuthorityId, BabeClaim>::new();
-    if !local.is_empty() {
-        let first = u64::from(epoch.start_slot);
-        let Some(end) = first.checked_add(epoch.duration) else {
-            return Err(WireError::Babe(WireBabeError::SlotOverflow));
-        };
-        for slot in first..end {
-            if let Some((claim, key)) = sc_consensus_babe::authorship::claim_slot_using_keys(
-                Slot::from(slot),
-                &epoch,
-                &services.keystore,
-                &local,
-            ) {
-                let entry = claims.entry(key).or_insert(BabeClaim {
-                    primary: Vec::new(),
-                    secondary: Vec::new(),
-                    secondary_vrf: Vec::new(),
-                });
-                match claim {
-                    PreDigest::Primary(_) => entry.primary.push(slot),
-                    PreDigest::SecondaryPlain(_) => entry.secondary.push(slot),
-                    PreDigest::SecondaryVRF(_) => entry.secondary_vrf.push(slot),
-                }
-            }
-        }
-    }
-    Ok(claims.into_iter().collect())
-}
-
-fn map_manual_seal_error(error: sc_consensus_manual_seal::Error) -> WireError {
-    let mapped = match error {
-        sc_consensus_manual_seal::Error::BlockImportError(result) => {
-            ManualSealError::BlockImport(WireImportResult::from(result))
-        }
-        sc_consensus_manual_seal::Error::BlockNotFound(message) => {
-            ManualSealError::BlockNotFound(message)
-        }
-        sc_consensus_manual_seal::Error::BlockchainError(error) => {
-            ManualSealError::Blockchain(map_blockchain_error(error))
-        }
-        sc_consensus_manual_seal::Error::ConsensusError(error) => {
-            ManualSealError::Consensus(format!("{error}"))
-        }
-        sc_consensus_manual_seal::Error::EmptyTransactionPool => {
-            ManualSealError::EmptyTransactionPool
-        }
-        sc_consensus_manual_seal::Error::InherentError(error) => {
-            ManualSealError::Inherent(format!("{error}"))
-        }
-        sc_consensus_manual_seal::Error::SendError(_)
-        | sc_consensus_manual_seal::Error::Canceled(_) => ManualSealError::ShuttingDown,
-        sc_consensus_manual_seal::Error::StringError(message) => ManualSealError::Message(message),
-        sc_consensus_manual_seal::Error::Other(error) => {
-            ManualSealError::Message(format!("{error}"))
-        }
-    };
-    WireError::ManualSeal(mapped)
-}
-
-fn handle_manual_seal_create(
-    op: &ManualSealCreateBlockRequest,
-    services: &Services,
-) -> Result<WireCreatedBlock, WireError> {
-    let Some(mut sink) = services.manual_seal.clone() else {
-        return Err(WireError::ManualSeal(ManualSealError::Message(String::from(
-            "manual seal is not enabled",
-        ))));
-    };
-    let (reply_tx, reply_rx) = channel::oneshot::channel();
-    let command = EngineCommand::SealNewBlock {
-        create_empty: op.create_empty,
-        finalize: op.finalize,
-        parent_hash: op.parent_hash,
-        sender: Some(reply_tx),
-    };
-    services.runtime.block_on(async move {
-        sink.send(command)
-            .await
-            .map_err(|_error| WireError::ManualSeal(ManualSealError::ShuttingDown))?;
-        let created = reply_rx
-            .await
-            .map_err(|_error| WireError::ManualSeal(ManualSealError::ShuttingDown))?
-            .map_err(map_manual_seal_error)?;
-        Ok(WireCreatedBlock::from(created))
-    })
-}
-
-fn handle_manual_seal_finalize(
-    op: &ManualSealFinalizeBlockRequest,
-    services: &Services,
-) -> Result<(), WireError> {
-    let Some(mut sink) = services.manual_seal.clone() else {
-        return Err(WireError::ManualSeal(ManualSealError::Message(String::from(
-            "manual seal is not enabled",
-        ))));
-    };
-    let (reply_tx, reply_rx) = channel::oneshot::channel();
-    let command = EngineCommand::FinalizeBlock {
-        hash: op.hash,
-        sender: Some(reply_tx),
-        justification: op.justification.clone(),
-    };
-    services.runtime.block_on(async move {
-        sink.send(command)
-            .await
-            .map_err(|_error| WireError::ManualSeal(ManualSealError::ShuttingDown))?;
-        reply_rx
-            .await
-            .map_err(|_error| WireError::ManualSeal(ManualSealError::ShuttingDown))?
-            .map_err(map_manual_seal_error)
-    })
 }
 
 /// Returns a `ReadGate` sized to `cores` concurrent store read passes.
@@ -2178,6 +1745,7 @@ mod tests {
     use std::sync::Arc;
 
     use futures::{StreamExt as _, channel};
+    use jsonrpsee::types::{ErrorObjectOwned, error};
     use parity_scale_codec::Encode as _;
     use sc_client_api::backend::{
         Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
@@ -2192,8 +1760,7 @@ mod tests {
     use shukuzo_store::{Store, StoreError};
     use shukuzo_test_support::generated::development;
     use shukuzo_test_support::{history, runtime};
-    use sp_core::crypto::key_types;
-    use sp_core::{H256, sr25519};
+    use sp_core::{H256, Pair as _, sr25519};
     use sp_keystore::testing::MemoryKeystore;
     use sp_runtime::generic::BlockId;
     use sp_runtime::traits::Hash as _;
@@ -2203,30 +1770,22 @@ mod tests {
     use sp_state_machine::Backend as _;
     use sp_storage::{ChildInfo, StateVersion};
     use substrate_prometheus_endpoint::{Counter, Registry, U64};
-    use subtensor_pq_consensus::ConsensusSchemeId;
     use tokio::sync::watch;
 
     use crate::boundary::server::{
-        AdmittedFlight, ChainEventLog, FlightAdmitter, FormTracker, Server, Services,
-        append_block_change, read_gate, unsafe_gate_for,
+        AdmittedFlight, ChainEventLog, FlightAdmitter, FormTracker, Server, ServiceMethods,
+        Services, append_block_change, build_service_methods, read_gate, unsafe_ceiling,
     };
     use crate::boundary::wire::{
-        self, AuxGetRequest, BabeEpochAuthorshipRequest, BlockChangesCursor, BlockChangesRequest,
-        BlockHashesRequest, BlockImportRecord, BlockNumbersRequest, BodyRawRequest, ChainEventKind,
-        ChainEventsRequest, EthLookupRequest, FlightEnding, FlightExecRequest, FlightExit,
-        HaveStateRequest, HeaderRequest, InvalidityKind, JustificationsRequest, KeyScheme,
-        KeystoreGenerateNewRequest, KeystoreHasKeysRequest, KeystoreInsertRequest,
-        KeystorePublicKeysRequest, KeystoreRawKeysRequest, KeystoreSignRequest,
-        ManualSealCreateBlockRequest, ManualSealFinalizeBlockRequest, MetricsGatherRequest,
-        NodeStatusRequest, PoolReadyRequest, PoolRemoveRequest, PoolSnapshotRequest,
-        PoolStatusesRequest, PoolSubmitRequest, PqGenerateKeysRequest, StateAvailability,
+        self, AuxGetRequest, BlockChangesCursor, BlockChangesRequest, BlockHashesRequest,
+        BlockImportRecord, BlockNumbersRequest, BodyRawRequest, ChainEventKind, ChainEventsRequest,
+        EthLookupRequest, FlightEnding, FlightExecRequest, FlightExit, HaveStateRequest,
+        HeaderRequest, InvalidityKind, JustificationsRequest, MetricsGatherRequest,
+        PoolReadyRequest, PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest,
+        PoolSubmitRequest, ServiceCallReply, ServiceCallRequest, StateAvailability,
         StateCodeRequest, StateFormRequest, StateGetRequest, StateHashRequest, StateNodeRequest,
-        StatePageRequest, StorageChangesRequest, SystemAddReservedPeerRequest,
-        SystemLocalListenAddressesRequest, SystemLocalPeerIdRequest, SystemNetworkStateRequest,
-        SystemNodeRolesRequest, SystemPeersRequest, SystemRemoveReservedPeerRequest,
-        SystemReservedPeersRequest, SystemSyncStateRequest, TransitionKeysRequest,
-        TreeLinksRequest, TxStatus, TxStatusOutcome, WireBabeError, WireBlockOrigin, WireError,
-        WireRefusal, WireTransactionSource,
+        StatePageRequest, StorageChangesRequest, TransitionKeysRequest, TreeLinksRequest, TxStatus,
+        TxStatusOutcome, WireBlockOrigin, WireError, WireRefusal, WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
@@ -2461,49 +2020,115 @@ mod tests {
         let (status_tx, status) = watch::channel(None);
         drop(status_tx);
         let (_consensus_tx, consensus) = watch::channel(Arc::new(ConsensusMode::Aura));
+        let methods = Arc::new(
+            build_service_methods(ServiceMethods {
+                client: Arc::clone(&node.partial.parts.client),
+                store: Arc::clone(&store),
+                pool: Arc::clone(&pool),
+                keystore: Arc::new(MemoryKeystore::new()),
+                pq_keys: None,
+                system_rpc_tx: None,
+                status,
+                consensus,
+                manual_seal: None,
+                spawner: Arc::new(node.partial.task_manager.spawn_handle()),
+            })
+            .unwrap(),
+        );
         Services {
             store,
             pool,
             chain_events: Arc::new(ChainEventLog::default()),
             forms: Arc::new(FormTracker::new(None)),
-            keystore: Arc::new(MemoryKeystore::new()),
-            pq_keys: None,
             unsafe_gate,
             reads: read_gate(NonZeroUsize::new(2).unwrap()),
             runtime: tokio::runtime::Handle::current(),
-            system_rpc_tx: None,
-            status,
-            consensus,
-            manual_seal: None,
+            methods,
             registry: None,
             flight: None,
         }
     }
 
+    fn service_call(
+        client: &BoundaryClient,
+        method: &str,
+        params: Option<&str>,
+        deny_unsafe: bool,
+    ) -> ServiceCallReply {
+        client
+            .call(ServiceCallRequest {
+                method: String::from(method),
+                params: params.map(String::from),
+                deny_unsafe,
+                max_response: u32::try_from(boundary::CALL_BYTES).unwrap(),
+            })
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn unsafe_gate_derives_deny_only_for_safe_methods_and_allows_auto_and_unsafe() {
+    async fn unsafe_ceiling_follows_stock_listener_policy() {
         let document = development::document();
         let (_, safe_config) = crate::tests::configured(&document, &["--rpc-methods=safe"]);
-        assert_eq!(unsafe_gate_for(&safe_config.rpc), UnsafeGate::Deny);
+        assert_eq!(unsafe_ceiling(&safe_config.rpc), UnsafeGate::Deny);
 
         let (_, unsafe_config) = crate::tests::configured(&document, &["--rpc-methods=unsafe"]);
-        assert_eq!(unsafe_gate_for(&unsafe_config.rpc), UnsafeGate::Allow);
+        assert_eq!(unsafe_ceiling(&unsafe_config.rpc), UnsafeGate::Allow);
 
         let (_, external_auto) = crate::tests::configured(&document, &["--rpc-external"]);
-        assert_eq!(unsafe_gate_for(&external_auto.rpc), UnsafeGate::Allow);
+        assert_eq!(unsafe_ceiling(&external_auto.rpc), UnsafeGate::Deny);
+
+        let (_, external_unsafe) =
+            crate::tests::configured(&document, &["--rpc-external", "--rpc-methods=unsafe"]);
+        assert_eq!(unsafe_ceiling(&external_unsafe.rpc), UnsafeGate::Allow);
 
         let (_, local_auto) = crate::tests::configured(&document, &["--rpc-methods=auto"]);
-        assert_eq!(unsafe_gate_for(&local_auto.rpc), UnsafeGate::Allow);
+        assert_eq!(unsafe_ceiling(&local_auto.rpc), UnsafeGate::Allow);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn safe_gate_denies_unsafe_ops_and_permits_safe_pool_remove_and_manual_seal() {
         let node = TestNode::new();
-        let services = Arc::new(base_services(&node, UnsafeGate::Deny));
+        let store = node.store();
+        let pool = node.pool();
+        let (system_tx, _system_rx) =
+            sc_utils::mpsc::tracing_unbounded::<system::Request<Block>>("test-safe-gate", 16);
+        let (status_tx, status) = watch::channel(None);
+        drop(status_tx);
+        let (_consensus_tx, consensus) = watch::channel(Arc::new(ConsensusMode::Aura));
+        let pq_keys = service::keystore::Keys::in_memory();
+        let keystore: sp_keystore::KeystorePtr = Arc::<service::keystore::Keys>::clone(&pq_keys);
+        let methods = Arc::new(
+            build_service_methods(ServiceMethods {
+                client: Arc::clone(&node.partial.parts.client),
+                store: Arc::clone(&store),
+                pool: Arc::clone(&pool),
+                keystore,
+                pq_keys: Some(pq_keys),
+                system_rpc_tx: Some(system_tx),
+                status,
+                consensus,
+                manual_seal: None,
+                spawner: Arc::new(node.partial.task_manager.spawn_handle()),
+            })
+            .unwrap(),
+        );
+        let services = Arc::new(Services {
+            store,
+            pool,
+            chain_events: Arc::new(ChainEventLog::default()),
+            forms: Arc::new(FormTracker::new(None)),
+            unsafe_gate: UnsafeGate::Deny,
+            reads: read_gate(NonZeroUsize::new(2).unwrap()),
+            runtime: tokio::runtime::Handle::current(),
+            methods,
+            registry: None,
+            flight: None,
+        });
         let genesis = services.store.chain().genesis().hash();
         let (client, server) = connect(&services, test_counts(0));
         drop(services);
 
+        let unsafe_err = ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError);
         let denied = tokio::task::spawn_blocking(move || {
             assert_denied(client.call(StorageChangesRequest {
                 child: None,
@@ -2512,49 +2137,43 @@ mod tests {
                 to: genesis,
                 cursor: None,
             }));
-            assert_denied(client.call(SystemPeersRequest));
-            assert_denied(client.call(SystemNetworkStateRequest));
-            assert_denied(client.call(SystemAddReservedPeerRequest {
-                peer: String::from("/ip4/127.0.0.1/tcp/30333/p2p/12D3KooW"),
-            }));
-            assert_denied(
-                client.call(SystemRemoveReservedPeerRequest { peer: String::from("12D3KooW") }),
-            );
-            assert_denied(client.call(KeystorePublicKeysRequest {
-                scheme: KeyScheme::Sr25519,
-                key_type: *b"aura",
-            }));
-            assert_denied(client.call(KeystoreRawKeysRequest { key_type: *b"aura" }));
-            assert_denied(client.call(KeystoreGenerateNewRequest {
-                scheme: KeyScheme::Sr25519,
-                key_type: *b"aura",
-                seed: None,
-            }));
-            assert_denied(client.call(KeystoreSignRequest {
-                scheme: KeyScheme::Sr25519,
-                key_type: *b"aura",
-                public: vec![0; 32],
-                message: Vec::from(b"hi"),
-                prehashed: false,
-            }));
-            assert_denied(client.call(KeystoreInsertRequest {
-                key_type: *b"aura",
-                suri: String::from("//Alice"),
-                public: vec![0; 32],
-            }));
-            assert_denied(
-                client.call(KeystoreHasKeysRequest { keys: vec![(vec![0; 32], *b"aura")] }),
-            );
-            assert_denied(client.call(PqGenerateKeysRequest {
-                scheme: ConsensusSchemeId::MlDsa44,
-                suri: None,
-                account: [0; 32],
-            }));
-            assert_denied(
-                client.call(BabeEpochAuthorshipRequest { best: genesis, epoch_start: 0 }),
+            for (method, params) in [
+                ("system_peers", None),
+                ("system_unstable_networkState", None),
+                ("system_addReservedPeer", Some(r#"["/ip4/127.0.0.1/tcp/30333/p2p/12D3KooW"]"#)),
+                ("system_removeReservedPeer", Some(r#"["12D3KooW"]"#)),
+                ("author_insertKey", Some(r#"["aura","//Alice","0x00"]"#)),
+                ("author_rotateKeys", None),
+                ("author_hasKey", Some(r#"["0x00","aura"]"#)),
+                ("author_hasSessionKeys", Some(r#"["0x00"]"#)),
+                (
+                    "author_generatePqConsensusKeys",
+                    Some(r#"[null,"ml-dsa-44","0x0000000000000000000000000000000000000000000000000000000000000000"]"#),
+                ),
+            ] {
+                let reply = service_call(&client, method, params, false);
+                assert!(
+                    matches!(
+                        &reply,
+                        ServiceCallReply::Error { code, message, .. }
+                            if *code == unsafe_err.code() && message == unsafe_err.message()
+                    ),
+                    "expected unsafe refusal for `{method}`, got {reply:?}"
+                );
+            }
+
+            // BABE under Aura reports MethodNotFound before checking safety.
+            let babe = service_call(&client, "babe_epochAuthorship", None, false);
+            assert!(
+                matches!(
+                    &babe,
+                    ServiceCallReply::Error { code, message, .. }
+                        if *code == error::METHOD_NOT_FOUND_CODE && message != unsafe_err.message()
+                ),
+                "expected MethodNotFound for babe_epochAuthorship under Aura, got {babe:?}"
             );
 
-            // PoolRemove and ManualSeal are safe under UnsafeGate::Deny (gated by --sealing).
+            // PoolRemove is safe under UnsafeGate::Deny; absent manual seal reports MethodNotFound.
             let removed = client
                 .call(PoolRemoveRequest {
                     at: None,
@@ -2562,14 +2181,16 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(removed, Vec::new());
-            let seal_err = client
-                .call(ManualSealCreateBlockRequest {
-                    create_empty: true,
-                    finalize: false,
-                    parent_hash: None,
-                })
-                .unwrap_err();
-            assert!(matches!(seal_err, BoundaryError::Remote(WireError::ManualSeal(_))));
+            let seal_reply =
+                service_call(&client, "engine_createBlock", Some("[true,false,null]"), false);
+            assert!(
+                matches!(
+                    &seal_reply,
+                    ServiceCallReply::Error { code, message, .. }
+                        if *code == error::METHOD_NOT_FOUND_CODE && message != unsafe_err.message()
+                ),
+                "expected MethodNotFound for absent manual seal, got {seal_reply:?}"
+            );
 
             // Safe store reads remain permitted under UnsafeGate::Deny.
             assert!(
@@ -2847,24 +2468,38 @@ mod tests {
         counter.inc_by(7);
         registry.register(Box::new(counter)).unwrap();
 
-        let (status_tx, status) = watch::channel(None);
-        drop(status_tx);
+        let initial_status = crate::informant::rpc::initial_status(
+            crate::informant::Trigger::OnDemand,
+            &service::Moment::now(),
+            &store,
+        );
+        let (_status_tx, status) = watch::channel(Some(initial_status));
         let (_consensus_tx, consensus) = watch::channel(Arc::new(ConsensusMode::Aura));
         let forms = Arc::new(FormTracker::new(shared_page.writer()));
+        let methods = Arc::new(
+            build_service_methods(ServiceMethods {
+                client: Arc::clone(&node.partial.parts.client),
+                store: Arc::clone(&store),
+                pool: Arc::clone(&pool),
+                keystore: Arc::new(MemoryKeystore::new()),
+                pq_keys: None,
+                system_rpc_tx: Some(system_tx),
+                status,
+                consensus,
+                manual_seal: Some(seal_tx),
+                spawner: Arc::new(node.partial.task_manager.spawn_handle()),
+            })
+            .unwrap(),
+        );
         let services = Arc::new(Services {
             store: Arc::clone(&store),
             pool: Arc::clone(&pool),
             chain_events,
             forms,
-            keystore: Arc::new(MemoryKeystore::new()),
-            pq_keys: None,
             unsafe_gate: UnsafeGate::Allow,
             reads: read_gate(NonZeroUsize::new(2).unwrap()),
             runtime: tokio::runtime::Handle::current(),
-            system_rpc_tx: Some(system_tx),
-            status,
-            consensus,
-            manual_seal: Some(seal_tx),
+            methods,
             registry: Some(registry),
             flight: None,
         });
@@ -3164,90 +2799,113 @@ mod tests {
                 .unwrap();
             assert_eq!(after_cleanup.records[0].outcome, TxStatusOutcome::Missing);
 
-            // System, status, metrics, keystore, BABE error, and manual seal ops.
-            assert_eq!(client.call(SystemLocalPeerIdRequest).unwrap(), "12D3KooWTestPeer");
+            // System, status, metrics, keystore, BABE error, and manual seal via ServiceCall.
+            let ServiceCallReply::Result(peer_id) =
+                service_call(&client, "system_localPeerId", None, true)
+            else {
+                panic!("expected Result from system_localPeerId");
+            };
+            assert_eq!(serde_json::from_str::<String>(&peer_id).unwrap(), "12D3KooWTestPeer");
+            let ServiceCallReply::Result(listen_addrs) =
+                service_call(&client, "system_localListenAddresses", None, true)
+            else {
+                panic!("expected Result from system_localListenAddresses");
+            };
             assert_eq!(
-                client.call(SystemLocalListenAddressesRequest).unwrap(),
+                serde_json::from_str::<Vec<String>>(&listen_addrs).unwrap(),
                 vec![String::from("/ip4/127.0.0.1/tcp/30333")]
             );
-            assert_eq!(client.call(SystemPeersRequest).unwrap().len(), 1);
-            assert_eq!(client.call(SystemSyncStateRequest).unwrap().current_block, 2);
-            assert_eq!(client.call(SystemNodeRolesRequest).unwrap().len(), 1);
+            // Per-connection deny_unsafe=true refuses system_peers even under UnsafeGate::Allow.
+            let unsafe_code = ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError).code();
+            let denied_peers = service_call(&client, "system_peers", None, true);
+            assert!(matches!(
+                denied_peers,
+                ServiceCallReply::Error { code, .. } if code == unsafe_code
+            ));
+            let ServiceCallReply::Result(peers) =
+                service_call(&client, "system_peers", None, false)
+            else {
+                panic!("expected Result from system_peers");
+            };
+            assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&peers).unwrap().len(), 1);
+            let ServiceCallReply::Result(sync_state) =
+                service_call(&client, "system_syncState", None, true)
+            else {
+                panic!("expected Result from system_syncState");
+            };
             assert_eq!(
-                client.call(SystemReservedPeersRequest).unwrap(),
+                serde_json::from_str::<SyncState<u32>>(&sync_state).unwrap().current_block,
+                2
+            );
+            let ServiceCallReply::Result(roles) =
+                service_call(&client, "system_nodeRoles", None, true)
+            else {
+                panic!("expected Result from system_nodeRoles");
+            };
+            assert_eq!(serde_json::from_str::<Vec<NodeRole>>(&roles).unwrap().len(), 1);
+            let ServiceCallReply::Result(reserved) =
+                service_call(&client, "system_reservedPeers", None, true)
+            else {
+                panic!("expected Result from system_reservedPeers");
+            };
+            assert_eq!(
+                serde_json::from_str::<Vec<String>>(&reserved).unwrap(),
                 vec![String::from("12D3KooWReserved")]
             );
-            let network_state =
-                String::from_utf8(client.call(SystemNetworkStateRequest).unwrap()).unwrap();
+            let ServiceCallReply::Result(network_state) =
+                service_call(&client, "system_unstable_networkState", None, false)
+            else {
+                panic!("expected Result from system_unstable_networkState");
+            };
             assert!(network_state.contains("12D3KooWTestPeer"));
-            let node_status = client.call(NodeStatusRequest);
-            assert!(matches!(
-                &node_status,
-                Err(BoundaryError::Remote(WireError::Internal(msg)))
-                    if msg.contains("status publisher ended")
-            ));
-            let metrics_text =
-                String::from_utf8(client.call(MetricsGatherRequest).unwrap()).unwrap();
+            let ServiceCallReply::Result(node_status) =
+                service_call(&client, "shukuzo_status", None, true)
+            else {
+                panic!("expected Result from shukuzo_status");
+            };
+            let parsed_status: serde_json::Value = serde_json::from_str(&node_status).unwrap();
+            assert!(parsed_status.is_object());
+            let metrics_bytes = client.call(MetricsGatherRequest).unwrap();
+            let metrics_text = String::from_utf8(metrics_bytes).unwrap();
             assert!(metrics_text.contains("shukuzo_test_boundary_counter 7"));
 
-            let babe_err = client
-                .call(BabeEpochAuthorshipRequest { best: block_hash, epoch_start: 0 })
-                .unwrap_err();
+            let babe_reply = service_call(&client, "babe_epochAuthorship", None, false);
             assert!(matches!(
-                babe_err,
-                BoundaryError::Remote(WireError::Babe(WireBabeError::UnsupportedConsensus))
+                babe_reply,
+                ServiceCallReply::Error { code, .. } if code == error::METHOD_NOT_FOUND_CODE
             ));
 
-            let generated = client
-                .call(KeystoreGenerateNewRequest {
-                    scheme: KeyScheme::Sr25519,
-                    key_type: key_types::AURA.0,
-                    seed: None,
-                })
-                .unwrap();
-            assert_eq!(generated.len(), sr25519::PUBLIC_KEY_SERIALIZED_SIZE);
-            assert!(
-                client
-                    .call(KeystorePublicKeysRequest {
-                        scheme: KeyScheme::Sr25519,
-                        key_type: key_types::AURA.0,
-                    })
-                    .unwrap()
-                    .contains(&generated)
-            );
-            assert_ne!(
-                client.call(KeystoreRawKeysRequest { key_type: key_types::AURA.0 }).unwrap().len(),
-                0
-            );
-            assert!(
-                client
-                    .call(KeystoreHasKeysRequest {
-                        keys: vec![(generated.clone(), key_types::AURA.0)]
-                    })
-                    .unwrap()
-            );
-            let sig = client
-                .call(KeystoreSignRequest {
-                    scheme: KeyScheme::Sr25519,
-                    key_type: key_types::AURA.0,
-                    public: generated,
-                    message: Vec::from(b"sign-me"),
-                    prehashed: false,
-                })
-                .unwrap();
-            assert!(sig.is_some());
+            let alice = sr25519::Pair::from_string("//Alice", None).unwrap().public();
+            let alice_hex = format!("0x{}", hex::encode(alice.0));
+            let insert_params = format!(r#"["aura","//Alice","{alice_hex}"]"#);
+            let ServiceCallReply::Result(inserted) =
+                service_call(&client, "author_insertKey", Some(&insert_params), false)
+            else {
+                panic!("expected Result from author_insertKey");
+            };
+            assert_eq!(inserted, "null");
+            let has_params = format!(r#"["{alice_hex}","aura"]"#);
+            let ServiceCallReply::Result(has_key) =
+                service_call(&client, "author_hasKey", Some(&has_params), false)
+            else {
+                panic!("expected Result from author_hasKey");
+            };
+            assert_eq!(has_key, "true");
 
-            let created = client
-                .call(ManualSealCreateBlockRequest {
-                    create_empty: true,
-                    finalize: false,
-                    parent_hash: None,
-                })
-                .unwrap();
+            let ServiceCallReply::Result(created_json) =
+                service_call(&client, "engine_createBlock", Some("[true,false,null]"), false)
+            else {
+                panic!("expected Result from engine_createBlock");
+            };
+            let created: CreatedBlock<H256> = serde_json::from_str(&created_json).unwrap();
             assert_eq!(created.hash, block_hash);
-            client
-                .call(ManualSealFinalizeBlockRequest { hash: block_hash, justification: None })
-                .unwrap();
+            let finalize_params = format!(r#"["{block_hash:#x}",null]"#);
+            let ServiceCallReply::Result(finalized) =
+                service_call(&client, "engine_finalizeBlock", Some(&finalize_params), false)
+            else {
+                panic!("expected Result from engine_finalizeBlock");
+            };
+            assert_eq!(finalized, "true");
 
             // Verify N retains no pinned store views/leases after all replies.
             store_for_check.close_all().unwrap();

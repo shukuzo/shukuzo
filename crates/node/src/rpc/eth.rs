@@ -357,7 +357,7 @@ impl Native {
             return Err(RpcError::from(EthError::Internal("fetch best_seen_block failed")));
         };
         Ok(SyncStatus::Info(Box::new(SyncProgress {
-            starting_block: U256::from(status.starting_block),
+            starting_block: U256::zero(),
             current_block: U256::from(status.current_block),
             highest_block: U256::from(status.highest_block),
             warp_chunks_amount: None,

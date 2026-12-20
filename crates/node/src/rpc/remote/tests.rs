@@ -33,7 +33,7 @@ use sp_blockchain::{BlockGap, BlockGapType, HeaderMetadata as _};
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
 use sp_core::traits::CallContext;
-use sp_keystore::Keystore;
+use sp_keystore::KeystorePtr;
 use sp_runtime::traits::BlakeTwo256;
 use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionSource, TransactionValidityError,
@@ -62,7 +62,7 @@ use crate::rpc::remote::client::{self, HeadRole, ImportSync, RemoteClient};
 #[cfg(target_os = "linux")]
 use crate::rpc::remote::client::{ChainTracker, WakeSource};
 use crate::rpc::remote::executor::{self, RemoteCallExecutor};
-use crate::rpc::remote::services::{self, RemoteKeystore, RemotePool, RemoteSystem};
+use crate::rpc::remote::services::{self, RemotePool, RemoteSystem};
 
 type Responder =
     Box<dyn FnMut(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryError> + Send>;
@@ -70,7 +70,7 @@ type ModuleBuilder = fn(
     SpawnTaskHandle,
     Arc<RemoteClient>,
     Arc<RemotePool>,
-    Arc<RemoteKeystore>,
+    KeystorePtr,
     TracingUnboundedSender<sc_rpc::system::Request<Block>>,
     &dyn ChainSpec,
     Arc<RemoteBackend>,
@@ -160,8 +160,6 @@ where
 {
 }
 
-fn assert_keystore_bound<K: Keystore + 'static>() {}
-
 #[expect(
     clippy::result_large_err,
     reason = "sc_service::gen_rpc_module requires an extra-RPC builder returning sc_service::Error by value"
@@ -176,7 +174,7 @@ fn build_remote_rpc_module(
     spawn_handle: SpawnTaskHandle,
     client: Arc<RemoteClient>,
     transaction_pool: Arc<RemotePool>,
-    keystore: Arc<RemoteKeystore>,
+    keystore: KeystorePtr,
     system_rpc_tx: TracingUnboundedSender<sc_rpc::system::Request<Block>>,
     chain_spec: &dyn ChainSpec,
     backend: Arc<RemoteBackend>,
@@ -203,7 +201,6 @@ fn build_remote_rpc_module(
 #[test]
 fn remote_types_satisfy_gen_rpc_module_bounds() {
     assert_tcl_bounds::<RemoteClient, RemoteBackend, RemotePool>();
-    assert_keystore_bound::<RemoteKeystore>();
     client::assert_runtime_api_bounds::<<RemoteClient as ProvideRuntimeApi<Block>>::Api>();
     services::assert_pool_bounds::<RemotePool>();
     let _builder: ModuleBuilder = build_remote_rpc_module;

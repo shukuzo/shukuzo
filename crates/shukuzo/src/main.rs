@@ -42,9 +42,7 @@ use shukuzo_node::listener::{self, Presence};
 use shukuzo_node::rpc::remote::backend::RemoteBackend;
 use shukuzo_node::rpc::remote::client::RemoteClient;
 use shukuzo_node::rpc::remote::executor::{FormReceiver, RemoteCallExecutor};
-use shukuzo_node::rpc::remote::services::{
-    RemoteKeystore, RemoteManualSeal, RemotePool, RemoteSystem,
-};
+use shukuzo_node::rpc::remote::services::{RemotePool, RemoteSystem};
 use shukuzo_node::rpc::{self, RemoteRpcParams};
 use shukuzo_node::service::{self, OpenError};
 use shukuzo_sql::boundary::ReadGate;
@@ -577,7 +575,6 @@ struct InheritedEndpoints {
 struct RemoteServices {
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
-    keystore: Arc<RemoteKeystore>,
     system: Arc<RemoteSystem>,
 }
 
@@ -591,9 +588,8 @@ fn build_remote_services(
         .map_err(|error| ServingError::Server(Box::new(error)))?;
     let client = Arc::new(RemoteClient::new(backend, executor, Arc::clone(shared_page)));
     let pool = Arc::new(RemotePool::new(boundary.clone(), Arc::clone(shared_page)));
-    let keystore = Arc::new(RemoteKeystore::new(boundary.clone()));
     let system = Arc::new(RemoteSystem::new(boundary.clone(), Arc::clone(shared_page)));
-    Ok(RemoteServices { client, pool, keystore, system })
+    Ok(RemoteServices { client, pool, system })
 }
 
 fn start_serving_runtime(
@@ -621,7 +617,8 @@ fn start_serving_runtime(
         std::collections::HashMap::from([(String::from("chain"), config.chain_id.clone())]);
     let registry = substrate_prometheus_endpoint::Registry::new_custom(None, Some(labels))
         .map_err(|error| ServingError::Server(Box::new(error)))?;
-    let task_manager = TaskManager::new(runtime.handle().clone(), Some(&registry))
+    // reason: the serving child registers no task metrics so its registry stays disjoint from the node's `substrate_tasks_*`.
+    let task_manager = TaskManager::new(runtime.handle().clone(), None)
         .map_err(|error| ServingError::Server(Box::new(error)))?;
     let serving = Arc::new(tokio::sync::Semaphore::new(budget.serving_permits));
     let services = build_remote_services(boundary, shared_page, receive_form)?;
@@ -633,7 +630,6 @@ fn start_serving_runtime(
                 runtime.handle(),
                 &task_manager,
                 &services,
-                boundary,
                 budget,
                 Arc::clone(&serving),
                 chain_spec,
@@ -685,6 +681,19 @@ fn serving_clock() -> Instant {
     Instant::now()
 }
 
+fn leak_service_methods(names: Vec<String>) -> Vec<&'static str> {
+    let mut leaked = Vec::with_capacity(names.len());
+    for name in names {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "serving main leaks bootstrap service method names once for the JSON-RPC server threads and tasks until process exit"
+        )]
+        let static_name: &'static str = Box::leak(name.into_boxed_str());
+        leaked.push(static_name);
+    }
+    leaked
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "assembles RemoteRpcParams and binds the serving JSON-RPC server once from runtime parts"
@@ -695,7 +704,6 @@ fn start_serving_rpc(
     runtime: &tokio::runtime::Handle,
     task_manager: &TaskManager,
     services: &RemoteServices,
-    boundary: &BoundaryClient,
     budget: &ServingRuntimeBudget,
     serving: Arc<tokio::sync::Semaphore>,
     chain_spec: Box<dyn sc_service::ChainSpec>,
@@ -705,12 +713,8 @@ fn start_serving_rpc(
     ServingError,
 > {
     let spawner = task_manager.spawn_handle();
-    let system_rpc_tx = services.system.spawn(&spawner, budget.control_permits);
-    let manual_seal_tx = if config.manual_seal {
-        Some(RemoteManualSeal::spawn(boundary.clone(), &spawner))
-    } else {
-        None
-    };
+    let control_permits = Arc::new(tokio::sync::Semaphore::new(budget.control_permits));
+    let service_methods = leak_service_methods(config.service_methods);
     let runtime_slots = Arc::new(tokio::sync::Semaphore::new(budget.runtime_permits));
     let input = Arc::clone(bound.input());
     let hasher =
@@ -718,10 +722,9 @@ fn start_serving_rpc(
     let remote_rpc = rpc::build(RemoteRpcParams {
         client: Arc::clone(&services.client),
         pool: Arc::clone(&services.pool),
-        keystore: Arc::clone(&services.keystore),
         system: Arc::clone(&services.system),
-        system_rpc_tx,
-        manual_seal_tx,
+        service_methods: &service_methods,
+        control_permits,
         spawner,
         serving: Arc::clone(&serving),
         runtime_slots,
@@ -866,9 +869,7 @@ fn serving_runtime_budget(
         usize::try_from(config.offchain_runtime_slots.get()).expect("runtime slots fit in usize");
     let rpc_blocking =
         serving_permits.saturating_add(control_permits).saturating_add(runtime_permits);
-    let service_blocking = prometheus_listeners
-        .saturating_add(usize::from(config.manual_seal))
-        .saturating_add(flight_slots);
+    let service_blocking = prometheus_listeners.saturating_add(flight_slots);
     let blocking_threads = rpc_blocking.saturating_add(service_blocking).max(boundary_lanes).max(1);
     let rpc_threads = rpc_bound.map(|bound| bound.width().get()).unwrap_or(0);
     let total_threads = cpus.saturating_add(blocking_threads).saturating_add(rpc_threads);
@@ -1618,7 +1619,7 @@ async fn serve(
     let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
     let width = listeners.width();
     let rpc_addresses = Vec::from(listeners.rpc_addresses());
-    let serving_payload = serving_configuration(&configured, run, log, &store, startup)?.encode();
+    let mut serving_config = serving_configuration(&configured, run, log, &store, startup)?;
     let (serving_listeners, p2p_flag) = listeners.release();
     let sealing = run.sealing.as_ref().map(|(mode, _)| *mode);
     let (service::Started { mut task_manager, network, shutdown }, boundary) =
@@ -1629,6 +1630,8 @@ async fn serve(
                 return Err(CommandError::from(error));
             }
         };
+    serving_config.service_methods = boundary.service_methods();
+    let serving_payload = serving_config.encode();
     let (boundary, flight_listeners, lanes) =
         attach_flight_workers(&task_manager, &store, boundary, flight, startup.cpus)?;
     let launch = ServingChildLaunch {
@@ -2697,7 +2700,7 @@ mod tests {
             chain_properties: Vec::from(b"{}"),
             pruning: shukuzo_store::pruning::Pruning::default(),
             warp_sync_checkpoint_rpc: false,
-            manual_seal: false,
+            service_methods: Vec::new(),
             offchain_runtime_slots: core::num::NonZeroU32::new(2).unwrap(),
             filter_seed: [7, 19],
             hasher_seed: 42,

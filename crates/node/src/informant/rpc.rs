@@ -218,19 +218,60 @@ impl Response {
     }
 }
 
+/// Captures the initial status before the informant's first tick so `shukuzo_status` never waits.
+pub(crate) fn initial_status(
+    trigger: crate::informant::Trigger,
+    started: &Moment,
+    store: &shukuzo_store::Store,
+) -> Arc<Status> {
+    Arc::new(Status {
+        trigger,
+        at: *started,
+        started: *started,
+        store: shukuzo_store::metrics::Status::capture(store),
+        ready_transactions: 0,
+        sync: sc_network_sync::SyncStatus {
+            state: sc_network_sync::SyncState::Idle,
+            best_seen_block: None,
+            num_peers: 0,
+            queued_blocks: 0,
+            state_sync: None,
+            warp_sync: None,
+        },
+        warp: None,
+        waiting: None,
+        counts: crate::backfill::Counts::default(),
+        executing: None,
+        announced: None,
+        disconnects: (0, None),
+        rate: None,
+    })
+}
+
+enum StatusError {
+    Params(Box<ErrorObjectOwned>),
+    Unavailable,
+}
+
+impl From<StatusError> for ErrorObjectOwned {
+    fn from(error: StatusError) -> Self {
+        match error {
+            StatusError::Params(inner) => *inner,
+            StatusError::Unavailable => Self::owned(-32000, "status publisher ended", None::<()>),
+        }
+    }
+}
+
 pub(crate) fn module(
     status: watch::Receiver<Option<Arc<Status>>>,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new(status);
-    let _ = module.register_async_method("shukuzo_status", async |params, source, _| {
-        let _: Option<[(); 0]> = params.parse()?;
-        let mut source = source.as_ref().clone();
-        let Ok(published) = source.wait_for(Option::is_some).await else {
-            return Err(ErrorObjectOwned::owned(-32000, "status publisher ended", None::<()>));
-        };
-        // reason: wait_for returned only after the publisher supplied Some.
-        let current = published.as_ref().expect("the publisher supplied a status");
-        Ok::<_, ErrorObjectOwned>(Response::capture(current, Moment::now().instant))
+    let _ = module.register_method("shukuzo_status", |params, source, _| {
+        let _: Option<[(); 0]> =
+            params.parse().map_err(|error| StatusError::Params(Box::new(error)))?;
+        let published = source.borrow();
+        let Some(current) = published.as_ref() else { return Err(StatusError::Unavailable) };
+        Ok::<_, StatusError>(Response::capture(current, Moment::now().instant))
     })?;
     Ok(module.remove_context())
 }

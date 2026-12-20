@@ -10,9 +10,6 @@ use std::thread;
 
 use parity_scale_codec::{Encode as _, Output as _};
 use parking_lot::Mutex;
-use sc_consensus::{ImportResult, ImportedAux};
-use sc_consensus_manual_seal::CreatedBlock;
-use sc_rpc::system::{NodeRole, PeerInfo, SyncState};
 use sc_transaction_pool_api::TransactionStatus;
 use sc_transaction_pool_api::error::IntoPoolError as _;
 use shukuzo_core::block::Header;
@@ -21,32 +18,25 @@ use shukuzo_store::ethereum::{Lookup, Scope, Target};
 use shukuzo_store::frame::{self, FrameError, Frames};
 use shukuzo_store::runtime::RecordedVersion;
 use sp_consensus::BlockOrigin;
-use sp_consensus_babe::AuthorityId;
 use sp_core::H256;
 use sp_runtime::Digest;
 use sp_runtime::generic::BlockId;
 use sp_runtime::transaction_validity::{InvalidTransaction, TransactionSource, UnknownTransaction};
 use sp_version::RuntimeVersion;
-use subtensor_pq_consensus::ConsensusSchemeId;
 
 use crate::boundary::wire::{
-    AuxGetRequest, BabeClaim, BabeEpochAuthorshipRequest, BlockChangesCursor, BlockChangesReply,
-    BlockChangesRequest, BlockHashesRequest, BlockImportRecord, BlockNumbersRequest,
-    BodyRawRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, ChainEventsRequest,
-    DescriptorOperation as _, EthLookupRequest, FlightEnding, FlightExecReply, FlightExecRequest,
-    FlightExit, HaveStateRequest, HeaderRequest, InvalidityKind, JustificationsRequest,
-    KeystoreHasKeysRequest, KeystoreRawKeysRequest, ManualSealCreateBlockRequest, ManualSealError,
-    ManualSealFinalizeBlockRequest, MetricsGatherRequest, NodeStatusRequest, Operation as _,
-    PeerRecord, PoolReadyReply, PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply,
-    PoolSnapshotRequest, PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply,
-    PoolSubmitRequest, PooledTransaction, PqGenerateKeysRequest, ReadyPromotion, Request,
-    StateAvailability, StateCodeReply, StateCodeRequest, StateFormRequest, StateGetRequest,
-    StateHashRequest, StateNodeRequest, StatePageReply, StatePageRequest, StorageChangesReply,
-    StorageChangesRequest, SystemAddReservedPeerRequest, SystemLocalPeerIdRequest,
-    SystemNetworkStateRequest, SystemPeersRequest, SystemSyncStateReply, TransitionKeysReply,
-    TransitionKeysRequest, TreeLinksRequest, TxStatus, TxStatusOutcome, TxStatusRecord,
-    WireBabeError, WireBlockOrigin, WireBlockchainError, WireCreatedBlock, WireError,
-    WireImportResult, WireImportedAux, WireNodeRole, WirePoolError, WireRefusal,
+    AuxGetRequest, BlockChangesCursor, BlockChangesReply, BlockChangesRequest, BlockHashesRequest,
+    BlockImportRecord, BlockNumbersRequest, BodyRawRequest, ChainEventKind, ChainEventRecord,
+    ChainEventsReply, ChainEventsRequest, DescriptorOperation as _, EthLookupRequest, FlightEnding,
+    FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest, HeaderRequest,
+    InvalidityKind, JustificationsRequest, MetricsGatherRequest, Operation as _, PoolReadyReply,
+    PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply, PoolSnapshotRequest, PoolStatusesReply,
+    PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction, ReadyPromotion,
+    Request, ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeReply,
+    StateCodeRequest, StateFormRequest, StateGetRequest, StateHashRequest, StateNodeRequest,
+    StatePageReply, StatePageRequest, StorageChangesReply, StorageChangesRequest,
+    TransitionKeysReply, TransitionKeysRequest, TreeLinksRequest, TxStatus, TxStatusOutcome,
+    TxStatusRecord, WireBlockOrigin, WireBlockchainError, WireError, WirePoolError, WireRefusal,
     WireTransactionSource,
 };
 use crate::boundary::{
@@ -361,11 +351,8 @@ fn typed_operations_route_to_fast_and_control_lanes_and_round_trip() {
                 }),
             )
             .unwrap(),
-            Request::NodeStatus(op) => {
-                boundary::reply_op(op, frames, Ok(&b"{}".to_vec())).unwrap();
-            }
             Request::MetricsGather(op) => {
-                boundary::reply_op(op, frames, Ok(&b"metric 1\n".to_vec())).unwrap();
+                boundary::reply_op(op, frames, Ok(&b"# HELP x\nx 1\n".to_vec())).unwrap();
             }
             other => panic!("unexpected op on fast lane: {other:?}"),
         }
@@ -386,42 +373,14 @@ fn typed_operations_route_to_fast_and_control_lanes_and_round_trip() {
                 assert_eq!(op.reports, vec![(hash, InvalidityKind::Permanent)]);
                 boundary::reply_op(op, frames, Ok(&vec![control_pooled.clone()])).unwrap();
             }
-            Request::SystemLocalPeerId(op) => {
-                boundary::reply_op(op, frames, Ok(&String::from("12D3"))).unwrap();
-            }
-            Request::KeystoreHasKeys(op) => {
-                boundary::reply_op(op, frames, Ok(&true)).unwrap();
-            }
-            Request::PqGenerateKeys(op) => {
-                assert_eq!(op.scheme, ConsensusSchemeId::MlDsa65);
-                boundary::reply_op(op, frames, Ok(&vec![0xAB; 32])).unwrap();
-            }
-            Request::BabeEpochAuthorship(op) => boundary::reply_op(
-                op,
-                frames,
-                Ok(&vec![(
-                    AuthorityId::from(sp_core::sr25519::Public::from_raw([0xCD; 32])),
-                    BabeClaim { primary: vec![1], secondary: vec![2], secondary_vrf: vec![3] },
-                )]),
-            )
-            .unwrap(),
-            Request::ManualSealCreateBlock(op) => {
+            Request::ServiceCall(op) => {
+                assert_eq!(op.method, "system_localPeerId");
                 boundary::reply_op(
                     op,
                     frames,
-                    Ok(&WireCreatedBlock {
-                        hash,
-                        aux: WireImportedAux::from(ImportedAux {
-                            is_new_best: true,
-                            ..ImportedAux::default()
-                        }),
-                        proof_size: 0,
-                    }),
+                    Ok(&ServiceCallReply::Result(String::from("\"12D3\""))),
                 )
                 .unwrap();
-            }
-            Request::ManualSealFinalizeBlock(op) => {
-                boundary::reply_op(op, frames, Ok(&())).unwrap();
             }
             other => panic!("unexpected op on control lane: {other:?}"),
         }
@@ -519,22 +478,17 @@ fn typed_operations_route_to_fast_and_control_lanes_and_round_trip() {
     assert_eq!(ready.entries.len(), 1);
     let snap = client.call(PoolSnapshotRequest).unwrap();
     assert_eq!((snap.ready_revision, snap.at), (12, Some(hash)));
-    assert_eq!(client.call(NodeStatusRequest).unwrap(), b"{}");
-    assert_eq!(client.call(MetricsGatherRequest).unwrap(), b"metric 1\n");
+    assert_eq!(client.call(MetricsGatherRequest).unwrap(), b"# HELP x\nx 1\n");
 
     // Control lane assignments and calls.
     const {
         assert!(matches!(StateCodeRequest::LANE, CallLane::Fast));
         assert!(matches!(PoolSnapshotRequest::LANE, CallLane::Fast));
+        assert!(matches!(MetricsGatherRequest::LANE, CallLane::Fast));
         assert!(matches!(StateFormRequest::LANE, CallLane::Control));
         assert!(matches!(PoolSubmitRequest::LANE, CallLane::Control));
         assert!(matches!(PoolRemoveRequest::LANE, CallLane::Control));
-        assert!(matches!(SystemLocalPeerIdRequest::LANE, CallLane::Control));
-        assert!(matches!(KeystoreHasKeysRequest::LANE, CallLane::Control));
-        assert!(matches!(PqGenerateKeysRequest::LANE, CallLane::Control));
-        assert!(matches!(BabeEpochAuthorshipRequest::LANE, CallLane::Control));
-        assert!(matches!(ManualSealCreateBlockRequest::LANE, CallLane::Control));
-        assert!(matches!(ManualSealFinalizeBlockRequest::LANE, CallLane::Control));
+        assert!(matches!(ServiceCallRequest::LANE, CallLane::Control));
         assert!(frame::FRAME_BYTES == boundary::FRAME_BYTES);
     }
     assert_eq!(
@@ -554,49 +508,31 @@ fn typed_operations_route_to_fast_and_control_lanes_and_round_trip() {
             .unwrap(),
         vec![pooled]
     );
-    assert_eq!(client.call(SystemLocalPeerIdRequest).unwrap(), "12D3");
-    assert!(client.call(KeystoreHasKeysRequest { keys: vec![(vec![1; 32], *b"babe")] }).unwrap());
     assert_eq!(
         client
-            .call(PqGenerateKeysRequest {
-                suri: None,
-                scheme: ConsensusSchemeId::MlDsa65,
-                account: [1; 32],
+            .call(ServiceCallRequest {
+                method: String::from("system_localPeerId"),
+                params: None,
+                deny_unsafe: true,
+                max_response: 4096,
             })
-            .unwrap()
-            .len(),
-        32
+            .unwrap(),
+        ServiceCallReply::Result(String::from("\"12D3\""))
     );
-    assert_eq!(
-        client.call(BabeEpochAuthorshipRequest { best: hash, epoch_start: 10 }).unwrap().len(),
-        1
-    );
-    assert_eq!(
-        client
-            .call(ManualSealCreateBlockRequest {
-                create_empty: true,
-                finalize: false,
-                parent_hash: None,
-            })
-            .unwrap()
-            .hash,
-        hash
-    );
-    client.call(ManualSealFinalizeBlockRequest { hash, justification: None }).unwrap();
 
     drop(client);
     for handle in fast_threads.into_iter().chain(control_threads) {
         handle.join().unwrap();
     }
-    assert_eq!(*fast_count.lock(), 23);
-    assert_eq!(*control_count.lock(), 8);
+    assert_eq!(*fast_count.lock(), 22);
+    assert_eq!(*control_count.lock(), 3);
 }
 
 #[test]
 fn streaming_frames_and_midstream_error_supersede_partial_output() {
     let counts = LaneCounts::from_cpus(NonZero::new(1).unwrap(), 0);
     let (client, fast_servers, _control_servers, _flight_servers) = make_pool_pairs(counts);
-    let big = vec![0x5A_u8; boundary::FRAME_BYTES * 2 + 123];
+    let big = Some(vec![0x5A_u8; boundary::FRAME_BYTES * 2 + 123]);
     let expected = big.clone();
     let call_index = Arc::new(Mutex::new(0_usize));
     let call_counter = Arc::clone(&call_index);
@@ -613,14 +549,14 @@ fn streaming_frames_and_midstream_error_supersede_partial_output() {
         }
     });
 
-    let got = client.call(MetricsGatherRequest).unwrap();
+    let got = client.call(AuxGetRequest { key: vec![1] }).unwrap();
     assert_eq!(got, expected);
 
-    let failure = client.call(MetricsGatherRequest).unwrap_err();
+    let failure = client.call(AuxGetRequest { key: vec![1] }).unwrap_err();
     assert!(matches!(failure, BoundaryError::Remote(WireError::Limit)));
 
     // Socket stayed synchronized after a clean ERROR|LAST frame, so another call succeeds.
-    let again = client.call(MetricsGatherRequest).unwrap_err();
+    let again = client.call(AuxGetRequest { key: vec![1] }).unwrap_err();
     assert!(matches!(again, BoundaryError::Remote(WireError::Limit)));
 
     drop(client);
@@ -652,8 +588,8 @@ fn oversized_request_preserves_lane_and_frame_error_triggers_fatal_closure() {
         let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
         // First call succeeds cleanly (proving the earlier Oversized rejection never touched the wire).
         let mut charge = call_charge();
-        if let Ok(Some(Request::NodeStatus(op))) = boundary::read_request(&socket, &mut charge) {
-            boundary::reply_op(&op, &mut frames, Ok(&b"ok".to_vec())).unwrap();
+        if let Ok(Some(Request::AuxGet(op))) = boundary::read_request(&socket, &mut charge) {
+            boundary::reply_op(&op, &mut frames, Ok(&Some(b"ok".to_vec()))).unwrap();
         }
         // Second call writes a malformed frame header to trigger fatal transport closure.
         let mut charge = call_charge();
@@ -670,15 +606,15 @@ fn oversized_request_preserves_lane_and_frame_error_triggers_fatal_closure() {
     assert_eq!(fatal_calls.load(Ordering::SeqCst), 0);
 
     // Healthy wire still serves calls after Oversized rejection.
-    assert_eq!(client.call(NodeStatusRequest).unwrap(), b"ok");
+    assert_eq!(client.call(AuxGetRequest { key: vec![1] }).unwrap(), Some(b"ok".to_vec()));
     assert_eq!(fatal_calls.load(Ordering::SeqCst), 0);
 
     // Malformed frame triggers fatal hook and permanently closes the lane.
-    let failure = client.call(NodeStatusRequest).unwrap_err();
+    let failure = client.call(AuxGetRequest { key: vec![1] }).unwrap_err();
     assert!(matches!(failure, BoundaryError::Frame(FrameError::Malformed)));
     assert_eq!(fatal_calls.load(Ordering::SeqCst), 1);
 
-    let after = client.call(NodeStatusRequest).unwrap_err();
+    let after = client.call(AuxGetRequest { key: vec![1] }).unwrap_err();
     assert!(matches!(after, BoundaryError::Frame(FrameError::Closed)));
 
     server_thread.join().unwrap();
@@ -763,9 +699,7 @@ fn lane_release_hands_off_fifo_without_barging() {
 #[test]
 fn read_request_charges_decode_allocations_before_completion() {
     let (mut client_socket, server_socket) = UnixStream::pair().unwrap();
-    let request = Request::KeystoreHasKeys(KeystoreHasKeysRequest {
-        keys: vec![(Vec::new(), *b"babe"); 2048],
-    });
+    let request = Request::BlockHashes(BlockHashesRequest { numbers: vec![0; 4096] });
     let payload = request.encode();
     let payload_len = payload.len();
     let len = u32::try_from(payload_len).unwrap();
@@ -775,7 +709,7 @@ fn read_request_charges_decode_allocations_before_completion() {
         client_socket.write_all(&payload).unwrap();
     });
 
-    // Budget holds the raw wire frame (~10 KiB) but refuses the ~64 KiB decoded Vec<(Vec<u8>, [u8; 4])>.
+    // Budget holds the raw wire frame (~16 KiB) but refuses the ~16 KiB decoded Vec<u32>.
     let mut tight = Arc::new(Budget::try_new(payload_len + 2048).unwrap()).charge(0).unwrap();
     let result = boundary::read_request(&server_socket, &mut tight);
     assert!(matches!(result, Err(FrameError::Limit)));
@@ -957,27 +891,17 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
 
 #[test]
 fn unsafe_gate_ceiling_and_lossless_error_conversions() {
-    let unsafe_ops = [
-        Request::StorageChanges(StorageChangesRequest {
-            child: None,
-            key: vec![1],
-            after_number: 0,
-            to: H256::zero(),
-            cursor: None,
-        }),
-        Request::KeystoreRawKeys(KeystoreRawKeysRequest { key_type: *b"babe" }),
-        Request::SystemAddReservedPeer(SystemAddReservedPeerRequest {
-            peer: String::from("/ip4/127.0.0.1/tcp/30333/p2p/12D3"),
-        }),
-        Request::SystemPeers(SystemPeersRequest),
-        Request::SystemNetworkState(SystemNetworkStateRequest),
-    ];
-    for request in unsafe_ops {
-        assert_eq!(UnsafeGate::Deny.check(&request), Err(WireError::UnsafeDenied));
-        assert_eq!(UnsafeGate::Allow.check(&request), Ok(()));
-    }
+    let unsafe_op = Request::StorageChanges(StorageChangesRequest {
+        child: None,
+        key: vec![1],
+        after_number: 0,
+        to: H256::zero(),
+        cursor: None,
+    });
+    assert_eq!(UnsafeGate::Deny.check(&unsafe_op), Err(WireError::UnsafeDenied));
+    assert_eq!(UnsafeGate::Allow.check(&unsafe_op), Ok(()));
 
-    // Safe ops including PoolRemove, ManualSeal, StateCode, and StateForm pass under UnsafeGate::Deny.
+    // Safe ops including PoolRemove, ServiceCall, StateCode, and StateForm pass the upfront gate.
     let safe_ops = [
         Request::StateCode(StateCodeRequest { block: BlockId::Number(0) }),
         Request::StateForm(StateFormRequest { code_hash: [0; 32] }),
@@ -985,15 +909,13 @@ fn unsafe_gate_ceiling_and_lossless_error_conversions() {
             at: None,
             reports: vec![(H256::zero(), InvalidityKind::Permanent)],
         }),
-        Request::ManualSealCreateBlock(ManualSealCreateBlockRequest {
-            create_empty: true,
-            finalize: false,
-            parent_hash: None,
+        Request::ServiceCall(ServiceCallRequest {
+            method: String::from("system_localPeerId"),
+            params: None,
+            deny_unsafe: true,
+            max_response: 4096,
         }),
-        Request::ManualSealFinalizeBlock(ManualSealFinalizeBlockRequest {
-            hash: H256::zero(),
-            justification: None,
-        }),
+        Request::MetricsGather(MetricsGatherRequest),
     ];
     for request in safe_ops {
         assert_eq!(UnsafeGate::Deny.check(&request), Ok(()));
@@ -1021,7 +943,7 @@ fn unsafe_gate_ceiling_and_lossless_error_conversions() {
     .into_pool_error()
     .unwrap();
 
-    // Blockchain, BABE, and ManualSeal error conversions preserve stock variants and codes.
+    // Blockchain and pool error conversions preserve stock variants.
     let blockchain_error = BoundaryError::Remote(WireError::Blockchain(
         WireBlockchainError::UnknownBlock(String::from("missing 42")),
     ))
@@ -1029,23 +951,6 @@ fn unsafe_gate_ceiling_and_lossless_error_conversions() {
     assert!(
         matches!(blockchain_error, sp_blockchain::Error::UnknownBlock(ref message) if message == "missing 42")
     );
-    assert!(format!("{}", WireError::Babe(WireBabeError::MissingEpoch)).contains("epoch"));
-
-    let empty_code = jsonrpsee::types::ErrorObjectOwned::from(
-        ManualSealError::EmptyTransactionPool.into_sdk_error(),
-    )
-    .code();
-    assert_eq!(empty_code, 12000);
-    let not_found_code = jsonrpsee::types::ErrorObjectOwned::from(
-        ManualSealError::BlockNotFound(String::from("0x00")).into_sdk_error(),
-    )
-    .code();
-    assert_eq!(not_found_code, 13000);
-    let import_code = jsonrpsee::types::ErrorObjectOwned::from(
-        ManualSealError::BlockImport(WireImportResult::KnownBad).into_sdk_error(),
-    )
-    .code();
-    assert_eq!(import_code, 11000);
 
     let _ = WirePoolError::UnknownTransaction(UnknownTransaction::CannotLookup).into_sdk_error();
     let _ = WirePoolError::InvalidTransaction(InvalidTransaction::Stale).into_sdk_error();
@@ -1064,26 +969,6 @@ fn unsafe_gate_ceiling_and_lossless_error_conversions() {
     assert_eq!(
         BlockOrigin::from(WireBlockOrigin::from(BlockOrigin::ConsensusBroadcast)),
         BlockOrigin::ConsensusBroadcast
-    );
-    let sync = SyncState { starting_block: 1, current_block: 5, highest_block: 10 };
-    assert_eq!(SyncState::from(SystemSyncStateReply::from(&sync)), sync);
-    let peer = PeerInfo {
-        peer_id: String::from("12D3"),
-        roles: String::from("FULL"),
-        best_hash: H256::zero(),
-        best_number: 5,
-    };
-    assert_eq!(PeerInfo::from(PeerRecord::from(peer.clone())), peer);
-    assert_eq!(NodeRole::from(WireNodeRole::from(NodeRole::Authority)), NodeRole::Authority);
-    let created = CreatedBlock {
-        hash: H256::repeat_byte(0x12),
-        aux: ImportedAux { is_new_best: true, ..ImportedAux::default() },
-        proof_size: 0,
-    };
-    assert_eq!(CreatedBlock::from(WireCreatedBlock::from(created.clone())), created);
-    assert_eq!(
-        ImportResult::from(WireImportResult::from(ImportResult::MissingState)),
-        ImportResult::MissingState
     );
 }
 
@@ -1289,7 +1174,14 @@ fn corrupt_reply_decode_invokes_on_fatal_and_closes_lanes() {
     assert!(matches!(failure, BoundaryError::Frame(FrameError::Malformed)));
     assert_eq!(fatal_count.load(Ordering::SeqCst), 1);
 
-    let closed = client.call(SystemLocalPeerIdRequest).unwrap_err();
+    let closed = client
+        .call(ServiceCallRequest {
+            method: String::from("system_localPeerId"),
+            params: None,
+            deny_unsafe: true,
+            max_response: 4096,
+        })
+        .unwrap_err();
     assert!(matches!(closed, BoundaryError::Frame(FrameError::Closed)));
     server.join().unwrap();
 }

@@ -192,9 +192,6 @@ pub(crate) fn start_rpc(
         client_boundary.clone(),
         std::sync::Arc::clone(&shared_page),
     ));
-    let remote_keystore = std::sync::Arc::new(
-        shukuzo_node::rpc::remote::services::RemoteKeystore::new(client_boundary.clone()),
-    );
     let remote_system = std::sync::Arc::new(
         shukuzo_node::rpc::remote::services::RemoteSystem::new(client_boundary, shared_page),
     );
@@ -205,7 +202,8 @@ pub(crate) fn start_rpc(
         on_fatal,
     );
     let spawner = started.task_manager.spawn_handle();
-    let system_rpc_tx = remote_system.spawn(&spawner, 2);
+    let service_methods = boundary.static_service_methods();
+    let control_permits = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
     let bound = shukuzo_node::rpc::server::try_from_listeners(
         &serving_config.rpc,
         rpc_listeners,
@@ -220,10 +218,9 @@ pub(crate) fn start_rpc(
     let remote_rpc = shukuzo_node::rpc::build(shukuzo_node::rpc::RemoteRpcParams {
         client: remote_client,
         pool: remote_pool,
-        keystore: remote_keystore,
         system: remote_system,
-        system_rpc_tx,
-        manual_seal_tx: None,
+        service_methods: &service_methods,
+        control_permits,
         spawner,
         serving: std::sync::Arc::clone(&serving),
         runtime_slots,

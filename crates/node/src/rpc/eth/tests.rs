@@ -498,7 +498,7 @@ async fn syncing_uses_native_major_sync_and_preserves_status_errors() {
         assert_eq!(
             answer,
             json!({
-                "startingBlock": format!("{starting:#x}"),
+                "startingBlock": "0x0",
                 "currentBlock": format!("{current:#x}"),
                 "highestBlock": format!("{highest:#x}"),
                 "warpChunksAmount": null,

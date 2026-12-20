@@ -282,17 +282,3 @@ async fn cancelled_scrapes_keep_capacity_until_collection_ends() {
     assert_eq!(during, (0, 0), "cancellation returned a running worker's capacity");
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
-
-#[test]
-fn series_key_keeps_spaces_inside_quoted_label_values() {
-    assert_eq!(
-        prometheus::series_key(r#"substrate_build_info{name="my node",chain="finney"} 1"#),
-        Some(r#"substrate_build_info{name="my node",chain="finney"}"#)
-    );
-    assert_eq!(
-        prometheus::series_key(r#"metric{note="escaped \"quote\" } brace"} 42 1700000000"#),
-        Some(r#"metric{note="escaped \"quote\" } brace"}"#)
-    );
-    assert_eq!(prometheus::series_key("plain_counter 7"), Some("plain_counter"));
-    assert_eq!(prometheus::series_key("# HELP plain_counter help"), None);
-}

@@ -1,12 +1,12 @@
 //! Serving-process JSON-RPC surface assembled over the boundary socket.
 //!
 //! One concrete serving pipeline builds the SDK's `gen_rpc_module` over `RemoteClient`,
-//! `RemoteBackend`, `RemotePool`, `RemoteKeystore`, and `RemoteSystem`, replacing
-//! `state_queryStorage`/`state_queryStorageAt`, `chain_getBlock`, `state_getMetadata`,
-//! `state_call`, `payment_*`, Subtensor's runtime API methods, `archive_v1_*`, Ethereum/Frontier
-//! methods, `babe_epochAuthorship`, `shukuzo_status`, `system_*LogFilter`, and
-//! `author_generatePqConsensusKeys`. Point reads (`point`) and key enumerations (`keys`) are
-//! withdrawn from the module and dispatched directly by the JSON-RPC server.
+//! `RemoteBackend`, and `RemotePool`, replaces `state_queryStorage`/`state_queryStorageAt`,
+//! `chain_getBlock`, `state_getMetadata`, `state_call`, `payment_*`, Subtensor's runtime API
+//! methods, `archive_v1_*`, Ethereum/Frontier methods, and `system_health`, and forwards
+//! node-owned service methods discovered from bootstrap over `ServiceCall`. Point reads (`point`)
+//! and key enumerations (`keys`) are withdrawn from the module and dispatched directly by the
+//! JSON-RPC server.
 
 pub(crate) mod answer;
 pub(crate) mod babe;
@@ -35,7 +35,6 @@ use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule, SubscriptionClos
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::TrieCacheContext;
 use sc_client_api::{Backend as _, CallExecutor as _, ExecutorProvider as _, HeaderBackend as _};
-use sc_consensus_manual_seal::rpc::{EngineCommand, ManualSeal, ManualSealApiServer as _};
 use sc_rpc::utils::Subscription;
 use sc_rpc_api::author::AuthorApiServer as _;
 use sc_rpc_api::chain;
@@ -64,13 +63,14 @@ use substrate_frame_rpc_system::SystemApiServer as _;
 use substrate_prometheus_endpoint::Registry;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::boundary::BoundaryError;
 use crate::boundary::wire::{
-    BodyRawRequest, StateGetRequest, StorageChangesRequest, TransitionKeysRequest, WireError,
+    BodyRawRequest, ServiceCallReply, ServiceCallRequest, StateGetRequest, StorageChangesRequest,
+    TransitionKeysRequest, WireError,
 };
+use crate::boundary::{BoundaryClient, BoundaryError};
 use crate::rpc::remote::backend::RemoteTrie;
 use crate::rpc::remote::client::RemoteClient;
-use crate::rpc::remote::services::{RemoteKeystore, RemotePool, RemoteSystem};
+use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 
 /// Even on one CPU, each server starts at least two workers.
 const MIN_WORKERS: NonZero<usize> = NonZero::new(2).unwrap();
@@ -86,8 +86,6 @@ pub(crate) enum RpcError {
     /// Unwinds native answer construction so its worker releases the partial answer and serving
     /// permits before the caller writes the busy reply.
     AnswerTimeout,
-    /// `babe_epochAuthorship` failed; the inner error says why.
-    Babe(babe::BabeError),
     /// A boundary IPC to the node failed.
     Boundary(Box<BoundaryError>),
     /// The serving pool or the connection holds no room for the call.
@@ -135,7 +133,6 @@ pub(crate) enum RpcError {
 impl From<RpcError> for ErrorObjectOwned {
     fn from(failure: RpcError) -> Self {
         match failure {
-            RpcError::Babe(source) => Self::from(source),
             RpcError::Boundary(source) => {
                 Self::owned(ErrorCode::InternalError.code(), format!("{source}"), None::<()>)
             }
@@ -196,12 +193,6 @@ fn call_object(failure: memo::Failure) -> ErrorObjectOwned {
 impl From<MemoryError> for RpcError {
     fn from(source: MemoryError) -> Self {
         Self::ChargeAnswer(source)
-    }
-}
-
-impl From<babe::BabeError> for RpcError {
-    fn from(source: babe::BabeError) -> Self {
-        Self::Babe(source)
     }
 }
 
@@ -390,19 +381,17 @@ impl RemoteRpc {
 }
 
 /// Inputs needed to assemble the serving-process JSON-RPC surface.
-pub struct RemoteRpcParams<'registry> {
+pub struct RemoteRpcParams<'registry, 'methods> {
     /// Serving-process remote client backed by `RemoteBackend` and `RemoteCallExecutor`.
     pub client: Arc<RemoteClient>,
     /// Serving-process transaction pool forwarding over the boundary.
     pub pool: Arc<RemotePool>,
-    /// Serving-process keystore forwarding unsafe-gated key operations to the node.
-    pub keystore: Arc<RemoteKeystore>,
-    /// Serving-process system/status/metrics forwarder.
+    /// Serving-process system reader backed by the shared page and `system_syncState`.
     pub system: Arc<RemoteSystem>,
-    /// Channel feeding `RemoteSystem::run` for SDK `system_*` RPCs.
-    pub system_rpc_tx: sc_utils::mpsc::TracingUnboundedSender<sc_rpc::system::Request<Block>>,
-    /// Optional channel feeding `RemoteManualSeal::run` when `--sealing` is enabled.
-    pub manual_seal_tx: Option<futures::channel::mpsc::Sender<EngineCommand<H256>>>,
+    /// Node-owned service method names received at bootstrap and forwarded over `ServiceCall`.
+    pub service_methods: &'methods [&'static str],
+    /// Concurrency semaphore bounding forwarded service calls on the control lane.
+    pub control_permits: Arc<tokio::sync::Semaphore>,
     /// Task spawner for RPC subscriptions and background filter expiration.
     pub spawner: SpawnTaskHandle,
     /// Serving-pool concurrency semaphore shared with the HTTP/WS server.
@@ -442,14 +431,13 @@ pub struct RemoteRpcParams<'registry> {
     clippy::too_many_lines,
     reason = "assembles the complete JSON-RPC surface from one flat parameter bundle"
 )]
-pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error> {
+pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::Error> {
     let RemoteRpcParams {
         client,
         pool,
-        keystore,
         system,
-        system_rpc_tx,
-        manual_seal_tx,
+        service_methods,
+        control_permits,
         spawner,
         serving,
         runtime_slots,
@@ -481,10 +469,13 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
 
     let (state_pruning, blocks_pruning) = crate::cli::pruning::sdk(&pruning);
     let state_pruning = Some(state_pruning);
-    let manual_seal_for_builder = manual_seal_tx.clone();
     let backend = Arc::clone(client.backend());
     let chain_spec_id: Arc<str> = Arc::from(chain_spec.id());
-    let keystore_ptr: sp_keystore::KeystorePtr = keystore;
+    let keystore_ptr: sp_keystore::KeystorePtr =
+        sc_service::KeystoreContainer::new(&sc_service::config::KeystoreConfig::InMemory)?
+            .keystore();
+    let (system_rpc_tx, _dropped_system_rx) =
+        sc_utils::mpsc::tracing_unbounded("serving_system_rpc", 1);
 
     let mut module = replaced(
         sc_service::gen_rpc_module(
@@ -499,9 +490,7 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
             &state_pruning,
             blocks_pruning,
             backend,
-            &move |_| {
-                build_manual_seal_extension(manual_seal_for_builder.as_ref()).map_err(application)
-            },
+            &|_| Ok(RpcModule::new(())),
             transaction_metrics,
         )?,
         &client,
@@ -511,7 +500,16 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
         hasher,
     )?;
 
-    module.merge(status_module(Arc::clone(&system)).map_err(application)?).map_err(application)?;
+    let mut health = RpcModule::new(Arc::clone(&system));
+    let _ = health
+        .register_method("system_health", |_, service, _| {
+            Ok::<sc_rpc::system::Health, ErrorObjectOwned>(service.health())
+        })
+        .map_err(application)?;
+    replace(&mut module, answer::pool_exempt(health.remove_context(), &["system_health"]))
+        .map_err(application)?;
+    module = answer::pool_exempt(module, &["system_addLogFilter", "system_resetLogFilter"]);
+
     replace(
         &mut module,
         blocking_runtime_methods(
@@ -525,29 +523,14 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
         .map_err(application)?,
     )
     .map_err(application)?;
-    pq_author::register(&mut module, client.backend().boundary().clone())?;
 
-    // reason: these async status/control methods query the shared page or control lane without
-    // touching the store, proof generator or runtime executor, so they never queue behind heavy
-    // calls in the serving pool.
-    module = answer::pool_exempt(
-        module,
-        &[
-            "shukuzo_status",
-            "system_health",
-            "system_localPeerId",
-            "system_localListenAddresses",
-            "system_peers",
-            "system_unstable_networkState",
-            "system_addReservedPeer",
-            "system_removeReservedPeer",
-            "system_reservedPeers",
-            "system_nodeRoles",
-            "system_syncState",
-            "system_addLogFilter",
-            "system_resetLogFilter",
-        ],
-    );
+    register_service_forwarders(
+        &mut module,
+        service_methods,
+        client.backend().boundary(),
+        &control_permits,
+    )
+    .map_err(application)?;
 
     let calls = RuntimeCalls { client: Arc::clone(&client), memo, chain_spec_id };
     if warp_sync_checkpoint_rpc {
@@ -592,7 +575,7 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
         &Arc::new(eth::simulation::Simulation {
             calls,
             pool: Arc::clone(&pool),
-            serving: Arc::clone(&serving),
+            serving,
             input,
             shield: Arc::new(stc_shield::MemoryShieldKeystore::new()),
             timestamp: || {
@@ -606,9 +589,6 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
     .map_err(application)?;
     replace(&mut module, ethereum).map_err(application)?;
 
-    let babe = babe::module(Arc::clone(&client), serving, runtime_slots);
-    module.merge(babe).map_err(application)?;
-
     let sub_spawner: sc_rpc::SubscriptionTaskExecutor = Arc::new(spawner);
     let mut entries = point::entries(
         Arc::new(sc_rpc::chain::new_full(Arc::clone(&client), sub_spawner)),
@@ -620,44 +600,78 @@ pub fn build(params: RemoteRpcParams<'_>) -> Result<RemoteRpc, sc_service::Error
     Ok(RemoteRpc::from_parts(module, entries))
 }
 
-fn build_manual_seal_extension(
-    manual_seal_tx: Option<&futures::channel::mpsc::Sender<EngineCommand<H256>>>,
-) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut ext = RpcModule::new(());
-    if let Some(command_sink) = manual_seal_tx {
-        ext.merge(ManualSeal::new(command_sink.clone()).into_rpc())?;
+struct ForwardError(Box<ErrorObjectOwned>);
+
+impl ForwardError {
+    fn rpc(error: RpcError) -> Self {
+        Self(Box::new(ErrorObjectOwned::from(error)))
     }
-    Ok(ext)
 }
 
-fn reject_parameters(params: &Params<'_>) -> Result<(), RpcError> {
-    if params.as_str().is_none() || params.parse::<[serde::de::IgnoredAny; 0]>().is_ok() {
-        return Ok(());
+impl From<ForwardError> for ErrorObjectOwned {
+    fn from(error: ForwardError) -> Self {
+        *error.0
     }
-    if params.is_object() {
-        let map: serde_json::Map<String, serde_json::Value> = params.parse().map_err(Box::new)?;
-        if map.is_empty() {
-            return Ok(());
+}
+
+async fn forward_service_call(
+    client: BoundaryClient,
+    permits: Arc<tokio::sync::Semaphore>,
+    request: ServiceCallRequest,
+) -> Result<Box<RawValue>, ForwardError> {
+    let permit = concurrency::owned_permit(&permits).await;
+    let reply = crate::blocking::run(move || {
+        let _permit_guard = permit;
+        client.call(request)
+    })
+    .await
+    .map_err(|error| ForwardError::rpc(RpcError::Task(error)))?
+    .map_err(|error| ForwardError::rpc(RpcError::Boundary(Box::new(error))))?;
+    match reply {
+        ServiceCallReply::Result(raw) => {
+            RawValue::from_string(raw).map_err(|error| ForwardError::rpc(RpcError::Encode(error)))
+        }
+        ServiceCallReply::Error { code, message, data } => {
+            let data = data
+                .map(RawValue::from_string)
+                .transpose()
+                .map_err(|error| ForwardError::rpc(RpcError::Encode(error)))?;
+            Err(ForwardError(Box::new(ErrorObjectOwned::owned(code, message, data))))
         }
     }
-    Err(RpcError::Refuse(Box::new(ErrorObjectOwned::owned(
-        ErrorCode::InvalidParams.code(),
-        "Invalid params",
-        Some("Method takes no parameters"),
-    ))))
 }
 
-fn status_module(system: Arc<RemoteSystem>) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new(system);
-    let _ = module.register_async_method("shukuzo_status", async |params, service, _| {
-        reject_parameters(&params)?;
-        let bytes = service
-            .node_status_json()
-            .await
-            .map_err(|source| RpcError::Boundary(Box::new(source)))?;
-        serde_json::from_slice::<serde_json::Value>(&bytes).map_err(RpcError::Encode)
-    })?;
-    Ok(module.remove_context())
+pub(crate) fn register_service_forwarders(
+    module: &mut RpcModule<()>,
+    service_methods: &[&'static str],
+    boundary: &BoundaryClient,
+    control_permits: &Arc<tokio::sync::Semaphore>,
+) -> Result<(), RegisterMethodError> {
+    let mut forwarders = RpcModule::new(());
+    for &name in service_methods {
+        let client = boundary.clone();
+        let permits = Arc::clone(control_permits);
+        let _ = forwarders.register_async_method(name, move |params, _, ext| {
+            let deny_unsafe = matches!(
+                ext.get::<sc_rpc_api::DenyUnsafe>().copied().unwrap_or(sc_rpc_api::DenyUnsafe::Yes),
+                sc_rpc_api::DenyUnsafe::Yes
+            );
+            let max_response = u32::try_from(
+                ext.get::<answer::Response>()
+                    .map(answer::Response::maximum)
+                    .unwrap_or(crate::boundary::CALL_BYTES),
+            )
+            .unwrap_or(u32::MAX);
+            let request = ServiceCallRequest {
+                method: String::from(name),
+                params: params.as_str().map(String::from),
+                deny_unsafe,
+                max_response,
+            };
+            forward_service_call(client.clone(), Arc::clone(&permits), request)
+        })?;
+    }
+    replace(module, answer::pool_exempt(forwarders, service_methods))
 }
 
 /// `cause` as the SDK's application error.
@@ -786,11 +800,6 @@ struct DryRunParams {
 }
 
 #[derive(Deserialize)]
-struct SessionKeysParams {
-    session_keys: sp_core::Bytes,
-}
-
-#[derive(Deserialize)]
 struct RemoveExtrinsicParams {
     bytes_or_hash: Vec<sc_rpc_api::author::hash::ExtrinsicOrHash<H256>>,
 }
@@ -862,34 +871,6 @@ impl BlockingRuntime {
     }
 
     fn register_author(module: &mut RpcModule<Self>) -> Result<(), RegisterMethodError> {
-        let _ = module.register_async_method("author_rotateKeys", async |_, context, ext| {
-            let ext_for_work = ext.clone();
-            context
-                .run(&ext, move |runtime| {
-                    runtime
-                        .author
-                        .rotate_keys(&ext_for_work)
-                        .map_err(|error| RpcError::Refuse(Box::new(ErrorObjectOwned::from(error))))
-                })
-                .await
-        })?;
-        let _ = module.register_async_method(
-            "author_hasSessionKeys",
-            async |params, context, ext| {
-                let SessionKeysParams { session_keys } = parameters(&params, |sequence| {
-                    Ok(SessionKeysParams { session_keys: sequence.next().map_err(Box::new)? })
-                })
-                .map_err(RpcError::Refuse)?;
-                let ext_for_work = ext.clone();
-                context
-                    .run(&ext, move |runtime| {
-                        runtime.author.has_session_keys(&ext_for_work, session_keys).map_err(
-                            |error| RpcError::Refuse(Box::new(ErrorObjectOwned::from(error))),
-                        )
-                    })
-                    .await
-            },
-        )?;
         let _ =
             module.register_blocking_method("author_removeExtrinsic", |params, context, ext| {
                 let RemoveExtrinsicParams { bytes_or_hash } = parameters(&params, |sequence| {
@@ -906,11 +887,10 @@ impl BlockingRuntime {
 }
 
 /// SDK methods that call the runtime or block on the transaction pool worker directly on the
-/// caller's thread (`system_accountNextIndex`, `system_dryRun`, `author_rotateKeys`,
-/// `author_hasSessionKeys`, `author_removeExtrinsic`): the four runtime-calling methods are
-/// pool-exempt async methods that acquire an off-chain runtime slot before a serving-pool permit
-/// and run on a blocking thread, while `author_removeExtrinsic` uses normal pool admission on a
-/// blocking thread.
+/// caller's thread (`system_accountNextIndex`, `system_dryRun`, `author_removeExtrinsic`): the
+/// runtime-calling methods are pool-exempt async methods that acquire an off-chain runtime slot
+/// before a serving-pool permit and run on a blocking thread, while `author_removeExtrinsic` uses
+/// normal pool admission on a blocking thread.
 fn blocking_runtime_methods(
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,

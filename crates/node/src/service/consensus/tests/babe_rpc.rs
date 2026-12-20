@@ -41,11 +41,15 @@ pub(crate) fn module(partial: &Service, store: &Arc<Store>) -> BabeRpc {
         None,
         crate::boundary::UnsafeGate::Allow,
     );
-    let mut module = crate::rpc::babe::module(
-        Arc::clone(&remote.client),
-        Arc::new(tokio::sync::Semaphore::new(2)),
-        Arc::new(tokio::sync::Semaphore::new(7)),
-    );
+    let mut module = RpcModule::new(());
+    let control_permits = Arc::new(tokio::sync::Semaphore::new(2));
+    crate::rpc::register_service_forwarders(
+        &mut module,
+        &["babe_epochAuthorship"],
+        &remote.boundary,
+        &control_permits,
+    )
+    .unwrap();
     let _ = module.extensions_mut().insert(sc_rpc_api::DenyUnsafe::No);
     BabeRpc { module, remote }
 }

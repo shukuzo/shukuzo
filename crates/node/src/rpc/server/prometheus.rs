@@ -3,8 +3,6 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
-use core::{error, fmt};
-use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
@@ -17,14 +15,13 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use jsonrpsee::core::BoxError;
 use substrate_prometheus_endpoint::Registry;
-use substrate_prometheus_endpoint::prometheus::{self, Encoder as _, TextEncoder};
+use substrate_prometheus_endpoint::prometheus::{Encoder as _, TextEncoder};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::task::JoinError;
 
+use crate::boundary::BoundaryClient;
 use crate::boundary::wire::MetricsGatherRequest;
-use crate::boundary::{BoundaryClient, BoundaryError};
 use crate::rpc::concurrency;
 
 /// Scrapers hold their places between requests; excess sockets close before HTTP parsing.
@@ -49,187 +46,14 @@ struct Scrape {
     collecting: Arc<Semaphore>,
 }
 
-#[derive(Debug)]
-enum ScrapeError {
-    Boundary(BoundaryError),
-    Encode(prometheus::Error),
-    Http(http::Error),
-    Join(JoinError),
-    OutputsFull,
-    Utf8(core::str::Utf8Error),
-}
-
-impl fmt::Display for ScrapeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Boundary(source) => fmt::Display::fmt(source, f),
-            Self::Encode(source) => fmt::Display::fmt(source, f),
-            Self::Http(source) => fmt::Display::fmt(source, f),
-            Self::Join(source) => fmt::Display::fmt(source, f),
-            Self::OutputsFull => f.write_str("Prometheus response channel full"),
-            Self::Utf8(source) => fmt::Display::fmt(source, f),
-        }
-    }
-}
-
-impl error::Error for ScrapeError {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        match self {
-            Self::Boundary(source) => Some(source),
-            Self::Encode(source) => Some(source),
-            Self::Http(source) => Some(source),
-            Self::Join(source) => Some(source),
-            Self::OutputsFull => None,
-            Self::Utf8(source) => Some(source),
-        }
-    }
-}
-
-impl From<BoundaryError> for ScrapeError {
-    fn from(source: BoundaryError) -> Self {
-        Self::Boundary(source)
-    }
-}
-
-impl From<prometheus::Error> for ScrapeError {
-    fn from(source: prometheus::Error) -> Self {
-        Self::Encode(source)
-    }
-}
-
-impl From<http::Error> for ScrapeError {
-    fn from(source: http::Error) -> Self {
-        Self::Http(source)
-    }
-}
-
-impl From<JoinError> for ScrapeError {
-    fn from(source: JoinError) -> Self {
-        Self::Join(source)
-    }
-}
-
-impl From<core::str::Utf8Error> for ScrapeError {
-    fn from(source: core::str::Utf8Error) -> Self {
-        Self::Utf8(source)
-    }
-}
-
-fn header_family_name(line: &str) -> Option<&str> {
-    let rest = match line.strip_prefix("# HELP ") {
-        Some(rest) => Some(rest),
-        None => line.strip_prefix("# TYPE "),
-    };
-    rest.and_then(|value| value.split_ascii_whitespace().next())
-}
-
-fn series_key(line: &str) -> Option<&str> {
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-    let mut in_labels = false;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (index, &byte) in line.as_bytes().iter().enumerate() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_quotes = false;
-            }
-        } else if in_labels {
-            if byte == b'"' {
-                in_quotes = true;
-            } else if byte == b'}' {
-                return line.get(..=index);
-            }
-        } else if byte == b'{' {
-            in_labels = true;
-        } else if byte.is_ascii_whitespace() {
-            return line.get(..index);
-        }
-    }
-    None
-}
-
-fn family_sample_lines(
-    family: &prometheus::proto::MetricFamily,
-    existing_series: &BTreeSet<&str>,
-) -> Result<Vec<u8>, ScrapeError> {
-    let mut encoded = Vec::new();
-    TextEncoder::new().encode(core::slice::from_ref(family), &mut encoded)?;
-    let text = core::str::from_utf8(&encoded)?;
-    let mut samples = Vec::new();
-    for line in text.lines() {
-        if let Some(series) = series_key(line)
-            && !existing_series.contains(series)
-        {
-            samples.extend_from_slice(line.as_bytes());
-            samples.push(b'\n');
-        }
-    }
-    Ok(samples)
-}
-
-fn append_merged_remote(remote: &str, shared: &mut BTreeMap<String, Vec<u8>>, bytes: &mut Vec<u8>) {
-    let mut current: Option<&str> = None;
-    for line in remote.lines() {
-        if let Some(name) = header_family_name(line) {
-            if let Some(previous) = current
-                && previous != name
-                && let Some(extra) = shared.remove(previous)
-            {
-                bytes.extend_from_slice(&extra);
-            }
-            current = Some(name);
-        }
-        bytes.extend_from_slice(line.as_bytes());
-        bytes.push(b'\n');
-    }
-    if let Some(previous) = current
-        && let Some(extra) = shared.remove(previous)
-    {
-        bytes.extend_from_slice(&extra);
-    }
-}
-
 fn encode_metrics(
     registry: &Registry,
     boundary: &BoundaryClient,
     bytes: &mut Vec<u8>,
-) -> Result<(), ScrapeError> {
+) -> Result<(), BoxError> {
     let remote_bytes = boundary.call(MetricsGatherRequest)?;
-    let remote = core::str::from_utf8(&remote_bytes)?;
-    let mut remote_families = BTreeSet::new();
-    let mut remote_series = BTreeSet::new();
-    for line in remote.lines() {
-        if let Some(name) = header_family_name(line) {
-            let _ = remote_families.insert(name);
-        } else if let Some(series) = series_key(line) {
-            let _ = remote_series.insert(series);
-        }
-    }
-    let mut shared: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut local_only = Vec::new();
-    for family in registry.gather() {
-        if remote_families.contains(family.get_name()) {
-            let samples = family_sample_lines(&family, &remote_series)?;
-            if !samples.is_empty() {
-                shared
-                    .entry(String::from(family.get_name()))
-                    .or_insert(Vec::new())
-                    .extend_from_slice(&samples);
-            }
-        } else {
-            local_only.push(family);
-        }
-    }
-    if !remote.is_empty() {
-        append_merged_remote(remote, &mut shared, bytes);
-    }
-    TextEncoder::new().encode(&local_only, bytes)?;
+    bytes.extend_from_slice(&remote_bytes);
+    TextEncoder::new().encode(&registry.gather(), bytes)?;
     Ok(())
 }
 
@@ -238,10 +62,7 @@ impl Scrape {
         Self { registry, boundary, serving, collecting: Arc::new(Semaphore::new(1)) }
     }
 
-    async fn bytes(
-        &self,
-        route: Route,
-    ) -> Result<(Bytes, Option<OwnedSemaphorePermit>), ScrapeError> {
+    async fn bytes(&self, route: Route) -> Result<(Bytes, Option<OwnedSemaphorePermit>), BoxError> {
         let Route::Metrics = route else {
             let _serving_guard = concurrency::owned_permit(&self.serving).await;
             return Ok((Bytes::from_static(b"Not found."), None));
@@ -386,11 +207,13 @@ async fn answer(
     request: http::Request<Incoming>,
     scrape: Arc<Scrape>,
     outputs: mpsc::Sender<tokio::time::Timeout<oneshot::Receiver<()>>>,
-) -> Result<http::Response<Full<Bytes>>, ScrapeError> {
+) -> Result<http::Response<Full<Bytes>>, BoxError> {
     let head = request.method() == http::Method::HEAD;
     let route = if request.uri().path() == "/metrics" { Route::Metrics } else { Route::Missing };
     drop(request);
-    let output = outputs.try_reserve().map_err(|_full| ScrapeError::OutputsFull)?;
+    let output = outputs
+        .try_reserve()
+        .map_err(|_full| BoxError::from("Prometheus response channel full"))?;
     let mut response = http::Response::builder();
     match route {
         Route::Metrics => {

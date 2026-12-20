@@ -188,8 +188,8 @@ pub(crate) fn runtime_client_at_fork() -> (
 pub(crate) struct RemoteFixture {
     pub client: Arc<crate::rpc::remote::client::RemoteClient>,
     pub pool: Arc<crate::rpc::remote::services::RemotePool>,
-    pub keystore: Arc<crate::rpc::remote::services::RemoteKeystore>,
     pub system: Arc<crate::rpc::remote::services::RemoteSystem>,
+    pub service_methods: Vec<&'static str>,
     pub boundary: crate::boundary::BoundaryClient,
     pub local_pool: Arc<crate::service::TransactionPool>,
     #[cfg(target_os = "linux")]
@@ -204,6 +204,15 @@ pub(crate) struct RemoteFixture {
     server: Option<crate::boundary::server::Server>,
     bg_tasks: Vec<tokio::task::JoinHandle<()>>,
     owned_runtime: Option<tokio::runtime::Runtime>,
+}
+
+struct ServiceChannels {
+    system_rpc_tx: Option<
+        sc_utils::mpsc::TracingUnboundedSender<sc_rpc::system::Request<shukuzo_core::block::Block>>,
+    >,
+    manual_seal: Option<
+        futures::channel::mpsc::Sender<sc_consensus_manual_seal::EngineCommand<sp_core::H256>>,
+    >,
 }
 
 impl RemoteFixture {
@@ -237,6 +246,29 @@ impl RemoteFixture {
         >,
         unsafe_gate: crate::boundary::UnsafeGate,
     ) -> Self {
+        Self::build(
+            store,
+            local_client,
+            local_pool,
+            keystore,
+            consensus,
+            ServiceChannels { system_rpc_tx, manual_seal: None },
+            unsafe_gate,
+        )
+    }
+
+    fn build(
+        store: Arc<shukuzo_store::Store>,
+        local_client: Arc<crate::service::Client>,
+        local_pool: Option<Arc<crate::service::TransactionPool>>,
+        keystore: Option<sp_keystore::KeystorePtr>,
+        consensus: Option<
+            tokio::sync::watch::Receiver<Arc<crate::service::consensus::ConsensusMode>>,
+        >,
+        channels: ServiceChannels,
+        unsafe_gate: crate::boundary::UnsafeGate,
+    ) -> Self {
+        let ServiceChannels { system_rpc_tx, manual_seal } = channels;
         let (handle, owned_runtime) = match tokio::runtime::Handle::try_current() {
             Ok(handle) => (handle, None),
             Err(_) => {
@@ -250,31 +282,32 @@ impl RemoteFixture {
             }
         };
         let mut bg_tasks = Vec::new();
+        let service_tasks = sc_service::TaskManager::new(handle.clone(), None).unwrap();
+        let service_spawner: sc_rpc::SubscriptionTaskExecutor =
+            Arc::new(service_tasks.spawn_handle());
         let local_pool = match local_pool {
             Some(pool) => pool,
             None => {
-                let tasks = sc_service::TaskManager::new(handle.clone(), None).unwrap();
                 let (tx_pool, worker) = crate::service::TransactionPool::try_new(
                     Arc::clone(&local_client),
                     Arc::clone(&store),
-                    Arc::new(tasks.spawn_handle()),
+                    Arc::clone(&service_spawner),
                     None,
                     crate::pool::Limits::sdk(),
                     sc_service::Role::Full,
                 )
                 .unwrap();
                 bg_tasks.push(handle.spawn(async move {
-                    let _tasks_guard = tasks;
+                    let _tasks_guard = service_tasks;
                     worker.run().await;
                 }));
                 Arc::new(tx_pool)
             }
         };
-        let keystore = keystore.unwrap_or_else(|| {
-            sc_service::KeystoreContainer::new(&sc_service::config::KeystoreConfig::InMemory)
-                .unwrap()
-                .keystore()
-        });
+        let pq_keys = crate::service::keystore::Keys::in_memory();
+        let keystore =
+            keystore.unwrap_or_else(|| Arc::<crate::service::keystore::Keys>::clone(&pq_keys));
+        let pq_keys = Some(pq_keys);
         let consensus = consensus.unwrap_or_else(|| {
             let (_tx, rx) = tokio::sync::watch::channel(Arc::new(
                 crate::service::consensus::ConsensusMode::Aura,
@@ -322,20 +355,33 @@ impl RemoteFixture {
 
         #[cfg(target_os = "linux")]
         let watched_consensus = consensus.clone();
+        let methods = Arc::new(
+            crate::boundary::server::build_service_methods(
+                crate::boundary::server::ServiceMethods {
+                    client: Arc::clone(&local_client),
+                    store: Arc::clone(&store),
+                    pool: Arc::clone(&local_pool),
+                    keystore,
+                    pq_keys,
+                    system_rpc_tx,
+                    status,
+                    consensus,
+                    manual_seal,
+                    spawner: service_spawner,
+                },
+            )
+            .unwrap(),
+        );
+        let service_methods: Vec<&'static str> = methods.method_names().collect();
         let services = Arc::new(crate::boundary::server::Services {
             store: Arc::clone(&store),
             pool: Arc::clone(&local_pool),
             chain_events: Arc::clone(&chain_events),
             forms,
-            keystore,
-            pq_keys: None,
             unsafe_gate,
             reads: crate::boundary::server::read_gate(NonZero::new(2).unwrap()),
             runtime: handle.clone(),
-            system_rpc_tx,
-            status,
-            consensus,
-            manual_seal: None,
+            methods,
             registry: None,
             flight: None,
         });
@@ -391,8 +437,6 @@ impl RemoteFixture {
             boundary.clone(),
             Arc::clone(&reader),
         ));
-        let keystore =
-            Arc::new(crate::rpc::remote::services::RemoteKeystore::new(boundary.clone()));
         let system = Arc::new(crate::rpc::remote::services::RemoteSystem::new(
             boundary.clone(),
             Arc::clone(&reader),
@@ -408,8 +452,8 @@ impl RemoteFixture {
             let watched_store = Arc::clone(&store);
             let watched_events = Arc::clone(&chain_events);
             let watched_page = Arc::clone(&shared_page);
+            let mut last_best = info.best_hash;
             bg_tasks.push(handle.spawn(async move {
-                let mut last_best = watched_store.info().best_hash;
                 while let Ok(committed) = watched_store.changed() {
                     let info = watched_store.info();
                     let update = shukuzo_workers::shared_page::ChainUpdate {
@@ -460,8 +504,8 @@ impl RemoteFixture {
         Self {
             client,
             pool,
-            keystore,
             system,
+            service_methods,
             boundary,
             local_pool,
             #[cfg(target_os = "linux")]
@@ -1073,7 +1117,7 @@ async fn memo_occupancy_follows_insertion_and_eviction() {
             })
             .collect()
     };
-    let series = |bytes| vec![("shukuzo_cache_bytes{cache=call_memo}".to_owned(), bytes)];
+    let series = |bytes| vec![("shukuzo_call_memo_bytes{}".to_owned(), bytes)];
     assert_eq!(gathered(&registry), series(0));
     // reason: 8192 bytes hold two raw answers, their keys, owners and map.
     let answer = |method: &str| {
@@ -3317,22 +3361,20 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
     while store.close().unwrap().is_some() {}
     let genesis_header = below.header().clone();
     let child_header = finalized_child(&store, &genesis_header);
-    let remote = RemoteFixture::with_parts(
+    let (system_rpc_tx, _system_rpc_rx) =
+        sc_utils::mpsc::tracing_unbounded("test-remote-rpc-system", 8);
+    let (manual_seal_tx, _manual_seal_rx) = futures::channel::mpsc::channel(8);
+    let remote = RemoteFixture::build(
         Arc::clone(&store),
         Arc::clone(&client),
         None,
         None,
         None,
-        None,
+        ServiceChannels { system_rpc_tx: Some(system_rpc_tx), manual_seal: Some(manual_seal_tx) },
         crate::boundary::UnsafeGate::Deny,
     );
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let spawner = tasks.spawn_handle();
-    let system_rpc_tx = remote.system.spawn(&spawner, 2);
-    let manual_seal_tx = Some(crate::rpc::remote::services::RemoteManualSeal::spawn(
-        remote.boundary.clone(),
-        &spawner,
-    ));
     let chain_spec: Box<dyn sc_service::ChainSpec> = Box::new(
         sc_service::GenericChainSpec::<sc_service::NoExtension>::builder(&[], None)
             .with_name("Test")
@@ -3343,10 +3385,9 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
     let assembled = crate::rpc::build(crate::rpc::RemoteRpcParams {
         client: Arc::clone(&remote.client),
         pool: Arc::clone(&remote.pool),
-        keystore: Arc::clone(&remote.keystore),
         system: Arc::clone(&remote.system),
-        system_rpc_tx,
-        manual_seal_tx,
+        service_methods: &remote.service_methods,
+        control_permits: Arc::new(tokio::sync::Semaphore::new(2)),
         spawner,
         serving: Arc::new(tokio::sync::Semaphore::new(2)),
         runtime_slots: Arc::new(tokio::sync::Semaphore::new(4)),

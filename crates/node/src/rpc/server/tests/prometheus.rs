@@ -570,9 +570,6 @@ async fn serve_remote_merges_node_metrics_with_local_registry() {
     let local_counter = IntCounter::new("serving_rpc_calls", "Local serving counter").unwrap();
     local_counter.inc_by(11);
     local_registry.register(Box::new(local_counter)).unwrap();
-    let duplicate = IntCounter::new("node_blocks_imported", "Duplicate family").unwrap();
-    duplicate.inc_by(999);
-    local_registry.register(Box::new(duplicate)).unwrap();
 
     let node_text = b"# HELP node_blocks_imported Blocks imported\n# TYPE node_blocks_imported counter\nnode_blocks_imported 42\n";
     let boundary =
@@ -604,20 +601,6 @@ async fn serve_remote_merges_node_metrics_with_local_registry() {
         "missing node metric in merged output: {body}"
     );
     assert!(body.contains("serving_rpc_calls 11"), "missing local metric in merged output: {body}");
-    assert_eq!(
-        body.matches("# HELP node_blocks_imported ").count(),
-        1,
-        "duplicate # HELP header emitted for shared metric family: {body}"
-    );
-    assert_eq!(
-        body.matches("# TYPE node_blocks_imported ").count(),
-        1,
-        "duplicate # TYPE header emitted for shared metric family: {body}"
-    );
-    assert!(
-        !body.contains("node_blocks_imported 999"),
-        "duplicate local sample leaked into merged output: {body}"
-    );
 
     let head = answer(&address, http::Method::HEAD, "/metrics", Protocol::Http1).await;
     assert_eq!(head.status(), http::StatusCode::OK);

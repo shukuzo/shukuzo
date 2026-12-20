@@ -1808,7 +1808,7 @@ fn bootstrap_configuration_round_trips_operator_flags() {
         chain_properties: br#"{"tokenDecimals":9,"tokenSymbol":"TAO"}"#.to_vec(),
         pruning: shukuzo_store::pruning::Pruning::default(),
         warp_sync_checkpoint_rpc: true,
-        manual_seal: true,
+        service_methods: vec![String::from("shukuzo_status"), String::from("system_syncState")],
         offchain_runtime_slots: NonZeroU32::new(8).unwrap(),
         filter_seed: [7, 19],
         hasher_seed: 99,
@@ -1840,7 +1840,7 @@ fn bootstrap_configuration_round_trips_operator_flags() {
     assert_eq!(decoded.chain_properties, original.chain_properties);
     assert_eq!(decoded.pruning, original.pruning);
     assert_eq!(decoded.warp_sync_checkpoint_rpc, original.warp_sync_checkpoint_rpc);
-    assert_eq!(decoded.manual_seal, original.manual_seal);
+    assert_eq!(decoded.service_methods, original.service_methods);
     assert_eq!(decoded.offchain_runtime_slots, original.offchain_runtime_slots);
     assert_eq!(decoded.log_colored, original.log_colored);
     assert_eq!(decoded.filter_seed, original.filter_seed);

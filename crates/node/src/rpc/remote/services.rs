@@ -1,4 +1,4 @@
-//! Serving-process `RemotePool`, `RemoteKeystore`, `RemoteSystem`, and `RemoteManualSeal`.
+//! Serving-process `RemotePool` and shared-page-backed `RemoteSystem`.
 
 use core::fmt;
 use core::pin::Pin;
@@ -7,51 +7,35 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use futures::StreamExt as _;
 use futures::channel::mpsc::{self, UnboundedSender};
-use futures::channel::oneshot;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
-use sc_consensus_manual_seal::rpc::{CreatedBlock, EngineCommand};
-use sc_rpc::system::{self, Health, NodeRole, PeerInfo, SyncState};
-use sc_rpc_api::UnsafeRpcError;
+use sc_rpc::system::{Health, SyncState};
 use sc_transaction_pool_api::{
     ChainEvent, ImportNotificationStream, InPoolTransaction, MaintainedTransactionPool, PoolStatus,
     ReadyTransactions, TransactionPool, TransactionStatus, TransactionStatusStreamFor,
     TxInvalidityReportMap,
 };
-use sc_utils::mpsc::TracingUnboundedReceiver;
 use shukuzo_core::block::Block;
 use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::SharedPageReader;
-use sp_core::crypto::{ByteArray, KeyTypeId};
-use sp_core::{H256, ecdsa, ed25519, sr25519};
-use sp_keystore::Keystore;
+use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionPriority, TransactionSource, TransactionTag,
     TransactionValidityError,
 };
-use tokio::sync::{Notify, Semaphore, broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 
 use crate::boundary::wire::{
-    InvalidityKind, KeyScheme, KeystoreGenerateNewRequest, KeystoreHasKeysRequest,
-    KeystoreInsertRequest, KeystorePublicKeysRequest, KeystoreRawKeysRequest, KeystoreSignRequest,
-    ManualSealCreateBlockRequest, ManualSealFinalizeBlockRequest, MetricsGatherRequest,
-    NodeStatusRequest, Operation, PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply,
+    InvalidityKind, Operation, PoolReadyRequest, PoolRemoveRequest, PoolSnapshotReply,
     PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest, PooledTransaction, ReadyPromotion,
-    SystemAddReservedPeerRequest, SystemError, SystemLocalListenAddressesRequest,
-    SystemLocalPeerIdRequest, SystemNetworkStateRequest, SystemNodeRolesRequest,
-    SystemPeersRequest, SystemRemoveReservedPeerRequest, SystemReservedPeersRequest,
-    SystemSyncStateReply, SystemSyncStateRequest, TxStatusOutcome, TxStatusRecord, WireError,
+    ServiceCallReply, ServiceCallRequest, TxStatusOutcome, TxStatusRecord, WireError,
     WireTransactionSource,
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
 use crate::{blocking, pool};
-
-/// Byte length of a prehashed ECDSA signing digest.
-const PREHASH_BYTES: usize = 32;
 
 /// One decoded ready-queue promotion fanned out to Ethereum pending subscriptions and filters.
 #[derive(Debug, Clone)]
@@ -897,199 +881,7 @@ fn remove_chunk(
     }
 }
 
-#[derive(Clone, Copy)]
-enum SignMode {
-    Message,
-    Prehashed,
-}
-
-/// Serving-process `sp_keystore::Keystore` forwarding unsafe-gated keystore operations to the node.
-pub struct RemoteKeystore {
-    client: BoundaryClient,
-}
-
-impl RemoteKeystore {
-    /// Creates a remote keystore over `client`.
-    pub const fn new(client: BoundaryClient) -> Self {
-        Self { client }
-    }
-
-    fn call_keystore<Op: Operation>(&self, op: Op) -> Result<Op::Reply, sp_keystore::Error> {
-        self.client.call(op).map_err(|error| match error {
-            BoundaryError::Remote(WireError::Keystore(ks_error)) => ks_error.into_keystore_error(),
-            other @ (BoundaryError::Frame(_)
-            | BoundaryError::ReadOnly
-            | BoundaryError::Remote(_)
-            | BoundaryError::Unsupported) => sp_keystore::Error::Other(format!("{other}")),
-        })
-    }
-
-    fn public_keys<T: ByteArray>(&self, scheme: KeyScheme, key_type: KeyTypeId) -> Vec<T> {
-        let keys = self
-            .call_keystore(KeystorePublicKeysRequest { scheme, key_type: key_type.0 })
-            .expect("boundary keystore public keys call succeeds on live connection");
-        keys.into_iter()
-            .map(|raw| T::from_slice(&raw).expect("node keystore returned valid public key bytes"))
-            .collect()
-    }
-
-    fn generate<T: ByteArray>(
-        &self,
-        scheme: KeyScheme,
-        key_type: KeyTypeId,
-        seed: Option<String>,
-    ) -> Result<T, sp_keystore::Error> {
-        let bytes =
-            self.call_keystore(KeystoreGenerateNewRequest { scheme, key_type: key_type.0, seed })?;
-        T::from_slice(&bytes)
-            .map_err(|()| sp_keystore::Error::ValidationError(String::from("bad key length")))
-    }
-
-    fn sign<T: ByteArray>(
-        &self,
-        scheme: KeyScheme,
-        key_type: KeyTypeId,
-        public: Vec<u8>,
-        message: &[u8],
-        mode: SignMode,
-    ) -> Result<Option<T>, sp_keystore::Error> {
-        let prehashed = matches!(mode, SignMode::Prehashed);
-        let Some(bytes) = self.call_keystore(KeystoreSignRequest {
-            scheme,
-            key_type: key_type.0,
-            public,
-            message: Vec::from(message),
-            prehashed,
-        })?
-        else {
-            return Ok(None);
-        };
-        T::from_slice(&bytes)
-            .map(Some)
-            .map_err(|()| sp_keystore::Error::ValidationError(String::from("bad signature length")))
-    }
-}
-
-impl fmt::Debug for RemoteKeystore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteKeystore").finish_non_exhaustive()
-    }
-}
-
-impl Keystore for RemoteKeystore {
-    fn sr25519_public_keys(&self, key_type: KeyTypeId) -> Vec<sr25519::Public> {
-        self.public_keys(KeyScheme::Sr25519, key_type)
-    }
-
-    fn sr25519_generate_new(
-        &self,
-        key_type: KeyTypeId,
-        seed: Option<&str>,
-    ) -> Result<sr25519::Public, sp_keystore::Error> {
-        self.generate(KeyScheme::Sr25519, key_type, seed.map(String::from))
-    }
-
-    fn sr25519_sign(
-        &self,
-        key_type: KeyTypeId,
-        public: &sr25519::Public,
-        msg: &[u8],
-    ) -> Result<Option<sr25519::Signature>, sp_keystore::Error> {
-        self.sign(KeyScheme::Sr25519, key_type, Vec::from(public.0), msg, SignMode::Message)
-    }
-
-    fn sr25519_vrf_sign(
-        &self,
-        _key_type: KeyTypeId,
-        _public: &sr25519::Public,
-        _data: &sr25519::vrf::VrfSignData,
-    ) -> Result<Option<sr25519::vrf::VrfSignature>, sp_keystore::Error> {
-        // VRF secret keys stay inside the node; BABE RPC uses `BabeEpochAuthorship`.
-        Err(sp_keystore::Error::Unavailable)
-    }
-
-    fn sr25519_vrf_pre_output(
-        &self,
-        _key_type: KeyTypeId,
-        _public: &sr25519::Public,
-        _input: &sr25519::vrf::VrfInput,
-    ) -> Result<Option<sr25519::vrf::VrfPreOutput>, sp_keystore::Error> {
-        Err(sp_keystore::Error::Unavailable)
-    }
-
-    fn ed25519_public_keys(&self, key_type: KeyTypeId) -> Vec<ed25519::Public> {
-        self.public_keys(KeyScheme::Ed25519, key_type)
-    }
-
-    fn ed25519_generate_new(
-        &self,
-        key_type: KeyTypeId,
-        seed: Option<&str>,
-    ) -> Result<ed25519::Public, sp_keystore::Error> {
-        self.generate(KeyScheme::Ed25519, key_type, seed.map(String::from))
-    }
-
-    fn ed25519_sign(
-        &self,
-        key_type: KeyTypeId,
-        public: &ed25519::Public,
-        msg: &[u8],
-    ) -> Result<Option<ed25519::Signature>, sp_keystore::Error> {
-        self.sign(KeyScheme::Ed25519, key_type, Vec::from(public.0), msg, SignMode::Message)
-    }
-
-    fn ecdsa_public_keys(&self, key_type: KeyTypeId) -> Vec<ecdsa::Public> {
-        self.public_keys(KeyScheme::Ecdsa, key_type)
-    }
-
-    fn ecdsa_generate_new(
-        &self,
-        key_type: KeyTypeId,
-        seed: Option<&str>,
-    ) -> Result<ecdsa::Public, sp_keystore::Error> {
-        self.generate(KeyScheme::Ecdsa, key_type, seed.map(String::from))
-    }
-
-    fn ecdsa_sign(
-        &self,
-        key_type: KeyTypeId,
-        public: &ecdsa::Public,
-        msg: &[u8],
-    ) -> Result<Option<ecdsa::Signature>, sp_keystore::Error> {
-        self.sign(KeyScheme::Ecdsa, key_type, Vec::from(public.0), msg, SignMode::Message)
-    }
-
-    fn ecdsa_sign_prehashed(
-        &self,
-        key_type: KeyTypeId,
-        public: &ecdsa::Public,
-        msg: &[u8; PREHASH_BYTES],
-    ) -> Result<Option<ecdsa::Signature>, sp_keystore::Error> {
-        self.sign(KeyScheme::Ecdsa, key_type, Vec::from(public.0), msg, SignMode::Prehashed)
-    }
-
-    // plainstyle-allow(erased-error): the SDK's `sp_keystore::Keystore::insert` trait requires a unit error.
-    fn insert(&self, key_type: KeyTypeId, suri: &str, public: &[u8]) -> Result<(), ()> {
-        self.call_keystore(KeystoreInsertRequest {
-            key_type: key_type.0,
-            suri: String::from(suri),
-            public: Vec::from(public),
-        })
-        .map_err(|_error| ())
-    }
-
-    fn keys(&self, key_type: KeyTypeId) -> Result<Vec<Vec<u8>>, sp_keystore::Error> {
-        self.call_keystore(KeystoreRawKeysRequest { key_type: key_type.0 })
-    }
-
-    fn has_keys(&self, public_keys: &[(Vec<u8>, KeyTypeId)]) -> bool {
-        let keys = public_keys.iter().map(|(raw, id)| (raw.clone(), id.0)).collect();
-        self.call_keystore(KeystoreHasKeysRequest { keys })
-            .expect("boundary keystore has_keys call succeeds on live connection")
-    }
-}
-
-/// Serving-process forwarder for `sc_rpc::system::Request`, `NodeStatus`, and `MetricsGather`.
+/// Serving-process reader of node health, listener/peer counts, and sync transitions.
 #[derive(Clone)]
 pub struct RemoteSystem {
     client: BoundaryClient,
@@ -1098,7 +890,7 @@ pub struct RemoteSystem {
 }
 
 impl RemoteSystem {
-    /// Creates a remote system forwarder over `client` and `shared_page`.
+    /// Creates a remote system reader over `client` and `shared_page`.
     pub fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {
         let initial = shared_page.snapshot().is_major_syncing();
         let (sync_tx, _rx) = watch::channel(initial);
@@ -1146,141 +938,25 @@ impl RemoteSystem {
         });
     }
 
-    /// Reads the node's current sync progress (`starting_block`, `current_block`, `highest_block`).
-    pub async fn sync_state(&self) -> Result<SystemSyncStateReply, BoundaryError> {
-        self.call_blocking(SystemSyncStateRequest).await
-    }
-
-    /// Reads raw JSON bytes of `sc_informant::rpc::Response` from the node.
-    pub async fn node_status_json(&self) -> Result<Vec<u8>, BoundaryError> {
-        self.call_blocking(NodeStatusRequest).await
-    }
-
-    /// Streams Prometheus exposition text bytes from the node's registry.
-    pub async fn metrics_gather(&self) -> Result<Vec<u8>, BoundaryError> {
-        self.call_blocking(MetricsGatherRequest).await
-    }
-
-    /// Spawns [`RemoteSystem::run`] on `spawner` and returns the channel feeding SDK `system_*` RPCs.
-    pub fn spawn(
-        self: &Arc<Self>,
-        spawner: &sc_service::SpawnTaskHandle,
-        max_concurrency: usize,
-    ) -> sc_utils::mpsc::TracingUnboundedSender<system::Request<Block>> {
-        let (tx, rx) = sc_utils::mpsc::tracing_unbounded("serving_system_rpc", 10_000);
-        let runner = Arc::clone(self);
-        spawner.spawn("remote-system", None, async move {
-            runner.run(rx, max_concurrency).await;
-        });
-        tx
-    }
-
-    /// Drains `sc_rpc::system::Request<Block>` messages, answering `Health` inline from the shared
-    /// page and bounding blocking boundary IPC concurrency to `max_in_flight`.
-    pub async fn run(
-        self: &Arc<Self>,
-        mut rx: TracingUnboundedReceiver<system::Request<Block>>,
-        max_in_flight: usize,
-    ) {
-        let permits = Arc::new(Semaphore::new(max_in_flight.max(1)));
-        // Bound: exits once every `sc_rpc::system::System` sender drops.
-        while let Some(request) = rx.next().await {
-            if let system::Request::Health(sender) = request {
-                deliver(sender, self.health());
-                continue;
-            }
-            let Ok(permit) = Arc::clone(&permits).acquire_owned().await else { break };
-            let this = Arc::clone(self);
-            drop(tokio::spawn(async move {
-                let _permit_guard = permit;
-                match blocking::run(move || this.handle_request(request)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(target: "rpc", %error, "remote system RPC request failed");
-                    }
-                    Err(error) => {
-                        tracing::warn!(target: "rpc", %error, "remote system RPC blocking task canceled");
-                    }
-                }
-            }));
-        }
-    }
-
-    /// Handles one `sc_rpc::system::Request<Block>` over the shared page or boundary socket (blocking).
-    pub(crate) fn handle_request(
-        &self,
-        request: system::Request<Block>,
-    ) -> Result<(), BoundaryError> {
-        match request {
-            system::Request::Health(sender) => {
-                deliver(sender, self.health());
-            }
-            system::Request::LocalPeerId(sender) => {
-                deliver(sender, self.client.call(SystemLocalPeerIdRequest)?);
-            }
-            system::Request::LocalListenAddresses(sender) => {
-                deliver(sender, self.client.call(SystemLocalListenAddressesRequest)?);
-            }
-            system::Request::Peers(sender) => {
-                let peers = self.client.call(SystemPeersRequest)?;
-                deliver(sender, peers.into_iter().map(PeerInfo::from).collect());
-            }
-            system::Request::NetworkState(sender) => {
-                let bytes = self.client.call(SystemNetworkStateRequest)?;
-                let value = serde_json::from_slice(&bytes)
-                    .map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
-                deliver(sender, value);
-            }
-            system::Request::NetworkAddReservedPeer(peer, sender) => {
-                self.handle_reserved_peer(SystemAddReservedPeerRequest { peer }, sender);
-            }
-            system::Request::NetworkRemoveReservedPeer(peer, sender) => {
-                self.handle_reserved_peer(SystemRemoveReservedPeerRequest { peer }, sender);
-            }
-            system::Request::NetworkReservedPeers(sender) => {
-                deliver(sender, self.client.call(SystemReservedPeersRequest)?);
-            }
-            system::Request::NodeRoles(sender) => {
-                let roles = self.client.call(SystemNodeRolesRequest)?;
-                deliver(sender, roles.into_iter().map(NodeRole::from).collect());
-            }
-            system::Request::SyncState(sender) => {
-                let state = SyncState::from(self.client.call(SystemSyncStateRequest)?);
-                deliver(sender, state);
-            }
-        }
-        Ok(())
-    }
-
-    async fn call_blocking<Op: Operation + Send + 'static>(
-        &self,
-        op: Op,
-    ) -> Result<Op::Reply, BoundaryError>
-    where
-        Op::Reply: Send + 'static,
-    {
+    /// Reads the node's current sync progress from N's `system_syncState` service method.
+    pub async fn sync_state(&self) -> Result<SyncState<u32>, BoundaryError> {
         let client = self.client.clone();
-        blocking::run(move || client.call(op))
-            .await
-            .map_err(|_join| BoundaryError::Frame(FrameError::Closed))?
-    }
-
-    fn handle_reserved_peer<Op: Operation<Reply = ()>>(
-        &self,
-        op: Op,
-        sender: oneshot::Sender<Result<(), system::error::Error>>,
-    ) {
-        let outcome = match self.client.call(op) {
-            Ok(()) => Ok(()),
-            Err(BoundaryError::Remote(WireError::System(SystemError::InvalidAddress(message)))) => {
-                Err(system::error::Error::MalformattedPeerArg(message))
-            }
-            Err(BoundaryError::Remote(WireError::UnsafeDenied)) => {
-                Err(system::error::Error::UnsafeRpcCalled(UnsafeRpcError))
-            }
-            Err(other) => Err(system::error::Error::Internal(format!("{other}"))),
+        let request = ServiceCallRequest {
+            method: String::from("system_syncState"),
+            params: None,
+            deny_unsafe: true,
+            max_response: u32::try_from(boundary::CALL_BYTES).expect("CALL_BYTES fits in u32"),
         };
-        deliver(sender, outcome);
+        let reply = blocking::run(move || client.call(request))
+            .await
+            .map_err(|_join| BoundaryError::Frame(FrameError::Closed))??;
+        match reply {
+            ServiceCallReply::Result(raw) => serde_json::from_str(&raw)
+                .map_err(|_error| BoundaryError::Frame(FrameError::Malformed)),
+            ServiceCallReply::Error { code: _, message, data: _ } => {
+                Err(BoundaryError::Remote(WireError::Internal(message)))
+            }
+        }
     }
 }
 
@@ -1288,86 +964,4 @@ impl fmt::Debug for RemoteSystem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteSystem").finish_non_exhaustive()
     }
-}
-
-/// Serving-process forwarder for `sc_consensus_manual_seal::EngineCommand<H256>`.
-#[derive(Clone)]
-pub struct RemoteManualSeal {
-    client: BoundaryClient,
-}
-
-impl RemoteManualSeal {
-    /// Creates a remote manual-seal forwarder over `client`.
-    pub const fn new(client: BoundaryClient) -> Self {
-        Self { client }
-    }
-
-    /// Spawns [`RemoteManualSeal::run`] on `spawner` and returns the manual-seal command sink.
-    pub fn spawn(
-        client: BoundaryClient,
-        spawner: &sc_service::SpawnTaskHandle,
-    ) -> mpsc::Sender<EngineCommand<H256>> {
-        let (tx, rx) = mpsc::channel(1024);
-        let runner = Arc::new(Self::new(client));
-        spawner.spawn("remote-manual-seal", None, async move {
-            runner.run(rx).await;
-        });
-        tx
-    }
-
-    /// Drains manual-seal RPC engine commands sequentially, offloading each boundary call.
-    pub async fn run(self: &Arc<Self>, mut rx: mpsc::Receiver<EngineCommand<H256>>) {
-        // Bound: exits once every manual-seal RPC sender drops.
-        while let Some(command) = rx.next().await {
-            let this = Arc::clone(self);
-            // reason: joining fails only on runtime shutdown when the reply channel is already closing.
-            blocking::run(move || this.handle_command(command)).await.unwrap_or(());
-        }
-    }
-
-    /// Forwards one `EngineCommand<H256>` to the node, preserving stock JSON-RPC error codes.
-    pub(crate) fn handle_command(&self, command: EngineCommand<H256>) {
-        match command {
-            EngineCommand::SealNewBlock { create_empty, finalize, parent_hash, sender } => {
-                let result = self
-                    .client
-                    .call(ManualSealCreateBlockRequest { create_empty, finalize, parent_hash })
-                    .map(CreatedBlock::from)
-                    .map_err(map_manual_seal_error);
-                if let Some(channel) = sender {
-                    deliver(channel, result);
-                }
-            }
-            EngineCommand::FinalizeBlock { hash, sender, justification } => {
-                let result = self
-                    .client
-                    .call(ManualSealFinalizeBlockRequest { hash, justification })
-                    .map_err(map_manual_seal_error);
-                if let Some(channel) = sender {
-                    deliver(channel, result);
-                }
-            }
-        }
-    }
-}
-
-impl fmt::Debug for RemoteManualSeal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteManualSeal").finish_non_exhaustive()
-    }
-}
-
-fn map_manual_seal_error(error: BoundaryError) -> sc_consensus_manual_seal::Error {
-    match error {
-        BoundaryError::Remote(WireError::ManualSeal(seal_error)) => seal_error.into_sdk_error(),
-        other @ (BoundaryError::Frame(_)
-        | BoundaryError::ReadOnly
-        | BoundaryError::Remote(_)
-        | BoundaryError::Unsupported) => sc_consensus_manual_seal::Error::Other(Box::new(other)),
-    }
-}
-
-fn deliver<T>(sender: oneshot::Sender<T>, value: T) {
-    // reason: the RPC caller may cancel or time out before the boundary reply arrives.
-    sender.send(value).map(|_| ()).unwrap_or(());
 }

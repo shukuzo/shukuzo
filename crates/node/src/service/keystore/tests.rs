@@ -17,6 +17,12 @@ use subtensor_pq_consensus::PqAuthorityId;
 
 use crate::service::keystore::{self, Keys, Role};
 
+impl Keys {
+    pub(crate) fn in_memory() -> Arc<Self> {
+        Arc::new(Self(KeystoreContainer::new(&KeystoreConfig::InMemory).unwrap()))
+    }
+}
+
 fn container(path: &Path, password: Option<SecretString>) -> KeystoreContainer {
     KeystoreContainer::new(&KeystoreConfig::Path { path: path.to_path_buf(), password }).unwrap()
 }
@@ -49,7 +55,10 @@ fn aura_keys_missing_under_babe_are_copied_without_overwriting() {
 async fn request(keys: &Arc<Keys>, policy: DenyUnsafe, params: Value) -> Value {
     let (fast_n, fast_c) = std::os::unix::net::UnixStream::pair().unwrap();
     let (ctrl_n, ctrl_c) = std::os::unix::net::UnixStream::pair().unwrap();
-    let keys_for_server = Arc::clone(keys);
+    let mut node_module = jsonrpsee::RpcModule::new(());
+    crate::rpc::pq_author::register(&mut node_module, Arc::clone(keys)).unwrap();
+    let methods = jsonrpsee::Methods::from(node_module);
+    let runtime = tokio::runtime::Handle::current();
     let unsafe_gate = match policy {
         DenyUnsafe::Yes => crate::boundary::UnsafeGate::Deny,
         DenyUnsafe::No => crate::boundary::UnsafeGate::Allow,
@@ -61,17 +70,16 @@ async fn request(keys: &Arc<Keys>, policy: DenyUnsafe, params: Value) -> Value {
             Arc::new(shukuzo_core::memory::Budget::try_new(crate::boundary::CALL_BYTES).unwrap());
         let mut charge = budget.charge(0).unwrap();
         if let Ok(Some(request)) = crate::boundary::read_request(&ctrl, &mut charge) {
-            let checked = unsafe_gate.check(&request);
-            let crate::boundary::wire::Request::PqGenerateKeys(op) = request else {
-                panic!("expected PqGenerateKeys request, got {request:?}");
+            let crate::boundary::wire::Request::ServiceCall(op) = request else {
+                panic!("expected ServiceCall request, got {request:?}");
             };
-            let reply = match checked {
-                Err(denied) => Err(denied),
-                Ok(()) => crate::boundary::server::handle_pq_generate_keys(
-                    &op,
-                    Some(keys_for_server.as_ref()),
-                ),
-            };
+            let reply = crate::boundary::server::invoke_service_call(
+                &op,
+                &methods,
+                unsafe_gate,
+                &runtime,
+                &mut charge,
+            );
             let _ = crate::boundary::reply_op(&op, &mut frames, reply.as_ref());
         }
         drop(fast_n);
@@ -83,7 +91,14 @@ async fn request(keys: &Arc<Keys>, policy: DenyUnsafe, params: Value) -> Value {
     );
     let boundary = crate::boundary::BoundaryClient::new(pool);
     let mut module = jsonrpsee::RpcModule::new(());
-    crate::rpc::pq_author::register(&mut module, boundary).unwrap();
+    let control_permits = Arc::new(tokio::sync::Semaphore::new(2));
+    crate::rpc::register_service_forwarders(
+        &mut module,
+        &["author_generatePqConsensusKeys"],
+        &boundary,
+        &control_permits,
+    )
+    .unwrap();
     let _ = module.extensions_mut().insert(policy);
     let call = json!({
         "jsonrpc": "2.0", "id": 1, "method": "author_generatePqConsensusKeys", "params": params,

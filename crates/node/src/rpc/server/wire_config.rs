@@ -51,7 +51,7 @@ pub(crate) struct WireServingConfiguration {
     pub pruning_states: Option<u32>,
     pub pruning_blocks: Option<u32>,
     pub warp_sync_checkpoint_rpc: bool,
-    pub manual_seal: bool,
+    pub service_methods: Vec<String>,
     pub offchain_runtime_slots: u32,
     pub filter_seed: [u64; 2],
     pub hasher_seed: u64,

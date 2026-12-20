@@ -3,15 +3,11 @@
 use core::fmt;
 
 use parity_scale_codec::{Decode, Encode};
-use sc_consensus::{ImportResult, ImportedAux};
-use sc_consensus_manual_seal::CreatedBlock;
-use sc_rpc::system::{NodeRole, PeerInfo, SyncState};
 use sc_transaction_pool_api::TransactionStatus;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::ethereum::{Lookup, Scope, Target};
 use shukuzo_store::runtime::RecordedVersion;
 use sp_consensus::BlockOrigin;
-use sp_consensus_babe::AuthorityId;
 use sp_core::H256;
 use sp_core::crypto::Zeroize as _;
 use sp_runtime::Justifications;
@@ -19,18 +15,11 @@ use sp_runtime::generic::BlockId;
 use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionPriority, TransactionSource, TransactionTag, UnknownTransaction,
 };
-use subtensor_pq_consensus::ConsensusSchemeId;
 
 use crate::boundary::CallLane;
 
 /// Length in bytes of a runtime code hash.
 pub const CODE_HASH_BYTES: usize = 32;
-
-/// Length in bytes of a Substrate `KeyTypeId`.
-pub const KEY_TYPE_BYTES: usize = 4;
-
-/// Length in bytes of an account identifier bound into post-quantum key proofs.
-pub const ACCOUNT_BYTES: usize = 32;
 
 /// Child-trie storage mutations grouped by child storage key.
 pub type ChildChanges = Vec<(Vec<u8>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>;
@@ -124,69 +113,19 @@ pub enum Request {
     PoolSnapshot(PoolSnapshotRequest),
     /// Report invalid or cancelled transactions (`report_invalid`, preserving `at` and momentary vs permanent).
     PoolRemove(PoolRemoveRequest),
-    /// Query `system_localPeerId`.
-    SystemLocalPeerId(SystemLocalPeerIdRequest),
-    /// Query `system_localListenAddresses`.
-    SystemLocalListenAddresses(SystemLocalListenAddressesRequest),
-    /// Query `system_peers` (unsafe-gated).
-    SystemPeers(SystemPeersRequest),
-    /// Query `system_networkState` JSON bytes (unsafe-gated).
-    SystemNetworkState(SystemNetworkStateRequest),
-    /// Add a reserved peer multiaddr (unsafe-gated).
-    SystemAddReservedPeer(SystemAddReservedPeerRequest),
-    /// Remove a reserved peer ID (unsafe-gated).
-    SystemRemoveReservedPeer(SystemRemoveReservedPeerRequest),
-    /// Query `system_nodeRoles`.
-    SystemNodeRoles(SystemNodeRolesRequest),
-    /// Query `system_syncState`.
-    SystemSyncState(SystemSyncStateRequest),
-    /// Query `system_reservedPeers`.
-    SystemReservedPeers(SystemReservedPeersRequest),
-    /// Read JSON-encoded `informant::rpc::Response` node status.
-    NodeStatus(NodeStatusRequest),
-    /// Stream Prometheus metrics exposition bytes from the node's registry.
+    /// Execute one node-owned service method on N's `Methods` table.
+    ServiceCall(ServiceCallRequest),
+    /// Gather Prometheus exposition bytes from the node's registry.
     MetricsGather(MetricsGatherRequest),
     /// Open one leased Flight SQL statement on the Flight lane (Reply 1 = head + FD, Reply 2 = `FlightEnding`).
     FlightExec(FlightExecRequest),
-    /// List public keys for one `(scheme, key_type)` (unsafe-gated).
-    KeystorePublicKeys(KeystorePublicKeysRequest),
-    /// List raw public keys for one `KeyTypeId` across schemes (unsafe-gated).
-    KeystoreRawKeys(KeystoreRawKeysRequest),
-    /// Generate a new keypair for `(scheme, key_type)` (unsafe-gated).
-    KeystoreGenerateNew(KeystoreGenerateNewRequest),
-    /// Sign a message or prehashed digest with a keystore key (unsafe-gated).
-    KeystoreSign(KeystoreSignRequest),
-    /// Insert one `(key_type, suri, public)` key into the node's keystore (unsafe-gated).
-    KeystoreInsert(KeystoreInsertRequest),
-    /// Check whether all `(public, key_type)` pairs exist in the keystore (unsafe-gated).
-    KeystoreHasKeys(KeystoreHasKeysRequest),
-    /// Generate post-quantum consensus keys and proofs (unsafe-gated).
-    PqGenerateKeys(PqGenerateKeysRequest),
-    /// Compute BABE epoch authorship claims using VRF keys held in the node (unsafe-gated).
-    BabeEpochAuthorship(BabeEpochAuthorshipRequest),
-    /// Seal a new block via manual seal (enabled solely by `--sealing`).
-    ManualSealCreateBlock(ManualSealCreateBlockRequest),
-    /// Finalize a block via manual seal (enabled solely by `--sealing`).
-    ManualSealFinalizeBlock(ManualSealFinalizeBlockRequest),
 }
 
 impl Request {
     /// Returns `true` if the node must reject this request unless the operator ceiling is `UnsafeGate::Allow`.
     pub const fn requires_unsafe(&self) -> bool {
         match self {
-            Self::StorageChanges(_)
-            | Self::SystemPeers(_)
-            | Self::SystemNetworkState(_)
-            | Self::SystemAddReservedPeer(_)
-            | Self::SystemRemoveReservedPeer(_)
-            | Self::KeystorePublicKeys(_)
-            | Self::KeystoreRawKeys(_)
-            | Self::KeystoreGenerateNew(_)
-            | Self::KeystoreSign(_)
-            | Self::KeystoreInsert(_)
-            | Self::KeystoreHasKeys(_)
-            | Self::PqGenerateKeys(_)
-            | Self::BabeEpochAuthorship(_) => true,
+            Self::StorageChanges(_) => true,
             Self::StateCode(_)
             | Self::StateForm(_)
             | Self::StateGet(_)
@@ -210,25 +149,10 @@ impl Request {
             | Self::PoolReady(_)
             | Self::PoolSnapshot(_)
             | Self::PoolRemove(_)
-            | Self::SystemLocalPeerId(_)
-            | Self::SystemLocalListenAddresses(_)
-            | Self::SystemNodeRoles(_)
-            | Self::SystemSyncState(_)
-            | Self::SystemReservedPeers(_)
-            | Self::NodeStatus(_)
+            | Self::ServiceCall(_)
             | Self::MetricsGather(_)
-            | Self::FlightExec(_)
-            | Self::ManualSealCreateBlock(_)
-            | Self::ManualSealFinalizeBlock(_) => false,
+            | Self::FlightExec(_) => false,
         }
-    }
-
-    /// Returns `true` when this request carries secret key material whose wire bytes must be zeroized.
-    pub const fn contains_secret(&self) -> bool {
-        matches!(
-            self,
-            Self::KeystoreGenerateNew(_) | Self::KeystoreInsert(_) | Self::PqGenerateKeys(_)
-        )
     }
 }
 
@@ -1253,255 +1177,63 @@ impl fmt::Display for WirePoolError {
 
 impl core::error::Error for WirePoolError {}
 
-/// Wire mirror of `sc_rpc::system::NodeRole`.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub enum WireNodeRole {
-    /// Full node.
-    Full,
-    /// Authority node.
-    Authority,
+/// Request executing one node-owned service method on N's `Methods` table (`CallLane::Control`).
+#[clippy::has_significant_drop]
+#[derive(PartialEq, Eq, Decode, Encode)]
+pub struct ServiceCallRequest {
+    /// Method name registered on N's service table.
+    pub method: String,
+    /// Raw JSON parameters text, zeroized unconditionally on drop.
+    pub params: Option<String>,
+    /// S's per-connection unsafe fact (`true` means `DenyUnsafe::Yes`).
+    pub deny_unsafe: bool,
+    /// S's per-connection maximum response size in bytes.
+    pub max_response: u32,
 }
 
-impl From<NodeRole> for WireNodeRole {
-    fn from(role: NodeRole) -> Self {
-        match role {
-            NodeRole::Full => Self::Full,
-            NodeRole::Authority => Self::Authority,
-        }
-    }
-}
-
-impl From<WireNodeRole> for NodeRole {
-    fn from(role: WireNodeRole) -> Self {
-        match role {
-            WireNodeRole::Full => Self::Full,
-            WireNodeRole::Authority => Self::Authority,
-        }
-    }
-}
-
-/// Wire mirror of `sc_rpc::system::PeerInfo<H256, u32>`.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct PeerRecord {
-    /// Peer ID string.
-    pub peer_id: String,
-    /// Peer role description.
-    pub roles: String,
-    /// Peer best block hash.
-    pub best_hash: H256,
-    /// Peer best block number.
-    pub best_number: u32,
-}
-
-impl From<PeerInfo<H256, u32>> for PeerRecord {
-    fn from(info: PeerInfo<H256, u32>) -> Self {
-        Self {
-            peer_id: info.peer_id,
-            roles: info.roles,
-            best_hash: info.best_hash,
-            best_number: info.best_number,
-        }
-    }
-}
-
-impl From<PeerRecord> for PeerInfo<H256, u32> {
-    fn from(info: PeerRecord) -> Self {
-        Self {
-            peer_id: info.peer_id,
-            roles: info.roles,
-            best_hash: info.best_hash,
-            best_number: info.best_number,
-        }
-    }
-}
-
-/// Request for `system_localPeerId`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct SystemLocalPeerIdRequest;
-
-impl Operation for SystemLocalPeerIdRequest {
-    type Reply = String;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemLocalPeerId(self)
-    }
-}
-
-/// Request for `system_localListenAddresses`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct SystemLocalListenAddressesRequest;
-
-impl Operation for SystemLocalListenAddressesRequest {
-    type Reply = Vec<String>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemLocalListenAddresses(self)
-    }
-}
-
-/// Request for `system_peers`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct SystemPeersRequest;
-
-impl Operation for SystemPeersRequest {
-    type Reply = Vec<PeerRecord>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemPeers(self)
-    }
-}
-
-/// Request for `system_networkState` JSON bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct SystemNetworkStateRequest;
-
-impl Operation for SystemNetworkStateRequest {
-    type Reply = Vec<u8>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemNetworkState(self)
-    }
-}
-
-/// Request for `system_addReservedPeer` (unsafe-gated).
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct SystemAddReservedPeerRequest {
-    /// Multiaddr of the reserved peer to add.
-    pub peer: String,
-}
-
-impl Operation for SystemAddReservedPeerRequest {
-    type Reply = ();
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemAddReservedPeer(self)
-    }
-}
-
-/// Request for `system_removeReservedPeer` (unsafe-gated).
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct SystemRemoveReservedPeerRequest {
-    /// Peer ID string of the reserved peer to remove.
-    pub peer: String,
-}
-
-impl Operation for SystemRemoveReservedPeerRequest {
-    type Reply = ();
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemRemoveReservedPeer(self)
-    }
-}
-
-/// Request for `system_nodeRoles`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct SystemNodeRolesRequest;
-
-impl Operation for SystemNodeRolesRequest {
-    type Reply = Vec<WireNodeRole>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemNodeRoles(self)
-    }
-}
-
-/// Request for `system_syncState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct SystemSyncStateRequest;
-
-/// Reply for `system_syncState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct SystemSyncStateReply {
-    /// Starting block height when sync began.
-    pub starting_block: u32,
-    /// Current best block height.
-    pub current_block: u32,
-    /// Highest block reported by peers.
-    pub highest_block: u32,
-}
-
-impl From<&SyncState<u32>> for SystemSyncStateReply {
-    fn from(state: &SyncState<u32>) -> Self {
-        Self {
-            starting_block: state.starting_block,
-            current_block: state.current_block,
-            highest_block: state.highest_block,
-        }
-    }
-}
-
-impl From<SystemSyncStateReply> for SyncState<u32> {
-    fn from(reply: SystemSyncStateReply) -> Self {
-        Self {
-            starting_block: reply.starting_block,
-            current_block: reply.current_block,
-            highest_block: reply.highest_block,
-        }
-    }
-}
-
-impl Operation for SystemSyncStateRequest {
-    type Reply = SystemSyncStateReply;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemSyncState(self)
-    }
-}
-
-/// Request for `system_reservedPeers`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct SystemReservedPeersRequest;
-
-impl Operation for SystemReservedPeersRequest {
-    type Reply = Vec<String>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::SystemReservedPeers(self)
-    }
-}
-
-/// Errors returned by system peer/filter mutations.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub enum SystemError {
-    /// Supplied multiaddr or peer ID was invalid.
-    InvalidAddress(String),
-    /// Node rejected the system operation.
-    Rejected(String),
-}
-
-impl fmt::Display for SystemError {
+impl fmt::Debug for ServiceCallRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidAddress(message) => write!(f, "invalid peer address: {message}"),
-            Self::Rejected(message) => f.write_str(message),
-        }
+        let mut debug = f.debug_struct("ServiceCallRequest");
+        let _ = debug.field("method", &self.method);
+        let _ = debug.field("params", &self.params.as_ref().map(|_| "<redacted>"));
+        let _ = debug.field("deny_unsafe", &self.deny_unsafe);
+        let _ = debug.field("max_response", &self.max_response);
+        debug.finish()
     }
 }
 
-impl core::error::Error for SystemError {}
+impl Drop for ServiceCallRequest {
+    fn drop(&mut self) {
+        self.params.zeroize();
+    }
+}
 
-/// Request for `NodeStatus`, returning JSON-encoded `sc_informant::rpc::Response`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct NodeStatusRequest;
+/// Reply payload for `ServiceCall`: raw JSON result text or stock JSON-RPC error object.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub enum ServiceCallReply {
+    /// Raw JSON result value.
+    Result(String),
+    /// Stock JSON-RPC error object preserving code, message, and optional raw JSON data.
+    Error {
+        /// JSON-RPC error code.
+        code: i32,
+        /// JSON-RPC error message.
+        message: String,
+        /// Optional raw JSON error data.
+        data: Option<String>,
+    },
+}
 
-impl Operation for NodeStatusRequest {
-    type Reply = Vec<u8>;
+impl Operation for ServiceCallRequest {
+    type Reply = ServiceCallReply;
+    const LANE: CallLane = CallLane::Control;
 
     fn into_request(self) -> Request {
-        Request::NodeStatus(self)
+        Request::ServiceCall(self)
     }
 }
 
-/// Request for `MetricsGather`, streaming Prometheus exposition text from the node.
+/// Request for `MetricsGather`, returning Prometheus exposition bytes from the node's registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub struct MetricsGatherRequest;
 
@@ -1581,536 +1313,9 @@ pub struct FlightEnding {
     pub refusal: Option<WireRefusal>,
 }
 
-/// Cryptographic key schemes supported for keystore generation and signing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub enum KeyScheme {
-    /// Schnorrkel / Ristretto255 (`sr25519`).
-    Sr25519,
-    /// Edwards25519 (`ed25519`).
-    Ed25519,
-    /// Secp256k1 ECDSA (`ecdsa`).
-    Ecdsa,
-}
-
-/// Request to list public keys for one `(scheme, key_type)` (unsafe-gated).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct KeystorePublicKeysRequest {
-    /// Cryptographic key scheme.
-    pub scheme: KeyScheme,
-    /// 4-byte Substrate `KeyTypeId`.
-    pub key_type: [u8; KEY_TYPE_BYTES],
-}
-
-impl Operation for KeystorePublicKeysRequest {
-    type Reply = Vec<Vec<u8>>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::KeystorePublicKeys(self)
-    }
-}
-
-/// Request to list all raw public keys for one `KeyTypeId` across schemes (unsafe-gated).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct KeystoreRawKeysRequest {
-    /// 4-byte Substrate `KeyTypeId`.
-    pub key_type: [u8; KEY_TYPE_BYTES],
-}
-
-impl Operation for KeystoreRawKeysRequest {
-    type Reply = Vec<Vec<u8>>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::KeystoreRawKeys(self)
-    }
-}
-
-/// Request to generate a new keypair for `(scheme, key_type)` (unsafe-gated).
-#[clippy::has_significant_drop]
-#[derive(PartialEq, Eq, Decode, Encode)]
-pub struct KeystoreGenerateNewRequest {
-    /// Cryptographic key scheme.
-    pub scheme: KeyScheme,
-    /// 4-byte Substrate `KeyTypeId`.
-    pub key_type: [u8; KEY_TYPE_BYTES],
-    /// Optional secret URI seed.
-    pub seed: Option<String>,
-}
-
-impl fmt::Debug for KeystoreGenerateNewRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeystoreGenerateNewRequest")
-            .field("scheme", &self.scheme)
-            .field("key_type", &self.key_type)
-            .field("seed", &self.seed.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
-}
-
-impl Operation for KeystoreGenerateNewRequest {
-    type Reply = Vec<u8>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::KeystoreGenerateNew(self)
-    }
-}
-
-impl Drop for KeystoreGenerateNewRequest {
-    fn drop(&mut self) {
-        self.seed.zeroize();
-    }
-}
-
-/// Request to sign `message` with `(scheme, key_type, public)` (unsafe-gated).
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct KeystoreSignRequest {
-    /// Cryptographic key scheme.
-    pub scheme: KeyScheme,
-    /// 4-byte Substrate `KeyTypeId`.
-    pub key_type: [u8; KEY_TYPE_BYTES],
-    /// Public key bytes.
-    pub public: Vec<u8>,
-    /// Message bytes to sign.
-    pub message: Vec<u8>,
-    /// When `true` for ECDSA, signs the pre-hashed 32-byte digest directly.
-    pub prehashed: bool,
-}
-
-impl Operation for KeystoreSignRequest {
-    type Reply = Option<Vec<u8>>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::KeystoreSign(self)
-    }
-}
-
-/// Request to insert one `(key_type, suri, public)` key into the node's keystore (unsafe-gated).
-#[clippy::has_significant_drop]
-#[derive(PartialEq, Eq, Decode, Encode)]
-pub struct KeystoreInsertRequest {
-    /// 4-byte Substrate `KeyTypeId`.
-    pub key_type: [u8; KEY_TYPE_BYTES],
-    /// Secret URI.
-    pub suri: String,
-    /// Public key bytes.
-    pub public: Vec<u8>,
-}
-
-impl fmt::Debug for KeystoreInsertRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeystoreInsertRequest")
-            .field("key_type", &self.key_type)
-            .field("suri", &"<redacted>")
-            .field("public", &self.public)
-            .finish()
-    }
-}
-
-impl Operation for KeystoreInsertRequest {
-    type Reply = ();
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::KeystoreInsert(self)
-    }
-}
-
-impl Drop for KeystoreInsertRequest {
-    fn drop(&mut self) {
-        self.suri.zeroize();
-    }
-}
-
-/// Request to check whether all `(public, key_type)` pairs exist in the keystore (unsafe-gated).
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct KeystoreHasKeysRequest {
-    /// `(public_key_bytes, key_type_id)` pairs.
-    pub keys: Vec<(Vec<u8>, [u8; KEY_TYPE_BYTES])>,
-}
-
-impl Operation for KeystoreHasKeysRequest {
-    type Reply = bool;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::KeystoreHasKeys(self)
-    }
-}
-
-/// Lossless mirror of `sp_keystore::Error`.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub enum KeystoreError {
-    /// Internal keystore failure message.
-    Internal(String),
-    /// Input or key validation failed.
-    InvalidInput(String),
-    /// Key type is not supported.
-    KeyNotSupported([u8; KEY_TYPE_BYTES]),
-    /// Requested operation is unavailable.
-    Unavailable,
-}
-
-impl KeystoreError {
-    /// Converts this wire error into the SDK's `sp_keystore::Error`.
-    pub fn into_keystore_error(self) -> sp_keystore::Error {
-        match self {
-            Self::Internal(message) => sp_keystore::Error::Other(message),
-            Self::InvalidInput(message) => sp_keystore::Error::ValidationError(message),
-            Self::KeyNotSupported(id) => {
-                sp_keystore::Error::KeyNotSupported(sp_core::crypto::KeyTypeId(id))
-            }
-            Self::Unavailable => sp_keystore::Error::Unavailable,
-        }
-    }
-}
-
-impl fmt::Display for KeystoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Internal(message) | Self::InvalidInput(message) => f.write_str(message),
-            Self::KeyNotSupported([first, second, third, fourth]) => {
-                write!(f, "unsupported key type {first:02x}{second:02x}{third:02x}{fourth:02x}")
-            }
-            Self::Unavailable => f.write_str("keystore operation unavailable"),
-        }
-    }
-}
-
-impl core::error::Error for KeystoreError {}
-
-/// Request for `PqGenerateKeys`.
-#[clippy::has_significant_drop]
-#[derive(PartialEq, Eq, Decode, Encode)]
-pub struct PqGenerateKeysRequest {
-    /// Optional secret URI.
-    pub suri: Option<String>,
-    /// Post-quantum consensus scheme (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`, or `slh-dsa-shake-128s`).
-    pub scheme: ConsensusSchemeId,
-    /// 32-byte account identifier bound into the post-quantum proof.
-    pub account: [u8; ACCOUNT_BYTES],
-}
-
-impl fmt::Debug for PqGenerateKeysRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PqGenerateKeysRequest")
-            .field("suri", &self.suri.as_ref().map(|_| "<redacted>"))
-            .field("scheme", &self.scheme)
-            .field("account", &self.account)
-            .finish()
-    }
-}
-
-impl Operation for PqGenerateKeysRequest {
-    type Reply = Vec<u8>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::PqGenerateKeys(self)
-    }
-}
-
-impl Drop for PqGenerateKeysRequest {
-    fn drop(&mut self) {
-        self.suri.zeroize();
-    }
-}
-
-/// Request for `BabeEpochAuthorship`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct BabeEpochAuthorshipRequest {
-    /// Best block hash (identifies the chain head and its block number).
-    pub best: H256,
-    /// Starting slot of the current epoch computed by `BabeApi::current_epoch_start` in `S`.
-    pub epoch_start: u64,
-}
-
-/// Per-authority claimed slot summary returned by `BabeEpochAuthorship`.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct BabeClaim {
-    /// Claimed primary slots.
-    pub primary: Vec<u64>,
-    /// Claimed secondary plain slots.
-    pub secondary: Vec<u64>,
-    /// Claimed secondary VRF slots.
-    pub secondary_vrf: Vec<u64>,
-}
-
-impl Operation for BabeEpochAuthorshipRequest {
-    type Reply = Vec<(AuthorityId, BabeClaim)>;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::BabeEpochAuthorship(self)
-    }
-}
-
-/// Structured error returned by `BabeEpochAuthorship`, preserving stock JSON-RPC error codes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub enum WireBabeError {
-    /// Epoch data could not be read (JSON-RPC code 9002).
-    MissingEpoch,
-    /// Epoch slot range overflows `u64` (JSON-RPC code 9004).
-    SlotOverflow,
-    /// Active consensus engine is not BABE (JSON-RPC `MethodNotFound`).
-    UnsupportedConsensus,
-}
-
-impl fmt::Display for WireBabeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingEpoch => f.write_str("Failed to fetch epoch data"),
-            Self::SlotOverflow => {
-                f.write_str("babe_epochAuthorship epoch slot range overflows u64")
-            }
-            Self::UnsupportedConsensus => f.write_str("BABE authorship unsupported on this chain"),
-        }
-    }
-}
-
-impl core::error::Error for WireBabeError {}
-
-/// Request mirroring `EngineCommand::SealNewBlock` (gated by `--sealing`, not `UnsafeGate`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct ManualSealCreateBlockRequest {
-    /// Create an empty block when the transaction pool is empty.
-    pub create_empty: bool,
-    /// Immediately finalize the newly sealed block.
-    pub finalize: bool,
-    /// Optional explicit parent block hash.
-    pub parent_hash: Option<H256>,
-}
-
-/// Request mirroring `EngineCommand::FinalizeBlock` (gated by `--sealing`, not `UnsafeGate`).
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct ManualSealFinalizeBlockRequest {
-    /// Target block hash to finalize.
-    pub hash: H256,
-    /// Optional encoded finality justification bytes.
-    pub justification: Option<Vec<u8>>,
-}
-
-/// Bitmasks for `WireImportedAux::flags`.
-const AUX_HEADER_ONLY: u8 = 0x01;
-const AUX_CLEAR_JUSTIFICATION_REQUESTS: u8 = 0x02;
-const AUX_NEEDS_JUSTIFICATION: u8 = 0x04;
-const AUX_BAD_JUSTIFICATION: u8 = 0x08;
-const AUX_IS_NEW_BEST: u8 = 0x10;
-
-/// Wire mirror of `sc_consensus::ImportedAux`, bit-packed in one byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct WireImportedAux {
-    /// Bit 0: `header_only`, bit 1: `clear_justification_requests`, bit 2: `needs_justification`,
-    /// bit 3: `bad_justification`, bit 4: `is_new_best`.
-    pub flags: u8,
-}
-
-impl From<ImportedAux> for WireImportedAux {
-    fn from(aux: ImportedAux) -> Self {
-        let mut flags: u8 = 0;
-        if aux.header_only {
-            flags |= AUX_HEADER_ONLY;
-        }
-        if aux.clear_justification_requests {
-            flags |= AUX_CLEAR_JUSTIFICATION_REQUESTS;
-        }
-        if aux.needs_justification {
-            flags |= AUX_NEEDS_JUSTIFICATION;
-        }
-        if aux.bad_justification {
-            flags |= AUX_BAD_JUSTIFICATION;
-        }
-        if aux.is_new_best {
-            flags |= AUX_IS_NEW_BEST;
-        }
-        Self { flags }
-    }
-}
-
-impl From<WireImportedAux> for ImportedAux {
-    fn from(aux: WireImportedAux) -> Self {
-        Self {
-            header_only: (aux.flags & AUX_HEADER_ONLY) != 0,
-            clear_justification_requests: (aux.flags & AUX_CLEAR_JUSTIFICATION_REQUESTS) != 0,
-            needs_justification: (aux.flags & AUX_NEEDS_JUSTIFICATION) != 0,
-            bad_justification: (aux.flags & AUX_BAD_JUSTIFICATION) != 0,
-            is_new_best: (aux.flags & AUX_IS_NEW_BEST) != 0,
-        }
-    }
-}
-
-/// Wire mirror of `sc_consensus::ImportResult`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub enum WireImportResult {
-    /// Block imported with auxiliary flags.
-    Imported(WireImportedAux),
-    /// Block was already in the chain.
-    AlreadyInChain,
-    /// Block or parent is known bad.
-    KnownBad,
-    /// Parent block is unknown.
-    UnknownParent,
-    /// Parent state is missing.
-    MissingState,
-}
-
-impl From<ImportResult> for WireImportResult {
-    fn from(result: ImportResult) -> Self {
-        match result {
-            ImportResult::Imported(aux) => Self::Imported(WireImportedAux::from(aux)),
-            ImportResult::AlreadyInChain => Self::AlreadyInChain,
-            ImportResult::KnownBad => Self::KnownBad,
-            ImportResult::UnknownParent => Self::UnknownParent,
-            ImportResult::MissingState => Self::MissingState,
-        }
-    }
-}
-
-impl From<WireImportResult> for ImportResult {
-    fn from(result: WireImportResult) -> Self {
-        match result {
-            WireImportResult::Imported(aux) => Self::Imported(ImportedAux::from(aux)),
-            WireImportResult::AlreadyInChain => Self::AlreadyInChain,
-            WireImportResult::KnownBad => Self::KnownBad,
-            WireImportResult::UnknownParent => Self::UnknownParent,
-            WireImportResult::MissingState => Self::MissingState,
-        }
-    }
-}
-
-impl fmt::Display for WireImportResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Imported(_) => f.write_str("imported"),
-            Self::AlreadyInChain => f.write_str("already in chain"),
-            Self::KnownBad => f.write_str("known bad"),
-            Self::UnknownParent => f.write_str("unknown parent"),
-            Self::MissingState => f.write_str("missing state"),
-        }
-    }
-}
-
-/// Wire mirror of `sc_consensus_manual_seal::CreatedBlock<H256>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
-pub struct WireCreatedBlock {
-    /// Hash of the newly created block.
-    pub hash: H256,
-    /// Auxiliary import flags.
-    pub aux: WireImportedAux,
-    /// Uncompacted storage proof size (`0` when no proof was built).
-    pub proof_size: u64,
-}
-
-impl From<CreatedBlock<H256>> for WireCreatedBlock {
-    fn from(created: CreatedBlock<H256>) -> Self {
-        Self {
-            hash: created.hash,
-            aux: WireImportedAux::from(created.aux),
-            proof_size: u64::try_from(created.proof_size)
-                .expect("created block proof size fits inside u64"),
-        }
-    }
-}
-
-impl From<WireCreatedBlock> for CreatedBlock<H256> {
-    fn from(created: WireCreatedBlock) -> Self {
-        Self {
-            hash: created.hash,
-            aux: ImportedAux::from(created.aux),
-            proof_size: usize::try_from(created.proof_size).unwrap_or(usize::MAX),
-        }
-    }
-}
-
-impl Operation for ManualSealCreateBlockRequest {
-    type Reply = WireCreatedBlock;
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::ManualSealCreateBlock(self)
-    }
-}
-
-impl Operation for ManualSealFinalizeBlockRequest {
-    type Reply = ();
-    const LANE: CallLane = CallLane::Control;
-
-    fn into_request(self) -> Request {
-        Request::ManualSealFinalizeBlock(self)
-    }
-}
-
-/// Lossless mirror of `sc_consensus_manual_seal::Error` preserving stock JSON-RPC error codes.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub enum ManualSealError {
-    /// Block import rejected the block (JSON-RPC code 11000).
-    BlockImport(WireImportResult),
-    /// Parent or target block was not found (JSON-RPC code 13000).
-    BlockNotFound(String),
-    /// Blockchain/finalization error (JSON-RPC code 16000).
-    Blockchain(WireBlockchainError),
-    /// Consensus engine error (JSON-RPC code 14000).
-    Consensus(String),
-    /// Pool is empty and `create_empty` was false (JSON-RPC code 12000).
-    EmptyTransactionPool,
-    /// Inherents creation error (JSON-RPC code 15000).
-    Inherent(String),
-    /// String error message (JSON-RPC code 1000).
-    Message(String),
-    /// Manual seal task is shutting down (JSON-RPC code 10000).
-    ShuttingDown,
-}
-
-impl ManualSealError {
-    /// Converts this wire error back into `sc_consensus_manual_seal::Error` preserving error codes.
-    pub fn into_sdk_error(self) -> sc_consensus_manual_seal::Error {
-        match self {
-            Self::BlockImport(result) => {
-                sc_consensus_manual_seal::Error::BlockImportError(ImportResult::from(result))
-            }
-            Self::BlockNotFound(message) => sc_consensus_manual_seal::Error::BlockNotFound(message),
-            Self::Blockchain(error) => {
-                sc_consensus_manual_seal::Error::BlockchainError(error.into_sdk_error())
-            }
-            Self::Consensus(message) => sc_consensus_manual_seal::Error::ConsensusError(
-                sp_consensus::Error::Other(Box::new(BoxedMessage(message))),
-            ),
-            Self::EmptyTransactionPool => sc_consensus_manual_seal::Error::EmptyTransactionPool,
-            Self::Inherent(message) => sc_consensus_manual_seal::Error::InherentError(
-                sp_inherents::Error::Application(Box::new(BoxedMessage(message))),
-            ),
-            Self::Message(message) => sc_consensus_manual_seal::Error::StringError(message),
-            Self::ShuttingDown => {
-                sc_consensus_manual_seal::Error::Canceled(futures::channel::oneshot::Canceled)
-            }
-        }
-    }
-}
-
-impl fmt::Display for ManualSealError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BlockImport(result) => write!(f, "block import rejected: {result}"),
-            Self::BlockNotFound(message) => write!(f, "block not found: {message}"),
-            Self::Blockchain(error) => write!(f, "blockchain error: {error}"),
-            Self::Consensus(message) => write!(f, "consensus error: {message}"),
-            Self::EmptyTransactionPool => f.write_str("transaction pool is empty"),
-            Self::Inherent(message) => write!(f, "inherent error: {message}"),
-            Self::Message(message) => f.write_str(message),
-            Self::ShuttingDown => f.write_str("manual seal engine shutting down"),
-        }
-    }
-}
-
-impl core::error::Error for ManualSealError {}
-
 /// Structured error sent by the node inside a wire `ERROR` frame.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub enum WireError {
-    /// Structured BABE epoch authorship error preserving JSON-RPC codes.
-    Babe(WireBabeError),
     /// Structured blockchain error preserving SDK error variant text.
     Blockchain(WireBlockchainError),
     /// Flight SQL publication has no finalized head yet (`FlightExec` attaches no FD).
@@ -2126,12 +1331,8 @@ pub enum WireError {
     InvalidForm(String),
     /// Request violated a wire count or format bound.
     InvalidRequest(String),
-    /// Structured keystore error.
-    Keystore(KeystoreError),
     /// Serving the request exceeded the per-call `CALL_BYTES` node memory allowance.
     Limit,
-    /// Structured manual-seal error preserving stock JSON-RPC error codes.
-    ManualSeal(ManualSealError),
     /// Structured transaction-pool admission or validation error.
     Pool(WirePoolError),
     /// State for the requested block has already been pruned or discarded.
@@ -2139,8 +1340,6 @@ pub enum WireError {
         /// Hash of the block whose state is unavailable.
         hash: H256,
     },
-    /// Structured `system_*` mutation error.
-    System(SystemError),
     /// Request required unsafe privileges while the listener gate disallowed them.
     UnsafeDenied,
 }
@@ -2148,7 +1347,6 @@ pub enum WireError {
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Babe(error) => write!(f, "{error}"),
             Self::Blockchain(error) => write!(f, "{error}"),
             Self::EmptyPublication => f.write_str("no finalized publication available yet"),
             Self::FlightCancelled => f.write_str("Flight statement was cancelled"),
@@ -2156,12 +1354,9 @@ impl fmt::Display for WireError {
             Self::Internal(message) => write!(f, "node internal error: {message}"),
             Self::InvalidForm(message) => write!(f, "runtime form compilation failed: {message}"),
             Self::InvalidRequest(message) => write!(f, "invalid boundary request: {message}"),
-            Self::Keystore(error) => write!(f, "{error}"),
             Self::Limit => f.write_str("node call memory limit exceeded"),
-            Self::ManualSeal(error) => write!(f, "{error}"),
             Self::Pool(error) => write!(f, "{error}"),
             Self::StateDiscarded { hash } => write!(f, "State already discarded for {hash:#x}"),
-            Self::System(error) => write!(f, "{error}"),
             Self::UnsafeDenied => f.write_str("RPC call is unsafe to be called externally"),
         }
     }
@@ -2170,12 +1365,8 @@ impl fmt::Display for WireError {
 impl core::error::Error for WireError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Babe(error) => Some(error),
             Self::Blockchain(error) => Some(error),
-            Self::Keystore(error) => Some(error),
-            Self::ManualSeal(error) => Some(error),
             Self::Pool(error) => Some(error),
-            Self::System(error) => Some(error),
             Self::EmptyPublication
             | Self::FlightCancelled
             | Self::FormPending

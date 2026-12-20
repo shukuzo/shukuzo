@@ -1065,7 +1065,7 @@ fn new_full(
     let (backfill_waiting, waiting) = tokio::sync::watch::channel(None);
     let (backfill_counts, counts) = tokio::sync::watch::channel(crate::backfill::Counts::default());
     let reads = crate::boundary::server::read_gate(read_width);
-    let unsafe_gate = crate::boundary::server::unsafe_gate_for(&config.rpc);
+    let unsafe_gate = crate::boundary::server::unsafe_ceiling(&config.rpc);
     let peer_policy = if net_config.network_config.boot_nodes.is_empty() {
         PeerPolicy::Standalone
     } else {
@@ -1319,7 +1319,9 @@ fn new_full(
         }
         None => crate::informant::Trigger::Peers,
     };
-    let (published, status) = tokio::sync::watch::channel(None);
+    let initial_status =
+        crate::informant::rpc::initial_status(informant_trigger, process_start, &store);
+    let (published, status) = tokio::sync::watch::channel(Some(initial_status));
     spawn.spawn(
         "shukuzo-informant",
         None,
@@ -1370,21 +1372,30 @@ fn new_full(
             Arc::clone(writer),
         );
     }
+    let service_methods =
+        crate::boundary::server::build_service_methods(crate::boundary::server::ServiceMethods {
+            client: Arc::clone(&client),
+            store: Arc::clone(&store),
+            pool: Arc::clone(&transaction_pool),
+            keystore: Arc::clone(&keystore),
+            pq_keys: Some(pq_keys),
+            system_rpc_tx: Some(system_rpc_tx.clone()),
+            status: status.clone(),
+            consensus: consensus.clone(),
+            manual_seal: boundary_manual,
+            spawner: Arc::new(task_manager.spawn_handle()),
+        })
+        .map_err(crate::rpc::application)?;
     let boundary = Boundary {
         services: Arc::new(crate::boundary::server::Services {
             store: Arc::clone(&store),
             pool: Arc::clone(&transaction_pool),
             chain_events,
             forms,
-            keystore: Arc::clone(&keystore),
-            pq_keys: Some(pq_keys),
             unsafe_gate,
             reads,
             runtime: config.tokio_handle.clone(),
-            system_rpc_tx: Some(system_rpc_tx.clone()),
-            status: status.clone(),
-            consensus: consensus.clone(),
-            manual_seal: boundary_manual,
+            methods: Arc::new(service_methods),
             registry: registry.clone(),
             flight: None,
         }),
@@ -1558,6 +1569,20 @@ impl Boundary {
     /// Linux shared status page writer (`None` on platforms without `memfd`/`eventfd`).
     pub fn shared_page(&self) -> Option<&Arc<SharedPageWriter>> {
         self.shared_page.as_ref()
+    }
+
+    /// Sorted method names served directly by N's service table for bootstrap delivery to S.
+    #[must_use]
+    pub fn service_methods(&self) -> Vec<String> {
+        self.static_service_methods().into_iter().map(String::from).collect()
+    }
+
+    /// Sorted static method names served directly by N's service table for in-process callers.
+    #[must_use]
+    pub fn static_service_methods(&self) -> Vec<&'static str> {
+        let mut names: Vec<_> = self.services.methods.method_names().collect();
+        names.sort_unstable();
+        names
     }
 
     /// Spawns blocking handlers for `fast` and `control` sockets and pure async Tokio tasks for
@@ -1760,11 +1785,11 @@ fn spawn_shared_page_chain(
                             committed = None;
                             continue;
                         }
+                        committed = watched_store.changed().ok();
                         if let Some(page) = &writer {
                             let update = chain_update(&client, &consensus);
                             chain_events.publish_current(page, &update);
                         }
-                        committed = watched_store.changed().ok();
                     }
                 }
             }
