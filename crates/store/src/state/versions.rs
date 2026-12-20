@@ -1,5 +1,5 @@
 use core::fmt;
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 
 use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::blocks;
@@ -33,18 +33,16 @@ fn drained<'map>(
         .filter_map(|(_, record)| segment_blocks(&record.record().range))
 }
 
-/// The first block of `persisted` at which the entry may have changed without a recorded range
-/// covering it: `Break(Some(block))`, or `Break(None)` when the read was cancelled.
-fn gap(
+/// Whether every block in `persisted` has a recorded range covering `entry`.
+fn covered(
     published: &crate::store::Published,
     entry: &Entry,
     persisted: RangeInclusive<u32>,
     chain: &sp_core::H256,
-    stop: &dyn Fn() -> bool,
-) -> Result<ControlFlow<Option<u32>>, StoreError> {
+) -> Result<bool, StoreError> {
     let persisted_end = *persisted.end();
     if persisted.is_empty() {
-        return Ok(ControlFlow::Continue(()));
+        return Ok(true);
     }
     let mut constants = None;
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
@@ -64,9 +62,6 @@ fn gap(
     let mut next = u64::from((*persisted.start()).max(1));
     // Bound: consume one interval reaching or preceding next, or report the gap.
     while next <= u64::from(persisted_end) {
-        if stop() {
-            return Ok(ControlFlow::Break(None));
-        }
         let block = u32::try_from(next).expect("a block below the persisted end is a number");
         let range = if let Some(range) = changed.next_if(|range| *range.start() <= block) {
             range
@@ -76,45 +71,27 @@ fn gap(
             range
         } else {
             let remaining = constants.get_or_insert_with(|| {
-                crate::inventory::entry_constant(
-                    chain,
-                    published,
-                    entry,
-                    block..=persisted_end,
-                    stop,
-                )
+                crate::inventory::entry_constant(chain, published, entry, block..=persisted_end)
             });
-            match remaining.next().transpose()? {
-                Some(ControlFlow::Continue(range)) => range,
-                Some(ControlFlow::Break(())) => return Ok(ControlFlow::Break(None)),
-                None => return Ok(ControlFlow::Break(Some(block))),
-            }
+            let Some(range) = remaining.next().transpose()? else { return Ok(false) };
+            range
         };
         let Some(end) = blocks::advance(next, *range.start(), *range.end()) else {
-            return Ok(ControlFlow::Break(Some(block)));
+            return Ok(false);
         };
         next = end;
     }
-    Ok(ControlFlow::Continue(()))
+    Ok(true)
 }
 
-pub(crate) fn read<'read, F: FnMut() -> bool>(
+pub(crate) fn read<'read>(
     state: &'read BlockTrie,
     child: Option<&'read [u8]>,
     key: &'read [u8],
     blocks: RangeInclusive<u32>,
-    cancelled: F,
-) -> Result<ControlFlow<u32, Option<Versions<'read, F>>>, StoreError> {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the gap scan and the stop test of its constant intervals share one cancellation callback"
-    )]
-    let cancelled = core::cell::RefCell::new(cancelled);
+) -> Result<Option<Versions<'read>>, StoreError> {
     let flat = state.flat();
     crate::availability::through(&blocks, flat.position()?.number)?;
-    if (cancelled.borrow_mut())() {
-        return Ok(ControlFlow::Continue(None));
-    }
     let entry = match child {
         Some(child) => Entry::Child(Box::from(child)),
         None => Entry::Main(Entry::of(key).into_owned()),
@@ -124,19 +101,12 @@ pub(crate) fn read<'read, F: FnMut() -> bool>(
     };
     let persisted_end = base.min(*blocks.end());
     let hold = flat.publication.hold(*blocks.start()).captured();
-    if (cancelled.borrow_mut())() {
-        return Ok(ControlFlow::Continue(None));
-    }
     let published = flat.publication.committed();
     hold.check(&published.published, *blocks.start())?;
     let persisted = *blocks.start()..=persisted_end;
     let genesis = flat.chain.genesis_hash();
-    let outcome =
-        gap(&published.published, &entry, persisted, &genesis, &|| (cancelled.borrow_mut())())?;
-    match outcome {
-        ControlFlow::Continue(()) => {}
-        ControlFlow::Break(Some(uncovered)) => return Ok(ControlFlow::Break(uncovered)),
-        ControlFlow::Break(None) => return Ok(ControlFlow::Continue(None)),
+    if !covered(&published.published, &entry, persisted, &genesis)? {
+        return Ok(None);
     }
     let branch = flat.branch();
     let newest = branch.get(Trie::of(child), key);
@@ -145,30 +115,27 @@ pub(crate) fn read<'read, F: FnMut() -> bool>(
         .flat_map(|newest| branch.history(newest, *blocks.start()))
         .filter(|place| place.number() <= *blocks.end())
         .collect();
-    let iterator = Versions {
+    Ok(Some(Versions {
         state,
         key,
         entry,
-        blocks: blocks.clone(),
+        floor: Some(*blocks.start()),
+        blocks,
         base,
-        after: None,
         cursor: None,
         held,
         hold,
-        cancelled: cancelled.into_inner(),
-        done: false,
-    };
-    Ok(ControlFlow::Continue(Some(iterator)))
+    }))
 }
 
 /// Iterator over the versions of one key across a block range.
-pub struct Versions<'read, F> {
+pub struct Versions<'read> {
     state: &'read BlockTrie,
     key: &'read [u8],
     entry: Entry,
+    floor: Option<u32>,
     blocks: RangeInclusive<u32>,
     base: u32,
-    after: Option<u32>,
     cursor: Option<VersionCursor>,
     /// The held writes of the range still to hand out, newest first.
     held: Vec<Place>,
@@ -178,31 +145,20 @@ pub struct Versions<'read, F> {
         reason = "keeps the bounded version read's publication lease held until drop"
     )]
     hold: crate::store::Hold,
-    cancelled: F,
-    done: bool,
 }
 
-impl<F> fmt::Debug for Versions<'_, F> {
+impl fmt::Debug for Versions<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut shown = f.debug_struct("Versions");
         let _ =
             shown.field("key", &self.key).field("blocks", &self.blocks).field("base", &self.base);
-        shown.field("after", &self.after).field("done", &self.done).finish_non_exhaustive()
+        shown.field("floor", &self.floor).finish_non_exhaustive()
     }
 }
 
-impl<F: FnMut() -> bool> Versions<'_, F> {
-    fn step(&mut self) -> Result<Option<StorageVersion>, StoreError> {
+impl Versions<'_> {
+    fn step(&mut self, floor: u32) -> Result<Option<StorageVersion>, StoreError> {
         let flat = self.state.flat();
-        let first = match self.after {
-            Some(number) => number.checked_add(1),
-            None => Some(*self.blocks.start()),
-        };
-        let Some(floor) = first.filter(|floor| floor <= self.blocks.end()) else { return Ok(None) };
-        if (self.cancelled)() {
-            return Ok(None);
-        }
-
         let published = flat.publication.committed();
         let persisted_end = self.base.min(*self.blocks.end());
         if self.cursor.is_none() && floor <= persisted_end {
@@ -216,10 +172,7 @@ impl<F: FnMut() -> bool> Versions<'_, F> {
             )?);
         }
         let file_number = match &mut self.cursor {
-            Some(cursor) => match cursor.next(&mut self.cancelled)? {
-                ControlFlow::Continue(number) => number,
-                ControlFlow::Break(()) => return Ok(None),
-            },
+            Some(cursor) => cursor.next()?,
             None => None,
         };
         let held = self.held.last().copied();
@@ -238,49 +191,26 @@ impl<F: FnMut() -> bool> Versions<'_, F> {
                 crate::generation::value(changes, place.item()).map(|stored| stored.bytes),
             );
         }
-        self.finish(number, file_number, value)
-    }
-
-    /// Reads the file sources of the version at `number` into `value` and returns the version.
-    fn finish(
-        &mut self,
-        number: u32,
-        file_number: Option<u32>,
-        mut value: Answer,
-    ) -> Result<Option<StorageVersion>, StoreError> {
         if file_number == Some(number) {
             // reason: a file number comes from the cursor retained above.
             let cursor = self.cursor.as_mut().expect("a selected file has a cursor");
-            if cursor.read(number, &mut value, &mut self.cancelled)? == ControlFlow::Break(()) {
-                return Ok(None);
-            }
-        }
-        if (self.cancelled)() {
-            return Ok(None);
+            cursor.read(number, &mut value)?;
         }
         let Some(value) = value else { return Err(StoreError::MissingVersion { block: number }) };
-        self.after = Some(number);
         Ok(Some(StorageVersion { number, value }))
     }
 }
 
-impl<F: FnMut() -> bool> Iterator for Versions<'_, F> {
+impl Iterator for Versions<'_> {
     type Item = Result<(u32, Option<Vec<u8>>), StoreError>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        match self.step() {
-            Ok(Some(version)) => Some(Ok((version.number, version.value))),
-            Ok(None) => {
-                self.done = true;
-                None
-            }
-            Err(error) => {
-                self.done = true;
-                Some(Err(error))
-            }
-        }
+        let floor = self.floor.take()?;
+        let version = match self.step(floor) {
+            Ok(version) => version?,
+            Err(error) => return Some(Err(error)),
+        };
+        self.floor = version.number.checked_add(1).filter(|next| next <= self.blocks.end());
+        Some(Ok((version.number, version.value)))
     }
 }
 
@@ -378,24 +308,20 @@ impl VersionCursor {
     }
 
     /// The files of the interval's key index that hold the key within the blocks.
-    fn indexed_files<F: FnMut() -> bool>(
+    fn indexed_files(
         &self,
         index: &crate::state::index::Index,
-        cancelled: &mut F,
-    ) -> Result<ControlFlow<(), Vec<Pending>>, StoreError> {
+    ) -> Result<Vec<Pending>, StoreError> {
         let mut files = Vec::new();
         let Some(places) = index.keys(&self.entry).and_then(|keys| keys.get(self.key.as_slice()))
         else {
-            return Ok(ControlFlow::Continue(files));
+            return Ok(files);
         };
         let kind = Kind::Storage(Storage::Changes(self.entry.clone()));
         for place in places
             .iter()
             .filter(|place| place.first <= *self.blocks.end() && place.last >= *self.blocks.start())
         {
-            if cancelled() {
-                return Ok(ControlFlow::Break(()));
-            }
             let Some(kept) = self.catalogue.get(&(kind.clone(), place.segment)) else {
                 return Err(StoreError::MissingSegment { block: place.segment });
             };
@@ -404,20 +330,13 @@ impl VersionCursor {
                 held: kept.held(&self.chain, &kind).owned(),
             });
         }
-        Ok(ControlFlow::Continue(files))
+        Ok(files)
     }
 
     /// The files of an interval without a key index that hold the entry within the blocks.
-    fn listed_files<F: FnMut() -> bool>(
-        &self,
-        interval: u32,
-        cancelled: &mut F,
-    ) -> ControlFlow<(), Vec<Pending>> {
+    fn listed_files(&self, interval: u32) -> Vec<Pending> {
         let mut files = Vec::new();
         for file in crate::import::history::point::sources(&self.catalogue, &self.entry, interval) {
-            if cancelled() {
-                return ControlFlow::Break(());
-            }
             let ((kind, _), kept) = file.row();
             let blocks = kept.record().range.blocks();
             if blocks.start() <= self.blocks.end() && blocks.end() >= self.blocks.start() {
@@ -427,38 +346,27 @@ impl VersionCursor {
                 });
             }
         }
-        ControlFlow::Continue(files)
+        files
     }
 
-    fn select<F: FnMut() -> bool>(
-        &mut self,
-        interval: u32,
-        cancelled: &mut F,
-    ) -> Result<ControlFlow<()>, StoreError> {
+    fn select(&mut self, interval: u32) -> Result<(), StoreError> {
         let first = interval * self.blocks_per_file;
-        let found = match self.indexes.get(&first) {
-            Some(index) => self.indexed_files(index, cancelled)?,
-            None => self.listed_files(interval, cancelled),
+        let mut files = match self.indexes.get(&first) {
+            Some(index) => self.indexed_files(index)?,
+            None => self.listed_files(interval),
         };
-        let ControlFlow::Continue(mut files) = found else { return Ok(ControlFlow::Break(())) };
         files.sort_unstable_by_key(|file| file.first);
         self.pending = std::collections::VecDeque::from(files);
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 
-    fn next<F: FnMut() -> bool>(
-        &mut self,
-        cancelled: &mut F,
-    ) -> Result<ControlFlow<(), Option<u32>>, StoreError> {
-        // Bound: returns a block or selects a strictly later interval until exhausted or stopped.
+    fn next(&mut self) -> Result<Option<u32>, StoreError> {
+        // Bound: returns a block or selects a strictly later interval until exhausted.
         loop {
             let mut next = None;
             let mut index = 0;
             // Bound: advances past a live row or swap-removes a spent row until none remain.
             while let Some(row) = self.rows.get_mut(index) {
-                if cancelled() {
-                    return Ok(ControlFlow::Break(()));
-                }
                 match row.version()? {
                     Some(number) => {
                         next = Some(match next {
@@ -482,9 +390,6 @@ impl VersionCursor {
                 .front()
                 .is_some_and(|file| next.is_none_or(|number| file.first <= number))
             {
-                if cancelled() {
-                    return Ok(ControlFlow::Break(()));
-                }
                 // reason: the pending front was just selected by its first possible block.
                 let Pending { held, first: _ } =
                     self.pending.pop_front().expect("a selected segment is still pending");
@@ -504,26 +409,16 @@ impl VersionCursor {
                 }
             }
             if next.is_some() {
-                return Ok(ControlFlow::Continue(next));
+                return Ok(next);
             }
-            let Some(interval) = self.interval() else { return Ok(ControlFlow::Continue(None)) };
+            let Some(interval) = self.interval() else { return Ok(None) };
             self.interval = u64::from(interval) + 1;
-            if self.select(interval, cancelled)? == ControlFlow::Break(()) {
-                return Ok(ControlFlow::Break(()));
-            }
+            self.select(interval)?;
         }
     }
 
-    fn read<F: FnMut() -> bool>(
-        &mut self,
-        number: u32,
-        value: &mut Answer,
-        cancelled: &mut F,
-    ) -> Result<ControlFlow<()>, StoreError> {
+    fn read(&mut self, number: u32, value: &mut Answer) -> Result<(), StoreError> {
         for rows in &mut self.rows {
-            if cancelled() {
-                return Ok(ControlFlow::Break(()));
-            }
             if rows.version()? != Some(number) {
                 continue;
             }
@@ -539,7 +434,7 @@ impl VersionCursor {
                 }
             }
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 }
 

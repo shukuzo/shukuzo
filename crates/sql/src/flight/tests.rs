@@ -211,7 +211,7 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
             free_bytes: 50,
             query_memory: 1000,
         }),
-        Some(flight::STACK_BYTES),
+        flight::STACK_BYTES,
         Some(&metrics),
     );
     assert_eq!(allocation.code(), Code::ResourceExhausted);
@@ -223,7 +223,7 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
     let stack = flight::exited_status(
         shukuzo_workers::zygote::EXIT_STACK,
         None,
-        Some(custom_stack),
+        custom_stack,
         Some(&metrics),
     );
     assert_eq!(stack.code(), Code::InvalidArgument);
@@ -232,16 +232,10 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
     assert!(stack.message().contains("long chain of operators"), "{stack}");
     assert_eq!(metrics.stack_refusals.get(), 1);
 
-    let unbounded_stack =
-        flight::exited_status(shukuzo_workers::zygote::EXIT_STACK, None, None, Some(&metrics));
-    assert_eq!(unbounded_stack.code(), Code::InvalidArgument);
-    assert!(unbounded_stack.message().contains("thread stack limit"), "{unbounded_stack}");
-    assert_eq!(metrics.stack_refusals.get(), 2);
-
     let segv = flight::signaled_status(11);
     assert_eq!(segv.code(), Code::Internal);
     assert!(segv.message().contains("signal"), "{segv}");
-    assert_eq!(metrics.stack_refusals.get(), 2);
+    assert_eq!(metrics.stack_refusals.get(), 1);
 }
 
 #[test]

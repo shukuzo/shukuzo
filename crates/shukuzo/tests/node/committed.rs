@@ -362,13 +362,8 @@ fn changes(built: &Built, key: &[u8]) -> usize {
     let state = state_at(&built.store, head);
     let mut previous = initial;
     let mut actual = Vec::new();
-    for candidate in state
-        .storage_changes(None, key, first.number + 1..=head.number, || false)
-        .unwrap()
-        .continue_value()
-        .unwrap()
-        .into_iter()
-        .flatten()
+    for candidate in
+        state.storage_changes(None, key, first.number + 1..=head.number).unwrap().unwrap()
     {
         let (number, value) = candidate.unwrap();
         if value != previous {

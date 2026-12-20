@@ -459,9 +459,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
             (key(1024), vec![(RUNS as u32 + 1, None)]),
         ] {
             let actual = state
-                .storage_changes(namespace, &selected, 2..=RUNS as u32 + 1, || false)
-                .unwrap()
-                .continue_value()
+                .storage_changes(namespace, &selected, 2..=RUNS as u32 + 1)
                 .unwrap()
                 .unwrap()
                 .map(Result::unwrap)
@@ -472,40 +470,15 @@ fn held_overlay_cursors_match_sdk_across_finality() {
             );
         }
     }
-    let polls = core::cell::Cell::new(0);
-    let stopped = state
-        .storage_changes(None, &key(RUNS as u32 + 2), 2..=RUNS as u32 + 1, || {
-            polls.set(polls.get() + 1);
-            polls.get() == 7
-        })
-        .unwrap()
-        .continue_value()
-        .unwrap()
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert!(stopped.len() < RUNS, "change cancellation stops within the next held version");
-    assert_eq!(polls.get(), 7);
     let selected = key(RUNS as u32 + 3);
-    let mut partial = state
-        .storage_changes(None, &selected, 2..=RUNS as u32 + 1, || false)
-        .unwrap()
-        .continue_value()
-        .unwrap()
-        .unwrap();
+    let mut partial = state.storage_changes(None, &selected, 2..=RUNS as u32 + 1).unwrap().unwrap();
     let row = partial.next().unwrap().unwrap();
     drop(partial);
     assert_eq!(row.0, 2, "a yielded version outlives its stream");
     let mut previous = Some(vec![9; 40]);
     let mut versions = 0;
     let mut changed = Vec::new();
-    for row in state
-        .storage_changes(None, &selected, 2..=RUNS as u32 + 1, || false)
-        .unwrap()
-        .continue_value()
-        .unwrap()
-        .unwrap()
-    {
+    for row in state.storage_changes(None, &selected, 2..=RUNS as u32 + 1).unwrap().unwrap() {
         let (number, value) = row.unwrap();
         assert_eq!(number, versions + 2);
         if value != previous {
@@ -516,14 +489,6 @@ fn held_overlay_cursors_match_sdk_across_finality() {
     }
     assert_eq!(versions, RUNS as u32);
     assert_eq!(changed, [(RUNS as u32 + 1, None)]);
-    assert!(
-        state
-            .storage_changes(None, &key(1), 2..=RUNS as u32 + 1, || true)
-            .unwrap()
-            .continue_value()
-            .unwrap()
-            .is_none()
-    );
     let last = headers.last().unwrap();
     let authority = sc_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
     let proof = shukuzo_test_support::justification::justification(

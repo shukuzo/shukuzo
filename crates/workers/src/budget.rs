@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub const NODE_BYTES: usize = 2 << 30;
 
 /// Maximum bytes read from small procfs and cgroup control files.
-const CONTROL_READ_BYTES: usize = 16 << 10;
+const CONTROL_READ_BYTES: u64 = 16 << 10;
 
 /// Failure to determine the query memory budget from host limits or `--query-memory`.
 #[derive(Debug)]
@@ -30,20 +30,15 @@ pub enum BudgetError {
     },
     /// Reading a procfs or cgroup control file failed.
     Io(io::Error),
-    /// `/proc/meminfo` contained an unparseable or overflowing `MemTotal:` value.
+    /// `/proc/meminfo` was missing `MemTotal:` or contained an unparseable or overflowing value.
     MemTotalInvalid,
-    /// `/proc/meminfo` did not contain a `MemTotal:` entry.
-    MemTotalMissing,
-    /// `--query-memory` was passed on a platform where query memory is not bounded.
-    UnsupportedPlatform,
 }
 
 impl fmt::Display for BudgetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(f),
-            Self::MemTotalMissing => f.write_str("MemTotal not found in /proc/meminfo"),
-            Self::MemTotalInvalid => f.write_str("invalid MemTotal in /proc/meminfo"),
+            Self::MemTotalInvalid => f.write_str("missing or invalid MemTotal in /proc/meminfo"),
             Self::CgroupLimitInvalid { path } => {
                 write!(f, "invalid cgroup memory limit in {}", path.display())
             }
@@ -51,9 +46,6 @@ impl fmt::Display for BudgetError {
                 f,
                 "--query-memory ({requested} bytes) exceeds available query memory \
                  ({available} bytes from {source})"
-            ),
-            Self::UnsupportedPlatform => f.write_str(
-                "--query-memory is only supported on Linux; query memory is not bounded on this platform",
             ),
         }
     }
@@ -63,11 +55,9 @@ impl core::error::Error for BudgetError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::MemTotalMissing
-            | Self::MemTotalInvalid
+            Self::MemTotalInvalid
             | Self::CgroupLimitInvalid { path: _ }
-            | Self::ExceedsAvailable { requested: _, available: _, source: _ }
-            | Self::UnsupportedPlatform => None,
+            | Self::ExceedsAvailable { requested: _, available: _, source: _ } => None,
         }
     }
 }
@@ -88,18 +78,13 @@ pub enum Source {
         /// Total machine memory in bytes.
         total: usize,
     },
-    /// Derived from a cgroup v2 `memory.max` limit less [`NODE_BYTES`].
-    CgroupMax {
-        /// Smallest cgroup v2 `memory.max` in bytes.
+    /// Derived from a cgroup v2 limit file (`memory.max` or `memory.high`) less [`NODE_BYTES`].
+    Cgroup {
+        /// Control file name (`"memory.max"` or `"memory.high"`).
+        file: &'static str,
+        /// Smallest cgroup v2 limit in bytes.
         limit: usize,
     },
-    /// Derived from a cgroup v2 `memory.high` limit less [`NODE_BYTES`].
-    CgroupHigh {
-        /// Smallest cgroup v2 `memory.high` in bytes.
-        limit: usize,
-    },
-    /// Query memory is not bounded on this platform.
-    Unbounded,
 }
 
 impl fmt::Display for Source {
@@ -109,29 +94,16 @@ impl fmt::Display for Source {
             Self::Machine { total } => {
                 write!(f, "machine memory ({total} bytes) less {NODE_BYTES}-byte node reserve")
             }
-            Self::CgroupMax { limit } => {
-                write!(f, "cgroup memory.max ({limit} bytes) less {NODE_BYTES}-byte node reserve")
+            Self::Cgroup { file, limit } => {
+                write!(f, "cgroup {file} ({limit} bytes) less {NODE_BYTES}-byte node reserve")
             }
-            Self::CgroupHigh { limit } => {
-                write!(f, "cgroup memory.high ({limit} bytes) less {NODE_BYTES}-byte node reserve")
-            }
-            Self::Unbounded => f.write_str("unbounded on this platform"),
         }
     }
 }
 
-#[derive(Clone, Copy)]
-enum Enforcement {
-    Bounded,
-    Unbounded,
-}
-
-/// Resolves the query memory budget and its source on this platform.
+/// Resolves the query memory budget and its source from Linux host and cgroup limits.
 pub fn resolve(explicit: Option<usize>) -> Result<(usize, Source), BudgetError> {
-    let enforcement =
-        if cfg!(target_os = "linux") { Enforcement::Bounded } else { Enforcement::Unbounded };
     resolve_with(
-        enforcement,
         explicit,
         Path::new("/proc/meminfo"),
         Path::new("/proc/self/cgroup"),
@@ -140,18 +112,11 @@ pub fn resolve(explicit: Option<usize>) -> Result<(usize, Source), BudgetError> 
 }
 
 fn resolve_with(
-    enforcement: Enforcement,
     explicit: Option<usize>,
     meminfo: &Path,
     cgroup_file: &Path,
     cgroup_root: &Path,
 ) -> Result<(usize, Source), BudgetError> {
-    if matches!(enforcement, Enforcement::Unbounded) {
-        if explicit.is_some() {
-            return Err(BudgetError::UnsupportedPlatform);
-        }
-        return Ok((0, Source::Unbounded));
-    }
     let (derived, source) = resolve_from(meminfo, cgroup_file, cgroup_root)?;
     match explicit {
         Some(requested) if requested > derived => {
@@ -165,28 +130,16 @@ fn resolve_with(
 fn read_bounded(path: &Path) -> io::Result<String> {
     let file = File::open(path)?;
     let mut text = String::new();
-    let mut limited = file.take(u64::try_from(CONTROL_READ_BYTES).unwrap_or(u64::MAX));
-    let _ = limited.read_to_string(&mut text)?;
+    let _ = file.take(CONTROL_READ_BYTES).read_to_string(&mut text)?;
     Ok(text)
 }
 
 fn parse_meminfo(text: &str) -> Result<usize, BudgetError> {
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let Some(token) = rest.split_ascii_whitespace().next() else {
-                return Err(BudgetError::MemTotalInvalid);
-            };
-            let Ok(kib) = token.parse::<u64>() else { return Err(BudgetError::MemTotalInvalid) };
-            let Some(bytes) = kib.checked_mul(1024) else {
-                return Err(BudgetError::MemTotalInvalid);
-            };
-            let Ok(bytes) = usize::try_from(bytes) else {
-                return Err(BudgetError::MemTotalInvalid);
-            };
-            return Ok(bytes);
-        }
-    }
-    Err(BudgetError::MemTotalMissing)
+    let rest = text.lines().filter_map(|line| line.strip_prefix("MemTotal:")).next();
+    let token = rest.and_then(|value| value.split_ascii_whitespace().next());
+    let bytes =
+        token.and_then(|value| value.parse::<u64>().ok()).and_then(|kib| kib.checked_mul(1024));
+    bytes.and_then(|value| usize::try_from(value).ok()).ok_or(BudgetError::MemTotalInvalid)
 }
 
 fn parse_cgroup_v2_path(text: &str) -> Option<&str> {
@@ -214,6 +167,41 @@ fn read_cgroup_limit(path: &Path) -> Result<Option<usize>, BudgetError> {
     Ok(Some(usize::try_from(parsed).unwrap_or(usize::MAX)))
 }
 
+fn apply_cgroup_limits(
+    cgroup_file: &Path,
+    cgroup_root: &Path,
+    best: &mut usize,
+    source: &mut Source,
+) -> Result<(), BudgetError> {
+    if !cgroup_root.join("cgroup.controllers").exists() {
+        return Ok(());
+    }
+    let Ok(cgroup_text) = read_bounded(cgroup_file) else { return Ok(()) };
+    let Some(relative) = parse_cgroup_v2_path(&cgroup_text) else { return Ok(()) };
+    let mut current = PathBuf::from(cgroup_root);
+    let trimmed = relative.trim_start_matches('/');
+    if !trimmed.is_empty() {
+        current.push(trimmed);
+    }
+    // Bound: walks from the process's cgroup directory up to cgroup_root.
+    loop {
+        for file in ["memory.max", "memory.high"] {
+            if let Some(limit) = read_cgroup_limit(&current.join(file))?
+                && limit < *best
+            {
+                *best = limit;
+                *source = Source::Cgroup { file, limit };
+            }
+        }
+        if current == cgroup_root {
+            break;
+        }
+        let Some(parent) = current.parent() else { break };
+        current = parent.to_path_buf();
+    }
+    Ok(())
+}
+
 fn resolve_from(
     meminfo: &Path,
     cgroup_file: &Path,
@@ -222,36 +210,7 @@ fn resolve_from(
     let machine = parse_meminfo(&read_bounded(meminfo)?)?;
     let mut best = machine;
     let mut source = Source::Machine { total: machine };
-    if cgroup_root.join("cgroup.controllers").exists()
-        && let Ok(cgroup_text) = read_bounded(cgroup_file)
-        && let Some(relative) = parse_cgroup_v2_path(&cgroup_text)
-    {
-        let mut current = PathBuf::from(cgroup_root);
-        let trimmed = relative.trim_start_matches('/');
-        if !trimmed.is_empty() {
-            current.push(trimmed);
-        }
-        // Bound: walks from the process's cgroup directory up to cgroup_root.
-        loop {
-            if let Some(limit) = read_cgroup_limit(&current.join("memory.max"))?
-                && limit < best
-            {
-                best = limit;
-                source = Source::CgroupMax { limit };
-            }
-            if let Some(limit) = read_cgroup_limit(&current.join("memory.high"))?
-                && limit < best
-            {
-                best = limit;
-                source = Source::CgroupHigh { limit };
-            }
-            if current == cgroup_root {
-                break;
-            }
-            let Some(parent) = current.parent() else { break };
-            current = parent.to_path_buf();
-        }
-    }
+    apply_cgroup_limits(cgroup_file, cgroup_root, &mut best, &mut source)?;
     Ok((best.saturating_sub(NODE_BYTES), source))
 }
 
@@ -285,13 +244,13 @@ mod tests {
         fs::write(leaf.join("memory.max"), "max\n").unwrap();
         let (limit, source) = budget::resolve_from(&meminfo, &cgroup_file, &root).unwrap();
         assert_eq!(limit, (16 << 30) - budget::NODE_BYTES);
-        assert_eq!(source, Source::CgroupMax { limit: 16 << 30 });
+        assert_eq!(source, Source::Cgroup { file: "memory.max", limit: 16 << 30 });
 
         // Leaf memory.high = 10 GiB -> picks leaf memory.high.
         fs::write(leaf.join("memory.high"), format!("{}\n", 10_u64 << 30)).unwrap();
         let (limit, source) = budget::resolve_from(&meminfo, &cgroup_file, &root).unwrap();
         assert_eq!(limit, (10 << 30) - budget::NODE_BYTES);
-        assert_eq!(source, Source::CgroupHigh { limit: 10 << 30 });
+        assert_eq!(source, Source::Cgroup { file: "memory.high", limit: 10 << 30 });
 
         // Machine smaller than cgroup -> picks machine.
         fs::write(&meminfo, "MemTotal:        8388608 kB\n").unwrap();
@@ -308,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_budget_cannot_exceed_available_or_run_off_linux() {
+    fn explicit_budget_cannot_exceed_available() {
         let dir = tempfile::tempdir().unwrap();
         let meminfo = dir.path().join("meminfo");
         let cgroup_file = dir.path().join("cgroup");
@@ -320,35 +279,15 @@ mod tests {
 
         let available = (8 << 30) - budget::NODE_BYTES;
         assert_eq!(
-            budget::resolve_with(
-                budget::Enforcement::Bounded,
-                Some(available),
-                &meminfo,
-                &cgroup_file,
-                &root
-            )
-            .unwrap(),
+            budget::resolve_with(Some(available), &meminfo, &cgroup_file, &root).unwrap(),
             (available, Source::Option)
         );
         assert_eq!(
-            budget::resolve_with(
-                budget::Enforcement::Bounded,
-                Some(1 << 30),
-                &meminfo,
-                &cgroup_file,
-                &root
-            )
-            .unwrap(),
+            budget::resolve_with(Some(1 << 30), &meminfo, &cgroup_file, &root).unwrap(),
             (1 << 30, Source::Option)
         );
-        let too_large = budget::resolve_with(
-            budget::Enforcement::Bounded,
-            Some(available + 1),
-            &meminfo,
-            &cgroup_file,
-            &root,
-        )
-        .unwrap_err();
+        let too_large =
+            budget::resolve_with(Some(available + 1), &meminfo, &cgroup_file, &root).unwrap_err();
         assert!(
             matches!(
                 too_large,
@@ -357,26 +296,5 @@ mod tests {
             ),
             "{too_large}"
         );
-
-        assert_eq!(
-            budget::resolve_with(
-                budget::Enforcement::Unbounded,
-                None,
-                &meminfo,
-                &cgroup_file,
-                &root
-            )
-            .unwrap(),
-            (0, Source::Unbounded)
-        );
-        let off_linux = budget::resolve_with(
-            budget::Enforcement::Unbounded,
-            Some(1 << 30),
-            &meminfo,
-            &cgroup_file,
-            &root,
-        )
-        .unwrap_err();
-        assert!(matches!(off_linux, budget::BudgetError::UnsupportedPlatform), "{off_linux}");
     }
 }

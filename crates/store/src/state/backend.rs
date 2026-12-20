@@ -1821,14 +1821,10 @@ pub(crate) mod tests {
         assert_eq!(keys.next_key(&head).unwrap().unwrap(), b"written");
         let mut pairs = head.raw_iter(args(None, None, Some(b"written"), false)).unwrap();
         assert_eq!(pairs.next_pair(&head).unwrap().unwrap().0, b"written");
-        let core::ops::ControlFlow::Continue(Some(candidates)) =
-            head.transition_keys(&state, parent.number, &|| false).unwrap()
-        else {
+        let Some(candidates) = head.transition_keys(&state, parent.number).unwrap() else {
             panic!("complete generation transitions were not selected")
         };
-        let core::ops::ControlFlow::Continue(Some(first_key)) =
-            candidates.next(None, &[], None, &|| false).unwrap()
-        else {
+        let Some(first_key) = candidates.next(None, &[], None).unwrap() else {
             panic!("generation transition candidate is missing")
         };
         assert_eq!(first_key, b"written");
@@ -1891,16 +1887,11 @@ pub(crate) mod tests {
         assert!(pairs.next_pair(&head).is_none());
         assert!(pairs.was_complete());
         drop((keys, pairs));
-        let core::ops::ControlFlow::Continue(Some(next_key)) =
-            candidates.next(None, &[], Some(&first_key), &|| false).unwrap()
-        else {
+        let Some(next_key) = candidates.next(None, &[], Some(&first_key)).unwrap() else {
             panic!("closing lost the next native transition candidate")
         };
         assert_eq!(next_key, b"z_written");
-        assert!(matches!(
-            candidates.next(None, &[], Some(&next_key), &|| false).unwrap(),
-            core::ops::ControlFlow::Continue(None)
-        ));
+        assert!(candidates.next(None, &[], Some(&next_key)).unwrap().is_none());
         drop((first_key, next_key, candidates));
         drop(head);
         check(&state, &delta, version);

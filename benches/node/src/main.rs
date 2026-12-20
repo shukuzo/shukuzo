@@ -144,7 +144,7 @@ pub(crate) fn start_rpc(
     let boundary_server = boundary.serve_lanes(vec![fast_n], vec![ctrl_n], Vec::new());
 
     #[cfg(target_os = "linux")]
-    let shared_page = std::sync::Arc::new(boundary.shared_page().unwrap().reader().unwrap());
+    let shared_page = std::sync::Arc::new(boundary.shared_page().reader().unwrap());
     #[cfg(not(target_os = "linux"))]
     let shared_page = {
         let info = sc_client_api::HeaderBackend::info(store.as_ref());

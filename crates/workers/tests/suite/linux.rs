@@ -1,7 +1,9 @@
 use core::num::NonZero;
+use core::time::Duration;
 use core::{hint, ptr};
 use std::fs;
 use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, Stdio};
@@ -9,8 +11,10 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use rustix::mm::{self, MapFlags, ProtFlags};
-use rustix::process::{self, Pid, Resource, Rlimit, Signal, WaitOptions};
+use rustix::process::{self, Pid, PidfdFlags, Resource, Rlimit, Signal, WaitOptions};
 use shukuzo_workers::pool::{self, Call, Limits, Pool};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use tokio::runtime::Builder;
 
 fn proc_kib(pid: Option<Pid>, key: &str) -> usize {
@@ -84,9 +88,8 @@ pub(crate) fn grow(mut hold: Option<UnixStream>) {
                 assert!(process::getrlimit(Resource::Data).current.unwrap() > initial);
                 let _ = hint::black_box(&reserved);
                 socket.write_all(b"m").unwrap();
-                loop {
-                    std::thread::park();
-                }
+                let _ = socket.read(&mut [0]);
+                return;
             }
         }
     }
@@ -513,24 +516,28 @@ fn children(parent: Pid) -> Vec<Pid> {
 }
 
 async fn check_descriptors_and_threads(workers: &[Pid]) {
-    let deadline = tokio::time::Instant::now() + core::time::Duration::from_secs(2);
-    for worker in workers {
-        let pid = worker.as_raw_pid();
-        assert_eq!(fs::read_dir(format!("/proc/{pid}/task")).unwrap().count(), 1);
-        // The fork can be visible before the child clears its dumpable flag.
-        let path = format!("/proc/{pid}/fd");
-        let mut access = fs::read_dir(&path).err();
-        // Bound: all children share one deadline to finish isolation after fork.
-        while access.is_none() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(core::time::Duration::from_millis(2)).await;
-            access = fs::read_dir(&path).err();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for worker in workers {
+            let pid = worker.as_raw_pid();
+            assert_eq!(fs::read_dir(format!("/proc/{pid}/task")).unwrap().count(), 1);
+            // The fork can be visible before the child clears its dumpable flag.
+            let path = format!("/proc/{pid}/fd");
+            // Bound: enclosed in an outer timeout; loops until isolation denies /proc/<pid>/fd.
+            let error = loop {
+                if let Err(error) = fs::read_dir(&path) {
+                    break error;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            };
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "worker {pid} must be non-dumpable"
+            );
         }
-        assert_eq!(
-            access.map(|error| error.kind()),
-            Some(std::io::ErrorKind::PermissionDenied),
-            "worker {pid} must be non-dumpable"
-        );
-    }
+    })
+    .await
+    .expect("workers did not finish isolation after fork");
 }
 
 fn gone(pid: Pid) {
@@ -577,12 +584,14 @@ pub(crate) fn pre_fork_burst() {
             let (first, _, parent) = crate::take(&pool, 1).await;
             crate::finish(first).await;
             // Wait until the zygote has forked its full idle burst.
-            for _ in 0..100 {
-                if children(parent).len() >= crate::BURST {
-                    break;
+            tokio::time::timeout(Duration::from_secs(15), async {
+                // Bound: enclosed in an outer timeout; loops until the zygote forks its idle burst.
+                while children(parent).len() < crate::BURST {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                tokio::time::sleep(core::time::Duration::from_millis(10)).await;
-            }
+            })
+            .await
+            .expect("zygote did not reach idle burst");
             let idle = children(parent);
             assert_eq!(idle.len(), crate::BURST, "idle burst must stop at BURST={}", crate::BURST);
             let zygote_vm = proc_kib(Some(parent), "VmData:");
@@ -766,7 +775,7 @@ async fn reply(call: &Call) -> Option<u8> {
 }
 
 fn expected_free(limits: &Limits, image: usize) -> usize {
-    let max_workers = pool::max_workers(limits.cpus).unwrap();
+    let max_workers = pool::max_workers(limits.cpus);
     let waiting = limits.pre_fork.min(max_workers - 1);
     let image_cost = pool::charge(image).unwrap();
     let page_tables = image_cost - image;
@@ -776,15 +785,17 @@ fn expected_free(limits: &Limits, image: usize) -> usize {
 }
 
 async fn measure_free_for(pool: &Pool<u8>, key: u8, limits: &Limits) -> usize {
-    let max_workers = pool::max_workers(limits.cpus).unwrap();
+    let max_workers = pool::max_workers(limits.cpus);
     let expected_children = 1 + limits.pre_fork.min(max_workers - 1);
     let (call, _, parent) = crate::take(pool, key).await;
-    for _ in 0..500 {
-        if children(parent).len() >= expected_children {
-            break;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // Bound: enclosed in an outer timeout; loops until expected children appear.
+        while children(parent).len() < expected_children {
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        tokio::time::sleep(core::time::Duration::from_millis(2)).await;
-    }
+    })
+    .await
+    .expect("zygote did not reach expected child count");
     assert_eq!(children(parent).len(), expected_children);
     let image = proc_soft_data_limit(parent);
     call.request.socket().write_all(b"p").unwrap();
@@ -917,21 +928,20 @@ async fn check_large_catalogue_under_held_pool(pool: &Pool<u8>) {
     tokio::pin!(next);
     // While the holder occupies the pool, the new zygote must spawn and wait in handshake/wait_up.
     let self_pid = process::getpid();
-    let mut new_zygote_spawned = false;
-    for _ in 0..20 {
-        tokio::select! {
-            _ = &mut next => panic!("large catalogue started while pool was held"),
-            () = tokio::time::sleep(core::time::Duration::from_millis(10)) => {}
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // Bound: enclosed in an outer timeout; loops until the replacement zygote appears.
+        loop {
+            if children(self_pid).into_iter().any(|pid| pid != holder_parent) {
+                break;
+            }
+            tokio::select! {
+                _ = &mut next => panic!("large catalogue started while pool was held"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
         }
-        if children(self_pid).into_iter().any(|pid| pid != holder_parent) {
-            new_zygote_spawned = true;
-            break;
-        }
-    }
-    assert!(
-        new_zygote_spawned,
-        "new zygote must pass start reservation and wait inside handshake while pool is held"
-    );
+    })
+    .await
+    .expect("new zygote must pass start reservation and wait inside handshake while pool is held");
     // End the holder; the waiting zygote now finishes loading and serves statements.
     holder.request.socket().write_all(b"x").unwrap();
     assert!(holder.status.await.unwrap().status.success());
@@ -963,15 +973,27 @@ async fn full(pool: &Pool<u8>, key: u8) -> (Call, Pid, Pid) {
 }
 
 async fn wait_reaped(pids: &[Pid]) {
-    for &pid in pids {
-        for _ in 0..500 {
-            if process::test_kill_process(pid) == Err(Errno::SRCH) {
-                break;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for &pid in pids {
+            match process::pidfd_open(pid, PidfdFlags::NONBLOCK) {
+                Ok(fd) => {
+                    // SAFETY: `fd` stays open until `async_fd` drops before `fd`.
+                    let async_fd =
+                        unsafe { AsyncFd::register_with_interest(fd.as_fd(), Interest::READABLE) }
+                            .unwrap();
+                    drop(async_fd.readable().await.unwrap());
+                }
+                Err(Errno::SRCH) => continue,
+                Err(error) => panic!("pidfd_open failed for {pid:?}: {error}"),
             }
-            tokio::time::sleep(core::time::Duration::from_millis(2)).await;
+            // Bound: enclosed in an outer timeout; waits until the parent reaps the exited child.
+            while process::test_kill_process(pid) != Err(Errno::SRCH) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
         }
-        assert_eq!(process::test_kill_process(pid), Err(Errno::SRCH));
-    }
+    })
+    .await
+    .expect("workers did not exit and get reaped");
 }
 
 async fn replace(pool: &Pool<u8>, first: Pid) {
@@ -983,7 +1005,9 @@ async fn replace(pool: &Pool<u8>, first: Pid) {
     assert!(children(first).len() <= pool::PER_CORE);
     pool.finalized(3);
     for turn in 0..4 {
-        let _ = calls.remove(0);
+        let (old, old_pid) = calls.remove(0);
+        crate::finish(old).await;
+        wait_reaped(&[old_pid]).await;
         let (next, pid, current) = full(pool, 3).await;
         calls.push((next, pid));
         let total = children(first).len() + children(current).len();

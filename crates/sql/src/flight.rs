@@ -245,7 +245,7 @@ pub fn preempted_status(refusal: Option<&Refusal>) -> Status {
 pub fn exited_status(
     code: i32,
     refusal: Option<&Refusal>,
-    stack_bytes: Option<usize>,
+    stack_bytes: usize,
     metrics: Option<&Metrics>,
 ) -> Status {
     if code == shukuzo_allocator::EXIT_ALLOCATION {
@@ -255,16 +255,10 @@ pub fn exited_status(
         if let Some(metrics) = metrics {
             metrics.stack_refusals.inc();
         }
-        return match stack_bytes {
-            Some(limit) => Status::invalid_argument(format!(
-                "statement exceeded the {limit}-byte stack limit \
-                 (caused by deep nesting or a long chain of operators)"
-            )),
-            None => Status::invalid_argument(
-                "statement exceeded the thread stack limit \
-                 (caused by deep nesting or a long chain of operators)",
-            ),
-        };
+        return Status::invalid_argument(format!(
+            "statement exceeded the {stack_bytes}-byte stack limit \
+             (caused by deep nesting or a long chain of operators)"
+        ));
     }
     Status::internal(format!("query worker exited abnormally (exit status: {code})"))
 }

@@ -7,7 +7,7 @@
 //! the head.
 //! Each read runs with a 64 MiB and a 256 MiB store cache, named on its line.
 
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -46,9 +46,7 @@ fn history(store: &Arc<Store>, entry: &Entry, blocks: RangeInclusive<u32>) -> us
 /// `state_queryStorage` reads them after the key's value at the first.
 fn changes(store: &Store, hash: H256, key: &[u8], blocks: RangeInclusive<u32>) -> usize {
     let state = store.state_at(hash, TrieCacheContext::Untrusted).unwrap();
-    let ControlFlow::Continue(Some(versions)) =
-        state.storage_changes(None, key, blocks, || false).unwrap()
-    else {
+    let Some(versions) = state.storage_changes(None, key, blocks).unwrap() else {
         panic!("the store keeps the key's history over the blocks")
     };
     versions.map(Result::unwrap).count()

@@ -1,6 +1,6 @@
 //! Availability boundaries derived from the files and writes one read captured.
 
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -468,9 +468,8 @@ fn infer_windows(
     if availability::unkept_in(&held, blocks).is_none() {
         return Ok(held);
     }
-    for next in crate::inventory::entry_constant(chain, facts, entry, span.clone(), &|| false) {
-        let ControlFlow::Continue(range) = next? else { break };
-        append(&mut transitions, range, working)?;
+    for range in crate::inventory::entry_constant(chain, facts, entry, span.clone()) {
+        append(&mut transitions, range?, working)?;
     }
     transitions.sort_unstable_by_key(|range| *range.start());
     connect(&mut held, &transitions);
@@ -478,7 +477,7 @@ fn infer_windows(
         return Ok(held);
     }
     for next in crate::inventory::regained(chain, &facts.catalogue, entry, span.clone()) {
-        let ControlFlow::Continue(gap) = next? else { break };
+        let gap = next?;
         if contains(&held, *gap.start()) && untouched(facts, entry, &gap) {
             let at = *gap.end();
             append(&mut held, at..=at, working)?;

@@ -1,17 +1,14 @@
 //! Each command is a 32-bit value. Two descriptors request a load or fork and none a kill.
 
 use core::mem;
-use std::io::{self, Error, ErrorKind, IoSlice, IoSliceMut};
+use std::io::{self, Error, ErrorKind, IoSlice};
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 
-use rustix::net::{
-    self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags,
-};
+use rustix::net::{self, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
 const SPACE: usize = rustix::cmsg_space!(ScmRights(2));
-const HEADER_BYTES: usize = 4;
 
 pub(crate) fn send<F: AsFd>(pipe: &F, value: u32, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
     #[expect(
@@ -29,22 +26,28 @@ pub(crate) fn send<F: AsFd>(pipe: &F, value: u32, rights: &[BorrowedFd<'_>]) -> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) enum Command {
     Pair { calls: UnixStream, grants: UnixStream },
     Kill,
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn receive(pipe: &UnixStream) -> io::Result<(u32, Command)> {
     #[expect(
         clippy::disallowed_types,
         reason = "rustix takes ancillary storage as MaybeUninit bytes"
     )]
     let mut space = [mem::MaybeUninit::uninit(); SPACE];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    let mut header = [0_u8; HEADER_BYTES];
-    let message =
-        net::recvmsg(pipe, &mut [IoSliceMut::new(&mut header)], &mut control, RecvFlags::empty())?;
-    if message.flags.contains(ReturnFlags::CTRUNC) {
+    let mut control = net::RecvAncillaryBuffer::new(&mut space);
+    let mut header = [0_u8; size_of::<u32>()];
+    let message = net::recvmsg(
+        pipe,
+        &mut [io::IoSliceMut::new(&mut header)],
+        &mut control,
+        net::RecvFlags::empty(),
+    )?;
+    if message.flags.contains(net::ReturnFlags::CTRUNC) {
         return Err(Error::other("truncated worker descriptors"));
     }
     if message.bytes == 0 {
@@ -54,7 +57,7 @@ pub(crate) fn receive(pipe: &UnixStream) -> io::Result<(u32, Command)> {
         return Err(Error::from(ErrorKind::InvalidData));
     }
     let command = match control.drain().next() {
-        Some(RecvAncillaryMessage::ScmRights(mut rights)) => {
+        Some(net::RecvAncillaryMessage::ScmRights(mut rights)) => {
             let calls = UnixStream::from(rights.next().ok_or(ErrorKind::InvalidData)?);
             let grants = UnixStream::from(rights.next().ok_or(ErrorKind::InvalidData)?);
             Command::Pair { calls, grants }

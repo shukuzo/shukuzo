@@ -1,5 +1,3 @@
-use core::ops::ControlFlow;
-
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -92,12 +90,7 @@ fn assert_history(store: &Store, headers: &[Header]) {
                     previous = current;
                 }
             }
-            let versions = last
-                .storage_changes(namespace, &key, blocks.clone(), || false)
-                .unwrap()
-                .continue_value()
-                .unwrap()
-                .unwrap();
+            let versions = last.storage_changes(namespace, &key, blocks.clone()).unwrap().unwrap();
             let mut previous = initial;
             let mut actual = Vec::new();
             for version in versions {
@@ -170,15 +163,11 @@ fn key_changes_survive_closing_between_versions() {
         .iter()
         .map(|header| (header.number, value(&opened(&store, header), None, &key)))
         .collect::<Vec<_>>();
-    let mut versions = state
-        .storage_changes(None, &key, 30..=63, || false)
-        .unwrap()
-        .continue_value()
-        .unwrap()
-        .unwrap();
+    let mut versions = state.storage_changes(None, &key, 30..=63).unwrap().unwrap();
     let mut actual = vec![versions.next().unwrap().unwrap()];
     store.close_all().unwrap();
-    actual.extend(versions.map(Result::unwrap));
+    actual.extend(versions.by_ref().map(Result::unwrap));
+    assert!(versions.next().is_none());
     assert_eq!(actual, expected);
 }
 
@@ -220,18 +209,18 @@ fn key_changes_open_disjoint_segments_only_when_reached() {
     .unwrap();
     for source in 0..sources {
         for block in [first + source * interval, first + source * interval + 2] {
-            assert_eq!(cursor.next(&mut || false).unwrap(), ControlFlow::Continue(Some(block)));
+            assert_eq!(cursor.next().unwrap(), Some(block));
             assert!(
                 cursor.rows.len() <= 1,
                 "block {block}: {} readers retain disjoint segment workspaces",
                 cursor.rows.len()
             );
             let mut actual = None;
-            assert!(cursor.read(block, &mut actual, &mut || false).unwrap().is_continue());
+            cursor.read(block, &mut actual).unwrap();
             assert_eq!(actual, Some(Some(value.clone())));
         }
     }
-    assert_eq!(cursor.next(&mut || false).unwrap(), ControlFlow::Continue(None));
+    assert_eq!(cursor.next().unwrap(), None);
     assert!(cursor.rows.is_empty());
 }
 
@@ -263,12 +252,12 @@ fn key_changes_merge_overlapping_regions_in_block_order() {
     )
     .unwrap();
     for block in [32, 40, 45, 60] {
-        assert_eq!(cursor.next(&mut || false).unwrap(), ControlFlow::Continue(Some(block)));
+        assert_eq!(cursor.next().unwrap(), Some(block));
         let mut actual = None;
-        assert!(cursor.read(block, &mut actual, &mut || false).unwrap().is_continue());
+        cursor.read(block, &mut actual).unwrap();
         assert_eq!(actual, Some(Some(vec![block as u8])));
     }
-    assert_eq!(cursor.next(&mut || false).unwrap(), ControlFlow::Continue(None));
+    assert_eq!(cursor.next().unwrap(), None);
     assert!(cursor.rows.is_empty());
 }
 

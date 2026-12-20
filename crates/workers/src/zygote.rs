@@ -1,24 +1,36 @@
 //! The single-threaded parent declares once. Only it signals and reaps its children.
 
+#[cfg(target_os = "linux")]
 use core::ffi::c_void;
+#[cfg(target_os = "linux")]
 use core::ptr;
+#[cfg(target_os = "linux")]
 use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
 use std::fs::File;
-use std::io::{self, Error, ErrorKind, Read as _, Write as _};
+use std::io::{self, Error, ErrorKind};
+#[cfg(target_os = "linux")]
+use std::io::{Read as _, Write as _};
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::net::UnixStream;
 
+#[cfg(target_os = "linux")]
 use rustix::event::{self, PollFd, PollFlags};
+#[cfg(target_os = "linux")]
 use rustix::fs::{self, Dir, Mode, OFlags};
+#[cfg(target_os = "linux")]
 use rustix::io::Errno;
 #[cfg(target_os = "linux")]
 use rustix::mm::{self, MapFlags, ProtFlags};
-use rustix::process::{self, Pid, Signal, WaitOptions};
 #[cfg(target_os = "linux")]
-use rustix::process::{Resource, Rlimit};
+use rustix::process::{self, Pid, Resource, Rlimit, Signal, WaitOptions};
+#[cfg(target_os = "linux")]
 use rustix::stdio;
+#[cfg(target_os = "linux")]
 use signal_hook::low_level;
 
+#[cfg(target_os = "linux")]
 use crate::control::{self, Command};
 
 /// The inherited control socket occupies standard input in the new process.
@@ -32,39 +44,34 @@ pub(crate) const STACK: &str = "SHUKUZO_QUERY_STACK";
 pub(crate) const BUDGET: &str = "SHUKUZO_QUERY_BUDGET";
 
 /// The worker failed to install its inherited process policy.
+#[cfg(target_os = "linux")]
 const EXIT_SETUP: i32 = 71;
 
 /// Each slot can contribute one pending child notification.
+#[cfg(target_os = "linux")]
 const NOTIFICATIONS: usize = 256;
 
 /// Alternate signal stack size for recognizing stack guard-page faults.
+#[cfg(target_os = "linux")]
 const ALT_STACK_BYTES: usize = 256 << 10;
 
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
     reason = "cached once on the single-threaded zygote for async-signal-safe fault checks"
 )]
 static PAGE_BYTES: AtomicUsize = AtomicUsize::new(4096);
 
+#[cfg(target_os = "linux")]
 fn extract_sp(uc: &libc::ucontext_t) -> Option<usize> {
     cfg_select! {
-        all(target_os = "linux", target_arch = "x86_64") => {
+        target_arch = "x86_64" => {
             let index = usize::try_from(libc::REG_RSP).ok()?;
             let reg = *uc.uc_mcontext.gregs.get(index)?;
             usize::try_from(reg.cast_unsigned()).ok()
         }
-        all(target_os = "linux", target_arch = "aarch64") => {
+        target_arch = "aarch64" => {
             usize::try_from(uc.uc_mcontext.sp).ok()
-        }
-        all(target_vendor = "apple", target_arch = "aarch64") => {
-            // SAFETY: `uc_mcontext` is non-null in a valid Darwin `ucontext_t`.
-            let mcontext = unsafe { &*uc.uc_mcontext };
-            usize::try_from(mcontext.__ss.__sp).ok()
-        }
-        all(target_vendor = "apple", target_arch = "x86_64") => {
-            // SAFETY: `uc_mcontext` is non-null in a valid Darwin `ucontext_t`.
-            let mcontext = unsafe { &*uc.uc_mcontext };
-            usize::try_from(mcontext.__ss.__rsp).ok()
         }
         _ => None,
     }
@@ -75,13 +82,14 @@ fn extract_sp(uc: &libc::ucontext_t) -> Option<usize> {
 /// # Safety
 ///
 /// `info` and `context` must be the pointers supplied by the kernel for `SA_SIGINFO` delivery.
+#[cfg(target_os = "linux")]
 unsafe fn is_stack_guard_fault(info: *const libc::siginfo_t, context: *const c_void) -> bool {
     if info.is_null() || context.is_null() {
         return false;
     }
     // SAFETY: the kernel passes a valid `siginfo_t` for `SA_SIGINFO` delivery.
     let info_ref = unsafe { &*info };
-    // SAFETY: `si_addr` is valid for `SIGSEGV` and `SIGBUS` signal info records.
+    // SAFETY: `si_addr` is valid for `SIGSEGV` signal info records.
     let addr = unsafe { info_ref.si_addr() }.addr();
     // SAFETY: the kernel supplies a valid `ucontext_t` for `SA_SIGINFO` delivery.
     let uc = unsafe { &*context.cast::<libc::ucontext_t>() };
@@ -91,6 +99,7 @@ unsafe fn is_stack_guard_fault(info: *const libc::siginfo_t, context: *const c_v
     addr.abs_diff(sp) <= page
 }
 
+#[cfg(target_os = "linux")]
 extern "C" fn stack_fault(signum: libc::c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
     // SAFETY: `info` and `context` are supplied directly by the kernel for `SA_SIGINFO`.
     if unsafe { is_stack_guard_fault(info.cast_const(), context.cast_const()) } {
@@ -102,6 +111,7 @@ extern "C" fn stack_fault(signum: libc::c_int, info: *mut libc::siginfo_t, conte
     let _ = unsafe { libc::signal(signum, libc::SIG_DFL) };
 }
 
+#[cfg(target_os = "linux")]
 fn arm_altstack(buffer: &mut [u8]) -> io::Result<()> {
     let stack = libc::stack_t {
         ss_sp: buffer.as_mut_ptr().cast::<c_void>(),
@@ -115,6 +125,7 @@ fn arm_altstack(buffer: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn install_signal(signum: libc::c_int, action: &libc::sigaction) -> io::Result<()> {
     // SAFETY: `action` points to a valid `libc::sigaction` with an async-signal-safe handler.
     if unsafe { libc::sigaction(signum, action, ptr::null_mut()) } != 0_i32 {
@@ -123,6 +134,7 @@ fn install_signal(signum: libc::c_int, action: &libc::sigaction) -> io::Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn install_stack_handler() -> io::Result<Box<[u8]>> {
     // reason: cached once on the single-threaded zygote before any signal handler runs.
     PAGE_BYTES.store(rustix::param::page_size(), Ordering::Relaxed);
@@ -148,9 +160,6 @@ fn install_stack_handler() -> io::Result<Box<[u8]>> {
         return Err(Error::last_os_error());
     }
     install_signal(libc::SIGSEGV, action)?;
-    if cfg!(target_vendor = "apple") {
-        install_signal(libc::SIGBUS, action)?;
-    }
     Ok(buffer)
 }
 
@@ -168,10 +177,9 @@ pub(crate) fn read_env_usize(name: &str) -> io::Result<usize> {
     text.parse().map_err(|error| Error::other(format!("{name}: {error}")))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn close_inherited() -> io::Result<()> {
-    let linux = cfg!(target_os = "linux");
-    let path = if linux { "/proc/self/fd" } else { "/dev/fd" };
-    let mut descriptors = Dir::new(File::open(path)?)?;
+    let mut descriptors = Dir::new(File::open("/proc/self/fd")?)?;
     let directory = descriptors.fd()?.as_raw_fd();
     for entry in &mut descriptors {
         let entry = entry?;
@@ -216,6 +224,7 @@ pub(crate) fn apply_scheduling_and_oom() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn redirect_output() -> io::Result<()> {
     let null = fs::open(c"/dev/null", OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty())?;
     stdio::dup2_stdout(&null)?;
@@ -231,21 +240,13 @@ pub(crate) fn harden_child(parent: Pid) -> io::Result<()> {
         return Err(Error::last_os_error());
     }
     process::set_parent_process_death_signal(Some(Signal::KILL))?;
-    check_parent(parent)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn harden_child(parent: Pid) -> io::Result<()> {
-    check_parent(parent)
-}
-
-pub(crate) fn check_parent(parent: Pid) -> io::Result<()> {
     if process::getppid() != Some(parent) {
         return Err(Error::from(ErrorKind::BrokenPipe));
     }
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn wait_admission(grants: &UnixStream) -> io::Result<bool> {
     let mut byte = [0_u8];
     let read = rustix::io::retry_on_intr(|| rustix::io::read(grants, &mut byte))?;
@@ -259,6 +260,7 @@ fn wait_admission(grants: &UnixStream) -> io::Result<bool> {
     Ok(true)
 }
 
+#[cfg(target_os = "linux")]
 fn write_node(node: &mut UnixStream, bytes: &[u8]) -> io::Result<bool> {
     match node.write_all(bytes) {
         Ok(()) => Ok(true),
@@ -271,72 +273,43 @@ fn write_node(node: &mut UnixStream, bytes: &[u8]) -> io::Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn declare<T, E: core::fmt::Display>(
     load: fn(UnixStream) -> Result<T, E>,
     socket: UnixStream,
     grants: UnixStream,
 ) -> io::Result<(T, Box<[u8]>)> {
-    cfg_select! {
-        target_os = "linux" => {
-            let query = read_env_usize(QUERY)?;
-            let stack = read_env_usize(STACK)?;
-            apply_rlimit(Resource::Data, query, read_env_usize(BUDGET)?)?;
-            apply_rlimit(Resource::Stack, stack, stack)?;
-            apply_scheduling_and_oom()?;
-            let altstack = install_stack_handler()?;
-            map_probe(query)?;
-            shukuzo_allocator::install(grants, query)?;
-            let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
-            Ok((declaration, altstack))
-        }
-        _ => {
-            drop(grants);
-            let altstack = install_stack_handler()?;
-            let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
-            Ok((declaration, altstack))
-        }
-    }
+    let query = read_env_usize(QUERY)?;
+    let stack = read_env_usize(STACK)?;
+    apply_rlimit(Resource::Data, query, read_env_usize(BUDGET)?)?;
+    apply_rlimit(Resource::Stack, stack, stack)?;
+    apply_scheduling_and_oom()?;
+    let altstack = install_stack_handler()?;
+    map_probe(query)?;
+    shukuzo_allocator::install(grants, query)?;
+    let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
+    Ok((declaration, altstack))
 }
 
+#[cfg(target_os = "linux")]
 fn ready(node: &mut UnixStream) -> io::Result<bool> {
-    cfg_select! {
-        target_os = "linux" => {
-            let image = u64::try_from(shukuzo_allocator::freeze()?).map_err(Error::other)?;
-            write_node(node, &image.to_le_bytes())
-        }
-        _ => write_node(node, &0_u64.to_le_bytes()),
-    }
+    let image = u64::try_from(shukuzo_allocator::freeze()?).map_err(Error::other)?;
+    write_node(node, &image.to_le_bytes())
 }
 
+#[cfg(target_os = "linux")]
 fn admit(grants: UnixStream) -> io::Result<bool> {
-    cfg_select! {
-        target_os = "linux" => {
-            if !wait_admission(&grants)? {
-                return Ok(false);
-            }
-            shukuzo_allocator::arm(grants)?;
-            Ok(true)
-        }
-        _ => {
-            let admitted = wait_admission(&grants);
-            drop(grants);
-            admitted
-        }
+    if !wait_admission(&grants)? {
+        return Ok(false);
     }
+    shukuzo_allocator::arm(grants)?;
+    Ok(true)
 }
 
-fn prepare_child(
-    parent: Pid,
-    exits_write: RawFd,
-    altstack: &mut [u8],
-    grants: UnixStream,
-) -> io::Result<bool> {
+#[cfg(target_os = "linux")]
+fn prepare_child(parent: Pid, exits_write: RawFd, grants: UnixStream) -> io::Result<bool> {
     redirect_output()?;
     harden_child(parent)?;
-    // reason: the Linux kernel inherits `sigaltstack` across `fork`, while Darwin resets it to `SS_DISABLE`.
-    if cfg!(not(target_os = "linux")) {
-        arm_altstack(altstack)?;
-    }
     // SAFETY: reset SIGCHLD before closing the child's self-pipe descriptor.
     let _ = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // SAFETY: only the child closes its inherited copy of this descriptor.
@@ -344,14 +317,17 @@ fn prepare_child(
     admit(grants)
 }
 
+#[cfg(target_os = "linux")]
 struct Children {
     node: UnixStream,
     exits: UnixStream,
     exits_write: RawFd,
+    #[expect(dead_code, reason = "keeps the inherited sigaltstack buffer mapped until child exit")]
     altstack: Box<[u8]>,
     slots: Vec<Option<Pid>>,
 }
 
+#[cfg(target_os = "linux")]
 impl Children {
     fn reap(&mut self) -> io::Result<bool> {
         let _ = self.exits.read(&mut [0; NOTIFICATIONS])?;
@@ -379,7 +355,7 @@ impl Children {
     }
 
     fn child<T, E>(
-        mut self,
+        self,
         parent: Pid,
         socket: UnixStream,
         grants: UnixStream,
@@ -388,7 +364,7 @@ impl Children {
     ) -> ! {
         drop(self.node);
         drop(self.exits);
-        let status = match prepare_child(parent, self.exits_write, &mut self.altstack, grants) {
+        let status = match prepare_child(parent, self.exits_write, grants) {
             Ok(true) => i32::from(serve(declaration, socket).is_err()),
             Ok(false) => 0_i32,
             Err(_) => EXIT_SETUP,
@@ -450,6 +426,7 @@ impl Children {
 
 /// Enter from the fresh executable before argument parsing. Loading must leave the process
 /// single-threaded with no open connection. Each worker owns its copy of the declaration.
+#[cfg(target_os = "linux")]
 pub fn run<T, E: core::fmt::Display>(
     load: fn(UnixStream) -> Result<T, E>,
     serve: fn(T, UnixStream) -> Result<(), E>,
@@ -470,4 +447,13 @@ pub fn run<T, E: core::fmt::Display>(
         return Ok(());
     }
     Children { node, exits, exits_write, altstack, slots }.run(declaration, serve)
+}
+
+/// Refuses zygote entry off Linux, where process memory enforcement is unavailable.
+#[cfg(not(target_os = "linux"))]
+pub fn run<T, E: core::fmt::Display>(
+    _load: fn(UnixStream) -> Result<T, E>,
+    _serve: fn(T, UnixStream) -> Result<(), E>,
+) -> io::Result<()> {
+    Err(Error::new(ErrorKind::Unsupported, "query workers require Linux"))
 }

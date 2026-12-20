@@ -1,34 +1,53 @@
 //! Like the node, enter the zygote before starting any threads.
 
-#![expect(
-    unsafe_code,
-    reason = "UNSAFE-2 entry 1: call libc::malloc, libc::free and prctl directly to test worker laws"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        unsafe_code,
+        reason = "UNSAFE-2 entry 1: call libc::malloc, libc::free and prctl directly to test worker laws"
+    )
 )]
 
+#[cfg(target_os = "linux")]
 use core::ffi::c_void;
+#[cfg(target_os = "linux")]
 use core::num::NonZero;
+#[cfg(target_os = "linux")]
 use core::ptr;
+#[cfg(target_os = "linux")]
 use std::io::{self, Read as _, Write as _};
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
 use rustix::process::{self, Pid};
+#[cfg(target_os = "linux")]
 use shukuzo_allocator::Allocator;
+#[cfg(target_os = "linux")]
 use shukuzo_workers::pool::{self, Call, Limits, Pool};
+#[cfg(target_os = "linux")]
 use shukuzo_workers::zygote;
+#[cfg(target_os = "linux")]
 use tokio::runtime::Builder;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
 mod serve;
+#[cfg(target_os = "linux")]
 mod shared_page;
 
+#[cfg(target_os = "linux")]
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
 
 /// Pre-fork burst matching Flight's per-connection stream limit.
+#[cfg(target_os = "linux")]
 const BURST: usize = 64;
 
+#[cfg(target_os = "linux")]
 const BUDGET: Limits = Limits {
     query_memory: 1 << 30,
     query_bytes: 64 << 20,
@@ -39,19 +58,24 @@ const BUDGET: Limits = Limits {
 };
 
 /// Declaration key triggering a catalogue larger than `QUERY_BYTES` (`80 MiB`).
+#[cfg(target_os = "linux")]
 const LARGE_KEY: u8 = 9;
+#[cfg(target_os = "linux")]
 const LARGE_CATALOGUE: usize = 80 << 20;
 
+#[cfg(target_os = "linux")]
 struct Declaration {
     key: u8,
     payload: Vec<u8>,
 }
 
+#[cfg(target_os = "linux")]
 struct CBuffer {
     ptr: *mut c_void,
     len: usize,
 }
 
+#[cfg(target_os = "linux")]
 impl CBuffer {
     fn allocate(len: usize) -> Option<Self> {
         // SAFETY: libc::malloc accepts any size and returns null on failure.
@@ -67,12 +91,10 @@ impl CBuffer {
         let _ = unsafe { libc::memset(self.ptr, i32::from(byte), self.len) };
     }
 
-    #[cfg(target_os = "linux")]
     fn addr(&self) -> usize {
         self.ptr as usize
     }
 
-    #[cfg(target_os = "linux")]
     fn grow_in_place(&mut self, len: usize) -> bool {
         let old = self.ptr;
         // SAFETY: self.ptr was obtained from libc::malloc/realloc and is live.
@@ -86,6 +108,7 @@ impl CBuffer {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for CBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -97,8 +120,8 @@ impl Drop for CBuffer {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn load(mut socket: UnixStream) -> io::Result<Declaration> {
-    #[cfg(target_os = "linux")]
     linux::assert_zygote_dumpable();
     let mut key = [0];
     socket.read_exact(&mut key)?;
@@ -107,6 +130,7 @@ fn load(mut socket: UnixStream) -> io::Result<Declaration> {
     Ok(Declaration { key, payload })
 }
 
+#[cfg(target_os = "linux")]
 fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
     let mut command = [0];
     socket.read_exact(&mut command)?;
@@ -115,45 +139,25 @@ fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
         assert_eq!(declaration.payload.first().copied(), Some(LARGE_KEY));
         assert_eq!(declaration.payload.last().copied(), Some(LARGE_KEY));
     }
-    #[cfg(target_os = "linux")]
     linux::inherited();
-    #[cfg(target_os = "macos")]
-    {
-        let data = process::getrlimit(process::Resource::Data);
-        assert_ne!(data.current, Some(0), "non-enforcing kernel must not set soft data limit to 0");
-    }
     socket.write_all(&[declaration.key])?;
     socket.write_all(&process::getpid().as_raw_pid().to_le_bytes())?;
     socket.write_all(&process::getppid().unwrap().as_raw_pid().to_le_bytes())?;
     socket.read_exact(&mut command)?;
     match command[0] {
-        #[cfg(target_os = "linux")]
         b'g' => linux::grow(None),
-        #[cfg(target_os = "linux")]
         b'm' => linux::grow(Some(socket)),
-        #[cfg(target_os = "linux")]
         b'c' => linux::compete(socket),
-        #[cfg(target_os = "linux")]
         b'f' => linux::non_data_failure(socket),
-        #[cfg(target_os = "linux")]
         b'u' => linux::map_unmap(socket),
-        #[cfg(target_os = "linux")]
         b'F' => linux::map_fixed_settle(socket),
-        #[cfg(target_os = "linux")]
         b'W' => linux::walk_128g(socket),
-        #[cfg(target_os = "linux")]
         b'S' => linux::walk_small_6g(socket),
-        #[cfg(target_os = "linux")]
         b'T' => linux::walk_exact_need(socket),
-        #[cfg(target_os = "linux")]
         b'K' => linux::hold_exact_need(socket),
-        #[cfg(target_os = "linux")]
         b'H' => linux::hold_pool(socket),
-        #[cfg(target_os = "linux")]
         b'p' => linux::probe_free(),
-        #[cfg(target_os = "linux")]
         b'r' => linux::recurse(4096),
-        #[cfg(target_os = "linux")]
         b's' => linux::segfault(),
         b'h' => loop {
             std::thread::park();
@@ -163,12 +167,14 @@ fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn declaration(key: &u8) -> io::Result<UnixStream> {
     let (mut writer, reader) = UnixStream::pair()?;
     writer.write_all(&[*key])?;
     Ok(reader)
 }
 
+#[cfg(target_os = "linux")]
 async fn take(pool: &Pool<u8>, expected: u8) -> (Call, Pid, Pid) {
     let call = pool.acquire().await.unwrap();
     let request = Arc::clone(&call.request);
@@ -192,11 +198,13 @@ async fn take(pool: &Pool<u8>, expected: u8) -> (Call, Pid, Pid) {
     (call, worker, parent)
 }
 
+#[cfg(target_os = "linux")]
 async fn finish(call: Call) {
     call.request.socket().write_all(b"x").unwrap();
     assert!(call.status.await.unwrap().status.success());
 }
 
+#[cfg(target_os = "linux")]
 async fn calls(pool: Pool<u8>, mode: &str) {
     let (busy, _, first) = take(&pool, 1).await;
     if mode == "node" {
@@ -253,10 +261,10 @@ async fn calls(pool: Pool<u8>, mode: &str) {
     for call in saturated {
         finish(call).await;
     }
-    #[cfg(target_os = "linux")]
     linux::exits(&pool, second).await;
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) async fn run_supervisor<K>(
     supervisor: pool::Supervisor<K>,
     mut load: impl FnMut(&K) -> io::Result<UnixStream>,
@@ -268,6 +276,7 @@ pub(crate) async fn run_supervisor<K>(
     Ok(generations)
 }
 
+#[cfg(target_os = "linux")]
 fn check_minimum_budget() {
     // A budget above query_bytes (so the zygote runs and measures its exact image) but below
     // one slot (query + stack + call) must be refused at startup naming the exact figure.
@@ -286,6 +295,7 @@ fn check_minimum_budget() {
     small.touch(0x5A);
 }
 
+#[cfg(target_os = "linux")]
 fn check_per_core_saturation() {
     let limits = Limits {
         query_memory: 4 << 30,
@@ -331,6 +341,7 @@ fn check_per_core_saturation() {
     });
 }
 
+#[cfg(target_os = "linux")]
 fn main() {
     #[expect(
         clippy::disallowed_methods,
@@ -352,13 +363,8 @@ fn main() {
     if mode != "node" {
         shared_page::run();
         serve::run();
-        if cfg!(target_os = "linux") {
-            check_minimum_budget();
-        }
+        check_minimum_budget();
         check_per_core_saturation();
-    }
-    #[cfg(target_os = "linux")]
-    if mode != "node" {
         linux::node_death();
         linux::pre_fork_burst();
         linux::check_walk_128g();
@@ -378,23 +384,18 @@ fn main() {
     assert_ne!(generations, []);
     for started in &generations {
         assert_eq!(started.max_workers, pool::PER_CORE);
-        if cfg!(target_os = "linux") {
-            assert_eq!(started.budget, BUDGET.query_memory);
-            assert_eq!(started.stack_bytes, Some(BUDGET.stack_bytes));
-        } else {
-            assert_eq!(started.budget, 0);
-            assert_eq!(started.stack_bytes, None);
-        }
+        assert_eq!(started.budget, BUDGET.query_memory);
+        assert_eq!(started.stack_bytes, BUDGET.stack_bytes);
     }
     let report = String::from_utf8(output).unwrap();
-    #[cfg(target_os = "linux")]
-    {
-        assert!(report.contains("query zygote stopped (signal: 9"), "{report}");
-        assert_eq!(
-            report.matches("query worker abnormal ending").count(),
-            1,
-            "duplicate abnormal endings must log only once: {report}"
-        );
-    }
+    assert!(report.contains("query zygote stopped (signal: 9"), "{report}");
+    assert_eq!(
+        report.matches("query worker abnormal ending").count(),
+        1,
+        "duplicate abnormal endings must log only once: {report}"
+    );
     println!("{report}");
 }
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}

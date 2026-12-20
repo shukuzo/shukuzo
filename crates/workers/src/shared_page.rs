@@ -4,6 +4,7 @@
 //! dispatches changes in `chain_seq`, `pool_seq`, `ready_revision`, `forms_seq`, and `sync_seq`
 //! to local consumers.
 
+#[cfg(target_os = "linux")]
 use core::sync::atomic;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
@@ -28,9 +29,6 @@ const PAGE_BYTES_I64: i64 = 4096;
 /// Length of a block hash in bytes.
 pub const HASH_BYTES: usize = 32;
 
-/// Words holding one 32-byte hash.
-const HASH_WORDS: usize = HASH_BYTES / size_of::<u64>();
-
 /// The node is performing major synchronization.
 pub const IS_MAJOR_SYNCING: u32 = 1 << 0;
 
@@ -53,6 +51,7 @@ pub const HAS_POOL_MAINTAINED: u32 = 1 << 5;
 pub const HAS_BLOCK_GAP: u32 = 1 << 6;
 
 /// Consistent lock-free snapshot read from the shared status page.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot {
     /// Latest 1-based chain event log sequence assigned by the node before publishing.
@@ -69,16 +68,16 @@ pub struct Snapshot {
     pub sync_seq: u64,
     /// Current best block hash.
     pub best_hash: [u8; HASH_BYTES],
-    /// Current best block number.
-    pub best_number: u32,
     /// Current finalized block hash.
     pub finalized_hash: [u8; HASH_BYTES],
-    /// Current finalized block number.
-    pub finalized_number: u32,
     /// Immutable genesis block hash.
     pub genesis_hash: [u8; HASH_BYTES],
     /// Native block hash of the pool's current maintained ready view (valid when `HAS_POOL_MAINTAINED`).
     pub pool_maintained_hash: [u8; HASH_BYTES],
+    /// Current best block number.
+    pub best_number: u32,
+    /// Current finalized block number.
+    pub finalized_number: u32,
     /// Native block number of the pool's current maintained ready view (valid when `HAS_POOL_MAINTAINED`).
     pub pool_maintained_number: u32,
     /// Inclusive start block number of any store block gap (valid when `HAS_BLOCK_GAP`).
@@ -90,6 +89,8 @@ pub struct Snapshot {
     /// Bitmask of status flags (`IS_MAJOR_SYNCING`, `IS_BABE`, `HAS_FINALIZED_STATE`,
     /// `IS_LISTENING`, `SHOULD_HAVE_PEERS`, `HAS_POOL_MAINTAINED`, `HAS_BLOCK_GAP`).
     pub flags: u32,
+    /// Reserved zero padding keeping the C layout 8-byte aligned without implicit padding.
+    pub reserved: u32,
     /// Number of transactions currently in the ready pool queue.
     pub ready: u64,
     /// Total encoded bytes in the ready pool queue.
@@ -113,16 +114,17 @@ impl Snapshot {
             forms_seq: 0,
             sync_seq: 0,
             best_hash: *genesis_hash,
-            best_number: 0,
             finalized_hash: *genesis_hash,
-            finalized_number: 0,
             genesis_hash: *genesis_hash,
             pool_maintained_hash: [0; HASH_BYTES],
+            best_number: 0,
+            finalized_number: 0,
             pool_maintained_number: 0,
             block_gap_start: 0,
             block_gap_end: 0,
             number_leaves: 1,
             flags,
+            reserved: 0,
             ready: 0,
             ready_bytes: 0,
             future: 0,
@@ -176,10 +178,26 @@ impl Snapshot {
     }
 }
 
+/// Number of 64-bit words in one [`Snapshot`].
+#[cfg(target_os = "linux")]
+const SNAPSHOT_WORDS: usize = size_of::<Snapshot>() / size_of::<u64>();
+
+const _: () = assert!(
+    size_of::<Snapshot>()
+        == size_of::<[u64; 11]>() + size_of::<[[u8; HASH_BYTES]; 4]>() + size_of::<[u32; 8]>(),
+    "Snapshot has no implicit padding bytes",
+);
+const _: () = assert!(size_of::<Snapshot>() == 248, "Snapshot C layout must remain 248 bytes");
+const _: () = assert!(
+    align_of::<Snapshot>() == align_of::<u64>(),
+    "Snapshot must have 8-byte alignment for word-wise seqlock transfer",
+);
+
 /// Explicit C-ABI layout mapped into the 4 KiB shared status page.
 ///
-/// The seqlock word `seq` is odd while a single writer updates the payload fields and even when
-/// all payload fields form a consistent snapshot.
+/// The seqlock word `seq` is odd while a single writer updates `words` and even when
+/// all payload words form a consistent [`Snapshot`].
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
     reason = "seqlock fields live in a mapped cross-process shared page"
@@ -188,29 +206,7 @@ impl Snapshot {
 #[derive(Debug)]
 struct RawPage {
     seq: atomic::AtomicU64,
-    chain_seq: atomic::AtomicU64,
-    pool_seq: atomic::AtomicU64,
-    status_seq: atomic::AtomicU64,
-    ready_revision: atomic::AtomicU64,
-    forms_seq: atomic::AtomicU64,
-    sync_seq: atomic::AtomicU64,
-    best_hash: [atomic::AtomicU64; HASH_WORDS],
-    finalized_hash: [atomic::AtomicU64; HASH_WORDS],
-    genesis_hash: [atomic::AtomicU64; HASH_WORDS],
-    pool_maintained_hash: [atomic::AtomicU64; HASH_WORDS],
-    best_number: atomic::AtomicU32,
-    finalized_number: atomic::AtomicU32,
-    pool_maintained_number: atomic::AtomicU32,
-    block_gap_start: atomic::AtomicU32,
-    block_gap_end: atomic::AtomicU32,
-    number_leaves: atomic::AtomicU32,
-    flags: atomic::AtomicU32,
-    reserved: atomic::AtomicU32,
-    ready: atomic::AtomicU64,
-    ready_bytes: atomic::AtomicU64,
-    future: atomic::AtomicU64,
-    future_bytes: atomic::AtomicU64,
-    connected_peers: atomic::AtomicU64,
+    words: [atomic::AtomicU64; SNAPSHOT_WORDS],
 }
 
 /// Transaction-pool sequences, ready revision, maintained block, and queue counts published by the
@@ -269,48 +265,18 @@ pub struct SyncUpdate {
     pub connected_peers: u64,
 }
 
+#[cfg(target_os = "linux")]
 const _: () = assert!(size_of::<RawPage>() <= PAGE_BYTES, "RawPage must fit inside one 4 KiB page");
+#[cfg(target_os = "linux")]
 const _: () = assert!(size_of::<RawPage>() == 256, "RawPage C layout must remain 256 bytes");
+#[cfg(target_os = "linux")]
 const _: () = assert!(
     align_of::<RawPage>() == align_of::<u64>(),
     "RawPage must have 8-byte alignment for atomic u64 words"
 );
 
+#[cfg(target_os = "linux")]
 impl RawPage {
-    #[cfg(not(target_os = "linux"))]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "seqlock fields live in a mapped cross-process shared page"
-    )]
-    fn zeroed() -> Self {
-        Self {
-            seq: atomic::AtomicU64::new(0),
-            chain_seq: atomic::AtomicU64::new(0),
-            pool_seq: atomic::AtomicU64::new(0),
-            status_seq: atomic::AtomicU64::new(0),
-            ready_revision: atomic::AtomicU64::new(0),
-            forms_seq: atomic::AtomicU64::new(0),
-            sync_seq: atomic::AtomicU64::new(0),
-            best_hash: core::array::from_fn(|_| atomic::AtomicU64::new(0)),
-            finalized_hash: core::array::from_fn(|_| atomic::AtomicU64::new(0)),
-            genesis_hash: core::array::from_fn(|_| atomic::AtomicU64::new(0)),
-            pool_maintained_hash: core::array::from_fn(|_| atomic::AtomicU64::new(0)),
-            best_number: atomic::AtomicU32::new(0),
-            finalized_number: atomic::AtomicU32::new(0),
-            pool_maintained_number: atomic::AtomicU32::new(0),
-            block_gap_start: atomic::AtomicU32::new(0),
-            block_gap_end: atomic::AtomicU32::new(0),
-            number_leaves: atomic::AtomicU32::new(0),
-            flags: atomic::AtomicU32::new(0),
-            reserved: atomic::AtomicU32::new(0),
-            ready: atomic::AtomicU64::new(0),
-            ready_bytes: atomic::AtomicU64::new(0),
-            future: atomic::AtomicU64::new(0),
-            future_bytes: atomic::AtomicU64::new(0),
-            connected_peers: atomic::AtomicU64::new(0),
-        }
-    }
-
     fn write(&self, seqlock: &mut u64, snapshot: &Snapshot) {
         let writing = seqlock.wrapping_add(1);
         let finished = seqlock.wrapping_add(2);
@@ -319,49 +285,13 @@ impl RawPage {
         self.seq.store(writing, atomic::Ordering::Relaxed);
         // reason: prevents payload stores from reordering before the odd seqlock announcement.
         atomic::fence(atomic::Ordering::Release);
-
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.chain_seq.store(snapshot.chain_seq, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.pool_seq.store(snapshot.pool_seq, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.status_seq.store(snapshot.status_seq, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.ready_revision.store(snapshot.ready_revision, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.forms_seq.store(snapshot.forms_seq, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.sync_seq.store(snapshot.sync_seq, atomic::Ordering::Relaxed);
-        store_hash(&self.best_hash, &snapshot.best_hash);
-        store_hash(&self.finalized_hash, &snapshot.finalized_hash);
-        store_hash(&self.genesis_hash, &snapshot.genesis_hash);
-        store_hash(&self.pool_maintained_hash, &snapshot.pool_maintained_hash);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.best_number.store(snapshot.best_number, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.finalized_number.store(snapshot.finalized_number, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.pool_maintained_number
-            .store(snapshot.pool_maintained_number, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.block_gap_start.store(snapshot.block_gap_start, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.block_gap_end.store(snapshot.block_gap_end, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.number_leaves.store(snapshot.number_leaves, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.flags.store(snapshot.flags, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.ready.store(snapshot.ready, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.ready_bytes.store(snapshot.ready_bytes, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.future.store(snapshot.future, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.future_bytes.store(snapshot.future_bytes, atomic::Ordering::Relaxed);
-        // reason: protected by the surrounding seqlock release fence and even release store.
-        self.connected_peers.store(snapshot.connected_peers, atomic::Ordering::Relaxed);
-
+        // SAFETY: `Snapshot` is `#[repr(C)]`, 8-byte aligned, has no padding bytes, and matches `[u64; SNAPSHOT_WORDS]`.
+        let words = unsafe { &*core::ptr::from_ref(snapshot).cast::<[u64; SNAPSHOT_WORDS]>() };
+        // reason: both arrays have length SNAPSHOT_WORDS.
+        for (target, word) in self.words.iter().zip(words) {
+            // reason: protected by the surrounding seqlock release fence and even release store.
+            target.store(*word, atomic::Ordering::Relaxed);
+        }
         // reason: publishes all payload stores to readers acquiring `seq`.
         self.seq.store(finished, atomic::Ordering::Release);
     }
@@ -375,103 +305,23 @@ impl RawPage {
                 core::hint::spin_loop();
                 continue;
             }
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let chain_seq = self.chain_seq.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let pool_seq = self.pool_seq.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let status_seq = self.status_seq.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let ready_revision = self.ready_revision.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let forms_seq = self.forms_seq.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let sync_seq = self.sync_seq.load(atomic::Ordering::Relaxed);
-            let best_hash = load_hash(&self.best_hash);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let best_number = self.best_number.load(atomic::Ordering::Relaxed);
-            let finalized_hash = load_hash(&self.finalized_hash);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let finalized_number = self.finalized_number.load(atomic::Ordering::Relaxed);
-            let genesis_hash = load_hash(&self.genesis_hash);
-            let pool_maintained_hash = load_hash(&self.pool_maintained_hash);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let pool_maintained_number =
-                self.pool_maintained_number.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let block_gap_start = self.block_gap_start.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let block_gap_end = self.block_gap_end.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let number_leaves = self.number_leaves.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let flags = self.flags.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let ready = self.ready.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let ready_bytes = self.ready_bytes.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let future = self.future.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let future_bytes = self.future_bytes.load(atomic::Ordering::Relaxed);
-            // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
-            let connected_peers = self.connected_peers.load(atomic::Ordering::Relaxed);
-            let snapshot = Snapshot {
-                chain_seq,
-                pool_seq,
-                status_seq,
-                ready_revision,
-                forms_seq,
-                sync_seq,
-                best_hash,
-                best_number,
-                finalized_hash,
-                finalized_number,
-                genesis_hash,
-                pool_maintained_hash,
-                pool_maintained_number,
-                block_gap_start,
-                block_gap_end,
-                number_leaves,
-                flags,
-                ready,
-                ready_bytes,
-                future,
-                future_bytes,
-                connected_peers,
-            };
+            let mut words = [0_u64; SNAPSHOT_WORDS];
+            // reason: both arrays have length SNAPSHOT_WORDS.
+            for (slot, source) in words.iter_mut().zip(&self.words) {
+                // reason: validated by matching even `before`/`after` sequence numbers and acquire fence.
+                *slot = source.load(atomic::Ordering::Relaxed);
+            }
             // reason: prevents payload loads from reordering after the concluding sequence check.
             atomic::fence(atomic::Ordering::Acquire);
             // reason: paired with the acquire fence above to detect any concurrent write.
             let after = self.seq.load(atomic::Ordering::Relaxed);
             if before == after {
-                return snapshot;
+                // SAFETY: `Snapshot` is `#[repr(C)]`, 8-byte aligned, has no padding bytes, and accepts any bit pattern.
+                return unsafe { *core::ptr::from_ref(&words).cast::<Snapshot>() };
             }
             core::hint::spin_loop();
         }
     }
-}
-
-#[expect(clippy::disallowed_types, reason = "helper writes RawPage atomic hash words")]
-fn store_hash(target: &[atomic::AtomicU64; HASH_WORDS], bytes: &[u8; HASH_BYTES]) {
-    let (chunks, _) = bytes.as_chunks::<{ size_of::<u64>() }>();
-    // reason: `HASH_BYTES` is `HASH_WORDS * size_of::<u64>()`, so both slices have equal length.
-    for (word, chunk) in target.iter().zip(chunks) {
-        // reason: protected by the enclosing seqlock release fence and even release store.
-        word.store(u64::from_le_bytes(*chunk), atomic::Ordering::Relaxed);
-    }
-}
-
-#[expect(clippy::disallowed_types, reason = "helper reads RawPage atomic hash words")]
-fn load_hash(source: &[atomic::AtomicU64; HASH_WORDS]) -> [u8; HASH_BYTES] {
-    let mut output = [0_u8; HASH_BYTES];
-    let (chunks, _) = output.as_chunks_mut::<{ size_of::<u64>() }>();
-    // reason: `HASH_BYTES` is `HASH_WORDS * size_of::<u64>()`, so both slices have equal length.
-    for (word, chunk) in source.iter().zip(chunks) {
-        // reason: validated by the enclosing seqlock acquire load and concluding acquire fence.
-        *chunk = word.load(atomic::Ordering::Relaxed).to_le_bytes();
-    }
-    output
 }
 
 #[cfg(target_os = "linux")]
@@ -563,111 +413,93 @@ impl SharedPageWriter {
     /// Publishes an imported or finalized block update with the monotonic sequence assigned by the
     /// node's single chain event log writer.
     pub fn publish_chain(&self, update: &ChainUpdate) {
-        let mut guard = self.lock();
-        assert!(
-            update.seq >= guard.snapshot.chain_seq,
-            "chain_seq published out of order by single chain event writer"
-        );
-        guard.snapshot.chain_seq = update.seq;
-        guard.snapshot.best_hash = update.best_hash;
-        guard.snapshot.best_number = update.best_number;
-        guard.snapshot.finalized_hash = update.finalized_hash;
-        guard.snapshot.finalized_number = update.finalized_number;
-        guard.snapshot.number_leaves = update.number_leaves;
-        match update.block_gap {
-            Some((start, end)) => {
-                guard.snapshot.block_gap_start = start;
-                guard.snapshot.block_gap_end = end;
-                guard.snapshot.flags |= HAS_BLOCK_GAP;
+        self.publish(|snapshot| {
+            assert!(
+                update.seq >= snapshot.chain_seq,
+                "chain_seq published out of order by single chain event writer"
+            );
+            snapshot.chain_seq = update.seq;
+            snapshot.best_hash = update.best_hash;
+            snapshot.best_number = update.best_number;
+            snapshot.finalized_hash = update.finalized_hash;
+            snapshot.finalized_number = update.finalized_number;
+            snapshot.number_leaves = update.number_leaves;
+            let (start, end) = update.block_gap.unwrap_or((0, 0));
+            snapshot.block_gap_start = start;
+            snapshot.block_gap_end = end;
+            let mut active = 0;
+            if update.block_gap.is_some() {
+                active |= HAS_BLOCK_GAP;
             }
-            None => {
-                guard.snapshot.block_gap_start = 0;
-                guard.snapshot.block_gap_end = 0;
-                guard.snapshot.flags &= !HAS_BLOCK_GAP;
+            if update.has_finalized_state {
+                active |= HAS_FINALIZED_STATE;
             }
-        }
-        if update.has_finalized_state {
-            guard.snapshot.flags |= HAS_FINALIZED_STATE;
-        } else {
-            guard.snapshot.flags &= !HAS_FINALIZED_STATE;
-        }
-        if update.is_babe {
-            guard.snapshot.flags |= IS_BABE;
-        } else {
-            guard.snapshot.flags &= !IS_BABE;
-        }
-        let snapshot = guard.snapshot;
-        self.memory.page().write(&mut guard.seqlock, &snapshot);
-        self.signal();
+            if update.is_babe {
+                active |= IS_BABE;
+            }
+            update_flags(
+                &mut snapshot.flags,
+                HAS_BLOCK_GAP | HAS_FINALIZED_STATE | IS_BABE,
+                active,
+            );
+        });
     }
 
     /// Publishes the latest monotonic ready-log sequence, watched-status sequence, ready revision,
     /// maintained block, and counts from the node's single pool actor.
     pub fn publish_pool(&self, update: &PoolUpdate) {
-        let mut guard = self.lock();
-        assert!(
-            update.seq >= guard.snapshot.pool_seq,
-            "pool_seq published out of order by single pool writer"
-        );
-        assert!(
-            update.status_seq >= guard.snapshot.status_seq,
-            "status_seq published out of order by single pool writer"
-        );
-        assert!(
-            update.ready_revision >= guard.snapshot.ready_revision,
-            "ready_revision published out of order by single pool writer"
-        );
-        guard.snapshot.pool_seq = update.seq;
-        guard.snapshot.status_seq = update.status_seq;
-        guard.snapshot.ready_revision = update.ready_revision;
-        match update.maintained {
-            Some((number, hash)) => {
-                guard.snapshot.pool_maintained_number = number;
-                guard.snapshot.pool_maintained_hash = hash;
-                guard.snapshot.flags |= HAS_POOL_MAINTAINED;
-            }
-            None => {
-                guard.snapshot.pool_maintained_number = 0;
-                guard.snapshot.pool_maintained_hash = [0; HASH_BYTES];
-                guard.snapshot.flags &= !HAS_POOL_MAINTAINED;
-            }
-        }
-        guard.snapshot.ready = update.ready;
-        guard.snapshot.ready_bytes = update.ready_bytes;
-        guard.snapshot.future = update.future;
-        guard.snapshot.future_bytes = update.future_bytes;
-        let snapshot = guard.snapshot;
-        self.memory.page().write(&mut guard.seqlock, &snapshot);
-        self.signal();
+        self.publish(|snapshot| {
+            assert!(
+                update.seq >= snapshot.pool_seq,
+                "pool_seq published out of order by single pool writer"
+            );
+            assert!(
+                update.status_seq >= snapshot.status_seq,
+                "status_seq published out of order by single pool writer"
+            );
+            assert!(
+                update.ready_revision >= snapshot.ready_revision,
+                "ready_revision published out of order by single pool writer"
+            );
+            snapshot.pool_seq = update.seq;
+            snapshot.status_seq = update.status_seq;
+            snapshot.ready_revision = update.ready_revision;
+            let (number, hash) = update.maintained.unwrap_or((0, [0; HASH_BYTES]));
+            snapshot.pool_maintained_number = number;
+            snapshot.pool_maintained_hash = hash;
+            update_flags(
+                &mut snapshot.flags,
+                HAS_POOL_MAINTAINED,
+                if update.maintained.is_some() { HAS_POOL_MAINTAINED } else { 0 },
+            );
+            snapshot.ready = update.ready;
+            snapshot.ready_bytes = update.ready_bytes;
+            snapshot.future = update.future;
+            snapshot.future_bytes = update.future_bytes;
+        });
     }
 
     /// Bumps `forms_seq` after the node's runtime-forms thread finishes compiling a queued form.
     pub fn publish_form_ready(&self) {
-        let mut guard = self.lock();
-        guard.snapshot.forms_seq = guard.snapshot.forms_seq.wrapping_add(1);
-        let snapshot = guard.snapshot;
-        self.memory.page().write(&mut guard.seqlock, &snapshot);
-        self.signal();
+        self.publish(|snapshot| {
+            snapshot.forms_seq = snapshot.forms_seq.wrapping_add(1);
+        });
     }
 
     /// Publishes major-sync, listener, and connected-peer status and bumps `sync_seq`.
     pub fn publish_sync(&self, update: SyncUpdate) {
-        let mut guard = self.lock();
-        guard.snapshot.sync_seq = guard.snapshot.sync_seq.wrapping_add(1);
-        if update.is_major_syncing {
-            guard.snapshot.flags |= IS_MAJOR_SYNCING;
-        } else {
-            guard.snapshot.flags &= !IS_MAJOR_SYNCING;
-        }
-        if update.is_listening {
-            guard.snapshot.flags |= IS_LISTENING;
-        } else {
-            guard.snapshot.flags &= !IS_LISTENING;
-        }
-        guard.snapshot.connected_peers = update.connected_peers;
-        let snapshot = guard.snapshot;
-        self.memory.page().write(&mut guard.seqlock, &snapshot);
-        self.signal();
+        self.publish(|snapshot| {
+            snapshot.sync_seq = snapshot.sync_seq.wrapping_add(1);
+            let mut active = 0;
+            if update.is_major_syncing {
+                active |= IS_MAJOR_SYNCING;
+            }
+            if update.is_listening {
+                active |= IS_LISTENING;
+            }
+            update_flags(&mut snapshot.flags, IS_MAJOR_SYNCING | IS_LISTENING, active);
+            snapshot.connected_peers = update.connected_peers;
+        });
     }
 
     /// Returns the most recently published snapshot.
@@ -687,6 +519,16 @@ impl SharedPageWriter {
     pub fn reader(&self) -> Result<SharedPageReader, Errno> {
         let (page, wakeup) = self.open_readonly()?;
         SharedPageReader::try_from_fds(page.as_fd(), wakeup)
+    }
+
+    fn publish<F: FnOnce(&mut Snapshot)>(&self, update: F) {
+        {
+            let mut guard = self.lock();
+            update(&mut guard.snapshot);
+            let snapshot = guard.snapshot;
+            self.memory.page().write(&mut guard.seqlock, &snapshot);
+        }
+        self.signal();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Published> {
@@ -791,31 +633,33 @@ impl SharedPageReader {
     }
 }
 
+#[cfg(target_os = "linux")]
+const fn update_flags(flags: &mut u32, clear: u32, set: u32) {
+    *flags = (*flags & !clear) | set;
+}
+
 /// Serving-process read-only view of the shared status page on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug)]
 pub struct SharedPageReader {
-    page: RawPage,
+    snapshot: Snapshot,
 }
 
 #[cfg(not(target_os = "linux"))]
 impl SharedPageReader {
     /// Constructs an in-process static reader for tests on platforms without `memfd`.
-    pub fn from_snapshot(snapshot: &Snapshot) -> Self {
-        let page = RawPage::zeroed();
-        let mut seqlock: u64 = 0;
-        page.write(&mut seqlock, snapshot);
-        Self { page }
+    pub const fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self { snapshot: *snapshot }
     }
 
-    /// Reads the stored snapshot through the seqlock layout.
-    pub fn snapshot(&self) -> Snapshot {
-        self.page.read()
+    /// Reads the stored snapshot.
+    pub const fn snapshot(&self) -> Snapshot {
+        self.snapshot
     }
 
     /// Returns `ENOSYS` on platforms without `eventfd`.
-    pub fn drain_wakeup(&self) -> Result<(), Errno> {
-        let _ = self.page.read();
+    pub const fn drain_wakeup(&self) -> Result<(), Errno> {
+        let _ = self.snapshot;
         Err(Errno::NOSYS)
     }
 }

@@ -1,7 +1,7 @@
 //! Captured States and cursors own their selected transitions independently of writer retirement.
 //! Finality and drain preserve their base, payloads, lookup entries and journals until release.
 
-use core::ops::{Bound, ControlFlow};
+use core::ops::Bound;
 use core::time::Duration;
 use std::sync::{Arc, Weak};
 
@@ -87,9 +87,8 @@ fn pairs<Rows: Iterator<Item = crate::state::StoragePair>>(rows: Rows) -> Pairs 
 /// Each version of key 0 the state's lineage wrote from block `from` on.
 fn versions(state: &BlockTrie, from: u32) -> Vec<(u32, Option<Vec<u8>>)> {
     let key = key(0);
-    let ControlFlow::Continue(Some(versions)) = state
-        .storage_changes(None, &key, from..=state.flat().position().unwrap().number, || false)
-        .unwrap()
+    let Some(versions) =
+        state.storage_changes(None, &key, from..=state.flat().position().unwrap().number).unwrap()
     else {
         panic!("the state's transitions are known")
     };
@@ -433,17 +432,13 @@ struct Observed {
 /// What `state` shows, with the keys that differ from `canonical` after the first held block.
 fn observe(state: &BlockTrie, canonical: &BlockTrie, headers: &[Header]) -> Observed {
     let rows = pairs(state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap());
-    let ControlFlow::Continue(Some(transitions)) =
-        state.transition_keys(canonical, headers[0].number, &|| false).unwrap()
-    else {
+    let Some(transitions) = state.transition_keys(canonical, headers[0].number).unwrap() else {
         panic!("both lineages' transitions are known")
     };
     let mut changed = Vec::new();
     let mut after = None;
     // Bound: each key becomes the exclusive lower bound until the prefix ends.
-    while let ControlFlow::Continue(Some(key)) =
-        transitions.next(None, &[0x51], after.as_deref(), &|| false).unwrap()
-    {
+    while let Some(key) = transitions.next(None, &[0x51], after.as_deref()).unwrap() {
         if state.storage(&key).unwrap() != canonical.storage(&key).unwrap() {
             changed.push(key.clone());
         }
@@ -459,22 +454,16 @@ fn transition_keys(
     previous: &BlockTrie,
     ancestor: u32,
 ) -> Result<Option<Vec<Vec<u8>>>, crate::StoreError> {
-    let ControlFlow::Continue(keys) = state.transition_keys(previous, ancestor, &|| false)? else {
-        panic!("an uncancelled read answers")
-    };
-    keys.map(|keys| read_keys(&keys)).transpose()
+    state.transition_keys(previous, ancestor)?.map(|keys| read_keys(&keys)).transpose()
 }
 
 fn read_keys(keys: &crate::TransitionKeys<'_>) -> Result<Vec<Vec<u8>>, crate::StoreError> {
     let mut read = Vec::new();
     // Bound: each key becomes the exclusive lower bound until the prefix ends.
-    loop {
-        match keys.next(None, &[0x51], read.last().map(Vec::as_slice), &|| false)? {
-            ControlFlow::Continue(Some(key)) => read.push(key),
-            ControlFlow::Continue(None) => return Ok(read),
-            ControlFlow::Break(()) => panic!("an uncancelled read answers"),
-        }
+    while let Some(key) = keys.next(None, &[0x51], read.last().map(Vec::as_slice))? {
+        read.push(key);
     }
+    Ok(read)
 }
 
 /// Finality alone removes no history. Once the store records a higher floor, a new difference
@@ -500,9 +489,7 @@ fn transition_keys_below_the_kept_history_refuse() {
     assert_eq!(values(&passed), held_values);
     let expected = Some(vec![key(2)]);
     assert_eq!(transition_keys(&state, &previous, headers[2].number).unwrap(), expected);
-    let ControlFlow::Continue(Some(keys)) =
-        state.transition_keys(&previous, headers[2].number, &|| false).unwrap()
-    else {
+    let Some(keys) = state.transition_keys(&previous, headers[2].number).unwrap() else {
         panic!("both endpoints' transitions are known")
     };
     store.record_first_kept_test(headers[2].number).unwrap();
@@ -587,16 +574,14 @@ fn captured_versions_survive_the_kept_bound_advancing() {
     let written = key(0);
     let kept = versions(&state, headers[1].number);
     let expected = versions(&state, headers[0].number);
-    let ControlFlow::Continue(Some(taken)) =
-        state.storage_changes(None, &written, blocks.clone(), || false).unwrap()
-    else {
+    let Some(taken) = state.storage_changes(None, &written, blocks.clone()).unwrap() else {
         panic!("the state's transitions are known")
     };
     store.record_first_kept_test(headers[1].number).unwrap();
     assert_eq!(taken.collect::<Result<Vec<_>, _>>().unwrap(), expected);
     assert_eq!(versions(&state, headers[1].number), kept);
     let fresh = versions::tests::opened(&store, &headers[3]);
-    let Err(error) = fresh.storage_changes(None, &written, blocks, || false) else {
+    let Err(error) = fresh.storage_changes(None, &written, blocks) else {
         panic!("a read below the first kept block refuses")
     };
     assert!(refuses(&error, headers[0].number));
@@ -616,9 +601,7 @@ fn transition_keys_move_past_generations_a_drain_clears() {
         versions::tests::opened(&store, &headers[3]),
         versions::tests::opened(&store, &headers[0]),
     );
-    let ControlFlow::Continue(Some(keys)) =
-        state.transition_keys(&previous, headers[0].number, &|| false).unwrap()
-    else {
+    let Some(keys) = state.transition_keys(&previous, headers[0].number).unwrap() else {
         panic!("both endpoints' transitions are known")
     };
     let mut undisturbed = Vec::new();
@@ -653,10 +636,7 @@ fn transition_keys_move_past_generations_a_drain_clears() {
 
 /// The key after `after` that `keys` return, or none at the end.
 fn next_key(keys: &crate::TransitionKeys<'_>, after: Option<&[u8]>) -> Option<Vec<u8>> {
-    match keys.next(None, &[0x51], after, &|| false) {
-        Ok(ControlFlow::Continue(key)) => key,
-        other => panic!("an uncancelled read answers: {other:?}"),
-    }
+    keys.next(None, &[0x51], after).unwrap()
 }
 
 #[test]

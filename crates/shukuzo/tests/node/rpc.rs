@@ -211,9 +211,9 @@ fn start_serving_node_with_registry(
     }
     let boundary_server = boundary.serve_lanes(fast_n, ctrl_n, Vec::new());
 
-    let shared_page_writer = boundary.shared_page().cloned();
+    let shared_page_writer = Arc::clone(boundary.shared_page());
     #[cfg(target_os = "linux")]
-    let shared_page = Arc::new(shared_page_writer.as_ref().unwrap().reader().unwrap());
+    let shared_page = Arc::new(shared_page_writer.reader().unwrap());
     #[cfg(not(target_os = "linux"))]
     let shared_page = {
         let info = sc_client_api::HeaderBackend::info(store.as_ref());
@@ -343,7 +343,7 @@ fn start_serving_node_with_registry(
             prometheus,
             remote_client,
             runtime_slots,
-            shared_page_writer,
+            shared_page_writer: Some(shared_page_writer),
             #[cfg(target_os = "linux")]
             wakeup,
             boundary_pool,
@@ -2379,23 +2379,13 @@ async fn storage_diff_answers_as_the_sdk() {
                           child: Option<&ChildInfo>| {
         let state = node.client.state_at(current.hash()).unwrap();
         let previous = node.client.state_at(previous.hash()).unwrap();
-        let core::ops::ControlFlow::Continue(Some(candidates)) =
-            state.transition_keys(&previous, common, &|| false).unwrap()
-        else {
+        let Some(candidates) = state.transition_keys(&previous, common).unwrap() else {
             panic!("complete held transitions were not selected")
         };
         let mut keys = Vec::new();
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            match candidates.next(child, &[], after.as_deref(), &|| false).unwrap() {
-                core::ops::ControlFlow::Continue(Some(key)) => {
-                    assert!(after.as_ref().is_none_or(|previous| *previous < key));
-                    keys.push(key.clone());
-                    after = Some(key);
-                }
-                core::ops::ControlFlow::Continue(None) => break,
-                core::ops::ControlFlow::Break(()) => panic!("uncancelled candidate read stopped"),
-            }
+        while let Some(key) = candidates.next(child, &[], keys.last().map(Vec::as_slice)).unwrap() {
+            assert!(keys.last().is_none_or(|previous| *previous < key));
+            keys.push(key);
         }
         keys
     };

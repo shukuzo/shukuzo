@@ -232,13 +232,9 @@ impl SpawnEssentialNamed for Startup {
 pub const HEAP_PAGES: u32 = 60_000;
 
 /// The store splits one 256 MiB budget among its page, trie node, native file and value caches.
-pub const CACHE_BYTES: u64 =
-    crate::cast::widen_usize_to_u64(crate::backfill::MAX_HELD_JUSTIFICATION_BYTES);
+pub const CACHE_BYTES: u64 = 256 << 20;
 
 pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
-
-/// The bytes the RPC runtime-call memo may own, as its owner `rpc::memo` sets them.
-pub const CALL_MEMO_BYTES: usize = crate::rpc::memo::CALL_MEMO_BYTES;
 
 /// Wasmtime compilation and BLS share one Rayon pool to stay within one CPU budget.
 pub fn global_pool(cpus: core::num::NonZero<usize>) -> Result<(), std::io::Error> {
@@ -293,29 +289,26 @@ pub(crate) fn executor(
     config: &ExecutorConfiguration,
     cache_path: Option<&Path>,
 ) -> Result<Executor, WasmError> {
-    let Ok(instances) = u32::try_from(config.max_runtime_instances) else {
-        return Err(refused(config));
-    };
-    let (Some(instances), Some(runtimes)) =
-        (NonZeroU32::new(instances), NonZeroU32::new(u32::from(config.runtime_cache_size)))
-    else {
-        return Err(refused(config));
+    let instances = u32::try_from(config.max_runtime_instances).ok().and_then(NonZeroU32::new);
+    let runtimes = NonZeroU32::new(u32::from(config.runtime_cache_size));
+    let (Some(instances), Some(runtimes)) = (instances, runtimes) else {
+        return Err(WasmError::Other(format!(
+            "the executor runs {} calls at once and keeps {} runtimes; each must be 1 to u32::MAX",
+            config.max_runtime_instances, config.runtime_cache_size
+        )));
     };
     Executor::try_new(HEAP_PAGES, instances, runtimes, cache_path)
-}
-
-/// The error of an executor setting outside 1 to `u32::MAX`.
-fn refused(config: &ExecutorConfiguration) -> WasmError {
-    WasmError::Other(format!(
-        "the executor runs {} calls at once and keeps {} runtimes; each must be 1 to u32::MAX",
-        config.max_runtime_instances, config.runtime_cache_size
-    ))
 }
 
 /// The store under the chain's data path: `chains/<chain spec id>/store` under the base path, the
 /// directory sc-cli's `BasePath::config_dir` gives a node's data, beside the SDK's `db`.
 pub fn store_directory(data: &Path) -> PathBuf {
     data.join("store")
+}
+
+/// The compiled runtime cache under the chain's data path.
+pub fn executor_cache_directory(data: &Path) -> PathBuf {
+    data.join("executor")
 }
 
 /// Checks, without making anything, that the data path `data` descends from the operator's base
@@ -329,11 +322,7 @@ pub fn store_directory(data: &Path) -> PathBuf {
 /// Returns the data path that is not under the base path, or the level that is not a directory or
 /// cannot be inspected, with the cause.
 pub fn data_path(base: &Path, data: &Path) -> Result<(), std::io::Error> {
-    for level in levels(base, data)? {
-        if !existing_directory(&level)? {
-            break;
-        }
-    }
+    let _ = first_missing(&levels(base, data)?)?;
     Ok(())
 }
 
@@ -354,26 +343,33 @@ pub fn data_directories(
     data: &Path,
     effects: shukuzo_store::sync::Effects,
 ) -> Result<(), std::io::Error> {
-    data_path(base, data)?;
     let levels = levels(base, data)?;
-    for (depth, level) in levels.iter().enumerate() {
-        if existing_directory(level)? {
-            continue;
-        }
-        std::fs::DirBuilder::new().create(level).map_err(|cause| at(level, &cause))?;
-        // reason: each level below the base path is held by its parent's synchronization below.
-        if depth == 0 {
-            let parent = match level.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent,
-                Some(_) | None => Path::new("."),
-            };
-            shukuzo_store::sync::directory(effects, parent);
+    if let Some(start) = first_missing(&levels)? {
+        for (depth, level) in levels.iter().enumerate().skip(start) {
+            std::fs::DirBuilder::new().create(level).map_err(|cause| at(level, &cause))?;
+            // reason: each level below the base path is held by its parent's synchronization below.
+            if depth == 0 {
+                let parent = match level.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    Some(_) | None => Path::new("."),
+                };
+                shukuzo_store::sync::directory(effects, parent);
+            }
         }
     }
     for level in &levels {
         shukuzo_store::sync::directory(effects, level);
     }
     Ok(())
+}
+
+fn first_missing(levels: &[PathBuf]) -> Result<Option<usize>, std::io::Error> {
+    for (depth, level) in levels.iter().enumerate() {
+        if !existing_directory(level)? {
+            return Ok(Some(depth));
+        }
+    }
+    Ok(None)
 }
 
 /// The base path `base` and each level of the data path `data` below it, in order, each spelled
@@ -524,10 +520,11 @@ pub fn open(
     data_path(config.base_path.path(), &config.data_path)?;
     let directory = store_directory(&config.data_path);
     let admission = Store::admit_to_create(&directory, CACHE_BYTES)?;
+    admission.check_pruning(pruning)?;
     let inputs = inputs(config)?;
     data_directories(
         config.base_path.path(),
-        &config.data_path.join("executor"),
+        &executor_cache_directory(&config.data_path),
         resources.effects,
     )?;
     open_admitted(config, admission, inputs, chain, pruning, resources, randomness)
@@ -866,12 +863,6 @@ fn voter_keystore(
 /// GRANDPA's voter, with the authority keystore when voting. The closing, warp, block-backfill
 /// and informant tasks end the store with their errors (`Store::end`). The store's pruning
 /// selects the SDK's JSON-RPC set.
-struct Full {
-    network: Arc<dyn NetworkService>,
-    shutdown: Shutdown,
-    boundary: Boundary,
-}
-
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own `sc_service::Error`, which Subtensor's `new_full` returns"
@@ -888,7 +879,7 @@ fn new_full(
     task_manager: &mut TaskManager,
     process_start: &Moment,
     sealing: Option<crate::cli::Sealing>,
-) -> Result<Full, sc_service::Error> {
+) -> Result<(Arc<dyn NetworkService>, Shutdown, Boundary), sc_service::Error> {
     let Parts {
         client,
         backend: store,
@@ -1062,10 +1053,10 @@ fn new_full(
     let (backfill_counts, counts) = tokio::sync::watch::channel(crate::backfill::Counts::default());
     let reads = crate::boundary::server::read_gate(read_width);
     let unsafe_gate = crate::boundary::server::unsafe_ceiling(&config.rpc);
-    let peer_policy = if net_config.network_config.boot_nodes.is_empty() {
-        PeerPolicy::Standalone
+    let peer_flags = if net_config.network_config.boot_nodes.is_empty() {
+        0
     } else {
-        PeerPolicy::ExpectPeers
+        shukuzo_workers::shared_page::SHOULD_HAVE_PEERS
     };
     let (network, system_rpc_tx, tx_handler_controller, sync_service) =
         sc_service::build_network_advanced(BuildNetworkAdvancedParams {
@@ -1345,9 +1336,9 @@ fn new_full(
         .boxed(),
     );
     let shared_page =
-        create_shared_page(&client, &consensus, &sync_service, &*network, peer_policy)?;
+        create_shared_page(&client, &consensus, &sync_service, &*network, peer_flags)?;
     let chain_events = Arc::new(crate::boundary::server::ChainEventLog::default());
-    let forms = Arc::new(crate::boundary::server::FormTracker::new(shared_page.clone()));
+    let forms = Arc::new(crate::boundary::server::FormTracker::new(Some(Arc::clone(&shared_page))));
     spawn_shared_page_chain(
         spawn,
         &client,
@@ -1355,19 +1346,17 @@ fn new_full(
         &sync_service,
         &consensus,
         Arc::clone(&chain_events),
-        shared_page.clone(),
+        Arc::clone(&shared_page),
     );
-    if let Some(writer) = &shared_page {
-        transaction_pool.attach_shared_page(Arc::clone(writer));
-        spawn_shared_page_sync(
-            spawn,
-            &store,
-            &sync_transitions,
-            &sync_service,
-            &network,
-            Arc::clone(writer),
-        );
-    }
+    transaction_pool.attach_shared_page(Arc::clone(&shared_page));
+    spawn_shared_page_sync(
+        spawn,
+        &store,
+        &sync_transitions,
+        &sync_service,
+        &network,
+        Arc::clone(&shared_page),
+    );
     let service_methods =
         crate::boundary::server::build_service_methods(crate::boundary::server::ServiceMethods {
             client: Arc::clone(&client),
@@ -1448,7 +1437,7 @@ fn new_full(
     // reason: a commit ending a file range waits for closing; the listener is registered
     // before closing probes, so neither an import nor a completed drain can lose its wake.
     spawn_closing(task_manager, store);
-    Ok(Full { network, shutdown, boundary })
+    Ok((network, shutdown, boundary))
 }
 
 /// The peers SDK warp sync waits for when none are configured, its crate-private default
@@ -1521,7 +1510,7 @@ pub fn start(
     let started =
         new_full(p2p_flag, read_width, config, parts, &mut task_manager, process_start, sealing);
     match started {
-        Ok(Full { network, shutdown, boundary }) => {
+        Ok((network, shutdown, boundary)) => {
             Ok((Started { task_manager, network, shutdown }, boundary))
         }
         Err(error) => Err(StartFailure { error, task_manager }),
@@ -1538,7 +1527,7 @@ pub struct Started {
 /// Node-side boundary services and shared status page publisher wired to a started node.
 pub struct Boundary {
     services: Arc<crate::boundary::server::Services>,
-    shared_page: Option<Arc<SharedPageWriter>>,
+    shared_page: Arc<SharedPageWriter>,
 }
 
 /// Handle owning the spawned boundary socket handler tasks.
@@ -1562,9 +1551,9 @@ pub use crate::boundary::server::{
 };
 
 impl Boundary {
-    /// Linux shared status page writer (`None` on platforms without `memfd`/`eventfd`).
-    pub fn shared_page(&self) -> Option<&Arc<SharedPageWriter>> {
-        self.shared_page.as_ref()
+    /// Linux shared status page writer.
+    pub const fn shared_page(&self) -> &Arc<SharedPageWriter> {
+        &self.shared_page
     }
 
     /// Sorted method names served directly by N's service table for bootstrap delivery to S.
@@ -1605,10 +1594,9 @@ impl Boundary {
 }
 
 fn chain_update(
-    client: &Client,
+    info: &sp_blockchain::Info<Block>,
     consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
 ) -> ChainUpdate {
-    let info = client.info();
     ChainUpdate {
         seq: 0,
         best_hash: info.best_hash.0,
@@ -1622,12 +1610,6 @@ fn chain_update(
     }
 }
 
-#[derive(Clone, Copy)]
-enum PeerPolicy {
-    Standalone,
-    ExpectPeers,
-}
-
 #[expect(
     clippy::result_large_err,
     reason = "the service helper propagates `sc_service::Error` into `new_full`"
@@ -1637,97 +1619,61 @@ fn create_shared_page(
     consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
     sync_service: &sc_network_sync::SyncingService<Block>,
     network: &dyn NetworkService,
-    peer_policy: PeerPolicy,
-) -> Result<Option<Arc<SharedPageWriter>>, sc_service::Error> {
+    peer_flags: u32,
+) -> Result<Arc<SharedPageWriter>, sc_service::Error> {
     let info = client.info();
-    let mut flags: u32 = 0;
+    let update = chain_update(&info, consensus);
+    let mut flags = peer_flags;
     if sync_service.is_major_syncing() {
         flags |= shukuzo_workers::shared_page::IS_MAJOR_SYNCING;
     }
-    if matches!(consensus.borrow().as_ref(), consensus::ConsensusMode::Babe(_)) {
+    if update.is_babe {
         flags |= shukuzo_workers::shared_page::IS_BABE;
     }
-    if info.finalized_state.is_some() {
+    if update.has_finalized_state {
         flags |= shukuzo_workers::shared_page::HAS_FINALIZED_STATE;
     }
     if !network.listen_addresses().is_empty() {
         flags |= shukuzo_workers::shared_page::IS_LISTENING;
     }
-    if matches!(peer_policy, PeerPolicy::ExpectPeers) {
-        flags |= shukuzo_workers::shared_page::SHOULD_HAVE_PEERS;
-    }
-    if info.block_gap.is_some() {
+    if update.block_gap.is_some() {
         flags |= shukuzo_workers::shared_page::HAS_BLOCK_GAP;
     }
     let mut initial = Snapshot::initial(&info.genesis_hash.0, flags);
-    initial.best_hash = info.best_hash.0;
-    initial.best_number = info.best_number;
-    initial.finalized_hash = info.finalized_hash.0;
-    initial.finalized_number = info.finalized_number;
-    if let Some(gap) = info.block_gap {
-        initial.block_gap_start = gap.start;
-        initial.block_gap_end = gap.end;
+    initial.best_hash = update.best_hash;
+    initial.best_number = update.best_number;
+    initial.finalized_hash = update.finalized_hash;
+    initial.finalized_number = update.finalized_number;
+    if let Some((start, end)) = update.block_gap {
+        initial.block_gap_start = start;
+        initial.block_gap_end = end;
     }
-    initial.number_leaves = u32::try_from(info.number_leaves).unwrap_or(u32::MAX);
+    initial.number_leaves = update.number_leaves;
     initial.connected_peers = u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX);
-    open_shared_page(&initial)
+    SharedPageWriter::try_new(&initial)
+        .map(Arc::new)
         .map_err(|error| sc_service::Error::Other(format!("create shared status page: {error}")))
 }
 
-fn open_shared_page(
-    initial: &Snapshot,
-) -> Result<Option<Arc<SharedPageWriter>>, rustix::io::Errno> {
-    cfg_select! {
-        target_os = "linux" => {
-            SharedPageWriter::try_new(initial).map(|writer| Some(Arc::new(writer)))
-        }
-        _ => {
-            match SharedPageWriter::try_new(initial) {
-                Ok(writer) => Ok(Some(Arc::new(writer))),
-                Err(rustix::io::Errno::NOSYS) => Ok(None),
-                Err(error) => Err(error),
-            }
-        }
-    }
-}
-
-fn record_import_event(
-    import: &sc_client_api::BlockImportNotification<Block>,
-    client: &Client,
-    sync_service: &sc_network_sync::SyncingService<Block>,
-    consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
-    chain_events: &crate::boundary::server::ChainEventLog,
-    writer: Option<&SharedPageWriter>,
-) {
-    let event =
-        crate::boundary::wire::ChainEventKind::Imported(crate::boundary::wire::BlockImportRecord {
-            hash: import.hash,
-            parent: import.header.parent_hash,
-            number: import.header.number,
-            origin: crate::boundary::wire::WireBlockOrigin::from(import.origin),
-            is_new_best: import.is_new_best,
-            is_major_syncing: sync_service.is_major_syncing(),
-        });
-    let publish = writer.map(|page| (page, chain_update(client, consensus)));
-    let _ = chain_events
-        .append_and_publish(event, publish.as_ref().map(|(page, update)| (*page, update)));
-}
-
-fn record_finality_event(
-    finalized: &sc_client_api::FinalityNotification<Block>,
+fn append_chain_event(
+    event: crate::boundary::wire::ChainEventKind,
     client: &Client,
     consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
     chain_events: &crate::boundary::server::ChainEventLog,
-    writer: Option<&SharedPageWriter>,
+    writer: &SharedPageWriter,
 ) {
-    let event = crate::boundary::wire::ChainEventKind::Finalized {
-        hash: finalized.hash,
-        number: finalized.header.number,
-        stale_heads: Vec::from(finalized.stale_heads.as_ref()),
-    };
-    let publish = writer.map(|page| (page, chain_update(client, consensus)));
-    let _ = chain_events
-        .append_and_publish(event, publish.as_ref().map(|(page, update)| (*page, update)));
+    let update = chain_update(&client.info(), consensus);
+    let _ = chain_events.append_and_publish(event, Some((writer, &update)));
+}
+
+fn publish_chain_snapshot(
+    client: &Client,
+    consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
+    chain_events: &crate::boundary::server::ChainEventLog,
+    writer: &SharedPageWriter,
+) {
+    let update = chain_update(&client.info(), consensus);
+    chain_events.publish_current(writer, &update);
 }
 
 fn spawn_shared_page_chain(
@@ -1737,7 +1683,7 @@ fn spawn_shared_page_chain(
     sync_service: &Arc<sc_network_sync::SyncingService<Block>>,
     consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
     chain_events: Arc<crate::boundary::server::ChainEventLog>,
-    writer: Option<Arc<SharedPageWriter>>,
+    writer: Arc<SharedPageWriter>,
 ) {
     let mut imports = client.import_notification_stream().fuse();
     let mut finality = client.finality_notification_stream().fuse();
@@ -1750,30 +1696,39 @@ fn spawn_shared_page_chain(
         None,
         supervised(Arc::downgrade(store), "shared-page-chain", async move {
             let mut committed = watched_store.changed().ok();
-            if let Some(page) = &writer {
-                let update = chain_update(&client, &consensus);
-                chain_events.publish_current(page, &update);
-            }
+            publish_chain_snapshot(&client, &consensus, &chain_events, &writer);
             // Bound: appends one chain event per import or finalization and publishes chain
             // snapshots until the notification streams close.
             loop {
                 tokio::select! {
                     import = imports.next() => {
                         let Some(import) = import else { break };
-                        record_import_event(&import, &client, &sync_service, &consensus, &chain_events, writer.as_deref());
+                        let event = crate::boundary::wire::ChainEventKind::Imported(
+                            crate::boundary::wire::BlockImportRecord {
+                                hash: import.hash,
+                                parent: import.header.parent_hash,
+                                number: import.header.number,
+                                origin: crate::boundary::wire::WireBlockOrigin::from(import.origin),
+                                is_new_best: import.is_new_best,
+                                is_major_syncing: sync_service.is_major_syncing(),
+                            },
+                        );
+                        append_chain_event(event, &client, &consensus, &chain_events, &writer);
                     }
                     finalized = finality.next() => {
                         let Some(finalized) = finalized else { break };
-                        record_finality_event(&finalized, &client, &consensus, &chain_events, writer.as_deref());
+                        let event = crate::boundary::wire::ChainEventKind::Finalized {
+                            hash: finalized.hash,
+                            number: finalized.header.number,
+                            stale_heads: Vec::from(finalized.stale_heads.as_ref()),
+                        };
+                        append_chain_event(event, &client, &consensus, &chain_events, &writer);
                     }
                     changed = consensus.changed() => {
                         if changed.is_err() {
                             break;
                         }
-                        if let Some(page) = &writer {
-                            let update = chain_update(&client, &consensus);
-                            chain_events.publish_current(page, &update);
-                        }
+                        publish_chain_snapshot(&client, &consensus, &chain_events, &writer);
                     }
                     changed = async {
                         match &mut committed {
@@ -1786,10 +1741,7 @@ fn spawn_shared_page_chain(
                             continue;
                         }
                         committed = watched_store.changed().ok();
-                        if let Some(page) = &writer {
-                            let update = chain_update(&client, &consensus);
-                            chain_events.publish_current(page, &update);
-                        }
+                        publish_chain_snapshot(&client, &consensus, &chain_events, &writer);
                     }
                 }
             }
@@ -1797,6 +1749,13 @@ fn spawn_shared_page_chain(
         })
         .boxed(),
     );
+}
+
+fn network_sync(network: &dyn NetworkService) -> (bool, u64) {
+    (
+        !network.listen_addresses().is_empty(),
+        u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX),
+    )
 }
 
 fn spawn_shared_page_sync(
@@ -1807,9 +1766,13 @@ fn spawn_shared_page_sync(
     network: &Arc<dyn NetworkService>,
     writer: Arc<SharedPageWriter>,
 ) {
-    let (mut is_major_syncing, mut transitions) = sync_transitions.subscribe();
-    let mut is_listening = !network.listen_addresses().is_empty();
-    let mut connected_peers = u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX);
+    let (initial_major, mut transitions) = sync_transitions.subscribe();
+    let (initial_listening, initial_peers) = network_sync(&**network);
+    let mut current = SyncUpdate {
+        is_major_syncing: initial_major,
+        is_listening: initial_listening,
+        connected_peers: initial_peers,
+    };
     let mut events = sync_service.event_stream("shared-page-sync").fuse();
     let sync_service = Arc::clone(sync_service);
     let network = Arc::clone(network);
@@ -1817,48 +1780,36 @@ fn spawn_shared_page_sync(
         "shared-page-sync",
         None,
         supervised(Arc::downgrade(store), "shared-page-sync", async move {
-            writer.publish_sync(SyncUpdate { is_major_syncing, is_listening, connected_peers });
+            writer.publish_sync(current);
             // Bound: publishes one sync update whenever major-sync, peer count, or listen status
             // changes until sync streams close.
             loop {
                 tokio::select! {
                     transition = transitions.recv() => {
-                        match transition {
-                            Ok(next) => is_major_syncing = next,
+                        let is_major_syncing = match transition {
+                            Ok(next) => next,
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                is_major_syncing = sync_service.is_major_syncing();
+                                sync_service.is_major_syncing()
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                        is_listening = !network.listen_addresses().is_empty();
-                        connected_peers =
-                            u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX);
-                        writer.publish_sync(SyncUpdate {
-                            is_major_syncing,
-                            is_listening,
-                            connected_peers,
-                        });
+                        };
+                        let (is_listening, connected_peers) = network_sync(&*network);
+                        current = SyncUpdate { is_major_syncing, is_listening, connected_peers };
+                        writer.publish_sync(current);
                     }
                     event = events.next() => {
                         if event.is_none() {
                             break;
                         }
-                        let next_major = sync_service.is_major_syncing();
-                        let next_listening = !network.listen_addresses().is_empty();
-                        let next_peers =
-                            u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX);
-                        if next_major != is_major_syncing
-                            || next_listening != is_listening
-                            || next_peers != connected_peers
-                        {
-                            is_major_syncing = next_major;
-                            is_listening = next_listening;
-                            connected_peers = next_peers;
-                            writer.publish_sync(SyncUpdate {
-                                is_major_syncing,
-                                is_listening,
-                                connected_peers,
-                            });
+                        let (is_listening, connected_peers) = network_sync(&*network);
+                        let next = SyncUpdate {
+                            is_major_syncing: sync_service.is_major_syncing(),
+                            is_listening,
+                            connected_peers,
+                        };
+                        if next != current {
+                            current = next;
+                            writer.publish_sync(current);
                         }
                     }
                 }

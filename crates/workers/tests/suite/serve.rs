@@ -1,23 +1,15 @@
 //! Serving-child isolation, 64-thread 300 MiB burst, youngest-SQL preemption, and respawn tests.
-
-#[cfg(target_os = "linux")]
 use core::hint;
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-#[cfg(target_os = "linux")]
 use std::os::fd::AsFd as _;
-use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier};
 
-use rustix::process;
-#[cfg(target_os = "linux")]
-use rustix::process::{Resource, Signal};
+use rustix::process::{self, Resource, Signal};
 use shukuzo_workers::pool::{Limits, ServingPool};
 use shukuzo_workers::serve::{self, Config, Generation, Inherited, Ready};
-#[cfg(target_os = "linux")]
 use shukuzo_workers::shared_page::{
     self, ChainUpdate, SharedPageReader, SharedPageWriter, Snapshot,
 };
@@ -26,22 +18,16 @@ use tokio::runtime::Builder;
 use tokio::sync::watch;
 
 /// Number of concurrent threads hammered in the multi-threaded burst test.
-#[cfg(target_os = "linux")]
 const BURST_THREADS: usize = 64;
 
 /// Allocation size per thread so 64 concurrent threads hold 320 MiB (> 300 MiB) simultaneously.
-#[cfg(target_os = "linux")]
 const PER_THREAD_BYTES: usize = 5 << 20;
 
 /// Number of concurrent allocate/deallocate burst rounds per 64-thread wave.
-#[cfg(target_os = "linux")]
 const BURST_ROUNDS: usize = 4;
 
 /// Stack size per burst thread so 64 threads fit comfortably inside the initial floor.
-#[cfg(target_os = "linux")]
 const THREAD_STACK_BYTES: usize = 512 << 10;
-
-#[cfg(target_os = "linux")]
 fn assert_serving_isolation() {
     // SAFETY: PR_GET_DUMPABLE takes no pointers and reads the calling process flag.
     let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
@@ -59,8 +45,6 @@ fn assert_serving_isolation() {
     assert!(stack.current.unwrap() >= (2 << 20));
     assert_eq!(stack.maximum, stack.current);
 }
-
-#[cfg(target_os = "linux")]
 fn run_burst_64_threads() -> (u64, u64, u64) {
     let floor = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
     let reserve_before = shukuzo_allocator::reserve_bytes();
@@ -162,8 +146,6 @@ fn run_burst_64_threads() -> (u64, u64, u64) {
         u64::try_from(final_soft).unwrap(),
     )
 }
-
-#[cfg(target_os = "linux")]
 fn run_spawn_blocking_burst(blocking: usize) -> (u64, u64) {
     let floor = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
     let base_before = shukuzo_allocator::base_mapped_bytes().unwrap();
@@ -236,8 +218,6 @@ fn run_spawn_blocking_burst(blocking: usize) -> (u64, u64) {
     );
     (u64::try_from(reserve_after).unwrap(), u64::try_from(reserve_bound).unwrap())
 }
-
-#[cfg(target_os = "linux")]
 fn exhaust_until_exit_75() -> ! {
     let mut blocks: Vec<Vec<u8>> = Vec::new();
     // Bound: allocates 16 MiB chunks until pool refusal triggers `_exit(EXIT_ALLOCATION)`.
@@ -264,10 +244,7 @@ pub(crate) fn child_entry() -> io::Result<()> {
                 return Ok(());
             }
         }
-        #[cfg(target_os = "linux")]
         assert_serving_isolation();
-
-        #[cfg(target_os = "linux")]
         let reader = inherited
             .shared_page
             .take()
@@ -275,7 +252,6 @@ pub(crate) fn child_entry() -> io::Result<()> {
 
         let listener = inherited.rpc.remove(0);
         listener.set_nonblocking(false)?;
-        #[cfg(target_os = "linux")]
         if inherited.payload == b"pre-ready-grant" {
             let (after, bound) = run_spawn_blocking_burst(32);
             assert!(after <= bound);
@@ -291,10 +267,7 @@ pub(crate) fn child_entry() -> io::Result<()> {
             match command[0] {
                 b'I' => {
                     let pid = process::getpid().as_raw_pid().to_le_bytes();
-                    #[cfg(target_os = "linux")]
                     let best = reader.as_ref().map_or(0_u32, |page| page.snapshot().best_number);
-                    #[cfg(not(target_os = "linux"))]
-                    let best = 0_u32;
                     let fast = u32::try_from(inherited.fast.len()).unwrap().to_le_bytes();
                     let control = u32::try_from(inherited.control.len()).unwrap().to_le_bytes();
                     let flight =
@@ -325,7 +298,6 @@ pub(crate) fn child_entry() -> io::Result<()> {
                         assert_eq!(ack, *b"q");
                     }
                 }
-                #[cfg(target_os = "linux")]
                 b'B' => {
                     let (peak_data, peak_soft, final_soft) = run_burst_64_threads();
                     let mut reply = [0_u8; 26];
@@ -335,7 +307,6 @@ pub(crate) fn child_entry() -> io::Result<()> {
                     reply[18..26].copy_from_slice(&final_soft.to_le_bytes());
                     stream.write_all(&reply)?;
                 }
-                #[cfg(target_os = "linux")]
                 b'T' => {
                     let (after, bound) = run_spawn_blocking_burst(32);
                     let mut reply = [0_u8; 18];
@@ -344,7 +315,6 @@ pub(crate) fn child_entry() -> io::Result<()> {
                     reply[10..18].copy_from_slice(&bound.to_le_bytes());
                     stream.write_all(&reply)?;
                 }
-                #[cfg(target_os = "linux")]
                 b'X' => {
                     drop(stream);
                     exhaust_until_exit_75();
@@ -377,8 +347,6 @@ fn query_info(address: SocketAddr) -> ChildReport {
         flight: u32::from_le_bytes(reply[16..20].try_into().unwrap()),
     }
 }
-
-#[cfg(target_os = "linux")]
 fn trigger_burst(address: SocketAddr) -> (u64, u64, u64) {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.write_all(b"B").unwrap();
@@ -391,8 +359,6 @@ fn trigger_burst(address: SocketAddr) -> (u64, u64, u64) {
         u64::from_le_bytes(reply[18..26].try_into().unwrap()),
     )
 }
-
-#[cfg(target_os = "linux")]
 fn burst_64_threads_and_preempt_youngest_sql() {
     let (pool, sql_supervisor) = shukuzo_workers::pool::channel(&crate::BUDGET, 1_u8).unwrap();
     let serving_pool = pool.serving();
@@ -507,10 +473,6 @@ fn burst_64_threads_and_preempt_youngest_sql() {
                 young_ending.preempted,
                 "youngest SQL statement must be preempted: {young_ending:?}"
             );
-            assert!(
-                young_ending.is_resource_exhausted(),
-                "preempted SQL statement must report ResourceExhausted: {young_ending:?}"
-            );
             let refusal = young_ending
                 .refusal
                 .expect("preempted SQL statement must carry 4-figure Refusal ledger");
@@ -552,7 +514,7 @@ fn burst_64_threads_and_preempt_youngest_sql() {
         };
 
         let (sql_res, serve_res, ()) = tokio::join!(
-            sql_supervisor.run(crate::declaration, &mut sql_output),
+            crate::run_supervisor(sql_supervisor, crate::declaration, &mut sql_output),
             serve::supervise(
                 serving_pool,
                 Some(Arc::clone(&shared_page)),
@@ -564,7 +526,7 @@ fn burst_64_threads_and_preempt_youngest_sql() {
             ),
             driver,
         );
-        sql_res.unwrap();
+        let _ = sql_res.unwrap();
         serve_res.unwrap();
     });
     for handle in boundary_tasks {
@@ -584,12 +546,9 @@ fn respawn_on_exit_75_same_listeners() {
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
 
-    #[cfg(target_os = "linux")]
-    let shared_page = Some(Arc::new(
+    let shared_page = Arc::new(
         SharedPageWriter::try_new(&Snapshot::initial(&[0x33; 32], shared_page::IS_BABE)).unwrap(),
-    ));
-    #[cfg(not(target_os = "linux"))]
-    let shared_page: Option<Arc<shukuzo_workers::shared_page::SharedPageWriter>> = None;
+    );
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let (gen_tx, mut gen_rx) = watch::channel::<Option<Generation>>(None);
@@ -610,34 +569,26 @@ fn respawn_on_exit_75_same_listeners() {
         let driver = async {
             let gen1 = gen_rx.wait_for(Option::is_some).await.unwrap().unwrap();
             assert_eq!(gen1.number, 1);
-            #[cfg(target_os = "linux")]
-            if let Some(page) = &shared_page {
-                page.publish_chain(&ChainUpdate {
-                    seq: 1,
-                    best_hash: [0x44; 32],
-                    best_number: 42,
-                    finalized_hash: [0x44; 32],
-                    finalized_number: 40,
-                    number_leaves: 1,
-                    block_gap: None,
-                    has_finalized_state: true,
-                    is_babe: true,
-                });
-            }
+            shared_page.publish_chain(&ChainUpdate {
+                seq: 1,
+                best_hash: [0x44; 32],
+                best_number: 42,
+                finalized_hash: [0x44; 32],
+                finalized_number: 40,
+                number_leaves: 1,
+                block_gap: None,
+                has_finalized_state: true,
+                is_babe: true,
+            });
             let info1 = tokio::task::spawn_blocking(move || query_info(address)).await.unwrap();
             assert_eq!(u32::try_from(info1.pid).unwrap(), gen1.pid);
             assert_eq!((info1.fast, info1.control, info1.flight), (0, 0, 0));
-            #[cfg(target_os = "linux")]
             assert_eq!(info1.best, 42);
-            #[cfg(not(target_os = "linux"))]
-            let _ = info1.best;
 
-            // Trigger EXIT_ALLOCATION (75) on Linux (or clean exit 'Q' on non-Linux) and verify
-            // seamless respawn on the exact same inherited TCP listener.
+            // Trigger EXIT_ALLOCATION (75) and verify seamless respawn on the same TCP listener.
             tokio::task::spawn_blocking(move || {
                 let mut stream = TcpStream::connect(address).unwrap();
-                let trigger = if cfg!(target_os = "linux") { b"X" } else { b"Q" };
-                stream.write_all(trigger).unwrap();
+                stream.write_all(b"X").unwrap();
             })
             .await
             .unwrap();
@@ -652,27 +603,21 @@ fn respawn_on_exit_75_same_listeners() {
             .unwrap();
             assert_ne!(gen2.pid, gen1.pid, "respawned serving child must have a new PID");
 
-            #[cfg(target_os = "linux")]
-            if let Some(page) = &shared_page {
-                page.publish_chain(&ChainUpdate {
-                    seq: 2,
-                    best_hash: [0x55; 32],
-                    best_number: 99,
-                    finalized_hash: [0x55; 32],
-                    finalized_number: 98,
-                    number_leaves: 1,
-                    block_gap: None,
-                    has_finalized_state: true,
-                    is_babe: true,
-                });
-            }
+            shared_page.publish_chain(&ChainUpdate {
+                seq: 2,
+                best_hash: [0x55; 32],
+                best_number: 99,
+                finalized_hash: [0x55; 32],
+                finalized_number: 98,
+                number_leaves: 1,
+                block_gap: None,
+                has_finalized_state: true,
+                is_babe: true,
+            });
             let info2 = tokio::task::spawn_blocking(move || query_info(address)).await.unwrap();
             assert_eq!(u32::try_from(info2.pid).unwrap(), gen2.pid);
             assert_eq!((info2.fast, info2.control, info2.flight), (0, 0, 0));
-            #[cfg(target_os = "linux")]
             assert_eq!(info2.best, 99);
-            #[cfg(not(target_os = "linux"))]
-            let _ = info2.best;
 
             let _ = stop_tx.send_replace(true);
         };
@@ -680,7 +625,7 @@ fn respawn_on_exit_75_same_listeners() {
         let (serve_res, ()) = tokio::join!(
             serve::supervise(
                 serving_pool,
-                shared_page.clone(),
+                Some(Arc::clone(&shared_page)),
                 config,
                 stop_rx,
                 Some(gen_tx),
@@ -694,7 +639,6 @@ fn respawn_on_exit_75_same_listeners() {
 
     let report = String::from_utf8(output).unwrap();
     assert!(report.contains("respawning"), "expected respawn log line: {report}");
-    #[cfg(target_os = "linux")]
     assert!(
         report.contains(&format!("{}", shukuzo_allocator::EXIT_ALLOCATION)),
         "expected EXIT_ALLOCATION (75) in respawn log: {report}"
@@ -815,8 +759,6 @@ fn ready_then_immediate_exit_respawns_second_generation() {
         });
     }
 }
-
-#[cfg(target_os = "linux")]
 fn spawn_blocking_burst_under_tight_rlimit_no_eagain_or_base_inflation() {
     let limits = Limits { query_memory: 256 << 20, ..crate::BUDGET };
     let serving_pool = ServingPool::try_standalone(&limits).unwrap();
@@ -883,8 +825,6 @@ fn spawn_blocking_burst_under_tight_rlimit_no_eagain_or_base_inflation() {
         serve_res.unwrap();
     });
 }
-
-#[cfg(target_os = "linux")]
 fn surviving_older_sql_grow_held_during_preemption_then_granted() {
     let (pool, sql_supervisor) = shukuzo_workers::pool::channel(&crate::BUDGET, 1_u8).unwrap();
     let serving_pool = pool.serving();
@@ -943,7 +883,7 @@ fn surviving_older_sql_grow_held_during_preemption_then_granted() {
                 .unwrap()
                 .unwrap();
             assert!(young_ending.preempted);
-            assert!(young_ending.is_resource_exhausted());
+            assert!(young_ending.refusal.is_some(), "{young_ending:?}");
             drop(sql_young.request);
 
             // Held grow ask on surviving older SQL worker must now be flushed and granted.
@@ -979,9 +919,11 @@ fn surviving_older_sql_grow_held_during_preemption_then_granted() {
             drop(pool);
         };
 
-        let (sql_res, ()) =
-            tokio::join!(sql_supervisor.run(crate::declaration, &mut sql_output), driver);
-        sql_res.unwrap();
+        let (sql_res, ()) = tokio::join!(
+            crate::run_supervisor(sql_supervisor, crate::declaration, &mut sql_output),
+            driver
+        );
+        let _ = sql_res.unwrap();
     });
 }
 
@@ -989,10 +931,7 @@ pub(crate) fn run() {
     startup_failure_ends_supervise_without_respawning();
     ready_then_immediate_exit_respawns_second_generation();
     respawn_on_exit_75_same_listeners();
-    #[cfg(target_os = "linux")]
     spawn_blocking_burst_under_tight_rlimit_no_eagain_or_base_inflation();
-    #[cfg(target_os = "linux")]
     surviving_older_sql_grow_held_during_preemption_then_granted();
-    #[cfg(target_os = "linux")]
     burst_64_threads_and_preempt_youngest_sql();
 }

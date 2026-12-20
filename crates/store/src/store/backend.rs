@@ -4538,9 +4538,7 @@ pub(crate) mod tests {
                 })
                 .collect::<Vec<_>>();
             let actual = state
-                .storage_changes(None, &key, 30..=34, || false)
-                .unwrap()
-                .continue_value()
+                .storage_changes(None, &key, 30..=34)
                 .unwrap()
                 .unwrap()
                 .map(Result::unwrap)
@@ -4550,9 +4548,7 @@ pub(crate) mod tests {
                 "range candidates agree with every SDK state before drain, after closing and after reopen"
             );
             let missing = state
-                .storage_changes(None, &[key.as_slice(), &[255]].concat(), 30..=34, || false)
-                .unwrap()
-                .continue_value()
+                .storage_changes(None, &[key.as_slice(), &[255]].concat(), 30..=34)
                 .unwrap()
                 .unwrap()
                 .map(Result::unwrap)
@@ -4861,9 +4857,7 @@ pub(crate) mod tests {
                 Backend::state_at(&*store, header.hash(), TrieCacheContext::Untrusted).unwrap();
             assert_eq!(state.storage(b"a").unwrap(), Some(value.to_vec()));
             let versions = state
-                .storage_changes(None, b"a", header.number..=header.number, || false)
-                .unwrap()
-                .continue_value()
+                .storage_changes(None, b"a", header.number..=header.number)
                 .unwrap()
                 .unwrap()
                 .map(Result::unwrap)

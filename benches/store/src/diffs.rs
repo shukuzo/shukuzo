@@ -4,8 +4,6 @@
 //! diff over 16 and 64 blocks ending in the newest closed range and at the head.
 //! Each read runs with a 64 MiB and a 256 MiB store cache, named on its line.
 
-use core::ops::ControlFlow;
-
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_store::{BlockTrie, Store};
 use sp_core::H256;
@@ -18,16 +16,12 @@ use crate::{places, slice};
 fn diff(store: &Store, from: H256, ancestor: u32, to: H256) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let state = store.state_at(to, TrieCacheContext::Untrusted).unwrap();
     let previous = store.state_at(from, TrieCacheContext::Untrusted).unwrap();
-    let ControlFlow::Continue(Some(keys)) =
-        state.transition_keys(&previous, ancestor, &|| false).unwrap()
-    else {
+    let Some(keys) = state.transition_keys(&previous, ancestor).unwrap() else {
         panic!("the store keeps the transition")
     };
     let mut diff = Vec::new();
     let mut after = None;
-    while let ControlFlow::Continue(Some(key)) =
-        keys.next(None, &[], after.as_deref(), &|| false).unwrap()
-    {
+    while let Some(key) = keys.next(None, &[], after.as_deref()).unwrap() {
         let value = state.storage(&key).unwrap();
         if value != previous.storage(&key).unwrap() {
             diff.push((key.clone(), value));
@@ -38,15 +32,11 @@ fn diff(store: &Store, from: H256, ancestor: u32, to: H256) -> Vec<(Vec<u8>, Opt
 }
 
 fn candidates(state: &BlockTrie, previous: &BlockTrie, ancestor: u32) -> Vec<Vec<u8>> {
-    let ControlFlow::Continue(Some(keys)) =
-        state.transition_keys(previous, ancestor, &|| false).unwrap()
-    else {
+    let Some(keys) = state.transition_keys(previous, ancestor).unwrap() else {
         panic!("the store keeps the transition")
     };
     let mut found = Vec::new();
-    while let ControlFlow::Continue(Some(key)) =
-        keys.next(None, &[], found.last().map(Vec::as_slice), &|| false).unwrap()
-    {
+    while let Some(key) = keys.next(None, &[], found.last().map(Vec::as_slice)).unwrap() {
         found.push(key);
     }
     found

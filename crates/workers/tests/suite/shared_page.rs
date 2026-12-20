@@ -1,16 +1,10 @@
 //! Tests for the shared status page seqlock and wakeup descriptor.
-
-#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd as _;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::thread;
 
-#[cfg(target_os = "linux")]
 use rustix::fs::{self, Mode, OFlags};
 use rustix::io::Errno;
-#[cfg(target_os = "linux")]
 use rustix::mm::{self, MapFlags, ProtFlags};
 use shukuzo_workers::shared_page::{self, SharedPageWriter, Snapshot};
 
@@ -27,15 +21,10 @@ fn pattern_hash(seed: u32) -> [u8; shared_page::HASH_BYTES] {
 
 pub(crate) fn run() {
     initial_snapshot_flags();
-    #[cfg(target_os = "linux")]
-    {
-        round_trip_and_flags();
-        wakeup_drain_and_rearm();
-        concurrent_seqlock_consistency();
-        readonly_descriptor_rejects_write_mapping();
-    }
-    #[cfg(not(target_os = "linux"))]
-    non_linux_refuses_writer();
+    round_trip_and_flags();
+    wakeup_drain_and_rearm();
+    concurrent_seqlock_consistency();
+    readonly_descriptor_rejects_write_mapping();
 }
 
 fn initial_snapshot_flags() {
@@ -55,18 +44,6 @@ fn initial_snapshot_flags() {
     assert_eq!(initial.pool_maintained(), None);
     assert_eq!(initial.block_gap(), None);
 }
-
-#[cfg(not(target_os = "linux"))]
-fn non_linux_refuses_writer() {
-    let genesis = pattern_hash(2);
-    let initial = Snapshot::initial(&genesis, shared_page::IS_LISTENING);
-    assert_eq!(SharedPageWriter::try_new(&initial).unwrap_err(), Errno::NOSYS);
-    let reader = shared_page::SharedPageReader::from_snapshot(&initial);
-    assert_eq!(reader.snapshot(), initial);
-    assert_eq!(reader.drain_wakeup().unwrap_err(), Errno::NOSYS);
-}
-
-#[cfg(target_os = "linux")]
 fn round_trip_and_flags() {
     let genesis = pattern_hash(1);
     let initial = Snapshot::initial(&genesis, shared_page::SHOULD_HAVE_PEERS);
@@ -128,8 +105,6 @@ fn round_trip_and_flags() {
     assert!(got.is_listening());
     assert_eq!(writer.snapshot(), got);
 }
-
-#[cfg(target_os = "linux")]
 fn wakeup_drain_and_rearm() {
     let writer = SharedPageWriter::try_new(&Snapshot::initial(&pattern_hash(7), 0)).unwrap();
     let reader = writer.reader().unwrap();
@@ -156,8 +131,6 @@ fn wakeup_drain_and_rearm() {
     reader.drain_wakeup().unwrap();
     reader.drain_wakeup().unwrap();
 }
-
-#[cfg(target_os = "linux")]
 fn concurrent_seqlock_consistency() {
     let genesis = pattern_hash(99);
     let writer = SharedPageWriter::try_new(&Snapshot::initial(&genesis, 0)).unwrap();
@@ -205,8 +178,6 @@ fn concurrent_seqlock_consistency() {
     assert_eq!(final_snap.best_number, rounds);
     assert_eq!(final_snap.best_hash, pattern_hash(rounds));
 }
-
-#[cfg(target_os = "linux")]
 fn readonly_descriptor_rejects_write_mapping() {
     let writer = SharedPageWriter::try_new(&Snapshot::initial(&pattern_hash(9), 0)).unwrap();
     let (page_fd, wakeup_fd) = writer.open_readonly().unwrap();

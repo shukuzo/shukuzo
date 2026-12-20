@@ -6,7 +6,7 @@
 //! counts them into block order.
 
 use core::cmp::Ordering;
-use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::ops::{Bound, RangeInclusive};
 use core::{fmt, mem};
 
 use crate::file::raw::paged::{At, Decoding, Descriptor, Loaded, Pages, Version};
@@ -569,29 +569,19 @@ impl<'file> KeyRows<'file> {
     /// Each matching key once, without its value. Work follows page metadata and the runs on
     /// overlapping pages, with binary version positioning. Overlapping spans can require
     /// testing every run even when the block has few writes.
-    pub(crate) fn changed_key(
-        &mut self,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), Option<Vec<u8>>>, StoreError> {
-        if cancelled() {
-            return Ok(ControlFlow::Break(()));
-        }
+    pub(crate) fn changed_key(&mut self) -> Result<Option<Vec<u8>>, StoreError> {
         // Bound: skip one unchanged run until a changed key or the end of the scan.
-        loop {
-            match self.next_run_with::<false>(cancelled)? {
-                ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
-                ControlFlow::Continue(false) => return Ok(ControlFlow::Continue(None)),
-                ControlFlow::Continue(true) => {}
-            }
+        while self.next_run::<false>()? {
             // reason: the run walk just positioned this run within the key bounds.
             let run = self.keyed.run.as_ref().expect("the run walk positioned a run");
             if run.changed(&mut self.pages, &mut self.decoding, &self.blocks)? {
                 let key = Vec::from(run.key());
                 self.skip_run();
-                return Ok(ControlFlow::Continue(Some(key)));
+                return Ok(Some(key));
             }
             self.skip_run();
         }
+        Ok(None)
     }
 
     /// A merge reuses the decoder without evicting another stream's current page.
@@ -609,11 +599,10 @@ impl<'file> KeyRows<'file> {
         &mut self,
         from: &Bound<&[u8]>,
         reserve: &mut F,
-        cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         // Bound: skip one run before the lower bound until a qualifying key or exhaustion.
         loop {
-            if cancelled() || self.next_key()?.is_none() {
+            if self.next_key()?.is_none() {
                 return Ok(None);
             }
             // reason: next_key found a row in the current run.
@@ -759,7 +748,7 @@ impl<'file> KeyRows<'file> {
             return Ok(Some(next));
         }
         // Bound: skip one run without a selected version until a row or the end of the scan.
-        while self.next_run_with::<true>(&|| false)? == ControlFlow::Continue(true) {
+        while self.next_run::<true>()? {
             let run = self.keyed.run.as_ref().expect("the run walk positioned a run");
             if let Some(next) = self.select(run) {
                 self.keyed.next = Some(next);
@@ -770,12 +759,9 @@ impl<'file> KeyRows<'file> {
         Ok(None)
     }
 
-    fn next_run_with<const RESOLVE_ARRAYS: bool>(
-        &mut self,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), bool>, StoreError> {
+    fn next_run<const RESOLVE_ARRAYS: bool>(&mut self) -> Result<bool, StoreError> {
         if self.keyed.done || self.blocks.is_empty() {
-            return Ok(ControlFlow::Continue(false));
+            return Ok(false);
         }
         if !self.keyed.started {
             self.keyed.at = self.start()?;
@@ -783,13 +769,10 @@ impl<'file> KeyRows<'file> {
         }
         // Bound: skip a page or a run until a key qualifies or the range ends.
         loop {
-            if cancelled() {
-                return Ok(ControlFlow::Break(()));
-            }
             if self.keyed.run.is_none() {
                 let Some(at) = self.keyed.at else {
                     self.keyed.done = true;
-                    return Ok(ControlFlow::Continue(false));
+                    return Ok(false);
                 };
                 let index = self.pages.index();
                 let page = raw::host_len(u64::from(at.page))?;
@@ -817,7 +800,7 @@ impl<'file> KeyRows<'file> {
             {
                 if key > prefix.as_slice() {
                     self.keyed.done = true;
-                    return Ok(ControlFlow::Continue(false));
+                    return Ok(false);
                 }
                 self.skip_run();
                 continue;
@@ -825,13 +808,13 @@ impl<'file> KeyRows<'file> {
             if crate::file::packed::directory::beyond(key, &self.to_key.as_ref().map(Vec::as_slice))
             {
                 self.keyed.done = true;
-                return Ok(ControlFlow::Continue(false));
+                return Ok(false);
             }
             if before(key, &self.from_key.as_ref().map(Vec::as_slice)) {
                 self.skip_run();
                 continue;
             }
-            return Ok(ControlFlow::Continue(true));
+            return Ok(true);
         }
     }
 
@@ -1366,10 +1349,7 @@ mod tests {
         assert_eq!(descriptor.counts.arrays, 1);
         let mut rows =
             KeyRows::new(crate::file::raw::paged::tests::open(&file, &descriptor), 40..=40, None);
-        assert_eq!(
-            rows.changed_key(&|| false).unwrap(),
-            core::ops::ControlFlow::Continue(Some(b"key".to_vec()))
-        );
+        assert_eq!(rows.changed_key().unwrap(), Some(b"key".to_vec()));
         assert_eq!(
             rows.reads().unit_decodes,
             1,
@@ -1423,9 +1403,7 @@ mod tests {
                 None,
             );
             let mut actual = Vec::new();
-            while let core::ops::ControlFlow::Continue(Some(key)) =
-                rows.changed_key(&|| false).unwrap()
-            {
+            while let Some(key) = rows.changed_key().unwrap() {
                 actual.push(key);
             }
             assert_eq!(actual, expected, "blocks {blocks:?}");
@@ -1474,7 +1452,7 @@ mod tests {
                 Some(key) => core::ops::Bound::Excluded(Vec::as_slice(key)),
                 None => core::ops::Bound::Unbounded,
             };
-            let Some(key) = rows.key_in(&from, &mut |_| Ok(()), &|| false).unwrap() else {
+            let Some(key) = rows.key_in(&from, &mut |_| Ok(())).unwrap() else {
                 break;
             };
             actual.push(key);

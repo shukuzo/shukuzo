@@ -2,7 +2,7 @@
 //! hold them: Merkle files for main entries, `ChildRoots` snapshot and changes files for child
 //! tries. Nothing here is stored; every fact derives from the rows of its source file.
 
-use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::ops::{Bound, RangeInclusive};
 use std::collections::BTreeMap;
 
 use shukuzo_core::merkle::{self, Entry, Key, StorageBytes};
@@ -129,15 +129,14 @@ enum Read {
 /// The source `pin`'s fact for one `key` through `last`, read from that key's versions only:
 /// the value at the source's first block `first` where `coverage` is complete, normalized from
 /// its neighbours' keys in the first block when comparing values, and its changes after
-/// it. `None` when `cancelled`.
+/// it.
 fn entry_fact(
     pin: &crate::pin::Pin<'_>,
     first: u32,
     last: u32,
     coverage: Coverage,
     key: &[u8],
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Option<Fact>, StoreError> {
+) -> Result<Fact, StoreError> {
     let main = matches!(pin.kind(), Kind::Chain(Chain::Merkle));
     let domain = file::domain(pin.kind(), pin.declared_range());
     let (region, opening) = pin.region()?;
@@ -146,17 +145,15 @@ fn entry_fact(
         let pages = pin.opened(&region, opening, workspace)?;
         let mut rows = file::raw::paged::rows::KeyRows::new(pages, domain.first..=last, None);
         rows.seek_versions(Vec::from(key), crate::generation::Direction::Forward);
-        let versions = read_versions(&mut rows, cancelled)?;
-        let Some(versions) = versions else { return Ok(None) };
-        versions
+        read_versions(&mut rows)?
     } else {
         Vec::new()
     };
     if coverage == Coverage::Partial {
-        return Ok(Some(Fact { first: None, changes }));
+        return Ok(Fact { first: None, changes });
     }
     if changes.first().is_none_or(|(block, _)| *block != first) {
-        return Ok(Some(Fact { first: Some(None), changes }));
+        return Ok(Fact { first: Some(None), changes });
     }
     #[expect(
         clippy::disallowed_methods,
@@ -167,74 +164,57 @@ fn entry_fact(
         return Err(StoreError::MalformedPage);
     };
     if main && matches!(Entry::of(key), Key::Prefix(_) | Key::ChildRoots) {
-        let Some(normalized) = normalized_first(pin, workspace, first, key, &value, cancelled)?
-        else {
-            return Ok(None);
-        };
-        value = normalized;
+        value = normalized_first(pin, workspace, first, key, &value)?;
     }
-    Ok(Some(Fact { first: Some(Some(StorageBytes { hashed, bytes: value })), changes }))
+    Ok(Fact { first: Some(Some(StorageBytes { hashed, bytes: value })), changes })
 }
 
 fn read_versions(
     rows: &mut file::raw::paged::rows::KeyRows<'_>,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Option<Transitions>, StoreError> {
+) -> Result<Transitions, StoreError> {
     let mut changes = Vec::new();
-    // Bound: each pass consumes at least one row from `rows` until EOF, cancellation, or error.
-    loop {
-        if cancelled() {
-            return Ok(None);
-        }
-        let Some(required) = rows.required()? else { break };
+    // Bound: each pass consumes at least one row from `rows` until EOF or error.
+    while let Some(required) = rows.required()? {
         for row in rows.read(required)?.into_iter().flatten() {
             let value = file::storage(row.payload())?;
             changes.push((row.block, value.map(StorageBytes::into_owned)));
         }
     }
-    Ok(Some(changes))
+    Ok(changes)
 }
 
 /// `value` of the main entry `key` at its source's `first` block, normalized from the neighbours
-/// of `key` in that block. `None` when `cancelled`.
+/// of `key` in that block.
 fn normalized_first(
     pin: &crate::pin::Pin<'_>,
     workspace: usize,
     first: u32,
     key: &[u8],
     value: &[u8],
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Option<Vec<u8>>, StoreError> {
-    let Some(depth) = base_depth(pin, workspace, first, key, &mut |_| Ok(()), cancelled)? else {
-        return Ok(None);
-    };
+) -> Result<Vec<u8>, StoreError> {
+    let depth = base_depth(pin, workspace, first, key, &mut |_| Ok(()))?;
     let closest = merkle::closest_descendant(key, depth, key.len() * 2, value)?;
-    Ok(Some(closest.0.into_boxed_slice().into_vec()))
+    Ok(closest.0.into_boxed_slice().into_vec())
 }
 
 /// The depth of a native boundary node, using the keys present at its source's first block.
-pub(crate) fn base_depth<F: FnMut(usize) -> Result<(), StoreError>>(
+fn base_depth<F: FnMut(usize) -> Result<(), StoreError>>(
     pin: &crate::pin::Pin<'_>,
     workspace: usize,
     first: u32,
     key: &[u8],
     reserve: &mut F,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Option<usize>, StoreError> {
+) -> Result<usize, StoreError> {
     let mut keys = pin.scan_keys(workspace, first..=first, None)?;
-    let ControlFlow::Continue(before) = preceding(&mut keys, key, reserve, cancelled)? else {
-        return Ok(None);
-    };
-    if cancelled() {
-        return Ok(None);
-    }
+    let before = preceding(&mut keys, key, reserve)?;
     reserve(key.len())?;
     keys.seek_key(Bound::Excluded(Vec::from(key)));
-    let after = keys.key_in(&Bound::Unbounded, reserve, &|| false)?;
+    let after = keys.key_in(&Bound::Unbounded, reserve)?;
     let neighbours = [before.as_deref(), Some(key), after.as_deref()];
     reserve(4 * size_of::<usize>())?;
     let depths = merkle::descendant_depths(neighbours.into_iter().flatten());
-    Ok(depths.get(usize::from(before.is_some())).copied())
+    // reason: descendant_depths returns one depth per neighbour, including the key itself.
+    Ok(*depths.get(usize::from(before.is_some())).expect("the key has a depth"))
 }
 
 /// Finds a smaller key with the longest shared nibble prefix at the source's base block.
@@ -242,15 +222,11 @@ fn preceding<F: FnMut(usize) -> Result<(), StoreError>>(
     keys: &mut file::raw::paged::rows::KeyRows<'_>,
     key: &[u8],
     reserve: &mut F,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<ControlFlow<(), Option<Vec<u8>>>, StoreError> {
+) -> Result<Option<Vec<u8>>, StoreError> {
     let mut before = None;
     let mut possible = 0..key.len() * 2;
-    // Bound: binary search halves `possible` each pass until empty, cancellation, or error.
+    // Bound: binary search halves `possible` each pass until empty or error.
     while possible.start < possible.end {
-        if cancelled() {
-            return Ok(ControlFlow::Break(()));
-        }
         let middle = possible.start.midpoint(possible.end);
         let prefix = key.get(..middle.div_ceil(2)).expect("the prefix cannot exceed the key");
         reserve(prefix.len())?;
@@ -260,7 +236,7 @@ fn preceding<F: FnMut(usize) -> Result<(), StoreError>>(
             *last &= 0xF0;
         }
         keys.seek_key(Bound::Included(from));
-        let found = keys.key_in(&Bound::Unbounded, reserve, &|| false)?;
+        let found = keys.key_in(&Bound::Unbounded, reserve)?;
         if let Some(found) = found.filter(|found| found.as_slice() < key) {
             // The lexicographic interval from this lower prefix through the key shares the prefix.
             before = Some(found);
@@ -269,7 +245,7 @@ fn preceding<F: FnMut(usize) -> Result<(), StoreError>>(
             possible.end = middle;
         }
     }
-    Ok(ControlFlow::Continue(before))
+    Ok(before)
 }
 
 /// Constant value transitions proved by this entry's rows in its inventory sources only.
@@ -278,14 +254,13 @@ fn preceding<F: FnMut(usize) -> Result<(), StoreError>>(
 /// Streams one source's rows of the entry at a time in source order. Constant intervals are
 /// released once no later source can precede them; expired known states are discarded.
 /// Exact for every block of `blocks`; a range can start below them.
-pub(crate) fn entry_constant<'inputs>(
+pub(crate) fn entry_constant(
     chain: &sp_core::H256,
-    published: &'inputs Published,
+    published: &Published,
     entry: &Entry,
     blocks: RangeInclusive<u32>,
-    cancelled: &'inputs dyn Fn() -> bool,
-) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
-    entry_ranges(chain, &published.catalogue, entry, blocks, cancelled, Read::Constant)
+) -> impl Iterator<Item = Result<RangeInclusive<u32>, StoreError>> {
+    entry_ranges(chain, &published.catalogue, entry, blocks, Read::Constant)
 }
 
 /// Gaps between authenticated states whose selected entry has the same value at both
@@ -296,8 +271,8 @@ pub(crate) fn regained(
     catalogue: &crate::store::Catalogue,
     entry: &Entry,
     blocks: RangeInclusive<u32>,
-) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
-    entry_ranges(chain, catalogue, entry, blocks, &|| false, Read::Regained)
+) -> impl Iterator<Item = Result<RangeInclusive<u32>, StoreError>> {
+    entry_ranges(chain, catalogue, entry, blocks, Read::Regained)
 }
 
 /// One entry's ranges of `read`, exact for every block of `blocks`. The sources read start at
@@ -306,14 +281,13 @@ pub(crate) fn regained(
 /// A child's partial changes carry the value known from the latest `ChildRoots` snapshot before
 /// them; changes merge only between consecutive snapshots and a gap holds none, so the walk
 /// starts at that snapshot.
-fn entry_ranges<'inputs>(
+fn entry_ranges(
     chain: &sp_core::H256,
-    catalogue: &'inputs crate::store::Catalogue,
+    catalogue: &crate::store::Catalogue,
     entry: &Entry,
     blocks: RangeInclusive<u32>,
-    cancelled: &'inputs dyn Fn() -> bool,
     read: Read,
-) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
+) -> impl Iterator<Item = Result<RangeInclusive<u32>, StoreError>> {
     let end = *blocks.end();
     let from = blocks.start().saturating_sub(1);
     let roots = Entry::Main(Key::ChildRoots);
@@ -341,7 +315,6 @@ fn entry_ranges<'inputs>(
         chain: *chain,
         key,
         read,
-        cancelled,
         heads,
         known: BTreeMap::new(),
         ranges: BTreeMap::new(),
@@ -351,22 +324,9 @@ fn entry_ranges<'inputs>(
         if done {
             return None;
         }
-        match constants.step() {
-            Ok(Some(next)) => {
-                if next.is_break() {
-                    done = true;
-                }
-                Some(Ok(next))
-            }
-            Ok(None) => {
-                done = true;
-                None
-            }
-            Err(error) => {
-                done = true;
-                Some(Err(error))
-            }
-        }
+        let next = constants.step();
+        done = !matches!(next, Ok(Some(_)));
+        next.transpose()
     })
 }
 
@@ -403,26 +363,20 @@ struct Head {
 
 /// The streaming state of [`entry_constant`]: the source heads still to read, the values known
 /// through each block, and the constant intervals not yet released.
-struct Constants<'inputs, H: Iterator> {
+struct Constants<H: Iterator> {
     chain: sp_core::H256,
     key: Vec<u8>,
     read: Read,
-    cancelled: &'inputs dyn Fn() -> bool,
     heads: [Option<core::iter::Peekable<H>>; 2],
     known: BTreeMap<u32, (u32, Content)>,
     ranges: BTreeMap<u32, u32>,
 }
 
-impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kept))>>
-    Constants<'inputs, H>
-{
-    /// The next released interval, `Break` once cancelled, or `None` when the sources end.
-    fn step(&mut self) -> Result<Option<ControlFlow<(), RangeInclusive<u32>>>, StoreError> {
+impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kept))>> Constants<H> {
+    /// The next released interval, or `None` when the sources end.
+    fn step(&mut self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
         // Bound: each pass emits a pending range or consumes a source head until empty or error.
         loop {
-            if (self.cancelled)() {
-                return Ok(Some(ControlFlow::Break(())));
-            }
             let mut next: Option<(usize, Head)> = None;
             for (index, slot) in self.heads.iter_mut().enumerate() {
                 let Some(source) = slot.as_mut().and_then(core::iter::Peekable::peek) else {
@@ -441,7 +395,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
                     .first_entry()
                     .expect("first_key_value found this pending interval")
                     .remove_entry();
-                return Ok(Some(ControlFlow::Continue(start..=last)));
+                return Ok(Some(start..=last));
             }
             let Some((index, _)) = next else { return Ok(None) };
             // reason: next contains only a head whose peek returned a source.
@@ -452,9 +406,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
                 .expect("next selected a head with a source")
                 .next()
                 .expect("selected head has a source");
-            if !self.observe(head, kind, record)? {
-                return Ok(Some(ControlFlow::Break(())));
-            }
+            self.observe(head, kind, record)?;
         }
     }
 
@@ -463,7 +415,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
         head: Head,
         kind: &Kind,
         record: &crate::pin::Kept,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<(), StoreError> {
         let Head { first, coverage, last, from: _ } = head;
         let earlier = if self.read == Read::Regained {
             self.known
@@ -476,9 +428,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
         };
         self.known.retain(|_, (through, _)| *through >= first.saturating_sub(1));
         let pin = record.held(&self.chain, kind);
-        let Some(fact) = entry_fact(&pin, first, last, coverage, &self.key, self.cancelled)? else {
-            return Ok(false);
-        };
+        let fact = entry_fact(&pin, first, last, coverage, &self.key)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "the range has no lower bound, so its bounds cannot be inverted"
@@ -515,19 +465,16 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
     }
 
     /// Records the constant intervals and known values of one source's `changes` from its block
-    /// `first` through `last`, from the value `current` at its first block. False when cancelled.
+    /// `first` through `last`, from the value `current` at its first block.
     fn transitions(
         &mut self,
         changes: Transitions,
         first: u32,
         last: u32,
         mut current: Option<Content>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<(), StoreError> {
         let mut start = first;
         for (at, value) in changes {
-            if (self.cancelled)() {
-                return Ok(false);
-            }
             if at < start {
                 return Err(StoreError::InvalidOrder);
             }
@@ -553,7 +500,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
             known_interval(&mut self.known, start, last, value)?;
             self.emit_unchanged(start, last);
         }
-        Ok(true)
+        Ok(())
     }
 
     fn emit_unchanged(&mut self, first: u32, last: u32) {
@@ -601,8 +548,7 @@ pub(crate) mod tests {
         let kind = Kind::Chain(Chain::Merkle);
         let pin = record.held(chain, &kind);
         let first = file::domain(&kind, &record.record().range).first;
-        let fact =
-            entry_fact(&pin, first, block, Coverage::Complete, key, &|| false).unwrap().unwrap();
+        let fact = entry_fact(&pin, first, block, Coverage::Complete, key).unwrap();
         match fact.changes.last() {
             Some((_, value)) => value.is_some(),
             None => matches!(fact.first, Some(Some(_))),
@@ -666,17 +612,10 @@ pub(crate) mod tests {
         let pin = held.held(&store.chain().genesis_hash(), &kind);
         let mut keys = file::raw::paged::rows::KeyRows::new(pin.sized().unwrap(), 1..=1, None);
         assert_eq!(
-            preceding(&mut keys, &[0x40, 0x19], &mut |_| Ok(()), &|| false)
-                .unwrap()
-                .continue_value()
-                .unwrap()
-                .as_deref(),
+            preceding(&mut keys, &[0x40, 0x19], &mut |_| Ok(())).unwrap().as_deref(),
             Some([0x40, 0x17].as_slice()),
         );
-        assert_eq!(
-            preceding(&mut keys, &[0x12], &mut |_| Ok(()), &|| false).unwrap(),
-            ControlFlow::Continue(None),
-        );
+        assert_eq!(preceding(&mut keys, &[0x12], &mut |_| Ok(())).unwrap(), None);
     }
 
     #[test]
@@ -707,8 +646,8 @@ pub(crate) mod tests {
             assert!(!unwritten(&chain, &published.catalogue, &wanted, 1..=3).unwrap());
             assert!(!unwritten(&chain, &published.catalogue, &wanted, 3..=4).unwrap());
             let before = budget.remaining();
-            let constant = entry_constant(&chain, &published, &wanted, 0..=3, &|| false)
-                .map(|range| range.unwrap().continue_value().unwrap())
+            let constant = entry_constant(&chain, &published, &wanted, 0..=3)
+                .map(Result::unwrap)
                 .collect::<Vec<_>>();
             assert_eq!(
                 constant.iter().any(|range| range.contains(&2)),
@@ -747,10 +686,9 @@ pub(crate) mod tests {
                 );
                 published.insert(store.core(), &(kind.clone(), from), &record).unwrap();
             }
-            let constant =
-                entry_constant(&store.chain().genesis_hash(), &published, &child, 0..=3, &|| false)
-                    .map(|range| range.unwrap().continue_value().unwrap())
-                    .collect::<Vec<_>>();
+            let constant = entry_constant(&store.chain().genesis_hash(), &published, &child, 0..=3)
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
             assert_eq!(
                 constant.iter().any(|range| range.contains(&2)),
                 seeded,
@@ -778,52 +716,25 @@ pub(crate) mod tests {
             published.insert(store.core(), &(kind.clone(), first), &record).unwrap();
         }
         let chain = store.chain().genesis_hash();
-        let historical = entry_constant(&chain, &published, &wanted, 0..=12, &|| false)
-            .map(|next| next.unwrap().continue_value().unwrap())
+        let historical = entry_constant(&chain, &published, &wanted, 0..=12)
+            .map(Result::unwrap)
             .collect::<Vec<_>>();
         assert_eq!(historical, vec![9..=12]);
-        let last = entry_constant(&chain, &published, &wanted, 2033..=2040, &|| false)
-            .map(|next| next.unwrap().continue_value().unwrap())
+        let last = entry_constant(&chain, &published, &wanted, 2033..=2040)
+            .map(Result::unwrap)
             .collect::<Vec<_>>();
         assert!(last.iter().any(|range| range.contains(&2040)));
-        let polls = core::cell::Cell::new(0);
-        let stopped_before_source = || {
-            polls.set(polls.get() + 1);
-            true
-        };
-        let mut historical =
-            entry_constant(&chain, &published, &wanted, 0..=12, &stopped_before_source);
-        assert!(historical.next().unwrap().unwrap().is_break());
-        assert!(historical.next().is_none());
-        assert_eq!(polls.get(), 1);
-        drop(historical);
         let kind = Kind::Chain(Chain::Merkle);
-        let mut tail = source_heads(&published.catalogue, &kind, 2032, 2040);
-        let mut cancelled = Constants {
-            chain,
-            key: b"six".to_vec(),
-            read: Read::Constant,
-            cancelled: &|| true,
-            heads: [Some(tail.by_ref().peekable()), None],
-            known: BTreeMap::new(),
-            ranges: BTreeMap::new(),
-        };
-        assert_eq!(cancelled.step().unwrap(), Some(ControlFlow::Break(())));
-        drop(cancelled);
-        // Cancellation leaves both overlapping heads untouched, with no earlier files in the walk.
+        let tail = source_heads(&published.catalogue, &kind, 2032, 2040);
         assert_eq!(tail.map(|(head, _)| head.from).collect::<Vec<_>>(), [2016, 2032]);
         let walk = |files| {
             let ((emitted, live), peak) = crate::tests::allocated(|| {
                 let mut live = 0;
                 let mut emitted = 0;
-                for range in entry_constant(
-                    &chain,
-                    &published,
-                    &wanted,
-                    0..=files * BLOCKS_PER_FILE - 1,
-                    &|| false,
-                ) {
-                    let range = range.unwrap().continue_value().unwrap();
+                for range in
+                    entry_constant(&chain, &published, &wanted, 0..=files * BLOCKS_PER_FILE - 1)
+                {
+                    let range = range.unwrap();
                     assert!(range.start() <= range.end());
                     live = live.max(crate::tests::live());
                     emitted += 1;
@@ -838,26 +749,6 @@ pub(crate) mod tests {
         let short = walk(4);
         let long = walk(64);
         assert!(long.0 <= short.0 && long.1 <= short.1, "{short:?} {long:?}");
-        let polls = core::cell::Cell::new(0);
-        let stopped = || {
-            polls.set(polls.get() + 1);
-            polls.get() == 7
-        };
-        let mut constants = entry_constant(
-            &chain,
-            &published,
-            &wanted,
-            0..=64
-                * crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()])
-                    .requested_blocks_per_file()
-                    .unwrap()
-                    .get()
-                - 1,
-            &stopped,
-        );
-        assert!(constants.any(|next| next.unwrap().is_break()));
-        assert_eq!(polls.get(), 7);
-        drop(constants);
     }
 
     /// For every start S, a walk over S..=E answers each block of S..=E as the walk from genesis
@@ -914,8 +805,8 @@ pub(crate) mod tests {
         let chain = store.chain().genesis_hash();
         let end = 50;
         let walk = |entry: &Entry, blocks: RangeInclusive<u32>, read: Read| {
-            entry_ranges(&chain, &published.catalogue, entry, blocks, &|| false, read)
-                .map(|range| range.unwrap().continue_value().unwrap())
+            entry_ranges(&chain, &published.catalogue, entry, blocks, read)
+                .map(Result::unwrap)
                 .collect::<Vec<_>>()
         };
         let reads = [("Constant", Read::Constant), ("Regained", Read::Regained)];
@@ -951,48 +842,5 @@ pub(crate) mod tests {
                 }
             }
         }
-    }
-
-    /// Deriving a source and reading one key's facts poll cancellation between pages and stop
-    /// at the first cancelled poll, before the rest of the file is read.
-    #[test]
-    fn source_reads_stop_at_cancellation() {
-        let directory = tempfile::tempdir().unwrap();
-        // reason: the source's blocks 2 through 64 lie inside one file range.
-        let store = crate::store::tests::open_with_blocks_per_file(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-            128,
-        );
-        let kind = Kind::Chain(Chain::Merkle);
-        let values: Vec<_> = (1..=64_u32).map(|block| [block as u8]).collect();
-        let rows: Vec<Written<'_>> = values
-            .iter()
-            .zip(1..)
-            .map(|(value, block)| (b"k".as_slice(), block, Some(&value[..])))
-            .collect();
-        let record = written(&store, &kind, file::Range::Changes(2..=64), &rows);
-        let mut published = store.core().facts();
-        published.insert(store.core(), &(kind.clone(), 2), &record).unwrap();
-        let pin = published
-            .catalogue
-            .get(&(kind.clone(), 2))
-            .unwrap()
-            .held(&store.chain().genesis_hash(), &kind);
-        let polls = core::cell::Cell::new(0);
-        let counted = |stop: usize| {
-            let polls = &polls;
-            move || {
-                polls.set(polls.get() + 1);
-                polls.get() >= stop
-            }
-        };
-        let never = counted(usize::MAX);
-        let stopped = counted(2);
-        assert!(entry_fact(&pin, 1, 64, Coverage::Complete, b"k", &never).unwrap().is_some());
-        let versions = polls.replace(0);
-        assert!(versions > 3, "the key spans {versions} pages");
-        assert!(entry_fact(&pin, 1, 64, Coverage::Complete, b"k", &stopped).unwrap().is_none());
-        assert_eq!(polls.get(), 2, "the read stops at its stopping poll");
     }
 }

@@ -1,4 +1,4 @@
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -85,15 +85,9 @@ fn paused_file_difference_retains_admitted_decoding_workspaces() {
                 31 + sources * 32,
                 &Scan { child: None, prefix: &[], after: None },
                 &[&[], &[]],
-                &|| false,
             )
-            .unwrap()
-            .continue_value()
             .unwrap();
-            assert_eq!(
-                cursor.next(&|| false).unwrap(),
-                ControlFlow::Continue(Some(keys[0].clone()))
-            );
+            assert_eq!(cursor.next().unwrap(), Some(keys[0].clone()));
             store.core().shared.cache.clear();
             let mut retained =
                 cursor.decoder.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>();
@@ -112,11 +106,8 @@ fn paused_file_difference_retains_admitted_decoding_workspaces() {
                 retained <= admitted,
                 "{cache_mib} MiB, {sources} ranges: {retained} decoded bytes exceed their admitted {admitted} bytes"
             );
-            assert_eq!(
-                cursor.next(&|| false).unwrap(),
-                ControlFlow::Continue(Some(keys[1].clone()))
-            );
-            assert_eq!(cursor.next(&|| false).unwrap(), ControlFlow::Continue(None));
+            assert_eq!(cursor.next().unwrap(), Some(keys[1].clone()));
+            assert_eq!(cursor.next().unwrap(), None);
         }
     }
 }
@@ -170,27 +161,18 @@ fn exhausted_file_difference_releases_its_decoder() {
         95,
         &Scan { child: None, prefix: &[], after: None },
         &[&[], &[]],
-        &|| false,
     )
-    .unwrap()
-    .continue_value()
     .unwrap();
     for number in 0..64 {
-        assert_eq!(
-            cursor.next(&|| false).unwrap(),
-            ControlFlow::Continue(Some(numbered(0x48, number)))
-        );
+        assert_eq!(cursor.next().unwrap(), Some(numbered(0x48, number)));
     }
     assert!(cursor.files.iter().all(Option::is_none));
     assert!(!cursor.rows.is_empty());
     assert!(cursor.decoder.is_none(), "generation rows cannot reuse the last file's decoder");
     for expected in [b"z1", b"z2"] {
-        assert_eq!(
-            cursor.next(&|| false).unwrap(),
-            ControlFlow::Continue(Some(Vec::from(expected)))
-        );
+        assert_eq!(cursor.next().unwrap(), Some(Vec::from(expected)));
     }
-    assert_eq!(cursor.next(&|| false).unwrap(), ControlFlow::Continue(None));
+    assert_eq!(cursor.next().unwrap(), None);
     assert!(cursor.decoder.is_none());
 }
 
@@ -258,10 +240,7 @@ fn generation_only_difference_releases_each_payload_without_writer_capacity_or_a
             95,
             &Scan { child: None, prefix: &[], after: None },
             &[&[], &[]],
-            &|| false,
         )
-        .unwrap()
-        .continue_value()
         .unwrap();
         drop(published);
         assert!(cursor.files.is_empty());
@@ -271,7 +250,7 @@ fn generation_only_difference_releases_each_payload_without_writer_capacity_or_a
             assert_eq!((early_rows.strong_count(), late_rows.strong_count()), (0, 0));
             assert!(payloads.iter().all(|payload| payload.upgrade().is_some()));
         }
-        assert_eq!(cursor.next(&|| false).unwrap(), ControlFlow::Continue(Some(Vec::from(b"a"))));
+        assert_eq!(cursor.next().unwrap(), Some(Vec::from(b"a")));
         let (early_rows, late_rows) = match drained {
             Some(drained) => drained,
             None => (early.clear(), late.clear()),
@@ -287,11 +266,11 @@ fn generation_only_difference_releases_each_payload_without_writer_capacity_or_a
             "only the payload with unfinished rows remains owned"
         );
         assert!(cursor.decoder.is_none(), "no decoder while paused");
-        assert_eq!(cursor.next(&|| false).unwrap(), ControlFlow::Continue(Some(Vec::from(b"z1"))));
+        assert_eq!(cursor.next().unwrap(), Some(Vec::from(b"z1")));
         assert!(payloads[1].upgrade().is_some());
-        assert_eq!(cursor.next(&|| false).unwrap(), ControlFlow::Continue(Some(Vec::from(b"z2"))));
+        assert_eq!(cursor.next().unwrap(), Some(Vec::from(b"z2")));
         assert!(payloads.iter().all(|payload| payload.upgrade().is_none()));
-        assert_eq!(cursor.next(&|| false).unwrap(), ControlFlow::Continue(None));
+        assert_eq!(cursor.next().unwrap(), None);
         assert!(cursor.decoder.is_none(), "no decoder after exhaustion");
     }
 }
@@ -548,21 +527,18 @@ fn changed(changes: &Changes, block: u32) -> u128 {
 
 fn scanned(store: &Store, published: &crate::store::Published, block: u32) -> Vec<Vec<u8>> {
     let published = store.core().opened(published.clone()).unwrap();
-    let ControlFlow::Continue(mut cursor) = DiffCursor::try_new(
+    let mut cursor = DiffCursor::try_new(
         &published,
         store.chain(),
         u64::from(block),
         block,
         &Scan { child: None, prefix: &[], after: None },
         &[&[], &[]],
-        &|| false,
     )
-    .unwrap() else {
-        panic!("recorded changes have no generation to release")
-    };
+    .unwrap();
     let mut actual = Vec::new();
     // Bound: take one distinct changed key until the block's cursor is exhausted.
-    while let ControlFlow::Continue(Some(key)) = cursor.next(&|| false).unwrap() {
+    while let Some(key) = cursor.next().unwrap() {
         actual.push(key);
     }
     actual

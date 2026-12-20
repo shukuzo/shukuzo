@@ -1,4 +1,4 @@
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read as _, Seek as _};
@@ -1059,8 +1059,7 @@ pub(crate) fn assert_intervals(store: &Store) {
 /// Whether `store`'s current publication records the transition into block `number`.
 pub(crate) fn transition_into(store: &Store, number: u32) -> bool {
     let published = store.core().published.load_full();
-    crate::availability::transitions(&published, &(number..=number), &|| false)
-        == ControlFlow::Continue(true)
+    crate::availability::transitions(&published, &(number..=number))
 }
 
 /// The value of `result`, which is either a value or the availability error of whichever step

@@ -1,6 +1,5 @@
 use core::assert_matches;
 use core::num::NonZeroU32;
-use core::ops::ControlFlow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::Arc;
@@ -440,7 +439,7 @@ fn proofs_offline_verified() {
     }
 }
 
-type Changes = ControlFlow<u32, Option<Vec<(u32, Option<Vec<u8>>)>>>;
+type Changes = Option<Vec<(u32, Option<Vec<u8>>)>>;
 type Answers = (shukuzo_store::availability::Rows, bool, [Changes; 2], Vec<Vec<u8>>, Vec<Vec<u8>>);
 
 /// Every history answer of `store`: availability, archive completeness, the main and child
@@ -450,24 +449,18 @@ fn answers(store: &Arc<Store>) -> Answers {
     let child = child();
     let prefix = prefix();
     let changes = |identity: Option<&ChildInfo>, key: &[u8]| -> Changes {
-        match state.storage_changes(identity, key, 4088..=4095, || false).unwrap() {
-            ControlFlow::Break(block) => ControlFlow::Break(block),
-            ControlFlow::Continue(values) => {
-                ControlFlow::Continue(values.map(|values| values.map(Result::unwrap).collect()))
-            }
-        }
+        state
+            .storage_changes(identity, key, 4088..=4095)
+            .unwrap()
+            .map(|values| values.map(Result::unwrap).collect())
     };
-    let ControlFlow::Continue(Some(transitions)) =
-        state.transition_keys(&state, 4088, &|| false).unwrap()
-    else {
+    let Some(transitions) = state.transition_keys(&state, 4088).unwrap() else {
         panic!("transitions since 4088 are complete")
     };
     let mut candidates = Vec::new();
     for identity in [None, Some(&child)] {
         let mut after = None;
-        while let ControlFlow::Continue(Some(key)) =
-            transitions.next(identity, b"", after.as_deref(), &|| false).unwrap()
-        {
+        while let Some(key) = transitions.next(identity, b"", after.as_deref()).unwrap() {
             candidates.push(key.clone());
             after = Some(key);
         }

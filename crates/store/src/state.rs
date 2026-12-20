@@ -722,17 +722,15 @@ impl BlockTrie {
     }
 
     /// Ascending value-change candidates on this State's held lineage.
-    /// Construction checks semantic transition coverage before yielding; `Break(block)`
-    /// identifies its first unknown incoming transition. `Continue(None)` is cancellation.
+    /// Returns `None` if any incoming transition in the range is unknown.
     /// One interval keeps its captured history sources and logical positions between calls.
-    pub fn storage_changes<'read, F: FnMut() -> bool + 'read>(
+    pub fn storage_changes<'read>(
         &'read self,
         child: Option<&'read ChildInfo>,
         key: &'read [u8],
         blocks: RangeInclusive<u32>,
-        cancelled: F,
-    ) -> Result<ControlFlow<u32, Option<versions::Versions<'read, F>>>, StoreError> {
-        versions::read(self, child.map(ChildInfo::storage_key), key, blocks, cancelled)
+    ) -> Result<Option<versions::Versions<'read>>, StoreError> {
+        versions::read(self, child.map(ChildInfo::storage_key), key, blocks)
     }
 
     /// Selects transition candidates before reading keys, or reports incomplete transitions.
@@ -741,9 +739,8 @@ impl BlockTrie {
         &'states self,
         previous: &'states Self,
         ancestor: u32,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), Option<TransitionKeys<'states>>>, StoreError> {
-        TransitionKeys::try_new(self, previous, ancestor, cancelled)
+    ) -> Result<Option<TransitionKeys<'states>>, StoreError> {
+        TransitionKeys::try_new(self, previous, ancestor)
     }
 
     pub(crate) const fn computed_mut(&mut self) -> &mut Option<Arc<crate::prepare::Results>> {

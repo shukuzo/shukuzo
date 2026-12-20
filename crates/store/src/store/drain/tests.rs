@@ -281,13 +281,8 @@ fn unmerged_segments_preserve_selected_history() {
         let state = store.state().unwrap();
         for ((in_child, key), changes) in &written {
             let child = if *in_child { Some(&child) } else { None };
-            let core::ops::ControlFlow::Continue(Some(read)) = state
-                .storage_changes(
-                    child,
-                    key,
-                    blocks_per_file..=2 * blocks_per_file + interval - 1,
-                    || false,
-                )
+            let Some(read) = state
+                .storage_changes(child, key, blocks_per_file..=2 * blocks_per_file + interval - 1)
                 .unwrap()
             else {
                 panic!("{phase}: {key:?} history is held");

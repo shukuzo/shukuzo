@@ -1,6 +1,6 @@
 //! Which history entries the store keeps at each block.
 
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -814,19 +814,11 @@ pub(crate) fn code(
 pub(crate) fn transitions(
     published: &crate::store::Committed,
     blocks: &RangeInclusive<u32>,
-    cancelled: &dyn Fn() -> bool,
-) -> ControlFlow<(), bool> {
-    if cancelled() {
-        return ControlFlow::Break(());
-    }
+) -> bool {
     // reason: genesis is a starting state, entered by no transition.
-    let Some(parent) = blocks.start().checked_sub(1) else {
-        return ControlFlow::Continue(false);
-    };
+    let Some(parent) = blocks.start().checked_sub(1) else { return false };
     let held = published.published.states(*blocks.end());
-    ControlFlow::Continue(
-        held.is_some_and(|range| range.contains(&parent) && range.contains(blocks.end())),
-    )
+    held.is_some_and(|range| range.contains(&parent) && range.contains(blocks.end()))
 }
 
 /// The native body's availability from the captured file records and open table.

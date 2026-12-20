@@ -1,7 +1,6 @@
 //! Stateless node-side boundary server answering every `wire::Request` without pinning state.
 
 use core::num::NonZeroUsize;
-use core::ops::ControlFlow;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::btree_map::Entry;
@@ -1260,19 +1259,10 @@ fn handle_storage_changes(
     }
     let child = op.child.as_ref().map(|raw| ChildInfo::new_default_from_vec(raw.clone()));
     let state = open_state(store, &op.to)?;
-    let versions = match state
-        .storage_changes(child.as_ref(), &op.key, start..=to_num, || false)
-        .map_err(map_store_error)?
-    {
-        ControlFlow::Continue(Some(versions)) => versions,
-        ControlFlow::Continue(None) => {
-            drop(state);
-            return Ok(Some(empty_storage_changes()));
-        }
-        ControlFlow::Break(_) => {
-            drop(state);
-            return Ok(None);
-        }
+    let Some(versions) =
+        state.storage_changes(child.as_ref(), &op.key, start..=to_num).map_err(map_store_error)?
+    else {
+        return Ok(None);
     };
     let mut entries = Vec::new();
     let mut used: usize = 0;
@@ -1301,16 +1291,10 @@ fn handle_transition_keys(
 ) -> Result<Option<TransitionKeysReply>, WireError> {
     let from_state = open_state(store, &op.from)?;
     let to_state = open_state(store, &op.to)?;
-    let candidates = match to_state
-        .transition_keys(&from_state, op.ancestor, &|| false)
-        .map_err(map_store_error)?
-    {
-        ControlFlow::Continue(Some(candidates)) => candidates,
-        ControlFlow::Continue(None) | ControlFlow::Break(()) => {
-            drop(to_state);
-            drop(from_state);
-            return Ok(None);
-        }
+    let Some(candidates) =
+        to_state.transition_keys(&from_state, op.ancestor).map_err(map_store_error)?
+    else {
+        return Ok(None);
     };
     let child = op.child.as_ref().map(|raw| ChildInfo::new_default_from_vec(raw.clone()));
     let mut keys = Vec::new();
@@ -1318,9 +1302,8 @@ fn handle_transition_keys(
     let mut has_more = false;
     let mut after = op.cursor.clone();
     // Bound: stops when no candidate key remains or adding the next key would exceed the page cap.
-    while let ControlFlow::Continue(Some(next)) = candidates
-        .next(child.as_ref(), &op.prefix, after.as_deref(), &|| false)
-        .map_err(map_store_error)?
+    while let Some(next) =
+        candidates.next(child.as_ref(), &op.prefix, after.as_deref()).map_err(map_store_error)?
     {
         let encoded_len = next.encoded_size();
         if !keys.is_empty() && used.saturating_add(encoded_len) > MAX_PAGE_PAYLOAD_BYTES {

@@ -3,7 +3,7 @@
 //! cursor-position reads, `closest_merkle_value`, delta root computation, and
 //! concurrent readers on a shared `BlockTrie`.
 
-use core::ops::{Bound, ControlFlow};
+use core::ops::Bound;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -581,8 +581,8 @@ fn assert_storage_changes_match(
             }
         }
 
-        let ControlFlow::Continue(Some(versions)) =
-            tip_state.storage_changes(child, key, from_block..=tip_number, || false).unwrap()
+        let Some(versions) =
+            tip_state.storage_changes(child, key, from_block..=tip_number).unwrap()
         else {
             panic!("expected complete storage_changes for tip {tip}, key {key:?}");
         };
@@ -617,8 +617,7 @@ fn assert_transition_keys_match(
     let current_state = fixture.state(current_id);
     let previous_state = fixture.state(previous_id);
     let ancestor_number = fixture.nodes[ancestor_id].header.number;
-    let ControlFlow::Continue(Some(candidates)) =
-        current_state.transition_keys(&previous_state, ancestor_number, &|| false).unwrap()
+    let Some(candidates) = current_state.transition_keys(&previous_state, ancestor_number).unwrap()
     else {
         panic!(
             "expected complete transition_keys ({current_id} vs {previous_id}, anc {ancestor_id})"
@@ -630,8 +629,8 @@ fn assert_transition_keys_match(
         for &prefix in prefixes {
             let mut after: Option<Vec<u8>> = None;
             let mut actual_diff = Vec::new();
-            while let ControlFlow::Continue(Some(key)) =
-                candidates.next(child_info.as_ref(), prefix, after.as_deref(), &|| false).unwrap()
+            while let Some(key) =
+                candidates.next(child_info.as_ref(), prefix, after.as_deref()).unwrap()
             {
                 assert!(after.as_ref().is_none_or(|prev| prev < &key));
                 assert!(key.starts_with(prefix));

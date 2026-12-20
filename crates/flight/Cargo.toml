@@ -31,7 +31,6 @@ shukuzo-allocator.workspace = true
 shukuzo-store = { path = "../store", features = ["testing"] }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
-shukuzo-workers = { path = "../workers" }
 sp-storage.workspace = true
 substrate-prometheus-endpoint.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

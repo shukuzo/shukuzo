@@ -1,7 +1,6 @@
 //! Every publication holds its base, the finalized blocks that have not drained and the blocks
 //! with state that the tree answers, whichever operation published it.
 
-use core::ops::ControlFlow;
 use std::path::Path;
 
 use redb::ReadableDatabase as _;
@@ -119,9 +118,7 @@ fn a_held_history_ends_at_its_range() {
     }
     let state = store.state_of(&parent.hash()).unwrap().unwrap();
     let (first, end) = (headers[0].number, headers[1].number);
-    let ControlFlow::Continue(Some(versions)) =
-        state.storage_changes(None, &[7], first..=end, || false).unwrap()
-    else {
+    let Some(versions) = state.storage_changes(None, &[7], first..=end).unwrap() else {
         panic!("the state's transitions are known")
     };
     let found: Vec<_> = versions.map(Result::unwrap).collect();

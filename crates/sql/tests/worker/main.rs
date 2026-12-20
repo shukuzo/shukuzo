@@ -164,7 +164,7 @@ struct WorkerBackend {
 
 fn worker_ending_status(
     ending: Option<&pool::Ending>,
-    stack_bytes: Option<usize>,
+    stack_bytes: usize,
     metrics: Option<&Metrics>,
 ) -> Status {
     let Some(pool::Ending { status, refusal, preempted }) = ending else {
@@ -826,14 +826,7 @@ async fn stack_positive_controls() {
         // Test via get_flight_info / do_get (whichever phase blows the stack).
         let error = run_sql(&running.server, &sql).await.unwrap_err();
         assert_eq!(error.code(), Code::InvalidArgument, "{name}: {error}");
-        match expected_stack_bytes {
-            Some(limit) => {
-                assert!(error.message().contains(&limit.to_string()), "{name}: {error}");
-            }
-            None => {
-                assert!(error.message().contains("thread stack limit"), "{name}: {error}");
-            }
-        }
+        assert!(error.message().contains(&expected_stack_bytes.to_string()), "{name}: {error}");
         assert!(error.message().contains("deep nesting"), "{name}: {error}");
         assert!(error.message().contains("long chain of operators"), "{name}: {error}");
         expected_count += 1;

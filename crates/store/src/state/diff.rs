@@ -5,7 +5,7 @@
 use core::cell::Cell;
 use core::cmp::Reverse;
 use core::fmt;
-use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::ops::{Bound, RangeInclusive};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
@@ -54,22 +54,13 @@ impl<'state> TransitionKeys<'state> {
         state: &'state BlockTrie,
         previous: &'state BlockTrie,
         ancestor: u32,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), Option<Self>>, StoreError> {
+    ) -> Result<Option<Self>, StoreError> {
         let (flat, earlier) = (state.flat(), previous.flat());
-        if !Arc::ptr_eq(flat.core(), earlier.core()) {
-            return Err(StoreError::InvalidSource);
-        }
         let numbers = (flat.position()?.number, earlier.position()?.number);
         if ancestor > numbers.0.min(numbers.1) {
             return Err(StoreError::InvalidRange);
         }
-        if cancelled() {
-            return Ok(ControlFlow::Break(()));
-        }
-        let (Some(at), Some(before)) = (flat.at, earlier.at) else {
-            return Ok(ControlFlow::Continue(None));
-        };
+        let (Some(at), Some(before)) = (flat.at, earlier.at) else { return Ok(None) };
         let first = u64::from(ancestor) + 1;
         let end = at.number.max(before.number);
         let hold = flat.publication.hold(ancestor).captured();
@@ -78,14 +69,11 @@ impl<'state> TransitionKeys<'state> {
         hold.check(&published.published, lowest)?;
         if first <= u64::from(end) {
             let blocks = u32::try_from(first).expect("the first block is at most the end")..=end;
-            let transitions = availability::transitions(published, &blocks, cancelled);
-            match transitions {
-                ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
-                ControlFlow::Continue(false) => return Ok(ControlFlow::Continue(None)),
-                ControlFlow::Continue(true) => {}
+            if !availability::transitions(published, &blocks) {
+                return Ok(None);
             }
         }
-        Ok(ControlFlow::Continue(Some(TransitionKeys {
+        Ok(Some(TransitionKeys {
             state,
             previous,
             first,
@@ -93,7 +81,7 @@ impl<'state> TransitionKeys<'state> {
             published,
             hold,
             cursor: Cell::new(None),
-        })))
+        }))
     }
 }
 
@@ -108,17 +96,12 @@ fn newest<'state>(
 
 impl TransitionKeys<'_> {
     /// The next changed raw key in one trie and prefix, strictly after `after` when supplied.
-    /// Cancellation is distinct from an exhausted candidate stream.
     pub fn next(
         &self,
         child: Option<&ChildInfo>,
         prefix: &[u8],
         after: Option<&[u8]>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), Option<Vec<u8>>>, StoreError> {
-        if cancelled() {
-            return Ok(ControlFlow::Break(()));
-        }
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         let after = after.filter(|after| *after >= prefix);
         let flat = self.state.flat();
         let mut cursor =
@@ -126,25 +109,18 @@ impl TransitionKeys<'_> {
                 Some(cursor) => cursor,
                 None => {
                     let payloads = [flat.changes(), self.previous.flat().changes()];
-                    let opened = DiffCursor::try_new(
+                    DiffCursor::try_new(
                         self.published,
                         &flat.chain,
                         self.first,
                         self.end,
                         &Scan { child, prefix, after },
                         &payloads,
-                        cancelled,
-                    )?;
-                    let ControlFlow::Continue(cursor) = opened else {
-                        return Ok(ControlFlow::Break(()));
-                    };
-                    cursor
+                    )?
                 }
             };
-        let next = cursor.next(cancelled)?;
-        if next.is_continue() {
-            self.cursor.set(Some(cursor));
-        }
+        let next = cursor.next()?;
+        self.cursor.set(Some(cursor));
         Ok(next)
     }
 }
@@ -179,8 +155,7 @@ impl DiffCursor {
         end: u32,
         scan: &Scan<'_>,
         payloads: &[&[Arc<crate::changes::Changes>]; 2],
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), Self>, StoreError> {
+    ) -> Result<Self, StoreError> {
         let facts = &published.published;
         let Scan { child, prefix, after } = *scan;
         let mut cursor = Self {
@@ -197,36 +172,27 @@ impl DiffCursor {
             let blocks = u32::try_from(first).expect("the first block is at most the end")..=end;
             let entries = match child {
                 Some(child) => vec![Entry::Child(Box::from(child.storage_key()))],
-                None => match catalogue_entries(facts, prefix, &blocks, cancelled) {
-                    ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
-                    ControlFlow::Continue(found) => found,
-                },
+                None => catalogue_entries(facts, prefix, &blocks),
             };
-            if cursor.open_files(facts, entries, &blocks, chain, cancelled)?.is_break() {
-                return Ok(ControlFlow::Break(()));
-            }
+            cursor.open_files(facts, entries, &blocks, chain)?;
             for (_, range, lineage) in &published.sources {
                 if range.start() > blocks.end() || range.end() < blocks.start() {
                     continue;
                 }
                 let selected =
                     lineage.changes().iter().filter(|changes| blocks.contains(&changes.number()));
-                if cursor.overlay(selected, child, prefix, after, cancelled).is_break() {
-                    return Ok(ControlFlow::Break(()));
-                }
+                cursor.overlay(selected, child, prefix, after);
             }
         }
         let changes = (*payloads)
             .into_iter()
             .flatten()
             .filter(|changes| u64::from(changes.number()) >= first);
-        if cursor.overlay(changes, child, prefix, after, cancelled).is_break() {
-            return Ok(ControlFlow::Break(()));
-        }
+        cursor.overlay(changes, child, prefix, after);
         if cursor.keys.is_empty() {
             cursor.decoder = None;
         }
-        Ok(ControlFlow::Continue(cursor))
+        Ok(cursor)
     }
 
     fn overlay<'changes, Input: Iterator<Item = &'changes Arc<crate::changes::Changes>>>(
@@ -235,19 +201,14 @@ impl DiffCursor {
         child: Option<&ChildInfo>,
         prefix: &[u8],
         after: Option<&[u8]>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> ControlFlow<()> {
+    ) {
         for changes in overlays {
-            if cancelled() {
-                return ControlFlow::Break(());
-            }
             if let Some(row) =
                 Rows::try_new(Arc::clone(changes), child.map(ChildInfo::storage_key), prefix, after)
             {
                 self.rows.push(row);
             }
         }
-        ControlFlow::Continue(())
     }
 
     fn matches(&self, child: Option<&ChildInfo>, prefix: &[u8], after: Option<&[u8]>) -> bool {
@@ -268,18 +229,11 @@ impl DiffCursor {
         entries: Vec<Entry>,
         blocks: &RangeInclusive<u32>,
         chain: &crate::chain::Chain,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<()>, StoreError> {
+    ) -> Result<(), StoreError> {
         let chain = chain.genesis_hash();
         for entry in entries {
-            if cancelled() {
-                return Ok(ControlFlow::Break(()));
-            }
             let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
             for ((kind, _), kept) in published.catalogue.overlapping(&changes, blocks) {
-                if cancelled() {
-                    return Ok(ControlFlow::Break(()));
-                }
                 self.park_file();
                 let pin = kept.held(&chain, kind).owned();
                 let mut rows = crate::file::raw::paged::rows::KeyRows::new(
@@ -292,12 +246,10 @@ impl DiffCursor {
                 }
                 let file = self.files.len();
                 self.files.push(Some(rows));
-                if self.advance_file(file, cancelled)?.is_break() {
-                    return Ok(ControlFlow::Break(()));
-                }
+                self.advance_file(file)?;
             }
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 
     fn slot(
@@ -315,11 +267,7 @@ impl DiffCursor {
         }
     }
 
-    fn advance_file(
-        &mut self,
-        file: usize,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<()>, StoreError> {
+    fn advance_file(&mut self, file: usize) -> Result<(), StoreError> {
         if self.active_file != Some(file) {
             self.park_file();
             // reason: a newly opened file or one whose key was popped stays open until EOF.
@@ -330,25 +278,17 @@ impl DiffCursor {
         }
         // reason: only a newly opened file or one whose key was popped reaches this call.
         let rows = self.slot(file).as_mut().expect("a selected file is open");
-        let next = rows.changed_key(cancelled)?;
-        match next {
-            ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
-            ControlFlow::Continue(Some(key)) => self.keys.push(Reverse((key, file))),
-            ControlFlow::Continue(None) => {
+        match rows.changed_key()? {
+            Some(key) => self.keys.push(Reverse((key, file))),
+            None => {
                 self.park_file();
                 *self.slot(file) = None;
             }
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 
-    fn next(
-        &mut self,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), Option<Vec<u8>>>, StoreError> {
-        if cancelled() {
-            return Ok(ControlFlow::Break(()));
-        }
+    fn next(&mut self) -> Result<Option<Vec<u8>>, StoreError> {
         let file_first = match (self.keys.peek(), self.rows.peek()) {
             (Some(Reverse((key, _))), Some(row)) => key.as_slice() <= row.key(),
             (Some(_), None) => true,
@@ -357,33 +297,23 @@ impl DiffCursor {
         let candidate = if file_first {
             // reason: the file heap's least key was inspected above.
             let Reverse((key, file)) = self.keys.pop().expect("a file key exists");
-            if self.advance_file(file, cancelled)?.is_break() {
-                return Ok(ControlFlow::Break(()));
-            }
+            self.advance_file(file)?;
             key
         } else if let Some(row) = self.rows.pop() {
             let key = Vec::from(row.key());
             self.advance(row);
             key
         } else {
-            return Ok(ControlFlow::Continue(None));
+            return Ok(None);
         };
         // Bound: advance one file past its matching run until no file offers this key.
         while self.keys.peek().is_some_and(|Reverse((key, _))| *key == candidate) {
-            if cancelled() {
-                return Ok(ControlFlow::Break(()));
-            }
             // reason: the least file key was just matched against the candidate.
             let Reverse((_, file)) = self.keys.pop().expect("a matching file key exists");
-            if self.advance_file(file, cancelled)?.is_break() {
-                return Ok(ControlFlow::Break(()));
-            }
+            self.advance_file(file)?;
         }
         // Bound: consume matching generation rows until the heap empties or the key changes.
         while self.rows.peek().is_some_and(|row| row.key() == candidate.as_slice()) {
-            if cancelled() {
-                return Ok(ControlFlow::Break(()));
-            }
             // reason: the heap's least row has the key inspected above.
             let row = self.rows.pop().expect("a matching row exists");
             self.advance(row);
@@ -391,11 +321,8 @@ impl DiffCursor {
         if file_first && self.keys.is_empty() {
             self.decoder = None;
         }
-        if cancelled() {
-            return Ok(ControlFlow::Break(()));
-        }
         self.after.get_or_insert_with(Vec::new).clone_from(&candidate);
-        Ok(ControlFlow::Continue(Some(candidate)))
+        Ok(Some(candidate))
     }
 }
 
@@ -404,13 +331,9 @@ fn catalogue_entries(
     published: &crate::store::Published,
     prefix: &[u8],
     blocks: &RangeInclusive<u32>,
-    cancelled: &dyn Fn() -> bool,
-) -> ControlFlow<(), Vec<Entry>> {
+) -> Vec<Entry> {
     let mut entries = Vec::new();
     for held in published.catalogue.kinds() {
-        if cancelled() {
-            return ControlFlow::Break(());
-        }
         if let crate::file::Kind::Storage(crate::file::Storage::Changes(
             entry @ Entry::Main(region),
         )) = held
@@ -425,7 +348,7 @@ fn catalogue_entries(
             entries.push(entry.clone());
         }
     }
-    ControlFlow::Continue(entries)
+    entries
 }
 
 #[cfg(test)]
@@ -442,25 +365,21 @@ pub(crate) mod tests {
         child: Option<&ChildInfo>,
         blocks: &RangeInclusive<u32>,
         prefix: &[u8],
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), Option<Vec<u8>>>, StoreError> {
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         let published = store.core().published.load_full();
-        match DiffCursor::try_new(
+        DiffCursor::try_new(
             &published,
             store.chain(),
             u64::from(*blocks.start()),
             *blocks.end(),
             &Scan { child, prefix, after: None },
             &[&[], &[]],
-            cancelled,
-        )? {
-            ControlFlow::Break(()) => Ok(ControlFlow::Break(())),
-            ControlFlow::Continue(mut cursor) => cursor.next(cancelled),
-        }
+        )?
+        .next()
     }
 
-    /// A segment's version in the blocks is found whatever a later segment holds, each
-    /// namespace keeps its own keys, and a cancelled scan stops.
+    /// A segment's version in the blocks is found whatever a later segment holds, and each
+    /// namespace keeps its own keys.
     #[test]
     fn segment_candidates_keep_earlier_segments_and_child_namespaces() {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -491,21 +410,12 @@ pub(crate) mod tests {
         .unwrap();
         let child = ChildInfo::new_default(b"child");
         for child in [None, Some(&child)] {
-            let ControlFlow::Continue(Some(key)) =
-                candidate(&store, child, &(4095..=4096), &prefix, &|| false).unwrap()
-            else {
+            let Some(key) = candidate(&store, child, &(4095..=4096), &prefix).unwrap() else {
                 panic!("the later segment hid the earlier version")
             };
             assert_eq!(key, low);
         }
-        assert!(matches!(
-            candidate(&store, None, &(4096..=4096), &prefix, &|| false).unwrap(),
-            ControlFlow::Continue(None)
-        ));
-        assert!(matches!(
-            candidate(&store, None, &(4095..=4096), &prefix, &|| true).unwrap(),
-            ControlFlow::Break(())
-        ));
+        assert!(candidate(&store, None, &(4096..=4096), &prefix).unwrap().is_none());
     }
 
     /// Accepted overlapping changes files end in any order, so a file nested in an earlier one
@@ -532,9 +442,7 @@ pub(crate) mod tests {
                 .unwrap()],
             );
         }
-        let ControlFlow::Continue(Some(found)) =
-            candidate(&store, None, &(20..=20), &prefix, &|| false).unwrap()
-        else {
+        let Some(found) = candidate(&store, None, &(20..=20), &prefix).unwrap() else {
             panic!("the nested file hid the outer file's write at 20")
         };
         assert_eq!(found, key(3));

@@ -1,6 +1,6 @@
 //! Test access to store captures, counters and fixtures.
 
-use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::ops::{Bound, RangeInclusive};
 use core::{fmt, slice};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -194,11 +194,7 @@ pub fn archive_history_complete(store: &Store) -> Result<bool, StoreError> {
     if head == 0 {
         return Ok(true);
     }
-    match availability::transitions(&published, &(1..=head), &|| false) {
-        ControlFlow::Continue(complete) => Ok(complete),
-        // reason: the predicate above is always false, so the coverage is never cancelled.
-        ControlFlow::Break(()) => unreachable!("uncancelled transition coverage"),
-    }
+    Ok(availability::transitions(&published, &(1..=head)))
 }
 
 #[expect(

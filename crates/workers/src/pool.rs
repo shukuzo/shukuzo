@@ -26,16 +26,10 @@ use crate::{control, zygote};
 /// Maximum workers alive at once per available CPU.
 pub const PER_CORE: usize = 32;
 
-fn cpu_worker_limit(cpus: NonZero<usize>) -> io::Result<usize> {
-    let Some(limit) = cpus.get().checked_mul(PER_CORE) else {
-        return Err(Error::other("worker limit overflow"));
-    };
-    Ok(limit)
-}
-
 /// Maximum live workers admitted for `cpus`.
-pub fn max_workers(cpus: NonZero<usize>) -> io::Result<usize> {
-    cpu_worker_limit(cpus)
+#[must_use]
+pub const fn max_workers(cpus: NonZero<usize>) -> usize {
+    cpus.get().saturating_mul(PER_CORE)
 }
 
 const fn slot_and_minimum(
@@ -93,13 +87,12 @@ impl Limits {
     /// Maximum concurrent workers this pool configuration can admit (`0` when SQL is disabled).
     ///
     /// When `query_memory > 0` is below one worker slot, returns `1` so the serving process still
-    /// opens one Flight socket and receives the node's structured four-figure refusal instead of
-    /// `Unsupported`.
+    /// opens one Flight socket and receives the node's structured four-figure refusal.
     pub fn max_workers(&self) -> io::Result<usize> {
         if self.query_memory == 0 {
             return Ok(0);
         }
-        let cpu_cap = cpu_worker_limit(self.cpus)?;
+        let cpu_cap = self.cpus.get().saturating_mul(PER_CORE);
         let Some((slot, _)) =
             slot_and_minimum(self.query_bytes, self.stack_bytes, self.call_bytes, 0)
         else {
@@ -135,16 +128,6 @@ pub struct Ending {
     pub refusal: Option<Refusal>,
     /// Whether the serving process preempted this statement worker for pool memory.
     pub preempted: bool,
-}
-
-impl Ending {
-    /// Whether this statement worker ended due to pool exhaustion or serving-process preemption.
-    #[must_use]
-    pub fn is_resource_exhausted(&self) -> bool {
-        self.preempted
-            || self.status.code() == Some(shukuzo_allocator::EXIT_ALLOCATION)
-            || self.refusal.is_some()
-    }
 }
 
 #[clippy::has_significant_drop]
@@ -186,6 +169,12 @@ impl Reservation {
         }
     }
 
+    fn current_limit(&self, base: usize) -> usize {
+        // Each 513 charged bytes include one page-table byte.
+        let held = self.held();
+        (held - held / (PAGE_ENTRIES + 1)).saturating_sub(base)
+    }
+
     fn try_up(&self, base: usize, needed: usize, wanted: usize) -> Result<usize, Refusal> {
         let held = self.held();
         let mut free = self.memory.free();
@@ -200,8 +189,7 @@ impl Reservation {
                 Reserve::Refused(available) => free = available,
             }
         }
-        // Each 513 charged bytes include one page-table byte.
-        let current = held - held / (PAGE_ENTRIES + 1) - base;
+        let current = self.current_limit(base);
         Err(Refusal {
             asked_bytes: needed.saturating_sub(current),
             limit_bytes: current,
@@ -308,10 +296,10 @@ impl<K> Clone for Pool<K> {
 }
 
 impl<K> Pool<K> {
-    /// Main stack limit applied to each worker process (`None` off Linux).
+    /// Main stack limit applied to each worker process.
     #[must_use]
-    pub fn stack_bytes(&self) -> Option<usize> {
-        self.memory.applied_stack
+    pub fn stack_bytes(&self) -> usize {
+        self.memory.stack
     }
 
     /// Returns a serving-process handle sharing this pool's `query_memory` with strict priority.
@@ -494,16 +482,16 @@ pub struct Supervisor<K> {
 /// Initial pool state once the first zygote has loaded and frozen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Started {
-    /// Total query budget in bytes (`0` off Linux).
+    /// Total query budget in bytes.
     pub budget: usize,
-    /// Frozen zygote image in bytes (`0` off Linux).
+    /// Frozen zygote image in bytes.
     pub image: usize,
-    /// Pool bytes free after reserving the initial zygote (`0` off Linux).
+    /// Pool bytes free after reserving the initial zygote.
     pub pool: usize,
     /// Maximum workers alive at once.
     pub max_workers: usize,
-    /// Applied main stack limit in bytes per worker (`None` off Linux).
-    pub stack_bytes: Option<usize>,
+    /// Applied main stack limit in bytes per worker.
+    pub stack_bytes: usize,
 }
 
 /// A supervisor whose initial zygote has already started and passed its platform checks.
@@ -528,7 +516,6 @@ struct Memory {
     budget: usize,
     query: usize,
     stack: usize,
-    applied_stack: Option<usize>,
     call: usize,
     call_cost: usize,
     #[expect(
@@ -565,11 +552,7 @@ impl Memory {
         limits: &Limits,
         preempt: Option<mpsc::Sender<PreemptRequest>>,
     ) -> io::Result<Arc<Self>> {
-        let bounded = cfg!(target_os = "linux");
-        let budget = if bounded { limits.query_memory } else { 0 };
-        let applied_stack = if bounded { Some(limits.stack_bytes) } else { None };
-        let call = if bounded { limits.call_bytes } else { 0 };
-        let Some(call_cost) = charge(call) else {
+        let Some(call_cost) = charge(limits.call_bytes) else {
             return Err(Error::other("call memory charge overflow"));
         };
         #[expect(
@@ -577,13 +560,12 @@ impl Memory {
             reason = "one shared pool counter for zygotes and serving"
         )]
         Ok(Arc::new(Self {
-            budget,
-            query: if bounded { limits.query_bytes } else { 0 },
-            stack: if bounded { limits.stack_bytes } else { 0 },
-            applied_stack,
-            call,
+            budget: limits.query_memory,
+            query: limits.query_bytes,
+            stack: limits.stack_bytes,
+            call: limits.call_bytes,
             call_cost,
-            remaining: AtomicUsize::new(budget),
+            remaining: AtomicUsize::new(limits.query_memory),
             serving_waiters: AtomicUsize::new(0),
             active_requests: AtomicUsize::new(0),
             admissions: AtomicU64::new(0),
@@ -689,7 +671,7 @@ impl Abnormal {
 
 /// Size the worker population once, before launching the zygote.
 pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Supervisor<K>)> {
-    let max_workers = max_workers(limits.cpus)?;
+    let max_workers = max_workers(limits.cpus);
     let pre_fork = limits.pre_fork.min(max_workers);
     let (preempt_tx, preempt_rx) = mpsc::channel(4);
     let memory = Memory::try_new(limits, Some(preempt_tx))?;
@@ -711,19 +693,10 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
 pub(crate) const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
 
 enum Phase {
-    Starting(
-        #[expect(dead_code, reason = "keeps both sockets alive in transit on Darwin")]
-        (UnixStream, UnixStream),
-    ),
+    Starting,
     Waiting,
-    Serving {
-        send: oneshot::Sender<Ending>,
-        admitted: u64,
-    },
-    Preempting {
-        send: oneshot::Sender<Ending>,
-        refusal: Refusal,
-    },
+    Serving { send: oneshot::Sender<Ending>, admitted: u64 },
+    Preempting { send: oneshot::Sender<Ending>, refusal: Refusal },
     Stopping,
 }
 
@@ -743,7 +716,7 @@ impl Worker {
     }
 
     const fn is_pre_forked(&self) -> bool {
-        matches!(self.state, Phase::Starting(_) | Phase::Waiting)
+        matches!(self.state, Phase::Starting | Phase::Waiting)
     }
 }
 
@@ -786,17 +759,6 @@ async fn write_bytes(stream: &net::UnixStream, bytes: &[u8]) -> io::Result<()> {
 pub(crate) async fn write_reply(stream: &net::UnixStream, value: usize) -> io::Result<()> {
     let encoded = u64::try_from(value).map_err(Error::other)?.to_le_bytes();
     write_bytes(stream, &encoded).await
-}
-
-pub(crate) fn decode_message(
-    buffer: &[u8; shukuzo_allocator::MESSAGE_BYTES],
-) -> (u8, usize, usize) {
-    let &[op, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7] = buffer;
-    let first =
-        usize::try_from(u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7])).unwrap_or(usize::MAX);
-    let second =
-        usize::try_from(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])).unwrap_or(usize::MAX);
-    (op, first, second)
 }
 
 async fn read_slot(
@@ -842,7 +804,8 @@ fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> 
                 worker.grant_len += read;
                 if worker.grant_len == shukuzo_allocator::MESSAGE_BYTES {
                     worker.grant_len = 0;
-                    let (op, first, second) = decode_message(&worker.grant_buf);
+                    let shukuzo_allocator::GrantMessage { op, first, second } =
+                        shukuzo_allocator::decode_message(&worker.grant_buf);
                     return Poll::Ready(Action::Settle { index, op, first, second });
                 }
             }
@@ -900,7 +863,8 @@ async fn handle_zygote_message(
     zygote_hold: &Reservation,
     message: &[u8; shukuzo_allocator::MESSAGE_BYTES],
 ) -> io::Result<usize> {
-    let (op, first, second) = decode_message(message);
+    let shukuzo_allocator::GrantMessage { op, first, second } =
+        shukuzo_allocator::decode_message(message);
     match op {
         shukuzo_allocator::OP_UP => {
             let mut probe = [0_u8; 1];
@@ -970,19 +934,16 @@ async fn handshake(
     usize::try_from(u64::from_le_bytes(ready)).map_err(Error::other)
 }
 
-fn slot_cost_for(img: usize, memory: &Memory) -> io::Result<(usize, usize)> {
-    let Some(costs) = slot_and_minimum(memory.query, memory.stack, memory.call, img) else {
-        return Err(Error::other("slot budget overflow"));
-    };
-    Ok(costs)
-}
-
 async fn reconcile_image(
     image: usize,
     memory: &Arc<Memory>,
     zygote_hold: &Reservation,
 ) -> io::Result<usize> {
-    let (slot_cost, minimum) = slot_cost_for(image, memory)?;
+    let Some((slot_cost, minimum)) =
+        slot_and_minimum(memory.query, memory.stack, memory.call, image)
+    else {
+        return Err(Error::other("slot budget overflow"));
+    };
     if memory.budget < minimum {
         return Err(Error::other(format!(
             "query memory {} bytes is below the {minimum} bytes required for one worker; \
@@ -1042,13 +1003,11 @@ fn spawn_zygote(
         }
     };
     let mut command = Command::new(executable);
-    if cfg!(target_os = "linux") {
-        let _ = command
-            .env(zygote::QUERY, format!("{}", memory.query))
-            .env(zygote::STACK, format!("{}", memory.stack))
-            .env(zygote::BUDGET, format!("{}", memory.budget))
-            .env("MALLOC_CONF", MALLOC_CONF);
-    }
+    let _ = command
+        .env(zygote::QUERY, format!("{}", memory.query))
+        .env(zygote::STACK, format!("{}", memory.stack))
+        .env(zygote::BUDGET, format!("{}", memory.budget))
+        .env("MALLOC_CONF", MALLOC_CONF);
     command.env(zygote::SOCKET, "0").stdin(Stdio::from(OwnedFd::from(inherited))).spawn()
 }
 
@@ -1059,7 +1018,10 @@ impl Parent {
         memory: Arc<Memory>,
         binary: Option<&Path>,
     ) -> io::Result<Self> {
-        let (slot_floor, _) = slot_cost_for(0, &memory)?;
+        let Some((slot_floor, _)) = slot_and_minimum(memory.query, memory.stack, memory.call, 0)
+        else {
+            return Err(Error::other("slot budget overflow"));
+        };
         if memory.budget < slot_floor {
             return Err(Error::other(format!(
                 "query memory {} bytes is below the {slot_floor} bytes required to start a worker; \
@@ -1135,7 +1097,7 @@ impl Parent {
         pass(&self.pipe, slot, &[worker_calls.as_fd(), worker_grants.as_fd()]).await?;
         *entry = Some(Worker {
             request,
-            state: Phase::Starting((worker_calls, worker_grants)),
+            state: Phase::Starting,
             refusal: None,
             pending_up: None,
             grant_buf: [0_u8; shukuzo_allocator::MESSAGE_BYTES],
@@ -1143,6 +1105,10 @@ impl Parent {
             grants_open: true,
         });
         Ok(())
+    }
+
+    async fn kill(&mut self, index: usize) -> io::Result<()> {
+        self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await
     }
 
     async fn admit(
@@ -1158,7 +1124,7 @@ impl Parent {
             worker.request.slot.release(self.slot_cost);
             worker.grants_open = false;
             worker.state = Phase::Stopping;
-            self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
+            self.kill(index).await?;
             return Ok(Some(caller));
         }
         let (sender, status) = oneshot::channel();
@@ -1174,86 +1140,61 @@ impl Parent {
         let index = usize::try_from(slot).map_err(Error::other)?;
         let entry = self.workers.get_mut(index).ok_or(ErrorKind::InvalidData)?;
         let worker = entry.as_mut().ok_or(ErrorKind::InvalidData)?;
-        if let Phase::Starting(_) = &worker.state {
+        if matches!(worker.state, Phase::Starting) {
             worker.state = Phase::Waiting;
             return Ok(None);
         }
         let status = ExitStatus::from_raw(self.pipe.read_i32_le().await?);
         let exited = entry.take().ok_or(ErrorKind::InvalidData)?;
-        match exited.state {
-            Phase::Serving { send, admitted: _ } => {
-                let ending = Ending { status, refusal: exited.refusal, preempted: false };
-                // reason: a cancelled call has no receiver.
-                send.send(ending).unwrap_or(());
-                return Ok(if Abnormal::is_abnormal(status) { Some(status) } else { None });
-            }
+        let (send, preempted, refusal) = match exited.state {
+            Phase::Serving { send, admitted: _ } => (send, false, exited.refusal),
             Phase::Preempting { send, refusal } => {
                 // Worker process is dead and reaped; return its worker-side bytes immediately,
                 // keeping only the node-side call charge until the caller drops `Call.request`.
                 let release = exited.request.slot.held().saturating_sub(self.memory.call_cost);
                 exited.request.slot.release(release);
                 let preempted = status.signal() == Some(libc::SIGKILL);
-                let ending = Ending {
-                    status,
-                    refusal: if preempted {
-                        Some(exited.refusal.unwrap_or(refusal))
-                    } else {
-                        exited.refusal
-                    },
-                    preempted,
-                };
-                // reason: a cancelled call has no receiver.
-                send.send(ending).unwrap_or(());
-                return Ok(if !preempted && Abnormal::is_abnormal(status) {
-                    Some(status)
+                let refusal = if preempted {
+                    Some(exited.refusal.unwrap_or(refusal))
                 } else {
-                    None
-                });
+                    exited.refusal
+                };
+                (send, preempted, refusal)
             }
-            Phase::Starting(_) | Phase::Waiting | Phase::Stopping => {}
-        }
-        Ok(None)
+            Phase::Starting | Phase::Waiting | Phase::Stopping => return Ok(None),
+        };
+        // reason: a cancelled call has no receiver.
+        send.send(Ending { status, refusal, preempted }).unwrap_or(());
+        Ok(if !preempted && Abnormal::is_abnormal(status) { Some(status) } else { None })
     }
 
     async fn preempt_youngest(&mut self, asked_bytes: usize) -> io::Result<PreemptOutcome> {
-        let mut youngest: Option<(usize, u64)> = None;
-        for (index, entry) in self.workers.iter().enumerate() {
-            let Some(worker) = entry.as_ref() else { continue };
-            match worker.state {
-                Phase::Serving { send: _, admitted } => {
-                    if youngest.is_none_or(|(_, best)| admitted > best) {
-                        youngest = Some((index, admitted));
-                    }
-                }
-                Phase::Starting(_)
-                | Phase::Waiting
-                | Phase::Preempting { send: _, refusal: _ }
-                | Phase::Stopping => {}
+        let mut youngest: Option<(usize, u64, &mut Worker)> = None;
+        for (index, entry) in self.workers.iter_mut().enumerate() {
+            let Some(worker) = entry.as_mut() else { continue };
+            if let Phase::Serving { send: _, admitted } = worker.state
+                && youngest.as_ref().is_none_or(|(_, best, _)| admitted > *best)
+            {
+                youngest = Some((index, admitted, worker));
             }
         }
-        if let Some((index, _)) = youngest {
-            let worker = self
-                .workers
-                .get_mut(index)
-                .and_then(Option::as_mut)
-                .ok_or(ErrorKind::InvalidData)?;
+        if let Some((index, _, worker)) = youngest {
             let base = self.memory.stack + self.memory.call;
-            let held = worker.request.slot.held();
-            let current = (held - held / (PAGE_ENTRIES + 1)).saturating_sub(base);
             let refusal = Refusal {
                 asked_bytes,
-                limit_bytes: current,
+                limit_bytes: worker.request.slot.current_limit(base),
                 free_bytes: self.memory.free(),
                 query_memory: self.memory.budget,
             };
-            let previous = core::mem::replace(&mut worker.state, Phase::Stopping);
-            let Phase::Serving { send, admitted: _ } = previous else {
+            let Phase::Serving { send, admitted: _ } =
+                core::mem::replace(&mut worker.state, Phase::Stopping)
+            else {
                 return Err(Error::from(ErrorKind::InvalidData));
             };
             worker.state = Phase::Preempting { send, refusal };
             worker.pending_up = None;
             worker.grants_open = false;
-            self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
+            self.kill(index).await?;
             return Ok(PreemptOutcome::Preempted);
         }
         let draining = self.workers.iter().any(|entry| {
@@ -1265,18 +1206,17 @@ impl Parent {
             return Ok(PreemptOutcome::Draining);
         }
         let mut killed_prefork = false;
-        for (index, entry) in self.workers.iter_mut().enumerate() {
-            if let Some(worker) = entry.as_mut()
-                && worker.is_pre_forked()
-            {
+        for index in 0..self.workers.len() {
+            let Some(Some(worker)) = self.workers.get_mut(index) else { continue };
+            if worker.is_pre_forked() {
                 worker.state = Phase::Stopping;
                 worker.pending_up = None;
                 worker.grants_open = false;
-                self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
+                self.kill(index).await?;
                 killed_prefork = true;
             }
         }
-        if killed_prefork { Ok(PreemptOutcome::Preempted) } else { Ok(PreemptOutcome::Empty) }
+        Ok(if killed_prefork { PreemptOutcome::Preempted } else { PreemptOutcome::Empty })
     }
 
     async fn flush_pending_ups(&mut self) -> io::Result<()> {
@@ -1297,7 +1237,7 @@ impl Parent {
             if write_reply(&worker.request.grants, answer).await.is_err() {
                 worker.grants_open = false;
                 worker.state = Phase::Stopping;
-                self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
+                self.kill(index).await?;
             }
         }
         Ok(())
@@ -1326,7 +1266,7 @@ impl Parent {
                 index
             }
         };
-        self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
+        self.kill(index).await?;
         if let Some(Some(worker)) = self.workers.get_mut(index) {
             worker.pending_up = None;
             worker.state = Phase::Stopping;
@@ -1340,7 +1280,7 @@ impl Parent {
         drop(self.zygote_hold);
         for worker in self.workers.into_iter().flatten() {
             drop(worker.state);
-            // Only the hangup proves exit. Darwin reports ENOTCONN if the peer already closed.
+            // Only the hangup proves exit; ignore shutdown errors if the peer already closed.
             drop(worker.request.socket.shutdown(Shutdown::Write));
             closed(&worker.request.socket).await?;
             drop(worker.request);
@@ -1365,9 +1305,9 @@ impl Parent {
         preempt: &mut Option<mpsc::Receiver<PreemptRequest>>,
     ) -> io::Result<Vec<ExitStatus>> {
         let mut abnormal = Vec::new();
-        for (index, worker) in self.workers.iter().enumerate() {
-            if worker.as_ref().is_some_and(Worker::is_pre_forked) {
-                self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await?;
+        for index in 0..self.workers.len() {
+            if self.workers.get(index).and_then(Option::as_ref).is_some_and(Worker::is_pre_forked) {
+                self.kill(index).await?;
             }
         }
         let memory = Arc::clone(&self.memory);
@@ -1448,7 +1388,7 @@ impl Started {
             image: parent.image,
             pool: memory.free(),
             max_workers,
-            stack_bytes: memory.applied_stack,
+            stack_bytes: memory.stack,
         }
     }
 }
@@ -1476,17 +1416,6 @@ impl<K> Supervisor<K> {
         .await?;
         let started = Started::new(&self.memory, &parent, self.max_workers);
         Ok((started, Running { supervisor: self, parent }))
-    }
-
-    /// Start the initial zygote, log startup sizing, and drive generations until shutdown.
-    pub async fn run<F: FnMut(&K) -> io::Result<UnixStream>, W: Write + Send>(
-        self,
-        mut load: F,
-        output: &mut W,
-    ) -> io::Result<()> {
-        let (started, running) = self.start(&mut load).await?;
-        write_started(&started, output)?;
-        running.run(load, |_| {}, output).await
     }
 
     async fn handle_preempt(
@@ -1581,22 +1510,6 @@ impl<K> Supervisor<K> {
                 () = &mut notified => {}
             }
         }
-    }
-}
-
-fn write_started<W: Write>(started: &Started, output: &mut W) -> io::Result<()> {
-    if cfg!(target_os = "linux") {
-        writeln!(
-            output,
-            "query memory {} bytes, image {} bytes, {} pool bytes, {} max workers, limit enforced",
-            started.budget, started.image, started.pool, started.max_workers
-        )
-    } else {
-        writeln!(
-            output,
-            "query memory is not bounded on this platform, {} max workers",
-            started.max_workers
-        )
     }
 }
 

@@ -1,4 +1,3 @@
-use core::ops::ControlFlow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use shukuzo_core::block::Header;
@@ -45,17 +44,13 @@ fn difference(
     child: Option<&ChildInfo>,
     prefix: &[u8],
 ) -> Difference {
-    let ControlFlow::Continue(Some(keys)) =
-        state.transition_keys(previous, ancestor, &|| false).unwrap()
-    else {
+    let Some(keys) = state.transition_keys(previous, ancestor).unwrap() else {
         panic!("the states have complete transitions")
     };
     let mut after = None;
     let mut actual = Vec::new();
     // Bound: each pass advances `after` strictly past the returned key until the finite key set is exhausted.
-    while let ControlFlow::Continue(Some(key)) =
-        keys.next(child, prefix, after.as_deref(), &|| false).unwrap()
-    {
+    while let Some(key) = keys.next(child, prefix, after.as_deref()).unwrap() {
         assert!(after.as_ref().is_none_or(|after| after < &key));
         let (current, before) = match child {
             Some(child) => (
@@ -76,9 +71,7 @@ fn rest(keys: &TransitionKeys<'_>, prefix: &[u8], first: Vec<u8>) -> Vec<Vec<u8>
     let mut after = Some(first.clone());
     let mut actual = vec![first];
     // Bound: each pass advances `after` strictly past the returned key until the finite key set is exhausted.
-    while let ControlFlow::Continue(Some(key)) =
-        keys.next(None, prefix, after.as_deref(), &|| false).unwrap()
-    {
+    while let Some(key) = keys.next(None, prefix, after.as_deref()).unwrap() {
         actual.push(key.clone());
         after = Some(key);
     }
@@ -136,7 +129,7 @@ fn differences_equal_state_comparisons_across_storage_and_forks() {
 }
 
 #[test]
-fn transition_keys_restart_seeks_and_resume_after_cancellation() {
+fn transition_keys_restart_and_resume_seeks() {
     let mut chain = Signed::new();
     chain.blocks_per_file = 64;
     let directory = shukuzo_test_utils::directory::scratch();
@@ -153,27 +146,9 @@ fn transition_keys_restart_seeks_and_resume_after_cancellation() {
                 crate::store::tests::drain(&store);
             }
         }
-        let keys = state
-            .transition_keys(&previous, 34, &|| false)
-            .unwrap()
-            .continue_value()
-            .unwrap()
-            .unwrap();
+        let keys = state.transition_keys(&previous, 34).unwrap().unwrap();
         let prefix = [0x42; 32];
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the cancellation check is a shared `Fn` that counts its polls"
-        )]
-        let polls = core::cell::Cell::new(0_u32);
         assert_eq!(next_key(&keys, None, &prefix, None), Some(tagged(&prefix, 0)));
-        assert!(matches!(
-            keys.next(None, &prefix, Some(&tagged(&prefix, 0)), &|| {
-                polls.set(polls.get() + 1);
-                polls.get() >= 3
-            })
-            .unwrap(),
-            ControlFlow::Break(())
-        ));
         assert_eq!(
             next_key(&keys, None, &prefix, Some(&tagged(&prefix, 0))),
             Some(tagged(&prefix, 1))
@@ -207,7 +182,7 @@ fn next_key(
     prefix: &[u8],
     after: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
-    keys.next(child, prefix, after, &|| false).unwrap().continue_value().unwrap()
+    keys.next(child, prefix, after).unwrap()
 }
 
 #[test]
@@ -228,9 +203,7 @@ fn paused_unfinalized_difference_keeps_payloads_without_writer_capacity() {
             let prefix = [0x42; 32];
             let expected = plain(&state, &previous, None, &prefix);
             assert_eq!(expected.len(), 3);
-            let ControlFlow::Continue(Some(keys)) =
-                state.transition_keys(&previous, 34, &|| false).unwrap()
-            else {
+            let Some(keys) = state.transition_keys(&previous, 34).unwrap() else {
                 panic!("the states have complete transitions")
             };
             let after = next_key(&keys, None, &prefix, None).unwrap();

@@ -445,12 +445,11 @@ impl Queue {
                     let result = complete(&running, &workspace)
                         .map_err(|error| ApiError::Application(Box::new(error)));
                     drop((job, slot));
-                    // reason: waiters can start another validation as soon as they see this result.
+                    // reason: release the worker's Arc before waking waiters or the task so callers
+                    // observing completion see no leftover transaction reference or charge on this thread.
                     running.result.set(result).expect("one validation completion per job");
-                    completed.send_replace(());
-                    // reason: release the worker's Arc before waking the task so callers observing
-                    // task completion see no leftover transaction reference on this thread.
                     drop(running);
+                    completed.send_replace(());
                     // reason: a dropped receiver means the supervised task ended on shutdown.
                     done.send(()).unwrap_or(());
                 });

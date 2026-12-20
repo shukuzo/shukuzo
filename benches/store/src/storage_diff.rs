@@ -3,7 +3,6 @@
 //! slice's first state and its blocks through the first justified one.
 
 use core::num::NonZeroU32;
-use core::ops::ControlFlow;
 
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
@@ -86,16 +85,12 @@ pub(crate) fn run() {
     let previous = store.state_at(parent.hash(), TrieCacheContext::Untrusted).unwrap();
 
     shukuzo_test_utils::bench::bench("storage diff of one block", 10, || {
-        let ControlFlow::Continue(Some(keys)) =
-            state.transition_keys(&previous, parent.number, &|| false).unwrap()
-        else {
+        let Some(keys) = state.transition_keys(&previous, parent.number).unwrap() else {
             panic!("the block's transition is held")
         };
         let mut diff = Vec::new();
         let mut after = None;
-        while let ControlFlow::Continue(Some(key)) =
-            keys.next(None, &[], after.as_deref(), &|| false).unwrap()
-        {
+        while let Some(key) = keys.next(None, &[], after.as_deref()).unwrap() {
             let value = state.storage(&key).unwrap();
             if value != previous.storage(&key).unwrap() {
                 diff.push((key.clone(), value));
