@@ -10,7 +10,11 @@ publish.workspace = true
 doctest = false
 bench = false
 
+[features]
+testing = []
+
 [dependencies]
+foldhash = { workspace = true, features = ["std"] }
 signal-hook.workspace = true
 substrate-prometheus-endpoint.workspace = true
 http.workspace = true

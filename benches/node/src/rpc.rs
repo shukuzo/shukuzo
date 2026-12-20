@@ -48,8 +48,8 @@ pub(crate) fn run() {
         Arc::new(sp_core::testing::TaskExecutor::new()),
     );
     let (service::Started { task_manager: tasks, network: _network, shutdown: _shutdown }, rpc) =
-        crate::start_rpc(crate::rpc_listeners(&config), config, partial, &built.store);
-    let authority = rpc.authority();
+        crate::start_rpc(crate::rpc_listeners(&config), config, partial);
+    let authority = rpc.address().to_string();
     let client = runtime.block_on(websocket(&authority));
     let mut http = runtime.block_on(connect(&authority));
 

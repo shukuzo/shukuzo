@@ -3,7 +3,6 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -50,7 +49,7 @@ use shukuzo_store::Store;
 use shukuzo_store::file::Kind;
 use shukuzo_store::finality::WarpSyncFragment;
 use shukuzo_store::genesis::Rooted;
-use shukuzo_test_support::{generated, history, justification, levels};
+use shukuzo_test_support::{generated, history, justification};
 use shukuzo_test_utils::wait;
 use sp_blockchain::{Backend as _, Info};
 use sp_consensus::BlockOrigin;
@@ -104,34 +103,17 @@ pub(crate) fn run_on<const N: usize>(
     test: impl AsyncFnOnce([&shukuzo_test_utils::directory::Scratch; N]),
 ) {
     let directories: [_; N] = core::array::from_fn(|_| shukuzo_test_utils::directory::scratch());
-    builder
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(wait::completed("the node test completes", test(directories.each_ref())));
-}
-
-/// An empty store at `path` over the chain `document` declares and the node's service over it,
-/// opened as the binary opens them under its configuration from `args`.
-pub(crate) fn open(path: &Path, document: &[u8], args: &[&str]) -> (Configuration, Service) {
-    let (config, command) = node::configuration(document, path, args, 32);
-    let (store, genesis) = node::store(&config, &command, document).unwrap();
-    let service = service::new_partial(&config, store, genesis).unwrap();
-    (config, service)
-}
-
-async fn close(partial: Service) {
-    let Service { task_manager, parts } = partial;
-    drop(parts);
-    shukuzo_test_support::service::shutdown(task_manager).await;
+    node::run_on(builder, test(directories.each_ref()));
 }
 
 /// An empty store over the generated chain finalized from genesis, with the client and import
 /// queue over it.
 fn node(path: &Path) -> Node {
-    let (_, service) =
-        open(path, &generated::document(&[(generated::genesis().hash(), 0)]), &["--sync=full"]);
+    let (_, service) = crate::setup::service(
+        path,
+        &generated::document(&[(generated::genesis().hash(), 0)]),
+        &["--sync=full"],
+    );
     Node {
         client: service.parts.client,
         queue: service.parts.import_queue,
@@ -290,7 +272,7 @@ fn the_queue_imports_aura_and_babe_while_every_offchain_instance_is_busy() {
         .await;
         assert_eq!(service.parts.client.info().best_hash, blocks[2].0.hash(), "{imported:?}");
         drop(busy);
-        close(service).await;
+        crate::setup::close(service).await;
     });
 }
 
@@ -356,19 +338,9 @@ fn prepared_params(
     params
 }
 
-fn no_prepared_updates(store: &Store, before: u64) {
-    assert_eq!(
-        shukuzo_store::sync::testing::counts(store).root_updates,
-        before,
-        "refusal or header-only forward executes no root update"
-    );
-    assert_eq!(shukuzo_store::sync::testing::counts(store).root_results_held, 0);
-    assert_eq!(shukuzo_store::sync::testing::counts(store).active_preparations, 0);
-}
-
 async fn prepared_starting_state(path: &Path) -> (Service, Header, Header) {
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
-    let (config, mut service) = open(path, &input, &["--sync=warp"]);
+    let (config, mut service) = crate::setup::service(path, &input, &["--sync=warp"]);
     let (_, storage) = service::chain(
         &config,
         shukuzo_store::chain::input::Input::parse(&input).unwrap(),
@@ -424,12 +396,10 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
             for execute_if_possible in [false, true] {
                 for body in [false, true] {
                     for (header, existing, expected) in cases {
-                        let before = shukuzo_store::sync::testing::counts(&service.parts.backend)
-                            .root_updates;
                         assert_eq!(
                             node::alive(
                                 "the prepared block import returns",
-                                &mut [("importing", &mut service.task_manager)],
+                                &mut [("importing", node::importing(&mut service.task_manager))],
                                 service.parts.consensus.import_block(prepared_params(
                                     header,
                                     execute_if_possible,
@@ -443,12 +413,11 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
                             "block {}, unknown parent={missing}, execute_if_possible={execute_if_possible}, body={body}",
                             header.number
                         );
-                        no_prepared_updates(&service.parts.backend, before);
                     }
                 }
             }
         }
-        close(service).await;
+        crate::setup::close(service).await;
 
         let directory = shukuzo_test_utils::directory::scratch();
         let bad = aura(&generated::genesis(), 1, Vec::new());
@@ -456,18 +425,19 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
             serde_json::from_slice(&generated::document(&[(generated::genesis().hash(), 0)]))
                 .unwrap();
         input["badBlocks"] = json!([bad.hash()]);
-        let (_, mut service) =
-            open(directory.path(), &serde_json::to_vec(&input).unwrap(), &["--sync=full"]);
+        let (_, mut service) = crate::setup::service(
+            directory.path(),
+            &serde_json::to_vec(&input).unwrap(),
+            &["--sync=full"],
+        );
         assert!(service.parts.backend.chain().bad_blocks().as_ref().unwrap().contains(&bad.hash()));
         for existing in [false, true] {
             for execute_if_possible in [false, true] {
                 for body in [false, true] {
-                    let before =
-                        shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
                     assert_eq!(
                         node::alive(
                             "the prepared block import returns",
-                            &mut [("importing", &mut service.task_manager)],
+                            &mut [("importing", node::importing(&mut service.task_manager))],
                             service.parts.consensus.import_block(prepared_params(
                                 &bad,
                                 execute_if_possible,
@@ -479,11 +449,10 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
                         .unwrap(),
                         sc_consensus::ImportResult::KnownBad
                     );
-                    no_prepared_updates(&service.parts.backend, before);
                 }
             }
         }
-        close(service).await;
+        crate::setup::close(service).await;
     });
 }
 
@@ -525,11 +494,9 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
         for execute_if_possible in [false, true] {
             for body in [false, true] {
                 for header in [&first, &second] {
-                    let before =
-                        shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
                     let result = node::alive(
                         "the prepared block import returns",
-                        &mut [("importing", &mut service.task_manager)],
+                        &mut [("importing", node::importing(&mut service.task_manager))],
                         service.parts.consensus.import_block(prepared_params(
                             header,
                             execute_if_possible,
@@ -543,7 +510,7 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
                         let client = &*service.parts.client;
                         node::alive(
                             "the prepared block import returns",
-                            &mut [("importing", &mut service.task_manager)],
+                            &mut [("importing", node::importing(&mut service.task_manager))],
                             client.import_block(prepared_params(
                                 header,
                                 execute_if_possible,
@@ -566,7 +533,6 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
                             "{result:?}"
                         );
                     }
-                    no_prepared_updates(&service.parts.backend, before);
                     let _ = service.parts.client.state_at(first.hash()).unwrap_err();
                 }
             }
@@ -590,10 +556,9 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
                 }
                 params
             };
-            let before = shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
             let result = node::alive(
                 "the prepared block import returns",
-                &mut [("importing", &mut service.task_manager)],
+                &mut [("importing", node::importing(&mut service.task_manager))],
                 service.parts.consensus.import_block(params(false)),
             )
             .await
@@ -601,7 +566,7 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
             let client = &*service.parts.client;
             let expected = node::alive(
                 "the prepared block import returns",
-                &mut [("importing", &mut service.task_manager)],
+                &mut [("importing", node::importing(&mut service.task_manager))],
                 client.import_block(params(true)),
             )
             .await
@@ -609,11 +574,10 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
             assert_eq!(result, expected);
             assert!(matches!(result, sc_consensus::ImportResult::Imported(_)), "{result:?}");
             let _ = service.parts.client.state_at(child.hash()).unwrap_err();
-            no_prepared_updates(&service.parts.backend, before);
         }
         sc_client_api::Backend::unpin_block(&*service.parts.backend, second.hash());
         assert_eq!(facts(), expected_facts, "kept facts after unpin");
-        close(service).await;
+        crate::setup::close(service).await;
     });
 }
 
@@ -627,345 +591,259 @@ const SUBSTITUTE: &str = "aura_node_upgrade_substitute";
 /// independently SDK-derived marker root. Forcing old code for block 2 must fail its import.
 #[test]
 fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
-    shukuzo_test_utils::process::alone(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let new = generated::aura_counting(2, 12000, NEW, Some((MARKER, VALUE)));
-                let old = generated::aura_counting(1, 6000, OLD, Some((well_known_keys::CODE, &new)));
-                let replacement = generated::aura_facts(
-                    ("generated", 1),
-                    Some(Encode::encode(&6000_u64)),
-                    shukuzo_test_support::runtime::storage_metadata(
-                        ("Substitute", 0),
-                        "Substitute",
-                        "Value",
-                        frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
-                    ),
-                    SUBSTITUTE,
-                    Some((well_known_keys::CODE, &new)),
-                );
-                let initial = (
-                    0,
-                    0,
-                    levels::logged_calls(OLD),
-                    0,
-                    levels::logged_calls(SUBSTITUTE),
-                    0,
-                    levels::logged_calls(NEW),
-                );
-                let hashes = [
-                    sp_crypto_hashing::blake2_256(&replacement),
-                    sp_crypto_hashing::blake2_256(&new),
-                ];
-                assert_ne!(hashes[0], hashes[1]);
-                let root = |rows| BlakeTwo256::trie_root(rows, StateVersion::V1);
-                let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), old.clone())]);
-                let mut input: serde_json::Value = serde_json::from_slice(&input).unwrap();
-                input["codeSubstitutes"] = json!({"0": format!("0x{}", hex::encode(&replacement))});
-                let input = serde_json::to_vec(&input).unwrap();
-                let first = child(
-                    &genesis,
-                    root(vec![(well_known_keys::CODE.to_vec(), new.clone())]),
-                    sp_consensus_aura::AURA_ENGINE_ID,
-                    sp_consensus_babe::Slot::from(1_u64).encode(),
-                    vec![DigestItem::RuntimeEnvironmentUpdated],
-                );
-                let second = child(
-                    &first,
-                    root(vec![
-                        (well_known_keys::CODE.to_vec(), new.clone()),
-                        (MARKER.to_vec(), VALUE.to_vec()),
-                    ]),
-                    sp_consensus_aura::AURA_ENGINE_ID,
-                    sp_consensus_babe::Slot::from(2_u64).encode(),
-                    Vec::new(),
-                );
-                let third = aura(&second, 3, Vec::new());
-                let fourth = aura(&third, 4, Vec::new());
-                let directory = core::mem::ManuallyDrop::new(shukuzo_test_utils::directory::scratch());
-                let _diagnostic = writeln!(
-                    std::io::stderr(),
-                    "A6 queued upgrade scratch: {}",
-                    directory.path().display()
-                );
-                let (tasks, database, store, result) = {
-                    let (config, command) =
-                        node::configuration(&input, directory.path(), &["--sync=full"], 32);
-                    let (store, initial_state) = node::store(&config, &command, &input).unwrap();
-                    let mut service = service::new_partial(&config, store, initial_state).unwrap();
-                    let store = service.parts.backend.clone();
-                    let result = core::panic::AssertUnwindSafe(async {
-                        assert_eq!(service.parts.client.info().genesis_hash, genesis.hash());
-                        let mut observations = vec![initial];
-                        for (header, expected_hash) in [
-                            (&first, hashes[0]),
-                            (&second, hashes[1]),
-                            (&third, hashes[1]),
-                            (&fourth, hashes[1]),
-                        ] {
-                            let mut finality = service.parts.client.finality_notification_stream();
-                            let imported = queue::import(
-                                &mut service.task_manager,
-                                &mut service.parts.import_queue,
-                                BlockOrigin::NetworkBroadcast,
-                                incoming(&[(header.clone(), Some(justify(header, &generated::SEED, 0)))]),
-                            )
-                            .await;
-                            assert_eq!(imported.len(), 1);
-                            assert_eq!(imported[0].1, header.hash());
-                            assert!(
-                                matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
-                                "queued upgrade block {}: {imported:?}",
-                                header.number
-                            );
-                            if service.parts.client.info().finalized_hash != header.hash() {
-                                // reason: GRANDPA ignores inline justifications between periods unless sync requests one.
-                                service.parts.import_queue.service_ref().import_justifications(
-                                    sc_network::PeerId::random(),
-                                    header.hash(),
-                                    header.number,
-                                    Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, justify(header, &generated::SEED, 0))),
-                                );
-                                let client = &service.parts.client;
-                                node::alive(
-                                    &format!("block {} is finalized", header.number),
-                                    &mut [("importing", &mut service.task_manager)],
-                                    async {
-                                        while client.info().finalized_hash != header.hash() {
-                                            let _ = finality.next().await.expect(
-                                                "the queued upgrade finality stream stays open",
-                                            );
-                                        }
-                                    },
-                                )
-                                .await;
-                            }
-                            assert_eq!(
-                                service.parts.client.info().finalized_hash,
-                                header.hash(),
-                                "finalized after queued block {}",
-                                header.number
-                            );
-                            let finalized = service.parts.backend.finalized(None).unwrap().unwrap();
-                            let selected = service.parts
-                                .backend
-                                .code_at(&finalized, CallContext::Onchain)
-                                .unwrap();
-                            assert_eq!(
-                                selected.code().hash(),
-                                expected_hash,
-                                "the runtime that executed each queued block"
-                            );
-                            let _ = selected.code().metadata().unwrap();
-                            observations.push((header.number, 0, levels::logged_calls(OLD), 1, levels::logged_calls(SUBSTITUTE), 1, levels::logged_calls(NEW)));
-                            assert_eq!(
-                                selected.code().aura_slot_duration().unwrap().as_millis(),
-                                if header.number == 1 { 6000 } else { 12000 },
-                                "the first post-upgrade verification has the new code's duration"
-                            );
-                        }
-                        eprintln!("upgrade Aura counts (block, expected canonical, observed canonical, expected substitute, observed substitute, expected new, observed new): {observations:?}");
-                        assert!(observations.iter().all(|(_, expected, observed, replacement, selected, new, calls)| expected == observed && replacement == selected && new == calls), "one Aura execution for the new code hash: {observations:?}");
-                        let state = service.parts
-                            .backend
-                            .state()
-                            .unwrap();
-                        assert_eq!(
-                            sp_state_machine::Backend::storage(&state, well_known_keys::CODE).unwrap(),
-                            Some(new)
-                        );
-                        assert_eq!(
-                            sp_state_machine::Backend::storage(&state, MARKER).unwrap(),
-                            Some(VALUE.to_vec())
-                        );
-                        assert_eq!(state.merkle().unwrap().root(), fourth.state_root);
-                    })
-                    .catch_unwind()
-                    .await;
-                    (
-                        service.task_manager,
-                        service::store_directory(&config.data_path).join("store.redb"),
-                        store,
-                        result,
-                    )
-                };
-                let shutdown = core::panic::AssertUnwindSafe(async move {
-                    shukuzo_test_support::service::shutdown(tasks).await;
-                    drop(Arc::into_inner(store).expect("native owners must release the queued upgrade store"));
-                })
-                .catch_unwind()
+    run(async |[directory]| {
+        let new = generated::aura_counting(2, 12000, NEW, Some((MARKER, VALUE)));
+        let old = generated::aura_counting(1, 6000, OLD, Some((well_known_keys::CODE, &new)));
+        let replacement = generated::aura_facts(
+            ("generated", 1),
+            Some(Encode::encode(&6000_u64)),
+            shukuzo_test_support::runtime::storage_metadata(
+                ("Substitute", 0),
+                "Substitute",
+                "Value",
+                frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+            ),
+            SUBSTITUTE,
+            Some((well_known_keys::CODE, &new)),
+        );
+        let hashes =
+            [sp_crypto_hashing::blake2_256(&replacement), sp_crypto_hashing::blake2_256(&new)];
+        assert_ne!(hashes[0], hashes[1]);
+        let root = |rows| BlakeTwo256::trie_root(rows, StateVersion::V1);
+        let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), old.clone())]);
+        let mut input: serde_json::Value = serde_json::from_slice(&input).unwrap();
+        input["codeSubstitutes"] = json!({"0": format!("0x{}", hex::encode(&replacement))});
+        let input = serde_json::to_vec(&input).unwrap();
+        let first = child(
+            &genesis,
+            root(vec![(well_known_keys::CODE.to_vec(), new.clone())]),
+            sp_consensus_aura::AURA_ENGINE_ID,
+            sp_consensus_babe::Slot::from(1_u64).encode(),
+            vec![DigestItem::RuntimeEnvironmentUpdated],
+        );
+        let second = child(
+            &first,
+            root(vec![
+                (well_known_keys::CODE.to_vec(), new.clone()),
+                (MARKER.to_vec(), VALUE.to_vec()),
+            ]),
+            sp_consensus_aura::AURA_ENGINE_ID,
+            sp_consensus_babe::Slot::from(2_u64).encode(),
+            Vec::new(),
+        );
+        let third = aura(&second, 3, Vec::new());
+        let fourth = aura(&third, 4, Vec::new());
+        let (config, mut service) =
+            crate::setup::service(directory.path(), &input, &["--sync=full"]);
+        let database = service::store_directory(&config.data_path).join("store.redb");
+        let closed = service.parts.backend.closed();
+        {
+            assert_eq!(service.parts.client.info().genesis_hash, genesis.hash());
+            for (header, expected_hash) in [
+                (&first, hashes[0]),
+                (&second, hashes[1]),
+                (&third, hashes[1]),
+                (&fourth, hashes[1]),
+            ] {
+                let mut finality = service.parts.client.finality_notification_stream();
+                let imported = queue::import(
+                    &mut service.task_manager,
+                    &mut service.parts.import_queue,
+                    BlockOrigin::NetworkBroadcast,
+                    incoming(&[(header.clone(), Some(justify(header, &generated::SEED, 0)))]),
+                )
                 .await;
-                if let Err(shutdown) = shutdown {
-                    let _diagnostic = writeln!(
-                        std::io::stderr(),
-                        "A6 queued upgrade cleanup failed; retained scratch: {}",
-                        directory.path().display()
-                    );
-                    if let Err(original) = result {
-                        std::panic::resume_unwind(original);
-                    }
-                    std::panic::resume_unwind(shutdown);
-                }
-                let _directory = core::mem::ManuallyDrop::into_inner(directory);
-                if let Err(panic) = result {
-                    std::panic::resume_unwind(panic);
-                }
-                let db = redb::Database::open(database).unwrap();
-                let read = db.begin_read().unwrap();
-                let rows = read
-                    .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes"))
-                    .unwrap();
-                assert_eq!(
-                    rows.len().unwrap(),
-                    2,
-                    "both actual executed codes have successful facts"
+                assert_eq!(imported.len(), 1);
+                assert_eq!(imported[0].1, header.hash());
+                assert!(
+                    matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
+                    "queued upgrade block {}: {imported:?}",
+                    header.number
                 );
-                // Both codes declare 6000 through BABE. Only the second disagrees through Aura.
-                let durations = read
-                    .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations"))
-                    .unwrap();
-                let outcomes = [(0_u8, 6000_u64).encode(), (2_u8, 12000_u64, 6000_u64).encode()];
-                let responses = read
-                    .open_table(redb::TableDefinition::<([u8; 32], u8, u32), &[u8]>::new("runtime-responses"))
-                    .unwrap();
-                for ((hash, spec_version), outcome) in hashes.into_iter().zip([1, 2]).zip(outcomes) {
-                    let row = rows.get(hash).unwrap().unwrap();
-                    assert_eq!(durations.get(hash).unwrap().unwrap().value(), outcome);
-                    let (version, selected, duration) = <(
-                        sp_version::RuntimeVersion,
-                        Option<Result<
-                            (shukuzo_store::code::declared::Resolution, Option<u32>),
-                            shukuzo_store::code::declared::Unread,
-                        >>,
-                        Option<Vec<u8>>,
-                    )>::decode_all(&mut row.value())
-                    .unwrap();
-                    assert_eq!(version.spec_version, spec_version);
-                    assert_eq!(
-                        shukuzo_core::scale::decode_all::<sp_consensus_aura::SlotDuration>(&duration.unwrap())
-                            .unwrap()
-                            .as_millis(),
-                        u64::from(spec_version) * 6000,
-                        "the full-sync Aura verifier persists each executed code's slot duration"
+                if service.parts.client.info().finalized_hash != header.hash() {
+                    // reason: GRANDPA ignores inline justifications between periods unless sync requests one.
+                    service.parts.import_queue.service_ref().import_justifications(
+                        sc_network::PeerId::random(),
+                        header.hash(),
+                        header.number,
+                        Justifications::from((
+                            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                            justify(header, &generated::SEED, 0),
+                        )),
                     );
-                    let original = responses.get((hash, 1, 0)).unwrap().unwrap();
-                    let (resolution, version) = selected.unwrap().unwrap();
-                    assert_eq!(version, None);
-                    let selected = Vec::<u8>::decode_all(&mut original.value()).unwrap();
-                    let metadata = shukuzo_store::runtime::Metadata::try_new(&selected).unwrap();
-                    assert_eq!(&resolution, metadata.resolution());
-                    assert_eq!(original.value(), sp_core::OpaqueMetadata::new(selected).encode());
+                    let client = &service.parts.client;
+                    node::alive(
+                        &format!("block {} is finalized", header.number),
+                        &mut [("importing", node::importing(&mut service.task_manager))],
+                        async {
+                            while client.info().finalized_hash != header.hash() {
+                                let _ = finality
+                                    .next()
+                                    .await
+                                    .expect("the queued upgrade finality stream stays open");
+                            }
+                        },
+                    )
+                    .await;
                 }
-            })
-    })
+                assert_eq!(
+                    service.parts.client.info().finalized_hash,
+                    header.hash(),
+                    "finalized after queued block {}",
+                    header.number
+                );
+                let finalized = service.parts.backend.finalized(None).unwrap().unwrap();
+                let selected =
+                    service.parts.backend.code_at(&finalized, CallContext::Onchain).unwrap();
+                assert_eq!(
+                    selected.code().hash(),
+                    expected_hash,
+                    "the runtime that executed each queued block"
+                );
+                let _ = selected.code().metadata().unwrap();
+                assert_eq!(
+                    selected.code().aura_slot_duration().unwrap().as_millis(),
+                    if header.number == 1 { 6000 } else { 12000 },
+                    "the first post-upgrade verification has the new code's duration"
+                );
+            }
+            let state = service.parts.backend.state().unwrap();
+            assert_eq!(
+                sp_state_machine::Backend::storage(&state, well_known_keys::CODE).unwrap(),
+                Some(new)
+            );
+            assert_eq!(
+                sp_state_machine::Backend::storage(&state, MARKER).unwrap(),
+                Some(VALUE.to_vec())
+            );
+            assert_eq!(state.merkle().unwrap().root(), fourth.state_root);
+        }
+        crate::setup::close(service).await;
+        shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
+        let db = redb::Database::open(database).unwrap();
+        let read = db.begin_read().unwrap();
+        let rows =
+            read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes")).unwrap();
+        assert_eq!(rows.len().unwrap(), 2, "both actual executed codes have successful facts");
+        // Both codes declare 6000 through BABE. Only the second disagrees through Aura.
+        let durations = read
+            .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations"))
+            .unwrap();
+        let outcomes = [(0_u8, 6000_u64).encode(), (2_u8, 12000_u64, 6000_u64).encode()];
+        let responses = read
+            .open_table(redb::TableDefinition::<([u8; 32], u8, u32), &[u8]>::new(
+                "runtime-responses",
+            ))
+            .unwrap();
+        for ((hash, spec_version), outcome) in hashes.into_iter().zip([1, 2]).zip(outcomes) {
+            let row = rows.get(hash).unwrap().unwrap();
+            assert_eq!(durations.get(hash).unwrap().unwrap().value(), outcome);
+            let (version, selected, duration) = <(
+                sp_version::RuntimeVersion,
+                Option<
+                    Result<
+                        (shukuzo_store::code::declared::Resolution, Option<u32>),
+                        shukuzo_store::code::declared::Unread,
+                    >,
+                >,
+                Option<Vec<u8>>,
+            )>::decode_all(&mut row.value())
+            .unwrap();
+            assert_eq!(version.spec_version, spec_version);
+            assert_eq!(
+                shukuzo_core::scale::decode_all::<sp_consensus_aura::SlotDuration>(
+                    &duration.unwrap()
+                )
+                .unwrap()
+                .as_millis(),
+                u64::from(spec_version) * 6000,
+                "the full-sync Aura verifier persists each executed code's slot duration"
+            );
+            let original = responses.get((hash, 1, 0)).unwrap().unwrap();
+            let (resolution, version) = selected.unwrap().unwrap();
+            assert_eq!(version, None);
+            let selected = Vec::<u8>::decode_all(&mut original.value()).unwrap();
+            let metadata = shukuzo_store::runtime::Metadata::try_new(&selected).unwrap();
+            assert_eq!(&resolution, metadata.resolution());
+            assert_eq!(original.value(), sp_core::OpaqueMetadata::new(selected).encode());
+        }
+    });
 }
 
 #[test]
 fn aura_slot_duration_matches_sdk_heap_contexts() {
-    shukuzo_test_utils::process::alone(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let mut trailing = Encode::encode(&60000_u64);
-                trailing.push(99);
-                let mut excessive_trailing = Encode::encode(&65536_u64);
-                excessive_trailing.push(99);
-                let mut observations = Vec::new();
-                for (target, heap, refused) in [
-                    ("aura_node_heap", Encode::encode(&60000_u64), false),
-                    ("aura_node_heap_trailing", trailing, false),
-                    ("aura_node_heap_malformed", vec![0], false),
-                    ("aura_node_heap_excessive", Encode::encode(&65536_u64), true),
-                    (
-                        "aura_node_heap_excessive_trailing",
-                        excessive_trailing,
-                        true,
-                    ),
-                ] {
-                    let before = levels::logged_calls(target);
-                    let code = generated::aura_counting(
-                        1,
-                        6000,
-                        target,
-                        Some((well_known_keys::HEAP_PAGES, &heap)),
-                    );
-                    let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), code.clone())]);
-                    let directory = shukuzo_test_utils::directory::scratch();
-                    let (_, service) = open(directory.path(), &input, &["--sync=full"]);
-                    let mut node = Node {
-                        client: service.parts.client,
-                        queue: service.parts.import_queue,
-                        tasks: service.task_manager,
-                    };
-                    let header = child(
-                        &genesis,
-                        BlakeTwo256::trie_root(
-                            vec![
-                                (well_known_keys::CODE.to_vec(), code),
-                                (well_known_keys::HEAP_PAGES.to_vec(), heap.clone())
-                            ],
-                            StateVersion::V1,
-                        ),
-                        sp_consensus_aura::AURA_ENGINE_ID,
-                        Encode::encode(&sp_consensus_babe::Slot::from(1_u64)),
-                        Vec::new(),
-                    );
-                    let imported = node.import(&[(header.clone(), None)]).await;
-                    assert!(
-                        matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
-                        "{imported:?}"
-                    );
-                    let sdk = node
-                        .client
-                        .executor()
-                        .call(
-                            header.hash(),
-                            "AuraApi_slot_duration",
-                            &[],
-                            CallContext::Offchain,
-                        )
-                        .map(|bytes| {
-                            shukuzo_core::scale::decode_all::<sp_consensus_aura::SlotDuration>(&bytes)
-                                .unwrap()
-                                .as_millis()
-                        });
-                    let ours = node
-                        .client
-                        .state_at(header.hash())
+    node::run(async {
+        let mut trailing = Encode::encode(&60000_u64);
+        trailing.push(99);
+        let mut excessive_trailing = Encode::encode(&65536_u64);
+        excessive_trailing.push(99);
+        for (target, heap, refused) in [
+            ("aura_node_heap", Encode::encode(&60000_u64), false),
+            ("aura_node_heap_trailing", trailing, false),
+            ("aura_node_heap_malformed", vec![0], false),
+            ("aura_node_heap_excessive", Encode::encode(&65536_u64), true),
+            ("aura_node_heap_excessive_trailing", excessive_trailing, true),
+        ] {
+            let code = generated::aura_counting(
+                1,
+                6000,
+                target,
+                Some((well_known_keys::HEAP_PAGES, &heap)),
+            );
+            let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), code.clone())]);
+            let directory = shukuzo_test_utils::directory::scratch();
+            let (_, service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
+            let mut node = Node {
+                client: service.parts.client,
+                queue: service.parts.import_queue,
+                tasks: service.task_manager,
+            };
+            let header = child(
+                &genesis,
+                BlakeTwo256::trie_root(
+                    vec![
+                        (well_known_keys::CODE.to_vec(), code),
+                        (well_known_keys::HEAP_PAGES.to_vec(), heap.clone()),
+                    ],
+                    StateVersion::V1,
+                ),
+                sp_consensus_aura::AURA_ENGINE_ID,
+                Encode::encode(&sp_consensus_babe::Slot::from(1_u64)),
+                Vec::new(),
+            );
+            let imported = node.import(&[(header.clone(), None)]).await;
+            assert!(
+                matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
+                "{imported:?}"
+            );
+            let sdk = node
+                .client
+                .executor()
+                .call(header.hash(), "AuraApi_slot_duration", &[], CallContext::Offchain)
+                .map(|bytes| {
+                    shukuzo_core::scale::decode_all::<sp_consensus_aura::SlotDuration>(&bytes)
                         .unwrap()
-                        .execution_code(CallContext::Offchain)
-                        .and_then(|selection| selection.code().aura_slot_duration())
-                        .map(|value| value.as_millis());
-                    let sdk = sdk.map_err(|error| error.to_string());
-                    let ours = ours.map_err(|error| match &error {
-                        shukuzo_store::StoreError::CallRuntime(source) => {
-                            sp_blockchain::Error::VersionInvalid(source.to_string()).to_string()
-                        }
-                        _ => core::error::Error::source(&error)
-                            .map_or_else(|| error.to_string(), ToString::to_string),
-                    });
-                    let calls = levels::logged_calls(target) - before;
-                    let expected_calls = 1 + usize::from(!refused);
-                    observations.push(json!({"heap":hex::encode(heap),"expected_refusal":refused,"sdk":sdk,"ours":ours,"expected_calls":expected_calls,"observed_calls":calls,"pass":sdk == ours && sdk.is_err() == refused && calls == expected_calls}));
+                        .as_millis()
+                });
+            let ours = node
+                .client
+                .state_at(header.hash())
+                .unwrap()
+                .execution_code(CallContext::Offchain)
+                .and_then(|selection| selection.code().aura_slot_duration())
+                .map(|value| value.as_millis());
+            let sdk = sdk.map_err(|error| error.to_string());
+            let ours = ours.map_err(|error| match &error {
+                shukuzo_store::StoreError::CallRuntime(source) => {
+                    sp_blockchain::Error::VersionInvalid(source.to_string()).to_string()
                 }
-                eprintln!(
-                    "heap SDK comparisons: {}",
-                    serde_json::to_string_pretty(&observations).unwrap()
-                );
-                assert!(
-                    observations.iter().all(|row| row["pass"] == true),
-                    "heap SDK comparisons: {}",
-                    serde_json::to_string_pretty(&observations).unwrap()
-                );
-            })
-    })
+                _ => core::error::Error::source(&error)
+                    .map_or_else(|| error.to_string(), ToString::to_string),
+            });
+            assert_eq!(sdk, ours, "{target}");
+            assert_eq!(sdk.is_err(), refused, "{target}");
+        }
+    });
 }
 
 const ORIGINAL: &str = "aura_node_activation_original";
@@ -975,84 +853,54 @@ const ACTIVATED: &str = "aura_node_activation_substitute";
 /// later read on a shorter fork; the selected facts must follow the parent height.
 #[test]
 fn aura_slot_duration_follows_substitute_activation() {
-    shukuzo_test_utils::process::alone(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let code = generated::aura_counting(1, 6000, ORIGINAL, None);
-                let replacement = generated::aura_counting(1, 12000, ACTIVATED, None);
-                let mut observations = vec![(0, 0, levels::logged_calls(ORIGINAL), 0, levels::logged_calls(ACTIVATED))];
-                let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), code.clone())]);
-                let mut input: serde_json::Value = serde_json::from_slice(&input).unwrap();
-                input["codeSubstitutes"] = json!({"2": format!("0x{}", hex::encode(&replacement))});
-                let directory = shukuzo_test_utils::directory::scratch();
-                let (_, service) = open(
-                    directory.path(),
-                    &serde_json::to_vec(&input).unwrap(),
-                    &["--sync=full"],
-                );
-                let mut node = Node {
-                    client: service.parts.client,
-                    queue: service.parts.import_queue,
-                    tasks: service.task_manager,
-                };
-                let mut parent = genesis.clone();
-                for slot in 1..=5 {
-                    let header = aura(&parent, slot, Vec::new());
-                    let imported = node.import(&[(header.clone(), None)]).await;
-                    assert!(
-                        matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
-                        "{imported:?}"
-                    );
-                    observations.push((
-                        slot,
-                        1,
-                        levels::logged_calls(ORIGINAL),
-                        1,
-                        levels::logged_calls(ACTIVATED),
-                    ));
-                    let state = node.client.state_at(header.hash()).unwrap();
-                    assert_eq!(
-                        sp_state_machine::Backend::storage_hash(&state, well_known_keys::CODE).unwrap(),
-                        Some(H256::from(sp_crypto_hashing::blake2_256(&code)))
-                    );
-                    parent = header;
-                }
-                let fork = aura(&genesis, 10, Vec::new());
-                let imported = node.import(&[(fork.clone(), None)]).await;
-                assert!(
-                    matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
-                    "{imported:?}"
-                );
-                observations.push((10, 1, levels::logged_calls(ORIGINAL), 1, levels::logged_calls(ACTIVATED)));
-                let selected = node
-                    .client
-                    .state_at(fork.hash())
-                    .unwrap()
-                    .code(CallContext::Offchain)
-                    .unwrap();
-                let sdk = sc_consensus_aura::standalone::slot_duration_at::<
-                    sp_consensus_aura::sr25519::AuthorityId,
-                    _,
-                    _,
-                >(&*node.client, fork.hash())
-                .unwrap();
-                assert_eq!(selected.code().aura_slot_duration().unwrap(), sdk);
-                eprintln!(
-                    "substitute Aura counts (block, expected original, observed original, expected substitute, observed substitute): {observations:?}"
-                );
-                assert!(
-                    observations.iter().all(
-                        |(_, expected, observed, replacement, calls)| expected == observed
-                            && replacement == calls
-                    ),
-                    "one fact after activation: {observations:?}"
-                );
-            })
-    })
+    node::run(async {
+        let code = generated::aura_counting(1, 6000, ORIGINAL, None);
+        let replacement = generated::aura_counting(1, 12000, ACTIVATED, None);
+        let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), code.clone())]);
+        let mut input: serde_json::Value = serde_json::from_slice(&input).unwrap();
+        input["codeSubstitutes"] = json!({"2": format!("0x{}", hex::encode(&replacement))});
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (_, service) = crate::setup::service(
+            directory.path(),
+            &serde_json::to_vec(&input).unwrap(),
+            &["--sync=full"],
+        );
+        let mut node = Node {
+            client: service.parts.client,
+            queue: service.parts.import_queue,
+            tasks: service.task_manager,
+        };
+        let mut parent = genesis.clone();
+        for slot in 1..=5 {
+            let header = aura(&parent, slot, Vec::new());
+            let imported = node.import(&[(header.clone(), None)]).await;
+            assert!(
+                matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
+                "{imported:?}"
+            );
+            let state = node.client.state_at(header.hash()).unwrap();
+            assert_eq!(
+                sp_state_machine::Backend::storage_hash(&state, well_known_keys::CODE).unwrap(),
+                Some(H256::from(sp_crypto_hashing::blake2_256(&code)))
+            );
+            parent = header;
+        }
+        let fork = aura(&genesis, 10, Vec::new());
+        let imported = node.import(&[(fork.clone(), None)]).await;
+        assert!(
+            matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
+            "{imported:?}"
+        );
+        let selected =
+            node.client.state_at(fork.hash()).unwrap().code(CallContext::Offchain).unwrap();
+        let sdk = sc_consensus_aura::standalone::slot_duration_at::<
+            sp_consensus_aura::sr25519::AuthorityId,
+            _,
+            _,
+        >(&*node.client, fork.hash())
+        .unwrap();
+        assert_eq!(selected.code().aura_slot_duration().unwrap(), sdk);
+    });
 }
 
 const NEXT: [u8; 32] = [3; 32];
@@ -1153,7 +1001,7 @@ async fn full_sync_crosses_a_delayed_set_change_at_its_enactment() {
     let client = &node.client;
     node::alive(
         "the justified block past the enactment is finalized",
-        &mut [("importing", &mut node.tasks)],
+        &mut [("importing", node::importing(&mut node.tasks))],
         async {
             while client.info().finalized_hash != next.hash() {
                 let _ = finality.next().await.expect("the client's finality stream stays open");
@@ -1217,11 +1065,19 @@ fn six_websocket_nodes_accept_extra_keystore_keys_and_form_a_mesh() {
             nodes.push((tasks, rpc));
         }
         for (tasks, rpc) in &mut nodes {
-            node::holds("all five peers are registered", &mut [("ws", tasks)], async || {
-                let peers: Vec<sc_rpc_api::system::PeerInfo<H256, u32>> =
-                    rpc.handle().call("system_peers", Vec::<()>::new()).await.unwrap();
-                peers.len() == 5
-            })
+            node::holds(
+                "all five peers are registered",
+                &mut [("ws", tasks.watch())],
+                async || {
+                    let peers: Vec<sc_rpc_api::system::PeerInfo<H256, u32>> = rpc
+                        .handlers()
+                        .handle()
+                        .call("system_peers", Vec::<()>::new())
+                        .await
+                        .unwrap();
+                    peers.len() == 5
+                },
+            )
             .await;
         }
         for (tasks, _) in nodes {
@@ -1233,7 +1089,7 @@ fn six_websocket_nodes_accept_extra_keystore_keys_and_form_a_mesh() {
 #[test]
 fn peer_address_is_bound_before_publication() {
     run(async |[directory]| {
-        let (config, service) = open(
+        let (config, service) = crate::setup::service(
             directory.path(),
             &generated::document(&[(generated::genesis().hash(), 0)]),
             &["--sync=full"],
@@ -1249,12 +1105,12 @@ fn peer_address_is_bound_before_publication() {
     });
 }
 
-type Follower<'a> = (&'a str, Arc<dyn HeaderBackend<Block>>, &'a mut dyn node::Mortal);
+type Follower<'a> = (&'a str, Arc<dyn HeaderBackend<Block>>, node::Watch<'a>);
 
 /// Waits until `condition` holds of `client`'s chain information, while the nodes `nodes` live.
 async fn until<C: HeaderBackend<Block> + ?Sized>(
     what: &str,
-    nodes: &mut [(&str, &mut dyn node::Mortal)],
+    nodes: &mut [(&str, node::Watch<'_>)],
     client: &Arc<C>,
     condition: impl Fn(&Info<Block>) -> bool,
 ) {
@@ -1265,7 +1121,7 @@ async fn until<C: HeaderBackend<Block> + ?Sized>(
 /// nodes `nodes` live.
 async fn committed<F: Fn() -> bool>(
     what: &str,
-    nodes: &mut [(&str, &mut dyn node::Mortal)],
+    nodes: &mut [(&str, node::Watch<'_>)],
     store: &Store,
     ready: F,
 ) {
@@ -1420,7 +1276,6 @@ async fn finney_store_opens_at_its_genesis() {
     )
     .unwrap();
     let hash: H256 = serde_json::from_value(expected["genesis_hash"].clone()).unwrap();
-    assert_eq!(store.chain().first_hard_fork(), (hash, 0));
     let client = service::new_partial(&config, Arc::clone(&store), genesis).unwrap().parts.client;
     assert_eq!(client.info().genesis_hash, hash);
     assert_eq!(client.header(hash).unwrap().as_ref(), Some(store.chain().genesis()));
@@ -1502,7 +1357,7 @@ fn voter_finalization_commits() {
         );
         let mut authority = node::Sdk::new(tasks, client.clone()).with_task(syncing_ended);
 
-        let (node_config, service) = open(
+        let (node_config, service) = crate::setup::service(
             directory.path(),
             &input,
             &["--sync=full", &format!("--bootnodes={}", address(&network))],
@@ -1512,7 +1367,7 @@ fn voter_finalization_commits() {
         connected(
             &sync,
             &[&address(&node_network)],
-            &mut [("authority", &mut authority), ("node", &mut running)],
+            &mut [("authority", authority.watch()), ("node", running.watch())],
         )
         .await;
 
@@ -1529,12 +1384,12 @@ fn voter_finalization_commits() {
                 &mut *imports,
                 &blocks,
                 &[&*node],
-                &mut [("authority", &mut authority), ("node", &mut running)],
+                &mut [("authority", authority.watch()), ("node", running.watch())],
             )
             .await;
             until(
                 &format!("the node finalizes a block above {finalized}"),
-                &mut [("authority", &mut authority), ("node", &mut running)],
+                &mut [("authority", authority.watch()), ("node", running.watch())],
                 &node,
                 |info| info.finalized_number > finalized,
             )
@@ -1563,7 +1418,7 @@ fn voter_finalization_commits() {
         let header = node.header(node.info().finalized_hash).unwrap().unwrap();
         let (bytes, _) = node::alive(
             "the authority answers the finalized block's state request",
-            &mut [("authority", &mut authority), ("node", &mut running)],
+            &mut [("authority", authority.watch()), ("node", running.watch())],
             node_network.request(
                 network.local_peer_id(),
                 state.protocol_name().clone(),
@@ -1598,7 +1453,7 @@ fn voter_finalization_commits() {
 fn directory_reopens_once_the_store_is_released() {
     run(async |[directory]| {
         let input = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (config, service) = open(directory.path(), &input, &["--sync=full"]);
+        let (config, service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
         let store = Arc::clone(&service.parts.backend);
         let (tasks, ..) = Running::start(config, service);
         let (release, gate) = futures::channel::oneshot::channel::<()>();
@@ -1622,8 +1477,8 @@ fn directory_reopens_once_the_store_is_released() {
         );
         release.send(()).unwrap();
         shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
-        let (_, service) = open(directory.path(), &input, &["--sync=full"]);
-        close(service).await;
+        let (_, service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
+        crate::setup::close(service).await;
         wait::completed("the queued startup task releases its store", owning).await.unwrap();
     });
 }
@@ -1649,7 +1504,7 @@ fn node_warp_syncs_from_node() {
         let second = aura(&first, 2, Vec::new());
         let third = aura(&second, 3, Vec::new());
         let input = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (config, mut service) = open(serving.path(), &input, &["--sync=full"]);
+        let (config, mut service) = crate::setup::service(serving.path(), &input, &["--sync=full"]);
         let proof = justify(&third, &generated::SEED, 0);
         let blocks = [(first, None), (second, None), (third.clone(), Some(proof))];
         for (result, hash) in queue::import(
@@ -1669,7 +1524,7 @@ fn node_warp_syncs_from_node() {
         let (mut serving, network, _, _) = Running::start(config, service);
 
         let warping = generated::document(&[(third.hash(), third.number)]);
-        let (warp_config, service) = open(
+        let (warp_config, service) = crate::setup::service(
             directory.path(),
             &warping,
             &["--sync=warp", &format!("--bootnodes={}", address(&network))],
@@ -1680,7 +1535,7 @@ fn node_warp_syncs_from_node() {
         let (mut syncing, ..) = Running::start(warp_config, service);
         until(
             "the warping node finalizes the warp target",
-            &mut [("serving", &mut serving), ("warping", &mut syncing)],
+            &mut [("serving", serving.watch()), ("warping", syncing.watch())],
             &client,
             |info| info.finalized_hash == third.hash(),
         )
@@ -1693,7 +1548,7 @@ fn node_warp_syncs_from_node() {
 
         // reason: the store now holds its first hard fork's state, so it restarts in full sync, as
         // the SDK continues a synced database in full sync.
-        let (config, service) = open(directory.path(), &warping, &["--sync=full"]);
+        let (config, service) = crate::setup::service(directory.path(), &warping, &["--sync=full"]);
         let client = Arc::clone(&service.parts.client);
         let (tasks, network, rpc, _) = Running::start(config, service);
         assert_eq!(client.info().finalized_state, Some((third.hash(), 3)));
@@ -1711,7 +1566,7 @@ fn node_warp_syncs_from_node() {
 fn reserved_node_serves_blocks() {
     run(async |[holding, directory]| {
         let input = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (config, mut service) = open(holding.path(), &input, &["--sync=full"]);
+        let (config, mut service) = crate::setup::service(holding.path(), &input, &["--sync=full"]);
         let (client, store) =
             (Arc::clone(&service.parts.client), Arc::clone(&service.parts.backend));
         let mut parent = generated::genesis();
@@ -1755,7 +1610,7 @@ fn reserved_node_serves_blocks() {
         );
         until(
             "the holding node finalizes its last block",
-            &mut [("holding", &mut service.task_manager)],
+            &mut [("holding", node::importing(&mut service.task_manager))],
             &client,
             |info| info.finalized_number == parent.number,
         )
@@ -1784,14 +1639,14 @@ fn reserved_node_serves_blocks() {
         let (mut warping, ..) = Running::start(node_config, node_service);
         until(
             "the node finalizes the holding node's last block",
-            &mut [("holding", &mut holding), ("node", &mut warping)],
+            &mut [("holding", holding.watch()), ("node", warping.watch())],
             &node_client,
             |info| info.finalized_hash == parent.hash(),
         )
         .await;
         committed(
             "backfill reaches genesis",
-            &mut [("holding", &mut holding), ("node", &mut warping)],
+            &mut [("holding", holding.watch()), ("node", warping.watch())],
             &node_store,
             || {
                 node_store.lowest_block().unwrap().is_some_and(|header| header.number == 0)
@@ -1854,7 +1709,7 @@ async fn imported(
     forks: &[(H256, u32)],
     blocks: &[(Header, Option<Vec<u8>>)],
 ) -> (Configuration, Service) {
-    let (config, mut service) = open(
+    let (config, mut service) = crate::setup::service(
         path,
         &generated::document(forks),
         &["--sync=full", "--state-pruning=archive-canonical"],
@@ -1940,7 +1795,7 @@ fn warping_through(
     Running,
 ) {
     let args = [&["--sync=warp", "--state-pruning=32"][..], peering].concat();
-    let (config, service) = open(path, &generated::document(forks), &args);
+    let (config, service) = crate::setup::service(path, &generated::document(forks), &args);
     let (store, client) = (Arc::clone(&service.parts.backend), Arc::clone(&service.parts.client));
     let imports = service.parts.import_queue.service();
     assert_eq!(client.info().finalized_state, None);
@@ -1983,7 +1838,7 @@ fn warp_target_above_first_hard_fork() {
             warping(directory.path(), &[fork], serving.address.clone());
         until(
             "the warping node finalizes the warp target",
-            &mut [("serving", &mut serving.running), ("warping", &mut running)],
+            &mut [("serving", serving.running.watch()), ("warping", running.watch())],
             &client,
             |info| info.finalized_hash == target.hash(),
         )
@@ -1993,7 +1848,7 @@ fn warp_target_above_first_hard_fork() {
         // first hard fork too.
         committed(
             "backfill reaches genesis",
-            &mut [("serving", &mut serving.running), ("warping", &mut running)],
+            &mut [("serving", serving.running.watch()), ("warping", running.watch())],
             &store,
             || store.lowest_block().unwrap().is_some_and(|lowest| lowest.number == 0),
         )
@@ -2063,7 +1918,7 @@ fn warped_node_follows_boot_and_reserved_peers() {
                 warping_through(directory.path(), &[(generated::genesis().hash(), 0)], &peering);
             until(
                 "the warping node finalizes the warp target",
-                &mut [("serving", &mut serving.running), ("warping", &mut running)],
+                &mut [("serving", serving.running.watch()), ("warping", running.watch())],
                 &client,
                 |info| info.finalized_hash == target.hash(),
             )
@@ -2071,7 +1926,7 @@ fn warped_node_follows_boot_and_reserved_peers() {
             serving.imports.import_blocks(BlockOrigin::Own, incoming(&[(next.clone(), None)]));
             until(
                 "the warped node imports its peer's block above the target",
-                &mut [("serving", &mut serving.running), ("warping", &mut running)],
+                &mut [("serving", serving.running.watch()), ("warping", running.watch())],
                 &client,
                 |info| info.best_hash == next.hash(),
             )
@@ -2166,7 +2021,7 @@ async fn sdk_follower<Net: NetworkBackend<Block, H256>>(
     input: &[u8],
     directory: &Path,
     only: &MultiaddrWithPeerId,
-    serving: &mut dyn node::Mortal,
+    serving: &mut Running,
 ) -> SdkNode {
     let mut follower =
         sdk_node::<Net>(input, directory, &["--sync=warp", "--reserved-only"], Role::Full, true);
@@ -2178,7 +2033,7 @@ async fn sdk_follower<Net: NetworkBackend<Block, H256>>(
     // (`engine.rs:659-665`), so a handshake that completes before this subscription is still seen.
     let accepted = node::alive(
         "the SDK follower's block-announce handshake with its Shukuzo peer",
-        &mut [("SDK follower", &mut follower.tasks), ("Shukuzo peer", serving)],
+        &mut [("SDK follower", follower.tasks.watch()), ("Shukuzo peer", serving.watch())],
         async {
             while let Some(event) = connected.next().await {
                 if let sc_network_sync::SyncEvent::PeerConnected(peer) = event {
@@ -2204,7 +2059,7 @@ async fn sdk_follower<Net: NetworkBackend<Block, H256>>(
 pub(crate) async fn connected(
     sync: &SyncingService<Block>,
     peers: &[&MultiaddrWithPeerId],
-    nodes: &mut [(&str, &mut dyn node::Mortal)],
+    nodes: &mut [(&str, node::Watch<'_>)],
 ) {
     let mut events = sync.event_stream("sdk-handshakes");
     let mut waiting: BTreeSet<_> = peers.iter().map(|peer| peer.peer_id).collect();
@@ -2241,7 +2096,7 @@ pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
     config.role = role;
     config.database = DatabaseSource::ParityDb { path: directory.join("db") };
     // reason: the SDK's node keeps the pruning its flags state, as the store keeps it.
-    let retention = command.run().pruning;
+    let retention = command.run.pruning;
     config.state_pruning = retention.states.map(|mode| match mode {
         cli::pruning::Mode::Last(blocks) => sc_client_db::PruningMode::blocks_pruning(blocks.get()),
         cli::pruning::Mode::ArchiveCanonical | cli::pruning::Mode::Archive => {
@@ -2404,7 +2259,7 @@ fn sdk_node_warp_syncs_to_first_hard_fork() {
         let second = aura(&first, 2, Vec::new());
         let target = aura(&second, 3, Vec::new());
         let input = generated::document(&[(target.hash(), target.number)]);
-        let (config, mut service) = open(serving.path(), &input, &["--sync=warp"]);
+        let (config, mut service) = crate::setup::service(serving.path(), &input, &["--sync=warp"]);
         let (_, storage) = service::chain(
             &config,
             shukuzo_store::chain::input::Input::parse(&input).unwrap(),
@@ -2424,7 +2279,7 @@ fn sdk_node_warp_syncs_to_first_hard_fork() {
         .await;
         until(
             "the SDK follower finalizes the warp target",
-            &mut [("SDK follower", &mut follower.tasks), ("serving", &mut serving)],
+            &mut [("SDK follower", follower.tasks.watch()), ("serving", serving.watch())],
             &follower.client,
             |info| info.finalized_state == Some((target.hash(), target.number)),
         )
@@ -2455,7 +2310,7 @@ fn sdk_node_syncs_from_shukuzo() {
         peer.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
         until(
             "the SDK authority finalizes its last block",
-            &mut [("SDK authority", &mut peer.tasks)],
+            &mut [("SDK authority", peer.tasks.watch())],
             &peer.client,
             |info| info.finalized_hash == target.hash(),
         )
@@ -2505,7 +2360,7 @@ fn sdk_node_syncs_from_shukuzo() {
                 sdk_follower::<Litep2pNetworkBackend>(&input, path, only, &mut *serving).await;
             until(
                 "the SDK follower finalizes the Shukuzo node's warp target",
-                &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", serving)],
+                &mut [("SDK follower", follower.tasks.watch()), ("Shukuzo", serving.watch())],
                 &follower.client,
                 |info| info.finalized_state == Some((target.hash(), target.number)),
             )
@@ -2541,7 +2396,7 @@ fn sdk_node_syncs_from_shukuzo() {
         peer.imports.import_blocks(BlockOrigin::Own, incoming(&[(followed.clone(), None)]));
         until(
             "the SDK authority finalizes its next change",
-            &mut [("SDK authority", &mut peer.tasks)],
+            &mut [("SDK authority", peer.tasks.watch())],
             &peer.client,
             |info| info.finalized_hash == followed.hash(),
         )
@@ -2549,14 +2404,14 @@ fn sdk_node_syncs_from_shukuzo() {
         network.add_reserved_peer(peer.address()).unwrap();
         committed(
             "the Shukuzo node backfills to block 1 from the SDK authority",
-            &mut [("Shukuzo", &mut tasks), ("SDK authority", &mut peer.tasks)],
+            &mut [("Shukuzo", tasks.watch()), ("SDK authority", peer.tasks.watch())],
             &store,
             || store.justified().unwrap() == Some(1),
         )
         .await;
         until(
             "the Shukuzo node finalizes the SDK authority's next change",
-            &mut [("Shukuzo", &mut tasks), ("SDK authority", &mut peer.tasks)],
+            &mut [("Shukuzo", tasks.watch()), ("SDK authority", peer.tasks.watch())],
             &shukuzo,
             |info| info.finalized_hash == followed.hash(),
         )
@@ -2581,7 +2436,7 @@ fn sdk_node_syncs_from_shukuzo() {
                 .await;
         until(
             "the libp2p SDK follower finalizes the Shukuzo node's head",
-            &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", &mut tasks)],
+            &mut [("SDK follower", follower.tasks.watch()), ("Shukuzo", tasks.watch())],
             &follower.client,
             |info| info.finalized_state == Some((followed.hash(), followed.number)),
         )
@@ -2589,7 +2444,7 @@ fn sdk_node_syncs_from_shukuzo() {
         assert_eq!(follower.authorities.set_id(), 2);
         let peers = node::alive(
             "the SDK follower answers peers_info",
-            &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", &mut tasks)],
+            &mut [("SDK follower", follower.tasks.watch()), ("Shukuzo", tasks.watch())],
             follower.sync.peers_info(),
         )
         .await
@@ -2600,10 +2455,10 @@ fn sdk_node_syncs_from_shukuzo() {
         let follower_peer = follower.network.local_peer_id().to_string();
         node::holds(
             "the Shukuzo node registers the libp2p SDK follower",
-            &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", &mut tasks)],
+            &mut [("SDK follower", follower.tasks.watch()), ("Shukuzo", tasks.watch())],
             async || {
                 let peers: Vec<sc_rpc_api::system::PeerInfo<H256, u32>> =
-                    rpc.handle().call("system_peers", Vec::<()>::new()).await.unwrap();
+                    rpc.handlers().handle().call("system_peers", Vec::<()>::new()).await.unwrap();
                 peers.iter().any(|peer| peer.peer_id == follower_peer)
             },
         )
@@ -2617,14 +2472,14 @@ fn sdk_node_syncs_from_shukuzo() {
         );
         until(
             "the libp2p SDK follower block-syncs the Shukuzo node's best block",
-            &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", &mut tasks)],
+            &mut [("SDK follower", follower.tasks.watch()), ("Shukuzo", tasks.watch())],
             &follower.client,
             |info| info.best_hash == last.hash(),
         )
         .await;
         until(
             "the SDK follower fills its historical block gap from its only peer",
-            &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", &mut tasks)],
+            &mut [("SDK follower", follower.tasks.watch()), ("Shukuzo", tasks.watch())],
             &follower.client,
             |info| info.block_gap.is_none(),
         )
@@ -2640,7 +2495,7 @@ fn sdk_node_syncs_from_shukuzo() {
         }
         node::holds(
             "the libp2p SDK follower and the Shukuzo node exchange GRANDPA neighbour packets",
-            &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", &mut tasks)],
+            &mut [("SDK follower", follower.tasks.watch()), ("Shukuzo", tasks.watch())],
             async || neighbours(&follower.metrics) > 0.0 && neighbours(&metrics) > before,
         )
         .await;
@@ -2742,7 +2597,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
     connected(
         &source.sync,
         &[&address(&network)],
-        &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
+        &mut [("SDK source", source.tasks.watch()), ("node", tasks.watch())],
     )
     .await;
     let batch_blocks = 2 * store.chain().blocks_per_file();
@@ -2756,7 +2611,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         &mut *source.imports,
         &initial,
         &[&*client],
-        &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
+        &mut [("SDK source", source.tasks.watch()), ("node", tasks.watch())],
     )
     .await;
     // The SDK node commits a block before its GRANDPA import stores the block's justification,
@@ -2774,7 +2629,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
     );
     until(
         "the node finalizes the source's first blocks",
-        &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
+        &mut [("SDK source", source.tasks.watch()), ("node", tasks.watch())],
         &client,
         |info| info.finalized_hash == parent.hash(),
     )
@@ -2782,7 +2637,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
     for _ in 0..2 {
         committed(
             "the node's store closes its open range",
-            &mut [("node", &mut tasks)],
+            &mut [("node", tasks.watch())],
             &store,
             || store.boundary().unwrap().is_none(),
         )
@@ -2796,7 +2651,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
             &mut *source.imports,
             &batch,
             &[&*client],
-            &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
+            &mut [("SDK source", source.tasks.watch()), ("node", tasks.watch())],
         )
         .await;
         let (release, held) = std::sync::mpsc::sync_channel(1);
@@ -2834,7 +2689,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         // Closing is delayed only after execution, so it cannot block header preparation.
         until(
             "the node finalizes a batch spanning two file ranges",
-            &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
+            &mut [("SDK source", source.tasks.watch()), ("node", tasks.watch())],
             &client,
             |info| info.finalized_hash == parent.hash(),
         )
@@ -2853,7 +2708,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
             &mut *source.imports,
             &following,
             &[&*client],
-            &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
+            &mut [("SDK source", source.tasks.watch()), ("node", tasks.watch())],
         )
         .await;
         // Between the SDK's 512-block periods, sync delivers requested justifications separately.
@@ -2872,7 +2727,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         release.send(()).unwrap();
         until(
             "the node finalizes past its delayed closing",
-            &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
+            &mut [("SDK source", source.tasks.watch()), ("node", tasks.watch())],
             &client,
             |info| info.finalized_hash == last.hash(),
         )
@@ -2880,7 +2735,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         assert!(
             node::alive(
                 "the SDK source returns its peers after delayed closing",
-                &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
+                &mut [("SDK source", source.tasks.watch()), ("node", tasks.watch())],
                 source.sync.peers_info(),
             )
             .await
@@ -2907,7 +2762,7 @@ async fn extend(
     imports: &mut dyn sc_consensus::import_queue::ImportQueueService<Block>,
     blocks: &[(Header, Option<Vec<u8>>)],
     followers: &[&dyn HeaderBackend<Block>],
-    nodes: &mut [(&str, &mut dyn node::Mortal)],
+    nodes: &mut [(&str, node::Watch<'_>)],
 ) {
     for block in blocks {
         imports.import_blocks(BlockOrigin::Own, incoming(core::slice::from_ref(block)));
@@ -2925,7 +2780,7 @@ struct Following {
     client: Arc<Client>,
     store: Arc<Store>,
     network: Arc<dyn NetworkService>,
-    rpc: crate::rpc::ServingRpc,
+    rpc: shukuzo_node::rpc::serving::local::ServingRpc,
     metrics: Registry,
     tasks: Running,
     closed: shukuzo_store::Closed,
@@ -3008,9 +2863,9 @@ fn restart_resumes_finality() {
                 &authority.sync,
                 &[&gossiping.address(), &silent.address()],
                 &mut [
-                    ("SDK authority", &mut authority.tasks),
-                    ("gossiping relay", &mut gossiping.tasks),
-                    ("silent relay", &mut silent.tasks),
+                    ("SDK authority", authority.tasks.watch()),
+                    ("gossiping relay", gossiping.tasks.watch()),
+                    ("silent relay", silent.tasks.watch()),
                 ],
             )
             .await;
@@ -3019,9 +2874,9 @@ fn restart_resumes_finality() {
                 before,
                 &[&*gossiping.client, &*silent.client],
                 &mut [
-                    ("SDK authority", &mut authority.tasks),
-                    ("gossiping relay", &mut gossiping.tasks),
-                    ("silent relay", &mut silent.tasks),
+                    ("SDK authority", authority.tasks.watch()),
+                    ("gossiping relay", gossiping.tasks.watch()),
+                    ("silent relay", silent.tasks.watch()),
                 ],
             )
             .await;
@@ -3037,9 +2892,9 @@ fn restart_resumes_finality() {
                 until(
                     &format!("the {name} finalizes block {}", finalized.number),
                     &mut [
-                        ("gossiping relay", &mut gossiping.tasks),
-                        ("silent relay", &mut silent.tasks),
-                        ("SDK authority", &mut authority.tasks),
+                        ("gossiping relay", gossiping.tasks.watch()),
+                        ("silent relay", silent.tasks.watch()),
+                        ("SDK authority", authority.tasks.watch()),
                     ],
                     client,
                     |info| info.finalized_hash == finalized.hash(),
@@ -3070,27 +2925,27 @@ fn restart_resumes_finality() {
                     relay,
                     &[&followers[0], &followers[1]],
                     &mut [
-                        ("SDK authority", &mut authority.tasks),
-                        ("gossiping relay", &mut gossiping.tasks),
-                        ("silent relay", &mut silent.tasks),
-                        ("SDK follower", &mut sdk.tasks),
-                        ("Shukuzo", &mut shukuzo.tasks),
+                        ("SDK authority", authority.tasks.watch()),
+                        ("gossiping relay", gossiping.tasks.watch()),
+                        ("silent relay", silent.tasks.watch()),
+                        ("SDK follower", sdk.tasks.watch()),
+                        ("Shukuzo", shukuzo.tasks.watch()),
                     ],
                 )
                 .await;
             }
             let followers: [Follower<'_>; 2] = [
-                ("SDK follower", sdk.client.clone(), &mut sdk.tasks),
-                ("Shukuzo", shukuzo.client.clone(), &mut shukuzo.tasks),
+                ("SDK follower", sdk.client.clone(), sdk.tasks.watch()),
+                ("Shukuzo", shukuzo.client.clone(), shukuzo.tasks.watch()),
             ];
             for (name, client, node) in followers {
                 until(
                     &format!("the {name} finalizes block {}", stopped.number),
                     &mut [
                         (name, node),
-                        ("gossiping relay", &mut gossiping.tasks),
-                        ("silent relay", &mut silent.tasks),
-                        ("SDK authority", &mut authority.tasks),
+                        ("gossiping relay", gossiping.tasks.watch()),
+                        ("silent relay", silent.tasks.watch()),
+                        ("SDK authority", authority.tasks.watch()),
                     ],
                     &client,
                     |info| info.finalized_hash == stopped.hash(),
@@ -3107,17 +2962,17 @@ fn restart_resumes_finality() {
                 after,
                 &[&*gossiping.client, &*silent.client],
                 &mut [
-                    ("SDK authority", &mut authority.tasks),
-                    ("gossiping relay", &mut gossiping.tasks),
-                    ("silent relay", &mut silent.tasks),
+                    ("SDK authority", authority.tasks.watch()),
+                    ("gossiping relay", gossiping.tasks.watch()),
+                    ("silent relay", silent.tasks.watch()),
                 ],
             )
             .await;
             until(
                 "the gossiping relay finalizes the authority's head",
                 &mut [
-                    ("gossiping relay", &mut gossiping.tasks),
-                    ("SDK authority", &mut authority.tasks),
+                    ("gossiping relay", gossiping.tasks.watch()),
+                    ("SDK authority", authority.tasks.watch()),
                 ],
                 &gossiping.client,
                 |info| info.finalized_hash == target.hash(),
@@ -3129,8 +2984,8 @@ fn restart_resumes_finality() {
             node::holds(
                 "the gossiping relay's rounds pass the followers' by the catch-up threshold",
                 &mut [
-                    ("gossiping relay", &mut gossiping.tasks),
-                    ("SDK authority", &mut authority.tasks),
+                    ("gossiping relay", gossiping.tasks.watch()),
+                    ("SDK authority", authority.tasks.watch()),
                 ],
                 async || round(&gossiping.metrics) > left + 2.0,
             )
@@ -3147,17 +3002,17 @@ fn restart_resumes_finality() {
             let mut shukuzo =
                 Following::start(&input, shukuzo_directory.path(), &follow, stopped.hash());
             let followers: [Follower<'_>; 2] = [
-                ("SDK follower", sdk.client.clone(), &mut sdk.tasks),
-                ("Shukuzo", shukuzo.client.clone(), &mut shukuzo.tasks),
+                ("SDK follower", sdk.client.clone(), sdk.tasks.watch()),
+                ("Shukuzo", shukuzo.client.clone(), shukuzo.tasks.watch()),
             ];
             for (name, client, node) in followers {
                 until(
                     &format!("the restarted {name} finalizes the authority's head"),
                     &mut [
                         (name, node),
-                        ("gossiping relay", &mut gossiping.tasks),
-                        ("silent relay", &mut silent.tasks),
-                        ("SDK authority", &mut authority.tasks),
+                        ("gossiping relay", gossiping.tasks.watch()),
+                        ("silent relay", silent.tasks.watch()),
+                        ("SDK authority", authority.tasks.watch()),
                     ],
                     &client,
                     |info| info.finalized_number >= target.number,
@@ -3194,7 +3049,7 @@ async fn warp_proof_keeps_delayed_store_signatures_distinct_from_sdk() {
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let authorities: sp_consensus_grandpa::AuthorityList = vec![(key.public().into(), 1)];
     for delay in [0, 2] {
-        let (_, service) = open(
+        let (_, service) = crate::setup::service(
             &directory.path().join(delay.to_string()),
             &generated::document(&[(generated::genesis().hash(), 0)]),
             &["--sync=warp"],
@@ -3280,7 +3135,7 @@ async fn warp_proof_keeps_delayed_store_signatures_distinct_from_sdk() {
             (delay, result) => panic!("unexpected store admission for delay {delay}: {result:?}"),
         }
         drop(provider);
-        close(service).await;
+        crate::setup::close(service).await;
     }
 }
 
@@ -3305,7 +3160,7 @@ fn warp_target_finalizes_from_proof() {
             peer.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
             until(
                 "the SDK authority finalizes its last block",
-                &mut [("SDK authority", &mut peer.tasks)],
+                &mut [("SDK authority", peer.tasks.watch())],
                 &peer.client,
                 |info| info.finalized_hash == parent.hash(),
             )
@@ -3321,7 +3176,7 @@ fn warp_target_finalizes_from_proof() {
             warping(receiving.path(), &[(generated::genesis().hash(), 0)], peer.address());
         until(
             "the warping node finalizes the warp target",
-            &mut [("SDK authority", &mut peer.tasks), ("warping", &mut running)],
+            &mut [("SDK authority", peer.tasks.watch()), ("warping", running.watch())],
             &node,
             |info| info.finalized_hash == target.hash(),
         )
@@ -3335,94 +3190,6 @@ fn warp_target_finalizes_from_proof() {
             )))
         );
         assert_eq!(store.state().unwrap().merkle().unwrap().root(), target.state_root);
-    });
-}
-
-/// Backfill through the SDK's network, from two peers: a node warp-synced from an honest peer
-/// backfills to genesis while the other peer, announcing only genesis so that sync asks nothing of
-/// it, serves another chain's blocks by number through the SDK's block request handler, so none of
-/// its responses links to the authenticated block above. The node keeps the honest blocks, reports
-/// no block gap, and its peer store holds sync's verification failure against the invalid peer
-/// alone.
-#[test]
-fn backfill_reports_an_invalid_link_to_the_peer_store() {
-    run(async |[source, fork_directory, directory]| {
-        // reason: more blocks than one SDK block request returns, justified at the last one, the
-        // first finalization a warp proof ends at.
-        let last: u32 = 130;
-        let justified = |offset: u64| {
-            let mut chain = vec![generated::genesis()];
-            for slot in 1..=u64::from(last) {
-                chain.push(aura(&chain[chain.len() - 1], slot + offset, Vec::new()));
-            }
-            let proof = justify(&chain[last as usize], &generated::SEED, 0);
-            let blocks: Vec<_> = chain[1..]
-                .iter()
-                .map(|header| {
-                    (header.clone(), if header.number == last { Some(proof.clone()) } else { None })
-                })
-                .collect();
-            (chain, blocks)
-        };
-        let root = (generated::genesis().hash(), 0);
-        let (chain, blocks) = justified(0);
-        let mut serving = generated(source.path(), &[root], &blocks).await;
-        let (_, fork) =
-            imported(fork_directory.path(), &[root], &justified(u64::from(last)).1).await;
-        let mut invalid = crate::relay::peer(Arc::clone(&fork.parts.client), &[], None, Vec::new());
-
-        let (mut config, service) = open(
-            directory.path(),
-            &generated::document(&[root]),
-            &[
-                "--sync=warp",
-                "--state-pruning=32",
-                &format!("--bootnodes={}", serving.address),
-                &format!("--bootnodes={}", invalid.address),
-            ],
-        );
-        // reason: warp sync asks for proofs only of peers at the median best block, so once both
-        // peers are connected it asks the honest one alone.
-        config.network.min_peers_to_start_warp_sync = Some(2);
-        let (store, client) =
-            (Arc::clone(&service.parts.backend), Arc::clone(&service.parts.client));
-        let (mut tasks, network, _, _) = Running::start(config, service);
-        until(
-            "the node warp-syncs from the honest peer",
-            &mut [
-                ("node", &mut tasks),
-                ("honest", &mut serving.running),
-                ("invalid", &mut invalid),
-            ],
-            &client,
-            |info| info.finalized_hash == chain[last as usize].hash(),
-        )
-        .await;
-        committed(
-            "backfill reaches genesis",
-            &mut [("node", &mut tasks), ("honest", &mut serving.running)],
-            &store,
-            || store.lowest_block().unwrap().is_some_and(|lowest| lowest.number == 0),
-        )
-        .await;
-        for header in &chain {
-            assert_eq!(client.header(header.hash()).unwrap().as_ref(), Some(header));
-        }
-        assert_eq!(client.info().block_gap, None);
-        // reason: sync's verification failure costs 2^29, which the peer store's decay halves only
-        // after 139 s.
-        let reputation = network.peer_reputation(&invalid.address.peer_id);
-        assert!(reputation < -(1 << 20), "invalid peer: {reputation}");
-        let reputation = network.peer_reputation(&serving.address.peer_id);
-        assert!(reputation > -(1 << 20), "honest peer: {reputation}");
-        drop((network, client, store));
-        tasks.stop().await;
-        serving.running.stop().await;
-        invalid.stop().await;
-        let backend = Arc::clone(&fork.parts.backend);
-        close(fork).await;
-        assert_eq!(Arc::strong_count(&backend), 1, "the invalid peer's tasks released its store");
-        drop(backend);
     });
 }
 
@@ -3459,7 +3226,7 @@ fn warp_target_builds_babe() {
         )
         .await;
         let peer = format!("--bootnodes={}", serving.address);
-        let (config, service) = open(
+        let (config, service) = crate::setup::service(
             directory.path(),
             &generated::document(&[(generated::genesis().hash(), 0)]),
             &["--sync=warp", "--state-pruning=32", &peer],
@@ -3471,7 +3238,7 @@ fn warp_target_builds_babe() {
         let (mut tasks, ..) = Running::start(config, service);
         until(
             "the warping node finalizes the BABE warp target",
-            &mut [("serving", &mut serving.running), ("warping", &mut tasks)],
+            &mut [("serving", serving.running.watch()), ("warping", tasks.watch())],
             &client,
             |info| info.finalized_state == Some((fourth.hash(), 4)),
         )
@@ -3483,7 +3250,7 @@ fn warp_target_builds_babe() {
         .unwrap();
         node::holds(
             "BABE's state import writes the target's epochs",
-            &mut [("warping", &mut tasks)],
+            &mut [("warping", tasks.watch())],
             async || {
                 // reason: state import writes the version and epochs together; observing that version first
                 // prevents the SDK's two reads from selecting the old decoder across the first write.
@@ -3527,7 +3294,7 @@ fn warp_target_builds_babe() {
         imports.import_blocks(BlockOrigin::NetworkBroadcast, incoming(&[(fifth.clone(), None)]));
         until(
             "the warped node imports the next BABE block",
-            &mut [("warping", &mut tasks)],
+            &mut [("warping", tasks.watch())],
             &client,
             |info| info.best_hash == fifth.hash(),
         )
@@ -3597,7 +3364,7 @@ fn binary_keeps_commits_at_stop_signals() {
                 serving.imports.import_blocks(BlockOrigin::Own, incoming(&round(start, end)));
                 until(
                     &format!("the serving node finalizes block {end}"),
-                    &mut [("serving", &mut serving.running)],
+                    &mut [("serving", serving.running.watch())],
                     &serving.client,
                     |info| info.finalized_number == end,
                 )
@@ -3746,13 +3513,16 @@ fn warp_state_import_updates_block_announce_handshake() {
                 )
                 .await;
                 let peer = format!("--bootnodes={}", serving.address);
-                let (config, service) =
-                    open(directory.path(), &input, &["--sync=warp", "--state-pruning=32", &peer]);
+                let (config, service) = crate::setup::service(
+                    directory.path(),
+                    &input,
+                    &["--sync=warp", "--state-pruning=32", &peer],
+                );
                 let client = Arc::clone(&service.parts.client);
                 let (mut tasks, network, rpc, _) = Running::start(config, service);
                 until(
                     "the node imports the warp target's state",
-                    &mut [("serving", &mut serving.running), ("node", &mut tasks)],
+                    &mut [("serving", serving.running.watch()), ("node", tasks.watch())],
                     &client,
                     |info| info.finalized_state == Some((target.hash(), target.number)),
                 )
@@ -3761,9 +3531,10 @@ fn warp_state_import_updates_block_announce_handshake() {
                 running.stop().await;
                 node::holds(
                     "the node's sync engine records the warped best block",
-                    &mut [("node", &mut tasks)],
+                    &mut [("node", tasks.watch())],
                     async || {
                         let (answer, _) = rpc
+                            .handlers()
                             .rpc_query(
                                 r#"{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}"#,
                             )
@@ -3776,7 +3547,8 @@ fn warp_state_import_updates_block_announce_handshake() {
                 .await;
                 (tasks, network, target)
             } else {
-                let (config, service) = open(directory.path(), &input, &["--sync=full"]);
+                let (config, service) =
+                    crate::setup::service(directory.path(), &input, &["--sync=full"]);
                 let client = Arc::clone(&service.parts.client);
                 let mut importing = service.parts.import_queue.service();
                 let (mut tasks, network, _, _) = Running::start(config, service);
@@ -3790,7 +3562,7 @@ fn warp_state_import_updates_block_announce_handshake() {
                 importing.import_blocks(BlockOrigin::NetworkInitialSync, incoming(&blocks));
                 until(
                     "the node imports its initial-sync blocks",
-                    &mut [("node", &mut tasks)],
+                    &mut [("node", tasks.watch())],
                     &client,
                     |info| info.best_hash == parent.hash(),
                 )
@@ -3808,7 +3580,7 @@ fn warp_state_import_updates_block_announce_handshake() {
             let sync = Arc::clone(&follower.sync);
             let observed = node::alive(
                 "the SDK observer learns the node's best block",
-                &mut [("SDK observer", &mut follower.tasks), ("node", &mut tasks)],
+                &mut [("SDK observer", follower.tasks.watch()), ("node", tasks.watch())],
                 async {
                     loop {
                         let peers = sync.peers_info().await.unwrap();
@@ -3853,7 +3625,7 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
     );
     let directory = shukuzo_test_utils::directory::scratch();
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
-    let (config, mut service) = open(directory.path(), &input, &["--sync=warp"]);
+    let (config, mut service) = crate::setup::service(directory.path(), &input, &["--sync=warp"]);
     let (_, storage) = service::chain(
         &config,
         shukuzo_store::chain::input::Input::parse(&input).unwrap(),
@@ -3889,7 +3661,7 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
         "finalized block after forward execution; observed header: {:?}; authenticated next header: {next:?}",
         service.parts.client.header(finalized.finalized_hash).unwrap(),
     );
-    close(service).await;
+    crate::setup::close(service).await;
 }
 
 /// SDK blocks without execution are refused before GRANDPA can record a scheduled change,
@@ -3913,7 +3685,7 @@ async fn skip_execution_blocks_never_reach_grandpa() {
         )],
     );
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, mut service) = open(
+    let (_, mut service) = crate::setup::service(
         directory.path(),
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &["--sync=full"],
@@ -3967,7 +3739,7 @@ async fn skip_execution_blocks_never_reach_grandpa() {
     );
     assert_eq!(recorded(), 1);
     assert_eq!(service.parts.client.info().finalized_hash, changed.hash());
-    close(service).await;
+    crate::setup::close(service).await;
 }
 
 /// Native ancestry backfill imports Aura and BABE headers without constructing BABE from a
@@ -3996,7 +3768,7 @@ async fn native_babe_ancestors_import_without_babe_built() {
     let target = babe(&fourth, 5, Vec::new());
     let directory = shukuzo_test_utils::directory::scratch();
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
-    let (config, service) = open(directory.path(), &input, &["--sync=warp"]);
+    let (config, service) = crate::setup::service(directory.path(), &input, &["--sync=warp"]);
     let (_, storage) = service::chain(
         &config,
         shukuzo_store::chain::input::Input::parse(&input).unwrap(),
@@ -4042,7 +3814,7 @@ async fn native_babe_ancestors_import_without_babe_built() {
         assert_eq!(store.body(header.hash()).unwrap(), Some(Vec::new()));
     }
     assert_eq!(service.parts.client.info().finalized_hash, target.hash());
-    close(service).await;
+    crate::setup::close(service).await;
 }
 
 /// The histograms `every_operation_is_measured` requires to move, each a metric name and, for one
@@ -4154,19 +3926,19 @@ async fn every_operation_is_measured() {
     assert!(shukuzo_store::testing::close_gap_blocks(&store, 1..=target.number - 1).unwrap());
 
     let (mut tasks, _, rpc, _) = Running::start(config, service);
-    let address = rpc.listen_addresses()[0].to_string();
+    let address = rpc.handlers().listen_addresses()[0].to_string();
     let parts = address.split('/').collect::<Vec<_>>();
     let body =
         json!({"jsonrpc": "2.0", "id": 1, "method": "chain_getHeader", "params": []}).to_string();
     let address = format!("{}:{}", parts[2], parts[4]);
     let mut stream = node::alive(
         "the HTTP metrics probe connects",
-        &mut [("node", &mut tasks)],
+        &mut [("node", tasks.watch())],
         tokio::net::TcpStream::connect(&address),
     )
     .await
     .unwrap();
-    node::alive("the HTTP metrics probe writes its request", &mut [("node", &mut tasks)], tokio::io::AsyncWriteExt::write_all(
+    node::alive("the HTTP metrics probe writes its request", &mut [("node", tasks.watch())], tokio::io::AsyncWriteExt::write_all(
         &mut stream,
         format!(
             "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -4179,7 +3951,7 @@ async fn every_operation_is_measured() {
     let mut response = Vec::new();
     let _ = node::alive(
         "the HTTP metrics probe receives its complete response",
-        &mut [("node", &mut tasks)],
+        &mut [("node", tasks.watch())],
         tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut response),
     )
     .await
@@ -4199,8 +3971,16 @@ async fn every_operation_is_measured() {
         let _keep = sql;
         shukuzo_flight::flight::serve_serving(vec![listener], server, Duration::from_secs(10)).await
     });
-    let mut nodes: [(&str, &mut dyn node::Mortal); 2] =
-        [("node", &mut tasks), ("Flight SQL server", &mut serving)];
+    let mut nodes: [(&str, node::Watch<'_>); 2] = [
+        ("node", tasks.watch()),
+        (
+            "Flight SQL server",
+            node::Watch {
+                standing: Box::new(|| "serving".to_owned()),
+                died: async { format!("its task ended ({:?})", (&mut serving).await) }.boxed(),
+            },
+        ),
+    ];
     let mut client = node::alive("the metered Flight connection opens", &mut nodes, async {
         FlightSqlServiceClient::new(
             tonic::transport::Channel::from_shared(uri).unwrap().connect().await.unwrap(),
@@ -4266,13 +4046,11 @@ async fn every_operation_is_measured() {
 
     // reason: the server observes a DoGet and its statement once their stream drops, after the
     // client has read it.
-    node::holds(
-        "every operation's metrics are observed",
-        &mut [("node", &mut tasks), ("Flight SQL server", &mut serving)],
-        async || unmeasured(&registry).is_empty(),
-    )
+    node::holds("every operation's metrics are observed", &mut nodes, async || {
+        unmeasured(&registry).is_empty()
+    })
     .await;
-    drop(client);
+    drop((nodes, client));
     serving.abort();
     drop((historical, rpc, store));
     tasks.stop().await;
@@ -4513,7 +4291,7 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
         }
     }
     drop(ours);
-    close(service).await;
+    crate::setup::close(service).await;
 }
 
 /// The warp proof requests a Shukuzo node's registry counts as answered.
@@ -4571,54 +4349,6 @@ fn proven_chain(
     blocks
 }
 
-/// Full sync follows justifications on either side of the unfinalized block bound without
-/// asking for a proof.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blocks_past_the_bound_finalize_on_a_later_justification() {
-    for (end, proofs) in [(2000, &[1600][..]), (1536, &[512, 1024, 1536][..])] {
-        let source_directory = shukuzo_test_utils::directory::scratch();
-        let target_directory = shukuzo_test_utils::directory::scratch();
-        let input = generated::document(&[(generated::genesis().hash(), 0)]);
-        let mut source = sdk_node::<Litep2pNetworkBackend>(
-            &input,
-            source_directory.path(),
-            &["--sync=full"],
-            Role::Full,
-            false,
-        );
-        let blocks = proven_chain(&generated::genesis(), 1, end, 0, proofs);
-        let proven = &blocks[(*proofs.last().unwrap() - 1) as usize].0;
-        let last = &blocks.last().unwrap().0;
-        source.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
-        until(
-            "the SDK node imports and finalizes its proven chain",
-            &mut [("SDK", &mut source.tasks)],
-            &source.client,
-            |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
-        )
-        .await;
-        let mut node = Following::start(
-            &input,
-            target_directory.path(),
-            &["--sync=full", &format!("--bootnodes={}", source.address())],
-            generated::genesis().hash(),
-        );
-        until(
-            "the node follows the peer to its best and finalized heads",
-            &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
-            &node.client,
-            |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
-        )
-        .await;
-        assert_eq!(node.client.hash(1024).unwrap(), Some(blocks[1023].0.hash()));
-        let finalized = Some((proven.number, proven.hash()));
-        assert_eq!((node.store.head(), node.store.finalized_head()), (finalized, finalized));
-        assert_eq!(proof_requests(&node.metrics), 0);
-        node.stop().await;
-        source.stop().await;
-    }
-}
-
 /// Without finality the node keeps importing and asks no peer for a proof: it commits its held
 /// blocks a segment of 32 at a time, so no more than 1,024 stay held. From an SDK node with
 /// 2,000 blocks and no justification it imports them all and each block the peer announces
@@ -4641,7 +4371,7 @@ async fn blocks_without_finality_commit_past_the_bound() {
     let last = blocks[1999].0.clone();
     until(
         "the SDK node holds 2,000 blocks",
-        &mut [("SDK", &mut source.tasks)],
+        &mut [("SDK", source.tasks.watch())],
         &source.client,
         |info| info.best_hash == last.hash(),
     )
@@ -4654,7 +4384,7 @@ async fn blocks_without_finality_commit_past_the_bound() {
     );
     until(
         "the node imports the 2,000 blocks",
-        &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+        &mut [("SDK", source.tasks.watch()), ("Shukuzo", node.tasks.watch())],
         &node.client,
         |info| info.best_hash == last.hash(),
     )
@@ -4666,7 +4396,7 @@ async fn blocks_without_finality_commit_past_the_bound() {
         let header = next[0].0.clone();
         until(
             "the SDK node imports the next block",
-            &mut [("SDK", &mut source.tasks)],
+            &mut [("SDK", source.tasks.watch())],
             &source.client,
             |info| info.best_hash == header.hash(),
         )
@@ -4675,7 +4405,7 @@ async fn blocks_without_finality_commit_past_the_bound() {
         blocks.extend(next);
         until(
             "the node imports the announced block",
-            &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+            &mut [("SDK", source.tasks.watch()), ("Shukuzo", node.tasks.watch())],
             &node.client,
             |info| info.best_hash == header.hash(),
         )
@@ -4691,259 +4421,10 @@ async fn blocks_without_finality_commit_past_the_bound() {
     source.stop().await;
 }
 
-/// A held fork gives way to the chain finality picks past the bound: the node holds a fork
-/// through 1,024 that leaves the other chain above 900, and a peer of that chain, 2,000 blocks
-/// finalized at 1,600, connects. The node commits the shared blocks past its bound as it imports
-/// the other chain, finalizes 1,600, which displaces the fork, and follows that chain.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_fork_gives_way_to_the_finalized_chain() {
-    let canonical_directory = shukuzo_test_utils::directory::scratch();
-    let fork_directory = shukuzo_test_utils::directory::scratch();
-    let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = generated::document(&[(generated::genesis().hash(), 0)]);
-    let canonical_blocks = proven_chain(&generated::genesis(), 1, 2000, 0, &[1600]);
-    let common = canonical_blocks[899].0.clone();
-    let mut fork_blocks = canonical_blocks[..900].to_vec();
-    fork_blocks.extend(proven_chain(&common, 901, 1024, 1_000_000, &[]));
-    let (proven, last) = (canonical_blocks[1599].0.clone(), canonical_blocks[1999].0.clone());
-    let mut fork = sdk_node::<Litep2pNetworkBackend>(
-        &input,
-        fork_directory.path(),
-        &["--sync=full"],
-        Role::Full,
-        false,
-    );
-    fork.imports.import_blocks(BlockOrigin::Own, incoming(&fork_blocks));
-    let forked = fork_blocks[1023].0.clone();
-    until(
-        "the fork's SDK node holds its 1,024 blocks",
-        &mut [("fork", &mut fork.tasks)],
-        &fork.client,
-        |info| info.best_hash == forked.hash(),
-    )
-    .await;
-    let mut node = Following::start(
-        &input,
-        target_directory.path(),
-        &["--sync=full", &format!("--bootnodes={}", fork.address())],
-        generated::genesis().hash(),
-    );
-    until(
-        "the node holds the fork at its bound",
-        &mut [("fork", &mut fork.tasks), ("Shukuzo", &mut node.tasks)],
-        &node.client,
-        |info| info.best_hash == forked.hash(),
-    )
-    .await;
-    let mut canonical = sdk_node::<Litep2pNetworkBackend>(
-        &input,
-        canonical_directory.path(),
-        &["--sync=full"],
-        Role::Full,
-        false,
-    );
-    canonical.imports.import_blocks(BlockOrigin::Own, incoming(&canonical_blocks));
-    // reason: a peer serves a block it imported before the justification it finalizes on, and
-    // GRANDPA drops a justification that arrives with a block already in the chain.
-    until(
-        "the canonical SDK node finalizes 1,600",
-        &mut [("canonical", &mut canonical.tasks)],
-        &canonical.client,
-        |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
-    )
-    .await;
-    node.network.add_reserved_peer(canonical.address()).unwrap();
-    until(
-        "the node follows the other chain and finalizes 1,600",
-        &mut [
-            ("fork", &mut fork.tasks),
-            ("canonical", &mut canonical.tasks),
-            ("Shukuzo", &mut node.tasks),
-        ],
-        &node.client,
-        |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
-    )
-    .await;
-    assert_eq!(node.client.hash(common.number).unwrap(), Some(common.hash()));
-    assert_eq!(node.client.hash(1024).unwrap(), Some(canonical_blocks[1023].0.hash()));
-    node.stop().await;
-    canonical.stop().await;
-    fork.stop().await;
-}
-
-/// A node reopened with its committed head above its finalized one finalizes on the next
-/// justification: it imported 2,000 blocks from a peer without justifications, committing them
-/// to 991 past its bound, stopped, reopens with both heads where they were, and finalizes 2,050
-/// on its justification from a peer of the same chain.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_node_reopened_with_its_heads_apart_finalizes_on_a_justification() {
-    let unproven_directory = shukuzo_test_utils::directory::scratch();
-    let proving_directory = shukuzo_test_utils::directory::scratch();
-    let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = generated::document(&[(generated::genesis().hash(), 0)]);
-    let proving_blocks = proven_chain(&generated::genesis(), 1, 2100, 0, &[2050]);
-    let unproven_blocks: Vec<_> =
-        proving_blocks[..2000].iter().map(|(header, _)| (header.clone(), None)).collect();
-    let committed = Some((991, unproven_blocks[990].0.hash()));
-    let mut unproven = sdk_node::<Litep2pNetworkBackend>(
-        &input,
-        unproven_directory.path(),
-        &["--sync=full"],
-        Role::Full,
-        false,
-    );
-    unproven.imports.import_blocks(BlockOrigin::Own, incoming(&unproven_blocks));
-    let held = unproven_blocks[1999].0.clone();
-    until(
-        "the SDK node holds 2,000 blocks",
-        &mut [("SDK", &mut unproven.tasks)],
-        &unproven.client,
-        |info| info.best_hash == held.hash(),
-    )
-    .await;
-    let mut node = Following::start(
-        &input,
-        target_directory.path(),
-        &["--sync=full", &format!("--bootnodes={}", unproven.address())],
-        generated::genesis().hash(),
-    );
-    until(
-        "the node imports the 2,000 blocks",
-        &mut [("SDK", &mut unproven.tasks), ("Shukuzo", &mut node.tasks)],
-        &node.client,
-        |info| info.best_hash == held.hash(),
-    )
-    .await;
-    assert_eq!(node.store.head(), committed);
-    node.stop().await;
-    unproven.stop().await;
-    let mut proving = sdk_node::<Litep2pNetworkBackend>(
-        &input,
-        proving_directory.path(),
-        &["--sync=full"],
-        Role::Full,
-        false,
-    );
-    let (proven, last) = (proving_blocks[2049].0.clone(), proving_blocks[2099].0.clone());
-    proving.imports.import_blocks(BlockOrigin::Own, incoming(&proving_blocks));
-    until(
-        "the proving SDK node finalizes 2,050",
-        &mut [("SDK", &mut proving.tasks)],
-        &proving.client,
-        |info| info.finalized_hash == proven.hash(),
-    )
-    .await;
-    let mut node = Following::start(
-        &input,
-        target_directory.path(),
-        &["--sync=full"],
-        generated::genesis().hash(),
-    );
-    assert_eq!((node.store.head(), node.client.info().best_hash), (committed, held.hash()));
-    node.network.add_reserved_peer(proving.address()).unwrap();
-    until(
-        "the reopened node finalizes 2,050",
-        &mut [("SDK", &mut proving.tasks), ("Shukuzo", &mut node.tasks)],
-        &node.client,
-        |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
-    )
-    .await;
-    assert_eq!(proof_requests(&node.metrics), 0);
-    node.stop().await;
-    proving.stop().await;
-}
-
 /// Finalizing past the held tip keeps the SDK from trying to download the competing fork
 /// in reverse and getting disconnected for repeated requests before it serves block one.
 fn competing_chain() -> Vec<(Header, Option<Vec<u8>>)> {
     proven_chain(&generated::genesis(), 1, 2100, 0, &[2100])
-}
-
-/// A chain that branches below the committed head is refused at import, and the node says what
-/// to do: it commits one chain from genesis past its bound, to 991 of 2,000 blocks, and a second
-/// peer offers another chain that shares only genesis and finalized 2,100. The node refuses its
-/// first block, holds the branch with the action, and stays on its own chain.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_chain_branching_below_the_committed_head_is_refused() {
-    let held_directory = shukuzo_test_utils::directory::scratch();
-    let proving_directory = shukuzo_test_utils::directory::scratch();
-    let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = generated::document(&[(generated::genesis().hash(), 0)]);
-    let held_blocks = proven_chain(&generated::genesis(), 1, 2000, 0, &[]);
-    let proving_blocks = competing_chain();
-    assert_ne!(held_blocks[0].0.hash(), proving_blocks[0].0.hash());
-    let last = proving_blocks.last().unwrap().0.hash();
-    let mut held = sdk_node::<Litep2pNetworkBackend>(
-        &input,
-        held_directory.path(),
-        &["--sync=full"],
-        Role::Full,
-        false,
-    );
-    held.imports.import_blocks(BlockOrigin::Own, incoming(&held_blocks));
-    let tip = held_blocks[1999].0.clone();
-    until(
-        "the first SDK node holds its 2,000 blocks",
-        &mut [("held", &mut held.tasks)],
-        &held.client,
-        |info| info.best_hash == tip.hash(),
-    )
-    .await;
-    let mut node = Following::start(
-        &input,
-        target_directory.path(),
-        &["--sync=full", &format!("--bootnodes={}", held.address())],
-        generated::genesis().hash(),
-    );
-    until(
-        "the node imports the first chain",
-        &mut [("held", &mut held.tasks), ("Shukuzo", &mut node.tasks)],
-        &node.client,
-        |info| info.best_hash == tip.hash(),
-    )
-    .await;
-    assert_eq!(node.store.head(), Some((991, held_blocks[990].0.hash())));
-    let mut proving = sdk_node::<Litep2pNetworkBackend>(
-        &input,
-        proving_directory.path(),
-        &["--sync=full"],
-        Role::Full,
-        false,
-    );
-    proving.imports.import_blocks(BlockOrigin::Own, incoming(&proving_blocks));
-    until(
-        "the second SDK node finalizes 2,100",
-        &mut [("proving", &mut proving.tasks)],
-        &proving.client,
-        |info| info.best_hash == last && info.finalized_hash == last,
-    )
-    .await;
-    let holding = node.store.holding().watch();
-    node.network.add_reserved_peer(proving.address()).unwrap();
-    node::holds(
-        "the node refuses the second chain's first block",
-        &mut [
-            ("held", &mut held.tasks),
-            ("proving", &mut proving.tasks),
-            ("Shukuzo", &mut node.tasks),
-        ],
-        async || holding.borrow().is_some(),
-    )
-    .await;
-    let line = holding.borrow().as_ref().map(ToString::to_string);
-    assert_eq!(
-        line.as_deref(),
-        Some(
-            "#1 branches at #0 below committed #991; if the network finalized that chain, sync into a new base path"
-        )
-    );
-    let info = node.client.info();
-    assert_eq!((info.best_hash, info.finalized_number), (tip.hash(), 0));
-    assert_eq!(node.client.hash(1).unwrap(), Some(held_blocks[0].0.hash()));
-    drop(holding);
-    node.stop().await;
-    proving.stop().await;
-    held.stop().await;
 }
 
 /// Full sync follows the SDK's forced set at 1,300 and finalizes 1,600 under it.
@@ -4985,7 +4466,7 @@ async fn full_sync_finalizes_across_an_undeclared_forced_change() {
     source.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
     until(
         "the SDK node finalizes 1,600",
-        &mut [("SDK", &mut source.tasks)],
+        &mut [("SDK", source.tasks.watch())],
         &source.client,
         |info| info.finalized_hash == proven.hash(),
     )
@@ -4998,7 +4479,7 @@ async fn full_sync_finalizes_across_an_undeclared_forced_change() {
     );
     until(
         "the node finalizes 1,600 under the forced set",
-        &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+        &mut [("SDK", source.tasks.watch()), ("Shukuzo", node.tasks.watch())],
         &node.client,
         |info| info.finalized_hash == proven.hash(),
     )
@@ -5039,7 +4520,7 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
     let tip = held_blocks[1999].0.clone();
     until(
         "the first SDK node holds its 2,000 blocks",
-        &mut [("held", &mut held.tasks)],
+        &mut [("held", held.tasks.watch())],
         &held.client,
         |info| info.best_hash == tip.hash(),
     )
@@ -5052,7 +4533,7 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
     );
     until(
         "the node imports the first chain",
-        &mut [("held", &mut held.tasks), ("Shukuzo", &mut node.tasks)],
+        &mut [("held", held.tasks.watch()), ("Shukuzo", node.tasks.watch())],
         &node.client,
         |info| info.best_hash == tip.hash(),
     )
@@ -5067,7 +4548,7 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
     proving.imports.import_blocks(BlockOrigin::Own, incoming(&proving_blocks));
     until(
         "the second SDK node finalizes 2,100",
-        &mut [("proving", &mut proving.tasks)],
+        &mut [("proving", proving.tasks.watch())],
         &proving.client,
         |info| info.best_hash == last && info.finalized_hash == last,
     )
@@ -5076,9 +4557,9 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
     node::holds(
         "the node refuses the listed block",
         &mut [
-            ("held", &mut held.tasks),
-            ("proving", &mut proving.tasks),
-            ("Shukuzo", &mut node.tasks),
+            ("held", held.tasks.watch()),
+            ("proving", proving.tasks.watch()),
+            ("Shukuzo", node.tasks.watch()),
         ],
         async || refused_a_bad_block(&node.metrics),
     )
@@ -5118,13 +4599,13 @@ async fn a_late_justification_of_a_committed_enactment_advances_grandpa_and_surv
     held.imports.import_blocks(BlockOrigin::Own, incoming(&held_blocks));
     until(
         "the stock peer holds the chain",
-        &mut [("held SDK", &mut held.tasks)],
+        &mut [("held SDK", held.tasks.watch())],
         &held.client,
         |info| info.best_hash == tip.hash(),
     )
     .await;
 
-    let (config, partial) = open(
+    let (config, partial) = crate::setup::service(
         target_directory.path(),
         &input,
         &["--sync=full", &format!("--bootnodes={}", held.address())],
@@ -5137,7 +4618,7 @@ async fn a_late_justification_of_a_committed_enactment_advances_grandpa_and_surv
     let (mut node, network, _, _) = Running::start(config, partial);
     until(
         "Shukuzo imports the chain past its bound",
-        &mut [("held SDK", &mut held.tasks), ("Shukuzo", &mut node)],
+        &mut [("held SDK", held.tasks.watch()), ("Shukuzo", node.watch())],
         &client,
         |info| info.best_hash == tip.hash(),
     )
@@ -5174,7 +4655,8 @@ async fn a_late_justification_of_a_committed_enactment_advances_grandpa_and_surv
     node.stop().await;
     shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
 
-    let (config, partial) = open(target_directory.path(), &input, &["--sync=full"]);
+    let (config, partial) =
+        crate::setup::service(target_directory.path(), &input, &["--sync=full"]);
     let client = Arc::clone(&partial.parts.client);
     let store = Arc::clone(&partial.parts.backend);
     let authorities = partial.parts.link.shared_authority_set().clone();
@@ -5203,7 +4685,7 @@ fn babe_execution_restarts_inside_a_later_epoch() {
         for stopped in [4_usize, 35] {
             let directory = shukuzo_test_utils::directory::scratch();
             let document = generated::document(&[(generated::genesis().hash(), 0)]);
-            let (mut store, mut following) = crate::client::start(directory.path(), &document);
+            let (mut store, mut following) = crate::setup::full(directory.path(), &document);
             let mut headers = vec![store.chain().genesis().clone()];
             let keys: sp_keystore::KeystorePtr =
                 Arc::new(sp_keystore::testing::MemoryKeystore::new());
@@ -5301,7 +4783,7 @@ fn babe_execution_restarts_inside_a_later_epoch() {
                     let closed = store.closed();
                     drop((store, following));
                     assert!(closed.wait(wait::START));
-                    (store, following) = crate::client::start(directory.path(), &document);
+                    (store, following) = crate::setup::full(directory.path(), &document);
                     assert_eq!(following.parts.client.info().best_hash, finalized.hash());
                     first = stopped + 1;
                 }

@@ -358,7 +358,7 @@ async fn babe_authorship_preserves_sdk_policy_in_babe_mode() {
                     "jsonrpc": "2.0", "id": 1, "method": "babe_epochAuthorship", "params": params,
                 })
                 .to_string();
-                let (local, _) = started.node.rpc.rpc_query(&request).await.unwrap();
+                let (local, _) = started.node.rpc.handlers().rpc_query(&request).await.unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&local).unwrap(),
                     sdk.answer(params).await

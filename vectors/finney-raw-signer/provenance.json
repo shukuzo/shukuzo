@@ -4,7 +4,7 @@
   "recorded": {
     "utc_date": "2026-11-13",
     "block.json": "chain_getHeader and chain_getBlock at the block hash from a public Finney archive node (number, hash, header and extrinsics as the node returns them); a second public Finney node returned the same block",
-    "metadata.scale.gz": "state_getMetadata at the parent hash: 395,984 bytes, magic 'meta', version byte 14, SHA-256 6c1f9314e97e88d9ec4ffbdc1e2f7335e86c2b41bf27e726bef5bd3fa5305401 from both nodes, in one gzip member with header 1f8b0800 00000000 02ff (no name, mtime 0)",
+    "metadata.scale.zst": "state_getMetadata at the parent hash: 395,984 bytes, magic 'meta', version byte 14, SHA-256 6c1f9314e97e88d9ec4ffbdc1e2f7335e86c2b41bf27e726bef5bd3fa5305401 from both nodes, zstd-compressed (106604 bytes, SHA-256 d96ac3d1e1e5de8ec443bc1cf3667d8a2708dda2a8843802d0e5b18d85ba7cba)",
     "spec_version": "state_getRuntimeVersion at the parent hash: specName node-subtensor, specVersion 490, transactionVersion 1",
     "events.json": "state_getStorage and state_getReadProof of the System.Events key 0x26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7 at the block hash from the public Finney archive node https://archive.chain.opentensor.ai on 2026-11-13: the value, 8,739 bytes, and the proof's 6 nodes, 9,746 bytes, the last of which is the value"
   },

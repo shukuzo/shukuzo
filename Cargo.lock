@@ -1110,7 +1110,7 @@ dependencies = [
  "addr2line 0.25.1",
  "cfg-if",
  "libc",
- "miniz_oxide 0.8.9",
+ "miniz_oxide",
  "object 0.37.3",
  "rustc-demangle",
  "windows-link",
@@ -3488,16 +3488,6 @@ checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
 dependencies = [
  "bitflags 2.13.2",
  "rustc_version",
-]
-
-[[package]]
-name = "flate2"
-version = "1.1.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
-dependencies = [
- "crc32fast",
- "miniz_oxide 0.9.1",
 ]
 
 [[package]]
@@ -6048,16 +6038,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
-]
-
-[[package]]
-name = "miniz_oxide"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
-dependencies = [
- "adler2",
- "simd-adler32",
 ]
 
 [[package]]
@@ -9468,7 +9448,6 @@ dependencies = [
  "bytes",
  "either",
  "fdlimit",
- "foldhash 0.1.5",
  "frame-decode",
  "frame-metadata",
  "futures",
@@ -9567,7 +9546,6 @@ dependencies = [
  "arrow",
  "ethereum",
  "event-listener",
- "flate2",
  "frame-decode",
  "frame-metadata",
  "hash-db",
@@ -9597,7 +9575,6 @@ name = "shukuzo-core_bench"
 version = "0.1.0"
 dependencies = [
  "arrow",
- "flate2",
  "frame-decode",
  "frame-metadata",
  "hash-db",
@@ -9738,6 +9715,7 @@ dependencies = [
  "ethereum",
  "evm-core",
  "fdlimit",
+ "foldhash 0.1.5",
  "forwarded-header-value",
  "frame-decode",
  "frame-metadata",
@@ -10016,7 +9994,6 @@ dependencies = [
  "either",
  "event-listener",
  "finality-grandpa",
- "flate2",
  "foldhash 0.1.5",
  "frame-decode",
  "frame-metadata",
@@ -10109,7 +10086,6 @@ name = "shukuzo-test-support"
 version = "0.1.0"
 dependencies = [
  "finality-grandpa",
- "flate2",
  "frame-metadata",
  "futures",
  "hex",
@@ -10146,8 +10122,12 @@ dependencies = [
 name = "shukuzo-test-utils"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "nix 0.31.3",
  "parking_lot 0.12.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "wasmtime-runtime",
@@ -10226,12 +10206,6 @@ dependencies = [
  "paste",
  "wide",
 ]
-
-[[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simdutf8"

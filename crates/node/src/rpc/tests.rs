@@ -388,38 +388,16 @@ impl RemoteFixture {
         let transport: Arc<dyn crate::boundary::BoundaryTransport> =
             Arc::<crate::boundary::BoundaryPool>::clone(&boundary_pool);
         let boundary = crate::boundary::BoundaryClient::new(transport);
-        let backend = Arc::new(crate::rpc::remote::backend::RemoteBackend::new(
-            boundary.clone(),
-            Arc::clone(&reader),
-        ));
         let form_store = Arc::clone(&store);
         let receive_form: crate::rpc::remote::executor::FormReceiver =
             Arc::new(move |code_hash, _file| {
                 form_store.worker_form(code_hash).unwrap().wait(None).unwrap()
             });
-        let executor = crate::rpc::remote::executor::RemoteCallExecutor::try_new(
-            Arc::clone(&backend),
-            receive_form,
-        )
-        .unwrap();
-        let client = Arc::new(crate::rpc::remote::client::RemoteClient::new(
-            backend,
-            executor,
-            Arc::clone(&reader),
-        ));
-        let pool = Arc::new(crate::rpc::remote::services::RemotePool::new(
-            boundary.clone(),
-            Arc::clone(&reader),
-        ));
-        let system = Arc::new(crate::rpc::remote::services::RemoteSystem::new(
-            boundary.clone(),
-            Arc::clone(&reader),
-        ));
-
+        let remote =
+            crate::rpc::serving::Services::try_new(&boundary, &reader, receive_form).unwrap();
         #[cfg(target_os = "linux")]
-        let wakeup = Some(
-            client.spawn_wakeup_thread(Arc::clone(&pool), Arc::clone(&system), on_fatal).unwrap(),
-        );
+        let wakeup = Some(remote.wakeup(on_fatal).unwrap());
+        let crate::rpc::serving::Services { client, pool, system } = remote;
 
         #[cfg(target_os = "linux")]
         {

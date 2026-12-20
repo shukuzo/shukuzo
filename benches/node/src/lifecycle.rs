@@ -326,8 +326,8 @@ fn start(prepared: Prepared, document: &[u8], head: u32) -> Running {
     let _entered = runtime.enter();
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let (service::Started { task_manager: tasks, network, shutdown }, rpc) =
-        crate::start_rpc(listeners, config, partial, &store);
-    let authority = rpc.authority();
+        crate::start_rpc(listeners, config, partial);
+    let authority = rpc.address().to_string();
     let answered = runtime.block_on(readiness(&mut signals, READINESS, async {
         let socket = tokio::net::TcpStream::connect(&authority).await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))

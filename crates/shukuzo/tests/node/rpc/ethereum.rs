@@ -238,7 +238,7 @@ async fn simulation_serves_the_finney_vectors() {
     );
     let node = crate::rpc::configured_store(
         config,
-        command.run(),
+        &command.run,
         store,
         crate::committed::chain(32).1.clone(),
         &shukuzo_node::service::Moment::now(),

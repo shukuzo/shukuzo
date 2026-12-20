@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::merkle::Entry;
+use shukuzo_test_utils::random::SplitMix64;
 use sp_blockchain::HeaderBackend as _;
 
 use crate::chain::tests::chain;
@@ -23,25 +24,6 @@ use crate::store::tests::finalization;
 use crate::store::tests::recovery::Recovery;
 use crate::sync::testing::{Observer, Observing};
 use crate::{ErrorKind, File, Store, StoreError};
-
-/// `SplitMix64`, the seeded source of every fault choice.
-#[derive(Debug, Clone, Copy, Default)]
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        mixed ^ (mixed >> 31)
-    }
-
-    /// A value in `range`.
-    fn within(&mut self, range: core::ops::RangeInclusive<u64>) -> u64 {
-        range.start() + self.next() % (range.end() - range.start() + 1)
-    }
-}
 
 /// redb's page size, the unit in which unsynchronized writes land or are lost.
 const PAGE: usize = 4096;
@@ -161,7 +143,7 @@ impl Disk {
         let all: BTreeSet<_> = synchronized.keys().chain(current.keys()).cloned().collect();
         for name in all {
             let (kept, now) = (synchronized.get(&name), current.get(&name));
-            let chosen = if kept == now || self.random.next() & 1 == 0 { now } else { kept };
+            let chosen = if kept == now || self.random.draw() & 1 == 0 { now } else { kept };
             let Some(&(chosen, is_directory)) = chosen else {
                 continue;
             };
@@ -193,12 +175,12 @@ impl Disk {
         };
         let mut now = fs::read(live).unwrap();
         // reason: a length change lands whole, as `set_len` and a journaled size do.
-        let length = if self.random.next() & 1 == 0 { now.len() } else { kept.len() };
+        let length = if self.random.draw() & 1 == 0 { now.len() } else { kept.len() };
         // reason: either file length can leave a zero-filled hole in the other image.
         kept.resize(length, 0);
         now.resize(length, 0);
         for (kept, now) in kept.chunks_mut(PAGE).zip(now.chunks(PAGE)) {
-            if kept != now && self.random.next() & 1 == 0 {
+            if kept != now && self.random.draw() & 1 == 0 {
                 kept.copy_from_slice(now);
             }
         }

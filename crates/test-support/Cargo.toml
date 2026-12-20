@@ -19,7 +19,6 @@ shukuzo-core = { path = "../core" }
 shukuzo-executor.workspace = true
 shukuzo-test-utils.workspace = true
 finality-grandpa.workspace = true
-flate2 = { workspace = true, features = ["rust_backend"] }
 frame-metadata = { workspace = true, features = ["current", "decode"] }
 hex.workspace = true
 parity-scale-codec.workspace = true

@@ -77,7 +77,6 @@ sc-consensus-grandpa = { git = "https://github.com/RaoFoundation/subtensor.git",
 sc-consensus-manual-seal = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 sc-consensus-slots = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 trie-db = { version = "=0.30.1", default-features = false }
-flate2 = { version = "=1.1.10", default-features = false }
 sc-executor = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 sc-allocator = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 sc-executor-common = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
@@ -181,6 +180,7 @@ sc-tracing = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c1
 sp-panic-handler = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 serde = { version = "=1.0.228", default-features = false }
 serde_json = { version = "=1.0.145", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
 tikv-jemalloc-sys = { version = "=0.5.4", default-features = false, features = ["unprefixed_malloc_on_supported_platforms"] }
 tikv-jemallocator = { version = "=0.5.4", features = ["unprefixed_malloc_on_supported_platforms"] }
 hex = { version = "=0.4.3", default-features = false }

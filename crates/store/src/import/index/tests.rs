@@ -1,6 +1,6 @@
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read as _};
+use std::io;
 use std::sync::Arc;
 
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15};
@@ -684,39 +684,23 @@ fn from_state(
 
 #[test]
 fn v14_bodies_resolve_their_signers() {
-    let vector: serde_json::Value =
-        serde_json::from_slice(&shukuzo_test_utils::vectors::protected("v14-bodies/bodies.json"))
-            .unwrap();
-    let runtimes = vector["runtimes"].as_array().unwrap();
-    assert_eq!(runtimes.len(), 43);
     let index = Entry::Index(path(AccountId32::type_info()));
-    for runtime in runtimes {
-        let spec = runtime["spec_version"].as_u64().unwrap();
-        let mut bytes = Vec::new();
-        let _ = flate2::read::GzDecoder::new(
-            &shukuzo_test_utils::vectors::protected(format!("v14-bodies/metadata/{spec}.scale.gz"))
-                [..],
-        )
-        .read_to_end(&mut bytes)
-        .unwrap();
+    for runtime in shukuzo_test_utils::vectors::v14_bodies() {
+        let spec = runtime.spec_version;
+        let bytes = runtime.metadata();
         let metadata = crate::runtime::Metadata::try_new(&bytes).unwrap();
         let RuntimeMetadata::V14(declared) = &metadata.original().1 else { panic!("V14 metadata") };
         let table = signer_of(&metadata).unwrap();
         let mut signed = 0;
-        for block in runtime["blocks"].as_array().unwrap() {
-            let number = u32::try_from(block["number"].as_u64().unwrap()).unwrap();
-            let extrinsics: Vec<Vec<u8>> = block["extrinsics"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|extrinsic| hex::decode(&extrinsic.as_str().unwrap()[2..]).unwrap())
-                .collect();
+        for block in runtime.blocks {
+            let number = block.number;
+            let extrinsics = block.extrinsics();
             assert_eq!(
                 format!(
                     "{:?}",
                     BlakeTwo256::ordered_trie_root(extrinsics.clone(), StateVersion::V0)
                 ),
-                block["extrinsics_root"].as_str().unwrap()
+                block.extrinsics_root
             );
             for (position, encoded) in extrinsics.iter().enumerate() {
                 let position = u32::try_from(position).unwrap();

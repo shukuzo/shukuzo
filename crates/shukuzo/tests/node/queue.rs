@@ -10,8 +10,6 @@ use shukuzo_test_support::spec::Block;
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
 
-use crate::node::Mortal as _;
-
 pub(crate) type Processed = Vec<(Result<BlockImportStatus<u32>, BlockImportError>, H256)>;
 
 #[derive(Default)]
@@ -39,7 +37,9 @@ pub(crate) async fn import(
         &format!("the queue has processed {count} blocks"),
         shukuzo_test_utils::process::PROGRESS,
         || format!("{} of {count} blocks processed", results.0.lock().len()),
-        async { format!("the import queue's worker ended: {}", tasks.died().await) },
+        async {
+            format!("the import queue's worker ended: {}", crate::node::essential(tasks).await)
+        },
         futures::future::poll_fn(|context| {
             queue.poll_actions(context, &results);
             if results.0.lock().len() == count { Poll::Ready(()) } else { Poll::Pending }

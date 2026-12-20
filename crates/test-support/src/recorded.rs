@@ -1,6 +1,9 @@
 //! A recorded block's changes and the state they apply to, as the slice keeps them.
 use std::collections::BTreeMap;
-use std::io::Read as _;
+
+use shukuzo_core::merkle::StorageBytes;
+use sp_state_machine::{ChildStorageCollection, StorageCollection};
+use sp_storage::{ChildInfo, StateVersion};
 
 /// One trie's changed keys with their new values, `None` for a removed key.
 pub type Rows = Vec<(Vec<u8>, Option<Vec<u8>>)>;
@@ -11,6 +14,36 @@ pub type Changes = BTreeMap<Option<Vec<u8>>, Rows>;
 
 /// Every trie's keys and values, the main trie under `None`.
 pub type Tries = BTreeMap<Option<Vec<u8>>, BTreeMap<Vec<u8>, Vec<u8>>>;
+
+/// The initial state with each value stored as its runtime declares.
+pub fn rows(
+    tries: &Tries,
+    version: StateVersion,
+) -> impl Iterator<Item = (Option<ChildInfo>, Vec<u8>, StorageBytes<Vec<u8>>)> {
+    let threshold = version
+        .state_value_threshold()
+        .map(|bytes| usize::try_from(bytes).expect("the threshold fits the address space"));
+    tries.iter().flat_map(move |(child, trie)| {
+        trie.iter().map(move |(key, value)| {
+            let hashed = threshold.is_some_and(|limit| value.len() >= limit);
+            (
+                child.as_deref().map(ChildInfo::new_default),
+                key.clone(),
+                StorageBytes { hashed, bytes: value.clone() },
+            )
+        })
+    })
+}
+
+/// Separates a block's main trie changes from its child tries.
+pub fn split(mut changes: Changes) -> (StorageCollection, ChildStorageCollection) {
+    let main = changes.remove(&None).unwrap_or_default();
+    let children = changes
+        .into_iter()
+        .map(|(child, rows)| (child.expect("the main trie was removed"), rows))
+        .collect();
+    (main, children)
+}
 
 /// Applies a block's changes to the state they follow.
 pub fn apply(tries: &mut Tries, changes: Changes) {
@@ -30,41 +63,4 @@ pub fn apply(tries: &mut Tries, changes: Changes) {
             let _ = tries.remove(&child);
         }
     }
-}
-
-/// The recorded Finney runtimes that serve only metadata V14, oldest first: each one's spec
-/// version, its `state_getMetadata` bytes and the extrinsics of its recorded blocks, each with
-/// its length prefix.
-pub fn v14_bodies() -> Vec<(u64, Vec<u8>, Vec<Vec<u8>>)> {
-    let document: serde_json::Value =
-        serde_json::from_slice(&shukuzo_test_utils::vectors::protected("v14-bodies/bodies.json"))
-            .unwrap();
-    document["runtimes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|runtime| {
-            let spec = runtime["spec_version"].as_u64().unwrap();
-            let mut metadata = Vec::new();
-            let _ = flate2::read::GzDecoder::new(
-                &shukuzo_test_utils::vectors::protected(format!(
-                    "v14-bodies/metadata/{spec}.scale.gz"
-                ))[..],
-            )
-            .read_to_end(&mut metadata)
-            .unwrap();
-            assert_eq!(
-                hex::encode(sp_crypto_hashing::sha2_256(&metadata)),
-                runtime["metadata_sha256"].as_str().unwrap()
-            );
-            let extrinsics = runtime["blocks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|block| block["extrinsics"].as_array().unwrap())
-                .map(|extrinsic| hex::decode(&extrinsic.as_str().unwrap()[2..]).unwrap())
-                .collect();
-            (spec, metadata, extrinsics)
-        })
-        .collect()
 }

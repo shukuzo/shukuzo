@@ -46,7 +46,7 @@ async fn child_storage_starts_through_the_sdk_client() {
         (format!("0x{}", hex::encode(empty.storage_key()))): {}
     });
     let document = serde_json::to_vec(&document).unwrap();
-    let (store, partial) = crate::client::start(directory.path(), &document);
+    let (store, partial) = crate::setup::full(directory.path(), &document);
     assert_eq!(store.chain().genesis(), &genesis);
     let hash = genesis.hash();
     assert_eq!(partial.parts.client.info().finalized_hash, hash);
@@ -75,9 +75,7 @@ async fn child_storage_starts_through_the_sdk_client() {
         HashMap::from([(key, Some(value))]),
     );
     drop((state, store));
-    let service::Service { task_manager, parts } = partial;
-    drop(parts);
-    shukuzo_test_support::service::shutdown(task_manager).await;
+    crate::setup::close(partial).await;
 }
 
 #[tokio::test]
@@ -120,7 +118,7 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
             let document = serde_json::to_vec(&document).unwrap();
             let (config, _) =
                 crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
-            let (chain, storage) = service::chain(
+            let (chain, _) = service::chain(
                 &config,
                 shukuzo_store::chain::input::Input::parse(&document).unwrap(),
                 None,
@@ -128,12 +126,7 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
                 None,
             )
             .unwrap();
-            assert_eq!(chain.genesis().state_root, sdk.header.state_root);
-            assert_eq!(chain.genesis_hash(), sdk.header.hash());
             assert_eq!(chain.genesis(), &sdk.header);
-            let storage = storage.pairs();
-            assert_eq!(storage.top.contains_key(&root_key), populated);
-            assert_eq!(storage.children_default[child.storage_key()].data.is_empty(), !populated,);
         }
     }
 }

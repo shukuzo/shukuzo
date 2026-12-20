@@ -246,30 +246,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_direct_counter_that_varies_is_reported() {
-        let mut observation = Observation { scope: Scope::Direct, samples: [[1, 2, 3, 4]; 3] };
-        assert_eq!(observation.varied().count(), 0);
-        observation.samples[2][1] += 1;
-        let varied =
-            observation.varied().map(|(field, samples)| (field, samples.0)).collect::<Vec<_>>();
-        assert_eq!(varied, [("allocated_bytes", [2, 2, 3])]);
-    }
-
-    #[test]
-    fn a_single_unit_of_variation_counts_for_every_direct_counter() {
-        let observation = Observation {
-            scope: Scope::Direct,
-            samples: [[100, 1000, 3, 4], [101, 1000, 2, 4], [100, 1001, 3, 5]],
-        };
-        let varied = observation.varied().map(|(field, _)| field).collect::<Vec<_>>();
-        assert_eq!(varied, COUNTERS);
-    }
-
-    #[test]
-    fn shared_process_counters_are_not_compared() {
-        let mut observation =
-            Observation { scope: Scope::SharedProcess, samples: [[1, 2, 3, 4]; 3] };
-        observation.samples[0][0] += 1;
-        assert_eq!(observation.varied().count(), 0);
+    fn only_varying_direct_counters_are_reported() {
+        for (index, name) in COUNTERS.iter().enumerate() {
+            let mut observation = Observation { scope: Scope::Direct, samples: [[0; 4]; 3] };
+            observation.samples[2][index] = 1;
+            let varied: Vec<_> =
+                observation.varied().map(|(field, samples)| (field, samples.0)).collect();
+            assert_eq!(varied, [(*name, [0, 0, 1])]);
+            observation.scope = Scope::SharedProcess;
+            assert_eq!(observation.varied().count(), 0);
+        }
     }
 }

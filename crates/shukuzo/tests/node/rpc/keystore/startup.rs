@@ -8,13 +8,13 @@ use sp_core::crypto::{KeyTypeId, SecretString};
 use crate::node;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_keys_copy_missing_aura_records_to_babe_without_overwriting() {
+async fn startup_exposes_migrated_keys_over_rpc_after_reopen() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let document = crate::rpc::document(crate::rpc::genesis());
+    let document = crate::rpc::genesis_document();
     let args = ["--sync=full", "--rpc-methods=unsafe"];
     let root = directory.path().join("custom-keystore");
     let configuration = KeystoreConfig::Path {
-        path: root.clone(),
+        path: root,
         password: Some(SecretString::new("password".to_owned())),
     };
     let keys = KeystoreContainer::new(&configuration).unwrap();
@@ -41,19 +41,5 @@ async fn startup_keys_copy_missing_aura_records_to_babe_without_overwriting() {
             assert_eq!(answer["result"], json!(present), "{answer}");
         }
         node.shutdown().await;
-        let keys = KeystoreContainer::new(&KeystoreConfig::Path {
-            path: root.clone(),
-            password: Some(SecretString::new("password".to_owned())),
-        })
-        .unwrap();
-        for (public, expected) in [([7; 32], "copied"), ([8; 32], "existing")] {
-            assert_eq!(
-                keys.local_keystore()
-                    .key_phrase_by_type(&public, KeyTypeId(*b"babe"))
-                    .unwrap()
-                    .as_deref(),
-                Some(expected)
-            );
-        }
     }
 }

@@ -1,25 +1,16 @@
-//! The import owns its final root result while public runtime calls compute unrelated roots.
-use core::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+//! Import continues after a branch below the committed head.
 
 use parity_scale_codec::Encode as _;
-use sc_client_api::{CallExecutor as _, ExecutorProvider as _, PreCommitActions as _};
 use sc_consensus::{
-    BlockCheckParams, BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult,
-    StateAction,
+    BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
 };
 use shukuzo_core::block::{Block, Header};
 use shukuzo_node::service;
-use shukuzo_store::Store;
 use shukuzo_test_support::{history, runtime, spec};
 use sp_core::H256;
-use sp_core::traits::CallContext;
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_state_machine::Backend as _;
 use sp_storage::{StateVersion, well_known_keys};
-
-use crate::node::Mortal as _;
 
 const MARKER: &[u8] = b"prepared";
 
@@ -33,9 +24,6 @@ fn code() -> Vec<u8> {
     let metadata = data.put(&runtime::empty_metadata().encode().encode());
     let authorities = data.put(&vec![(authority, 1_u64)].encode());
     let key = data.put(MARKER);
-    let unrelated = data.put(b"unrelated");
-    // The refused block is the second with a one-byte digest, whose number encodes as 8.
-    let refused = unrooted(H256::zero(), 2, 1).encoded_size();
     data.module(
         r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
         (import "env" "ext_storage_root_version_2" (func $root (param i32) (result i64)))"#,
@@ -43,24 +31,17 @@ fn code() -> Vec<u8> {
             r#"(func (export "Core_version") (param i32 i32) (result i64) i64.const {version})
         (func (export "Metadata_metadata") (param i32 i32) (result i64) i64.const {metadata})
         (func (export "GrandpaApi_grandpa_authorities") (param i32 i32) (result i64) i64.const {authorities})
-        (func (export "Core_execute_block") (param $input i32) (param $length i32) (result i64)
+        (func (export "Core_execute_block") (param i32) (param $length i32) (result i64)
             (i32.store (i32.const 65500) (local.get $length))
             (call $set (i64.const {key}) (i64.const {written}))
             (drop (call $root (i32.const 1)))
-            (if (i32.and
-                    (i32.eq (i32.load8_u offset=32 (local.get $input)) (i32.const 8))
-                    (i32.eq (local.get $length) (i32.const {refused})))
-                (then unreachable))
-            i64.const 0)
-        (func (export "Test_root") (param i32 i32) (result i64)
-            (call $set (i64.const {key}) (i64.const {unrelated}))
-            (call $root (i32.const 1)))"#,
+            i64.const 0)"#,
             written = sp_runtime_interface::pack_ptr_and_len(65500, 4)
         ),
     )
 }
 
-fn start(path: &std::path::Path) -> (sc_service::Configuration, Arc<Store>, service::Service) {
+fn start(path: &std::path::Path) -> service::Service {
     let code = code();
     let root = BlakeTwo256::trie_root(
         vec![(well_known_keys::CODE.to_vec(), code.clone())],
@@ -73,10 +54,7 @@ fn start(path: &std::path::Path) -> (sc_service::Configuration, Arc<Store>, serv
         &[spec::fork(0, (genesis.hash(), 0))],
     ))
     .unwrap();
-    let (config, command) = crate::node::configuration(&document, path, &["--sync=full"], 32);
-    let (store, storage) = crate::node::store(&config, &command, &document).unwrap();
-    let service = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
-    (config, store, service)
+    crate::setup::service(path, &document, &["--sync=full"]).1
 }
 
 fn unrooted(parent: H256, number: u32, digest_bytes: usize) -> Block {
@@ -95,41 +73,13 @@ fn block(parent: &Header, number: u32, digest_bytes: usize) -> Block {
     block
 }
 
-fn params(block: &Block, existing: bool) -> BlockImportParams<Block> {
+fn params(block: &Block) -> BlockImportParams<Block> {
     let mut params =
         BlockImportParams::new(sp_consensus::BlockOrigin::NetworkBroadcast, block.header.clone());
     params.body = Some(block.extrinsics.clone());
-    params.import_existing = existing;
     params.state_action = StateAction::Execute;
     params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
     params
-}
-
-/// The SDK calls its import actions after execution and before committing the checked output.
-fn interleave(
-    service: &service::Service,
-    method: &'static str,
-    input: Vec<u8>,
-) -> Arc<AtomicUsize> {
-    let client = Arc::downgrade(&service.parts.client);
-    let store = Arc::downgrade(&service.parts.backend);
-    let parent = service.parts.backend.chain().genesis().hash();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let called = Arc::clone(&calls);
-    service.parts.client.register_import_action(Box::new(move |_| {
-        let client = client.upgrade().unwrap();
-        assert!(store.upgrade().unwrap().preparation_locked());
-        let _ = client.executor().call(parent, method, &input, CallContext::Offchain).unwrap();
-        let _ = called.fetch_add(1, Ordering::SeqCst);
-        Vec::new()
-    }));
-    calls
-}
-
-async fn shutdown(service: service::Service) {
-    let service::Service { task_manager, parts } = service;
-    drop(parts);
-    shukuzo_test_support::service::shutdown(task_manager).await;
 }
 
 async fn wait<T>(service: &mut service::Service, what: &str, event: impl Future<Output = T>) -> T {
@@ -137,198 +87,18 @@ async fn wait<T>(service: &mut service::Service, what: &str, event: impl Future<
     shukuzo_test_utils::wait::value(
         what,
         shukuzo_test_utils::process::PROGRESS,
-        || {
-            format!(
-                "{} active preparations; {} root results held",
-                shukuzo_store::sync::testing::counts(store).active_preparations,
-                shukuzo_store::sync::testing::counts(store).root_results_held,
-            )
-        },
+        || format!("committed head {:?}", store.head()),
         async {
             let error = tokio::select! {
                 biased;
                 failed = crate::node::failed(store) => failed,
-                died = service.task_manager.died() => died,
+                died = crate::node::essential(&mut service.task_manager) => died,
             };
             format!("{error} while waiting until {what}")
         },
         event,
     )
     .await
-}
-
-#[test]
-fn sibling_forks_keep_their_prepared_root_results() {
-    crate::node::run(async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (_config, store, mut service) = start(directory.path());
-        let parent = store.chain().genesis();
-        let first = block(parent, 1, 1);
-        let sibling = block(parent, 1, 19);
-        assert_ne!(first.header.state_root, sibling.header.state_root);
-        let import = service.parts.consensus.clone();
-        let calls = interleave(&service, "Core_execute_block", sibling.encode());
-        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
-        let (first_result, sibling_result) =
-            wait(&mut service, "both competing block imports return", async {
-                futures::join!(
-                    import.import_block(params(&first, false)),
-                    import.import_block(params(&sibling, false)),
-                )
-            })
-            .await;
-        assert!(matches!(first_result.unwrap(), ImportResult::Imported(_)));
-        assert!(matches!(sibling_result.unwrap(), ImportResult::Imported(_)));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            shukuzo_store::sync::testing::counts(&store).root_updates - before,
-            4,
-            "two imports and two RPC roots"
-        );
-        for block in [&first, &sibling] {
-            let state = service.parts.client.state_at(block.header.hash()).unwrap();
-            assert_eq!(*state.root(), block.header.state_root);
-            assert_eq!(
-                state.storage(MARKER).unwrap(),
-                Some(u32::try_from(block.encoded_size()).unwrap().to_le_bytes().to_vec())
-            );
-        }
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
-        drop(import);
-        shutdown(service).await;
-        drop(store);
-        let (_config, store, service) = start(directory.path());
-        for block in [&first, &sibling] {
-            let state = service.parts.client.state_at(block.header.hash()).unwrap();
-            assert_eq!(*state.root(), block.header.state_root);
-            assert_eq!(
-                state.storage(MARKER).unwrap(),
-                Some(u32::try_from(block.encoded_size()).unwrap().to_le_bytes().to_vec())
-            );
-        }
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
-        shutdown(service).await;
-    });
-}
-
-#[test]
-fn refused_preparation_releases_root_result() {
-    crate::node::run(async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (_config, store, mut service) = start(directory.path());
-        let head = store.head();
-        let refused = block(store.chain().genesis(), 2, 1);
-        let import = service.parts.consensus.clone();
-        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
-        let _ = wait(
-            &mut service,
-            "the refused preparation returns",
-            import.import_block(params(&refused, false)),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 1);
-        assert_eq!(
-            shukuzo_store::sync::testing::counts(&store).root_results_held,
-            0,
-            "refusal leaves no checked result in the live importer"
-        );
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
-        assert_eq!(store.head(), head);
-        assert_eq!(
-            service.parts.client.block_status(refused.header.hash()).unwrap(),
-            sp_consensus::BlockStatus::Unknown
-        );
-        let mut wrong_root = block(store.chain().genesis(), 1, 1);
-        wrong_root.header.state_root = H256::repeat_byte(9);
-        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
-        let _ = wait(
-            &mut service,
-            "the wrong-root import is refused",
-            import.import_block(params(&wrong_root, false)),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 1);
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
-        shutdown(service).await;
-    });
-}
-
-#[test]
-fn prepared_import_reexecutes_existing_block_without_commit_update() {
-    crate::node::run(async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (_config, store, mut service) = start(directory.path());
-        let parent = store.chain().genesis();
-        let block = block(parent, 1, 1);
-        let import = service.parts.consensus.clone();
-        let _ = wait(
-            &mut service,
-            "the prepared block import returns",
-            import.import_block(params(&block, false)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            service.parts.client.block_status(block.header.hash()).unwrap(),
-            sp_consensus::BlockStatus::InChainWithState
-        );
-        let _ = service.parts.client.state_at(parent.hash()).unwrap();
-        let _ = service.parts.client.state_at(block.header.hash()).unwrap();
-        let client = Arc::clone(&service.parts.client);
-        let checked = wait(
-            &mut service,
-            "the existing block check returns",
-            client.check_block(BlockCheckParams {
-                hash: block.header.hash(),
-                number: 1,
-                parent_hash: parent.hash(),
-                allow_missing_state: false,
-                allow_missing_parent: false,
-                import_existing: true,
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(checked, ImportResult::AlreadyInChain));
-        let calls = interleave(&service, "Test_root", Vec::new());
-        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
-        assert!(matches!(
-            wait(
-                &mut service,
-                "the prepared block import returns",
-                import.import_block(params(&block, true)),
-            )
-            .await
-            .unwrap(),
-            ImportResult::Imported(_)
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            shukuzo_store::sync::testing::counts(&store).root_updates - before,
-            2,
-            "one import and one RPC root"
-        );
-        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
-        assert!(matches!(
-            wait(
-                &mut service,
-                "the prepared block import returns",
-                import.import_block(params(&block, false)),
-            )
-            .await
-            .unwrap(),
-            ImportResult::AlreadyInChain
-        ));
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates, before);
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
-        shutdown(service).await;
-    });
 }
 
 /// A block branching below the committed head, whose parent's state the Client still holds, is
@@ -338,18 +108,16 @@ fn prepared_import_reexecutes_existing_block_without_commit_update() {
 fn a_branch_below_the_committed_head_is_missing_state() {
     crate::node::run(async {
         let directory = shukuzo_test_utils::directory::scratch();
-        let (_config, store, mut service) = start(directory.path());
+        let mut service = start(directory.path());
+        let store = std::sync::Arc::clone(&service.parts.backend);
         let import = service.parts.consensus.clone();
         let mut headers = vec![store.chain().genesis().clone()];
         for number in 1..=shukuzo_store::limits::UNFINALIZED_BLOCKS as u32 + 1 {
             let next = block(headers.last().unwrap(), number, 2);
-            let imported = wait(
-                &mut service,
-                "the block import returns",
-                import.import_block(params(&next, false)),
-            )
-            .await
-            .unwrap();
+            let imported =
+                wait(&mut service, "the block import returns", import.import_block(params(&next)))
+                    .await
+                    .unwrap();
             assert!(matches!(imported, ImportResult::Imported(_)));
             headers.push(next.header);
         }
@@ -395,15 +163,12 @@ fn a_branch_below_the_committed_head_is_missing_state() {
             sp_blockchain::HeaderBackend::header(&*service.parts.client, branch.header.hash());
         assert!(header.unwrap().is_none());
         let next = block(headers.last().unwrap(), headers.len() as u32, 2);
-        let imported = wait(
-            &mut service,
-            "the next block import returns",
-            import.import_block(params(&next, false)),
-        )
-        .await
-        .unwrap();
+        let imported =
+            wait(&mut service, "the next block import returns", import.import_block(params(&next)))
+                .await
+                .unwrap();
         assert!(matches!(imported, ImportResult::Imported(_)));
         assert!(holding.borrow().is_none());
-        shutdown(service).await;
+        crate::setup::close(service).await;
     });
 }

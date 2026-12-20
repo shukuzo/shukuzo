@@ -19,6 +19,7 @@ pub(crate) mod point;
 pub(crate) mod pq_author;
 pub mod remote;
 pub mod server;
+pub mod serving;
 mod subtensor;
 
 use core::num::NonZero;

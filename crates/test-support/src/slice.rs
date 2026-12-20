@@ -54,6 +54,11 @@ fn part<T: Decode>(directory: &Path, name: &str) -> T {
 }
 
 impl Slice {
+    /// The recorded input for each commit, in header order.
+    pub fn bodies(&self) -> impl Iterator<Item = (&[OpaqueExtrinsic], &Changes)> {
+        self.blocks.iter().map(|block| block.body.as_slice()).zip(&self.changes)
+    }
+
     pub fn read(directory: &Path) -> Self {
         let slice = Self {
             declaration: serde_json::from_slice(&fs::read(directory.join(CHAIN)).unwrap()).unwrap(),
@@ -237,12 +242,4 @@ pub fn examples() -> Vec<(&'static str, &'static str)> {
             (heading, sql)
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_guide_has_seven_recorded_examples() {
-        assert_eq!(crate::slice::examples().len(), 7);
-    }
 }

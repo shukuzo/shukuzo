@@ -49,14 +49,6 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::{node, support};
 
-/// An empty store at `path` over the chain spec `document` and the node's service over it.
-pub(crate) fn start(path: &Path, document: &[u8]) -> (Arc<Store>, Service) {
-    let (config, command) = node::configuration(document, path, &["--sync=full"], 32);
-    let (store, genesis) = node::store(&config, &command, document).unwrap();
-    let service = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
-    (store, service)
-}
-
 struct GeneratedHistory {
     base: StateVersion,
     version: StateVersion,
@@ -681,7 +673,7 @@ fn an_imported_state_cannot_execute_an_earlier_block() {
         assert!(matches!(
             node::alive(
                 "the hidden-parent block import returns",
-                &mut [("importing", &mut service.task_manager)],
+                &mut [("importing", node::importing(&mut service.task_manager))],
                 sc_consensus::BlockImport::import_block(&client, block),
             )
             .await
@@ -787,7 +779,7 @@ fn upgrade(
     let forks = [&genesis, &next].map(|header| spec::fork(0, (header.hash(), header.number)));
     let document =
         spec::document("upgrade", [(well_known_keys::CODE.to_vec(), first.to_vec())], &forks);
-    let (store, service) = start(path, &serde_json::to_vec(&document).unwrap());
+    let (store, service) = crate::setup::full(path, &serde_json::to_vec(&document).unwrap());
     let Service {
         task_manager: tasks,
         parts:
@@ -959,7 +951,7 @@ async fn query(store: &Arc<Store>, sql: &str) -> Result<RecordBatch, String> {
     wait::completed("the SQL query returns its batch", async {
         let server = crate::setup::SqlServer::start(Arc::clone(store), 1 << 30, None).await;
         let result = server.execute(None, sql).await;
-        server.shutdown().await;
+        drop(server);
         let (_, batches) = result.map_err(|status| status.message().to_owned())?;
         let [batch] = batches.try_into().unwrap();
         Ok(batch)
@@ -1310,7 +1302,7 @@ async fn calls_do_not_pin_their_block() {
         );
     }
     drop(decoder);
-    server.shutdown().await;
+    drop(server);
     let status = refused.expect("reading past the pruning window must fail loudly");
     assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
     assert!(status.message().contains("block 2"), "{status}");
@@ -1416,8 +1408,9 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         let (mut tasks, network, rpc, _) = node::Running::start(config, partial);
         let (health, _) = node::alive(
             "the runtime-cache node answers system_health",
-            &mut [("runtime-cache node", &mut tasks)],
-            rpc.rpc_query(r#"{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}"#),
+            &mut [("runtime-cache node", tasks.watch())],
+            rpc.handlers()
+                .rpc_query(r#"{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}"#),
         )
         .await
         .unwrap();
@@ -1466,18 +1459,19 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             let (version, _) = store.prepared(&code.hash()).unwrap().unwrap();
             assert_eq!(version.spec_version, code.version().spec_version);
         }
-        let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
+        let offline = store.closed();
+        let server = crate::setup::SqlServer::start(store, 1 << 30, None).await;
         let (_, batches) = server
             .execute(None, "SELECT spec_version, spec_name FROM runtimes ORDER BY spec_version")
             .await
             .unwrap();
-        server.shutdown().await;
+        drop(server);
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         let genesis = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
         assert_eq!(arrow::util::display::array_value_to_string(genesis.column(0), 0).unwrap(), "1");
         assert!(!genesis.column(1).is_null(0));
         drop(batches);
-        drop(Arc::into_inner(store).expect("the offline query releases the native store"));
+        shukuzo_test_support::service::closed(move |timeout| offline.wait(timeout)).await;
         drop(writeln!(std::io::stderr(), "runtime cache state before finished: {}", state(&cache)));
         drop(writeln!(std::io::stderr(), "runtime cache phase: finished"));
         return;
@@ -1653,8 +1647,10 @@ fn supervised_pending_restores_the_sdk_panic_policy() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // reason: the service the store opens under spawns onto the runtime it runs in.
         let _entered = runtime.enter();
-        let (store, _service) =
-            start(&directory, &generated::document(&[(generated::genesis().hash(), 0)]));
+        let (store, _service) = crate::setup::full(
+            &directory,
+            &generated::document(&[(generated::genesis().hash(), 0)]),
+        );
         {
             let mut panicking = std::pin::pin!(service::supervised(
                 Arc::downgrade(&store),
@@ -1804,7 +1800,7 @@ fn runtime_calls_share_the_head_cache_across_upgrades() {
             let head = &*service.parts.client;
             let _ = node::alive(
                 "the runtime-upgrade block import returns",
-                &mut [("importing", &mut service.task_manager)],
+                &mut [("importing", node::importing(&mut service.task_manager))],
                 sc_consensus::BlockImport::import_block(&head, block),
             )
             .await
@@ -2142,7 +2138,7 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
             "{argument}: {refused}"
         );
     }
-    server.shutdown().await;
+    drop(server);
 }
 
 #[derive(scale_info::TypeInfo)]
@@ -2293,398 +2289,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
     );
     let [row]: [RecordBatch; 1] = read("read", "7").await.unwrap().try_into().unwrap();
     assert_eq!(text(&row, 0), "42");
-    server.shutdown().await;
-}
-
-fn series_code(
-    spec: u32,
-    inputs: Vec<v15::RuntimeApiMethodParamMetadata>,
-    output: scale_info::MetaType,
-    call: (Vec<u8>, Vec<u8>),
-) -> Vec<u8> {
-    let metadata: frame_metadata::RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
-        Vec::new(),
-        v15::ExtrinsicMetadata {
-            version: 4,
-            address_ty: scale_info::meta_type::<()>(),
-            call_ty: scale_info::meta_type::<()>(),
-            signature_ty: scale_info::meta_type::<()>(),
-            extra_ty: scale_info::meta_type::<()>(),
-            signed_extensions: Vec::new(),
-        },
-        scale_info::meta_type::<()>(),
-        vec![v15::RuntimeApiMetadata {
-            name: "Example",
-            methods: vec![v15::RuntimeApiMethodMetadata {
-                name: "read",
-                inputs,
-                output,
-                docs: Vec::new(),
-            }],
-            docs: Vec::new(),
-        }],
-        v15::OuterEnums {
-            call_enum_ty: scale_info::meta_type::<()>(),
-            event_enum_ty: scale_info::meta_type::<()>(),
-            error_enum_ty: scale_info::meta_type::<()>(),
-        },
-        v15::CustomMetadata { map: BTreeMap::new() },
-    )
-    .into();
-    runtime::checking(
-        &[
-            (
-                "Core_version",
-                runtime::version(
-                    "generated",
-                    spec,
-                    1,
-                    &[("Core", 4), ("Metadata", 1), ("Example", 1), ("AuraApi", 1)],
-                )
-                .encode(),
-            ),
-            ("Metadata_metadata", metadata.encode().encode()),
-            ("AuraApi_slot_duration", 1000_u64.encode()),
-        ],
-        &[("Example_read", call.0, call.1)],
-    )
-}
-
-/// A store finalized through one block per code of `codes`, each block's state holding only that
-/// code.
-fn series_store<const N: usize>(
-    codes: [Vec<u8>; N],
-) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Vec<Header>) {
-    let states = codes.map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
-    let headers = history::headers(
-        0,
-        H256::zero(),
-        states.iter().map(|state| {
-            (
-                BlakeTwo256::trie_root(state.clone().into_iter().collect(), StateVersion::V1),
-                BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-            )
-        }),
-    );
-    let forks: Vec<_> =
-        headers.iter().map(|header| spec::fork(0, (header.hash(), header.number))).collect();
-    let document =
-        serde_json::to_vec(&spec::document("call-series", states[0].clone(), &forks)).unwrap();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::setup::store(directory.path(), &document, 32);
-    let mut authority = store.authority_set();
-    for (header, state) in headers.iter().zip(states) {
-        let at = authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
-        if header.number == 0 {
-            let rows = state.into_iter().map(|(key, value)| shukuzo_store::Row {
-                child: None,
-                key,
-                value: StorageBytes::hashed(value),
-            });
-            shukuzo_store::testing::bootstrap(&store, rows, &at);
-        } else {
-            let main = state.into_iter().map(|(key, value)| (key, Some(value))).collect();
-            let header = header.clone();
-            let body = history::empty_body();
-            shukuzo_store::testing::commit(&store, header, main, Vec::new(), body, &at).unwrap();
-        }
-    }
-    (directory, store, headers)
-}
-
-#[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
-struct Before {
-    shared: u16,
-    earlier: u32,
-}
-
-#[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
-struct After {
-    added: bool,
-    shared: u32,
-}
-
-async fn call_error(server: &crate::setup::SqlServer, sql: &str) -> String {
-    server.execute(None, sql).await.unwrap_err().message().to_owned()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_series_uses_post_state_and_maps_arguments_by_name() {
-    let parameter = |name, ty| v15::RuntimeApiMethodParamMetadata { name, ty };
-    let first = series_code(
-        1,
-        vec![
-            parameter("block", scale_info::meta_type::<u16>()),
-            parameter("flag", scale_info::meta_type::<bool>()),
-        ],
-        scale_info::meta_type::<Before>(),
-        ((8_u16, true).encode(), Before { shared: 10, earlier: 11 }.encode()),
-    );
-    let second = series_code(
-        2,
-        vec![
-            parameter("flag", scale_info::meta_type::<bool>()),
-            parameter("block", scale_info::meta_type::<u32>()),
-        ],
-        scale_info::meta_type::<After>(),
-        ((true, 9_u32).encode(), After { added: true, shared: 70_000 }.encode()),
-    );
-    let third = series_code(
-        3,
-        vec![
-            parameter("flag", scale_info::meta_type::<bool>()),
-            parameter("different", scale_info::meta_type::<u32>()),
-        ],
-        scale_info::meta_type::<After>(),
-        ((true, 9_u32).encode(), vec![1_u8]),
-    );
-    let (_directory, store, headers) = series_store([first, second, third]);
-    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
-    let at_one = sp_runtime::generic::BlockId::Number(1);
-    let (schema, batches) = server
-        .execute(
-            Some(&at_one),
-            "SELECT block, timestamp, Example.read(true, block + 8, block => block) AS value FROM blocks ORDER BY block",
-        )
-        .await
-        .unwrap();
-    let status: serde_json::Value =
-        serde_json::from_str(&schema.metadata()["shukuzo.status"]).unwrap();
-    assert_eq!(status["head"]["number"], 1);
-    assert_eq!(status["head"]["hash"], format!("{:x}", headers[1].hash()));
-    assert_eq!(status["inputs"][0]["from_block"], 0);
-    assert_eq!(status["inputs"][0]["to_block"], 2);
-    let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
-    assert_eq!(rows.num_rows(), 2);
-    let times =
-        rows.column(1).as_any().downcast_ref::<arrow::array::TimestampMillisecondArray>().unwrap();
-    assert!(times.is_null(0));
-    assert_eq!(times.value(1), 1000);
-    let values = rows.column(2).as_any().downcast_ref::<arrow::array::StructArray>().unwrap();
-    assert_eq!(values.column_names(), ["added", "shared", "earlier"]);
-    assert_eq!(
-        values.column(1).as_any().downcast_ref::<arrow::array::UInt32Array>().unwrap().values(),
-        &[10, 70_000]
-    );
-    assert_eq!(arrow::util::display::array_value_to_string(rows.column(0), 0).unwrap(), "0");
-    assert_eq!(arrow::util::display::array_value_to_string(rows.column(0), 1).unwrap(), "1");
-    assert!(values.column(0).is_null(0));
-    assert!(values.column(2).is_null(1));
-    assert_eq!(arrow::util::display::array_value_to_string(values.column(2), 0).unwrap(), "11");
-
-    let (_, batches) = server
-        .execute(
-            Some(&at_one),
-            "SELECT Example.read(true, 8, block => 0)['shared'] AS earlier, \
-                    Example.read(true, 9)['shared'] AS current",
-        )
-        .await
-        .unwrap();
-    let [row] = batches.try_into().unwrap();
-    assert_eq!(text(&row, 0), "10");
-    assert_eq!(text(&row, 1), "70000");
-
-    let before = shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash());
-    let error = call_error(
-        &server,
-        "SELECT Example.read(true, 9, block => block) FROM blocks WHERE block = 0",
-    )
-    .await;
-    assert!(
-        error.contains("block 2") && error.contains("different") && error.contains("spec 3"),
-        "{error}"
-    );
-    assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()), before);
-    server.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_series_names_a_changed_result_declaration() {
-    let first =
-        series_code(1, Vec::new(), scale_info::meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
-    let second =
-        series_code(2, Vec::new(), scale_info::meta_type::<bool>(), (Vec::new(), true.encode()));
-    let (_directory, store, _) = series_store([first, second]);
-    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
-    let error =
-        call_error(&server, "SELECT Example.read(block => block) FROM blocks WHERE block = 0")
-            .await;
-    assert!(
-        error.contains(
-            "cannot read runtime API Example.read.value over blocks 0 to 1: at block 1 the \
-             declaration changes from UInt32 (spec 1) to Boolean (spec 2). This change is absent \
-             from blocks up to 0 and from blocks 1 on."
-        ),
-        "{error}"
-    );
-    server.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unavailable_state_precedes_skipped_and_invalid_arguments() {
-    let code = |spec| {
-        series_code(
-            spec,
-            vec![v15::RuntimeApiMethodParamMetadata {
-                name: "key",
-                ty: scale_info::meta_type::<[u8; 32]>(),
-            }],
-            scale_info::meta_type::<u32>(),
-            (vec![0; 32], 7_u32.encode()),
-        )
-    };
-    let (_directory, store, headers) = series_store([code(1), code(2)]);
-    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
-    let sql = |value: &str| {
-        format!("SELECT Example.read({value}, block => block - 1) FROM blocks WHERE block = 1")
-    };
-    let invalid = call_error(&server, &sql("X'00'")).await;
-    assert!(invalid.contains("block 0 (spec 1)") && invalid.contains("length"), "{invalid}");
-    let (_, batches) = server.execute(None, &sql("NULL")).await.unwrap();
-    let skipped = &batches[0];
-    assert_eq!(skipped.num_rows(), 1);
-    assert!(skipped.column(0).is_null(0));
-    store.record_first_kept_test(1).unwrap();
-    assert!(!store.have_state_at(headers[0].hash(), 0));
-    for input in ["NULL", "X'00'"] {
-        let error = call_error(&server, &sql(input)).await;
-        assert!(error.contains("no history is kept at block 0"), "{input}: {error}");
-    }
-    server.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
-    let code =
-        series_code(1, Vec::new(), scale_info::meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
-    let top = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
-    let root = BlakeTwo256::trie_root(top.clone().into_iter().collect(), StateVersion::V1);
-    let headers = history::headers(
-        0,
-        H256::zero(),
-        core::iter::repeat_n(
-            (root, BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1)),
-            3,
-        ),
-    );
-    let (forks, proofs) = generated::finality(&[&headers[1], &headers[2]]);
-    let document = serde_json::to_vec(&spec::document("call-gap", top.clone(), &forks)).unwrap();
-    let directory = shukuzo_test_utils::directory::scratch();
-    // Another store can drop while its compiler still has this same code queued.
-    let (chain, _) = shukuzo_store::chain::Request::try_new(
-        &document,
-        &runtime::isolated_executor(),
-        core::num::NonZeroU32::new(32),
-        None,
-    )
-    .unwrap();
-    let store = crate::setup::store_chain(directory.path(), chain);
-    let fragments: Vec<_> = headers[1..]
-        .iter()
-        .zip(proofs)
-        .map(|(header, justification)| shukuzo_store::finality::WarpSyncFragment {
-            header: header.clone(),
-            justification,
-        })
-        .collect();
-    store.warp(&fragments).unwrap();
-    let target = &headers[2];
-    let storage = sp_storage::Storage { top, children_default: Default::default() };
-    let mut operation = store.begin_operation().unwrap();
-    let _ = operation.reset_storage(storage.clone(), StateVersion::V1).unwrap();
-    operation
-        .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-        .unwrap();
-    store.commit_operation(operation).unwrap();
-    let _ = shukuzo_store::testing::record_ancestry(
-        &store,
-        vec![(headers[1].clone(), Vec::new()), (headers[0].clone(), Vec::new())],
-    )
-    .unwrap();
-    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
-    let at = store.finalized(None).unwrap().unwrap();
-    let head_before = store.head();
-    let revision_before = store.revision();
-    let point = "SELECT Example.read(block => 0)";
-    let unavailable = call_error(&server, point).await;
-    assert!(unavailable.contains("no history is kept at block 0"), "{unavailable}");
-
-    assert!(!store.have_state_at(headers[0].hash(), 0));
-    assert!(!store.have_state_at(headers[1].hash(), 1));
-    assert!(store.have_state_at(target.hash(), 2));
-
-    assert_eq!(store.head(), head_before);
-    assert_eq!(store.revision(), revision_before);
-    let before = shukuzo_store::sync::testing::counts(&store).states(&target.hash());
-    let error = call_error(
-        &server,
-        "SELECT block FROM blocks WHERE block = 1 AND Example.read(block => block) = 0",
-    )
-    .await;
-    assert!(error.contains("no history is kept at block 1"), "{error}");
-    assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&target.hash()), before);
-
-    assert!(!store.read_view().write_ranges(&at).iter().any(|range| range.contains(&2)));
-    let (_, batches) = server.execute(None, "SELECT Example.read(block => 2)").await.unwrap();
-    let [row] = batches.try_into().unwrap();
-    assert_eq!(text(&row, 0), "7");
-
-    let (schema, batches) = server
-        .execute(
-            None,
-            "SELECT block, Example.read(block => block) FROM blocks \
-             WHERE block = 2",
-        )
-        .await
-        .unwrap();
-    let status: serde_json::Value =
-        serde_json::from_str(&schema.metadata()["shukuzo.status"]).unwrap();
-    assert_eq!(status["inputs"][0]["from_block"], 2);
-    assert_eq!(status["inputs"][0]["to_block"], 3);
-    let [row] = batches.try_into().unwrap();
-    assert_eq!(text(&row, 0), "2");
-    assert_eq!(text(&row, 1), "7");
-
-    let before = (
-        shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()),
-        shukuzo_store::sync::testing::counts(&store).states(&target.hash()),
-    );
-    let (schema, batches) = server
-        .execute(None, "SELECT block, Example.read(block => block) FROM blocks WHERE block > 2")
-        .await
-        .unwrap();
-    assert_eq!(schema.field(1).data_type(), &arrow::datatypes::DataType::UInt32);
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
-    assert_eq!(
-        (
-            shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()),
-            shukuzo_store::sync::testing::counts(&store).states(&target.hash())
-        ),
-        before
-    );
-
-    let third = history::child(target, root);
-    let mut operation = store.begin_operation().unwrap();
-    store.begin_state_operation(&mut operation, target.hash()).unwrap();
-    operation.update_storage(Vec::new(), Vec::new()).unwrap();
-    operation.set_block_data(third, Some(Vec::new()), None, None, NewBlockState::Final).unwrap();
-    store.commit_operation(operation).unwrap();
-    server.finalized(&store);
-    let (_, batches) = server
-        .execute(
-            None,
-            "SELECT a.block, b.block, Example.read(block => a.block), Example.read(block => b.block) \
-             FROM blocks a CROSS JOIN blocks b \
-             WHERE a.block = 2 AND b.block = 3",
-        )
-        .await
-        .unwrap();
-    let [row] = batches.try_into().unwrap();
-    assert_eq!(text(&row, 0), "2");
-    assert_eq!(text(&row, 1), "3");
-    assert_eq!(text(&row, 2), "7");
-    assert_eq!(text(&row, 3), "7");
-    server.shutdown().await;
+    drop(server);
 }
 
 #[tokio::test]
@@ -2700,7 +2305,7 @@ async fn a_root_mismatch_refuses_the_block_without_recording_changes() {
     ))
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, service) = start(directory.path(), &document);
+    let (store, service) = crate::setup::full(directory.path(), &document);
     let header = history::child(&genesis, root);
     let head = store.head();
     let captured = store.capture().unwrap();
@@ -2726,141 +2331,4 @@ async fn a_root_mismatch_refuses_the_block_without_recording_changes() {
     );
     assert_eq!(store.head(), head);
     assert!(store.capture().unwrap().records().eq(captured.records()));
-}
-
-#[derive(scale_info::TypeInfo)]
-#[expect(dead_code, reason = "only the declared error enum shape is read")]
-enum ErrorV1 {
-    #[codec(index = 9)]
-    Denied,
-}
-
-#[derive(scale_info::TypeInfo)]
-#[expect(dead_code, reason = "only the declared error enum shape is read")]
-enum ErrorV2 {
-    #[codec(index = 9)]
-    Frozen,
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn runtime_call_resolves_module_error_against_post_state() {
-    let make_code = |spec: u32, error_ty: scale_info::MetaType| -> Vec<u8> {
-        let returned =
-            sp_runtime::ModuleError { index: 7, error: [9, 0, 0, 0], message: None }.encode();
-        let pallet = v15::PalletMetadata {
-            name: "Ledger",
-            storage: None,
-            calls: None,
-            event: None,
-            constants: Vec::new(),
-            error: Some(v15::PalletErrorMetadata { ty: error_ty }),
-            index: 7,
-            docs: Vec::new(),
-        };
-        let metadata: frame_metadata::RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
-            vec![pallet],
-            v15::ExtrinsicMetadata {
-                version: 4,
-                address_ty: scale_info::meta_type::<()>(),
-                call_ty: scale_info::meta_type::<()>(),
-                signature_ty: scale_info::meta_type::<()>(),
-                extra_ty: scale_info::meta_type::<()>(),
-                signed_extensions: Vec::new(),
-            },
-            scale_info::meta_type::<()>(),
-            vec![v15::RuntimeApiMetadata {
-                name: "Example",
-                methods: vec![v15::RuntimeApiMethodMetadata {
-                    name: "read",
-                    inputs: Vec::new(),
-                    output: scale_info::meta_type::<sp_runtime::ModuleError>(),
-                    docs: Vec::new(),
-                }],
-                docs: Vec::new(),
-            }],
-            v15::OuterEnums {
-                call_enum_ty: scale_info::meta_type::<()>(),
-                event_enum_ty: scale_info::meta_type::<()>(),
-                error_enum_ty: scale_info::meta_type::<()>(),
-            },
-            v15::CustomMetadata { map: BTreeMap::new() },
-        )
-        .into();
-        runtime::checking(
-            &[
-                (
-                    "Core_version",
-                    runtime::version(
-                        "generated",
-                        spec,
-                        1,
-                        &[("Core", 4), ("Metadata", 1), ("Example", 1), ("AuraApi", 1)],
-                    )
-                    .encode(),
-                ),
-                ("Metadata_metadata", metadata.encode().encode()),
-                ("AuraApi_slot_duration", 1000_u64.encode()),
-            ],
-            &[("Example_read", Vec::new(), returned)],
-        )
-    };
-
-    let codes = [
-        make_code(1, scale_info::meta_type::<ErrorV1>()),
-        make_code(2, scale_info::meta_type::<ErrorV2>()),
-    ];
-    let states = codes.map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
-    let headers = history::headers(
-        4093,
-        H256::zero(),
-        states.iter().map(|state| {
-            (
-                BlakeTwo256::trie_root(state.clone().into_iter().collect(), StateVersion::V1),
-                BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-            )
-        }),
-    );
-    let forks: Vec<_> = headers
-        .iter()
-        .enumerate()
-        .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
-        .collect();
-    let document =
-        serde_json::to_vec(&spec::document("call-error-post", states[0].clone(), &forks)).unwrap();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::setup::store(directory.path(), &document, 32);
-    let mut authority = store.authority_set();
-    for (index, (header, state)) in headers.iter().zip(states).enumerate() {
-        let at = authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
-        if index == 0 {
-            let rows = state.into_iter().map(|(key, value)| shukuzo_store::Row {
-                child: None,
-                key,
-                value: StorageBytes::hashed(value),
-            });
-            shukuzo_store::testing::bootstrap(&store, rows, &at);
-        } else {
-            let main = state.into_iter().map(|(key, value)| (key, Some(value))).collect();
-            let body = history::empty_body();
-            shukuzo_store::testing::commit(&store, header.clone(), main, Vec::new(), body, &at)
-                .unwrap();
-        }
-    }
-    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
-    let at_upgrade = sp_runtime::generic::BlockId::Number(4094);
-    let (schema, batches) = server
-        .execute(
-            Some(&at_upgrade),
-            "SELECT value.pallet, value.name FROM (SELECT Example.read(block => 4094) AS value)",
-        )
-        .await
-        .unwrap();
-    let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
-    assert_eq!(rows.num_rows(), 1);
-    let pallet =
-        rows.column(0).as_any().downcast_ref::<arrow::array::StringArray>().unwrap().value(0);
-    let name =
-        rows.column(1).as_any().downcast_ref::<arrow::array::StringArray>().unwrap().value(0);
-    assert_eq!((pallet, name), ("Ledger", "Frozen"));
-    server.shutdown().await;
 }

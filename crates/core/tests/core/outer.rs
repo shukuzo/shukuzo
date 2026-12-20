@@ -120,14 +120,7 @@ fn finney_metadatas() -> Vec<(String, Arc<RuntimeMetadataPrefixed>)> {
         .map(|(spec, metadata, _, _)| (format!("spec {spec}"), metadata))
         .collect();
     metadatas.push(("shapes/finney".into(), finney()));
-    let mut raw_signer = Vec::new();
-    let _ = std::io::Read::read_to_end(
-        &mut flate2::read::GzDecoder::new(
-            &vectors::protected("finney-raw-signer/metadata.scale.gz")[..],
-        ),
-        &mut raw_signer,
-    )
-    .unwrap();
+    let raw_signer = vectors::protected("finney-raw-signer/metadata.scale");
     let recorded = [
         "runtime/47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f.metadata",
         "runtime/739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77.metadata",

@@ -62,7 +62,7 @@ struct Pair {
     client: Arc<Client>,
     store: Arc<shukuzo_store::Store>,
     #[expect(dead_code, reason = "keeps the loopback serving RPC server alive for the light test")]
-    rpc: crate::rpc::ServingRpc,
+    rpc: shukuzo_node::rpc::serving::local::ServingRpc,
     running: Running,
     sdk: sync::SdkNode,
     address: MultiaddrWithPeerId,
@@ -86,7 +86,7 @@ impl Pair {
     ) -> Self {
         let header = header.clone();
         let blocks = [(header.clone(), Some(sync::justify(&header, &generated::SEED, 0)))];
-        let (config, mut partial) = sync::open(serving, input, flags);
+        let (config, mut partial) = crate::setup::service(serving, input, flags);
         let imported = queue::import(
             &mut partial.task_manager,
             &mut partial.parts.import_queue,
@@ -118,7 +118,7 @@ impl Pair {
         let client = Arc::clone(&partial.parts.client);
         let store = Arc::clone(&partial.parts.backend);
         let (mut running, network, rpc, _) = Running::start(config, partial);
-        let rpc_address = rpc.listen_addresses()[0].clone();
+        let rpc_address = rpc.handlers().listen_addresses()[0].clone();
         let address = MultiaddrWithPeerId {
             multiaddr: network.listen_addresses()[0].clone(),
             peer_id: network.local_peer_id(),
@@ -146,7 +146,7 @@ impl Pair {
         };
         node::holds(
             "the SDK database finalizes the requested block",
-            &mut [("SDK", &mut sdk.tasks), ("Shukuzo", &mut running)],
+            &mut [("SDK", sdk.tasks.watch()), ("Shukuzo", running.watch())],
             async || sdk.client.info().finalized_hash == expected.hash(),
         )
         .await;
@@ -155,7 +155,7 @@ impl Pair {
         sync::connected(
             &sdk.sync,
             &[&address],
-            &mut [("SDK", &mut sdk.tasks), ("Shukuzo", &mut running)],
+            &mut [("SDK", sdk.tasks.watch()), ("Shukuzo", running.watch())],
         )
         .await;
 
@@ -165,7 +165,7 @@ impl Pair {
     async fn request(&mut self, request: Vec<u8>) -> Result<Vec<u8>, RequestFailure> {
         let (response, negotiated) = node::alive(
             "the SDK requester receives its response",
-            &mut [("SDK", &mut self.sdk.tasks), ("Shukuzo", &mut self.running)],
+            &mut [("SDK", self.sdk.tasks.watch()), ("Shukuzo", self.running.watch())],
             self.sdk.network.request(
                 self.address.peer_id,
                 self.protocol.clone(),
@@ -366,14 +366,14 @@ fn fork_qualified_light_primary_matches_sdk_proof() {
                 let network = Arc::clone(&requester.network);
                 let mut connected = requester.connected.clone();
                 let peer = pair.address.peer_id;
-                let nodes: &mut [(&str, &mut dyn node::Mortal)] = &mut [
-                    ("SDK", &mut pair.sdk.tasks),
-                    ("Shukuzo", &mut pair.running),
-                    ("requester", &mut requester),
+                let mut nodes = [
+                    ("SDK", pair.sdk.tasks.watch()),
+                    ("Shukuzo", pair.running.watch()),
+                    ("requester", requester.watch()),
                 ];
                 node::alive(
                     "the SDK requester completes its block-announce handshake",
-                    nodes,
+                    &mut nodes,
                     async {
                         let _connected =
                             connected.wait_for(|connected| *connected == Some(peer)).await.unwrap();
@@ -382,7 +382,7 @@ fn fork_qualified_light_primary_matches_sdk_proof() {
                 .await;
                 let response = node::alive(
                     "the SDK requester receives its response",
-                    nodes,
+                    &mut nodes,
                     network.request(
                         peer,
                         protocol,
@@ -392,6 +392,7 @@ fn fork_qualified_light_primary_matches_sdk_proof() {
                     ),
                 )
                 .await;
+                drop(nodes);
                 requester.stop().await;
                 if !serves {
                     assert!(matches!(response, Err(RequestFailure::Refused)), "{response:?}");

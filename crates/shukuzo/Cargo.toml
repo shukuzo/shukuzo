@@ -19,7 +19,6 @@ sc-service.workspace = true
 sc-client-api.workspace = true
 sc-network.workspace = true
 rustyline.workspace = true
-foldhash = { workspace = true, features = ["std"] }
 shukuzo-allocator.workspace = true
 shukuzo-workers = { path = "../workers" }
 shukuzo-flight = { path = "../flight" }
@@ -33,6 +32,7 @@ substrate-prometheus-endpoint.workspace = true
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
+shukuzo-node = { path = "../node", features = ["testing"] }
 tempfile.workspace = true
 either.workspace = true
 sp-storage = { workspace = true }

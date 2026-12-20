@@ -1,7 +1,6 @@
 //! Transaction submission through the node's assembled JSON-RPC and transaction pool.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use parity_scale_codec::Encode as _;
@@ -17,7 +16,6 @@ use sc_transaction_pool_api::{
 };
 use serde_json::{Value, json};
 use shukuzo_core::block::Block;
-use shukuzo_node::service;
 use shukuzo_test_support::generated::development;
 use shukuzo_test_support::{history, runtime};
 use sp_api::ProvideRuntimeApi as _;
@@ -34,74 +32,28 @@ use sp_storage::{StateVersion, well_known_keys};
 use sp_transaction_pool::runtime_api::TaggedTransactionQueue as _;
 use substrate_prometheus_endpoint::Registry;
 
-use crate::node::Mortal as _;
-
-struct Node {
-    rpc: crate::rpc::ServingRpc,
-    client: Arc<service::Client>,
-    pool: Arc<service::TransactionPool>,
-    import: service::consensus::Consensus,
-    store: Arc<shukuzo_store::Store>,
-    tasks: sc_service::TaskManager,
-}
+use crate::rpc::Node;
 
 impl Node {
-    fn start(path: &Path, registry: Option<Registry>) -> Self {
-        let document = development::document();
-        let (mut config, command) =
-            crate::node::configuration(&document, path, &["--sync=full"], 32);
-        config.prometheus_config = registry.map(|registry| sc_service::config::PrometheusConfig {
-            port: "127.0.0.1:0".parse().unwrap(),
-            registry,
-        });
-        let (store, genesis) = crate::node::store(&config, &command, &document).unwrap();
-        let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
-        let client = Arc::clone(&partial.parts.client);
-        let pool = Arc::clone(&partial.parts.transaction_pool);
-        let import = partial.parts.consensus.clone();
-        let (service::Started { task_manager: tasks, network: _, shutdown: _ }, rpc) =
-            crate::rpc::start_serving_node(
-                crate::rpc::rpc_listeners(&config, command.run()),
-                config,
-                command.run(),
-                partial,
-                &service::Moment::now(),
-                None,
-            );
-        Self { rpc, client, pool, import, store, tasks }
-    }
-
-    async fn wait<T>(&mut self, what: &str, event: impl Future<Output = T>) -> T {
-        crate::node::alive(what, &mut [("transaction pool node", self)], event).await
-    }
-
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    async fn direct(&self, method: &str, params: Value) -> Value {
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-        let rpc = self.rpc.clone();
-        let (answer, _) =
-            self.wait(&format!("RPC {method} answers"), rpc.rpc_query(&request)).await.unwrap();
+        let (answer, _) = self
+            .wait(&format!("RPC {method} answers"), self.rpc.handlers().rpc_query(&request))
+            .await
+            .unwrap();
         serde_json::from_str(&answer).unwrap()
     }
 
-    async fn maintain(&mut self, hash: H256) {
-        let pool = Arc::clone(&self.pool);
+    async fn maintain(&self, hash: H256) {
         self.wait(
             &format!("the transaction pool maintains block {hash:?}"),
-            pool.maintain(ChainEvent::NewBestBlock { hash, tree_route: None }),
+            self.pool.maintain(ChainEvent::NewBestBlock { hash, tree_route: None }),
         )
         .await;
     }
 
-    async fn died(&mut self) -> String {
-        tokio::select! {
-            biased;
-            failed = crate::node::failed(&self.store) => failed,
-            died = self.tasks.died() => died,
-        }
-    }
-
-    async fn include(&mut self, extrinsic: OpaqueExtrinsic) -> H256 {
+    async fn include(&self, extrinsic: OpaqueExtrinsic) -> H256 {
         let info = self.client.info();
         let parent = info.best_hash;
         let slot = u64::from(info.best_number + 1);
@@ -130,7 +82,7 @@ impl Node {
         params.state_action =
             StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(built.storage_changes));
         params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
-        let import = self.import.clone();
+        let import = self.consensus.clone();
         let imported = self
             .wait(
                 &format!("the block containing the transaction is imported: {hash:?}"),
@@ -182,37 +134,9 @@ impl Node {
         assert_eq!(self.client.info().best_hash, hash);
         hash
     }
-
-    async fn shutdown(self) {
-        let Self { rpc, client, pool, import, store, tasks } = self;
-        let closed = store.closed();
-        drop((rpc, client, pool, import, store));
-        shukuzo_test_support::service::shutdown(tasks).await;
-        shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
-    }
 }
 
-impl crate::node::Mortal for Node {
-    fn died(&mut self) -> core::pin::Pin<Box<dyn Future<Output = String> + Send + '_>> {
-        Box::pin(Self::died(self))
-    }
-
-    fn standing(&self) -> crate::node::Standing {
-        let client = Arc::clone(&self.client);
-        let pool = Arc::clone(&self.pool);
-        Box::new(move || {
-            let info = client.info();
-            format!(
-                "best {}, finalized {}; pool {:?}",
-                info.best_number,
-                info.finalized_number,
-                pool.status(),
-            )
-        })
-    }
-}
-
-async fn event(node: &mut Node, watch: &mut jsonrpsee::core::server::Subscription) -> Value {
+async fn event(node: &Node, watch: &mut jsonrpsee::core::server::Subscription) -> Value {
     let (event, id) = node
         .wait("the transaction subscription reports its next status", watch.next::<Value>())
         .await
@@ -241,7 +165,12 @@ async fn submit_extrinsic_returns_its_sdk_hash_and_pending_bytes() {
     shukuzo_test_support::levels::levels();
     let directory = shukuzo_test_utils::directory::scratch();
     let registry = Registry::new();
-    let mut node = Node::start(directory.path(), Some(registry.clone()));
+    let node = crate::rpc::start(
+        directory.path(),
+        &development::document(),
+        &["--sync=full"],
+        Some(registry.clone()),
+    );
     let at = node.client.info().best_hash;
     assert_eq!(at, node.client.info().genesis_hash);
     node.maintain(at).await;
@@ -257,20 +186,20 @@ async fn submit_extrinsic_returns_its_sdk_hash_and_pending_bytes() {
     assert_ne!(validity.provides, Vec::<Vec<u8>>::new());
     assert!(node.pool.status().is_empty());
     assert_eq!(
-        node.call("author_pendingExtrinsics", json!([])).await,
+        node.direct("author_pendingExtrinsics", json!([])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": []}),
     );
 
     let bytes = format!("0x{}", hex::encode(extrinsic.encode()));
     let expected = BlakeTwo256::hash_of(&extrinsic);
     assert_eq!(
-        node.call("author_submitExtrinsic", json!([bytes])).await,
+        node.direct("author_submitExtrinsic", json!([bytes])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": expected}),
     );
     assert_eq!(node.pool.status().ready, 1);
     assert_eq!(node.pool.status().future, 0);
     assert_eq!(
-        node.call("author_pendingExtrinsics", json!([])).await,
+        node.direct("author_pendingExtrinsics", json!([])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": [bytes]}),
     );
     let invalid: TransactionValidity = Err(InvalidTransaction::BadProof.into());
@@ -289,14 +218,14 @@ async fn submit_extrinsic_returns_its_sdk_hash_and_pending_bytes() {
         "transaction revalidation completed",
         shukuzo_test_utils::wait::ANSWER,
         || format!("{} revalidations; expected above {before}", revalidations(&registry)),
-        node.died(),
+        node.ended.clone(),
         async || revalidations(&registry) > before,
     )
     .await;
     node.maintain(next).await;
     assert!(node.pool.status().is_empty());
     assert_eq!(
-        node.call("author_pendingExtrinsics", json!([])).await,
+        node.direct("author_pendingExtrinsics", json!([])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": []}),
     );
     node.shutdown().await;
@@ -309,7 +238,8 @@ async fn invalid_extrinsic_returns_the_sdk_code_message_and_data() {
         [InvalidTransaction::BadProof, InvalidTransaction::Custom(17), InvalidTransaction::Payment]
     {
         let directory = shukuzo_test_utils::directory::scratch();
-        let mut node = Node::start(directory.path(), None);
+        let node =
+            crate::rpc::start(directory.path(), &development::document(), &["--sync=full"], None);
         let validity: TransactionValidity = Err(invalid.into());
         let at = node.validation_block(validity.clone());
         node.maintain(at).await;
@@ -329,12 +259,12 @@ async fn invalid_extrinsic_returns_the_sdk_code_message_and_data() {
         assert_eq!(expected.message(), "Invalid Transaction");
         let bytes = format!("0x{}", hex::encode(extrinsic.encode()));
         assert_eq!(
-            node.call("author_submitExtrinsic", json!([bytes])).await,
+            node.direct("author_submitExtrinsic", json!([bytes])).await,
             json!({"jsonrpc": "2.0", "id": 1, "error": expected}),
         );
         assert!(node.pool.status().is_empty());
         assert_eq!(
-            node.call("author_pendingExtrinsics", json!([])).await,
+            node.direct("author_pendingExtrinsics", json!([])).await,
             json!({"jsonrpc": "2.0", "id": 1, "result": []}),
         );
         node.shutdown().await;
@@ -345,7 +275,8 @@ async fn invalid_extrinsic_returns_the_sdk_code_message_and_data() {
 async fn submit_extrinsic_accepts_an_active_fork_when_best_rejects_it() {
     shukuzo_test_support::levels::levels();
     let directory = shukuzo_test_utils::directory::scratch();
-    let mut node = Node::start(directory.path(), None);
+    let node =
+        crate::rpc::start(directory.path(), &development::document(), &["--sync=full"], None);
     let genesis = node.client.info().genesis_hash;
     let extrinsic = development::extrinsic(37);
     let valid = node
@@ -374,7 +305,7 @@ async fn submit_extrinsic_accepts_an_active_fork_when_best_rejects_it() {
     let bytes = format!("0x{}", hex::encode(extrinsic.encode()));
     let hash = BlakeTwo256::hash_of(&extrinsic);
     assert_eq!(
-        node.call("author_submitExtrinsic", json!([bytes])).await,
+        node.direct("author_submitExtrinsic", json!([bytes])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": hash}),
     );
     let pool = Arc::clone(&node.pool);
@@ -385,7 +316,7 @@ async fn submit_extrinsic_accepts_an_active_fork_when_best_rejects_it() {
     assert_eq!(transaction.data().as_ref(), &extrinsic);
     assert!(ready.next().is_none());
     assert_eq!(
-        node.call("author_pendingExtrinsics", json!([])).await,
+        node.direct("author_pendingExtrinsics", json!([])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": []}),
     );
     drop((ready, transaction, pool));
@@ -396,11 +327,12 @@ async fn submit_extrinsic_accepts_an_active_fork_when_best_rejects_it() {
 async fn watch_reports_ready_inclusion_and_finality_in_sdk_order() {
     shukuzo_test_support::levels::levels();
     let directory = shukuzo_test_utils::directory::scratch();
-    let mut node = Node::start(directory.path(), None);
+    let node =
+        crate::rpc::start(directory.path(), &development::document(), &["--sync=full"], None);
     node.maintain(node.client.info().best_hash).await;
     let extrinsic = development::extrinsic(37);
     let bytes = format!("0x{}", hex::encode(extrinsic.encode()));
-    let rpc = node.rpc.handle();
+    let rpc = node.rpc.handlers().handle();
     let mut watch = node
         .wait(
             "the transaction submission subscription is accepted",
@@ -408,16 +340,16 @@ async fn watch_reports_ready_inclusion_and_finality_in_sdk_order() {
         )
         .await
         .unwrap();
-    let ready = event(&mut node, &mut watch).await;
+    let ready = event(&node, &mut watch).await;
     assert_eq!(ready, serde_json::to_value(TransactionStatus::<H256, H256>::Ready).unwrap(),);
     let hash = node.include(extrinsic).await;
-    let included = event(&mut node, &mut watch).await;
+    let included = event(&node, &mut watch).await;
     assert_eq!(
         included,
         serde_json::to_value(TransactionStatus::<H256, H256>::InBlock((hash, 1))).unwrap(),
     );
     node.client.finalize_block(hash, None, true).unwrap();
-    let finalized = event(&mut node, &mut watch).await;
+    let finalized = event(&node, &mut watch).await;
     assert_eq!(
         finalized,
         serde_json::to_value(TransactionStatus::<H256, H256>::Finalized((hash, 1))).unwrap(),
@@ -436,7 +368,8 @@ async fn watch_reports_ready_inclusion_and_finality_in_sdk_order() {
 async fn finalized_submissions_release_their_transaction_owners() {
     shukuzo_test_support::levels::levels();
     let directory = shukuzo_test_utils::directory::scratch();
-    let mut node = Node::start(directory.path(), None);
+    let node =
+        crate::rpc::start(directory.path(), &development::document(), &["--sync=full"], None);
     node.maintain(node.client.info().best_hash).await;
     let mut transactions: Vec<Weak<OpaqueExtrinsic>> = Vec::new();
     let live = |transactions: &[Weak<OpaqueExtrinsic>]| {
@@ -450,7 +383,7 @@ async fn finalized_submissions_release_their_transaction_owners() {
         let hash = BlakeTwo256::hash_of(&extrinsic);
         let bytes = format!("0x{}", hex::encode(extrinsic.encode()));
         assert_eq!(
-            node.call("author_submitExtrinsic", json!([bytes])).await,
+            node.direct("author_submitExtrinsic", json!([bytes])).await,
             json!({"jsonrpc": "2.0", "id": 1, "result": hash}),
         );
         let transaction = node.pool.ready_transaction(&hash).unwrap();
@@ -463,7 +396,7 @@ async fn finalized_submissions_release_their_transaction_owners() {
             "finalized transaction owners released",
             shukuzo_test_utils::wait::ANSWER,
             || format!("{} transaction owners remain; expected {starting}", live(&transactions)),
-            node.died(),
+            node.ended.clone(),
             async || live(&transactions) == starting,
         )
         .await;
@@ -472,7 +405,7 @@ async fn finalized_submissions_release_their_transaction_owners() {
     assert_eq!(transactions.len(), 16);
     assert_eq!(live(&transactions), starting);
     assert_eq!(
-        node.call("author_pendingExtrinsics", json!([])).await,
+        node.direct("author_pendingExtrinsics", json!([])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": []}),
     );
     node.shutdown().await;

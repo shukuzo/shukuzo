@@ -11,12 +11,11 @@ use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
 };
 use shukuzo_core::block::Header;
-use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Materialized, Store, prepare};
-use shukuzo_test_support::recorded::Changes;
+use shukuzo_store::{Store, prepare};
+use shukuzo_test_support::recorded::{self, Changes};
 use shukuzo_test_support::slice::{self, Slice};
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::H256;
@@ -100,17 +99,8 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
     let (first, proof) = &slice.first;
     let finalized =
         authorities.advance(core::slice::from_ref(first), Some(proof)).unwrap().unwrap();
-    let threshold = state_version.state_value_threshold();
-    let rows = slice.state.iter().flat_map(|(child, trie)| {
-        trie.iter().map(move |(key, value)| {
-            let hashed = threshold.is_some_and(|threshold| value.len() >= threshold as usize);
-            shukuzo_store::Row {
-                child: child.as_deref().map(ChildInfo::new_default),
-                key: key.clone(),
-                value: StorageBytes { hashed, bytes: value.clone() },
-            }
-        })
-    });
+    let rows = recorded::rows(&slice.state, state_version)
+        .map(|(child, key, value)| shukuzo_store::Row { child, key, value });
     shukuzo_store::testing::bootstrap(&store, rows, &finalized);
     store.close_all().unwrap();
     // A justification finalizes its block and every unjustified block below it.
@@ -145,7 +135,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
 impl Block {
     /// This block as a following node imports it.
     pub(crate) fn followed(self) -> Followed {
-        let (main, children) = Self::split(self.changes);
+        let (main, children) = recorded::split(self.changes);
         Followed {
             header: self.finalized.header().clone(),
             justification: self.finalized.justification().map(<[u8]>::to_vec),
@@ -153,14 +143,6 @@ impl Block {
             main,
             children,
         }
-    }
-
-    /// The main and child changes of `changes`, a block's.
-    fn split(mut changes: Changes) -> (StorageCollection, ChildStorageCollection) {
-        let main = changes.remove(&None).into_iter().flatten().collect();
-        // The main trie's rows were removed, so every remaining trie is a child.
-        let children = changes.into_iter().map(|(child, rows)| (child.unwrap(), rows)).collect();
-        (main, children)
     }
 }
 
@@ -175,12 +157,17 @@ impl Bootstrapped {
     /// Commits `block`'s header, body and changes, whose root and body the store verifies, as one
     /// finality batch of its own.
     pub(crate) fn commit(&self, block: Block) {
-        let (main, children) = Block::split(block.changes);
+        let (main, children) = recorded::split(block.changes);
         let header = block.finalized.header().clone();
-        let _import = self.store.import_lock().write();
-        let state = self.store.state().unwrap();
-        let received = Materialized::received(&state, header, main, children).unwrap();
-        self.store.commit(received, block.body.encode(), block.finalized.justification()).unwrap();
+        shukuzo_store::testing::commit(
+            &self.store,
+            header,
+            main,
+            children,
+            block.body.encode(),
+            &block.finalized,
+        )
+        .unwrap();
     }
 
     /// Imports `block` as a following node imports it, then finalizes it in an operation of its

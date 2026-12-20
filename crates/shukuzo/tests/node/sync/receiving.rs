@@ -37,7 +37,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use crate::node::{self, Mortal as _, Running};
+use crate::node::{self, Running};
 use crate::sync;
 
 /// The chain's last block, in file range 3, which the archive does not close.
@@ -103,7 +103,7 @@ fn input(headers: &[Header]) -> Vec<u8> {
 struct Node {
     running: Running,
     network: Arc<dyn NetworkService>,
-    rpc: crate::rpc::ServingRpc,
+    rpc: shukuzo_node::rpc::serving::local::ServingRpc,
     client: Arc<Client>,
     store: Arc<Store>,
 }
@@ -141,7 +141,7 @@ impl Archive {
     /// committed by the store's own import, each set change and the last justified, and their
     /// file ranges closed.
     async fn start(path: &Path, headers: &[Header], input: &[u8]) -> Self {
-        let (config, service) = sync::open(path, input, ARCHIVE);
+        let (config, service) = crate::setup::service(path, input, ARCHIVE);
         let store = Arc::clone(&service.parts.backend);
         let last = headers.last().unwrap();
         let held = service.parts.client.info().finalized_number;
@@ -186,11 +186,12 @@ impl Archive {
     async fn lead(&mut self, node: &mut Node, parent: &Header) -> Header {
         let next = sync::aura(parent, u64::from(parent.number) + 1, Vec::new());
         self.imports.import_blocks(BlockOrigin::Own, sync::incoming(&[(next.clone(), None)]));
-        let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-            &mut [("archive", &mut self.node.running), ("receiving", &mut node.running)];
-        sync::until("the receiving node follows the archive", nodes, &node.client, |info| {
-            info.best_hash == next.hash()
-        })
+        sync::until(
+            "the receiving node follows the archive",
+            &mut [("archive", self.node.running.watch()), ("receiving", node.running.watch())],
+            &node.client,
+            |info| info.best_hash == next.hash(),
+        )
         .await;
         next
     }
@@ -211,7 +212,7 @@ fn stored(store: &Store, header: &Header) -> Option<Vec<u8>> {
 /// The providers of history's record a lookup through `network` names, looked up again until
 /// `ready` holds of them, while `nodes` live.
 async fn providers(
-    nodes: &mut [(&str, &mut dyn node::Mortal)],
+    nodes: &mut [(&str, node::Watch<'_>)],
     network: &Arc<dyn NetworkService>,
     ready: impl Fn(&BTreeSet<PeerId>) -> bool,
 ) -> BTreeSet<PeerId> {
@@ -253,12 +254,14 @@ fn received(history: &Path, range: u32, archive: &Archive) -> PathBuf {
 /// commits held, a file other than the one at inode `replaced` where one is given.
 async fn range_one(archive: &mut Archive, node: &mut Running, file: &Path, replaced: Option<u64>) {
     let length = archive.node.store.history_file(1).unwrap().file().bytes();
-    let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-        &mut [("archive", &mut archive.node.running), ("receiving", node)];
-    node::holds("the receiving node holds range 1's file whole", nodes, async || {
-        std::fs::metadata(file)
-            .is_ok_and(|metadata| metadata.len() == length && Some(metadata.ino()) != replaced)
-    })
+    node::holds(
+        "the receiving node holds range 1's file whole",
+        &mut [("archive", archive.node.running.watch()), ("receiving", node.watch())],
+        async || {
+            std::fs::metadata(file)
+                .is_ok_and(|metadata| metadata.len() == length && Some(metadata.ino()) != replaced)
+        },
+    )
     .await;
 }
 
@@ -266,11 +269,11 @@ async fn range_one(archive: &mut Archive, node: &mut Running, file: &Path, repla
 async fn closed(archive: &mut Archive, node: &mut Node) {
     let last = archive.node.store.history_files().map(|ranges| *ranges.end());
     let store = &node.store;
-    let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-        &mut [("archive", &mut archive.node.running), ("receiving", &mut node.running)];
-    node::holds("the receiving node closes the archive's last file range", nodes, async || {
-        store.history_files().map(|ranges| *ranges.end()) == last
-    })
+    node::holds(
+        "the receiving node closes the archive's last file range",
+        &mut [("archive", archive.node.running.watch()), ("receiving", node.running.watch())],
+        async || store.history_files().map(|ranges| *ranges.end()) == last,
+    )
     .await;
 }
 
@@ -283,9 +286,12 @@ async fn complete(archive: &mut Archive, node: &mut Node, headers: &[Header]) {
     let range_one = 2 * sync::BLOCKS_PER_FILE - 1;
     assert_eq!(stored(&node.store, &headers[range_one as usize]), written(range_one));
     let own = node.network.local_peer_id();
-    let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-        &mut [("archive", &mut archive.node.running), ("receiving", &mut node.running)];
-    let found = providers(nodes, &node.network, |found| found.contains(&own)).await;
+    let found = providers(
+        &mut [("archive", archive.node.running.watch()), ("receiving", node.running.watch())],
+        &node.network,
+        |found| found.contains(&own),
+    )
+    .await;
     assert_eq!(found, BTreeSet::from([archive.peer, own]));
 }
 
@@ -305,7 +311,7 @@ fn an_empty_archive_receives_history_from_genesis() {
         let input = input(&headers);
         let mut archive = Archive::start(serving.path(), &headers, &input).await;
         let args = ["--sync=warp", "--state-pruning=archive-canonical", &archive.boot];
-        let (config, service) = sync::open(receiving.path(), &input, &args);
+        let (config, service) = crate::setup::service(receiving.path(), &input, &args);
         let history = config.data_path.join("history");
         let store = Arc::clone(&service.parts.backend);
         let held = store.import_lock().read();
@@ -318,7 +324,7 @@ fn an_empty_archive_receives_history_from_genesis() {
             "params": [block, "Core_version", "0x"]
         })
         .to_string();
-        let (refused, _) = node.rpc.rpc_query(&call).await.unwrap();
+        let (refused, _) = node.rpc.handlers().rpc_query(&call).await.unwrap();
         assert_eq!(
             refused,
             format!(
@@ -329,8 +335,8 @@ fn an_empty_archive_receives_history_from_genesis() {
         let _ = archive.lead(&mut node, &headers[TOP as usize]).await;
         assert!(!history.exists());
         complete(&mut archive, &mut node, &headers).await;
-        let (answered, _) = node.rpc.rpc_query(&call).await.unwrap();
-        let (expected, _) = archive.node.rpc.rpc_query(&call).await.unwrap();
+        let (answered, _) = node.rpc.handlers().rpc_query(&call).await.unwrap();
+        let (expected, _) = archive.node.rpc.handlers().rpc_query(&call).await.unwrap();
         assert!(expected.contains(r#""success":true"#), "{expected}");
         assert_eq!(answered, expected);
         drop(store);
@@ -391,8 +397,11 @@ fn an_empty_window_bootstraps_at_its_first_block() {
         let mut archive = Archive::start(serving.path(), &headers, &input).await;
         let start = sync::BLOCKS_PER_FILE - 2;
         let window = format!("--state-pruning={}", TOP - start + 1);
-        let (config, service) =
-            sync::open(receiving.path(), &input, &["--sync=warp", &window, &archive.boot]);
+        let (config, service) = crate::setup::service(
+            receiving.path(),
+            &input,
+            &["--sync=warp", &window, &archive.boot],
+        );
         let file = received(&config.data_path.join("history"), 1, &archive);
         let store = Arc::clone(&service.parts.backend);
         let mut held = store.import_lock().read();
@@ -402,22 +411,25 @@ fn an_empty_window_bootstraps_at_its_first_block() {
         // committed; that commit is held behind the bootstrap, which waits for the held commits
         // first.
         while store.first_complete_block().is_none() {
-            let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-                &mut [("archive", &mut archive.node.running), ("receiving", &mut node.running)];
-            node::holds("a writer waits for the held commits", nodes, async || {
-                store.import_lock().try_read().is_none()
-            })
+            node::holds(
+                "a writer waits for the held commits",
+                &mut [
+                    ("archive", archive.node.running.watch()),
+                    ("receiving", node.running.watch()),
+                ],
+                async || store.import_lock().try_read().is_none(),
+            )
             .await;
             drop(held);
             held = store.import_lock().read();
         }
         // The climb states its committed head, which stays at the window's first block while
         // the commits are held.
-        let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-            &mut [("archive", &mut archive.node.running), ("receiving", &mut node.running)];
-        node::holds("the receiving node states history", nodes, async || {
-            !stated.0.lock().is_empty()
-        })
+        node::holds(
+            "the receiving node states history",
+            &mut [("archive", archive.node.running.watch()), ("receiving", node.running.watch())],
+            async || !stated.0.lock().is_empty(),
+        )
         .await;
         assert_eq!(stated.0.lock()[0], [u64::from(start), 0]);
         range_one(&mut archive, &mut node.running, &file, None).await;
@@ -425,20 +437,21 @@ fn an_empty_window_bootstraps_at_its_first_block() {
         // less; commits pass one at a time until the committed head is past the window's first
         // block, and the next are held until a line states it.
         while store.head().is_none_or(|(head, _)| head <= start) {
-            let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-                &mut [("archive", &mut archive.node.running), ("receiving", &mut node.running)];
-            node::holds("a writer waits for the held commits", nodes, async || {
-                store.import_lock().try_read().is_none()
-            })
+            node::holds(
+                "a writer waits for the held commits",
+                &mut [
+                    ("archive", archive.node.running.watch()),
+                    ("receiving", node.running.watch()),
+                ],
+                async || store.import_lock().try_read().is_none(),
+            )
             .await;
             drop(held);
             held = store.import_lock().read();
         }
-        let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-            &mut [("archive", &mut archive.node.running), ("receiving", &mut node.running)];
         node::holds(
             "the receiving node states a block past the window's first",
-            nodes,
+            &mut [("archive", archive.node.running.watch()), ("receiving", node.running.watch())],
             async || stated.0.lock().iter().any(|[block, _]| *block > u64::from(start)),
         )
         .await;
@@ -470,7 +483,7 @@ fn a_restarted_archive_resumes_from_its_hash_file() {
         let input = input(&headers);
         let mut archive = Archive::start(serving.path(), &headers, &input).await;
         let args = ["--sync=warp", "--state-pruning=archive-canonical", &archive.boot];
-        let (config, service) = sync::open(receiving.path(), &input, &args);
+        let (config, service) = crate::setup::service(receiving.path(), &input, &args);
         let history = config.data_path.join("history");
         let file = received(&history, 1, &archive);
         let store = Arc::clone(&service.parts.backend);
@@ -495,7 +508,7 @@ fn a_restarted_archive_resumes_from_its_hash_file() {
         let mut archive = Archive::start(serving.path(), &later, &input).await;
 
         let args = ["--sync=warp", "--state-pruning=archive-canonical", &archive.boot];
-        let (config, service) = sync::open(receiving.path(), &input, &args);
+        let (config, service) = crate::setup::service(receiving.path(), &input, &args);
         let file = received(&history, 1, &archive);
         let store = Arc::clone(&service.parts.backend);
         let held = store.import_lock().read();
@@ -525,13 +538,13 @@ fn a_window_below_the_checkpoint_is_refused() {
         let input = input(&headers);
         let mut archive = Archive::start(serving.path(), &headers, &input).await;
         let args = ["--sync=warp", "--state-pruning=90", &archive.boot];
-        let (config, service) = sync::open(receiving.path(), &input, &args);
+        let (config, service) = crate::setup::service(receiving.path(), &input, &args);
         let history = config.data_path.join("history");
         let mut node = Node::start(config, service);
         let died = node::alive(
             "the window is refused",
-            &mut [("archive", &mut archive.node.running)],
-            node.running.died(),
+            &mut [("archive", archive.node.running.watch())],
+            node.running.watch().died,
         )
         .await;
         assert_eq!(
@@ -544,7 +557,7 @@ fn a_window_below_the_checkpoint_is_refused() {
         assert!(!history.exists());
 
         let args = ["--sync=warp", "--state-pruning=1", &archive.boot];
-        let (config, service) = sync::open(receiving.path(), &input, &args);
+        let (config, service) = crate::setup::service(receiving.path(), &input, &args);
         let mut node = Node::start(config, service);
         let _ = archive.lead(&mut node, &headers[TOP as usize]).await;
         assert!(!history.exists());
@@ -563,12 +576,15 @@ fn only_a_complete_archive_provides_history() {
         let input = input(&headers);
         let mut archive = Archive::start(serving.path(), &headers, &input).await;
         let args = ["--sync=full", "--state-pruning=200", "--reserved-only", &archive.boot];
-        let (config, service) = sync::open(window.path(), &input, &args);
+        let (config, service) = crate::setup::service(window.path(), &input, &args);
         let mut pruned = Node::start(config, service);
         assert_eq!(pruned.store.first_history_point().unwrap(), 0);
-        let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-            &mut [("archive", &mut archive.node.running), ("window", &mut pruned.running)];
-        let found = providers(nodes, &pruned.network, |found| !found.is_empty()).await;
+        let found = providers(
+            &mut [("archive", archive.node.running.watch()), ("window", pruned.running.watch())],
+            &pruned.network,
+            |found| !found.is_empty(),
+        )
+        .await;
         assert_eq!(found, BTreeSet::from([archive.peer]));
         pruned.stop().await;
 
@@ -591,9 +607,12 @@ fn only_a_complete_archive_provides_history() {
         let service = service::new_partial(&config, store, storage).unwrap();
         let mut late = Node::start(config, service);
         assert_eq!(late.store.first_history_point().unwrap(), warped.number + 1);
-        let nodes: &mut [(&str, &mut dyn node::Mortal)] =
-            &mut [("archive", &mut archive.node.running), ("late", &mut late.running)];
-        let found = providers(nodes, &late.network, |found| !found.is_empty()).await;
+        let found = providers(
+            &mut [("archive", archive.node.running.watch()), ("late", late.running.watch())],
+            &late.network,
+            |found| !found.is_empty(),
+        )
+        .await;
         assert_eq!(found, BTreeSet::from([archive.peer]));
         late.stop().await;
         archive.stop().await;
@@ -610,7 +629,7 @@ fn restart_never_sends_a_third_identical_state_request() {
     node::run(async {
         let directory = shukuzo_test_utils::directory::scratch();
         let document = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (store, service) = crate::client::start(directory.path(), &document);
+        let (store, service) = crate::setup::full(directory.path(), &document);
         let id = sc_network::config::ProtocolId::from("execution-restart-test");
         let genesis = store.chain().genesis_hash();
         let (state_requests, configuration) =

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BinaryArray, BooleanArray, Decimal128Array, Float64Array,
-    Int32Array, ListArray, RecordBatch, StringArray, StringViewArray, StructArray,
+    Int32Array, ListArray, RecordBatch, StringArray, StringViewArray, StructArray, UInt64Array,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema, UInt32Type, UInt64Type};
@@ -222,7 +222,7 @@ impl Drop for Serving {
     }
 }
 
-async fn start(store: Arc<Store>, bytes: usize, _age: Duration) -> (String, Serving) {
+async fn start(store: Arc<Store>, bytes: usize) -> (String, Serving) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
     let sql = crate::setup::SqlServer::start(store, bytes, None).await;
@@ -312,7 +312,7 @@ async fn released(store: &Arc<Store>, owners: usize, serving: &Serving) {
 async fn flight_sql() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, heads) = restored(directory.path());
-    let (uri, task) = start(Arc::clone(&store), 64 << 20, Duration::from_secs(60)).await;
+    let (uri, task) = start(Arc::clone(&store), 64 << 20).await;
     let mut client = client(&uri, &task).await;
     let sql = "SELECT key_0, value FROM \"Ledger\".\"Packets\" ORDER BY key_0";
     let local = crate::setup::SqlServer::start(Arc::clone(&store), 64 << 20, None).await;
@@ -590,10 +590,10 @@ async fn flight_sql() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_parameters_are_flat_scalars() {
+async fn flight_forwards_parameter_bindings_to_the_worker() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = restored(directory.path());
-    let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
+    let (uri, task) = start(store, 64 << 20).await;
     let mut client = client(&uri, &task).await;
     let action = ActionCreatePreparedStatementRequest {
         query: "SELECT $1 WHERE ($1 || '') IS NOT NULL".into(),
@@ -626,7 +626,8 @@ async fn flight_parameters_are_flat_scalars() {
         prepared_statement_handle: prepared.prepared_statement_handle,
     };
     let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
-    let messages = |column: ArrayRef, options: &IpcWriteOptions| {
+    let messages = |column: ArrayRef| {
+        let options = &IpcWriteOptions::default();
         let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
         let mut dictionaries = DictionaryTracker::new(false);
         let mut schema: FlightData = IpcDataGenerator::default()
@@ -651,24 +652,16 @@ async fn flight_parameters_are_flat_scalars() {
         vec![Arc::clone(&binary)],
         None,
     ));
-    let refused: Vec<(ArrayRef, IpcWriteOptions, Code, &str)> = vec![(
-        Arc::new(BinaryArray::from(vec![vec![7_u8; 8 << 20].as_slice()])),
-        IpcWriteOptions::default(),
-        Code::OutOfRange,
-        "too large",
-    )];
-    for (column, options, code, message) in refused {
-        let kind = column.data_type().clone();
-        let error = task
-            .wait(
-                "the Flight parameter response starts",
-                client.inner_mut().do_put(futures::stream::iter(messages(column, &options))),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), code, "{kind}: {error}");
-        assert!(error.message().contains(message), "{kind}: {error}");
-    }
+    let oversized = Arc::new(BinaryArray::from(vec![vec![7_u8; 8 << 20].as_slice()]));
+    let error = task
+        .wait(
+            "the Flight parameter response starts",
+            client.inner_mut().do_put(futures::stream::iter(messages(oversized))),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::OutOfRange, "{error}");
+    assert!(error.message().contains("too large"), "{error}");
     // reason: nested scalar parameters are forwarded undecoded to the worker without a flat-only
     // node-side memory refusal.
     let forwarded: [ArrayRef; 2] = [
@@ -684,9 +677,7 @@ async fn flight_parameters_are_flat_scalars() {
         let mut bound = task
             .wait(
                 "the Flight parameter response starts",
-                client
-                    .inner_mut()
-                    .do_put(futures::stream::iter(messages(column, &IpcWriteOptions::default()))),
+                client.inner_mut().do_put(futures::stream::iter(messages(column))),
             )
             .await
             .unwrap()
@@ -707,7 +698,7 @@ async fn flight_parameters_are_flat_scalars() {
     let wide: ArrayRef = Arc::new(
         arrow::array::FixedSizeBinaryArray::try_from_iter([vec![0_u8; 12345]].into_iter()).unwrap(),
     );
-    let mut hostile = messages(wide, &IpcWriteOptions::default());
+    let mut hostile = messages(wide);
     let header = hostile[0].data_header.to_vec();
     let width = 12345_i32.to_le_bytes();
     let at = header.windows(4).position(|bytes| bytes == width).unwrap();
@@ -747,22 +738,19 @@ async fn flight_parameters_are_flat_scalars() {
     assert_eq!(error.code(), Code::InvalidArgument, "{error}");
     assert!(error.message().contains("nonnegative"), "{error}");
     let flat: Vec<ArrayRef> = vec![
-        Arc::new(arrow::array::UInt64Array::from(vec![u64::MAX])),
+        Arc::new(UInt64Array::from(vec![u64::MAX])),
         Arc::new(Int32Array::from(vec![-7])),
         Arc::new(BooleanArray::from(vec![true])),
         Arc::new(Float64Array::from(vec![1.5])),
         Arc::new(StringArray::from(vec!["text"])),
-        Arc::clone(&binary),
+        binary,
         Arc::new(Decimal128Array::from(vec![12_345_i128]).with_precision_and_scale(38, 9).unwrap()),
     ];
     for column in flat {
         let mut response = task
             .wait(
                 "the Flight parameter response starts",
-                client.inner_mut().do_put(futures::stream::iter(messages(
-                    Arc::clone(&column),
-                    &IpcWriteOptions::default(),
-                ))),
+                client.inner_mut().do_put(futures::stream::iter(messages(Arc::clone(&column)))),
             )
             .await
             .unwrap()
@@ -801,7 +789,7 @@ async fn flight_selects_authenticated_heads() {
     for head in &heads[1..] {
         shukuzo_store::testing::commit_empty(&store, head).unwrap();
     }
-    let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
+    let (uri, task) = start(store, 64 << 20).await;
     for head in &heads {
         for at in [head.header().number.to_string(), format!("{:#x}", head.header().hash())] {
             let mut client = client(&uri, &task).await;
@@ -872,7 +860,7 @@ async fn flight_selects_authenticated_heads() {
 async fn flight_reads_a_client_ticket_twice() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = restored(directory.path());
-    let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
+    let (uri, task) = start(store, 64 << 20).await;
     let mut client = client(&uri, &task).await;
     let command = CommandStatementQuery {
         query: "SELECT max(block) FROM blocks WHERE block >= 100".into(),
@@ -898,7 +886,7 @@ async fn flight_reads_a_client_ticket_twice() {
 async fn flight_messages_respect_client_limits() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = store(directory.path());
-    let (uri, task) = start(Arc::clone(&store), 64 << 20, Duration::from_secs(600)).await;
+    let (uri, task) = start(Arc::clone(&store), 64 << 20).await;
     let mut client = client(&uri, &task).await;
     let info = task
         .wait(
@@ -920,7 +908,7 @@ async fn flight_messages_respect_client_limits() {
 async fn wire_errors_preserve_class() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = store(directory.path());
-    let (uri, task) = start(Arc::clone(&store), 64 << 20, Duration::from_secs(60)).await;
+    let (uri, task) = start(Arc::clone(&store), 64 << 20).await;
     let unknown = sp_core::H256::repeat_byte(0xAB);
     for (at, sql, code) in [
         (None, "SELEC 1", Code::InvalidArgument),
@@ -970,7 +958,7 @@ async fn wire_errors_preserve_class() {
     task.abort();
     assert!(task.stopped().await.unwrap_err().is_cancelled());
 
-    let (uri, task) = start(store, 1 << 30, Duration::from_secs(60)).await;
+    let (uri, task) = start(store, 1 << 30).await;
     let mut client = crate::flight::client(&uri, &task).await;
     let oversized =
         format!("SELECT '{}'", "x".repeat(shukuzo_sql::flight::MAX_MESSAGE_BYTES - 110));
@@ -991,7 +979,7 @@ async fn wire_errors_preserve_class() {
 async fn tables_match_with_and_without_schema() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = store(directory.path());
-    let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
+    let (uri, task) = start(store, 64 << 20).await;
     let mut client = client(&uri, &task).await;
     for (schema, table, types) in [
         (None, None, Vec::new()),
@@ -1041,10 +1029,7 @@ async fn tables_match_with_and_without_schema() {
 async fn cumulative_parameter_limits_preserve_the_previous_binding() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = store(directory.path());
-    let (uri, task) =
-        tokio::time::timeout(wait::START, start(store, 64 << 20, Duration::from_secs(60)))
-            .await
-            .unwrap();
+    let (uri, task) = tokio::time::timeout(wait::START, start(store, 64 << 20)).await.unwrap();
     tokio::time::timeout(wait::ANSWER, async {
         let mut client = client(&uri, &task).await;
         let error = prepare(&mut client, "SELECT $1".into(), &task).await.unwrap_err();

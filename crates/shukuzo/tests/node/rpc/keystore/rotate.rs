@@ -90,10 +90,11 @@ async fn answer(sdk: &RpcModule<()>, method: &str, params: Value) -> Value {
 }
 
 async fn local(node: &Node, method: &str, params: Value) -> Value {
-    let (response, _) = tokio::time::timeout(ANSWER, node.rpc.rpc_query(&request(method, params)))
-        .await
-        .unwrap()
-        .unwrap();
+    let (response, _) =
+        tokio::time::timeout(ANSWER, node.rpc.handlers().rpc_query(&request(method, params)))
+            .await
+            .unwrap()
+            .unwrap();
     serde_json::from_str(&response).unwrap()
 }
 

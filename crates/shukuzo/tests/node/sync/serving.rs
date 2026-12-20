@@ -64,7 +64,7 @@ fn extend(store: &Store) -> Vec<Header> {
 fn an_archive_from_genesis_serves_history_and_is_its_provider() {
     crate::sync::run(async |[serving, asking]| {
         let input = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (config, service) = crate::sync::open(
+        let (config, service) = crate::setup::service(
             serving.path(),
             &input,
             &["--sync=full", "--state-pruning=archive-canonical"],
@@ -86,7 +86,7 @@ fn an_archive_from_genesis_serves_history_and_is_its_provider() {
         let (mut archive, archive_network, archive_rpc, _) = Running::start(config, service);
         let archive_peer = archive_network.local_peer_id();
 
-        let (config, service) = crate::sync::open(
+        let (config, service) = crate::setup::service(
             asking.path(),
             &input,
             &[
@@ -103,7 +103,7 @@ fn an_archive_from_genesis_serves_history_and_is_its_provider() {
         let mut ask = async |what: &str, protocol: &ProtocolName, request: Vec<u8>| {
             let (answer, _) = crate::node::alive(
                 what,
-                &mut [("archive", &mut archive), ("peer", &mut peer)],
+                &mut [("archive", archive.watch()), ("peer", peer.watch())],
                 network.request(
                     archive_peer,
                     protocol.clone(),
@@ -151,7 +151,7 @@ fn an_archive_from_genesis_serves_history_and_is_its_provider() {
         network.get_providers(key.clone());
         let providers = crate::node::alive(
             "the peer's provider lookup ends",
-            &mut [("archive", &mut archive), ("peer", &mut peer)],
+            &mut [("archive", archive.watch()), ("peer", peer.watch())],
             async {
                 let mut found = Vec::new();
                 while let Some(event) = events.next().await {

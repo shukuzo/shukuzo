@@ -59,7 +59,7 @@ fn selected(
         assert!((seen.len() as u64) < SITE_SEED);
         let seed = namespace * SITE_SEED + seen.len() as u64;
         let mut random = SplitMix64(seed);
-        let image_seed = random.next();
+        let image_seed = random.draw();
         selected.push(Cut { seed, image_seed, random });
     }
     selected
@@ -111,7 +111,7 @@ fn store_images_survive_power_loss() {
     let mut cuts = BTreeMap::<_, Vec<_>>::new();
     for seed in 0..faults::SEEDS {
         let mut random = SplitMix64(seed);
-        let image_seed = random.next();
+        let image_seed = random.draw();
         let call = random.within(1..=reference.calls);
         cuts.entry(call).or_default().push(Cut { seed, image_seed, random });
     }
@@ -200,7 +200,7 @@ fn store_images_survive_power_loss() {
     let mut cuts = BTreeMap::<_, Vec<_>>::new();
     for (&seed, &(mut random, _)) in &imported {
         // These draws follow the original stream selection and corruption, not a fresh seed.
-        let image_seed = random.next();
+        let image_seed = random.draw();
         let call = random.within(1..=reference.recordings);
         cuts.entry(call).or_default().push(Cut { seed, image_seed, random });
     }
@@ -462,14 +462,14 @@ fn gap_images_survive_power_loss() {
     let mut cuts = BTreeMap::<_, Vec<_>>::new();
     for seed in 0..faults::GAP_SEEDS {
         let mut random = SplitMix64(seed);
-        let image_seed = random.next();
+        let image_seed = random.draw();
         let call = random.within(1..=calls);
         cuts.entry(call).or_default().push(Cut { seed, image_seed, random });
     }
     for call in 1..=calls {
         let seed = faults::GAP_SEEDS + call - 1;
         let mut random = SplitMix64(seed);
-        let image_seed = random.next();
+        let image_seed = random.draw();
         cuts.entry(call).or_default().push(Cut { seed, image_seed, random });
     }
     let source = shukuzo_test_utils::directory::scratch();

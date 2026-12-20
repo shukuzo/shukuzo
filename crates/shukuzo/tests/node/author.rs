@@ -27,8 +27,6 @@ use sp_runtime::transaction_validity::TransactionSource;
 use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
 
-use crate::node::Mortal as _;
-
 #[derive(Clone, Copy)]
 enum Change {
     HeaderRoot,
@@ -42,7 +40,7 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
         for (value, timestamp) in [(37_u32, 6000_u64), (91, 12000)] {
             let directory = shukuzo_test_utils::directory::scratch();
             let (store, mut partial) =
-                crate::client::start(directory.path(), &development::document());
+                crate::setup::full(directory.path(), &development::document());
             let standing = || {
                 let info = partial.parts.client.info();
                 format!("best {}, finalized {}", info.best_number, info.finalized_number)
@@ -50,13 +48,12 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
             let mut failed = async || {
                 tokio::select! {
                     failure = crate::node::failed(&store) => failure,
-                    ended = partial.task_manager.died() => ended,
+                    ended = crate::node::essential(&mut partial.task_manager) => ended,
                 }
             };
             let parent = store.chain().genesis().clone();
             let parent_state = partial.parts.client.state_at(parent.hash()).unwrap();
             assert_eq!(parent_state.storage(development::VALUE).unwrap(), None);
-            let before = shukuzo_store::sync::testing::counts(&store).root_updates;
             let mut built = {
                 let parent = partial.parts.client.info().best_hash;
                 let pool = Arc::clone(&partial.parts.transaction_pool);
@@ -153,7 +150,6 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
                 assert!(built.proof.is_none());
                 built
             };
-            assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 1);
             let original = built.block.clone();
             match change {
                 Some(Change::HeaderRoot) => {
@@ -177,7 +173,6 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
                 .executor()
                 .call(parent.hash(), "Core_execute_block", &original.encode(), CallContext::Onchain)
                 .unwrap_err();
-            let updates = shukuzo_store::sync::testing::counts(&store).root_updates;
             let import = partial.parts.consensus.clone();
             let mut params = BlockImportParams::new(BlockOrigin::Own, built.block.header);
             params.body = Some(built.block.extrinsics);
@@ -194,13 +189,6 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
             )
             .await;
             drop(import);
-            assert_eq!(
-                shukuzo_store::sync::testing::counts(&store).root_updates - updates,
-                1,
-                "one store verification update per import"
-            );
-            assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
-            assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
             if change.is_some() {
                 let error = imported.unwrap_err().to_string();
                 assert!(error.contains("state root at block 1"), "{error}");
@@ -232,9 +220,7 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
             assert_eq!(parent_state.storage(development::TIMESTAMP).unwrap(), None);
             assert_eq!(*parent_state.root(), parent.state_root);
             drop(parent_state);
-            let service::Service { task_manager, parts } = partial;
-            drop(parts);
-            shukuzo_test_support::service::shutdown(task_manager).await;
+            crate::setup::close(partial).await;
         }
     }
 }
@@ -260,7 +246,7 @@ async fn a_warp_authority_starts_before_genesis_state_and_keeps_its_worker_key()
         assert!(partial.parts.client.info().finalized_state.is_none());
         let keystore = partial.parts.keystore_container.keystore();
         assert_eq!(keystore.sr25519_public_keys(key), keys);
-        let listeners = crate::rpc::rpc_listeners(&config, command.run());
+        let listeners = crate::rpc::rpc_listeners(&config, &command.run);
         let width = listeners.width();
         let (serving_listeners, p2p_flag) = listeners.release();
         drop(serving_listeners);

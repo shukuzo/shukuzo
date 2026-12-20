@@ -84,7 +84,6 @@ wasmparser = { workspace = true }
 frame-metadata = { workspace = true, features = ["legacy"] }
 scale-info = { workspace = true, features = ["derive"] }
 sp-runtime = { workspace = true, features = ["serde"] }
-flate2 = { workspace = true, features = ["rust_backend"] }
 serde_json = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["std"] }
 smallvec.workspace = true

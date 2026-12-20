@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "scope": "Bodies and metadata of the 43 Finney runtimes that serve only metadata V14 (spec 101 to 148; each runtime's first block found by bisecting state_getStorageHash(:code) over wss://archive.chain.opentensor.ai:443 from genesis to finalized block 9330898), recorded once from a pinned public archive node. Per runtime: state_getMetadata at its first block (the returned bytes, magic 'meta' and version byte 14, in one gzip member with a fixed header), the body of the first block that runtime executes (its first block + 1, since a block executes with its parent's code) and, when that body holds no signed extrinsic, the first later block of the same runtime that does. Upgrade blocks are never taken, because their set_code extrinsic carries the whole next runtime. Every recorded header hashed (blake2-256 of its SCALE encoding) to its block hash, every body block's parent reported the runtime's spec version through state_getRuntimeVersion, and every metadata SHA-256 equals the state_getMetadata answer for the same runtime from wss://archive.chain.opentensor.ai:443.",
+  "scope": "Bodies and metadata of the 43 Finney runtimes that serve only metadata V14 (spec 101 to 148; each runtime's first block found by bisecting state_getStorageHash(:code) over wss://archive.chain.opentensor.ai:443 from genesis to finalized block 9330898), recorded once from a pinned public archive node. Per runtime: state_getMetadata at its first block (the returned bytes, magic 'meta' and version byte 14, stored as a zstd frame), the body of the first block that runtime executes (its first block + 1, since a block executes with its parent's code) and, when that body holds no signed extrinsic, the first later block of the same runtime that does. Upgrade blocks are never taken, because their set_code extrinsic carries the whole next runtime. Every recorded header hashed (blake2-256 of its SCALE encoding) to its block hash, every body block's parent reported the runtime's spec version through state_getRuntimeVersion, and every metadata SHA-256 equals the state_getMetadata answer for the same runtime from wss://archive.chain.opentensor.ai:443.",
   "recording": {
     "methods": [
       "chain_getBlockHash",
@@ -9,7 +9,7 @@
       "state_getRuntimeVersion"
     ],
     "utc_date": "2026-10-21T20:40:26+00:00",
-    "gzip": "Each metadata file is one RFC 1952 member: header 1f8b0800 00000000 02ff (no name, mtime 0, XFL 2, OS 255) over raw deflate at level 9, then CRC-32 and length, so a file's bytes follow from the metadata alone. On 2026-10-22 every file was rewritten from its own decompressed bytes, which changed only header byte 9 (0x13 to 0xff).",
+    "compression": "Each metadata file is stored as one zstd frame whose decompressed bytes match the recorded metadata SHA-256 in bodies.json.",
     "requests": {
       "endpoint": "https://archive.sub.latent.to",
       "http_requests": 332,
@@ -692,177 +692,177 @@
       "bytes": 377064,
       "sha256": "39b9fe4eebcec4c1383955a1355c06f3533e7efa66a7c6ee78b01566b145094a"
     },
-    "metadata/101.scale.gz": {
-      "bytes": 15922,
-      "sha256": "1e5c3d9095a89c7a1bc13f9b34e8f489159e7afcaf44f83e2ce19712f01bca94"
+    "metadata/101.scale.zst": {
+      "bytes": 15217,
+      "sha256": "933b1b66f01520e148911521bcb0b4663360c44be077b7d4f5c64dfa4e3c862c"
     },
-    "metadata/102.scale.gz": {
-      "bytes": 15922,
-      "sha256": "2d89ba17adab928691f13a5dcac6614867f805ced034bd728b12bdde6a034e30"
+    "metadata/102.scale.zst": {
+      "bytes": 15216,
+      "sha256": "04f818729230a790dcd179a54155bac50fd2975d2f0d89712367a13e728ab2d4"
     },
-    "metadata/103.scale.gz": {
-      "bytes": 15939,
-      "sha256": "84d8b4e1d5669b8fcbb54c1289d44324b137dbfa4f89b9eee1cced29233e6471"
+    "metadata/103.scale.zst": {
+      "bytes": 15232,
+      "sha256": "d8859a046e1cb390897041574463a38ec2e1eff5e79a3171850dcf103575c306"
     },
-    "metadata/104.scale.gz": {
-      "bytes": 15939,
-      "sha256": "ee2b53df2c32bb0facc8d8b93056161346e04a4da81dad39814a497656334542"
+    "metadata/104.scale.zst": {
+      "bytes": 15231,
+      "sha256": "265c5dafb539438df0276bea9e46bedc7b929ab0de20b2fbac8664e16a0b9b24"
     },
-    "metadata/105.scale.gz": {
-      "bytes": 15939,
-      "sha256": "2ab64df8a32e0a9ab2df74f1eb7c3539d3603f5ef9fca44903db961d9ea5781d"
+    "metadata/105.scale.zst": {
+      "bytes": 15231,
+      "sha256": "6086f5b50fd7a4907c0e62b098672e1514f6b0f96bad6e032aa992033baffc3b"
     },
-    "metadata/106.scale.gz": {
-      "bytes": 15939,
-      "sha256": "e0e9fa42685b44c08881a363dd0520d3ab20be2d4312ed1481ed26202a271d1e"
+    "metadata/106.scale.zst": {
+      "bytes": 15231,
+      "sha256": "53d966406d5c87c1a32e1987157fb76bb0756ddef26465562081fe2e0771f6e4"
     },
-    "metadata/107.scale.gz": {
-      "bytes": 15939,
-      "sha256": "d888bc0e52a65dbc5ac38508d8465ac85abded2bae836a15323be72c44b85737"
+    "metadata/107.scale.zst": {
+      "bytes": 15230,
+      "sha256": "58219c9ce0a81a7d5f07bb7346925585aac2af50e0c7ecdc48b007b5298fb457"
     },
-    "metadata/108.scale.gz": {
-      "bytes": 15942,
-      "sha256": "3068e9f2ad910fc015b2d291d396e8d4488d44f5f51aeff4c816def4065317d3"
+    "metadata/108.scale.zst": {
+      "bytes": 15233,
+      "sha256": "97670f93cba71c4a6397a711b7069bbe054b654686b9913ff9d67c5373d73afd"
     },
-    "metadata/109.scale.gz": {
-      "bytes": 15942,
-      "sha256": "9fefe8d5395afe56f7e673a9e6a439a60bbff4eae541eabf993073af42794f12"
+    "metadata/109.scale.zst": {
+      "bytes": 15233,
+      "sha256": "855c4d771fa981666addec6e560c9cf4c39bb00581d7791e449a025107bd3cad"
     },
-    "metadata/110.scale.gz": {
-      "bytes": 15972,
-      "sha256": "f636383e1561e987c0131d1ef2ab7cb68b2c915b0755dd42682e99a1f1ebc2a7"
+    "metadata/110.scale.zst": {
+      "bytes": 15269,
+      "sha256": "4c701b6f18d1128ec5fd87433ee0b2a894e514026788f3b102bc5cf7ecf31a1a"
     },
-    "metadata/111.scale.gz": {
-      "bytes": 15978,
-      "sha256": "548e6990ab39b94fd50e7a5087402d2ef6a8596d5ff2a499c88677f2817e0e68"
+    "metadata/111.scale.zst": {
+      "bytes": 15278,
+      "sha256": "a0613addf8385ca43127664dd13c9778ec519aee1d2b4bff1f4a29681924d03f"
     },
-    "metadata/112.scale.gz": {
-      "bytes": 15978,
-      "sha256": "80101e26ae01eeda1d3f2d73d002015cc40f946c42f46ad4ae917846b61abee0"
+    "metadata/112.scale.zst": {
+      "bytes": 15277,
+      "sha256": "0866686e97b67f8ee9187ec5f6d8f7d69c1f424ef5b44c81887ecb8ef65305b7"
     },
-    "metadata/113.scale.gz": {
-      "bytes": 15979,
-      "sha256": "022c69a7f88e16034165e4fd2bdfa95790a0e6b2063cfa342952c3ef1fbf1481"
+    "metadata/113.scale.zst": {
+      "bytes": 15278,
+      "sha256": "337caf8a4c6c0e78550015b98258561998430145f4c6ca475ade2fba4ef8bb82"
     },
-    "metadata/114.scale.gz": {
-      "bytes": 15978,
-      "sha256": "48f9227ca7978bbe40f68d2a3a1d9198e2d3eb3833afbe6b3414e97c5c6dbefa"
+    "metadata/114.scale.zst": {
+      "bytes": 15278,
+      "sha256": "db7bc461c3a2c7218462fc455ace57bea8d2ee47989cd06ba93f621adc8f989c"
     },
-    "metadata/115.scale.gz": {
-      "bytes": 15943,
-      "sha256": "f3e142d05f9bb8f8990b4f5e5eab42bf2d47efaedae66bb8550abf970d751791"
+    "metadata/115.scale.zst": {
+      "bytes": 15238,
+      "sha256": "3623cc36b5274e50f4d2979a06f6fbddab01f67655bffd0d19f70977bacbb245"
     },
-    "metadata/116.scale.gz": {
-      "bytes": 15943,
-      "sha256": "07d4a77939cb870e816fd14e24ccd0bf0b51a8ec04a0b32da7992c3235c9d7cc"
+    "metadata/116.scale.zst": {
+      "bytes": 15239,
+      "sha256": "697809ae554eb4c81a2a1972682a86b3539b11757a251441a89303c238306dc2"
     },
-    "metadata/117.scale.gz": {
-      "bytes": 15943,
-      "sha256": "567c8106a6c65a167d5be447b2ad5e0e689674e606aaf1bb21b8b428b3bcb1eb"
+    "metadata/117.scale.zst": {
+      "bytes": 15239,
+      "sha256": "4b8e4c8f43bb84a824420ddfd5786ca583edc49c5e94a8742523257e3c37b905"
     },
-    "metadata/118.scale.gz": {
-      "bytes": 16004,
-      "sha256": "2f956369306b6abe0fb948e2972249a46cdd9c5a58d3b347642619ee572e75c7"
+    "metadata/118.scale.zst": {
+      "bytes": 15295,
+      "sha256": "96782db23edfe6f276c3cffa142d4575f997b9fbe525c8d5094a94e134a9d6fa"
     },
-    "metadata/119.scale.gz": {
-      "bytes": 16004,
-      "sha256": "924b8d8d9080e71686eae56b3b805b5e50b2a5c46475591cd087d165cf8d5dc8"
+    "metadata/119.scale.zst": {
+      "bytes": 15294,
+      "sha256": "72fcbc683b80e6a9be24b8c4e9a6cc7af831cad432390957603c03f99d31d6f6"
     },
-    "metadata/120.scale.gz": {
-      "bytes": 17223,
-      "sha256": "b2614da4136830ee9a8cb2536d481a960c17ed1352033692daac4b2addd43cee"
+    "metadata/120.scale.zst": {
+      "bytes": 16465,
+      "sha256": "1fd547f3e6d5c55755c94dfbc44db164b53c6408a0fc8e12ca4d0291e05842bb"
     },
-    "metadata/121.scale.gz": {
-      "bytes": 17275,
-      "sha256": "876c7d1aa935618c79e1a44dd7e8613174ce24b1e5d01f3f04a551de0311751d"
+    "metadata/121.scale.zst": {
+      "bytes": 16512,
+      "sha256": "c1f5060ddc36638fed3d247af1ab81073a2d243835f27f258d594db68437b3eb"
     },
-    "metadata/122.scale.gz": {
-      "bytes": 17275,
-      "sha256": "c3dec76e965011933f09d9a6733495e13086d6992a899bef7ea8d0792767bbfe"
+    "metadata/122.scale.zst": {
+      "bytes": 16513,
+      "sha256": "f345eb59f876e01e8f706b33d5542a7f33596962079fb6c307775b1b55102fce"
     },
-    "metadata/123.scale.gz": {
-      "bytes": 23209,
-      "sha256": "49afa340ff9beef160d15177123b7fd3e7ddb6bc90b4eb10ed4d4fd77308bb60"
+    "metadata/123.scale.zst": {
+      "bytes": 21719,
+      "sha256": "692f417f7b3db7b3e6b5b742e897ce5ed64fa163ada5553fab0f5c670023868b"
     },
-    "metadata/124.scale.gz": {
-      "bytes": 23246,
-      "sha256": "a6e200a0df909ec1b458adf14f596eadb4e4913e4941ad6cf7b2032ae2ddf129"
+    "metadata/124.scale.zst": {
+      "bytes": 21745,
+      "sha256": "f6a46dea9fdfd3e875060d39fa2885bdd660ca683a4edf1512b171f7a88045e8"
     },
-    "metadata/125.scale.gz": {
-      "bytes": 23263,
-      "sha256": "b3e955ff4c4bf6cfc44d3dda0fe674fdc96e98e551670dc343607d939849ce0d"
+    "metadata/125.scale.zst": {
+      "bytes": 21762,
+      "sha256": "fa87b826f61949dbe5183d694945d5c0a6386c7e370fbe5855f4d17ba2fa929a"
     },
-    "metadata/126.scale.gz": {
-      "bytes": 23309,
-      "sha256": "c5e204034c58a969a61e687b6e6e9f0a246f368b5890182e98c93c39fc590707"
+    "metadata/126.scale.zst": {
+      "bytes": 21802,
+      "sha256": "d9230a3dcbefc9be241f764750f731faa386067e6cfc88318ffc37d9aa9f78f3"
     },
-    "metadata/127.scale.gz": {
-      "bytes": 23398,
-      "sha256": "40090c2f7d9df09323e60a2456b2574e32b1cb4877cce36adc78e26379f80788"
+    "metadata/127.scale.zst": {
+      "bytes": 21828,
+      "sha256": "e652c38b0eff48e9c4f630cfdf6203446729abb26aeeb4489dff9dab7966649a"
     },
-    "metadata/133.scale.gz": {
-      "bytes": 24711,
-      "sha256": "d33961bdff3120d2c546f822635e42646bccd16b639d361ee91b8054d9a56e89"
+    "metadata/133.scale.zst": {
+      "bytes": 23233,
+      "sha256": "c83b62b154c70a2b4ecf6bd7d7c37b5f27619f27f58b1ad6c226cf7c6bf21c25"
     },
-    "metadata/134.scale.gz": {
-      "bytes": 24758,
-      "sha256": "ca9594eff4fe23ffaaab81b4fb57656fb3dad640201c60fceed328facfa007d6"
+    "metadata/134.scale.zst": {
+      "bytes": 23272,
+      "sha256": "fdb8149a90c43ce82655bdd448dca00dc5b09e3a873745bd7b881984525fbcea"
     },
-    "metadata/135.scale.gz": {
-      "bytes": 24758,
-      "sha256": "f4f65c88cde94ef98279352410aceaf875b6c5bd3253c44919a8511a08ea4973"
+    "metadata/135.scale.zst": {
+      "bytes": 23272,
+      "sha256": "f63d743a1f9b1fa1e213555a18bae63dc2ac9dd73794789e5fa7c0a2b1ee79f6"
     },
-    "metadata/136.scale.gz": {
-      "bytes": 26304,
-      "sha256": "75c5c22d4787721ed06ca9c0467dd279ee39b442127d6bbc8c1d0c7e6669f082"
+    "metadata/136.scale.zst": {
+      "bytes": 24545,
+      "sha256": "f4be44157b25658290c49ebf073914cfcc7f33cca9131897efae30ed78570820"
     },
-    "metadata/137.scale.gz": {
-      "bytes": 26315,
-      "sha256": "c7961cb8d5eec5c6dd1e130146cf7e894969860006b3e463c26d27d82527d3cf"
+    "metadata/137.scale.zst": {
+      "bytes": 24555,
+      "sha256": "5ba92c35d3581eb247c140cac5bb8a89188ba8eedf4fecb72e3de4e977a1d826"
     },
-    "metadata/138.scale.gz": {
-      "bytes": 26449,
-      "sha256": "5c4cccd67af34c61520022ada2291945b8c1890322f00333009adf286d3806b7"
+    "metadata/138.scale.zst": {
+      "bytes": 24654,
+      "sha256": "7e3cd2cddfdd8fff84a53d956e3f1ba015e8b85af2a2a0a99d051c507b4ce03d"
     },
-    "metadata/139.scale.gz": {
-      "bytes": 26409,
-      "sha256": "93e502c97715e4fea47ec2ad1f1428518d05046992b157cc72cc477898e4802c"
+    "metadata/139.scale.zst": {
+      "bytes": 24612,
+      "sha256": "50fa8bbe5c8617a1da77b379cbe97355c879ed85b75be785d590fb2499ca523b"
     },
-    "metadata/140.scale.gz": {
-      "bytes": 27601,
-      "sha256": "b89399cecbc795587996594f2a8e6fffa2d8e7d91149b2cc0db014cf33b82104"
+    "metadata/140.scale.zst": {
+      "bytes": 25427,
+      "sha256": "b84fc37f93804d9a157d03356ed35d07961204b97fbdf1bf0d39986833a6a122"
     },
-    "metadata/141.scale.gz": {
-      "bytes": 27623,
-      "sha256": "41ee1131c10b693ff6a73ea3b325c767ac6318caff012edfe5db0288ed5d02c9"
+    "metadata/141.scale.zst": {
+      "bytes": 25445,
+      "sha256": "22c0c1d2bd46e6782f1724c7bc470f5bbcee4c3031e15d91ed341b851423a070"
     },
-    "metadata/142.scale.gz": {
-      "bytes": 27682,
-      "sha256": "9b1ce124cd9214ef39196197c7a4353a838d55df2766a433f61c8b88af17d047"
+    "metadata/142.scale.zst": {
+      "bytes": 25492,
+      "sha256": "b3e3edf8e8f29aa844c50801a14741c2c3cfc5b87637fd01dfaef8a38c9010a9"
     },
-    "metadata/143.scale.gz": {
-      "bytes": 27682,
-      "sha256": "338c6d763fc8b27dbce50836444e96749ceea32d0d85ca8146c20c0276d294ba"
+    "metadata/143.scale.zst": {
+      "bytes": 25492,
+      "sha256": "3b973bcf14ded23d72df0048c6d66cea080f1abfa7cabb7c82a911e95ae2d5aa"
     },
-    "metadata/144.scale.gz": {
-      "bytes": 27682,
-      "sha256": "003a218686b4d7e57698619aaae4288e2bcf10e1e065c1f5fcdee9dff362717d"
+    "metadata/144.scale.zst": {
+      "bytes": 25489,
+      "sha256": "009573264f0a12e512d6fad736c295ca9ccbde2ced40d07fbcbc28329122c40b"
     },
-    "metadata/145.scale.gz": {
-      "bytes": 27682,
-      "sha256": "b25591aae062939092d8bbf4f407f93fa8bb4539fc9d993b6a7231d42464d307"
+    "metadata/145.scale.zst": {
+      "bytes": 25489,
+      "sha256": "446dd7d13d38db474aa124055e987cae18c7aec8cb4080d93c6e1d6c2c7c3528"
     },
-    "metadata/146.scale.gz": {
-      "bytes": 27872,
-      "sha256": "423eef35387d7b70a9a48e9d7136609c5f23845bb8bbae0ae66d0e98665c929b"
+    "metadata/146.scale.zst": {
+      "bytes": 25748,
+      "sha256": "92b23cd63540fbf938a37e7257e3a0d2d8cda6c3034890eb394010fa987360c4"
     },
-    "metadata/147.scale.gz": {
-      "bytes": 27872,
-      "sha256": "d122bf7f2dd09db0dabd866023d223f79fdba66e4bfcf149924bfd412d77fe6a"
+    "metadata/147.scale.zst": {
+      "bytes": 25748,
+      "sha256": "16a2435dbab27cef7c9d8f20e5322eeba3cb9cdbe9e307cc16c175e782b45bed"
     },
-    "metadata/148.scale.gz": {
-      "bytes": 27871,
-      "sha256": "807eecf0da0512a214c4b13eebb1217259df8a619daded50dc766c381b80fc21"
+    "metadata/148.scale.zst": {
+      "bytes": 25749,
+      "sha256": "82bef9dec5c07e36fcb508f762f076b1b0aba8f3212a2b1e847a933468c9ae0a"
     }
   }
 }

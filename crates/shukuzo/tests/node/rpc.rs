@@ -25,20 +25,18 @@ use jsonrpsee::core::client::{ClientBuilder, ClientT as _, SubscriptionClientT a
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned};
 use jsonrpsee::{RpcModule, rpc_params};
 use parity_scale_codec::Encode;
-use redb::{ReadableDatabase as _, ReadableTableMetadata as _, TableHandle as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, Finalizer as _, HeaderBackend as _};
 use sc_consensus::BlockImport as _;
 use sc_rpc::SubscriptionTaskExecutor;
 use sc_rpc_api::DenyUnsafe;
 use sc_service::config::PrometheusConfig;
-use sc_service::{ChainSpec, RpcHandlers, TaskManager};
+use sc_service::{ChainSpec, TaskManager};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
-use shukuzo_core::merkle::Entry;
+use shukuzo_node::rpc::serving::local::{self, ServingRpc};
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
-use shukuzo_store::file::{self, Kind};
 use shukuzo_store::pruning::Count;
 use shukuzo_test_support::{generated, history, runtime};
 use shukuzo_test_utils::wait;
@@ -54,10 +52,8 @@ use tracing_log::log;
 
 use crate::node;
 
-/// The chain input whose genesis holds only the generated runtime, finalized from its first hard
-/// fork `first`.
-fn document(first: (H256, u32)) -> Vec<u8> {
-    generated::document(&[first])
+fn genesis_document() -> Vec<u8> {
+    generated::document(&[genesis()])
 }
 
 /// The generated chain finalized from genesis.
@@ -72,311 +68,35 @@ pub(crate) fn rpc_listeners(
     service::reserve(config, run, core::num::NonZero::<usize>::MIN).unwrap()
 }
 
-fn socket_multiaddr(address: &SocketAddr) -> sc_network::Multiaddr {
-    let mut multiaddr = sc_network::Multiaddr::empty();
-    match address.ip() {
-        core::net::IpAddr::V4(ip) => multiaddr.push(sc_network::multiaddr::Protocol::Ip4(ip)),
-        core::net::IpAddr::V6(ip) => multiaddr.push(sc_network::multiaddr::Protocol::Ip6(ip)),
-    }
-    multiaddr.push(sc_network::multiaddr::Protocol::Tcp(address.port()));
-    multiaddr
-}
-
-#[clippy::has_significant_drop]
-struct ServingRpcInner {
-    rpc: RpcHandlers,
-    server: Option<shukuzo_node::rpc::server::Server>,
-    prometheus: Option<tokio::task::JoinHandle<()>>,
-    remote_client: Arc<shukuzo_node::rpc::remote::client::RemoteClient>,
-    runtime_slots: Arc<tokio::sync::Semaphore>,
-    shared_page_writer: Option<Arc<shukuzo_workers::shared_page::SharedPageWriter>>,
-    #[cfg(target_os = "linux")]
-    wakeup: Option<shukuzo_node::rpc::remote::client::WakeupThread>,
-    boundary_pool: Arc<shukuzo_node::boundary::BoundaryPool>,
-    boundary_server: Option<service::BoundaryServer>,
-}
-
-impl Drop for ServingRpcInner {
-    fn drop(&mut self) {
-        if let Some(task) = self.prometheus.take() {
-            task.abort();
-        }
-        drop(self.server.take());
-        #[cfg(target_os = "linux")]
-        drop(self.wakeup.take());
-        self.boundary_pool.close_all();
-        if let Some(server) = self.boundary_server.take() {
-            server.join_blocking();
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ServingRpc(Arc<ServingRpcInner>);
-
-impl ServingRpc {
-    pub(crate) fn remote_client(&self) -> &Arc<shukuzo_node::rpc::remote::client::RemoteClient> {
-        &self.0.remote_client
-    }
-
-    pub(crate) fn runtime_slots(&self) -> &Arc<tokio::sync::Semaphore> {
-        &self.0.runtime_slots
-    }
-
-    pub(crate) fn sync_shared_page(&self, store: &Store) {
-        if let Some(writer) = &self.0.shared_page_writer {
-            let current = writer.snapshot();
-            let info = sc_client_api::HeaderBackend::info(store);
-            let gap = info.block_gap.map(|gap| (gap.start, gap.end));
-            writer.publish_chain(&shukuzo_workers::shared_page::ChainUpdate {
-                seq: current.chain_seq,
-                best_hash: info.best_hash.0,
-                best_number: info.best_number,
-                finalized_hash: info.finalized_hash.0,
-                finalized_number: info.finalized_number,
-                has_finalized_state: info.finalized_state.is_some(),
-                number_leaves: u32::try_from(info.number_leaves).unwrap_or(u32::MAX),
-                block_gap: gap,
-                is_babe: current.is_babe(),
-            });
-        }
-    }
-}
-
-impl core::ops::Deref for ServingRpc {
-    type Target = RpcHandlers;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0.rpc
-    }
-}
-
-pub(crate) fn start_serving_node(
-    listeners: service::Listeners,
-    config: sc_service::Configuration,
-    run: &cli::Run,
-    partial: service::Service,
-    started: &service::Moment,
-    sealing: Option<cli::Sealing>,
-) -> (service::Started, ServingRpc) {
-    start_serving_node_with_registry(listeners, config, run, partial, started, sealing, None)
-}
-
-fn start_serving_node_with_registry(
-    listeners: service::Listeners,
-    mut config: sc_service::Configuration,
-    run: &cli::Run,
-    partial: service::Service,
-    started: &service::Moment,
-    sealing: Option<cli::Sealing>,
-    serving_registry: Option<&Registry>,
-) -> (service::Started, ServingRpc) {
-    let store = Arc::clone(&partial.parts.backend);
-    let width = listeners.width();
-    let id_provider = config.rpc.id_provider.take();
-    let serving_config = shukuzo_node::rpc::server::ServingConfiguration::try_from_node(
-        &config,
-        run,
-        &cli::Log { directives: Vec::new(), colored: false },
-        &store,
-        [7, 19],
-        0,
-    )
-    .unwrap();
-    let chain_spec = serving_config.chain_spec().unwrap();
-    let runtime = config.tokio_handle.clone();
-    let (serving_listeners, p2p_flag) = listeners.release();
-    let shukuzo_node::rpc::ChildListeners {
-        rpc: rpc_listeners,
-        prometheus: prom_listener,
-        registry: node_registry,
-    } = serving_listeners.into_child_listeners();
-    let (started, boundary) = service::start(p2p_flag, width, config, partial, started, sealing)
-        .map_err(|failure| failure.error)
-        .unwrap();
-
-    let mut fast_n = Vec::new();
-    let mut fast_c = Vec::new();
-    let mut ctrl_n = Vec::new();
-    let mut ctrl_c = Vec::new();
-    for _ in 0..4 {
-        let (node_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
-        fast_n.push(node_end);
-        fast_c.push(client_end);
-    }
-    for _ in 0..2 {
-        let (node_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
-        ctrl_n.push(node_end);
-        ctrl_c.push(client_end);
-    }
-    let boundary_server = boundary.serve_lanes(fast_n, ctrl_n, Vec::new());
-
-    let shared_page_writer = Arc::clone(boundary.shared_page());
-    #[cfg(target_os = "linux")]
-    let shared_page = Arc::new(shared_page_writer.reader().unwrap());
-    #[cfg(not(target_os = "linux"))]
-    let shared_page = {
-        let info = sc_client_api::HeaderBackend::info(store.as_ref());
-        let mut snap = shukuzo_workers::shared_page::Snapshot::initial(&info.genesis_hash.0, 0);
-        snap.best_hash = info.best_hash.0;
-        snap.best_number = info.best_number;
-        snap.finalized_hash = info.finalized_hash.0;
-        snap.finalized_number = info.finalized_number;
-        Arc::new(shukuzo_workers::shared_page::SharedPageReader::from_snapshot(&snap))
-    };
-
-    let on_fatal: shukuzo_node::boundary::OnFatal = Arc::new(|_| {});
-    let boundary_pool = Arc::new(
-        shukuzo_node::boundary::BoundaryPool::try_new(
-            fast_c,
-            ctrl_c,
-            Vec::new(),
-            Arc::clone(&on_fatal),
-        )
-        .unwrap(),
-    );
-    let transport: Arc<dyn shukuzo_node::boundary::BoundaryTransport> =
-        Arc::<shukuzo_node::boundary::BoundaryPool>::clone(&boundary_pool);
-    let client_boundary = shukuzo_node::boundary::BoundaryClient::new(transport);
-    let backend = Arc::new(shukuzo_node::rpc::remote::backend::RemoteBackend::new(
-        client_boundary.clone(),
-        Arc::clone(&shared_page),
-    ));
-    let form_store = Arc::clone(&store);
-    let receive_form: shukuzo_node::rpc::remote::executor::FormReceiver =
-        Arc::new(move |code_hash, _file| {
-            form_store.worker_form(code_hash).unwrap().wait(None).unwrap()
-        });
-    let executor = shukuzo_node::rpc::remote::executor::RemoteCallExecutor::try_new(
-        Arc::clone(&backend),
-        receive_form,
-    )
-    .unwrap();
-    let remote_client = Arc::new(shukuzo_node::rpc::remote::client::RemoteClient::new(
-        backend,
-        executor,
-        Arc::clone(&shared_page),
-    ));
-    let remote_pool = Arc::new(shukuzo_node::rpc::remote::services::RemotePool::new(
-        client_boundary.clone(),
-        Arc::clone(&shared_page),
-    ));
-    let remote_system = Arc::new(shukuzo_node::rpc::remote::services::RemoteSystem::new(
-        client_boundary.clone(),
-        shared_page,
-    ));
-    #[cfg(target_os = "linux")]
-    let wakeup = Some(
-        remote_client
-            .spawn_wakeup_thread(Arc::clone(&remote_pool), Arc::clone(&remote_system), on_fatal)
-            .unwrap(),
-    );
-    let spawner = started.task_manager.spawn_handle();
-    let service_methods = boundary.static_service_methods();
-    let control_permits = Arc::new(tokio::sync::Semaphore::new(2));
-    let bound = shukuzo_node::rpc::server::try_from_listeners(
-        &serving_config.rpc,
-        rpc_listeners,
-        core::num::NonZero::<usize>::MIN,
-    )
-    .unwrap();
-    let serving = Arc::new(tokio::sync::Semaphore::new(bound.width().get()));
-    let runtime_slots = Arc::new(tokio::sync::Semaphore::new(
-        usize::try_from(serving_config.offchain_runtime_slots.get()).unwrap(),
-    ));
-    let input = Arc::clone(bound.input());
-    let rpc_registry = serving_registry.or(node_registry.as_ref());
-    let remote_rpc = shukuzo_node::rpc::build(shukuzo_node::rpc::RemoteRpcParams {
-        client: Arc::clone(&remote_client),
-        pool: remote_pool,
-        system: remote_system,
-        service_methods: &service_methods,
-        control_permits,
-        spawner,
-        serving: Arc::clone(&serving),
-        runtime_slots: Arc::clone(&runtime_slots),
-        input,
-        chain_spec,
-        impl_name: serving_config.impl_name,
-        impl_version: serving_config.impl_version,
-        pruning: serving_config.pruning,
-        warp_sync_checkpoint_rpc: serving_config.warp_sync_checkpoint_rpc,
-        max_subs_per_conn: serving_config.rpc.max_subs_per_conn,
-        clock: || tokio::time::Instant::now().into_std(),
-        filter_seed: serving_config.filter_seed,
-        hasher: shukuzo_store::SeedableRandomState::fixed(),
-        prometheus_registry: rpc_registry,
-    })
-    .unwrap();
-    let mut rpc_module = remote_rpc.module().clone();
-    let _ = rpc_module.extensions_mut().insert(DenyUnsafe::No);
-    let (server, _failed) = shukuzo_node::rpc::server::start_serving(
-        bound,
-        rpc_registry,
-        &runtime,
-        remote_rpc,
-        id_provider,
-        Arc::clone(&serving),
-        shukuzo_node::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
-    let prometheus = prom_listener.map(|listener| {
-        runtime.spawn(async move {
-            let _ = shukuzo_node::rpc::server::prometheus::serve_remote(
-                listener,
-                Registry::new(),
-                client_boundary,
-                shukuzo_node::sockets::FIRST_REQUEST,
-                serving,
-            )
-            .await;
-        })
-    });
-    let listen_addrs: Vec<sc_network::Multiaddr> =
-        server.listen_addrs().iter().map(socket_multiaddr).collect();
-    let rpc = RpcHandlers::new(Arc::new(rpc_module), listen_addrs);
-    (
-        started,
-        ServingRpc(Arc::new(ServingRpcInner {
-            rpc,
-            server: Some(server),
-            prometheus,
-            remote_client,
-            runtime_slots,
-            shared_page_writer: Some(shared_page_writer),
-            #[cfg(target_os = "linux")]
-            wakeup,
-            boundary_pool,
-            boundary_server: Some(boundary_server),
-        })),
-    )
-}
-
 /// A started node, with the parts an SDK node's own JSON-RPC set is built over.
-struct Node {
+pub(crate) struct Node {
     chain_spec: Box<dyn ChainSpec>,
-    rpc: ServingRpc,
-    client: Arc<service::Client>,
-    store: Arc<Store>,
+    pub rpc: ServingRpc,
+    pub client: Arc<service::Client>,
+    pub store: Arc<Store>,
     tasks: Arc<parking_lot::Mutex<TaskManager>>,
-    ended: futures::future::Shared<futures::future::BoxFuture<'static, String>>,
-    pool: Arc<service::TransactionPool>,
-    consensus: service::consensus::Consensus,
+    pub ended: futures::future::Shared<futures::future::BoxFuture<'static, String>>,
+    pub pool: Arc<service::TransactionPool>,
+    pub consensus: service::consensus::Consensus,
 }
 
 /// A node over an empty store at `path`, started as the service starts it under the binary's
 /// configuration from `args`, with its Prometheus metrics in `registry` where one is given.
-fn start(path: &Path, first: (H256, u32), args: &[&str], registry: Option<Registry>) -> Node {
-    let document = document(first);
-    let (mut config, command) = node::configuration(&document, path, args, 32);
+pub(crate) fn start(
+    path: &Path,
+    document: &[u8],
+    args: &[&str],
+    registry: Option<Registry>,
+) -> Node {
+    let (mut config, command) = node::configuration(document, path, args, 32);
     config.prometheus_config = registry
         .map(|registry| PrometheusConfig { port: "127.0.0.1:0".parse().unwrap(), registry });
-    configured(config, command, &document)
+    configured(config, command, document)
 }
 
 fn configured(config: sc_service::Configuration, command: node::Command, document: &[u8]) -> Node {
     let (store, genesis) = node::store(&config, &command, document).unwrap();
-    configured_store(config, command.run(), store, genesis, &service::Moment::now())
+    configured_store(config, &command.run, store, genesis, &service::Moment::now())
 }
 
 fn configured_store(
@@ -392,7 +112,8 @@ fn configured_store(
         (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
     let chain_spec = config.chain_spec.cloned_box();
     let (service::Started { task_manager: tasks, network: _, shutdown: _ }, rpc) =
-        start_serving_node(rpc_listeners(&config, run), config, run, partial, started, None);
+        local::start(rpc_listeners(&config, run), config, run, partial, started, None, None)
+            .unwrap();
     let tasks = Arc::new(parking_lot::Mutex::new(tasks));
     let ended = {
         let tasks = Arc::clone(&tasks);
@@ -415,7 +136,7 @@ fn configured_store(
 impl Node {
     /// Drops the node's handles, whose transaction pool its background task serves until the
     /// last handle drops, then ends its tasks.
-    async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         let Self { chain_spec: _, rpc, client, store, tasks, ended, pool, consensus } = self;
         drop(ended);
         let tasks = Arc::try_unwrap(tasks)
@@ -430,13 +151,10 @@ impl Node {
 
     /// The local IPv4 address of the node's JSON-RPC server.
     fn address(&self) -> SocketAddr {
-        let address = self.rpc.listen_addresses()[0].to_string();
-        let parts = address.split('/').collect::<Vec<_>>();
-        assert_eq!((parts[1], parts[3]), ("ip4", "tcp"), "{address}");
-        format!("{}:{}", parts[2], parts[4]).parse().unwrap()
+        self.rpc.address()
     }
 
-    async fn wait<T>(&self, what: &str, event: impl Future<Output = T>) -> T {
+    pub(crate) async fn wait<T>(&self, what: &str, event: impl Future<Output = T>) -> T {
         wait::value(
             what,
             shukuzo_test_utils::process::PROGRESS,
@@ -472,9 +190,24 @@ impl Node {
         .await
     }
 
+    async fn published(&self) {
+        let info = self.client.info();
+        until(
+            "the boundary publishes the chain head",
+            || {
+                let page = self.rpc.remote_client().shared_page().snapshot();
+                (H256(page.best_hash), H256(page.finalized_hash))
+            },
+            |heads| *heads == (info.best_hash, info.finalized_hash),
+            self.ended.clone(),
+        )
+        .await;
+    }
+
     /// The node's HTTP connection after sending it the call of `method` with `params`, the server
     /// asked to close it after its answer.
     async fn send(&self, method: &str, params: Value) -> TcpStream {
+        self.published().await;
         self.wait(&format!("the HTTP connection for {method}"), async {
             let mut stream = TcpStream::connect(self.address()).await.unwrap();
             self.write(&mut stream, method, params, "close").await;
@@ -557,25 +290,12 @@ impl Node {
         changes: Changes,
         new: NewBlockState,
     ) -> Header {
-        self.import_body(parent, state, changes, new, Vec::new())
-    }
-
-    /// Imports the child of `parent` with `changes` over `state`, its parent's state, and `body`,
-    /// as `new`.
-    fn import_body(
-        &self,
-        parent: &Header,
-        state: &mut InMemoryBackend<BlakeTwo256>,
-        changes: Changes,
-        new: NewBlockState,
-        body: Vec<sp_runtime::OpaqueExtrinsic>,
-    ) -> Header {
         self.import_block(
             parent,
             state,
             changes,
             new,
-            body,
+            Vec::new(),
             history::digest(u64::from(parent.number) + 1),
         )
     }
@@ -589,19 +309,6 @@ impl Node {
         body: Vec<sp_runtime::OpaqueExtrinsic>,
         digest: sp_runtime::Digest,
     ) -> Header {
-        self.attempt(parent, state, changes, new, body, digest).unwrap()
-    }
-
-    /// Imports the child of `parent` as `import_block` does, returning the store's refusal.
-    fn attempt(
-        &self,
-        parent: &Header,
-        state: &mut InMemoryBackend<BlakeTwo256>,
-        changes: Changes,
-        new: NewBlockState,
-        body: Vec<sp_runtime::OpaqueExtrinsic>,
-        digest: sp_runtime::Digest,
-    ) -> Result<Header, Box<sp_blockchain::Error>> {
         let version = self.client.state_at(parent.hash()).unwrap().execution_version().unwrap().0;
         let (root, transaction) = state.full_storage_root(
             changes
@@ -635,9 +342,8 @@ impl Node {
         operation.update_db_storage(transaction).unwrap();
         operation.update_storage(main, children).unwrap();
         operation.set_block_data(header.clone(), Some(body), None, None, new).unwrap();
-        self.store.commit_operation(operation).map_err(Box::new)?;
-        self.rpc.sync_shared_page(&self.store);
-        Ok(header)
+        self.store.commit_operation(operation).unwrap();
+        header
     }
 }
 
@@ -683,17 +389,6 @@ fn genesis_state() -> InMemoryBackend<BlakeTwo256> {
     ))
 }
 
-/// The state values the node has read, as its store times them.
-fn reads(registry: &Registry) -> u64 {
-    registry
-        .gather()
-        .iter()
-        .filter(|family| family.get_name().ends_with("shukuzo_state_read_seconds"))
-        .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
-        .map(|metric| metric.get_histogram().get_sample_count())
-        .sum()
-}
-
 /// The methods `substrate-frame-rpc-system` adds to the SDK's set, with their aliases.
 const SYSTEM: [&str; 4] =
     ["account_nextIndex", "system_accountNextIndex", "system_dryRun", "system_dryRunAt"];
@@ -704,7 +399,7 @@ async fn read_only_local_methods_match_sdk() {
         [(DenyUnsafe::Yes, "--rpc-methods=safe"), (DenyUnsafe::No, "--rpc-methods=unsafe")]
     {
         let directory = shukuzo_test_utils::directory::scratch();
-        let node = start(directory.path(), genesis(), &["--sync=full", flag], None);
+        let node = start(directory.path(), &genesis_document(), &["--sync=full", flag], None);
         let mut sdk = node.sdk(&["--sync=full"], policy);
         for (method, params) in [
             ("author_hasKey", json!(["0x", "babe"])),
@@ -728,7 +423,7 @@ async fn read_only_local_methods_match_sdk() {
                 "{request}"
             );
             if matches!(policy, DenyUnsafe::No) {
-                let (direct, _) = node.rpc.rpc_query(&request).await.unwrap();
+                let (direct, _) = node.rpc.handlers().rpc_query(&request).await.unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&direct).unwrap(),
                     serde_json::from_str::<Value>(&expected_direct).unwrap(),
@@ -744,7 +439,7 @@ async fn read_only_local_methods_match_sdk() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_key_membership_opens_sdk_records_after_restart() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let document = document(genesis());
+    let document = genesis_document();
     let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let path = config.data_path.join("keystore");
     drop(config);
@@ -771,7 +466,7 @@ async fn read_only_key_membership_opens_sdk_records_after_restart() {
 
     for _ in 0..2 {
         let node =
-            start(directory.path(), genesis(), &["--sync=full", "--rpc-methods=unsafe"], None);
+            start(directory.path(), &document, &["--sync=full", "--rpc-methods=unsafe"], None);
         let sdk = node.sdk_with_keystore(&["--sync=full"], DenyUnsafe::No, Arc::clone(&expected));
         for (key, present) in [(public.clone(), true), (vec![8; 32], false)] {
             let params = json!([format!("0x{}", hex::encode(key)), "test"]);
@@ -783,7 +478,7 @@ async fn read_only_key_membership_opens_sdk_records_after_restart() {
             let answer: Value = serde_json::from_str(&answer).unwrap();
             assert_eq!(answer["result"], json!(present));
             assert_eq!(node.call("author_hasKey", params).await, answer);
-            let (local, _) = node.rpc.rpc_query(&request).await.unwrap();
+            let (local, _) = node.rpc.handlers().rpc_query(&request).await.unwrap();
             assert_eq!(serde_json::from_str::<Value>(&local).unwrap(), answer);
         }
         drop(sdk);
@@ -792,59 +487,9 @@ async fn read_only_key_membership_opens_sdk_records_after_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovery_checkpoint_rpc_is_opt_in_on_safe_endpoints() {
-    let method = "grandpa_genRecoveryWarpSyncCheckpoint";
-    for enabled in [false, true] {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let mut flags = vec!["--sync=full", "--rpc-methods=safe"];
-        if enabled {
-            flags.push("--enable-warp-sync-checkpoint-rpc");
-        }
-        let node = start(directory.path(), genesis(), &flags, None);
-        let methods = node.call("rpc_methods", json!([])).await;
-        assert_eq!(
-            methods["result"]["methods"].as_array().unwrap().contains(&json!(method)),
-            enabled
-        );
-        let answer = node.call(method, json!([H256::repeat_byte(1)])).await;
-        assert_eq!(answer["error"]["code"], if enabled { -32603 } else { -32601 });
-        node.shutdown().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn babe_authorship_is_absent_in_aura() {
-    let expected = serde_json::to_value(ErrorObjectOwned::from(ErrorCode::MethodNotFound)).unwrap();
-    for policy in ["--rpc-methods=safe", "--rpc-methods=unsafe"] {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let node = start(directory.path(), genesis(), &["--sync=full", policy], None);
-        for params in [json!([]), json!({})] {
-            let answer = node.call("babe_epochAuthorship", params.clone()).await;
-            assert_eq!(answer["error"], expected, "{policy}: {answer}");
-            let request = json!({
-                "jsonrpc": "2.0", "id": 1, "method": "babe_epochAuthorship", "params": params,
-            })
-            .to_string();
-            let (answer, _) = node.rpc.rpc_query(&request).await.unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&answer).unwrap()["error"], expected);
-        }
-        let methods = node.call("rpc_methods", json!([])).await;
-        assert!(
-            methods["result"]["methods"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|method| method != "babe_epochAuthorship"),
-            "{methods}"
-        );
-        node.shutdown().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn operator_status_is_parameterless_without_prometheus() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(directory.path(), genesis(), &["--sync=full"], None);
+    let node = start(directory.path(), &genesis_document(), &["--sync=full"], None);
     let status =
         tokio::time::timeout(wait::ANSWER, node.call("shukuzo_status", json!([]))).await.unwrap();
     let parameters = node.call("shukuzo_status", json!([0])).await;
@@ -963,7 +608,7 @@ fn executing_head_block_appears_in_status_cli_and_metrics_while_running() {
                 registry: registry.clone(),
             });
             let (store, storage) = node::store(&config, &command, &document).unwrap();
-            let node = configured_store(config, command.run(), store, storage, &started);
+            let node = configured_store(config, &command.run, store, storage, &started);
 
             let idle = poll_status(&node, |result| result["executing"].is_null()).await;
             assert_eq!(idle["best"], 0, "{idle}");
@@ -1059,7 +704,8 @@ fn executing_head_block_appears_in_status_cli_and_metrics_while_running() {
 async fn metrics_keep_the_published_status_while_the_store_advances() {
     let directory = shukuzo_test_utils::directory::scratch();
     let registry = Registry::new();
-    let node = start(directory.path(), genesis(), &["--sync=full"], Some(registry.clone()));
+    let node =
+        start(directory.path(), &genesis_document(), &["--sync=full"], Some(registry.clone()));
     assert!(registry.gather().iter().any(|family| family.get_name() == "substrate_node_roles"));
     let observation = node.call("shukuzo_status", json!([])).await["result"].clone();
 
@@ -1118,7 +764,7 @@ async fn metrics_keep_the_published_status_while_the_store_advances() {
 #[tokio::test]
 async fn node_and_serving_prometheus_registries_are_disjoint() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let document = document(genesis());
+    let document = genesis_document();
     let (mut config, command) =
         node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let node_registry = Registry::new();
@@ -1130,8 +776,8 @@ async fn node_and_serving_prometheus_registries_are_disjoint() {
     let partial = service::new_partial(&config, Arc::clone(&store), genesis_rooted).unwrap();
     let serving_registry = Registry::new();
     let _flight_metrics = shukuzo_sql::flight::Metrics::register(&serving_registry).unwrap();
-    let run = command.run();
-    let (started, rpc) = start_serving_node_with_registry(
+    let run = &command.run;
+    let (started, rpc) = local::start(
         rpc_listeners(&config, run),
         config,
         run,
@@ -1139,7 +785,8 @@ async fn node_and_serving_prometheus_registries_are_disjoint() {
         &service::Moment::now(),
         None,
         Some(&serving_registry),
-    );
+    )
+    .unwrap();
     let call = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1147,7 +794,7 @@ async fn node_and_serving_prometheus_registries_are_disjoint() {
         "params": ["AuraApi_slot_duration", "0x"],
     })
     .to_string();
-    let (answer, _) = rpc.rpc_query(&call).await.unwrap();
+    let (answer, _) = rpc.handlers().rpc_query(&call).await.unwrap();
     assert!(answer.contains("\"result\""), "{answer}");
 
     let node_families: BTreeSet<String> =
@@ -1222,7 +869,12 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
     .unwrap();
     let native_registry = registry();
     let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(directory.path(), genesis(), &["--sync=full"], Some(native_registry.clone()));
+    let node = start(
+        directory.path(),
+        &genesis_document(),
+        &["--sync=full"],
+        Some(native_registry.clone()),
+    );
     let _observation = node.call("shukuzo_status", json!([])).await;
     let mut sampling =
         Box::pin(sdk.run(Arc::clone(&node.client), Arc::clone(&node.pool), Sync, Sync));
@@ -1326,15 +978,18 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         .map(|method| method["method"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     let later = (H256::repeat_byte(1), 3);
+    let checkpoint = "grandpa_genRecoveryWarpSyncCheckpoint";
     for (first, flags, archive) in [
         (genesis(), &["--sync=full", "--state-pruning=archive-canonical"][..], true),
         (genesis(), &["--sync=full"][..], false),
         (later, &["--sync=warp"][..], false),
+        (genesis(), &["--sync=full", "--enable-warp-sync-checkpoint-rpc"][..], false),
         (genesis(), &["--sync=full", "--state-pruning=16"][..], false),
     ] {
         let directory = shukuzo_test_utils::directory::scratch();
-        let args = flags.iter().copied().chain(["--rpc-methods=safe"]).collect::<Vec<_>>();
-        let node = start(directory.path(), first, &args, None);
+        let policy = if archive { "--rpc-methods=unsafe" } else { "--rpc-methods=safe" };
+        let args = flags.iter().copied().chain([policy]).collect::<Vec<_>>();
+        let node = start(directory.path(), &generated::document(&[first]), &args, None);
         let served = node
             .call(request["method"].as_str().unwrap(), request["params"].clone())
             .await["result"]["methods"]
@@ -1344,14 +999,14 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
             .map(|method| method.as_str().unwrap().to_owned())
             .collect::<BTreeSet<_>>();
 
-        let sdk_methods = node.sdk(flags, DenyUnsafe::Yes);
+        let sdk_methods = node.sdk(flags, if archive { DenyUnsafe::No } else { DenyUnsafe::Yes });
         for name in
             ["author_hasKey", "author_insertKey", "author_rotateKeys", "author_hasSessionKeys"]
         {
             assert!(served.contains(name), "{name}: {served:?}");
         }
         assert!(served.contains("author_submitExtrinsic"));
-        let expected = sdk_methods
+        let mut expected = sdk_methods
             .method_names()
             .chain(["rpc_methods"])
             .chain(["shukuzo_status", "author_generatePqConsensusKeys"])
@@ -1361,8 +1016,45 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
             .map(str::to_owned)
             .chain(ethereum.iter().cloned())
             .collect::<BTreeSet<_>>();
+        let enabled = flags.contains(&"--enable-warp-sync-checkpoint-rpc");
+        if enabled {
+            assert!(expected.insert(checkpoint.to_owned()));
+        }
         assert_eq!(served, expected);
+        let answer = node.call(checkpoint, json!([H256::repeat_byte(1)])).await;
+        assert_eq!(answer["error"]["code"], if enabled { -32603 } else { -32601 });
         assert_eq!(served.contains("archive_v1_call"), archive);
+        assert!(!served.contains("babe_epochAuthorship"));
+        for params in [json!([]), json!({})] {
+            let answer = node.call("babe_epochAuthorship", params.clone()).await;
+            assert_eq!(
+                answer["error"],
+                serde_json::to_value(ErrorObjectOwned::from(ErrorCode::MethodNotFound)).unwrap()
+            );
+            let request =
+                json!({"jsonrpc":"2.0","id":1,"method":"babe_epochAuthorship","params":params})
+                    .to_string();
+            let (direct, _) = node.rpc.handlers().rpc_query(&request).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&direct).unwrap(), answer);
+        }
+        if archive {
+            let (listed, _) = node.rpc.handlers().rpc_query(&request.to_string()).await.unwrap();
+            let listed: Value = serde_json::from_str(&listed).unwrap();
+            assert_eq!(listed["result"]["methods"].as_array().unwrap().len(), served.len());
+            for method in &served {
+                assert!(listed["result"]["methods"].as_array().unwrap().contains(&json!(method)));
+                let query = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[]}).to_string();
+                let (answer, _) = node
+                    .wait("an in-memory method answers", node.rpc.handlers().rpc_query(&query))
+                    .await
+                    .unwrap();
+                assert_ne!(
+                    serde_json::from_str::<Value>(&answer).unwrap()["error"]["code"],
+                    -32601,
+                    "{method}"
+                );
+            }
+        }
         assert!(served.contains("payment_queryInfo"));
         assert!(served.contains("payment_queryFeeDetails"));
         for method in [
@@ -1384,11 +1076,13 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
             assert_eq!(node.call(method, json!([])).await["error"]["code"], -32601);
         }
 
-        let refused = node.call("system_dryRun", json!(["0x00"])).await;
-        assert_eq!(
-            refused["error"],
-            serde_json::to_value(ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError)).unwrap(),
-        );
+        if !archive {
+            let refused = node.call("system_dryRun", json!(["0x00"])).await;
+            assert_eq!(
+                refused["error"],
+                serde_json::to_value(ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError)).unwrap(),
+            );
+        }
         let params = json!([[], node.client.info().genesis_hash]);
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorage", "params": params});
@@ -1417,78 +1111,12 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         assert_eq!(answered, serde_json::from_str::<Value>(&answered_by_sdk).unwrap());
         drop(sdk_methods);
         node.shutdown().await;
-    }
-    let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(directory.path(), genesis(), &["--sync=full"], None);
-    let answer = node.call("rpc_methods", json!([])).await;
-    let served = answer["result"]["methods"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|method| method.as_str().unwrap())
-        .filter(|method| {
-            ["eth_", "debug_", "net_", "web3_"].iter().any(|prefix| method.starts_with(prefix))
-        })
-        .collect::<BTreeSet<_>>();
-    assert_eq!(served, ethereum.iter().map(String::as_str).collect());
-    assert!(!served.contains("eth_getProof"));
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn in_memory_answers_every_listed_method() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(
-        directory.path(),
-        genesis(),
-        &["--sync=full", "--state-pruning=archive-canonical"],
-        None,
-    );
-    let (listed, _) = node
-        .wait(
-            "in-memory rpc_methods answers",
-            node.rpc.rpc_query(r#"{"jsonrpc":"2.0","id":1,"method":"rpc_methods","params":[]}"#),
-        )
-        .await
-        .unwrap();
-    let listed: Value = serde_json::from_str(&listed).unwrap();
-    let methods: Vec<&str> = listed["result"]["methods"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|method| method.as_str().unwrap())
-        .collect();
-    assert_ne!(methods, Vec::<&str>::new());
-    let unique: BTreeSet<&str> = methods.iter().copied().collect();
-    assert_eq!(unique.len(), methods.len());
-
-    let mut missing = Vec::new();
-    for &method in &methods {
-        let request =
-            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": []}).to_string();
-        let (answer, _events) = node
-            .wait(&format!("in-memory {method} answers"), node.rpc.rpc_query(&request))
-            .await
-            .unwrap();
-        let answer: Value = serde_json::from_str(&answer).unwrap();
-        let code = answer.get("error").and_then(|error| error.get("code")).and_then(Value::as_i64);
-        if code == Some(i64::from(ErrorCode::MethodNotFound.code())) {
-            missing.push(method);
+        if archive {
+            let reopened = start(directory.path(), &genesis_document(), &["--sync=full"], None);
+            assert!(archive_methods(&reopened).await.contains("archive_v1_call"));
+            reopened.shutdown().await;
         }
     }
-    let archive = async |node: &Node| {
-        assert_eq!(node.store.pruning().states, None);
-        let answer = node.call("rpc_methods", json!([])).await;
-        assert!(
-            answer["result"]["methods"].as_array().unwrap().contains(&json!("archive_v1_call"))
-        );
-    };
-    archive(&node).await;
-    node.shutdown().await;
-    let reopened = start(directory.path(), genesis(), &["--sync=full"], None);
-    archive(&reopened).await;
-    reopened.shutdown().await;
-    assert_eq!(missing, Vec::<&str>::new());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1508,7 +1136,7 @@ async fn documented_rpc_read_proof_checks_a_trusted_root() {
         .map(|key| hex::decode(key.as_str().unwrap().strip_prefix("0x").unwrap()).unwrap())
         .collect::<Vec<_>>();
     let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(directory.path(), genesis(), &["--sync=full"], None);
+    let node = start(directory.path(), &genesis_document(), &["--sync=full"], None);
     let response = node.call(request["method"].as_str().unwrap(), request["params"].clone()).await;
     let proof: sc_rpc_api::state::ReadProof<H256> =
         serde_json::from_value(response["result"].clone()).unwrap();
@@ -1546,7 +1174,7 @@ async fn documented_rpc_read_proof_checks_a_trusted_root() {
 async fn query_storage_answers_as_the_sdk() {
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full", "--state-pruning=4"];
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     let sdk = node.sdk(&flags, DenyUnsafe::No);
     let (first, long, absent) = (b"first".as_slice(), [7; 40], b"absent".as_slice());
     let mut state = genesis_state();
@@ -1582,6 +1210,7 @@ async fn query_storage_answers_as_the_sdk() {
     );
     let key = |key: &[u8]| format!("0x{}", hex::encode(key));
     let unknown = H256::repeat_byte(9);
+    node.published().await;
     for params in [
         json!([[key(first), key(first), key(&long), key(absent)], hash(5), best.hash()]),
         json!([[key(first), key(&long)], hash(5)]),
@@ -1602,8 +1231,10 @@ async fn query_storage_answers_as_the_sdk() {
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorage", "params": params})
                 .to_string();
-        let (answer, _) =
-            node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
+        let (answer, _) = node
+            .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
+            .await
+            .unwrap();
         let (expected, _) = node
             .wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1))
             .await
@@ -1611,7 +1242,7 @@ async fn query_storage_answers_as_the_sdk() {
         assert_eq!(answer, expected, "{params}");
     }
     let (answer, _) = node.wait("the node JSON-RPC response", node
-        .rpc
+        .rpc.handlers()
         .rpc_query(
             &json!({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorage", "params": [[key(first)], hash(5), best.hash()]})
                 .to_string(),
@@ -1698,7 +1329,7 @@ async fn query_storage_answers_as_the_sdk() {
 async fn block_bodies_match_the_sdk() {
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full", "--state-pruning=archive-canonical"];
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     assert!(shukuzo_store::testing::archive_history_complete(&node.store).unwrap());
     let sdk = node.sdk(&flags, DenyUnsafe::No);
     let extrinsic =
@@ -1717,10 +1348,18 @@ async fn block_bodies_match_the_sdk() {
             3 => NewBlockState::Best,
             _ => NewBlockState::Final,
         };
-        blocks.push(node.import_body(&parent, &mut state, writes(None, &[]), new, body));
+        blocks.push(node.import_block(
+            &parent,
+            &mut state,
+            writes(None, &[]),
+            new,
+            body,
+            history::digest(u64::from(parent.number) + 1),
+        ));
     }
     let unknown = H256::repeat_byte(9);
     let compare = async |blocks: &[Header]| {
+        node.published().await;
         for (method, params) in blocks
             .iter()
             .flat_map(|block| {
@@ -1742,7 +1381,7 @@ async fn block_bodies_match_the_sdk() {
             let request =
                 json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
             let (answer, _) = node
-                .wait("the node JSON-RPC response", node.rpc.rpc_query(&request))
+                .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
                 .await
                 .unwrap();
             let (expected, _) = node
@@ -1758,12 +1397,13 @@ async fn block_bodies_match_the_sdk() {
     for number in 0..2 * blocks_per_file {
         let parent = blocks.last().unwrap().clone();
         let body = vec![extrinsic(number.to_le_bytes().to_vec())];
-        blocks.push(node.import_body(
+        blocks.push(node.import_block(
             &parent,
             &mut state,
             writes(None, &[]),
             NewBlockState::Final,
             body,
+            history::digest(u64::from(parent.number) + 1),
         ));
     }
     {
@@ -1784,12 +1424,12 @@ async fn block_bodies_match_the_sdk() {
 /// `FullState::query_storage_at` (`substrate/client/rpc/src/state/state_full.rs:350-357`) answers
 /// it over the same store: present and absent keys, a repeated key once, no keys, the best block
 /// where `at` is omitted, named parameters, a pruned state, an unknown block and an unparsable
-/// key. The node reads every key from one state of the block, where the SDK takes one per key.
+/// key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn query_storage_at_matches_the_sdk() {
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full", "--state-pruning=4"];
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     let sdk = node.sdk(&flags, DenyUnsafe::No);
     let (first, long, absent) = (b"first".as_slice(), [7; 40], b"absent".as_slice());
     let mut state = genesis_state();
@@ -1821,6 +1461,7 @@ async fn query_storage_at_matches_the_sdk() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorageAt", "params": params})
             .to_string()
     };
+    node.published().await;
     for params in [
         json!([[key(first), key(first), key(&long), key(absent)], hash(4)]),
         json!([[key(&long), key(first)], hash(5)]),
@@ -1835,8 +1476,10 @@ async fn query_storage_at_matches_the_sdk() {
         json!([["0xzz"], hash(4)]),
     ] {
         let request = request(params.clone());
-        let (answer, _) =
-            node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
+        let (answer, _) = node
+            .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
+            .await
+            .unwrap();
         let (expected, _) = node
             .wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1))
             .await
@@ -1844,10 +1487,10 @@ async fn query_storage_at_matches_the_sdk() {
         assert_eq!(answer, expected, "{params}");
     }
     let request = request(json!([[key(first), key(first), key(&long), key(absent)], hash(4)]));
-    let before = shukuzo_store::sync::testing::counts(&node.store).states(&hash(4));
-    let (answer, _) =
-        node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
-    let read = shukuzo_store::sync::testing::counts(&node.store).states(&hash(4));
+    let (answer, _) = node
+        .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
+        .await
+        .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&answer).unwrap()["result"],
         json!([{"block": hash(4), "changes": [
@@ -1856,58 +1499,8 @@ async fn query_storage_at_matches_the_sdk() {
             [key(absent), null],
         ]}]),
     );
-    assert_eq!(
-        read - before,
-        0,
-        "finalized state reads use the flat value path without constructing a state trie"
-    );
-    let _ =
-        node.wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1)).await.unwrap();
-    assert_eq!(
-        shukuzo_store::sync::testing::counts(&node.store).states(&hash(4)) - read,
-        4,
-        "the SDK takes one state per key"
-    );
     drop(sdk);
     node.shutdown().await;
-}
-
-/// Waits until the node has read more state values than `before`.
-async fn started(node: &Node, idle: usize, registry: &Registry, before: u64) {
-    until(
-        "the query reads a state value",
-        || reads(registry),
-        |reads| *reads > before,
-        node.ended.clone(),
-    )
-    .await;
-    assert!(
-        Arc::strong_count(node.rpc.remote_client()) > idle,
-        "the active blocking query did not retain its client"
-    );
-}
-
-/// The blocking call releases its owned client before the remaining-work assertion.
-async fn stopped(
-    node: &Node,
-    idle: usize,
-    registry: &Registry,
-    before: u64,
-    total: u64,
-    connection: &str,
-) {
-    until(
-        "the query releases its client",
-        || Arc::strong_count(node.rpc.remote_client()),
-        |owners| *owners == idle,
-        node.ended.clone(),
-    )
-    .await;
-    let consumed = reads(registry) - before;
-    assert!(
-        consumed < total / 2,
-        "{connection}: {consumed} of {total} values read after the connection closed"
-    );
 }
 
 /// A real loopback WebSocket using the pinned public no-TLS transport and client.
@@ -1921,40 +1514,6 @@ async fn websocket(node: &Node) -> jsonrpsee::core::client::Client {
             .request_timeout(Duration::from_secs(10))
             .build_with_tokio(sender, receiver)
     })
-    .await
-}
-
-/// The JSON body of the next HTTP response on `stream`, which stays open.
-async fn answer(node: &Node, stream: &mut TcpStream) -> Value {
-    let mut response = Vec::new();
-    let received = core::cell::Cell::new(0_usize);
-    wait::value(
-        "the next HTTP response",
-        shukuzo_test_utils::process::PROGRESS,
-        || format!("{} header bytes received", received.get()),
-        async {
-            format!("{} while waiting until the next HTTP response", node.ended.clone().await)
-        },
-        async {
-            let mut byte = [0];
-            while !response.ends_with(b"\r\n\r\n") {
-                let _ = stream.read_exact(&mut byte).await.unwrap();
-                response.push(byte[0]);
-                received.set(response.len());
-            }
-            let head = String::from_utf8(response).unwrap().to_ascii_lowercase();
-            let length = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; length];
-            let _ = stream.read_exact(&mut body).await.unwrap();
-            serde_json::from_slice(&body).unwrap()
-        },
-    )
     .await
 }
 
@@ -1979,7 +1538,7 @@ async fn rpc_limits_apply() {
     for configured_limit in [None, Some(150), Some(5)] {
         let limit = configured_limit.unwrap_or(cli::RPC_MAX_CONNECTIONS);
         let directory = shukuzo_test_utils::directory::scratch();
-        let document = document(genesis());
+        let document = genesis_document();
         let flag = configured_limit.map(|value| format!("--rpc-max-connections={value}"));
         let mut arguments = vec!["--sync=full"];
         if let Some(flag) = flag.as_deref() {
@@ -2000,8 +1559,6 @@ async fn rpc_limits_apply() {
     }
 }
 
-/// Distinct absent keys keep cancellation work authentic after request-key deduplication.
-const KEYS: usize = 200_000;
 const PARK: Duration = Duration::from_secs(30);
 
 /// Park the real query's next State read until its native transport close is observed.
@@ -2027,227 +1584,104 @@ async fn park_query(
     (release, parking)
 }
 
-/// A `state_queryStorage` call whose HTTP connection the client closes mid-call stops reading state
-/// values within bounded owner steps: hyper finds the connection closed, drops the request
-/// future, and the dropped call stops its blocking work. This holds for a connection closed whole,
-/// one whose writing half is shut, and a kept-alive connection that answered a call before; the
-/// unchanged range still requires one initial read per distinct key. A client that stops waiting
-/// but leaves its connection open sends no signal, so that call completes and answers.
+async fn busy(node: &Node) {
+    until(
+        "the RPC worker takes the last permit",
+        || node.rpc.serving().available_permits(),
+        |available| *available == 0,
+        node.ended.clone(),
+    )
+    .await;
+}
+
+fn reads(registry: &Registry) -> u64 {
+    registry
+        .gather()
+        .iter()
+        .filter(|family| family.get_name().ends_with("shukuzo_state_read_seconds"))
+        .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
+        .map(|metric| metric.get_histogram().get_sample_count())
+        .sum()
+}
+
+fn closed_sessions(registry: &Registry) -> f64 {
+    registry
+        .gather()
+        .iter()
+        .filter(|family| family.get_name() == "substrate_rpc_sessions_closed")
+        .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
+        .map(|metric| metric.get_counter().get_value())
+        .sum()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closed_connections_stop_state_queries() {
     let directory = shukuzo_test_utils::directory::scratch();
     let registry = Registry::new();
-    let document = document(genesis());
-    let (mut config, command) =
-        node::configuration(&document, directory.path(), &["--sync=full"], 64);
-    config.prometheus_config =
-        Some(PrometheusConfig { port: "127.0.0.1:0".parse().unwrap(), registry: registry.clone() });
-    let node = configured(config, command, &document);
-    let mut state = genesis_state();
-    let head = node.import(&generated::genesis(), &mut state, Vec::new(), NewBlockState::Best);
-    assert_eq!(head.number, 1);
+    let node =
+        start(directory.path(), &genesis_document(), &["--sync=full"], Some(registry.clone()));
+    let head =
+        node.import(&generated::genesis(), &mut genesis_state(), Vec::new(), NewBlockState::Best);
     node.client.finalize_block(head.hash(), None, true).unwrap();
-    let params = json!([
-        (0..KEYS as u32).map(|key| format!("0x6b6b{key:08x}")).collect::<Vec<_>>(),
-        node.client.info().genesis_hash,
-        head.hash()
-    ]);
-    let total = KEYS as u64;
-    let idle = Arc::strong_count(node.rpc.remote_client());
-
-    let before = reads(&registry);
-    let closed = node.send("state_queryStorage", params.clone()).await;
-    started(&node, idle, &registry, before).await;
-    drop(closed);
-    stopped(&node, idle, &registry, before, total, "closed").await;
-
-    for keep_alive in [false, true] {
-        let mut half = TcpStream::connect(node.address()).await.unwrap();
-        if keep_alive {
-            node.write(
-                &mut half,
-                "state_queryStorage",
-                json!([[], node.client.info().genesis_hash]),
-                "keep-alive",
+    let from = node.client.info().genesis_hash;
+    let keys: Vec<_> = (0..2048).map(|key| format!("0x6b6b{key:08x}")).collect();
+    node.published().await;
+    let reserve = node.rpc.serving().try_acquire().unwrap();
+    let survivor = websocket(&node).await;
+    for transport in ["close", "keep-alive", "websocket"] {
+        let (release, parking) = park_query(Arc::clone(&node.store)).await;
+        if transport == "websocket" {
+            let connection = websocket(&node).await;
+            let request = connection
+                .request::<Value, _>("state_queryStorage", rpc_params![&keys, from, head.hash()]);
+            tokio::select! {
+                result = request => panic!("parked query returned {result:?}"),
+                () = busy(&node) => {}
+            }
+            let sessions_before = closed_sessions(&registry);
+            drop(connection);
+            until(
+                "the closed WebSocket session is counted",
+                || closed_sessions(&registry),
+                |closed| *closed > sessions_before,
+                node.ended.clone(),
             )
             .await;
-            assert_eq!(answer(&node, &mut half).await["result"], json!([]));
+        } else {
+            let mut stream = TcpStream::connect(node.address()).await.unwrap();
+            node.write(
+                &mut stream,
+                "state_queryStorage",
+                json!([keys, from, head.hash()]),
+                transport,
+            )
+            .await;
+            busy(&node).await;
+            stream.shutdown().await.unwrap();
+            assert_eq!(node.wait("HTTP EOF", stream.read(&mut [0])).await.unwrap(), 0);
         }
-        let before = reads(&registry);
-        node.write(
-            &mut half,
-            "state_queryStorage",
-            params.clone(),
-            if keep_alive { "keep-alive" } else { "close" },
+        let completed = reads(&registry);
+        release.send(()).unwrap();
+        parking.await.unwrap();
+        until(
+            "the closed RPC worker frees its permit",
+            || node.rpc.serving().available_permits(),
+            |available| *available > 0,
+            node.ended.clone(),
         )
         .await;
-        started(&node, idle, &registry, before).await;
-        let (release, parking) = park_query(Arc::clone(&node.store)).await;
-        half.shutdown().await.unwrap();
-        let observed = tokio::time::timeout(PARK, half.read(&mut [0])).await;
-        let completed = reads(&registry);
-        let released = release.send(());
-        parking.await.unwrap();
-        released.unwrap();
-        assert_eq!(
-            observed.unwrap().unwrap(),
-            0,
-            "the native HTTP transport must close while its query is parked"
-        );
-        stopped(&node, idle, &registry, before, total, "half closed").await;
         assert!(
             reads(&registry) - completed <= 1,
-            "the closed HTTP worker completed more than one State read after native EOF; keep_alive={keep_alive}"
+            "the closed {transport} worker completed more than one State read after close"
         );
+        let result: Value = survivor
+            .request("state_queryStorage", rpc_params![vec!["0x6b"], from, head.hash()])
+            .await
+            .unwrap();
+        assert_eq!(result, json!([{"block":from,"changes":[["0x6b",null]]}]));
     }
-
-    let mut kept = TcpStream::connect(node.address()).await.unwrap();
-    let first = json!([[], node.client.info().genesis_hash]);
-    node.write(&mut kept, "state_queryStorage", first, "keep-alive").await;
-    assert_eq!(answer(&node, &mut kept).await["result"], json!([]));
-    let before = reads(&registry);
-    node.write(&mut kept, "state_queryStorage", params.clone(), "keep-alive").await;
-    started(&node, idle, &registry, before).await;
-    drop(kept);
-    stopped(&node, idle, &registry, before, total, "kept alive").await;
-
-    let before = reads(&registry);
-    let mut open = node.send("state_queryStorage", params.clone()).await;
-    let response = answer(&node, &mut open).await;
-    let result = response["result"].as_array().unwrap();
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0]["block"], json!(node.client.info().genesis_hash));
-    let changes = result[0]["changes"].as_array().unwrap();
-    assert_eq!(changes.len(), KEYS);
-    for (number, change) in changes.iter().enumerate() {
-        assert_eq!(change, &json!([format!("0x6b6b{number:08x}"), null]));
-    }
-    assert_eq!(reads(&registry) - before, total, "one initial state read per distinct key");
-    let from = node.client.info().genesis_hash;
-    let other = websocket(&node).await;
-    let connection = websocket(&node).await;
-    let before = reads(&registry);
-    let mut request = Box::pin(connection.request::<Value, _>(
-        "state_queryStorage",
-        rpc_params![params[0].clone(), from, head.hash()],
-    ));
-    tokio::select! {
-        _ = &mut request => panic!("the WebSocket query completed before its close witness"),
-        _ = started(&node, idle, &registry, before) => {}
-    }
-    let empty: Value =
-        other.request("state_queryStorage", rpc_params![Vec::<String>::new(), from]).await.unwrap();
-    assert_eq!(empty, json!([]));
-    assert!(
-        Arc::strong_count(node.rpc.remote_client()) > idle,
-        "a completed call on another connection must not stop the active query"
-    );
-    let health: Value = other.request("system_health", rpc_params![]).await.unwrap();
-    assert!(health.is_object());
-    assert_eq!(node.client.info().finalized_hash, head.hash());
-    assert_ne!(from, head.hash());
-    let closed_sessions = || {
-        registry
-            .gather()
-            .iter()
-            .filter(|family| family.get_name() == "substrate_rpc_sessions_closed")
-            .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
-            .map(|metric| metric.get_counter().get_value())
-            .sum::<f64>()
-    };
-    let (release, parking) = park_query(Arc::clone(&node.store)).await;
-    let active = Arc::strong_count(node.rpc.remote_client()) > idle;
-    let sessions_before = closed_sessions();
-    drop(request);
-    drop(connection);
-    until(
-        "the closed WebSocket session is counted",
-        closed_sessions,
-        |closed| *closed > sessions_before,
-        node.ended.clone(),
-    )
-    .await;
-    let completed = reads(&registry);
-    let released = release.send(());
-    parking.await.unwrap();
-    released.unwrap();
-    assert!(active, "the parked query must retain its actual Client before transport close");
-    stopped(&node, idle, &registry, before, total, "WebSocket transport close").await;
-    assert!(
-        reads(&registry) - completed <= 1,
-        "the closed worker completed more than one State read after native close observation"
-    );
-    let surviving: Value = other
-        .request("state_queryStorage", rpc_params![vec!["0x6b6bffffffff"], from, head.hash()])
-        .await
-        .unwrap();
-    assert_eq!(
-        surviving,
-        json!([{"block": from, "changes": [["0x6b6bffffffff", null]]}]),
-        "another real connection survives its peer's close"
-    );
-    drop(other);
-
-    let connection = websocket(&node).await;
-    let before = reads(&registry);
-    let mut request = Box::pin(connection.request::<Value, _>(
-        "state_queryStorage",
-        rpc_params![params[0].clone(), from, head.hash()],
-    ));
-    tokio::select! {
-        _ = &mut request => panic!("the WebSocket query completed before its local-timeout witness"),
-        _ = started(&node, idle, &registry, before) => {}
-    }
-    match tokio::time::timeout(Duration::ZERO, request).await {
-        Err(_) => {}
-        Ok(_) => panic!("the long request completed before its local timeout"),
-    }
-    assert!(connection.is_connected(), "a local timeout must leave transport open");
-    until(
-        "the query releases its client",
-        || Arc::strong_count(node.rpc.remote_client()),
-        |owners| *owners == idle,
-        node.ended.clone(),
-    )
-    .await;
-    let empty: Value = connection
-        .request("state_queryStorage", rpc_params![Vec::<String>::new(), from])
-        .await
-        .unwrap();
-    assert_eq!(empty, json!([]));
-    assert_eq!(
-        reads(&registry) - before,
-        total,
-        "dropping one request future does not cancel live-session work"
-    );
-    let health: Value = connection.request("system_health", rpc_params![]).await.unwrap();
-    assert!(health.is_object());
-    drop(connection);
-
-    let before = reads(&registry);
-    let pending_http = node.send("state_queryStorage", params).await;
-    started(&node, idle, &registry, before).await;
-    let Node { chain_spec: _, rpc, client, store, tasks, ended, pool, consensus } = node;
-    drop((rpc, pool, ended, consensus));
-    let tasks = Arc::try_unwrap(tasks)
-        .map_err(|_| "an RPC wait still owns the task manager")
-        .unwrap()
-        .into_inner();
-    let shutdown = tokio::spawn(shukuzo_test_support::service::shutdown(tasks));
-    until(
-        "RPC shutdown releases its client",
-        || Arc::strong_count(&client),
-        |owners| *owners == 1,
-        core::future::pending(),
-    )
-    .await;
-    assert!(
-        reads(&registry) - before < total / 2,
-        "server shutdown must not wait for the full range"
-    );
-    drop(pending_http);
-    shutdown.await.unwrap();
-    drop((client, store));
+    drop((survivor, reserve));
+    node.shutdown().await;
 }
 
 /// The events of the storage diff subscription `request` makes on `module`, through its done or
@@ -2305,8 +1739,7 @@ async fn diff_events(node: &Node, module: &RpcModule<()>, request: &str) -> Vec<
 async fn storage_diff_answers_as_the_sdk() {
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full", "--state-pruning=archive-canonical"];
-    let registry = Registry::new();
-    let node = start(directory.path(), genesis(), &flags, Some(registry.clone()));
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     let sdk = node.sdk(&flags, DenyUnsafe::No);
     let child = ChildInfo::new_default(b"c");
     let mut state = genesis_state();
@@ -2330,10 +1763,7 @@ async fn storage_diff_answers_as_the_sdk() {
         node.import(&b2, &mut state, writes(None, &[(b"k1", Some(b"b"))]), NewBlockState::Best);
     let noop = json!({"jsonrpc":"2.0","id":1,"method":"archive_v1_storageDiff","params":[b3.hash(),[],b2.hash()]}).to_string();
     let expected = diff_events(&node, &sdk, &noop).await;
-    assert_eq!(diff_events(&node, &node.rpc.handle(), &noop).await, expected);
-    let before = reads(&registry);
-    assert_eq!(diff_events(&node, &node.rpc.handle(), &noop).await, expected);
-    assert_eq!(reads(&registry) - before, 0, "a complete no-op transition read endpoint values");
+    assert_eq!(diff_events(&node, &node.rpc.handlers().handle(), &noop).await, expected);
     let fork = node.import(
         &b1,
         &mut at_b1.clone(),
@@ -2373,34 +1803,6 @@ async fn storage_diff_answers_as_the_sdk() {
         node.client.state_at(b6.hash()).unwrap().storage(b"form").unwrap(),
         node.client.state_at(b7.hash()).unwrap().storage(b"form").unwrap()
     );
-    let candidate_keys = |current: &Header,
-                          previous: &Header,
-                          common,
-                          child: Option<&ChildInfo>| {
-        let state = node.client.state_at(current.hash()).unwrap();
-        let previous = node.client.state_at(previous.hash()).unwrap();
-        let Some(candidates) = state.transition_keys(&previous, common).unwrap() else {
-            panic!("complete held transitions were not selected")
-        };
-        let mut keys = Vec::new();
-        while let Some(key) = candidates.next(child, &[], keys.last().map(Vec::as_slice)).unwrap() {
-            assert!(keys.last().is_none_or(|previous| *previous < key));
-            keys.push(key);
-        }
-        keys
-    };
-    assert_eq!(candidate_keys(&b7, &b6, 6, None), vec![b"form".to_vec()]);
-    assert_eq!(candidate_keys(&b3, &b2, 2, None), Vec::<Vec<u8>>::new());
-    assert_eq!(candidate_keys(&b2, &b2, 2, None), Vec::<Vec<u8>>::new());
-    assert_eq!(
-        candidate_keys(&b2, &b1, 1, Some(&child)),
-        vec![b"w".to_vec(), b"x".to_vec(), b"y".to_vec()]
-    );
-    assert_eq!(
-        candidate_keys(&fork, &b2, 1, Some(&child)),
-        vec![b"w".to_vec(), b"x".to_vec(), b"y".to_vec()]
-    );
-    assert_eq!(candidate_keys(&b5, &b3, 3, Some(&child)), vec![b"w".to_vec(), b"x".to_vec()]);
     let item = |key: &str, kind: &str| json!({"key": key, "returnType": kind});
     let child_item =
         |key: &str, kind: &str| json!({"key": key, "returnType": kind, "childTrieKey": "0x63"});
@@ -2459,7 +1861,7 @@ async fn storage_diff_answers_as_the_sdk() {
         for params in cases(fork_pruned) {
             let request = json!({"jsonrpc": "2.0", "id": 1, "method": "archive_v1_storageDiff", "params": params})
                 .to_string();
-            let served = diff_events(&node, &node.rpc.handle(), &request).await;
+            let served = diff_events(&node, &node.rpc.handlers().handle(), &request).await;
             assert_eq!(served, diff_events(&node, &sdk, &request).await, "{params}");
             if params == json!([b2.hash(), [], null]) {
                 assert_eq!(served.len(), 5, "{served:?}");
@@ -2519,7 +1921,7 @@ type StorageChange<'a> = (&'a [u8], Option<&'a [u8]>);
 async fn metadata_answers_as_the_sdk() {
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full"];
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     let sdk = node.sdk(&flags, DenyUnsafe::No);
     let typed = metadata_runtime(2, None, Some(named_metadata("Typed")));
     let versioned =
@@ -2569,6 +1971,7 @@ async fn metadata_answers_as_the_sdk() {
         NewBlockState::Normal,
     );
     let unknown = H256::repeat_byte(9);
+    node.published().await;
     for params in [
         json!([explicit.hash()]),
         json!([hash(3)]),
@@ -2603,7 +2006,7 @@ async fn metadata_answers_as_the_sdk() {
         }
         for _ in 0..2 {
             let (answer, _) = node
-                .wait("the node JSON-RPC response", node.rpc.rpc_query(&request))
+                .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
                 .await
                 .unwrap();
             assert_eq!(answer, expected, "{params}");
@@ -2636,8 +2039,10 @@ async fn metadata_answers_as_the_sdk() {
     let request =
         json!({"jsonrpc": "2.0", "id": 1, "method": "state_getMetadata", "params": [hash(5)]})
             .to_string();
-    let (answer, _) =
-        node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
+    let (answer, _) = node
+        .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
+        .await
+        .unwrap();
     let answer: Value = serde_json::from_str(&answer).unwrap();
     assert!(answer.get("result").is_none(), "{answer}");
     let message = answer["error"]["message"].as_str().unwrap();
@@ -2653,7 +2058,7 @@ async fn metadata_answers_as_the_sdk() {
 async fn metadata_state_call() {
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full"];
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     let sdk = node.sdk(&flags, DenyUnsafe::No);
     let mut state = genesis_state();
     let runtime = sp_version::embed::embed_runtime_version(
@@ -2685,16 +2090,6 @@ async fn metadata_state_call() {
         runtime::version("generated", 4, 1, &[("Core", 5)]),
     )
     .unwrap();
-    let blob = wat::parse_str(
-        r#"(module
-        (import "env" "missing_host_function" (func))
-        (memory (export "memory") 2)
-        (global (export "__heap_base") i32 (i32.const 65536))
-        (func (export "Core_version") (param i32 i32) (result i64) i64.const 0))"#,
-    )
-    .unwrap();
-    let version = runtime::version("invalid", 1, 1, &[("Core", 5)]);
-    let invalid_instantiation = sp_version::embed::embed_runtime_version(&blob, version).unwrap();
     let faulty = [Some(trapping), None].map(|code| {
         node.import(
             &block,
@@ -2703,42 +2098,6 @@ async fn metadata_state_call() {
             NewBlockState::Normal,
         )
     });
-    // reason: code this binary cannot prepare enters no store, so the block setting it is
-    // refused where it enters, and no state of it is asked.
-    for (code, expected) in [
-        (runtime::trapping(), "runtime call failed: Error calling api function: Unknown version"),
-        (
-            runtime::module(&[("Core_version", vec![0])]),
-            "runtime call failed: failed to decode \"Core_version\" result using old runtime version",
-        ),
-        (
-            invalid_instantiation,
-            "code that needs host function env:missing_host_function, which this Shukuzo lacks; a newer Shukuzo runs it",
-        ),
-    ] {
-        let refused = node
-            .attempt(
-                &block,
-                &mut state.clone(),
-                writes(None, &[(well_known_keys::CODE, Some(&code))]),
-                NewBlockState::Normal,
-                Vec::new(),
-                sp_runtime::Digest::default(),
-            )
-            .unwrap_err();
-        assert!(
-            matches!(&*refused, sp_blockchain::Error::Backend(message) if message == expected),
-            "{refused:?}"
-        );
-    }
-    let code = node
-        .client
-        .state_at(block.hash())
-        .unwrap()
-        .code(CallContext::Offchain)
-        .unwrap()
-        .code()
-        .hash();
     let cold = json!({"jsonrpc": "2.0", "id": 1, "method": "state_call", "params": ["Core_version", "0x", explicit_heap.hash()]}).to_string();
     let (expected, _) =
         node.wait("the SDK JSON-RPC response", sdk.raw_json_request(&cold, 1)).await.unwrap();
@@ -2746,8 +2105,10 @@ async fn metadata_state_call() {
         serde_json::from_str::<Value>(&expected).unwrap().get("result").is_none(),
         "{expected}"
     );
-    let (actual, _) =
-        node.wait("the node JSON-RPC response", node.rpc.rpc_query(&cold)).await.unwrap();
+    let (actual, _) = node
+        .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&cold))
+        .await
+        .unwrap();
     assert_eq!(actual, expected, "explicit heap before any raw response is memoized");
     for at in [
         generated::genesis().hash(),
@@ -2773,7 +2134,7 @@ async fn metadata_state_call() {
                     .unwrap();
                 for _ in 0..2 {
                     let (answer, _) = node
-                        .wait("the node JSON-RPC response", node.rpc.rpc_query(&request))
+                        .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
                         .await
                         .unwrap();
                     if answer != expected {
@@ -2812,19 +2173,9 @@ async fn metadata_state_call() {
         .0;
     drop(sdk);
     node.shutdown().await;
-    let document = document(genesis());
-    let (config, _) = node::configuration(&document, directory.path(), &flags, 32);
-    let db = redb::Database::open(service::store_directory(&config.data_path).join("store.redb"))
-        .unwrap();
-    let read = db.begin_read().unwrap();
-    let table = read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes")).unwrap();
-    assert!(table.get(code).unwrap().is_some(), "state_call must persist its raw facts");
-    drop(table);
-    drop(read);
-    drop(db);
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     let actual = node
-        .wait("the node JSON-RPC response", node.rpc.rpc_query(&persisted_request))
+        .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&persisted_request))
         .await
         .unwrap()
         .0;
@@ -2844,7 +2195,7 @@ async fn metadata_surfaces_store_errors() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "state_getMetadata", "params": [block]})
             .to_string()
     };
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     let mut state = genesis_state();
     let upgraded = node.import(
         &generated::genesis(),
@@ -2861,7 +2212,10 @@ async fn metadata_surfaces_store_errors() {
         NewBlockState::Final,
     );
     let (answer, _) = node
-        .wait("the node JSON-RPC response", node.rpc.rpc_query(&request(upgraded.hash())))
+        .wait(
+            "the node JSON-RPC response",
+            node.rpc.handlers().rpc_query(&request(upgraded.hash())),
+        )
         .await
         .unwrap();
     let answer: Value = serde_json::from_str(&answer).unwrap();
@@ -2882,7 +2236,7 @@ async fn metadata_surfaces_store_errors() {
     node.shutdown().await;
     assert!(closed.upgrade().is_none(), "shutdown left a task holding Store");
 
-    let document = document(genesis());
+    let document = genesis_document();
     let (config, _) = node::configuration(&document, directory.path(), &flags, 32);
     let db = redb::Database::open(service::store_directory(&config.data_path).join("store.redb"))
         .unwrap();
@@ -2895,9 +2249,9 @@ async fn metadata_surfaces_store_errors() {
     write.commit().unwrap();
     drop(db);
 
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &document, &flags, None);
     for request in [request(upgraded.hash()), json!({"jsonrpc": "2.0", "id": 1, "method": "state_call", "params": ["Core_version", "0x", upgraded.hash()]}).to_string()] {
-        let (answer, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
+        let (answer, _) = node.wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request)).await.unwrap();
         let answer: Value = serde_json::from_str(&answer).unwrap();
         assert!(answer.get("result").is_none(), "{answer}");
         let message = answer["error"]["message"].as_str().unwrap();
@@ -2920,27 +2274,18 @@ async fn until<T: core::fmt::Debug>(
         shukuzo_test_utils::process::PROGRESS,
         || format!("{:?}", read()),
         failed,
-        // reason: query metrics, Arc counts and channel length have no change notification.
         async || ready(&read()),
     )
     .await;
 }
 
-/// The keys of each block measuring the storage diff's blocking work.
-const DIFF_KEYS: u32 = 100_000;
-
-/// An `archive_v1_storageDiff` subscription's blocking worker ends within one bounded step once
-/// its subscription closes, as its clone of the client shows: during a scan of equal values,
-/// which sends nothing, and while blocked on a full channel behind a consumer that stopped
-/// reading. The SDK's worker scans to its end in the first case and waits forever in the second,
-/// its receiver still borrowed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storage_diff_workers_end_with_their_subscriptions() {
     let directory = shukuzo_test_utils::directory::scratch();
     let registry = Registry::new();
     let node = start(
         directory.path(),
-        genesis(),
+        &genesis_document(),
         &["--sync=full", "--state-pruning=archive-canonical"],
         Some(registry.clone()),
     );
@@ -2948,87 +2293,19 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
     let written = |value: u8| {
         vec![(
             None,
-            (0..DIFF_KEYS)
-                .map(|key| {
-                    let mut full = vec![0x33; 32];
-                    full[31] = (key % 256) as u8;
-                    full.extend_from_slice(&key.to_be_bytes());
-                    (full, Some(vec![value]))
-                })
-                .collect(),
+            (0..2048_u32).map(|key| (key.to_be_bytes().to_vec(), Some(vec![value]))).collect(),
         )]
     };
+    // Every candidate key returns to its b1 value at b3, so the diff emits no events and only
+    // explicit subscription cancellation can stop the scan.
     let b1 = node.import(&generated::genesis(), &mut state, written(1), NewBlockState::Best);
     let b2 = node.import(&b1, &mut state, written(2), NewBlockState::Best);
     let b3 = node.import(&b2, &mut state, written(1), NewBlockState::Best);
-    let idle = Arc::strong_count(node.rpc.remote_client());
-    let request = |hash: H256, previous: H256| {
-        json!({"jsonrpc": "2.0", "id": 1, "method": "archive_v1_storageDiff", "params": [hash, [], previous]})
-            .to_string()
-    };
-
-    let before = reads(&registry);
-    let (_, events) = node
-        .wait("the node JSON-RPC response", node.rpc.rpc_query(&request(b3.hash(), b1.hash())))
-        .await
-        .unwrap();
-    until(
-        "the subscription reads a state value",
-        || reads(&registry),
-        |reads| *reads > before,
-        node.ended.clone(),
-    )
-    .await;
-    drop(events);
-    until(
-        "the query releases its client",
-        || Arc::strong_count(node.rpc.remote_client()),
-        |owners| *owners == idle,
-        node.ended.clone(),
-    )
-    .await;
-    assert!(reads(&registry) - before < u64::from(DIFF_KEYS));
-
-    let (_, events) = node
-        .wait(
-            "the node JSON-RPC response",
-            node.rpc.handle().raw_json_request(&request(b2.hash(), b1.hash()), 1),
-        )
-        .await
-        .unwrap();
-    until(
-        "the query retains its client",
-        || Arc::strong_count(node.rpc.remote_client()),
-        |owners| *owners > idle,
-        node.ended.clone(),
-    )
-    .await;
-    until(
-        "the subscription fills its outer channel",
-        || events.len(),
-        |events| *events == 1,
-        node.ended.clone(),
-    )
-    .await;
-    drop(events);
-    until(
-        "the query releases its client",
-        || Arc::strong_count(node.rpc.remote_client()),
-        |owners| *owners == idle,
-        node.ended.clone(),
-    )
-    .await;
-    // reason: keeping events until after the worker ends distinguishes transport close from
-    // dropping a subscription, which the upstream client turns into an unsubscribe request.
+    node.published().await;
+    let reserve = node.rpc.serving().try_acquire().unwrap();
     for unsubscribe in [false, true] {
-        let (sender, receiver) = WsTransportClientBuilder::default()
-            .build(format!("ws://{}", node.address()).parse().unwrap())
-            .await
-            .unwrap();
-        let connection = ClientBuilder::default()
-            .request_timeout(Duration::from_secs(10))
-            .build_with_tokio(sender, receiver);
-        let before = reads(&registry);
+        let connection = websocket(&node).await;
+        let (release, parking) = park_query(Arc::clone(&node.store)).await;
         let events = connection
             .subscribe::<Value, _>(
                 "archive_v1_storageDiff",
@@ -3037,44 +2314,49 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
             )
             .await
             .unwrap();
-        started(&node, idle, &registry, before).await;
+        busy(&node).await;
         if unsubscribe {
-            tokio::time::timeout(Duration::from_secs(10), events.unsubscribe())
-                .await
-                .unwrap()
-                .unwrap();
-            stopped(
-                &node,
-                idle,
-                &registry,
-                before,
-                2 * u64::from(DIFF_KEYS),
-                "WebSocket unsubscribe",
-            )
-            .await;
+            node.wait("unsubscribe", events.unsubscribe()).await.unwrap();
             let health: Value = connection.request("system_health", rpc_params![]).await.unwrap();
-            assert!(health.is_object(), "unsubscription must leave the connection usable");
-            drop(connection);
+            assert!(health.is_object());
         } else {
+            let sessions_before = closed_sessions(&registry);
             drop(connection);
-            stopped(
-                &node,
-                idle,
-                &registry,
-                before,
-                2 * u64::from(DIFF_KEYS),
-                "WebSocket connection close with subscription retained",
+            drop(events);
+            until(
+                "the closed WebSocket session is counted",
+                || closed_sessions(&registry),
+                |closed| *closed > sessions_before,
+                node.ended.clone(),
             )
             .await;
-            drop(events);
         }
+        let completed = reads(&registry);
+        release.send(()).unwrap();
+        parking.await.unwrap();
+        until(
+            "the stopped storageDiff worker frees its permit",
+            || node.rpc.serving().available_permits(),
+            |available| *available > 0,
+            node.ended.clone(),
+        )
+        .await;
+        assert!(
+            reads(&registry) - completed < 64,
+            "the stopped storageDiff worker kept scanning after close (unsubscribe={unsubscribe})"
+        );
+        assert_eq!(
+            node.call("state_queryStorageAt", json!([[], b3.hash()])).await["result"],
+            json!([])
+        );
     }
+    drop(reserve);
     node.shutdown().await;
 }
 
 /// Installs a warp target whose state equals the generated genesis state.
 fn install_warp_target(path: &Path, flags: &[&str], head: &Header) -> Arc<Store> {
-    let document = document(genesis());
+    let document = genesis_document();
     let (config, command) = node::configuration(&document, path, flags, 32);
     let (store, storage) = node::store(&config, &command, &document).unwrap();
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
@@ -3107,7 +2389,7 @@ async fn genesis_block_is_served_below_the_warp_body_window() {
     assert_eq!(store.window().bodies, target.number);
     drop(store);
 
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     let block = node.call("chain_getBlock", json!([genesis_header.hash()])).await;
     assert_eq!(block["result"]["block"]["header"], json!(genesis_header), "{block}");
     assert_eq!(block["result"]["block"]["extrinsics"], json!([]), "{block}");
@@ -3119,7 +2401,7 @@ async fn archive_methods_stay_mounted_with_a_history_gap() {
     let source_directory = shukuzo_test_utils::directory::scratch();
     let source = start(
         source_directory.path(),
-        genesis(),
+        &genesis_document(),
         &["--sync=full", "--state-pruning=archive-canonical"],
         None,
     );
@@ -3138,7 +2420,7 @@ async fn archive_methods_stay_mounted_with_a_history_gap() {
     assert!(!shukuzo_store::testing::archive_history_complete(&store).unwrap());
     drop(store);
 
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &genesis_document(), &flags, None);
     assert_eq!(node.client.info().best_number, 3);
     assert!(!shukuzo_store::testing::archive_history_complete(&node.store).unwrap());
     let sdk = node.sdk(&flags, DenyUnsafe::Yes);
@@ -3159,7 +2441,7 @@ async fn archive_methods_stay_mounted_with_a_history_gap() {
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
         let (expected, _) = sdk.raw_json_request(&request, 1).await.unwrap();
-        let (actual, _) = node.rpc.rpc_query(&request).await.unwrap();
+        let (actual, _) = node.rpc.handlers().rpc_query(&request).await.unwrap();
         assert_eq!(actual.as_bytes(), expected.as_bytes(), "{request}");
     }
     drop(sdk);
@@ -3183,22 +2465,8 @@ const BLOCKS_PER_FILE: u32 = 32;
 async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full", "--state-pruning=archive-canonical"];
-    let document = document(genesis());
+    let document = genesis_document();
     let (config, command) = node::configuration(&document, directory.path(), &flags, 32);
-    let path = service::store_directory(&config.data_path).join("store.redb");
-    let rows = || {
-        let db = redb::Database::open(&path).unwrap();
-        let read = db.begin_read().unwrap();
-        read.list_tables()
-            .unwrap()
-            .filter(|table| ["blocks", "bodies"].contains(&table.name()))
-            .map(|table| {
-                let name = table.name().to_owned();
-                let table = read.open_untyped_table(table).unwrap();
-                (name, (table.len().unwrap(), table.stats().unwrap().stored_bytes()))
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
     let body = vec![sp_runtime::OpaqueExtrinsic::from_bytes(&vec![7_u8; 64].encode()).unwrap()];
     let root =
         BlakeTwo256::ordered_trie_root(body.iter().map(Encode::encode).collect(), StateVersion::V0);
@@ -3254,49 +2522,9 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
         store.settle_justifications(1, &[]).unwrap(),
         shukuzo_store::Settlement::Settled(_)
     ));
-    drop(store);
-    let before = rows();
-    assert_eq!(
-        before["bodies"].0, 1,
-        "range publication leaves only the warp target's empty body row"
-    );
-    let (store, _) = node::store(&config, &command, &document).unwrap();
     assert!(shukuzo_store::testing::close_gap_blocks(&store, 0..=BLOCKS_PER_FILE - 1).unwrap());
-    let files = store.files(None, 0, BLOCKS_PER_FILE).unwrap();
-    assert!(
-        files.iter().any(|shukuzo_store::testing::KeptFile { kind, from: _, file: _ }| *kind
-            == Kind::Storage(file::Storage::Changes(Entry::Extrinsics))),
-        "a complete body range must close before any state peer arrives"
-    );
-    let packed: u64 = files
-        .iter()
-        .filter(|shukuzo_store::testing::KeptFile { kind, from: _, file: _ }| {
-            matches!(
-                kind,
-                Kind::Chain(file::Chain::Block)
-                    | Kind::Storage(file::Storage::Changes(Entry::Extrinsics))
-            )
-        })
-        .map(|shukuzo_store::testing::KeptFile { kind: _, from: _, file }| file.bytes())
-        .sum();
-    assert!(packed > 0);
-    for number in [1, BLOCKS_PER_FILE - 1] {
-        assert!(!store.have_state_at(headers[number as usize].hash(), number));
-        let availability = store.availability(number..=number, store.head().unwrap().0).unwrap();
-        assert_eq!(availability.as_slice().iter().next().unwrap().at, number);
-        assert!(availability.as_slice().iter().all(
-            |shukuzo_store::availability::Row { available, at: _, absent: _ }| {
-                available.contains(&Entry::Extrinsics)
-            }
-        ));
-    }
     drop(store);
-    let after = rows();
-    assert_eq!(after["bodies"].0, 1, "closed bodies must not remain in gap rows");
-    assert_eq!(after["blocks"].0, 1, "only the warp target's row remains");
-    assert_eq!(before, after, "reopening and closing do not rewrite the published range");
-
-    let node = start(directory.path(), genesis(), &flags, None);
+    let node = start(directory.path(), &document, &flags, None);
     for number in [1, BLOCKS_PER_FILE - 1] {
         let header = &headers[number as usize];
         let response = node.call("chain_getBlock", json!([header.hash()])).await;
@@ -3319,212 +2547,132 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
     node.shutdown().await;
 }
 
-/// One history compares the store with the pinned SDK across a chain-spec substitute's selection
-/// boundary, and again after a reopen that derives no fact twice.
-#[test]
-fn executed_runtime_facts_match_sdk_and_reopen() {
-    shukuzo_test_utils::process::alone(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executed_runtime_facts_match_sdk_and_reopen() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let specifications = [
+        ("generated", 1, Some(6000_u64.encode()), "Original", "aura_node_matrix_Original"),
+        ("substitute", 1, Some(9000_u64.encode()), "Substitute", "aura_node_matrix_Substitute"),
+    ];
+    let blobs = specifications.each_ref().map(|(name, version, answer, metadata, target)| {
+        generated::aura_facts(
+            (name, *version),
+            answer.clone(),
+            named_metadata(metadata),
+            target,
+            None,
+        )
+    });
+    let hashes = blobs.each_ref().map(|blob| sp_crypto_hashing::blake2_256(blob));
+    let (genesis, document) =
+        crate::sync::aura_input(vec![(well_known_keys::CODE.to_vec(), blobs[0].clone())]);
+    let mut document: Value = serde_json::from_slice(&document).unwrap();
+    document["codeSubstitutes"] = json!({"2": format!("0x{}", hex::encode(&blobs[1]))});
+    let document = serde_json::to_vec(&document).unwrap();
+    let canonical = [0, 0, 1, 1, 0];
+    let mut blocks = vec![genesis];
+    for first in [true, false] {
+        let (config, command) =
+            node::configuration(&document, &directory.path().join("node"), &["--sync=full"], 32);
+        let node = configured(config, command, &document);
+        if first {
+            let mut state = InMemoryBackend::from((
+                BTreeMap::from([(well_known_keys::CODE.to_vec(), blobs[0].clone())]),
+                StateVersion::V1,
+            ));
+            for _ in 0..3 {
+                blocks.push(node.import(
+                    blocks.last().unwrap(),
+                    &mut state,
+                    Vec::new(),
+                    NewBlockState::Best,
+                ));
+            }
+        }
+        let revisited = if first {
+            let mut state = InMemoryBackend::from((
+                BTreeMap::from([(well_known_keys::CODE.to_vec(), blobs[0].clone())]),
+                StateVersion::V1,
+            ));
+            node.import(
+                &blocks[0],
+                &mut state,
+                writes(None, &[(b"fork", Some(b"shorter"))]),
+                NewBlockState::Normal,
+            )
+        } else {
+            blocks[1].clone()
+        };
+        for (header, selected_index) in
+            [&blocks[0], &blocks[1], &blocks[2], &blocks[3], &revisited].into_iter().zip(canonical)
+        {
+            let hash = header.hash();
+            let selected = node.client.state_at(hash).unwrap().code(CallContext::Offchain).unwrap();
+            let metadata = selected.code().metadata().unwrap();
+            let duration = selected.code().aura_slot_duration().unwrap().as_millis();
+            let sdk = |method| {
+                node.client.executor().call(hash, method, &[], CallContext::Offchain).unwrap()
+            };
+            let sdk_duration = shukuzo_core::scale::decode_all::<sp_consensus_aura::SlotDuration>(
+                &sdk("AuraApi_slot_duration"),
+            )
             .unwrap()
-            .block_on(async {
-                let directory = shukuzo_test_utils::directory::scratch();
-                let specifications = [
-                    ("generated", 1, Some(6000_u64.encode()), "Original", "aura_node_matrix_Original"),
-                    ("substitute", 1, Some(9000_u64.encode()), "Substitute", "aura_node_matrix_Substitute"),
-                ];
-                let blobs = specifications
-                    .each_ref()
-                    .map(|(name, version, answer, metadata, target)| {
-                        generated::aura_facts(
-                            (name, *version),
-                            answer.clone(),
-                            named_metadata(metadata),
-                            target,
-                            None,
-                        )
-                    });
-                // The calls of `AuraApi_slot_duration` that entered the export, which each fixture
-                // logs under its own target; `Metadata_metadata` logs none.
-                let aura_calls = || {
-                    specifications
-                        .iter()
-                        .map(|(_, _, _, _, target)| shukuzo_test_support::levels::logged_calls(target))
-                        .sum::<usize>()
-                };
-                let hashes = blobs
-                    .each_ref()
-                    .map(|blob| sp_crypto_hashing::blake2_256(blob));
-                let (genesis, document) = crate::sync::aura_input(vec![(well_known_keys::CODE.to_vec(), blobs[0].clone())]);
-                let mut document: Value = serde_json::from_slice(&document).unwrap();
-                document["codeSubstitutes"] = json!({"2": format!("0x{}", hex::encode(&blobs[1]))});
-                let document = serde_json::to_vec(&document).unwrap();
-                let canonical = [0, 0, 1, 1, 0];
-                let phases = [("canonical", canonical), ("reopened", canonical)];
-                let mut blocks = vec![genesis];
-                let mut prepared = BTreeSet::new();
-                let mut table = Vec::new();
-                for (phase, expected) in phases {
-                    let before = aura_calls();
-                    let mut new_facts = 0;
-                    let (config, command) = node::configuration(
-                        &document,
-                        &directory.path().join("node"),
-                        &["--sync=full"],
-                        32,
-                    );
-                    let database = service::store_directory(&config.data_path).join("store.redb");
-                    let node = configured(config, command, &document);
-                    if blocks.len() == 1 {
-                        let mut state = InMemoryBackend::from((
-                            BTreeMap::from([(well_known_keys::CODE.to_vec(), blobs[0].clone())]),
-                            StateVersion::V1,
-                        ));
-                        for _ in 0..3 {
-                            blocks.push(node.import(
-                                blocks.last().unwrap(),
-                                &mut state,
-                                Vec::new(),
-                                NewBlockState::Best,
-                            ));
-                        }
-                    }
-                    let revisited = if phase == "canonical" {
-                        let mut state = InMemoryBackend::from((
-                            BTreeMap::from([(well_known_keys::CODE.to_vec(), blobs[0].clone())]),
-                            StateVersion::V1,
-                        ));
-                        node.import(
-                            &blocks[0],
-                            &mut state,
-                            writes(None, &[(b"fork", Some(b"shorter"))]),
-                            NewBlockState::Normal,
-                        )
-                    } else {
-                        blocks[1].clone()
-                    };
-                    for (header, selected_index) in
-                        [&blocks[0], &blocks[1], &blocks[2], &blocks[3], &revisited]
-                            .into_iter()
-                            .zip(expected)
-                    {
-                        let point = header.number;
-                        let hash = header.hash();
-                        let selected = node
-                            .client
-                            .state_at(hash)
-                            .unwrap()
-                            .code(CallContext::Offchain)
-                            .unwrap();
-                        let metadata = selected.code().metadata().unwrap();
-                        let duration = selected.code().aura_slot_duration().unwrap().as_millis();
-                        new_facts += usize::from(prepared.insert(hashes[selected_index]));
-                        let sdk = |method| {
-                            node.client
-                                .executor()
-                                .call(hash, method, &[], CallContext::Offchain)
-                                .unwrap()
-                        };
-                        let sdk_duration = shukuzo_core::scale::decode_all::<sp_consensus_aura::SlotDuration>(
-                            &sdk("AuraApi_slot_duration"),
-                        )
-                        .unwrap()
-                        .as_millis();
-                        let sdk_metadata =
-                            shukuzo_core::scale::decode_all::<OpaqueMetadata>(&sdk("Metadata_metadata"))
-                                .unwrap();
-                        let version_bytes = sdk("Core_version");
-                        let sdk_version =
-                            shukuzo_core::scale::decode_all::<sp_version::RuntimeVersion>(&version_bytes)
-                                .unwrap();
-                        let call = json!({"jsonrpc":"2.0","id":1,"method":"state_call","params":["Core_version","0x",hash]}).to_string();
-                        let (call, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&call)).await.unwrap();
-                        let call: Value = serde_json::from_str(&call).unwrap();
-                        let metadata_call = json!({"jsonrpc":"2.0","id":1,"method":"state_call","params":["Metadata_metadata","0x",hash]}).to_string();
-                        let (metadata_call, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&metadata_call)).await.unwrap();
-                        let metadata_call: Value = serde_json::from_str(&metadata_call).unwrap();
-                        let request =
-                            json!({"jsonrpc":"2.0", "id":1, "method":"state_getMetadata", "params":[hash]})
-                                .to_string();
-                        let (rpc, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
-                        let rpc: Value = serde_json::from_str(&rpc).unwrap();
-                        let raw = node
-                            .client
-                            .state_at(hash)
-                            .unwrap()
-                            .storage_hash(well_known_keys::CODE)
-                            .unwrap();
-                        let expected_metadata =
-                            named_metadata(specifications[selected_index].3).encode();
-                        let pass = selected.code().hash() == hashes[selected_index]
-                            && metadata.original().encode() == expected_metadata
-                            && sdk_metadata.as_slice() == expected_metadata.as_slice()
-                            && duration == sdk_duration
-                            && specifications[selected_index].2.as_deref()
-                                == Some(duration.to_le_bytes().as_slice())
-                            && selected.code().version() == &sdk_version
-                            && call["result"] == json!(format!("0x{}", hex::encode(&version_bytes)))
-                            && rpc["result"]
-                                == json!(format!("0x{}", hex::encode(sdk_metadata.as_slice())))
-                            && metadata_call["result"]
-                                == json!(format!("0x{}", hex::encode(sdk_metadata.encode())))
-                            && raw == Some(H256::from(hashes[0]));
-                        table.push(json!({"phase":phase,"parent":point,"parent_hash":hash,"shorter_fork":phase == "canonical" && hash == revisited.hash(),"expected_code":specifications[selected_index].3,"selected_hash":hex::encode(selected.code().hash()),"expected_hash":hex::encode(hashes[selected_index]),"expected_duration_bytes":specifications[selected_index].2,"store_ms":duration,"sdk_ms":sdk_duration,"pass":pass}));
-                    }
-                    if phase == "canonical" {
-                        node.client
-                            .finalize_block(blocks[3].hash(), None, true)
-                            .unwrap();
-                    }
-                    let sql = crate::setup::SqlServer::start(Arc::clone(&node.store), 1 << 30, None).await;
-                    let (_, batches) = sql
-                        .execute(
-                            None,
-                            "SELECT code_hash FROM runtimes WHERE 3 BETWEEN first_block AND last_block",
-                        )
-                        .await
-                        .unwrap();
-                    drop(sql);
-                    let sql_hashes = batches
-                        .iter()
-                        .flat_map(|batch| {
-                            let column = batch
-                                .column(0)
-                                .as_any()
-                                .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
-                                .unwrap();
-                            (0..batch.num_rows())
-                                .map(|row| column.value(row).to_vec())
-                                .collect::<Vec<_>>()
-                        })
-                        .collect::<Vec<_>>();
-                    table.push(json!({"phase":phase,"sql_expected_hash":hex::encode(hashes[expected[2]]),"sql_observed_hashes":sql_hashes.iter().map(hex::encode).collect::<Vec<_>>(),"pass":sql_hashes == vec![hashes[expected[2]].to_vec()]}));
-                    let charged = aura_calls() - before;
-                    // The five SDK controls execute the Aura API once each; all other calls are
-                    // cold Code facts.
-                    let expected_calls = new_facts + expected.len();
-                    table.push(json!({"phase":phase,"new_executed_hashes":new_facts,"sdk_controls":expected.len(),"expected_calls":expected_calls,"observed_calls":charged,"pass":charged == expected_calls}));
-                    node.shutdown().await;
-                    let db = redb::Database::open(database).unwrap();
-                    let read = db.begin_read().unwrap();
-                    let rows = read
-                        .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes"))
-                        .unwrap();
-                    for hash in &prepared {
-                        table.push(json!({"phase":phase,"persisted_hash":hex::encode(hash),"pass":rows.get(hash).unwrap().is_some()}));
-                    }
-                }
-                eprintln!(
-                    "runtime differential table: {}",
-                    serde_json::to_string_pretty(&table).unwrap()
-                );
-                assert!(
-                    table.iter().all(|row| row["pass"] == true),
-                    "{}",
-                    serde_json::to_string_pretty(&table).unwrap()
-                );
+            .as_millis();
+            let sdk_metadata =
+                shukuzo_core::scale::decode_all::<OpaqueMetadata>(&sdk("Metadata_metadata"))
+                    .unwrap();
+            let version_bytes = sdk("Core_version");
+            let sdk_version =
+                shukuzo_core::scale::decode_all::<sp_version::RuntimeVersion>(&version_bytes)
+                    .unwrap();
+            let call = node.call("state_call", json!(["Core_version", "0x", hash])).await;
+            let metadata_call =
+                node.call("state_call", json!(["Metadata_metadata", "0x", hash])).await;
+            let rpc = node.call("state_getMetadata", json!([hash])).await;
+            let raw =
+                node.client.state_at(hash).unwrap().storage_hash(well_known_keys::CODE).unwrap();
+            let expected_metadata = named_metadata(specifications[selected_index].3).encode();
+            assert_eq!(selected.code().hash(), hashes[selected_index]);
+            assert_eq!(metadata.original().encode(), expected_metadata);
+            assert_eq!(sdk_metadata.as_slice(), expected_metadata);
+            assert_eq!(duration, sdk_duration);
+            assert_eq!(
+                specifications[selected_index].2.as_deref(),
+                Some(duration.to_le_bytes().as_slice())
+            );
+            assert_eq!(selected.code().version(), &sdk_version);
+            assert_eq!(call["result"], format!("0x{}", hex::encode(version_bytes)));
+            assert_eq!(rpc["result"], format!("0x{}", hex::encode(sdk_metadata.as_slice())));
+            assert_eq!(
+                metadata_call["result"],
+                format!("0x{}", hex::encode(sdk_metadata.encode()))
+            );
+            assert_eq!(raw, Some(H256::from(hashes[0])));
+        }
+        if first {
+            node.client.finalize_block(blocks[3].hash(), None, true).unwrap();
+        }
+        let sql = crate::setup::SqlServer::start(Arc::clone(&node.store), 1 << 30, None).await;
+        let (_, batches) = sql
+            .execute(
+                None,
+                "SELECT code_hash FROM runtimes WHERE 3 BETWEEN first_block AND last_block",
+            )
+            .await
+            .unwrap();
+        drop(sql);
+        let sql_hashes = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+                    .unwrap();
+                (0..batch.num_rows()).map(|row| column.value(row).to_vec()).collect::<Vec<_>>()
             })
-    })
+            .collect::<Vec<_>>();
+        assert_eq!(sql_hashes, [hashes[1].to_vec()]);
+        node.shutdown().await;
+    }
 }

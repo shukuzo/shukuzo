@@ -12,6 +12,7 @@ use sc_client_api::backend::{
 };
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
+use shukuzo_test_utils::random::SplitMix64;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
@@ -19,7 +20,6 @@ use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs, StorageIterator 
 use sp_storage::{ChildInfo, StateVersion};
 
 use crate::store::backend::tests::Signed;
-use crate::tests::held_oracle::generator::SplitMix64;
 use crate::tests::held_oracle::model::{BlockEntries, BlockOp};
 use crate::{BlockTrie, Store};
 
@@ -389,7 +389,7 @@ fn assert_state_matches_model_full(
 /// over 64 distinct held child keys (2-level child B-tree) across forks, overwrites,
 /// deletions, prefix removals, partial subtree sweeps at drain, and reopen.
 pub(crate) fn deep_btree_levels_and_subtree_sweeps_match_model() {
-    let mut rng = SplitMix64::new(0xB7EE_0003);
+    let mut rng = SplitMix64(0xB7EE_0003);
     let mut initial_main = Vec::new();
     for prefix_id in 0_u8..4 {
         for slot in 0_u8..8 {
@@ -686,7 +686,7 @@ fn assert_transition_keys_match(
 /// and verifies `storage_changes` and `transition_keys` across all layers
 /// and forks.
 pub(crate) fn closed_files_storage_changes_and_transition_keys_match_model() {
-    let mut rng = SplitMix64::new(0xC105_ED16);
+    let mut rng = SplitMix64(0xC105_ED16);
     let tracked_main: Vec<Vec<u8>> = vec![
         vec![0x05, 0x01],
         vec![0x05, 0x02],
@@ -889,7 +889,7 @@ pub(crate) fn closed_files_storage_changes_and_transition_keys_match_model() {
 /// across finality, conflicting writes, drain, file close, and unpin, then
 /// resumes them to completion and checks exact equality with the captured model.
 pub(crate) fn paused_iterators_and_row_sources_survive_finality_drain_close_and_unpin() {
-    let mut rng = SplitMix64::new(0x9A05_ED01);
+    let mut rng = SplitMix64(0x9A05_ED01);
     let mut initial_main = Vec::new();
     for slot in 0_u8..12 {
         initial_main.push((main_key(0, slot), make_sized_value(&mut rng, 1, usize::from(slot))));
@@ -1154,7 +1154,7 @@ fn assert_cursor_merkle_and_roots(
 /// `child_storage_root` / `full_storage_root`, and concurrent readers sharing
 /// one `BlockTrie`.
 pub(crate) fn cursor_reads_merkle_roots_and_concurrent_readers_match_model_and_sdk() {
-    let mut rng = SplitMix64::new(0xC0C0_0001);
+    let mut rng = SplitMix64(0xC0C0_0001);
     let mut initial_main = Vec::new();
     for prefix_id in 0_u8..4 {
         for slot in 0_u8..6 {

@@ -82,8 +82,8 @@ pub(crate) fn run(fixture: network::Fixture<'_>, operation: impl FnOnce(Calls<'_
     let config = network::configuration(&document, directory.path(), &runtime);
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let (service::Started { task_manager: tasks, network, shutdown }, rpc) =
-        crate::start_rpc(crate::rpc_listeners(&config), config, partial, &store);
-    let authority = rpc.authority();
+        crate::start_rpc(crate::rpc_listeners(&config), config, partial);
+    let authority = rpc.address().to_string();
     let websocket = runtime.block_on(async {
         let (sender, receiver) =
             jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()

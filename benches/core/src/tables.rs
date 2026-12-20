@@ -1,7 +1,6 @@
 //! Extrinsic tables from cold metadata and shared mappings beside their library components.
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::sync::Arc;
 
 use frame_decode::extrinsics::{ExtrinsicExtensionInfo, ExtrinsicSignatureInfo, ExtrinsicTypeInfo};
@@ -17,14 +16,10 @@ const CALLS: u32 = 16;
 type Declarations<'a> = (ExtrinsicSignatureInfo<u32>, Vec<(u8, ExtrinsicExtensionInfo<'a, u32>)>);
 
 pub(crate) fn run() {
+    let runtimes = shukuzo_test_utils::vectors::v14_bodies();
     for spec in [102, 137, 147] {
-        let mut bytes = Vec::new();
-        let _ = flate2::read::GzDecoder::new(
-            shukuzo_test_utils::vectors::protected(format!("v14-bodies/metadata/{spec}.scale.gz"))
-                .as_slice(),
-        )
-        .read_to_end(&mut bytes)
-        .unwrap();
+        let bytes =
+            runtimes.iter().find(|runtime| runtime.spec_version == spec).unwrap().metadata();
         measure(
             Arc::new(RuntimeMetadataPrefixed::decode_all(&mut bytes.as_slice()).unwrap()),
             sp_crypto_hashing::blake2_256(&bytes),

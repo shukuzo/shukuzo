@@ -12,6 +12,7 @@ use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
+use shukuzo_node::service;
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_test_support::{history, runtime, spec};
@@ -214,10 +215,8 @@ pub(crate) fn native<F: Fn(&Path, &[u8]) -> Arc<Store>>(
 
 /// A real Flight SQL server backed by a forked `shukuzo` worker pool for node integration tests.
 pub(crate) struct SqlServer {
-    server: Option<shukuzo_sql::flight::Server>,
-    pool: Option<shukuzo_workers::pool::Pool<shukuzo_sql::flight::DeclarationKey>>,
-    supervisor: Option<tokio::task::JoinHandle<()>>,
-    loopback: Option<shukuzo_flight::flight::LocalFlight>,
+    serving: (shukuzo_sql::flight::Server, shukuzo_flight::flight::LocalFlight),
+    supervisor: tokio::task::JoinHandle<()>,
 }
 
 impl SqlServer {
@@ -250,31 +249,19 @@ impl SqlServer {
             let mut stderr = std::io::stderr();
             let _ = running.run(|key| loader.load(key), |_| {}, &mut stderr).await;
         });
-        let (server, loopback) = shukuzo_flight::flight::loopback_server(
+        let serving = shukuzo_flight::flight::loopback_server(
             store,
-            pool.clone(),
+            pool,
             gate,
             handle,
             limits.max_workers().unwrap_or(4),
             metrics,
         );
-        Self {
-            server: Some(server),
-            pool: Some(pool),
-            supervisor: Some(supervisor),
-            loopback: Some(loopback),
-        }
+        Self { serving, supervisor }
     }
 
     pub(crate) fn server(&self) -> shukuzo_sql::flight::Server {
-        self.server.as_ref().expect("SqlServer is running").clone()
-    }
-
-    pub(crate) fn finalized(&self, store: &Arc<Store>) {
-        self.pool
-            .as_ref()
-            .expect("SqlServer is running")
-            .finalized(shukuzo_sql::flight::declaration_key(store).unwrap());
+        self.serving.0.clone()
     }
 
     pub(crate) async fn open_stream(
@@ -335,24 +322,34 @@ impl SqlServer {
         }
         Ok((schema.expect("Flight stream yields a schema"), batches))
     }
-
-    pub(crate) async fn shutdown(mut self) {
-        drop(self.server.take());
-        drop(self.loopback.take());
-        drop(self.pool.take());
-        if let Some(supervisor) = self.supervisor.take() {
-            let _ = supervisor.await;
-        }
-    }
 }
 
 impl Drop for SqlServer {
     fn drop(&mut self) {
-        drop(self.server.take());
-        drop(self.loopback.take());
-        drop(self.pool.take());
-        if let Some(supervisor) = self.supervisor.take() {
-            supervisor.abort();
-        }
+        self.supervisor.abort();
     }
+}
+
+/// An empty store at `path` over the chain `document` declares and the node's service over it,
+/// opened as the binary opens them under its configuration from `args`.
+pub(crate) fn service(
+    path: &Path,
+    document: &[u8],
+    args: &[&str],
+) -> (sc_service::Configuration, service::Service) {
+    let (config, command) = crate::node::configuration(document, path, args, 32);
+    let (store, genesis) = crate::node::store(&config, &command, document).unwrap();
+    let service = service::new_partial(&config, store, genesis).unwrap();
+    (config, service)
+}
+
+pub(crate) async fn close(partial: service::Service) {
+    let service::Service { task_manager, parts } = partial;
+    drop(parts);
+    shukuzo_test_support::service::shutdown(task_manager).await;
+}
+
+pub(crate) fn full(path: &Path, document: &[u8]) -> (Arc<Store>, service::Service) {
+    let (_, partial) = service(path, document, &["--sync=full"]);
+    (Arc::clone(&partial.parts.backend), partial)
 }

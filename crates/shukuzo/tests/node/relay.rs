@@ -10,9 +10,8 @@ use sc_network::config::{
     FullNetworkConfiguration, MultiaddrWithPeerId, NetworkConfiguration, NodeKeyConfig,
     NotificationHandshake, Params, PeerStore as _, ProtocolId, Role, SetConfig, TransportConfig,
 };
-use sc_network::multiaddr::Protocol;
 use sc_network::service::traits::{NetworkService, NotificationEvent, ValidationResult};
-use sc_network::{Litep2pNetworkBackend, NetworkBackend, NetworkStateInfo as _, PeerId};
+use sc_network::{Litep2pNetworkBackend, NetworkBackend, PeerId};
 use sc_network_common::role::Roles;
 use sc_network_common::sync::message::BlockAnnouncesHandshake;
 use sc_network_sync::block_request_handler::BlockRequestHandler;
@@ -22,9 +21,8 @@ use sp_blockchain::HeaderBackend;
 use sp_core::H256;
 use tokio::task::JoinSet;
 
-/// A serving peer's dial address and tasks, which dropping the peer cancels.
+/// Dropping a peer cancels its tasks.
 pub(crate) struct Peer {
-    pub address: MultiaddrWithPeerId,
     pub network: Arc<dyn NetworkService>,
     pub connected: tokio::sync::watch::Receiver<Option<PeerId>>,
     tasks: JoinSet<&'static str>,
@@ -40,22 +38,17 @@ impl Peer {
         shukuzo_test_utils::wait::completed("the relay peer tasks stop", self.tasks.shutdown())
             .await;
     }
-}
-
-impl crate::node::Mortal for Peer {
-    fn died(&mut self) -> core::pin::Pin<Box<dyn Future<Output = String> + Send + '_>> {
+    pub(crate) fn watch(&mut self) -> crate::node::Watch<'_> {
+        let standing = crate::node::standing(&self.chain);
         // reason: each of the peer's tasks runs for as long as the peer does, so the first to end
         // ends the peer.
-        Box::pin(async move {
+        let died = Box::pin(async move {
             match self.tasks.join_next().await {
                 Some(ended) => format!("its task ended ({ended:?})"),
                 None => "the relay has no running tasks".to_owned(),
             }
-        })
-    }
-
-    fn standing(&self) -> crate::node::Standing {
-        crate::node::standing(&self.chain)
+        });
+        crate::node::Watch { standing, died }
     }
 }
 
@@ -73,8 +66,6 @@ pub(crate) fn peer<C: HeaderBackend<Block> + BlockBackend<Block> + Send + Sync +
     let chain: crate::node::Chain = client.clone();
     let mut network =
         NetworkConfiguration::new("relay", "shukuzo-test", NodeKeyConfig::default(), None);
-    // reason: the transport binds the port it is given, so the bound address is read back from
-    // the network instead of reserving a port that another process could take in between.
     network.listen_addresses = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
     network.transport = TransportConfig::Normal { enable_mdns: false, allow_private_ip: true };
     network.allow_non_globals_in_dht = true;
@@ -177,17 +168,5 @@ pub(crate) fn peer<C: HeaderBackend<Block> + BlockBackend<Block> + Send + Sync +
         }
         "block announces"
     });
-    let peer_id = network.local_peer_id();
-    // reason: the network binds only the one listen address above, and litep2p names each bound
-    // address with the local peer id appended.
-    let mut multiaddr = network.listen_addresses().remove(0);
-    assert!(matches!(multiaddr.pop(), Some(Protocol::P2p(_))), "{multiaddr}");
-    Peer {
-        address: MultiaddrWithPeerId { multiaddr, peer_id },
-        network,
-        connected: opened,
-        tasks,
-        chain,
-        executor,
-    }
+    Peer { network, connected: opened, tasks, chain, executor }
 }

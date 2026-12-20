@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, ArrayRef, AsArray as _};
@@ -22,41 +21,16 @@ use crate::support::extrinsic::Body;
 pub(crate) type Runtime = (u64, Arc<RuntimeMetadataPrefixed>, [u8; 32], Vec<(u64, Vec<Vec<u8>>)>);
 
 pub(crate) fn runtimes() -> Vec<Runtime> {
-    let vector: serde_json::Value =
-        serde_json::from_slice(&shukuzo_test_utils::vectors::protected("v14-bodies/bodies.json"))
-            .unwrap();
-    let runtimes = vector["runtimes"].as_array().unwrap();
-    assert_eq!(runtimes.len(), 43);
-    runtimes
-        .iter()
+    shukuzo_test_utils::vectors::v14_bodies()
+        .into_iter()
         .map(|runtime| {
-            let spec = runtime["spec_version"].as_u64().unwrap();
-            let mut bytes = Vec::new();
-            let _ = flate2::read::GzDecoder::new(
-                &shukuzo_test_utils::vectors::protected(format!(
-                    "v14-bodies/metadata/{spec}.scale.gz"
-                ))[..],
-            )
-            .read_to_end(&mut bytes)
-            .unwrap();
-            assert_eq!(
-                hex::encode(sp_crypto_hashing::sha2_256(&bytes)),
-                runtime["metadata_sha256"].as_str().unwrap()
-            );
+            let spec = runtime.spec_version;
+            let bytes = runtime.metadata();
             let metadata = RuntimeMetadataPrefixed::decode_all(&mut &bytes[..]).unwrap();
-            let blocks = runtime["blocks"]
-                .as_array()
-                .unwrap()
+            let blocks = runtime
+                .blocks
                 .iter()
-                .map(|block| {
-                    let extrinsics = block["extrinsics"].as_array().unwrap().iter();
-                    (
-                        block["number"].as_u64().unwrap(),
-                        extrinsics
-                            .map(|item| hex::decode(&item.as_str().unwrap()[2..]).unwrap())
-                            .collect(),
-                    )
-                })
+                .map(|block| (u64::from(block.number), block.extrinsics()))
                 .collect();
             (spec, Arc::new(metadata), sp_crypto_hashing::blake2_256(&bytes), blocks)
         })

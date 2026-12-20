@@ -96,7 +96,7 @@ impl Pair {
         pinned: &[u32],
     ) -> Self {
         let flags = ["--sync=full"].iter().chain(extra).copied().collect::<Vec<_>>();
-        let document = rpc::document(rpc::genesis());
+        let document = rpc::genesis_document();
         let (mut config, command) =
             crate::node::configuration(&document, path, &flags, BLOCKS_PER_FILE);
         limited(&mut config.rpc, batches);
@@ -184,7 +184,7 @@ fn endpoint(rpc: &sc_service::config::RpcConfiguration) -> RpcEndpoint {
 
 /// The SDK's own server on `endpoint` with its own chainHead subscriptions.
 async fn sdk(node: &Node, endpoint: RpcEndpoint) -> sc_rpc_server::Server {
-    let mut rpc_api = (*node.rpc.handle()).clone();
+    let mut rpc_api = (*node.rpc.handlers().handle()).clone();
     // Cloned handlers share a follow map keyed only by id, and both servers issue the same ids.
     let chain_head = ChainHead::new(
         Arc::clone(&node.client),
@@ -1020,7 +1020,7 @@ impl Pair {
     /// and the SDK's server over its store: the blocks that exist below the warp target before
     /// execution reaches them.
     async fn warped(path: &std::path::Path) -> Self {
-        let document = rpc::document(rpc::genesis());
+        let document = rpc::genesis_document();
         let (mut config, command) =
             crate::node::configuration(&document, path, &["--sync=full"], BLOCKS_PER_FILE);
         limited(&mut config.rpc, BATCHES);

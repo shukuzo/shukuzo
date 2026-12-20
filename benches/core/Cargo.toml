@@ -13,7 +13,6 @@ bench = false
 
 [dependencies]
 arrow.workspace = true
-flate2 = { workspace = true, features = ["rust_backend"] }
 frame-decode.workspace = true
 frame-metadata = { workspace = true, features = ["current", "legacy", "std"] }
 hash-db.workspace = true

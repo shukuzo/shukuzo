@@ -640,6 +640,7 @@ mod tests {
     use jsonrpsee::types::{InvalidRequest, Notification, TwoPointZero};
     use serde::Deserialize;
     use serde_json::value::RawValue;
+    use shukuzo_test_utils::random::SplitMix64;
 
     use super::*;
 
@@ -746,7 +747,7 @@ mod tests {
         ] {
             compare(body);
         }
-        let mut generator = Generator(Random(0x734E_82AD_9001_2FF1));
+        let mut generator = Generator(SplitMix64(0x734E_82AD_9001_2FF1));
         for _ in 0..20_000 {
             compare(&generator.body());
         }
@@ -754,7 +755,7 @@ mod tests {
 
     #[test]
     fn batch_entries_match_the_sdks_borrowed_raw_values() {
-        let mut generator = Generator(Random(0x7CAB_D773_3E20_814F));
+        let mut generator = Generator(SplitMix64(0x7CAB_D773_3E20_814F));
         for _ in 0..20_000 {
             let mut bytes = vec![b'['];
             bytes.extend_from_slice(&generator.body());
@@ -782,32 +783,6 @@ mod tests {
         assert_eq!(batch(&body).unwrap().count(), 100_000);
         let used = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         assert_eq!(used.bytes, 0);
-    }
-
-    /// `SplitMix64`: the generator's deterministic randomness.
-    struct Random(u64);
-
-    impl Random {
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut mixed = self.0;
-            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            mixed ^ (mixed >> 31)
-        }
-
-        fn below(&mut self, bound: usize) -> usize {
-            usize::try_from(self.next() % u64::try_from(bound).unwrap()).unwrap()
-        }
-
-        /// True `percent` times in a hundred.
-        fn chance(&mut self, percent: usize) -> bool {
-            self.below(100) < percent
-        }
-
-        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-            &items[self.below(items.len())]
-        }
     }
 
     const NAMES: [&str; 4] = ["jsonrpc", "id", "method", "params"];
@@ -885,7 +860,7 @@ mod tests {
 
     /// The generator of one body: values, fields, separators and whitespace drawn at random,
     /// valid most of the time and broken in every way the reader has to refuse.
-    struct Generator(Random);
+    struct Generator(SplitMix64);
 
     impl Generator {
         fn space(&mut self, buffer: &mut Vec<u8>) {
@@ -931,7 +906,7 @@ mod tests {
             if self.0.chance(70) {
                 buffer.extend_from_slice(self.0.pick(&NUMBERS).as_bytes());
             } else {
-                buffer.extend_from_slice(self.0.next().to_string().as_bytes());
+                buffer.extend_from_slice(self.0.draw().to_string().as_bytes());
             }
         }
 
@@ -1164,7 +1139,7 @@ mod tests {
             b" \n{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"m\"}\r\n\t",
             b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\"}\x0b",
         ];
-        let mut generator = Generator(Random(0x5EED));
+        let mut generator = Generator(SplitMix64(0x5EED));
         let generated: Vec<_> = (0..64).map(|_| generator.body()).collect();
         assert!(generated.iter().any(|body| reference(body).is_some()));
         for body in bodies.into_iter().chain(generated.iter().map(Vec::as_slice)) {

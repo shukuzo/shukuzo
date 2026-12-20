@@ -14,5 +14,6 @@ pub mod allocations;
 pub mod bench;
 pub mod directory;
 pub mod process;
+pub mod random;
 pub mod vectors;
 pub mod wait;

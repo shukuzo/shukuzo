@@ -41,7 +41,6 @@ shukuzo-test-utils.workspace = true
 shukuzo-core = { path = ".", features = ["testing"] }
 scale-info = { workspace = true, features = ["derive"] }
 zstd.workspace = true
-flate2 = { workspace = true, features = ["rust_backend"] }
 serde_json = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["std"] }
 # The tests build trie databases with the standard hasher, as the node does.

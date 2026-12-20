@@ -25,7 +25,7 @@ async fn block_setting_code_this_binary_cannot_prepare_is_refused_without_a_peer
     let (genesis, document) =
         sync::aura_input(vec![(well_known_keys::CODE.to_vec(), generated::before_babe(&missing))]);
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, mut partial) = sync::open(directory.path(), &document, &["--sync=full"]);
+    let (_, mut partial) = crate::setup::service(directory.path(), &document, &["--sync=full"]);
     let peer = sc_network::PeerId::random();
     let upgrade = sync::child(
         &genesis,
@@ -61,7 +61,7 @@ async fn block_setting_code_this_binary_cannot_prepare_is_refused_without_a_peer
     let proof = sync::justify(&upgrade, &generated::SEED, 0);
     assert!(!sync::authorities::justification(&mut partial, &upgrade, proof).await);
     assert_eq!(partial.parts.client.info().finalized_hash, genesis.hash());
-    sync::close(partial).await;
+    crate::setup::close(partial).await;
 }
 
 /// The same sealed BABE proposal is refused with zero durations and no authorities,
@@ -86,7 +86,7 @@ async fn babe_header_under_a_runtime_without_babe_is_refused() {
     )];
     let forged = sync::babe(&genesis, 2, logs.clone());
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, mut partial) = sync::open(directory.path(), &document, &["--sync=full"]);
+    let (_, mut partial) = crate::setup::service(directory.path(), &document, &["--sync=full"]);
     let result = queue::import(
         &mut partial.task_manager,
         &mut partial.parts.import_queue,
@@ -123,7 +123,7 @@ async fn babe_header_under_a_runtime_without_babe_is_refused() {
         );
     }
     assert_eq!(partial.parts.client.info().best_hash, first_babe.hash());
-    sync::close(partial).await;
+    crate::setup::close(partial).await;
 }
 
 const INPUT: &[u8] = b"input";
@@ -152,9 +152,10 @@ async fn altered_head_state_is_refused_at_open() {
     );
     let directory = shukuzo_test_utils::directory::scratch();
     let database = {
-        let (config, partial) = sync::open(directory.path(), &document, &["--sync=full"]);
+        let (config, partial) =
+            crate::setup::service(directory.path(), &document, &["--sync=full"]);
         let path = service::store_directory(&config.data_path).join("state.redb");
-        sync::close(partial).await;
+        crate::setup::close(partial).await;
         path
     };
     let replace = |value: &[u8]| {
@@ -195,7 +196,7 @@ async fn altered_head_state_is_refused_at_open() {
         );
     }
     replace(b"good");
-    let (_, mut partial) = sync::open(directory.path(), &document, &["--sync=full"]);
+    let (_, mut partial) = crate::setup::service(directory.path(), &document, &["--sync=full"]);
     assert_eq!(
         sp_state_machine::Backend::storage(&partial.parts.backend.state().unwrap(), INPUT).unwrap(),
         Some(b"good".to_vec())
@@ -209,7 +210,7 @@ async fn altered_head_state_is_refused_at_open() {
     .await;
     assert!(matches!(result.as_slice(), [(Ok(_), hash)] if *hash == target.hash()), "{result:?}");
     assert_eq!(partial.parts.client.info().best_hash, target.hash());
-    sync::close(partial).await;
+    crate::setup::close(partial).await;
 }
 
 /// A Shukuzo that cannot prepare the code its store's head runs, as an older one opening a newer
@@ -226,7 +227,8 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
         let (genesis, document) =
             sync::aura_input(vec![(well_known_keys::CODE.to_vec(), generated::code())]);
         let directory = shukuzo_test_utils::directory::scratch();
-        let (config, partial) = sync::open(directory.path(), &document, &["--sync=full"]);
+        let (config, partial) =
+            crate::setup::service(directory.path(), &document, &["--sync=full"]);
         if babe_head {
             let header = sync::child(
                 &genesis,
@@ -252,7 +254,7 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
         }
         assert_eq!(partial.parts.client.info().finalized_hash, genesis.hash());
         let path = service::store_directory(&config.data_path);
-        sync::close(partial).await;
+        crate::setup::close(partial).await;
         // reason: the store a newer Shukuzo leaves when the chain's code needs a host function
         // this one lacks: its code value and code identity name that code. The `:code` head row
         // keeps the hash its header's root commits to, so the tries the open rebuilds match.

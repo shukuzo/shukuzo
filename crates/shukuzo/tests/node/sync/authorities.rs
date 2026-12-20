@@ -75,7 +75,7 @@ pub(crate) async fn justification(
     let queue = &mut service.parts.import_queue;
     node::alive(
         "the queue has imported the justification",
-        &mut [("importing", &mut service.task_manager)],
+        &mut [("importing", node::importing(&mut service.task_manager))],
         futures::future::poll_fn(|context| {
             queue.poll_actions(context, &link);
             match *link.0.lock() {
@@ -117,13 +117,13 @@ fn ordinary_hard_fork_verifies_live_finality_under_its_declared_set() {
             declared.authorities = grandpa(&NEXT);
             let input = forked(declared);
             let (_, mut service) = if held {
-                sync::open(
+                crate::setup::service(
                     directory.path(),
                     &generated::document(&[(generated::genesis().hash(), 0)]),
                     &["--sync=full"],
                 )
             } else {
-                sync::open(directory.path(), &input, &["--sync=full"])
+                crate::setup::service(directory.path(), &input, &["--sync=full"])
             };
             if queued {
                 let third = sync::aura(&second, 3, vec![handoff()]);
@@ -162,8 +162,9 @@ fn ordinary_hard_fork_verifies_live_finality_under_its_declared_set() {
                 }
             }
             assert_eq!(service.parts.client.info().finalized_number, 0);
-            sync::close(service).await;
-            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
+            crate::setup::close(service).await;
+            let (_, mut service) =
+                crate::setup::service(directory.path(), &input, &["--sync=full"]);
             assert!(service.parts.backend.ended().is_none());
             assert_eq!(service.parts.client.info().finalized_hash, second.hash());
             let bytes =
@@ -185,7 +186,7 @@ fn ordinary_hard_fork_verifies_live_finality_under_its_declared_set() {
                 assert!(justification(&mut service, &third, sync::justify(&third, &NEXT, 7)).await);
                 assert_eq!(service.parts.client.info().finalized_hash, third.hash());
             }
-            sync::close(service).await;
+            crate::setup::close(service).await;
         });
     }
 }
@@ -207,9 +208,9 @@ fn held_hard_fork_resumes_after_an_agreeing_enactment() {
             declared.authorities = grandpa(seed);
             let input = forked(declared);
             let (_, mut service) = if set == 0 {
-                sync::open(directory.path(), &input, &["--sync=full"])
+                crate::setup::service(directory.path(), &input, &["--sync=full"])
             } else {
-                sync::open(
+                crate::setup::service(
                     directory.path(),
                     &generated::document(&[(generated::genesis().hash(), 0)]),
                     &["--sync=full"],
@@ -219,8 +220,8 @@ fn held_hard_fork_resumes_after_an_agreeing_enactment() {
             imports(&mut service, &second).await;
             if set != 0 {
                 assert_eq!(service.parts.client.info().finalized_number, 0);
-                sync::close(service).await;
-                (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
+                crate::setup::close(service).await;
+                (_, service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
                 assert_eq!(service.parts.client.info().finalized_number, 0);
                 assert_eq!(service.parts.link.shared_authority_set().set_id(), 0);
                 assert!(service.parts.backend.ended().is_none());
@@ -257,15 +258,16 @@ fn held_hard_fork_resumes_after_an_agreeing_enactment() {
                 assert_eq!(service.parts.backend.authority_set().set_id(), set);
                 assert!(service.parts.backend.ended().is_none());
             }
-            sync::close(service).await;
+            crate::setup::close(service).await;
             if set != 0 {
-                let (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
+                let (_, service) =
+                    crate::setup::service(directory.path(), &input, &["--sync=full"]);
                 assert_eq!(service.parts.link.shared_authority_set().set_id(), set);
                 assert_eq!(
                     service.parts.client.info().finalized_hash,
                     if set == 7 { second.hash() } else { third.hash() }
                 );
-                sync::close(service).await;
+                crate::setup::close(service).await;
             }
         });
     }
@@ -294,7 +296,8 @@ fn agreeing_hard_fork_enacts_the_change_due_at_its_height() {
             let mut declared = spec::fork(0, (second.hash(), 2));
             declared.authorities = grandpa(&generated::SEED);
             let input = forked(declared);
-            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
+            let (_, mut service) =
+                crate::setup::service(directory.path(), &input, &["--sync=full"]);
             imports(&mut service, &first).await;
             if finalized_signal {
                 assert!(
@@ -326,16 +329,17 @@ fn agreeing_hard_fork_enacts_the_change_due_at_its_height() {
             assert!(justification(&mut service, &third, sync::justify(&third, &NEXT, 1)).await);
             assert_eq!(service.parts.backend.authority_set().set_id(), 1);
             assert!(service.parts.backend.ended().is_none());
-            sync::close(service).await;
+            crate::setup::close(service).await;
 
-            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
+            let (_, mut service) =
+                crate::setup::service(directory.path(), &input, &["--sync=full"]);
             assert_eq!(service.parts.client.info().finalized_hash, third.hash());
             assert_eq!(service.parts.link.shared_authority_set().set_id(), 1);
             assert_eq!(service.parts.backend.authority_set().set_id(), 1);
             let fourth = sync::aura(&third, 4, Vec::new());
             imports(&mut service, &fourth).await;
             assert!(justification(&mut service, &fourth, sync::justify(&fourth, &NEXT, 1)).await);
-            sync::close(service).await;
+            crate::setup::close(service).await;
         });
     }
 }
@@ -350,7 +354,8 @@ fn published_consensus_follows_queued_finality() {
             let a2 = sync::aura(&a1, 2, Vec::new());
             let (first, second, target) = if babe_best { (&b1, &b2, &a1) } else { (&a1, &a2, &b1) };
             let input = generated::document(&[(generated::genesis().hash(), 0)]);
-            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
+            let (_, mut service) =
+                crate::setup::service(directory.path(), &input, &["--sync=full"]);
             let publication = service.parts.consensus.state();
             if !babe_best {
                 imports(&mut service, target).await;
@@ -405,7 +410,7 @@ fn published_consensus_follows_queued_finality() {
                 )
                 .await
             );
-            sync::close(service).await;
+            crate::setup::close(service).await;
         });
     }
 }
@@ -416,7 +421,7 @@ fn published_consensus_follows_queued_finality() {
 fn grandpa_written_record_reads_as_the_store_record() {
     sync::run(async |[directory]| {
         let input = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
+        let (_, mut service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
         let first = sync::aura(&generated::genesis(), 1, vec![handoff()]);
         imports(&mut service, &first).await;
         assert!(
@@ -430,7 +435,7 @@ fn grandpa_written_record_reads_as_the_store_record() {
             service.parts.link.shared_authority_set().clone_inner().encode(),
             record::grandpa_canonical(&bytes).unwrap()
         );
-        sync::close(service).await;
+        crate::setup::close(service).await;
     });
 }
 
@@ -465,7 +470,7 @@ fn new_store_records_its_first_hard_fork() {
             ))
             .unwrap();
             let (config, service) =
-                sync::open(&directory.path().join(index.to_string()), &input, args);
+                crate::setup::service(&directory.path().join(index.to_string()), &input, args);
             assert_eq!(
                 service.parts.link.shared_authority_set().clone_inner().encode(),
                 record::grandpa_canonical(&record::grandpa(id, grandpa(seed), Vec::new())).unwrap()
@@ -512,17 +517,17 @@ fn forced_change_at_import_leaves_the_finalized_set_across_restart() {
     sync::run(async |[directory]| {
         let input = generated::document(&[(generated::genesis().hash(), 0)]);
         let first = sync::aura(&generated::genesis(), 1, vec![forced_change()]);
-        let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
+        let (_, mut service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
         imports(&mut service, &first).await;
         let live = service.parts.client.get_aux(record::GRANDPA_AUTHORITY_SET).unwrap().unwrap();
         assert_eq!(record::grandpa_set(&live).unwrap(), (1, grandpa(&NEXT)));
         assert_eq!(service.parts.backend.authority_set().set_id(), 0);
-        sync::close(service).await;
-        let (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
+        crate::setup::close(service).await;
+        let (_, service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
         assert_eq!(service.parts.client.info().finalized_number, 0);
         assert_eq!(service.parts.backend.authority_set().set_id(), 0);
         assert_eq!(service.parts.link.shared_authority_set().set_id(), 1);
-        sync::close(service).await;
+        crate::setup::close(service).await;
     });
 }
 
@@ -538,7 +543,8 @@ fn forced_change_matching_the_declared_set_keeps_live_consensus() {
             let mut declared = spec::fork(set, (first.hash(), 1));
             declared.authorities = grandpa(seed);
             let input = forked(declared);
-            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
+            let (_, mut service) =
+                crate::setup::service(directory.path(), &input, &["--sync=full"]);
             let processed = queue::import(
                 &mut service.task_manager,
                 &mut service.parts.import_queue,
@@ -557,9 +563,9 @@ fn forced_change_matching_the_declared_set_keeps_live_consensus() {
                     Some(shukuzo_store::End::Crossed { set: 0, block: 1 })
                 ));
                 assert_eq!(service.parts.backend.authority_set().set_id(), 0);
-                sync::close(service).await;
+                crate::setup::close(service).await;
 
-                (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
+                (_, service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
                 assert_eq!(service.parts.link.shared_authority_set().set_id(), 0);
             } else {
                 assert!(service.parts.backend.ended().is_none());
@@ -571,13 +577,14 @@ fn forced_change_matching_the_declared_set_keeps_live_consensus() {
             }
             imports(&mut service, &second).await;
             assert!(justification(&mut service, &second, sync::justify(&second, seed, set)).await);
-            sync::close(service).await;
+            crate::setup::close(service).await;
 
             if set == 1 {
-                let (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
+                let (_, service) =
+                    crate::setup::service(directory.path(), &input, &["--sync=full"]);
                 assert_eq!(service.parts.link.shared_authority_set().set_id(), set);
                 assert_eq!(service.parts.client.info().finalized_hash, second.hash());
-                sync::close(service).await;
+                crate::setup::close(service).await;
             }
         });
     }
@@ -595,7 +602,7 @@ fn babe_state_import_records_its_epochs_with_the_state() {
         let second = sync::babe(&first, 2, vec![next_epoch()]);
         let third = sync::babe(&second, 3, Vec::new());
         {
-            let (_, service) = sync::open(directory.path(), &input, &["--sync=warp"]);
+            let (_, service) = crate::setup::service(directory.path(), &input, &["--sync=warp"]);
             service
                 .parts
                 .backend
@@ -633,12 +640,12 @@ fn babe_state_import_records_its_epochs_with_the_state() {
                 .unwrap();
             service.parts.backend.commit_operation(operation).unwrap();
             assert!(service.parts.client.get_aux(b"babe_epoch_changes").unwrap().is_some());
-            sync::close(service).await;
+            crate::setup::close(service).await;
         }
-        let (_, mut service) = sync::open(directory.path(), &input, &["--sync=warp"]);
+        let (_, mut service) = crate::setup::service(directory.path(), &input, &["--sync=warp"]);
         let fourth = sync::babe(&third, 4, Vec::new());
         imports(&mut service, &fourth).await;
         assert_eq!(service.parts.client.info().best_hash, fourth.hash());
-        sync::close(service).await;
+        crate::setup::close(service).await;
     });
 }

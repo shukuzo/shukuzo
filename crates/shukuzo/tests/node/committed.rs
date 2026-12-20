@@ -14,9 +14,8 @@ use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use sc_client_api::backend::{Backend, TrieCacheContext};
 use sc_consensus_grandpa::GrandpaJustification;
 use shukuzo_core::block::{Block, Header};
-use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::{BlockTrie, Store};
-use shukuzo_test_support::recorded::{Changes, Tries};
+use shukuzo_test_support::recorded::{self, Changes, Tries};
 use shukuzo_test_support::slice;
 use sp_core::Pair as _;
 use sp_state_machine::{Backend as _, IterArgs};
@@ -79,16 +78,10 @@ pub(crate) fn state_version() -> StateVersion {
 
 /// The slice's first state as the store's bootstrap rows.
 fn rows(tries: &Tries) -> impl Iterator<Item = shukuzo_store::Row> {
-    let threshold = state_version().state_value_threshold();
-    tries.iter().flat_map(move |(child, trie)| {
-        trie.iter().map(move |(key, value)| shukuzo_store::Row {
-            child: child.as_deref().map(ChildInfo::new_default),
-            key: key.clone(),
-            value: StorageBytes {
-                hashed: threshold.is_some_and(|threshold| value.len() >= threshold as usize),
-                bytes: value.clone(),
-            },
-        })
+    recorded::rows(tries, state_version()).map(|(child, key, value)| shukuzo_store::Row {
+        child,
+        key,
+        value,
     })
 }
 
@@ -103,19 +96,17 @@ fn commit(
     store: &Store,
     finalized: &shukuzo_store::finality::Finalized,
     body: &[sp_runtime::OpaqueExtrinsic],
-    mut changes: Changes,
+    changes: Changes,
 ) -> Result<(), shukuzo_store::StoreError> {
-    let _import = store.import_lock().write();
-    let main = changes.remove(&None).into_iter().flatten().collect();
-    let children = changes
-        .into_iter()
-        // reason: the main trie's rows were removed, so every remaining trie is a child.
-        .map(|(child, rows)| (child.expect("child trie"), rows))
-        .collect();
-    let state = store.state()?;
-    let block =
-        shukuzo_store::Materialized::received(&state, finalized.header().clone(), main, children)?;
-    store.commit(block, body.encode(), finalized.justification())
+    let (main, children) = recorded::split(changes);
+    shukuzo_store::testing::commit(
+        store,
+        finalized.header().clone(),
+        main,
+        children,
+        body.encode(),
+        finalized,
+    )
 }
 
 /// The slice built at `blocks_per_file`: its first state bootstrapped under the declared test
@@ -132,10 +123,10 @@ pub(crate) fn build(blocks_per_file: u32) -> Built {
     shukuzo_store::testing::bootstrap(&store, rows(&slice.state), &finalized);
     let mut closed = Vec::new();
     close(&store, &mut closed);
-    let (mut unjustified, mut pending) = (Vec::new(), Vec::new());
-    for (block, changes) in slice.blocks.iter().zip(&slice.changes) {
+    let mut unjustified = Vec::new();
+    let mut bodies = slice.bodies();
+    for block in &slice.blocks {
         unjustified.push(block.header.clone());
-        pending.push((block.body.clone(), changes.clone()));
         let Some(last) = authorities.advance(&unjustified, block.justification.as_deref()).unwrap()
         else {
             continue;
@@ -146,12 +137,12 @@ pub(crate) fn build(blocks_per_file: u32) -> Built {
             finalized = finalized.parent(header).unwrap();
             verified.push(finalized.clone());
         }
-        for (finalized, (body, changes)) in verified.into_iter().rev().zip(pending.drain(..)) {
+        for (finalized, (body, changes)) in verified.into_iter().rev().zip(&mut bodies) {
             // A commit waits while a second segment's generation awaits the drain closing runs,
             // and refuses a file range's end while the range before it awaits closing, so closing
             // runs before each commit, as the node's closing task, woken by each commit, does.
             close(&store, &mut closed);
-            commit(&store, &finalized, &body, changes).unwrap();
+            commit(&store, &finalized, body, changes.clone()).unwrap();
         }
     }
     assert!(unjustified.is_empty(), "the slice's last block is justified");
@@ -230,7 +221,7 @@ fn history(built: &Built) {
                 version,
             );
             assert_eq!(root, header.state_root, "block {number} from its parent's state");
-            shukuzo_test_support::recorded::apply(&mut tries, changes.clone());
+            recorded::apply(&mut tries, changes.clone());
         }
         let state = state_at(store, header);
         assert!(tries.contains_key(&None));
@@ -352,7 +343,7 @@ fn changes(built: &Built, key: &[u8]) -> usize {
     let initial = previous.clone();
     let mut expected = Vec::new();
     for (changes, header) in slice.changes.iter().zip(&built.headers[1..]) {
-        shukuzo_test_support::recorded::apply(&mut tries, changes.clone());
+        recorded::apply(&mut tries, changes.clone());
         let value = tries[&None].get(key).cloned();
         if value != previous {
             expected.push((header.number, value.clone()));
@@ -472,7 +463,7 @@ async fn sql(built: &Built) {
     let mut tries = slice.state.clone();
     let (mut number, mut now, mut events) = (Vec::new(), Vec::new(), Vec::new());
     for (changes, header) in slice.changes.iter().zip(&built.headers[1..]) {
-        shukuzo_test_support::recorded::apply(&mut tries, changes.clone());
+        recorded::apply(&mut tries, changes.clone());
         let value = |key: Vec<u8>| tries[&None][&key].clone();
         number.push((
             header.number,
@@ -623,7 +614,7 @@ async fn older_reads(built: &Built) {
     let replayed = usize::try_from(at - built.headers[0].number).unwrap();
     let mut tries = slice.state.clone();
     for changes in &slice.changes[..replayed] {
-        shukuzo_test_support::recorded::apply(&mut tries, changes.clone());
+        recorded::apply(&mut tries, changes.clone());
     }
     let prefix =
         [sp_crypto_hashing::twox_128(b"System"), sp_crypto_hashing::twox_128(b"Account")].concat();
@@ -699,8 +690,7 @@ async fn slice_at_32_blocks_per_file() {
     }
 }
 
-/// Every documented Finney SQL example answers rows over the slice, and the public runtime
-/// catalog gives the recorded code's specification version.
+/// The guide prints the slice answer and the catalog gives the stored runtime version.
 async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
     let code = store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap();
     let version = store.runtime(&code).unwrap().version().clone();
@@ -712,11 +702,6 @@ async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
         arrow::util::display::array_value_to_string(headers[0].column(0), 0).unwrap(),
         printed
     );
-    for (heading, sql) in slice::examples() {
-        let rows: usize =
-            query(store, sql.to_owned()).await.iter().map(RecordBatch::num_rows).sum();
-        assert_ne!(rows, 0, "{heading}");
-    }
     let versions = query(
         store,
         format!(

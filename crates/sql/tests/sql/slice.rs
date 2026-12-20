@@ -8,16 +8,13 @@ use core::num::NonZeroU32;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
-use shukuzo_test_support::recorded::Changes;
 use shukuzo_test_support::slice;
 use shukuzo_test_utils::directory::Scratch;
-use sp_storage::ChildInfo;
 
 /// The node's store cache and open-file capacity.
 const CACHE_BYTES: u64 = 256 << 20;
@@ -43,11 +40,10 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>) -> Built {
         .get(&None)
         .and_then(|trie| trie.get(sp_storage::well_known_keys::CODE))
         .expect("the slice state holds the runtime code");
-    let threshold = Code::try_new(code, &executor)
+    let state_version = Code::try_new(code, &executor)
         .expect("the recorded runtime code loads")
         .version()
-        .state_version()
-        .state_value_threshold();
+        .state_version();
     let (chain, _) = Request::try_new(
         &slice::document(),
         &executor,
@@ -62,12 +58,14 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>) -> Built {
         .advance(core::slice::from_ref(first), Some(justification))
         .expect("the first justification verifies")
         .expect("the first justification finalizes the first block");
-    bootstrap(&store, slice, threshold, &genesis);
+    let rows = shukuzo_test_support::recorded::rows(&slice.state, state_version)
+        .map(|(child, key, value)| shukuzo_store::Row { child, key, value });
+    shukuzo_store::testing::bootstrap(&store, rows, &genesis);
     store.close_all().expect("the bootstrapped range closes");
-    let (mut unjustified, mut pending) = (Vec::new(), Vec::new());
-    for (block, changes) in slice.blocks.iter().zip(&slice.changes) {
+    let mut unjustified = Vec::new();
+    let mut bodies = slice.bodies();
+    for block in &slice.blocks {
         unjustified.push(block.header.clone());
-        pending.push((block.body.encode(), changes.clone()));
         let Some(last) = authorities
             .advance(&unjustified, block.justification.as_deref())
             .expect("a recorded justification verifies")
@@ -75,13 +73,21 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>) -> Built {
             continue;
         };
         let verified = verified(core::mem::take(&mut unjustified), last);
-        for (finalized, (body, recorded)) in verified.into_iter().zip(core::mem::take(&mut pending))
-        {
+        for (finalized, (body, changes)) in verified.into_iter().zip(&mut bodies) {
             // A commit refuses a file range's end while the range before it awaits closing, so
             // closing runs before each commit, as the node's closing task, woken by each commit,
             // does.
             store.close_all().expect("the earlier range closes");
-            commit(&store, &finalized, body, recorded);
+            let (main, children) = shukuzo_test_support::recorded::split(changes.clone());
+            shukuzo_store::testing::commit(
+                &store,
+                finalized.header().clone(),
+                main,
+                children,
+                body.encode(),
+                &finalized,
+            )
+            .expect("a recorded block commits");
             if stop == Some(finalized.header().number) {
                 return Built { store, directory };
             }
@@ -90,24 +96,6 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>) -> Built {
     assert!(stop.is_none(), "the requested block was committed");
     store.close_all().expect("the final range closes");
     Built { store, directory }
-}
-
-/// Bootstraps `store` from the slice's first state under `genesis`.
-fn bootstrap(store: &Store, slice: &slice::Slice, threshold: Option<u32>, genesis: &Finalized) {
-    let rows = slice.state.iter().flat_map(|(child, trie)| {
-        trie.iter().map(move |(key, value)| shukuzo_store::Row {
-            child: child.as_deref().map(ChildInfo::new_default),
-            key: key.clone(),
-            value: StorageBytes {
-                hashed: threshold.is_some_and(|threshold| {
-                    value.len()
-                        >= usize::try_from(threshold).expect("a threshold fits the address space")
-                }),
-                bytes: value.clone(),
-            },
-        })
-    });
-    shukuzo_store::testing::bootstrap(store, rows, genesis);
 }
 
 /// A new store in a scratch directory, with the node's effects and capacities.
@@ -139,20 +127,4 @@ fn verified(headers: Vec<shukuzo_test_support::spec::Header>, last: Finalized) -
     }
     verified.reverse();
     verified
-}
-
-/// Commits `finalized`'s header with its recorded encoded `body` and `changes`.
-fn commit(store: &Store, finalized: &Finalized, body: Vec<u8>, mut changes: Changes) {
-    let _import = store.import_lock().write();
-    let main = changes.remove(&None).into_iter().flatten().collect();
-    let children = changes
-        .into_iter()
-        // reason: the main trie's rows were removed, so every remaining trie is a child.
-        .map(|(child, rows)| (child.expect("child trie"), rows))
-        .collect();
-    let state = store.state().expect("the store has a state");
-    let block =
-        shukuzo_store::Materialized::received(&state, finalized.header().clone(), main, children)
-            .expect("a recorded block materializes");
-    store.commit(block, body, finalized.justification()).expect("a recorded block commits");
 }

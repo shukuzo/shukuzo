@@ -3,7 +3,6 @@
 //! `MultiAddress::Raw` address: from spec 490 Finney's runtime reads a `Raw` address as a hashed
 //! account's authorization whose first 32 bytes are the account, and requires the dispatch
 //! origin to be that account.
-use std::io::Read as _;
 
 use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -66,12 +65,7 @@ pub fn block() -> (Header, Vec<Vec<u8>>, RuntimeMetadataPrefixed) {
         ),
         *header.extrinsics_root()
     );
-    let mut metadata = Vec::new();
-    let _ = flate2::read::GzDecoder::new(
-        &vectors::protected("finney-raw-signer/metadata.scale.gz")[..],
-    )
-    .read_to_end(&mut metadata)
-    .unwrap();
+    let metadata = vectors::protected("finney-raw-signer/metadata.scale");
     assert_eq!(
         hex::encode(sp_crypto_hashing::sha2_256(&metadata)),
         "6c1f9314e97e88d9ec4ffbdc1e2f7335e86c2b41bf27e726bef5bd3fa5305401"

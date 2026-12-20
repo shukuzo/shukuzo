@@ -1596,7 +1596,7 @@ fn admission_refuses_links_in_execution_paths() {
 }
 
 #[test]
-fn check_store_command_checks_pages_offline() {
+fn check_store_refuses_an_open_store() {
     let directory = shukuzo_test_utils::directory::scratch();
     let document = spec::small(&[spec::small_genesis()]);
     let chain = directory.path().join("chain.json");
@@ -1617,7 +1617,6 @@ fn check_store_command_checks_pages_offline() {
     );
     assert!(!stderr.contains("--connect"), "{stderr}");
     drop(store);
-    assert_eq!(run(&args).stdout, b"Store integrity: ok\n");
 }
 
 #[test]

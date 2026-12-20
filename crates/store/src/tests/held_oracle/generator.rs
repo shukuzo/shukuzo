@@ -7,52 +7,11 @@
 use core::fmt::Write as _;
 use std::collections::{BTreeMap, BTreeSet};
 
+use shukuzo_test_utils::random::SplitMix64;
 use sp_storage::StateVersion;
 
 use crate::tests::held_oracle::comparison;
 use crate::tests::held_oracle::model::{BlockOp, ChildEntries, KeyValueList};
-
-const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-const MIX_FIRST: u64 = 0xBF58_476D_1CE4_E5B9;
-const MIX_SECOND: u64 = 0x94D0_49BB_1331_11EB;
-const SHIFT_FIRST: u32 = 30;
-const SHIFT_SECOND: u32 = 27;
-const SHIFT_LAST: u32 = 31;
-
-/// Deterministic pseudorandom number generator (`SplitMix64`).
-#[derive(Debug, Clone)]
-pub(crate) struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    pub(crate) const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    pub(crate) const fn draw(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(GOLDEN_GAMMA);
-        let mut mixed = self.state;
-        mixed = (mixed ^ (mixed >> SHIFT_FIRST)).wrapping_mul(MIX_FIRST);
-        mixed = (mixed ^ (mixed >> SHIFT_SECOND)).wrapping_mul(MIX_SECOND);
-        mixed ^ (mixed >> SHIFT_LAST)
-    }
-
-    pub(crate) fn range(&mut self, bound: usize) -> usize {
-        if bound <= 1 {
-            return 0;
-        }
-        usize::try_from(self.draw() % u64::try_from(bound).unwrap()).unwrap()
-    }
-
-    pub(crate) fn choose<'items, T>(&mut self, items: &'items [T]) -> Option<&'items T> {
-        if items.is_empty() {
-            return None;
-        }
-        let index = self.range(items.len());
-        items.get(index)
-    }
-}
 
 /// Logical block identifier within a generated [`History`] (`0` is bootstrap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -494,7 +453,7 @@ fn initial_bootstrap(rng: &mut SplitMix64, universe: &KeyUniverse) -> (KeyValueL
 }
 
 fn generate_random_tree(seed: u64, blocks_per_file: u32, step_budget: usize) -> History {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = SplitMix64(seed);
     let universe = KeyUniverse::standard();
     let all_main = universe.all_main();
     let (initial_main, initial_children) = initial_bootstrap(&mut rng, &universe);
@@ -575,7 +534,7 @@ fn generate_random_tree(seed: u64, blocks_per_file: u32, step_budget: usize) -> 
 }
 
 fn generate_deep_held(seed: u64) -> History {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = SplitMix64(seed);
     let universe = KeyUniverse::standard();
     let all_main = universe.all_main();
     let (initial_main, initial_children) = initial_bootstrap(&mut rng, &universe);
@@ -739,7 +698,7 @@ fn generate_deep_held(seed: u64) -> History {
 }
 
 fn generate_pinned_displacement(seed: u64) -> History {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = SplitMix64(seed);
     let universe = KeyUniverse::standard();
     let all_main = universe.all_main();
     let (initial_main, initial_children) = initial_bootstrap(&mut rng, &universe);
@@ -852,7 +811,7 @@ fn generate_pinned_displacement(seed: u64) -> History {
 }
 
 fn generate_child_and_prefix(seed: u64) -> History {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = SplitMix64(seed);
     let universe = KeyUniverse::standard();
     let (initial_main, initial_children) = initial_bootstrap(&mut rng, &universe);
     let mut tracker = TreeTracker::new();

@@ -1,12 +1,12 @@
 //! The binary's configuration and store of an in-process node.
 
 use core::num::NonZeroU32;
-use core::pin::Pin;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sc_service::{Configuration, TaskManager};
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
@@ -14,7 +14,11 @@ use shukuzo_store::genesis::Rooted;
 use tokio::runtime::Handle;
 
 pub(crate) fn run<Test: Future<Output = ()>>(test: Test) {
-    tokio::runtime::Builder::new_multi_thread()
+    run_on(&mut tokio::runtime::Builder::new_multi_thread(), test);
+}
+
+pub(crate) fn run_on(builder: &mut tokio::runtime::Builder, test: impl Future<Output = ()>) {
+    builder
         .worker_threads(2)
         .enable_all()
         .build()
@@ -26,12 +30,6 @@ pub(crate) fn run<Test: Future<Output = ()>>(test: Test) {
 pub(crate) struct Command {
     pub run: cli::Run,
     pub blocks_per_file: NonZeroU32,
-}
-
-impl Command {
-    pub(crate) fn run(&self) -> &cli::Run {
-        &self.run
-    }
 }
 
 /// The binary's configuration of a node at the base path `path` over the chain `document`, written
@@ -102,7 +100,7 @@ pub(crate) fn store(
     } else {
         cli::pruning::Existence::New
     };
-    let pruning = cli::pruning::parse(command.run().pruning, existence);
+    let pruning = cli::pruning::parse(command.run.pruning, existence);
     let inputs = service::inputs(config)?;
     service::data_directories(
         config.base_path.path(),
@@ -177,20 +175,22 @@ impl Running {
     ) -> (
         Self,
         Arc<dyn sc_network::service::traits::NetworkService>,
-        crate::rpc::ServingRpc,
+        shukuzo_node::rpc::serving::local::ServingRpc,
         service::consensus::Shutdown,
     ) {
         let chain: Chain = service.parts.client.clone();
         let store = Arc::clone(&service.parts.backend);
         let (service::Started { task_manager: tasks, network, shutdown }, rpc) =
-            crate::rpc::start_serving_node(
+            shukuzo_node::rpc::serving::local::start(
                 crate::rpc::rpc_listeners(&config, &cli::Run::DEFAULT),
                 config,
                 &cli::Run::DEFAULT,
                 service,
                 &service::Moment::now(),
                 None,
-            );
+                None,
+            )
+            .unwrap();
         (Self { tasks, store, chain }, network, rpc, shutdown)
     }
 
@@ -247,74 +247,52 @@ pub(crate) fn watch_task<Task: Future<Output = ()> + Send + 'static>(
     observed
 }
 
-/// What ends a node: a running node's task failures and SDK essential tasks, or the essential
-/// tasks of a task manager that runs no Shukuzo task.
-pub(crate) trait Mortal {
-    /// Completes once the node has died, with how.
-    fn died(&mut self) -> Pin<Box<dyn Future<Output = String> + Send + '_>>;
-
-    /// Where the node stands at each call, for a wait that has stalled.
-    fn standing(&self) -> Standing;
+/// A wait keeps the failure future and a snapshot reader for its stall report.
+pub(crate) struct Watch<'a> {
+    pub standing: Standing,
+    pub died: BoxFuture<'a, String>,
 }
 
-impl Mortal for TaskManager {
-    fn died(&mut self) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
-        // reason: the manager's future ends when an essential task ends or a child's does; its exit
-        // signal fires only when the manager drops, which the borrow rules out.
-        Box::pin(async move { format!("an essential task ended ({:?})", self.future().await) })
-    }
+pub(crate) async fn essential(tasks: &mut TaskManager) -> String {
+    format!("an essential task ended ({:?})", tasks.future().await)
+}
 
-    fn standing(&self) -> Standing {
-        Box::new(|| "a task manager without a chain".to_owned())
+pub(crate) fn importing(tasks: &mut TaskManager) -> Watch<'_> {
+    Watch {
+        standing: Box::new(|| "a task manager without a chain".to_owned()),
+        died: essential(tasks).boxed(),
     }
 }
 
-impl Mortal for Sdk {
-    fn died(&mut self) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+impl Sdk {
+    pub(crate) fn watch(&mut self) -> Watch<'_> {
         let tasks = &mut self.tasks;
-        let Some(ended) = &mut self.ended else {
-            return tasks.died();
-        };
-        Box::pin(async move {
+        let ended = &mut self.ended;
+        let died = async move {
+            let Some(ended) = ended else { return essential(tasks).await };
             tokio::select! {
                 biased;
                 cause = ended => match cause {
                     Ok(cause) => cause,
                     Err(error) => format!("the SDK task observer ended: {error}"),
                 },
-                cause = tasks.died() => cause,
+                cause = essential(tasks) => cause,
             }
-        })
-    }
-
-    fn standing(&self) -> Standing {
-        standing(&self.chain)
+        };
+        Watch { standing: standing(&self.chain), died: died.boxed() }
     }
 }
 
-impl<T: Send + core::fmt::Debug> Mortal for tokio::task::JoinHandle<T> {
-    fn died(&mut self) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
-        Box::pin(async move { format!("its task ended ({:?})", self.await) })
-    }
-
-    fn standing(&self) -> Standing {
-        Box::new(|| "a task without a chain".to_owned())
-    }
-}
-
-impl Mortal for Running {
-    fn standing(&self) -> Standing {
-        standing(&self.chain)
-    }
-
-    fn died(&mut self) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
-        let Self { tasks, store, chain: _ } = self;
-        Box::pin(async move {
+impl Running {
+    pub(crate) fn watch(&mut self) -> Watch<'_> {
+        let Self { tasks, store, chain } = self;
+        let died = async move {
             tokio::select! {
-                died = tasks.died() => died,
+                died = essential(tasks) => died,
                 failed = failed(store) => failed,
             }
-        })
+        };
+        Watch { standing: standing(chain), died: died.boxed() }
     }
 }
 
@@ -328,7 +306,7 @@ pub(crate) async fn failed(store: &Store) -> String {
 /// than leaving it waiting. An event still pending at `wait::START` fails with node standings.
 pub(crate) async fn alive<T>(
     what: &str,
-    nodes: &mut [(&str, &mut dyn Mortal)],
+    nodes: &mut [(&str, Watch<'_>)],
     event: impl Future<Output = T>,
 ) -> T {
     watched(&mut std::io::stderr(), what, shukuzo_test_utils::wait::START, nodes, event).await
@@ -343,12 +321,12 @@ async fn watched<T>(
     log: &mut (dyn std::io::Write + Send),
     what: &str,
     limit: core::time::Duration,
-    nodes: &mut [(&str, &mut dyn Mortal)],
+    nodes: &mut [(&str, Watch<'_>)],
     event: impl Future<Output = T>,
 ) -> T {
     assert!(!nodes.is_empty(), "the wait until {what} names no node");
-    let standings: Vec<(String, Standing)> =
-        nodes.iter().map(|(name, node)| ((*name).to_owned(), node.standing())).collect();
+    let (standings, failures): (Vec<_>, Vec<_>) =
+        nodes.iter_mut().map(|(name, watch)| ((*name, &watch.standing), &mut watch.died)).unzip();
     let thread = std::thread::current().name().map(str::to_owned);
     let describe = || {
         standings
@@ -362,15 +340,13 @@ async fn watched<T>(
         writeln!(log, "stalled: thread {thread:?} waits until {what}; {}", describe()).unwrap();
         core::future::pending::<core::convert::Infallible>().await
     };
-    let died = futures::future::select_all(
-        nodes.iter_mut().map(|(name, node)| Box::pin(async move { (*name, node.died().await) })),
-    );
     shukuzo_test_utils::wait::value(
         what,
         limit,
         describe,
         async {
-            let ((name, how), ..) = died.await;
+            let (how, index, _) = futures::future::select_all(failures).await;
+            let name = standings[index].0;
             format!("node `{name}` died while waiting until {what}: {how}")
         },
         async {
@@ -387,7 +363,7 @@ async fn watched<T>(
 /// Polls `ready`, whose owner exposes no awaitable value, while the named nodes live.
 pub(crate) async fn holds<Ready: AsyncFnMut() -> bool>(
     what: &str,
-    nodes: &mut [(&str, &mut dyn Mortal)],
+    nodes: &mut [(&str, Watch<'_>)],
     mut ready: Ready,
 ) {
     watched(&mut std::io::stderr(), what, shukuzo_test_utils::process::PROGRESS, nodes, async {
