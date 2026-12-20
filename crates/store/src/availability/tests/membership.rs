@@ -117,15 +117,18 @@ fn source_projection_follows_out_of_order_writes() {
     let changes = seeded(&store);
     let point = |key: u8, block| {
         let published = store.core().published.load_full();
+        let mut selection =
+            crate::state::kept::Selection::try_new(&published, block, &entry(key), 1, None)
+                .unwrap();
         point::select_files(
             store.core(),
             &store.chain().genesis_hash(),
-            std::sync::Arc::clone(&published),
+            &published,
             &point::EntryKey { entry: &entry(key), key: &[key] },
             block,
             &mut shukuzo_core::memory::Charge::default(),
             None,
-            either::Either::Right(point::Seed::files(&published.published, &entry(key), block)),
+            &mut selection,
         )
         .unwrap()
     };

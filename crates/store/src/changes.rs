@@ -1,21 +1,18 @@
-use std::io::Write as _;
+use std::io::{Read as _, Take, Write as _};
 
-use parity_scale_codec::{Compact, Decode as _, Encode as _};
+use parity_scale_codec::{Compact, Decode as _, Encode as _, IoReader};
 use redb::{Table, TableDefinition};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_kernel::limits;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
 use sp_storage::StateVersion;
 
-use crate::StoreError;
 use crate::block::Key;
 use crate::unfinalized::MerkleKey;
+use crate::{StoreError, cast};
 
-/// Stack buffer size for streaming `Changes` reads and buffered zstd writes.
+/// Read step for untrusted lengths and buffer size for zstd writes.
 const READ_BUFFER: usize = 4096;
-
-/// Maximum byte slice growth per read iteration on untrusted `Changes` streams.
-const READ_CHUNK: usize = 65_536;
 
 /// Initial item reservation cap when streaming untrusted `Changes` counts.
 const INITIAL_ITEMS: usize = 64;
@@ -29,13 +26,21 @@ const COMPACT_MAX_BYTES: usize = 5;
 /// Bits per word in the compact `u64` bitsets.
 const BITS_PER_WORD: usize = 64;
 
-/// Bit 31 of `merkle_and_version` stores `StateVersion::V1`; bits `0..31` store `merkle`.
-/// Every format-3 storage row encodes to at least 2 bytes, so any `Changes` fitting `u32::MAX`
-/// bytes has strictly fewer than `2^31` storage rows.
-const VERSION_BIT: u32 = 1 << 31;
-
-/// Metadata allocated only when a block has deletions, children, or merkle flags.
-struct Extra {
+/// Canonical changes shared by held blocks and finalized generations; no full state or node cache.
+/// No copy exists: every owner shares one `Arc`. Keys and values live in flat exact-size byte
+/// slices indexed by full-width `u32` end offsets, so lookups and ordered steps read in place
+/// without decoding SCALE length prefixes: storage items `0..merkle` (main rows, then each child's
+/// rows), then merkle items `merkle..items`, with child keys at the end of `keys`.
+pub(crate) struct Changes {
+    number: u32,
+    merkle: u32,
+    version: StateVersion,
+    /// Item keys (`0..items`) followed by child keys (`0..children`).
+    keys: Box<[u8]>,
+    /// Present item values (`0..items`); absent items contribute zero bytes.
+    values: Box<[u8]>,
+    /// Full-width `(key_end, val_end)` offsets of each item (`0..items`).
+    ends: Box<[(u32, u32)]>,
     /// One bit per item (`0..items`), set where the item is a deletion (`None`); empty when none.
     absent: Box<[u64]>,
     /// Two bits per merkle item (`m = 0..merkle_len`): bit `2 * m` is `hashed`, bit `2 * m + 1`
@@ -44,27 +49,6 @@ struct Extra {
     /// Each child's key end offset in `keys` and first storage item, in child order.
     children: Box<[(u32, u32)]>,
 }
-
-/// Canonical changes shared by held blocks and finalized generations; no full state or node cache.
-/// No copy exists: every owner shares one `Arc`. Keys and values live in flat exact-size byte
-/// slices indexed by full-width `u32` end offsets, so lookups and ordered steps read in place
-/// without decoding SCALE length prefixes: storage items `0..merkle` (main rows, then each child's
-/// rows), then merkle items `merkle..items`, with child keys at the end of `keys`.
-pub(crate) struct Changes {
-    number: u32,
-    /// First merkle item in bits `0..31` and `StateVersion` in bit 31.
-    merkle_and_version: u32,
-    /// Item keys (`0..items`) followed by child keys (`0..children`).
-    keys: Box<[u8]>,
-    /// Present item values (`0..items`); absent items contribute zero bytes.
-    values: Box<[u8]>,
-    /// Full-width `(key_end, val_end)` offsets of each item (`0..items`).
-    ends: Box<[(u32, u32)]>,
-    /// Deletions, merkle flags and child index; `None` when all three are empty.
-    extra: Option<Box<Extra>>,
-}
-
-const _: () = assert!(size_of::<Changes>() == 64, "Changes keeps a 64-byte inline header");
 
 /// A run of storage rows of one namespace, read in place.
 #[derive(Clone)]
@@ -133,11 +117,6 @@ impl<'changes> StorageRows<'changes> {
 /// The refusal of changes whose offsets would not fit a `u32`.
 const BEYOND_OFFSETS: &str = "encoding beyond u32 offsets";
 
-/// An offset or count as an index.
-fn widen(value: u32) -> usize {
-    usize::try_from(value).expect("a u32 fits in usize on every target")
-}
-
 /// A length or position the checked buffer bounds, as an offset or count.
 fn narrow(value: usize) -> u32 {
     u32::try_from(value).expect("a length within the checked buffer fits a u32")
@@ -162,33 +141,27 @@ fn bit_set(bits: &[u64], index: usize) -> bool {
     bits.get(word).is_some_and(|slot| (slot & 1_u64.wrapping_shl(bit)) != 0)
 }
 
-/// Packs `merkle` (strictly below `2^31`) and `version` into one `u32`.
-fn pack_merkle_version(merkle: u32, version: StateVersion) -> u32 {
-    // reason: every format-3 storage row encodes to at least 2 bytes, so `merkle < 2^31`.
-    assert!(merkle < VERSION_BIT, "merkle item count fits in 31 bits");
-    match version {
-        StateVersion::V0 => merkle,
-        StateVersion::V1 => merkle | VERSION_BIT,
-    }
-}
-
 /// Start and end key offsets for `index` in `ends`.
 fn key_span(ends: &[(u32, u32)], index: usize) -> (usize, usize) {
     let start = match index.checked_sub(1) {
-        Some(previous) => widen(ends.get(previous).expect("an index below the item count").0),
+        Some(previous) => {
+            cast::widen_u32_to_usize(ends.get(previous).expect("an index below the item count").0)
+        }
         None => 0,
     };
-    let end = widen(ends.get(index).expect("an index below the item count").0);
+    let end = cast::widen_u32_to_usize(ends.get(index).expect("an index below the item count").0);
     (start, end)
 }
 
 /// Start and end value offsets for `index` in `ends`.
 fn value_span(ends: &[(u32, u32)], index: usize) -> (usize, usize) {
     let start = match index.checked_sub(1) {
-        Some(previous) => widen(ends.get(previous).expect("an index below the item count").1),
+        Some(previous) => {
+            cast::widen_u32_to_usize(ends.get(previous).expect("an index below the item count").1)
+        }
         None => 0,
     };
-    let end = widen(ends.get(index).expect("an index below the item count").1);
+    let end = cast::widen_u32_to_usize(ends.get(index).expect("an index below the item count").1);
     (start, end)
 }
 
@@ -391,167 +364,68 @@ impl Builder {
         merkle: u32,
         children: Vec<(u32, u32)>,
     ) -> Changes {
-        let extra = if self.absent.is_empty() && self.merkle_flags.is_empty() && children.is_empty()
-        {
-            None
-        } else {
-            Some(Box::new(Extra {
-                absent: self.absent.into_boxed_slice(),
-                merkle_flags: self.merkle_flags.into_boxed_slice(),
-                children: children.into_boxed_slice(),
-            }))
-        };
         Changes {
             number,
-            merkle_and_version: pack_merkle_version(merkle, version),
+            merkle,
+            version,
             keys: self.keys.into_boxed_slice(),
             values: self.values.into_boxed_slice(),
             ends: self.ends.into_boxed_slice(),
-            extra,
+            absent: self.absent.into_boxed_slice(),
+            merkle_flags: self.merkle_flags.into_boxed_slice(),
+            children: children.into_boxed_slice(),
         }
     }
 }
 
-/// Buffered reader enforcing the `u32::MAX` inner SCALE byte limit without an
-/// intermediate full-frame buffer.
-struct Limited<R> {
-    inner: R,
-    buffer: [u8; READ_BUFFER],
-    position: usize,
-    filled: usize,
-    count: u64,
-    io_failed: bool,
+/// Batch small SCALE reads across the zstd boundary without allocating a buffer per row.
+struct Buffered<R> {
+    reader: R,
+    bytes: [u8; READ_BUFFER],
+    unread: core::ops::Range<usize>,
 }
 
-impl<R: std::io::Read> Limited<R> {
-    fn new(inner: R) -> Self {
-        Self { inner, buffer: [0; READ_BUFFER], position: 0, filled: 0, count: 0, io_failed: false }
-    }
-
-    fn refill(&mut self) -> Result<usize, parity_scale_codec::Error> {
-        // Bound: a further pass follows only a read the OS reports as interrupted; any other result returns.
-        loop {
-            match self.inner.read(&mut self.buffer) {
-                Ok(read) => {
-                    self.position = 0;
-                    self.filled = read;
-                    return Ok(read);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => {
-                    self.io_failed = true;
-                    return Err(parity_scale_codec::Error::from("unreadable Changes input"));
-                }
+impl<R: std::io::Read> std::io::Read for Buffered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.unread.is_empty() {
+            if buf.len() >= READ_BUFFER {
+                return self.reader.read(buf);
             }
+            self.unread = 0..self.reader.read(&mut self.bytes)?;
         }
-    }
-
-    fn read_exact_inner(
-        &mut self,
-        mut destination: &mut [u8],
-    ) -> Result<(), parity_scale_codec::Error> {
-        // Bound: each read shortens the destination or returns; only an interrupted read passes again with nothing consumed.
-        while !destination.is_empty() {
-            match self.inner.read(destination) {
-                Ok(0) => return Err(parity_scale_codec::Error::from("not enough Changes input")),
-                Ok(read) => {
-                    let Some((_, tail)) = destination.split_at_mut_checked(read) else {
-                        return Err(parity_scale_codec::Error::from("not enough Changes input"));
-                    };
-                    destination = tail;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => {
-                    self.io_failed = true;
-                    return Err(parity_scale_codec::Error::from("unreadable Changes input"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn read_bytes_into(
-        &mut self,
-        destination: &mut Vec<u8>,
-        length: u32,
-    ) -> Result<(), parity_scale_codec::Error> {
-        let mut remaining = widen(length);
-        if remaining == 0 {
-            return Ok(());
-        }
-        self.count = limits::changes_end(self.count, u64::from(length)).ok_or(BEYOND_OFFSETS)?;
-        if destination.is_empty() && remaining <= READ_CHUNK {
-            destination.reserve_exact(remaining);
-        }
-        // Bound: each pass consumes requested bytes or refills for the next pass. EOF fails.
-        while remaining > 0 {
-            if self.position < self.filled {
-                let take = remaining.min(self.filled - self.position);
-                let chunk = self
-                    .buffer
-                    .get(self.position..self.position + take)
-                    .expect("buffered bytes lie within the read buffer");
-                destination.extend_from_slice(chunk);
-                self.position += take;
-                remaining -= take;
-            } else if remaining <= self.buffer.len() {
-                if self.refill()? == 0 {
-                    return Err(parity_scale_codec::Error::from("not enough Changes input"));
-                }
-            } else {
-                let step = remaining.min(READ_CHUNK);
-                let start = destination.len();
-                destination.resize(start + step, 0);
-                let target = destination
-                    .get_mut(start..start + step)
-                    .expect("resized buffer holds the read step");
-                self.read_exact_inner(target)?;
-                remaining -= step;
-            }
-        }
-        Ok(())
-    }
-
-    fn ensure_eof(&mut self) -> Result<(), parity_scale_codec::Error> {
-        if self.position < self.filled || self.refill()? != 0 {
-            return Err(parity_scale_codec::Error::from("trailing Changes input"));
-        }
-        Ok(())
+        let mut bytes =
+            self.bytes.get(self.unread.clone()).expect("unread bytes lie within the buffer");
+        let read = bytes.read(buf)?;
+        self.unread.start += read;
+        Ok(read)
     }
 }
 
-impl<R: std::io::Read> parity_scale_codec::Input for Limited<R> {
-    fn remaining_len(&mut self) -> Result<Option<usize>, parity_scale_codec::Error> {
-        Ok(None)
-    }
+type Limited<R> = IoReader<Take<R>>;
 
-    fn read(&mut self, mut into: &mut [u8]) -> Result<(), parity_scale_codec::Error> {
-        let Ok(length) = u64::try_from(into.len()) else {
-            return Err(parity_scale_codec::Error::from(BEYOND_OFFSETS));
-        };
-        self.count = limits::changes_end(self.count, length).ok_or(BEYOND_OFFSETS)?;
-        // Bound: each pass fills a nonempty prefix of the destination or fails.
-        while !into.is_empty() {
-            if self.position == self.filled && self.refill()? == 0 {
-                return Err(parity_scale_codec::Error::from("not enough Changes input"));
-            }
-            let take = into.len().min(self.filled - self.position);
-            let Some((head, tail)) = into.split_at_mut_checked(take) else {
-                return Err(parity_scale_codec::Error::from("not enough Changes input"));
-            };
-            let source = self
-                .buffer
-                .get(self.position..self.position + take)
-                .expect("buffered bytes lie within the read buffer");
-            // reason: both slices have length `take`.
-            for (slot, &byte) in head.iter_mut().zip(source) {
-                *slot = byte;
-            }
-            self.position += take;
-            into = tail;
-        }
-        Ok(())
+fn limited<R: std::io::Read>(reader: R) -> Limited<R> {
+    IoReader(reader.take(u64::from(u32::MAX)))
+}
+
+/// Grow by at most one read step before the stream delivers the declared bytes.
+fn read_bytes<R: std::io::Read>(
+    input: &mut Limited<R>,
+    destination: &mut Vec<u8>,
+    length: u32,
+) -> Result<(), parity_scale_codec::Error> {
+    if u64::from(length) > input.0.limit() {
+        return Err(parity_scale_codec::Error::from(BEYOND_OFFSETS));
     }
+    let mut remaining = cast::widen_u32_to_usize(length);
+    // Bound: each read consumes a nonempty part of the field or fails.
+    while remaining > 0 {
+        let take = remaining.min(READ_BUFFER);
+        let start = destination.len();
+        destination.resize(start + take, 0);
+        input.0.read_exact(destination.get_mut(start..).expect("resize appended the read step"))?;
+        remaining -= take;
+    }
+    Ok(())
 }
 
 /// One SCALE vector length from `input`.
@@ -568,12 +442,12 @@ fn read_storage_rows<R: std::io::Read>(
     for _ in 0..count {
         let item = builder.ends.len();
         let key_len = read_length(input)?;
-        input.read_bytes_into(&mut builder.keys, key_len)?;
+        read_bytes(input, &mut builder.keys, key_len)?;
         match u8::decode(input)? {
             0 => mark_bit(&mut builder.absent, item),
             1 => {
                 let value_len = read_length(input)?;
-                input.read_bytes_into(&mut builder.values, value_len)?;
+                read_bytes(input, &mut builder.values, value_len)?;
             }
             _ => return Err(parity_scale_codec::Error::from("invalid Option discriminant")),
         }
@@ -689,20 +563,13 @@ impl Changes {
     /// The changes and their version that the store's own `bytes` encode: one zstd frame of their
     /// format-3 SCALE encoding, streamed directly into flat buffers.
     pub(crate) fn read(bytes: &[u8]) -> Result<(StateVersion, Self), StoreError> {
-        let opened = zstd::stream::read::Decoder::with_buffer(bytes);
-        let Ok(decoder) = opened else { return Err(StoreError::MalformedRecord) };
-        let mut limited = Limited::new(decoder);
-        let version = match StateVersion::decode(&mut limited) {
-            Ok(version) => version,
-            Err(_) if limited.io_failed => return Err(StoreError::MalformedRecord),
-            Err(error) => return Err(StoreError::Decode(error)),
-        };
-        limited.count = 0;
-        match Self::decode_stream(&mut limited) {
-            Ok(changes) => Ok((version, changes)),
-            Err(_) if limited.io_failed => Err(StoreError::MalformedRecord),
-            Err(error) => Err(StoreError::Decode(error)),
-        }
+        let decoder = zstd::stream::read::Decoder::with_buffer(bytes)
+            .map_err(parity_scale_codec::Error::from)?;
+        let mut outer =
+            IoReader(Buffered { reader: decoder, bytes: [0; READ_BUFFER], unread: 0..0 });
+        let version = StateVersion::decode(&mut outer)?;
+        let changes = Self::decode_stream(&mut limited(outer.0))?;
+        Ok((version, changes))
     }
 
     pub(crate) fn number(&self) -> u32 {
@@ -710,11 +577,7 @@ impl Changes {
     }
 
     pub(crate) fn version(&self) -> StateVersion {
-        if (self.merkle_and_version & VERSION_BIT) == 0 {
-            StateVersion::V0
-        } else {
-            StateVersion::V1
-        }
+        self.version
     }
 
     /// The key of the storage row at `item`, read directly from flat offsets.
@@ -739,23 +602,26 @@ impl Changes {
 
     /// How many children the changes write.
     pub(crate) fn children_len(&self) -> usize {
-        self.child_entries().len()
+        self.children.len()
     }
 
     /// The child at `index` in child order: its storage key and its rows.
     pub(crate) fn child(&self, index: usize) -> (&[u8], StorageRows<'_>) {
-        let children = self.child_entries();
+        let children = &self.children;
         let &(end, first) = children.get(index).expect("an index below the child count");
         let start = match index.checked_sub(1) {
-            Some(previous) => {
-                widen(children.get(previous).expect("previous child lies in bounds").0)
-            }
+            Some(previous) => cast::widen_u32_to_usize(
+                children.get(previous).expect("previous child lies in bounds").0,
+            ),
             None => match self.ends.last() {
-                Some(&(last, _)) => widen(last),
+                Some(&(last, _)) => cast::widen_u32_to_usize(last),
                 None => 0,
             },
         };
-        let key = self.keys.get(start..widen(end)).expect("child key offsets lie within keys");
+        let key = self
+            .keys
+            .get(start..cast::widen_u32_to_usize(end))
+            .expect("child key offsets lie within keys");
         (key, StorageRows { changes: self, items: first..self.section(index + 1) })
     }
 
@@ -765,16 +631,16 @@ impl Changes {
 
     /// The child holding the storage `item`, by position.
     pub(crate) fn child_of(&self, item: u32) -> Option<usize> {
-        self.child_entries().partition_point(|(_, first)| *first <= item).checked_sub(1)
+        self.children.partition_point(|(_, first)| *first <= item).checked_sub(1)
     }
 
     pub(crate) fn merkle_len(&self) -> usize {
-        self.ends.len() - widen(self.merkle_item())
+        self.ends.len() - cast::widen_u32_to_usize(self.merkle_item())
     }
 
     /// The key bytes of the merkle row at `index`, without reading its value.
     pub(crate) fn merkle_key(&self, index: usize) -> &[u8] {
-        if bit_set(self.merkle_flag_bits(), 2 * index + 1) {
+        if bit_set(&self.merkle_flags, 2 * index + 1) {
             sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX
         } else {
             self.item_key(self.merkle_item() + narrow(index))
@@ -787,7 +653,7 @@ impl Changes {
         MerkleRow {
             key: self.merkle_key(index),
             value: self.item_value(item).map(|bytes| StorageBytes {
-                hashed: bit_set(self.merkle_flag_bits(), 2 * index),
+                hashed: bit_set(&self.merkle_flags, 2 * index),
                 bytes,
             }),
         }
@@ -799,7 +665,7 @@ impl Changes {
 
     /// The first merkle item.
     pub(crate) fn merkle_item(&self) -> u32 {
-        self.merkle_and_version & !VERSION_BIT
+        self.merkle
     }
 
     /// The owned merkle delta, for `MerkleValues::apply`, which consumes one.
@@ -819,27 +685,6 @@ impl Changes {
         self.children().map(|(child, rows)| (Vec::from(child), rows.to_vec())).collect()
     }
 
-    fn absent_bits(&self) -> &[u64] {
-        match &self.extra {
-            Some(extra) => &extra.absent,
-            None => &[],
-        }
-    }
-
-    fn merkle_flag_bits(&self) -> &[u64] {
-        match &self.extra {
-            Some(extra) => &extra.merkle_flags,
-            None => &[],
-        }
-    }
-
-    fn child_entries(&self) -> &[(u32, u32)] {
-        match &self.extra {
-            Some(extra) => &extra.children,
-            None => &[],
-        }
-    }
-
     /// Decodes format-3 SCALE changes directly from `input` into flat buffers.
     fn decode_stream<R: std::io::Read>(
         input: &mut Limited<R>,
@@ -847,14 +692,16 @@ impl Changes {
         let number = u32::decode(input)?;
         let version = StateVersion::decode(input)?;
         let main_count = read_length(input)?;
-        let mut builder = Builder::streaming(widen(main_count).min(INITIAL_ITEMS));
+        let mut builder =
+            Builder::streaming(cast::widen_u32_to_usize(main_count).min(INITIAL_ITEMS));
         read_storage_rows(input, main_count, &mut builder)?;
         let child_count = read_length(input)?;
         let mut child_keys = Vec::new();
-        let mut child_meta = Vec::with_capacity(widen(child_count).min(INITIAL_ITEMS));
+        let mut child_meta =
+            Vec::with_capacity(cast::widen_u32_to_usize(child_count).min(INITIAL_ITEMS));
         for _ in 0..child_count {
             let key_len = read_length(input)?;
-            input.read_bytes_into(&mut child_keys, key_len)?;
+            read_bytes(input, &mut child_keys, key_len)?;
             let first = narrow(builder.ends.len());
             child_meta.push((narrow(child_keys.len()), first));
             let row_count = read_length(input)?;
@@ -864,7 +711,9 @@ impl Changes {
         if read_length(input)? != 0 {
             return Err(parity_scale_codec::Error::from("unexpected merkle rows"));
         }
-        input.ensure_eof()?;
+        if input.0.get_mut().read(&mut [0])? != 0 {
+            return Err(parity_scale_codec::Error::from("trailing Changes input"));
+        }
         let base = narrow(builder.keys.len());
         builder.keys.extend_from_slice(&child_keys);
         let children = child_meta.into_iter().map(|(end, first)| (base + end, first)).collect();
@@ -872,21 +721,21 @@ impl Changes {
     }
 
     fn item_key(&self, item: u32) -> &[u8] {
-        let (start, end) = key_span(&self.ends, widen(item));
+        let (start, end) = key_span(&self.ends, cast::widen_u32_to_usize(item));
         self.keys.get(start..end).expect("item key offsets lie within keys")
     }
 
     fn item_value(&self, item: u32) -> Option<&[u8]> {
-        if bit_set(self.absent_bits(), widen(item)) {
+        if bit_set(&self.absent, cast::widen_u32_to_usize(item)) {
             return None;
         }
-        let (start, end) = value_span(&self.ends, widen(item));
+        let (start, end) = value_span(&self.ends, cast::widen_u32_to_usize(item));
         Some(self.values.get(start..end).expect("item value offsets lie within values"))
     }
 
     /// The first item of child `index`'s rows; past the last child, the first merkle item.
     fn section(&self, index: usize) -> u32 {
-        match self.child_entries().get(index) {
+        match self.children.get(index) {
             Some((_, first)) => *first,
             None => self.merkle_item(),
         }
@@ -954,7 +803,7 @@ pub(crate) mod tests {
             if u32::try_from(encoded.len()).is_err() {
                 return Err(parity_scale_codec::Error::from(BEYOND_OFFSETS));
             }
-            let mut limited = Limited::new(encoded);
+            let mut limited = limited(encoded);
             Self::decode_stream(&mut limited)
         }
 
@@ -1096,22 +945,26 @@ pub(crate) mod tests {
     fn compact_size_and_u32_scale_limits_match_codec_boundaries() {
         for value in [0_u32, 1, 63, 64, 16_383, 16_384, (1 << 30) - 1, 1 << 30, u32::MAX] {
             let expected = u64::try_from(Compact(value).encoded_size()).unwrap();
-            assert_eq!(compact_len(widen(value)).unwrap(), expected, "value={value}");
+            assert_eq!(
+                compact_len(cast::widen_u32_to_usize(value)).unwrap(),
+                expected,
+                "value={value}"
+            );
         }
         let mut at_limit = u64::from(u32::MAX);
         core::assert_matches!(add_scale(&mut at_limit, 1), Err(StoreError::ChangesTooLarge));
         assert_eq!(at_limit, u64::from(u32::MAX));
 
-        let mut limited = Limited::new(&[][..]);
-        limited.count = at_limit;
-        assert_eq!(u8::decode(&mut limited), Err(BEYOND_OFFSETS.into()));
-        assert_eq!(limited.count, at_limit);
+        let mut input = limited(&[1_u8][..]);
+        input.0.set_limit(0);
+        let _ = u8::decode(&mut input).unwrap_err();
+        assert_eq!(input.0.limit(), 0);
     }
 
     #[test]
     fn flat_changes_and_streaming_row_match_oracle_across_shapes() {
         let child_prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-        let large_value = vec![0xAB_u8; READ_CHUNK + 4_123];
+        let large_value = vec![0xAB_u8; 65_536 + 4_123];
         let many_main: StorageCollection = (0_u16..140)
             .map(|index| {
                 let key = format!("k{index:04}").into_bytes();
@@ -1213,8 +1066,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn streaming_changes_read_bounds_heap_on_malformed_lengths_and_preserves_error_kinds() {
-        assert!(matches!(Changes::read(b"not zstd bytes"), Err(StoreError::MalformedRecord)));
+    fn streaming_changes_read_bounds_heap_on_malformed_lengths() {
+        assert!(matches!(Changes::read(b"not zstd bytes"), Err(StoreError::Decode(_))));
         let bad_scale = zstd::stream::encode_all(
             &[1_u8, 7, 0, 0, 0, 2, 0, 0, 0][..],
             zstd::DEFAULT_COMPRESSION_LEVEL,

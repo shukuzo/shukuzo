@@ -4,15 +4,7 @@
 use core::mem;
 
 use crate::StoreError;
-
-/// A source the merge orders by its head.
-pub(crate) trait Head {
-    /// The least key this source holds and its version's block.
-    fn head(&self) -> Option<(&[u8], u32)>;
-
-    /// Whether the source is not yet opened: it opens when its first key is the least head.
-    fn fenced(&self) -> bool;
-}
+use crate::import::history::point::Input;
 
 /// The sources that have a head, least first: the lesser key, then the newer version, then the
 /// later source, which is the one the catalogue lists over the earlier.
@@ -32,7 +24,7 @@ impl Heap {
     }
 
     /// Adds source `index`, which has a head.
-    pub(crate) fn push<Source: Head>(&mut self, sources: &[Source], index: usize) {
+    pub(crate) fn push(&mut self, sources: &[Input<'_>], index: usize) {
         let heap = &mut self.0;
         heap.push(index);
         let mut at = heap.len() - 1;
@@ -51,7 +43,7 @@ impl Heap {
     }
 
     /// Removes the first source; no other source's head is compared with its own.
-    pub(crate) fn pop<Source: Head>(&mut self, sources: &[Source]) {
+    pub(crate) fn pop(&mut self, sources: &[Input<'_>]) {
         let last = self.0.pop().expect("a heap pops only while it holds a source");
         if let Some(first) = self.0.first_mut() {
             *first = last;
@@ -64,9 +56,9 @@ impl Heap {
 
     /// Restores the heap after its first source stepped: it sinks to its next head's place, or
     /// leaves the heap if it has none.
-    pub(crate) fn replace<Source: Head>(&mut self, sources: &[Source]) {
+    pub(crate) fn replace(&mut self, sources: &[Input<'_>]) {
         let first = self.0.first().expect("a heap is restored only while it holds a source");
-        match sources.get(*first).and_then(Head::head) {
+        match sources.get(*first).and_then(Input::head) {
             Some((key, block)) => sunk(&mut self.0, sources, key, block),
             None => self.pop(sources),
         }
@@ -74,25 +66,19 @@ impl Heap {
 }
 
 /// The head of source `index`, which the heap holds only while it has one.
-pub(crate) fn head<S: Head>(sources: &[S], index: usize) -> (&[u8], u32) {
-    sources.get(index).and_then(Head::head).expect("a heap entry is a source with a head")
+pub(crate) fn head<'input>(sources: &'input [Input<'_>], index: usize) -> (&'input [u8], u32) {
+    sources.get(index).and_then(Input::head).expect("a heap entry is a source with a head")
 }
 
 /// Whether source `first`'s head merges before source `second`'s.
-fn before<Source: Head>(sources: &[Source], first: usize, second: usize) -> bool {
+fn before(sources: &[Input<'_>], first: usize, second: usize) -> bool {
     let (key, block) = head(sources, second);
     precedes(sources, first, key, block, second)
 }
 
 /// Whether source `first`'s head merges before the head `key` at `block` of source `second`, as
 /// [`before`].
-fn precedes<Source: Head>(
-    sources: &[Source],
-    first: usize,
-    key: &[u8],
-    block: u32,
-    second: usize,
-) -> bool {
+fn precedes(sources: &[Input<'_>], first: usize, key: &[u8], block: u32, second: usize) -> bool {
     let left = head(sources, first);
     // reason: a fenced source opens before any version of its first key is handed, so its own
     // versions of that key merge with theirs; a version's block alone cannot order it first,
@@ -106,13 +92,13 @@ fn precedes<Source: Head>(
     }
 }
 
-fn fenced<Source: Head>(sources: &[Source], index: usize) -> bool {
-    sources.get(index).is_some_and(Head::fenced)
+fn fenced(sources: &[Input<'_>], index: usize) -> bool {
+    sources.get(index).is_some_and(Input::fenced)
 }
 
 /// Sinks the heap's first source, whose head is `key` at `block`, below every source that merges
 /// before it.
-fn sunk<Source: Head>(heap: &mut [usize], sources: &[Source], key: &[u8], block: u32) {
+fn sunk(heap: &mut [usize], sources: &[Input<'_>], key: &[u8], block: u32) {
     let &sinking = heap.first().expect("a heap sinks only while it holds a source");
     let mut at = 0;
     // Bound: each swap descends to the lesser child, stopping at heap order or a leaf.

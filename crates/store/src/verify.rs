@@ -12,8 +12,8 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_storage::ChildInfo;
 use sp_trie::TrieConfiguration as _;
 
-use crate::StoreError;
 use crate::finality::{self, Finalized};
+use crate::{StoreError, cast};
 
 /// Values obtained from an SDK proof at one finalized state; absence is a proved value.
 ///
@@ -372,14 +372,6 @@ pub(crate) fn apply(
     previous.try_apply(changes, |key, _| key.len() * 2, |size| pass.row(admit, size))
 }
 
-/// Kept immutable arrays, shared payloads, native node plans and their owning charge.
-pub(crate) fn retained(values: &[shukuzo_core::merkle::Element]) -> Result<usize, StoreError> {
-    let Ok(bytes) = usize::try_from(retained_bytes(values)) else {
-        return Err(StoreError::SizeOverflow);
-    };
-    Ok(bytes)
-}
-
 /// Leaves `charge` holding what `values` retain.
 pub(crate) fn retain(
     values: &MerkleValues,
@@ -389,30 +381,30 @@ pub(crate) fn retain(
 }
 
 /// The full kept payload, before either an address-sized budget or a cache admits it.
-pub(crate) fn retained_bytes(values: &[shukuzo_core::merkle::Element]) -> u128 {
-    let arc = wide(2 * size_of::<usize>() + align_of::<usize>() - 1);
-    wide(values.len()) * wide(MerkleValues::ELEMENT_BYTES)
+pub(crate) fn retained(values: &[shukuzo_core::merkle::Element]) -> Result<usize, StoreError> {
+    let arc = cast::widen_usize_to_u128(2 * size_of::<usize>() + align_of::<usize>() - 1);
+    let bytes = cast::widen_usize_to_u128(values.len())
+        * cast::widen_usize_to_u128(MerkleValues::ELEMENT_BYTES)
         + 4 * arc
-        + wide(MerkleValues::ROOT_BYTES)
-        + wide(size_of::<shukuzo_core::memory::Charge>())
+        + cast::widen_usize_to_u128(MerkleValues::ROOT_BYTES)
+        + cast::widen_usize_to_u128(size_of::<shukuzo_core::memory::Charge>())
         + values
             .iter()
             .map(|element| match element {
                 shukuzo_core::merkle::Element::Short { key, value, hashed: _ } => {
-                    wide(key.len()) + wide(value.len()) + 2 * arc
+                    cast::widen_usize_to_u128(key.len())
+                        + cast::widen_usize_to_u128(value.len())
+                        + 2 * arc
                 }
                 shukuzo_core::merkle::Element::Prefix { node, id: _ }
                 | shukuzo_core::merkle::Element::ChildRoots { node } => {
-                    wide(node.data().len())
-                        + wide(size_of::<trie_db::node::OwnedNode<Vec<u8>>>())
+                    cast::widen_usize_to_u128(node.data().len())
+                        + cast::widen_usize_to_u128(size_of::<trie_db::node::OwnedNode<Vec<u8>>>())
                         + arc
                 }
             })
-            .sum::<u128>()
-}
-
-fn wide(size: usize) -> u128 {
-    u128::try_from(size).expect("a usize fits in u128")
+            .sum::<u128>();
+    usize::try_from(bytes).map_err(|_error| StoreError::SizeOverflow)
 }
 
 fn merkle_structure(count: usize) -> Result<usize, StoreError> {

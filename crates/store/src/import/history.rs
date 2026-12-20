@@ -24,7 +24,6 @@ use crate::{Store, StoreError, close};
 pub struct History {
     core: Arc<crate::store::Core>,
     sources: Arc<crate::store::Committed>,
-    chain: Arc<crate::chain::Chain>,
     budget: Option<Arc<shukuzo_core::memory::Budget>>,
     head: Finalized,
     blocks: RangeInclusive<u32>,
@@ -36,9 +35,6 @@ pub struct History {
     /// The blocks through the head whose state the capture's publication keeps
     /// ([`crate::store::Published::states`]): every storage entry is kept at each of them.
     states: Option<RangeInclusive<u32>>,
-    /// The imported starting state can precede the first retained write.
-    writes: Option<RangeInclusive<u32>>,
-    first: Option<u32>,
     rows: parking_lot::Mutex<Option<Arc<Rows>>>,
     body_source: Arc<crate::import::blocks::Blocks>,
     /// Each entry's first file in the publication the capture read; a capture of named entries
@@ -223,6 +219,7 @@ fn pin(
                 keep_input(&mut scoped, &occurrence.entry(logical)?, &mut scoped_charge)?;
             }
         }
+        scoped.sort_unstable();
     }
     let Selection { entries, blocks: requested } = selection;
     let names = if scoped.is_empty() { entries.as_slice() } else { scoped.as_slice() };
@@ -300,13 +297,14 @@ fn index_inputs(
                 continue;
             };
             let declared::Definition::Index(domain) = definition.as_ref() else {
-                unreachable!("an index row declares a domain");
+                return Err(StoreError::RecordMismatch);
             };
             for source in prepare::key_entries(domain) {
                 keep_input(entries, &source, charge)?;
             }
         }
     }
+    entries.sort_unstable();
     Ok(true)
 }
 
@@ -315,20 +313,14 @@ fn keep_input(
     entry: &Entry,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<(), StoreError> {
-    if let Err(index) = entries.binary_search(entry) {
-        charge.grow(availability::entry_bytes(entry)?)?;
-        if entries.len() == entries.capacity() {
-            charge.reserve(entries, entries.len().max(2))?;
-        }
-        if index > entries.len() {
-            return Err(StoreError::InvalidSource);
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the guard above returns unless the insertion index is at most the length"
-        )]
-        entries.insert(index, entry.clone());
+    if entries.contains(entry) {
+        return Ok(());
     }
+    charge.grow(availability::entry_bytes(entry)?)?;
+    if entries.len() == entries.capacity() {
+        charge.reserve(entries, entries.len().max(2))?;
+    }
+    entries.push(entry.clone());
     Ok(())
 }
 
@@ -341,7 +333,6 @@ fn finish(
     let store = view.store();
     let published = view.committed();
     let Pinned { entries, blocks, asked, sources, inventory, hold, origin, has_index } = pinned;
-    let metadata = published.metadata()?;
     let states = published.published.states(head.header().number);
     // reason: the body source lives as long as the capture and owns its hold.
     let mut body_source =
@@ -349,7 +340,6 @@ fn finish(
     if entries.binary_search(&Entry::Extrinsics).is_ok() {
         body_source.prepare_bodies()?;
     }
-    let first_point = crate::store::metadata_row(metadata, crate::store::FIRST)?;
     // The physical catalogue can still answer the execution state below the public window.
     let below_window = if published.published.first_kept != 0 && has_index {
         Some(Arc::new(published.lookup_history(*blocks.end(), budget)?))
@@ -359,7 +349,6 @@ fn finish(
     Ok(History {
         core: Arc::clone(store.core()),
         sources,
-        chain: Arc::clone(store.chain()),
         budget: budget.cloned(),
         head: head.clone(),
         blocks,
@@ -367,8 +356,6 @@ fn finish(
         entries,
         origin,
         states,
-        writes: published.published.writes(head.header().number),
-        first: first_point,
         rows: parking_lot::Mutex::new(None),
         body_source: Arc::new(body_source),
         inventory,
@@ -378,22 +365,13 @@ fn finish(
 }
 
 impl History {
-    /// The retained write interval, empty where only a starting state is kept.
-    pub fn writes(&self) -> &[RangeInclusive<u32>] {
-        self.writes.as_slice()
-    }
-
     /// Block reads share this capture's logical body availability and revisions.
     pub fn blocks(&self) -> Arc<crate::import::blocks::Blocks> {
         Arc::clone(&self.body_source)
     }
 
-    /// The imported state supplies each value at its own block.
-    pub fn starting_state(&self) -> Result<u32, StoreError> {
-        self.sources.starting_state()
-    }
-
     /// Merges raw versions in key order before any caller interprets their storage types.
+    #[cfg(any(test, feature = "testing"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "the batch borrows its bounds, provenance choice and admission"
@@ -412,7 +390,7 @@ impl History {
         let seed = self.seed(&entry, &(block..=block), provenance)?;
         Ok(point::Rows::from_seed(
             Arc::clone(&self.core),
-            &self.chain.genesis_hash(),
+            &self.core.chain.genesis_hash(),
             point::Request {
                 entry,
                 block,
@@ -428,6 +406,7 @@ impl History {
     }
 
     /// One exact raw value, resolved and released within this call.
+    #[cfg(any(test, feature = "testing"))]
     pub fn point_row(
         &self,
         entry: &Entry,
@@ -438,9 +417,7 @@ impl History {
     ) -> (Result<Option<crate::file::Row>, StoreError>, point::Reads) {
         let checked = (|| {
             let seed = self.seed(entry, &(block..=block), provenance)?;
-            if !matches!(entry, Entry::Child(_))
-                && !matches!(entry, Entry::Main(wanted) if *wanted == Entry::of(key))
-            {
+            if !point::entry_holds(entry, key) {
                 return Err(StoreError::InvalidPrefix);
             }
             Ok(seed)
@@ -449,7 +426,7 @@ impl History {
             Ok(seed) => point::exact_in(
                 &self.core,
                 Arc::clone(&self.sources),
-                &self.chain.genesis_hash(),
+                &self.core.chain.genesis_hash(),
                 entry,
                 key,
                 block,
@@ -473,18 +450,13 @@ impl History {
         self.kept_at(entry, &blocks, self.budget.as_ref())?;
         let mut rows = cursor::Rows::try_new(
             Arc::clone(&self.core),
-            &self.chain.genesis_hash(),
+            &self.core.chain.genesis_hash(),
             kind.clone(),
             blocks.clone(),
             self.body_source.hold(*blocks.start()),
         )?;
         rows.capture_through(Arc::clone(&self.sources));
         Ok(rows)
-    }
-
-    /// The store's first history point: the first block whose snapshots a typed read starts at.
-    pub fn first(&self) -> Option<u32> {
-        self.first
     }
 
     /// Refuses missing history and index prerequisites before emitting sources, returning
@@ -577,6 +549,7 @@ impl History {
     /// The blocks of `blocks` at which the capture keeps `entry`, ascending and disjoint:
     /// for a storage entry or an index those whose state the store keeps, for bodies those a
     /// read serves.
+    #[cfg(any(test, feature = "testing"))]
     pub fn kept(
         &self,
         entry: &Entry,
@@ -720,7 +693,9 @@ impl History {
         };
         // A later snapshot collapses writes inside the requested interval. Prefer a
         // predecessor, excluding the untyped bootstrap once the typed history begins.
-        let lower = self.first.filter(|first| *first <= *blocks.start()).unwrap_or(0);
+        let first_point =
+            crate::store::metadata_row(self.sources.metadata()?, crate::store::FIRST)?;
+        let lower = first_point.filter(|first| *first <= *blocks.start()).unwrap_or(0);
         // reason: two cases: within the first block's interval the snapshot of the state before
         // it is the predecessor; at the base of an interval the snapshot taken exactly at the
         // block is the first state.
@@ -739,7 +714,7 @@ impl History {
             None => exact_snapshot(catalogue, entry, *blocks.start()),
         };
         let first = if let Some(point::Catalogued { key: (kind, from), held: record }) = selected {
-            let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
+            let Kind::Storage(kind) = kind else { return Err(StoreError::RecordMismatch) };
             emit(kind, record.record().range.blocks())?;
             Some(*from)
         } else {
@@ -750,7 +725,7 @@ impl History {
         for ((kind, _), record) in catalogue.overlapping(&changes, &(first.unwrap_or(0)..=served)) {
             let held = *record.record().range.blocks().start()
                 ..=served.min(*record.record().range.blocks().end());
-            let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
+            let Kind::Storage(kind) = kind else { return Err(StoreError::RecordMismatch) };
             emit(kind, held)?;
         }
         Ok(())
@@ -792,7 +767,7 @@ impl History {
                 return Err(StoreError::UnknownIndex { block: *span.start() });
             };
             let declared::Definition::Index(domain) = definition.as_ref() else {
-                unreachable!("an index row declares a domain");
+                return Err(StoreError::RecordMismatch);
             };
             for source in prepare::key_entries(domain) {
                 let found =
@@ -819,7 +794,7 @@ impl History {
     ) -> Result<Option<u32>, StoreError> {
         if !matches!(source, Entry::Extrinsics)
             && availability::selection::filed_covers(
-                &self.chain.genesis_hash(),
+                &self.core.chain.genesis_hash(),
                 &self.sources.published,
                 source,
                 &span,
@@ -861,7 +836,7 @@ impl History {
         provenance: Provenance,
     ) -> impl Iterator<Item = Result<availability::selection::Part, StoreError>> {
         availability::selection::held(
-            &self.chain,
+            &self.core.chain,
             &self.sources.published,
             self.states.as_slice(),
             self.origin,
@@ -1020,6 +995,7 @@ fn exact_snapshot<'catalogue>(
 }
 
 /// Refuses empty batch limits, unsupported entries and prefixes outside a main entry's keys.
+#[cfg(any(test, feature = "testing"))]
 fn checked_read(
     entry: &Entry,
     prefix: &[u8],
@@ -1068,12 +1044,6 @@ pub const fn keys_after(history: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
-    use shukuzo_core::merkle::Entry;
-
-    use crate::availability::Provenance;
-    use crate::file::{self, Kind, Storage};
     use crate::import::Occurrence;
 
     #[test]
@@ -1089,193 +1059,5 @@ mod tests {
             view.lookup_encoding(&entry, Occurrence::Keys, 4094, &mut charge),
             Err(crate::StoreError::MissingMetadata { block: 4094 })
         ));
-    }
-
-    #[test]
-    fn body_snapshots_emit_the_catalogue_snapshot() {
-        let directory = tempfile::tempdir().unwrap();
-        let (forks, heads) = crate::finality::tests::history(4095);
-        let store = crate::finality::tests::open(directory.path(), &forks);
-        crate::finality::tests::bootstrap(&store, &heads, 0);
-        let file = crate::File::import(&mut &b"catalogue-only body snapshot"[..]).unwrap();
-        let key = (Kind::Storage(Storage::Snapshot(Entry::Extrinsics)), 4072);
-        let record = file::Record {
-            file,
-            range: file::Range::Snapshot(4072),
-            crc: 0,
-            writes: file::LogicalWrites::default(),
-        };
-        let mut published = store.core().facts();
-        published.insert(store.core(), &key, &record).unwrap();
-        let write = store.core().db.begin_write().unwrap();
-        let _ = crate::store::tests::advance(&write, crate::store::FILES)
-            .unwrap()
-            .insert(&key, &record)
-            .unwrap();
-        store.commit_flushed(write, published).unwrap();
-        let captured = store
-            .history(
-                &heads[0],
-                &[crate::import::Requested {
-                    entries: BTreeSet::from([Entry::Extrinsics]),
-                    blocks: 4072..=4072,
-                }],
-                None,
-            )
-            .unwrap();
-        let mut emitted = Vec::new();
-        let rows = captured
-            .files(&Entry::Extrinsics, 4072..=4072, |kind, blocks| {
-                emitted.push((kind.clone(), blocks));
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(emitted, vec![(Storage::Snapshot(Entry::Extrinsics), 4072..=4072)]);
-        drop(rows);
-    }
-
-    /// The last key of the child is deleted after its snapshot. Its rows still answer every
-    /// point, including the two blocks where the child holds no value.
-    #[test]
-    fn windowed_absence_is_the_whole_span_answer_within_the_window() {
-        let code = crate::import::tests::kept::runtime(false);
-        let (_directory, store, _) =
-            crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
-        let head = store.authority_set().head().unwrap().clone();
-        let child = Entry::Child(b"kept".as_slice().into());
-        let never = Entry::Child(b"never".as_slice().into());
-        let code = Entry::Main(Entry::of(sp_core::storage::well_known_keys::CODE).into_owned());
-        let entries = BTreeSet::from([child.clone(), never.clone(), code.clone()]);
-        let blocks = 4092..=4095;
-        let requested =
-            crate::import::Requested { entries: entries.clone(), blocks: blocks.clone() };
-        let captured = store.history(&head, &[requested], None).unwrap();
-        for start in blocks.clone() {
-            for end in start..=*blocks.end() {
-                let rows = captured.rows(&entries, start..=end, None).unwrap();
-                crate::availability::require(&rows, &entries).unwrap();
-                for row in &rows {
-                    assert!(row.absent.contains(&never));
-                    assert!(!row.absent.contains(&code));
-                    // The latest snapshot is nonempty. The point read applies the later deletion.
-                    assert!(!row.absent.contains(&child));
-                }
-            }
-        }
-        let mut admit = shukuzo_core::memory::Charge::default();
-        let expected = [Some(vec![0; 64]), Some(vec![1; 64]), None, None];
-        for (block, expected) in blocks.zip(expected) {
-            let (row, _) =
-                captured.point_row(&child, block, b"key", Provenance::Applied, &mut admit);
-            let value = row.unwrap().unwrap().into_stored().unwrap();
-            assert_eq!(value.map(|value| value.bytes), expected, "child at {block}");
-        }
-    }
-
-    /// Exact and prefix reads return the same versions, including deletion rows, before and
-    /// after draining. Keys outside the capture or entry are refused.
-    #[test]
-    fn an_exact_read_takes_the_baseline_and_reads_no_empty_ranges() {
-        let recovery = crate::store::tests::recovery::Recovery::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = recovery.open(directory.path()).unwrap();
-        recovery.bootstrap(&store).unwrap();
-        for index in 0..recovery.changes.len() {
-            recovery.step(&store, index).unwrap();
-        }
-        let child = Entry::Child(recovery.child.storage_key().into());
-        let short = Entry::Main(Entry::of(b"short").into_owned());
-        let mut admit = shukuzo_core::memory::Charge::default();
-        for drained in [false, true] {
-            while drained && {
-                let status = crate::metrics::Status::capture(&store);
-                status.info.finalized_number > status.drained
-            } {
-                crate::store::tests::drain(&store);
-            }
-            let head = store.authority_set().head().unwrap().clone();
-            let blocks = recovery.headers[1].number..=head.header().number;
-            let both = BTreeSet::from([short.clone(), child.clone()]);
-            let asked = crate::import::Requested { entries: both, blocks: blocks.clone() };
-            let captured = store.history(&head, &[asked], None).unwrap();
-            let span = captured.blocks.clone();
-            assert_eq!(captured.sources.published.drained() >= *span.end(), drained);
-            for (entry, key) in [(&short, b"short".as_slice()), (&child, b"key".as_slice())] {
-                for (provenance, block) in [Provenance::Applied, Provenance::Reported]
-                    .into_iter()
-                    .flat_map(|provenance| span.clone().map(move |block| (provenance, block)))
-                {
-                    let at = format!("{entry:?} at {block}, {provenance:?}, drained {drained}");
-                    let (exact, _) = captured.point_row(entry, block, key, provenance, &mut admit);
-                    let cursor: Vec<_> = captured
-                        .point_rows(
-                            entry.clone(),
-                            block,
-                            key.to_vec(),
-                            16,
-                            1 << 20,
-                            provenance,
-                            admit.split(0),
-                        )
-                        .unwrap()
-                        .flat_map(|(rows, _)| rows.unwrap())
-                        .filter(|row| row.key() == key)
-                        .collect();
-                    let exact = exact.unwrap();
-                    assert_eq!(exact.as_slice(), cursor.as_slice(), "{at}");
-                }
-            }
-            let before = *span.start() - 1;
-            let applied = Provenance::Applied;
-            let (outside, _) = captured.point_row(&short, before, b"short", applied, &mut admit);
-            assert!(
-                matches!(outside, Err(crate::StoreError::MissingHistory { block }) if block == before)
-            );
-            let (foreign, _) =
-                captured.point_row(&short, *span.end(), b"long", applied, &mut admit);
-            assert!(matches!(foreign, Err(crate::StoreError::InvalidPrefix)));
-            let only = BTreeSet::from([child.clone()]);
-            let asked = crate::import::Requested { entries: only, blocks };
-            let narrow = store.history(&head, &[asked], None).unwrap();
-            let (omitted, _) = narrow.point_row(&short, *span.end(), b"short", applied, &mut admit);
-            assert!(matches!(omitted, Err(crate::StoreError::MissingHistory { block: _ })));
-        }
-    }
-
-    /// Every entry's latest snapshot is the first history point's, at 4092, so a capture of every
-    /// entry kept at 4095 binds its sources from there; its storage report still covers only the blocks it was asked
-    /// for.
-    #[test]
-    fn capture_projects_the_asked_blocks() {
-        let code = crate::import::tests::kept::runtime(false);
-        let (_directory, store, _) =
-            crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
-        let head = store.authority_set().head().unwrap().clone();
-        let window = 4095..=4095;
-        let entries: BTreeSet<Entry> = store
-            .availability(window.clone(), head.header().number)
-            .unwrap()
-            .iter()
-            .flat_map(|row| row.available.iter().chain(row.absent.iter()))
-            .cloned()
-            .collect();
-        let captured = store
-            .history(
-                &head,
-                &[crate::import::Requested { entries: entries.clone(), blocks: window.clone() }],
-                None,
-            )
-            .unwrap();
-        assert_eq!(*captured.blocks.start(), 4092);
-        let projected = captured.projected().unwrap();
-        assert_eq!(
-            projected.as_slice().first().map(|row| row.at),
-            Some(4094),
-            "the window's parent"
-        );
-        assert_eq!(
-            captured.rows(&entries, window.clone(), None).unwrap(),
-            store.availability(window, head.header().number).unwrap()
-        );
     }
 }

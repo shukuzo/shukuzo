@@ -1584,22 +1584,6 @@ impl Core {
         Ok(Arc::new(self.publication(viewed, commit, self.db.begin_read()?)?))
     }
 
-    /// Return allocator-free blocks of the chain and state databases to the filesystem.
-    fn release_unused(&self) -> Result<(), StoreError> {
-        for (name, db) in [("state", &self.state), ("chain", &self.db)] {
-            match db.writer()?.release_unused_space()? {
-                redb::StorageRelease::Inactive | redb::StorageRelease::Released => {}
-                redb::StorageRelease::Unsupported => {
-                    log::warn!("{name} database filesystem cannot release unused blocks");
-                }
-                redb::StorageRelease::Failed(error) => {
-                    log::error!("could not release unused {name} database blocks: {error}");
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// The finalized position committed with the committed open rows.
     fn head(&self) -> Result<Option<(u32, H256)>, StoreError> {
         Ok(resume(&self.db.begin_read()?)?.committed.map(|head| (head.number, head.hash)))
@@ -2045,20 +2029,6 @@ impl redb::StorageBackend for FileBackend {
         self.file.set_len(len).map_err(self.failed("resize"))
     }
 
-    #[cfg(target_os = "linux")]
-    fn release_unused(&self, offset: u64, len: u64) -> std::io::Result<bool> {
-        match rustix::fs::fallocate(
-            &self.file,
-            rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE,
-            offset,
-            len,
-        ) {
-            Ok(()) => Ok(true),
-            Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => Ok(false),
-            Err(error) => Err(self.failed("release unused pages of")(std::io::Error::from(error))),
-        }
-    }
-
     fn sync_data(&self) -> std::io::Result<()> {
         crate::sync::data(self.writes.effects, &self.file, &self.path);
         self.writes.database_syncs.inc();
@@ -2155,15 +2125,13 @@ fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
 /// database and `state_cache` is the cache bytes of the state database.
 fn open_database(
     directory: &Path,
-    admitted: Admitted,
+    admitted: Box<admission::Existing>,
     database: &redb::Builder,
     state_cache: u64,
     chain: crate::chain::Request,
     pruning: pruning::Request,
     writes: &crate::metrics::Writes,
 ) -> Result<Opened, StoreError> {
-    let staged = matches!(admitted, Admitted::Staged(_));
-    let (Admitted::Published(admitted) | Admitted::Staged(admitted)) = admitted;
     let admission::Existing {
         db: inspected,
         state: inspected_state,
@@ -2175,22 +2143,10 @@ fn open_database(
     let (chain, pruning, changed) = open_chain(&read, chain, pruning, stored, identity)?;
     drop((read, inspected, inspected_state));
     let pending = directory.join("pending");
-    // reason: a creation that published its state is finished only once the pair and the request
-    // are known good, and its state's name is durable before the main is named beside it.
-    if staged {
-        block_times::create(directory)?;
-        crate::sync::directory(writes.effects, directory);
-        writes.directory_syncs.inc();
-        let destination = self::database(directory);
-        fs::hard_link(self::database(&pending), &destination)
-            .map_err(crate::error::access(&destination))?;
-    }
     // reason: a creation that named its main and stopped can leave the name unsynchronized beside
-    // the staged proof in `pending`; the name is made durable before this open writes the pair,
-    // makes the node directory or removes the proof.
-    if admission::present(&pending.join(admission::CREATING))?
-        || admission::present(&self::database(&pending))?
-    {
+    // its intent in `pending`; the name is made durable before this open writes the pair, makes
+    // the node directory or removes `pending`.
+    if admission::present(&pending.join(admission::CREATING))? {
         crate::sync::directory(writes.effects, directory);
         writes.directory_syncs.inc();
     }
@@ -2233,8 +2189,7 @@ struct Databases<'open> {
 }
 
 /// The databases `source` names in `directory`, with the lock the admission took: those of an
-/// existing store, created ones for a creating open holding `randomness`, and for a creating open
-/// those of a creation it finishes.
+/// existing store, or created ones for a creating open holding `randomness`.
 fn open_source(
     directory: &Path,
     source: admission::Source,
@@ -2249,7 +2204,7 @@ fn open_source(
             let opened = match randomness {
                 Some(_) => open_database(
                     directory,
-                    Admitted::Published(admitted),
+                    admitted,
                     builder,
                     state_cache,
                     request,
@@ -2275,32 +2230,10 @@ fn open_source(
             )?;
             Ok((lock, opened))
         }
-        // reason: only a creating open finishes a creation; another finds no store.
-        admission::Source::Unnamed { lock, admitted } if randomness.is_some() => {
-            let admitted = Admitted::Staged(admitted);
-            let opened = open_database(
-                directory,
-                admitted,
-                builder,
-                state_cache,
-                request,
-                requested,
-                writes,
-            )?;
-            Ok((lock, opened))
-        }
-        admission::Source::Absent | admission::Source::Unnamed { lock: _, admitted: _ } => {
+        admission::Source::Absent => {
             Err(StoreError::MissingStore { path: PathBuf::from(directory) })
         }
     }
-}
-
-/// An admitted pair, with where its main database is named.
-enum Admitted {
-    /// The main database is named.
-    Published(Box<admission::Existing>),
-    /// The main database is a creation's staged one, named once the open is known to succeed.
-    Staged(Box<admission::Existing>),
 }
 
 /// Creates the store in `directory`, with the pruning asked for and the identity `randomness`
@@ -2314,29 +2247,22 @@ fn create_database(
     randomness: &Randomness,
     writes: &crate::metrics::Writes,
 ) -> Result<Opened, StoreError> {
-    // reason: a store is named only after its first transaction is synchronized, so power
-    // lost while creating it leaves no store, and the next open creates it again. Admission
-    // left here only an unfinished creation that published no state, whose staged databases are
-    // its own and go.
+    // reason: a store is named only after its first transaction and state database are
+    // synchronized, so power lost while creating it leaves no store, and the next creating open
+    // discards the interrupted creation and creates again.
     let pending = directory.join("pending");
-    // reason: a staged main proves a published state for as long as it is named, so a state an
-    // earlier binary unlinked without synchronizing is durably absent before the staged main goes.
-    let staged_main = pending.join("store.redb");
-    if staged_main.try_exists().map_err(crate::error::access(&staged_main))? {
-        crate::sync::directory(writes.effects, directory);
-        writes.directory_syncs.inc();
-    }
-    let mut staged = false;
-    for name in ["store.redb", view::FILE] {
-        staged |= discarded(&pending.join(name))?;
-    }
-    if staged {
-        crate::sync::directory(writes.effects, &pending);
-        writes.directory_syncs.inc();
-    }
     let creating_dir = pending.join(admission::CREATING);
     fs::create_dir_all(&creating_dir).map_err(crate::error::access(&creating_dir))?;
-    // reason: a staged database can only be discarded when its creation intent is durable.
+    // reason: a staged or published state database can only be discarded when its creation intent
+    // is durable.
+    for path in [
+        directory.join(view::FILE),
+        directory.join(block_times::FILE),
+        pending.join("store.redb"),
+        pending.join(view::FILE),
+    ] {
+        let _ = discarded(&path)?;
+    }
     for path in [&pending, directory] {
         crate::sync::directory(writes.effects, path);
         writes.directory_syncs.inc();
@@ -2349,14 +2275,11 @@ fn create_database(
     // requests both counts of every store it creates.
     let pruning = pruning.over(&Pruning::default());
     initialize(&db, &chain, &pruning, &randomness.identity, writes)?;
-    // reason: the staged main name must be recoverable before the companion can be published.
-    crate::sync::directory(writes.effects, &pending);
-    writes.directory_syncs.inc();
     block_times::create(directory)?;
     let state = view::create(directory, &builder(state_cache), &randomness.identity, writes)?;
-    // reason: keep the staged name until the published name is durable. The next open can
-    // identify the synchronized companion even if the published main name was interrupted.
-    fs::hard_link(&creating, &store_file).map_err(crate::error::access(&store_file))?;
+    // reason: `state.redb` and `block_times` are synchronized in `directory` by `view::create`
+    // before `store.redb` is named beside them.
+    fs::rename(&creating, &store_file).map_err(crate::error::access(&store_file))?;
     crate::sync::directory(writes.effects, directory);
     writes.directory_syncs.inc();
     let (db, state) = (Db::Writer(db), Db::Writer(state));
@@ -4361,13 +4284,6 @@ impl Store {
         chain: Arc<Chain>,
         registry: Option<&Registry>,
     ) -> Result<Arc<Self>, StoreError> {
-        // reason: a reader frees no pages.
-        if cfg!(target_os = "linux")
-            && let (Db::Writer(db), Db::Writer(state)) = (&parts.db, &parts.state)
-        {
-            db.track_storage_releases();
-            state.track_storage_releases();
-        }
         let histograms = match registry {
             Some(_) => Some(Metrics::build()?),
             None => None,
@@ -5819,9 +5735,6 @@ impl Store {
             if first <= end && close::gap::blocks(self, first..=end)? {
                 close::gap::bodies(self, first..=end)?;
             }
-        }
-        if closed.is_some() {
-            self.core.release_unused()?;
         }
         let files = self.core.files.write();
         prune::retired(self, &files)?;

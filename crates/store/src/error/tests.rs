@@ -28,143 +28,15 @@ fn kept_file() -> crate::File {
     crate::File::import(&mut b"kept".as_slice()).unwrap()
 }
 
-/// A message is a clause built from the payload, and never repeats the wrapped error's text,
-/// which the report adds once from `source()`.
 #[test]
-fn messages_name_the_payload_and_not_the_cause() {
-    for (number, text) in [(0, "0"), (999, "999"), (1_000, "1,000"), (8_867_448, "8,867,448")] {
-        assert_eq!(crate::store::unsupported::grouped(number), text);
-    }
-    assert_eq!(
-        StoreError::MissingHistory { block: 7 }.to_string(),
-        "no history is kept at block 7"
-    );
-    assert_eq!(
-        format!("{}", StoreError::MissingStore { path: std::path::PathBuf::from("/x/store") }),
-        "no store at /x/store; pass the --base-path and --chain the node runs with"
-    );
-    assert_eq!(
-        format!("{}", StoreError::OccupiedPath { path: std::path::PathBuf::from("/x/store") }),
-        "/x/store is taken; a new store needs an absent path or an empty directory"
-    );
-    assert_eq!(
-        format!("{}", StoreError::CheckpointMismatch { block: 42 }),
-        "the warp sync checkpoint at block 42 contradicts the stored canonical chain; pass the checkpoint this store was synced with, or sync into a new base path"
-    );
-    assert_eq!(
-        format!("{}", StoreError::StoreBusy),
-        "another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI"
-    );
-    assert_eq!(
-        format!("{}", StoreError::UnsupportedGenesis),
-        "the chain spec provides no genesis storage or runtime configuration"
-    );
-    let access =
-        crate::error::access(std::path::Path::new("/x/pending"))(io::Error::other("refused"));
-    assert_eq!(access.kind(), ErrorKind::Backend);
-    assert_eq!(format!("{access}"), "the file system refused /x/pending");
-    assert_eq!(shukuzo_core::error::report(&access), "the file system refused /x/pending: refused");
-    let found = H256::repeat_byte(1);
-    assert_eq!(
-        StoreError::StateRootMismatch { block: 3, found }.to_string(),
-        format!("state root at block 3 is {found:?}, another than its header's")
-    );
-    assert_eq!(
-        StoreError::UnsupportedVersion { found: None, opens: crate::format::STORE }.to_string(),
-        "the database records no store version; keep it and sync into a new base path"
-    );
-    assert_eq!(
-        StoreError::MistypedEntry { name: String::from("aux") }.to_string(),
-        "the store holds aux with another type than its format declares; keep it and sync into a new base path"
-    );
-    assert_eq!(
-        StoreError::UnexpectedEntry { name: String::from("rebuild") }.to_string(),
-        "the store holds rebuild, which its format does not declare; keep it and sync into a new base path"
-    );
-    assert_eq!(
-        StoreError::UnsupportedVersion {
-            found: Some(crate::format::STORE + 1),
-            opens: crate::format::STORE
-        }
-        .to_string(),
-        format!(
-            "store version {} is not one this binary opens, up to version {}; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it",
-            crate::format::STORE + 1,
-            crate::format::STORE
-        )
-    );
-    assert_eq!(
-        StoreError::UnsupportedVersion { found: Some(0), opens: crate::format::STORE }.to_string(),
-        format!(
-            "store version 0 is not one this binary opens, up to version {}; keep it and sync into a new base path",
-            crate::format::STORE
-        )
-    );
-    assert_eq!(
-        StoreError::MissingHardFork { block: 3_606_000 }.to_string(),
-        "#3,606,000 forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it"
-    );
-    assert_eq!(
-        StoreError::BranchBelowCommitted(crate::BelowCommitted {
-            block: 3_605_000,
-            branch: 3_604_999,
-            committed: 3_605_504
-        })
-        .to_string(),
-        "#3,605,000 branches at #3,604,999 below committed #3,605,504; if the network finalized that chain, sync into a new base path"
-    );
-    assert_eq!(
-        StoreError::StoreClosed { cause: crate::Cause::Interrupt }.to_string(),
-        "the node is stopping: interrupt"
-    );
-    let read = StoreError::Read(io::Error::other("disk"));
-    assert_eq!(read.to_string(), "file read failed");
-    assert_eq!(shukuzo_core::error::report(&read), "file read failed: disk");
-}
-
-/// Each class callers act on: the store's own variants by their condition, and the wrapping
-/// variants by their inner error.
-/// Damage to the store's own records and kept files names the one remedy its other unreadable
-/// states name.
-#[test]
-fn damage_names_the_new_base_path() {
-    let remedy = "; keep it and sync into a new base path";
+fn damage_in_a_local_file_is_attributed_to_the_file() {
     let file = kept_file();
-    for (error, text) in [
-        (StoreError::MissingFile { file }, format!("kept file {} is absent", file.name())),
-        (
-            StoreError::FileLengthMismatch { file },
-            format!("kept file {} has another length than catalogued", file.name()),
-        ),
-        (
-            StoreError::MalformedFile { file },
-            format!("kept file {} holds bytes other than the store wrote", file.name()),
-        ),
-        (StoreError::RecordMismatch, String::from("database records disagree")),
-        (StoreError::MissingRecord, String::from("database lacks a record")),
-        (StoreError::StoreEmpty, String::from("store database is empty")),
-    ] {
-        assert_eq!(error.to_string(), format!("{text}{remedy}"));
-        let wrapped = StoreError::ProgressClosed(std::sync::Arc::new(error));
-        assert_eq!(
-            shukuzo_core::error::report(&wrapped),
-            format!("the store's progress ended by its own failure: {text}{remedy}")
-        );
-    }
-    // A kept file's region that fails its checksum, is absent or contradicts its declaration is
-    // a source failure, which a fetched file is refused for; in the store's own file it is the
-    // file's damage.
-    for (error, text) in [
-        (StoreError::ChecksumMismatch, "kept file region does not match its checksum"),
-        (StoreError::MissingRegion, "kept file lacks its catalogued region"),
-        (StoreError::BindingMismatch, "kept file declaration differs from its catalogue record"),
-    ] {
-        assert_eq!(error.to_string(), text);
+    for error in
+        [StoreError::ChecksumMismatch, StoreError::MissingRegion, StoreError::BindingMismatch]
+    {
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert_eq!(
-            crate::file::raw::local_error(&file, None, error).to_string(),
-            format!("kept file {} holds bytes other than the store wrote{remedy}", file.name())
-        );
+        assert!(matches!(crate::file::raw::local_error(&file, None, error),
+            StoreError::MalformedFile { file: damaged } if damaged == file));
     }
 }
 

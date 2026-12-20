@@ -4,6 +4,7 @@ use core::marker::PhantomData;
 use std::sync::Arc;
 
 use datafusion::common::DataFusionError;
+use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle;
 use shukuzo_store::ladder::{self, PageError, Seek, StateCache, StateFetch};
 use sp_core::H256;
@@ -89,7 +90,13 @@ impl Calls {
                 &mut slot.insert((block, opened)).1
             }
         };
-        Ok(Remote { client: &self.client, opened, cache: StateCache::default() })
+        Ok(Remote {
+            client: &self.client,
+            opened,
+            cache: StateCache::new(&Arc::new(
+                Budget::try_new(crate::boundary::CALL_BYTES).expect("the call budget is positive"),
+            )),
+        })
     }
 }
 

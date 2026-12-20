@@ -1238,7 +1238,7 @@ fn packed_dictionary_compresses_every_region_with_one_context() {
     let mut regions = Vec::new();
     directory
         .visit(&output, |region| {
-            regions.push(region);
+            regions.push(region.clone());
             Ok(())
         })
         .unwrap();

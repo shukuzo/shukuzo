@@ -44,12 +44,6 @@ impl Pallet {
     pub fn entries(&self) -> Entries<'_> {
         Entries(self.storage.iter())
     }
-
-    /// The name and identity of the storage entry at `index` in declaration order.
-    pub fn entry(&self, index: usize) -> Option<(&str, &Entry)> {
-        let declaration = self.storage.get(index)?;
-        Some((declaration.name.as_str(), &declaration.entry))
-    }
 }
 
 /// The storage entries of a [`Pallet`], in declaration order.

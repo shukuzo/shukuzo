@@ -318,8 +318,6 @@ pub enum StoreError {
     InvalidChildRoot,
     /// A code substitute's block number is invalid.
     InvalidCodeSubstitute,
-    /// A batch's columns are not the ones its decoder declares.
-    InvalidColumns,
     /// A cursor is read before its direction or prefix is selected, or after it started.
     InvalidCursor,
     /// An offset, a length or an extent of a kept file lies outside its bounds.
@@ -658,11 +656,6 @@ pub enum StoreError {
         /// The code's hash.
         hash: H256,
     },
-    /// The storage entry is not declared at `block`.
-    UnknownEntry {
-        /// The block number.
-        block: u32,
-    },
     /// The index is not a candidate at `block`.
     UnknownIndex {
         /// The block number.
@@ -673,8 +666,6 @@ pub enum StoreError {
         /// The block number.
         block: u32,
     },
-    /// The metadata identity is not recorded with portable types.
-    UnknownMetadata,
     /// The metadata names type `id`, which its registry does not hold.
     UnknownType {
         /// The type id.
@@ -801,9 +792,7 @@ impl StoreError {
             | Self::RegisterMetrics(_)
             | Self::StoreBusy
             | Self::UnexpectedState
-            | Self::UnknownEntry { block: _ }
             | Self::UnknownIndex { block: _ }
-            | Self::UnknownMetadata
             | Self::UnsupportedEntry
             | Self::UnsupportedJustification
             | Self::UnsupportedRequest
@@ -847,7 +836,6 @@ impl StoreError {
             | Self::InvalidCheckpoint
             | Self::InvalidChildRoot
             | Self::InvalidCodeSubstitute
-            | Self::InvalidColumns
             | Self::InvalidExtent
             | Self::InvalidHardForks
             | Self::InvalidHeaderPath
@@ -1098,7 +1086,6 @@ impl StoreError {
             Self::InvalidCheckpoint => output.write_str("warp sync checkpoint is invalid"),
             Self::InvalidChildRoot => output.write_str("child root is not a 32-byte hash"),
             Self::InvalidCodeSubstitute => output.write_str("code substitute block number is invalid"),
-            Self::InvalidColumns => output.write_str("batch columns differ from the decoder's"),
             Self::InvalidCursor => output.write_str("cursor is read out of order"),
             Self::InvalidExtent => output.write_str("kept file extent lies outside its bounds"),
             Self::InvalidExtrinsic(_) => output.write_str("extrinsic does not decode"),
@@ -1292,15 +1279,11 @@ impl StoreError {
             ),
             Self::UnknownBlock { hash } => write!(output, "block {hash:#x} is unknown"),
             Self::UnknownCode { hash } => write!(output, "runtime code {hash:#x} is not kept"),
-            Self::UnknownEntry { block } => {
-                write!(output, "storage entry is not declared at block {block}")
-            }
             Self::KeysPending { block } => write!(output, "Key membership changed at block {block} and the keys index from that block is still being written."),
             Self::UnknownIndex { block } => write!(output, "index is not a candidate at block {block}"),
             Self::UnknownJustification { block } => {
                 write!(output, "no justification of block {block} is kept")
             }
-            Self::UnknownMetadata => output.write_str("metadata is not recorded with portable types"),
             Self::UnreadDeclaration(reason) => write!(output, "{reason}"),
             Self::UnknownType { id } => write!(output, "metadata type {id} does not exist"),
             Self::Unpreparable(code) => crate::store::unsupported::lacking(output, code),
@@ -1458,7 +1441,6 @@ impl error::Error for StoreError {
             | Self::InvalidCheckpoint
             | Self::InvalidChildRoot
             | Self::InvalidCodeSubstitute
-            | Self::InvalidColumns
             | Self::InvalidCursor
             | Self::InvalidExtent
             | Self::InvalidHardForks
@@ -1538,11 +1520,9 @@ impl error::Error for StoreError {
             | Self::UnexpectedState
             | Self::UnknownBlock { hash: _ }
             | Self::UnknownCode { hash: _ }
-            | Self::UnknownEntry { block: _ }
             | Self::KeysPending { block: _ }
             | Self::UnknownIndex { block: _ }
             | Self::UnknownJustification { block: _ }
-            | Self::UnknownMetadata
             | Self::UnknownType { id: _ }
             | Self::UnreadDeclaration(_)
             | Self::UnsupportedChange

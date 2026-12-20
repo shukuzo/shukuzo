@@ -61,13 +61,6 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     /// Writes the specified array to the storage.
     fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), io::Error>;
 
-    /// Release allocated filesystem blocks inside this byte range without changing file length.
-    /// Called only for allocator-free pages during an explicit durable reclamation.
-    /// Return `Ok(false)` if the backend does not support releasing storage.
-    fn release_unused(&self, _offset: u64, _len: u64) -> core::result::Result<bool, io::Error> {
-        Ok(false)
-    }
-
     /// Release any resources held by the backend
     ///
     /// Note: redb will not access the backend after calling this method and will call it exactly
@@ -76,19 +69,6 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     fn close(&self) -> core::result::Result<(), io::Error> {
         Ok(())
     }
-}
-
-/// A successfully committed maintenance transaction's physical storage outcome.
-#[derive(Debug)]
-pub enum StorageRelease {
-    /// Tracking was never enabled or was disabled after the backend reported no support.
-    Inactive,
-    /// The backend accepted every eligible range, including when there were none.
-    Released,
-    /// The backend does not support releasing storage. Subsequent calls return `Inactive`.
-    Unsupported,
-    /// Releasing storage failed after the maintenance transaction committed.
-    Failed(StorageError),
 }
 
 pub trait TableHandle: Sealed {
@@ -810,22 +790,6 @@ impl Database {
             data_root,
             system_root,
         )?)
-    }
-
-    /// Track pages freed from this point on for [`Self::release_unused_space`].
-    /// This tracking lasts for the lifetime of this open database.
-    pub fn track_storage_releases(&self) {
-        self.mem.track_storage_releases();
-    }
-
-    /// Ask the backend to release pages freed since the last request or the start of tracking.
-    /// Readers and savepoints keep their snapshots. Committing the allocator transaction can
-    /// fail independently of the physical release reported by [`StorageRelease`].
-    pub fn release_unused_space(&self) -> core::result::Result<StorageRelease, Error> {
-        if !self.mem.tracking_storage_releases() {
-            return Ok(StorageRelease::Inactive);
-        }
-        Ok(self.begin_write()?.commit_and_release()?)
     }
 
     /// Compacts the database file

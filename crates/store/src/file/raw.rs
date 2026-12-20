@@ -213,31 +213,31 @@ pub struct Reads {
 /// content size present and equal to the declared decoded length, no checksum, no dictionary id,
 /// single segment or a window at most the decoded length, and the frame ending at its length.
 pub(crate) fn frame_header(frame: &[u8], decoded: u32) -> Result<(), StoreError> {
-    let [0x28, 0xB5, 0x2F, 0xFD, descriptor, rest @ ..] = frame else { return Err(refused()) };
+    let [0x28, 0xB5, 0x2F, 0xFD, descriptor, rest @ ..] = frame else {
+        return Err(StoreError::MalformedFrame);
+    };
     let single = descriptor & 0x20 != 0;
     // The low bits are the dictionary id flag, the checksum flag and a reserved bit.
     if descriptor & 0x0F != 0 {
-        return Err(refused());
+        return Err(StoreError::MalformedFrame);
     }
     if !single {
-        let Some(window) = rest.first() else { return Err(refused()) };
+        let Some(window) = rest.first() else { return Err(StoreError::MalformedFrame) };
         let base = 1_u64.unbounded_shl(10 + u32::from(window >> 3_u8));
         if base + (base / 8) * u64::from(window & 7) > u64::from(decoded) {
-            return Err(refused());
+            return Err(StoreError::MalformedFrame);
         }
     }
-    let Ok(content) = zstd::zstd_safe::get_frame_content_size(frame) else { return Err(refused()) };
+    let Ok(content) = zstd::zstd_safe::get_frame_content_size(frame) else {
+        return Err(StoreError::MalformedFrame);
+    };
     let Ok(compressed) = zstd::zstd_safe::find_frame_compressed_size(frame) else {
-        return Err(refused());
+        return Err(StoreError::MalformedFrame);
     };
     if content != Some(u64::from(decoded)) || compressed != frame.len() {
-        return Err(refused());
+        return Err(StoreError::MalformedFrame);
     }
     Ok(())
-}
-
-fn refused() -> StoreError {
-    StoreError::MalformedFrame
 }
 
 /// The native block payload's header and borrowed `block::Proofs` bytes.
@@ -804,7 +804,7 @@ impl Encoder {
             CParameter::ChecksumFlag(false),
             CParameter::DictIdFlag(false),
         ] {
-            let _ = context.set_parameter(parameter).map_err(failure)?;
+            let _ = context.set_parameter(parameter).map_err(StoreError::Compress)?;
         }
         Ok(Self { context, output: Vec::new() })
     }
@@ -820,13 +820,9 @@ impl Encoder {
             return Err(StoreError::OutOfMemory);
         };
         // reason: zstd-safe writes into the reserved capacity and sets the length it wrote.
-        let _ = self.context.compress2(&mut self.output, raw).map_err(failure)?;
+        let _ = self.context.compress2(&mut self.output, raw).map_err(StoreError::Compress)?;
         Ok(&self.output)
     }
-}
-
-fn failure(error: usize) -> StoreError {
-    StoreError::Compress(error)
 }
 
 pub(crate) fn checksum(bytes: &[u8]) -> u32 {

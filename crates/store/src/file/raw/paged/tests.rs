@@ -137,7 +137,9 @@ pub(crate) fn written(rows: &[Row], domain: Domain) -> (std::fs::File, Descripto
         rows.iter().cloned().try_for_each(&mut *sink)
     };
     let mut sample = Sample::EMPTY;
-    sample.region(PayloadKind::Storage, domain, Source::Rows(&mut source)).unwrap();
+    paged::write::Sampling { sample: &mut sample }
+        .region(PayloadKind::Storage, domain, Source::Rows(&mut source))
+        .unwrap();
     let dictionary = sample.train().unwrap();
     let (file, descriptor) =
         region(&dictionary, PayloadKind::Storage, domain, false, Source::Rows(&mut source));
@@ -571,7 +573,7 @@ fn damage_to_every_section_is_refused() {
         Some(Cached {
             file: identity,
             cache: Arc::new(Cache::new(64 << 20)),
-            checked: Some(Arc::clone(&checked)),
+            checked: Arc::clone(&checked),
         }),
     )
     .unwrap();
@@ -605,7 +607,7 @@ fn wrong_places_refuse_without_marking_damage() {
         Some(Cached {
             file: identity,
             cache: Arc::new(Cache::new(64 << 20)),
-            checked: Some(Arc::clone(&checked)),
+            checked: Arc::clone(&checked),
         }),
     )
     .unwrap();
@@ -652,7 +654,7 @@ fn cached_page_indexes_are_reused_without_rereading() {
             descriptor.clone(),
             dictionary_at(&descriptor),
             BUDGET,
-            Some(Cached { file: identity, cache: Arc::clone(&cache), checked: None }),
+            Some(Cached { file: identity, cache: Arc::clone(&cache), checked: Arc::default() }),
         )
         .unwrap()
     };
@@ -688,7 +690,7 @@ fn cached_pages_are_shared_without_copying() {
             descriptor.clone(),
             dictionary_at(&descriptor),
             BUDGET,
-            Some(Cached { file: identity, cache: Arc::clone(&cache), checked: None }),
+            Some(Cached { file: identity, cache: Arc::clone(&cache), checked: Arc::default() }),
         )
         .unwrap()
     };
@@ -1875,7 +1877,7 @@ fn dictionary_training_keeps_a_bounded_heap() {
         })
         .take(2 * paged::SAMPLE / 3_000)
         .collect::<Vec<_>>();
-    sample
+    paged::write::Sampling { sample: &mut sample }
         .region(
             PayloadKind::Storage,
             Domain { first: 0, last: 9 },
@@ -2278,7 +2280,7 @@ fn array_index_cache_charges_both_allocations_and_leaves_evicted_readers_usable(
             descriptor.clone(),
             None,
             BUDGET,
-            Some(Cached { file: identity, cache: Arc::clone(&cache), checked: None }),
+            Some(Cached { file: identity, cache: Arc::clone(&cache), checked: Arc::default() }),
         )
         .unwrap();
         let arrays = reader.arrays.as_ref().unwrap();

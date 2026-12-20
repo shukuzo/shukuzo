@@ -382,29 +382,6 @@ fn a_path_another_creator_made_empty_syncs_its_parent() {
     drop(store);
 }
 
-/// An interrupted creation whose published state is gone and whose staged main remains is
-/// discarded with the store directory synchronized first, so the state's absence is durable before
-/// the staged main that proved it goes, whatever this process saw of the state.
-#[test]
-fn an_interrupted_creation_syncs_its_directory_before_its_staged_main_goes() {
-    let parent = shukuzo_test_utils::directory::scratch();
-    let root = parent.path().join("store");
-    let pending = root.join("pending");
-    fs::create_dir_all(pending.join(crate::store::admission::CREATING)).unwrap();
-    fs::write(pending.join("store.redb"), b"staged").unwrap();
-    let observed = Observed::install(parent.path());
-    let store = open(&root, &Signed::new(), None).unwrap();
-    let root = fs::canonicalize(&root).unwrap();
-    let directories = observed.directories.lock().clone();
-    let first = |directory: &Path| directories.iter().position(|named| named == directory);
-    assert!(
-        first(&root)
-            .is_some_and(|at| first(&root.join("pending")).is_some_and(|staged| at < staged)),
-        "{directories:?}"
-    );
-    drop(store);
-}
-
 /// The database's backend counts each byte redb writes through it and each synchronization.
 #[test]
 fn database_backend_counts_every_write() {

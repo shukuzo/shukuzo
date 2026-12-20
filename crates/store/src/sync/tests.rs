@@ -141,30 +141,9 @@ fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
     }
 }
 
-/// The database syncs that release storage after publication on this filesystem.
-fn maintenance_syncs(directory: &Path) -> &'static [Synced] {
-    cfg_select! {
-        target_os = "linux" => {
-            let mut file = tempfile::tempfile_in(directory).unwrap();
-            std::io::Write::write_all(&mut file, &[0; 4096]).unwrap();
-            let flags = rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE;
-            match rustix::fs::fallocate(&file, flags, 0, 4096) {
-                Ok(()) => &[Synced::State, Synced::State, Synced::Chain, Synced::Chain],
-                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => &[],
-                Err(error) => panic!("cannot check storage release on the store filesystem: {error}"),
-            }
-        }
-        _ => {
-            let _ = directory;
-            &[]
-        }
-    }
-}
-
-/// Closing syncs each file once before its record, applies the state, publishes the range,
-/// then makes each database's storage release durable where the filesystem supports it.
+/// Closing syncs each file once before its record, applies the state, and publishes the range.
 #[test]
-fn closing_a_range_syncs_its_files_and_publishes_before_releasing_storage() {
+fn closing_a_range_syncs_its_files_and_publishes() {
     let blocks = limits::SEGMENT_BLOCKS;
     let key = |index: u32| [[7; 32].as_slice(), &index.to_be_bytes()].concat();
     let written = |number: u32| -> StorageCollection {
@@ -225,10 +204,7 @@ fn closing_a_range_syncs_its_files_and_publishes_before_releasing_storage() {
             // The record of the closed range: without it, recovery closes the range again.
             Synced::Chain,
             Synced::Chain,
-        ]
-        .into_iter()
-        .chain(maintenance_syncs(&store.core().directory).iter().cloned())
-        .collect::<Vec<_>>(),
+        ],
         "{synced:#?}"
     );
     assert_eq!(

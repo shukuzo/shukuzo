@@ -963,12 +963,12 @@ pub(crate) fn value_of<
                     crate::import::history::point::select_files(
                         publication.core(),
                         chain,
-                        Arc::clone(published),
+                        published,
                         &crate::import::history::point::EntryKey { entry: selected, key },
                         block,
                         admit,
                         None,
-                        either::Either::Left(selection),
+                        selection,
                     )
                 })
         } else {
@@ -1144,6 +1144,67 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
+    /// The selection of `entry` at `block` from `published`: one catalogue lookup.
+    pub(crate) fn try_new(
+        published: &Committed,
+        block: u32,
+        entry: &Entry,
+        key_bytes: usize,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<Self, StoreError> {
+        let latest = holding::latest(&published.published.catalogue, entry, block);
+        let sources = holding::bounded(&published.published, latest, block);
+        let mut charge = crate::import::charge(budget, 0)?;
+        let snapshot = match sources.snapshot() {
+            Some(Catalogued { key: row, held: kept }) => {
+                charge.grow(
+                    size_of::<crate::pin::RangeFile>()
+                        + parity_scale_codec::Encode::encoded_size(entry),
+                )?;
+                Some((
+                    row.1,
+                    Opened::held(
+                        Arc::new(crate::pin::RangeFile::new(row.clone(), kept.clone())),
+                        budget,
+                    ),
+                ))
+            }
+            None => None,
+        };
+        let child = match entry {
+            Entry::Child(child) => {
+                let prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
+                let Some(length) = prefix.len().checked_add(child.len()) else {
+                    return Err(StoreError::SizeOverflow);
+                };
+                let _working_guard = crate::import::charge(budget, length)?;
+                let prefixed = [prefix, child.as_ref()].concat();
+                let Some(capacity) =
+                    length.checked_add(crate::import::history::point::NATIVE_TUPLE_LENGTH_BYTES)
+                else {
+                    return Err(StoreError::SizeOverflow);
+                };
+                charge.grow(capacity)?;
+                let mut encoded = <(&'static [u8], &'static [u8]) as redb::Value>::as_bytes(&(
+                    prefixed.as_slice(),
+                    &[][..],
+                ));
+                let stem = encoded.len();
+                charge.reserve(&mut encoded, key_bytes)?;
+                let tables = crate::state::flat::CHILDREN;
+                charge.grow(
+                    tables.head.name().len()
+                        + tables.values.name().len()
+                        + tables.graves.name().len(),
+                )?;
+                let head = child_table(published, tables.head)?;
+                Some(ChildFlat { head, values: None, graves: None, encoded, prefix: stem })
+            }
+            Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
+        };
+        Ok(Self { boundary: sources.boundary(), snapshot, ranges: Vec::new(), child, charge })
+    }
+
     /// [`holding::HistoryAnchor::boundary`] of the selection's sources.
     pub(crate) fn boundary(&self) -> Option<u32> {
         self.boundary
@@ -1228,67 +1289,6 @@ impl Selection {
         let (_, opened) =
             self.ranges.get_mut(at).expect("the position came from Self::files of this selection");
         opened.get_mut(index).expect("the index came from the files Self::files returned")
-    }
-
-    /// The selection of `entry` at `block` from `published`: one catalogue lookup.
-    fn try_new(
-        published: &Committed,
-        block: u32,
-        entry: &Entry,
-        key_bytes: usize,
-        budget: Option<&Arc<Budget>>,
-    ) -> Result<Self, StoreError> {
-        let latest = holding::latest(&published.published.catalogue, entry, block);
-        let sources = holding::bounded(&published.published, latest, block);
-        let mut charge = crate::import::charge(budget, 0)?;
-        let snapshot = match sources.snapshot() {
-            Some(Catalogued { key: row, held: kept }) => {
-                charge.grow(
-                    size_of::<crate::pin::RangeFile>()
-                        + parity_scale_codec::Encode::encoded_size(entry),
-                )?;
-                Some((
-                    row.1,
-                    Opened::held(
-                        Arc::new(crate::pin::RangeFile::new(row.clone(), kept.clone())),
-                        budget,
-                    ),
-                ))
-            }
-            None => None,
-        };
-        let child = match entry {
-            Entry::Child(child) => {
-                let prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-                let Some(length) = prefix.len().checked_add(child.len()) else {
-                    return Err(StoreError::SizeOverflow);
-                };
-                let _working_guard = crate::import::charge(budget, length)?;
-                let prefixed = [prefix, child.as_ref()].concat();
-                let Some(capacity) =
-                    length.checked_add(crate::import::history::point::NATIVE_TUPLE_LENGTH_BYTES)
-                else {
-                    return Err(StoreError::SizeOverflow);
-                };
-                charge.grow(capacity)?;
-                let mut encoded = <(&'static [u8], &'static [u8]) as redb::Value>::as_bytes(&(
-                    prefixed.as_slice(),
-                    &[][..],
-                ));
-                let stem = encoded.len();
-                charge.reserve(&mut encoded, key_bytes)?;
-                let tables = crate::state::flat::CHILDREN;
-                charge.grow(
-                    tables.head.name().len()
-                        + tables.values.name().len()
-                        + tables.graves.name().len(),
-                )?;
-                let head = child_table(published, tables.head)?;
-                Some(ChildFlat { head, values: None, graves: None, encoded, prefix: stem })
-            }
-            Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
-        };
-        Ok(Self { boundary: sources.boundary(), snapshot, ranges: Vec::new(), child, charge })
     }
 }
 

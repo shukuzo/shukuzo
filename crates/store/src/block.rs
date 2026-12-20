@@ -127,16 +127,6 @@ pub(crate) fn version(stored: Option<bool>) -> Option<StateVersion> {
     stored.map(|v1| if v1 { StateVersion::V1 } else { StateVersion::V0 })
 }
 
-fn write_body(
-    table: &mut Table<'_, Key, &'static [u8]>,
-    key: &Key,
-    version: StateVersion,
-    body: &[u8],
-) -> Result<bool, StoreError> {
-    let _ = table.insert(*key, body)?;
-    Ok(version == StateVersion::V1)
-}
-
 /// The error a malformed body refuses with: kept damage for the open row, a malformed source row
 /// for a body file's row, whose reader marks its file damaged.
 pub(crate) type Refuse = fn() -> StoreError;
@@ -276,21 +266,23 @@ pub(crate) fn insert<'proof, Incoming: IntoIterator<Item = (ConsensusEngineId, &
     let mut incoming = justifications.into_iter().peekable();
     let key = Key { number: header.number, hash: hash.0 };
     let existing = table.get(key)?;
-    let Some(previous) = existing.as_ref().map(AccessGuard::value) else {
+    let previous = existing.as_ref().map(AccessGuard::value);
+    let body = match body {
+        Some(&(version, bytes)) if previous.is_none_or(|row| row.body.is_none()) => {
+            let _ = bodies.insert(key, bytes)?;
+            Some(version == StateVersion::V1)
+        }
+        Some(_) | None => None,
+    };
+    let Some(previous) = previous else {
         drop(existing);
         let header = header.encode();
-        let body =
-            body.map(|&(version, body)| write_body(bodies, &key, version, body)).transpose()?;
         let proofs: Vec<_> = incoming.map(|proof| (appended, proof)).collect();
         let proofs = if proofs.is_empty() { None } else { Some(proofs.encode()) };
         let row = Row { header: header.as_slice(), body, proofs: proofs.as_deref(), revision: 0 };
         let _ = table.insert(key, row)?;
         return Ok(());
     };
-    let body = body
-        .filter(|_| previous.body.is_none())
-        .map(|&(version, body)| write_body(bodies, &key, version, body))
-        .transpose()?;
     let proofs = if incoming.peek().is_some() {
         let mut held = Vec::new();
         proofs(previous.proofs, |stamp, proof| held.push((stamp, proof)))?;
@@ -339,11 +331,7 @@ pub(crate) fn proofs<'bytes, F: FnMut(u64, (ConsensusEngineId, &'bytes [u8]))>(
         let added = u64::decode(&mut bytes)?;
         let engine = ConsensusEngineId::decode(&mut bytes)?;
         let length = parity_scale_codec::Compact::<u32>::decode(&mut bytes)?.0;
-        let Ok(length) = usize::try_from(length) else {
-            return Err(StoreError::from(parity_scale_codec::Error::from(
-                "Not enough data to fill buffer",
-            )));
-        };
+        let length = crate::cast::widen_u32_to_usize(length);
         let Some((payload, rest)) = bytes.split_at_checked(length) else {
             return Err(StoreError::from(parity_scale_codec::Error::from(
                 "Not enough data to fill buffer",

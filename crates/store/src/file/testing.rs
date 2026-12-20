@@ -214,7 +214,7 @@ pub(crate) fn native_at(
         } else {
             Range::Changes(key.from..=region.domain().last)
         };
-        selected = Some((region, kind, range));
+        selected = Some((region.clone(), kind, range));
         Ok(())
     })?;
     assert!(

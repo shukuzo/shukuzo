@@ -510,14 +510,6 @@ impl PagedCachedFile {
         self.sync_file()
     }
 
-    pub(super) fn release_unused(&self, offset: u64, len: u64) -> Result<bool> {
-        self.file.check_failure()?;
-        self.file
-            .file
-            .release_unused(offset, len)
-            .map_err(StorageError::from)
-    }
-
     // Make the backing file durable without flushing the in-memory write buffer. `set_len` is
     // issued directly to the file (it is not buffered), so this makes the current file length
     // durable. A failed sync fails the backend, so clearing the mark first loses nothing.

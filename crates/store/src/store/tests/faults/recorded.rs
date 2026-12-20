@@ -1038,7 +1038,7 @@ fn history_sites_survive_power_loss() {
         // databases sync through one backend, the state database's creation through its own.
         BTreeMap::from([
             ("crates/store/src/close.rs", 2),
-            ("crates/store/src/store.rs", 4),
+            ("crates/store/src/store.rs", 3),
             ("crates/store/src/store/admission.rs", 1),
             ("crates/store/src/store/block_times.rs", 1),
             ("crates/store/src/store/view.rs", 1),

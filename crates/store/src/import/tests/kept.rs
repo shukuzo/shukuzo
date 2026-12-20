@@ -807,9 +807,8 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
     };
     // The snapshot point's reader exists only for its search charge.
     assert_eq!(refusals(4092, &key("Written", 0)), 1);
-    // A recorded changes point gets its flat row, then reads its range's Keys run: the two
-    // charges after its reader exists, the search and the run, each record that reader.
-    assert_eq!(refusals(4093, &key("Written", 1)), 2);
+    // A recorded changes point opens its reader once and charges its decoded row in one step.
+    assert_eq!(refusals(4093, &key("Written", 1)), 1);
     // reason: the files' identities keep their checked PageIndex, so an empty output records
     // each file whose kept fences hold its prefix, and a file whose fences do not is never opened.
     let searched = |block, prefix: Vec<u8>| {

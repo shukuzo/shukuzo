@@ -15,27 +15,12 @@ use crate::store::Published;
 pub(crate) type Content = Option<StorageBytes<Vec<u8>>>;
 type Transitions = Vec<(u32, Content)>;
 
-#[derive(Debug, PartialEq)]
-enum Known {
-    Absent,
-    Present { hashed: bool, bytes: Vec<u8> },
-}
-
-impl Known {
-    fn value(self) -> Content {
-        match self {
-            Self::Absent => None,
-            Self::Present { hashed, bytes } => Some(StorageBytes { hashed, bytes }),
-        }
-    }
-}
-
 /// One entry's value at its source's first block, and its changes after it. None/Some
 /// transitions are absence and reappearance.
 #[derive(Debug, PartialEq)]
 struct Fact {
     /// `None` where the source does not hold its first block, as a changes-only source does not.
-    first: Option<Known>,
+    first: Option<Content>,
     changes: Transitions,
 }
 
@@ -108,26 +93,26 @@ pub(crate) fn unwritten(
 
 /// The first and last block of an inventory source's facts, and whether its first block holds
 /// every entry it names.
-pub(crate) fn source(kind: &Kind, range: &file::Range) -> Option<(u32, u32, bool)> {
+fn source(kind: &Kind, range: &file::Range) -> Option<(u32, u32, Coverage)> {
     match kind {
         Kind::Chain(Chain::Merkle) => {
             let file::Domain { first, last } = file::domain(kind, range);
-            Some((first, last, true))
+            Some((first, last, Coverage::Complete))
         }
         Kind::Storage(Storage::Snapshot(Entry::Main(Key::ChildRoots))) => {
             let blocks = range.blocks();
-            Some((*blocks.start(), *blocks.end(), true))
+            Some((*blocks.start(), *blocks.end(), Coverage::Complete))
         }
         Kind::Storage(Storage::Changes(Entry::Main(Key::ChildRoots))) => {
             let blocks = range.blocks();
-            Some((blocks.start().saturating_sub(1), *blocks.end(), false))
+            Some((blocks.start().saturating_sub(1), *blocks.end(), Coverage::Partial))
         }
         Kind::Storage(_) | Kind::Chain(Chain::Block) => None,
     }
 }
 
 /// Whether a source's first block holds every entry it names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Coverage {
     /// The first block holds every entry.
     Complete,
@@ -171,7 +156,7 @@ fn entry_fact(
         return Ok(Some(Fact { first: None, changes }));
     }
     if changes.first().is_none_or(|(block, _)| *block != first) {
-        return Ok(Some(Fact { first: Some(Known::Absent), changes }));
+        return Ok(Some(Fact { first: Some(None), changes }));
     }
     #[expect(
         clippy::disallowed_methods,
@@ -188,7 +173,7 @@ fn entry_fact(
         };
         value = normalized;
     }
-    Ok(Some(Fact { first: Some(Known::Present { hashed, bytes: value }), changes }))
+    Ok(Some(Fact { first: Some(Some(StorageBytes { hashed, bytes: value })), changes }))
 }
 
 fn read_versions(
@@ -220,7 +205,7 @@ fn normalized_first(
     value: &[u8],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    let Some(depth) = base_depth(pin, workspace, first, key, &mut unreserved, cancelled)? else {
+    let Some(depth) = base_depth(pin, workspace, first, key, &mut |_| Ok(()), cancelled)? else {
         return Ok(None);
     };
     let closest = merkle::closest_descendant(key, depth, key.len() * 2, value)?;
@@ -287,15 +272,6 @@ fn preceding<F: FnMut(usize) -> Result<(), StoreError>>(
     Ok(ControlFlow::Continue(before))
 }
 
-/// A reservation that charges nothing, for a read whose workspace the caller already holds.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "it stands where a reservation that can refuse is passed, and the type is that callable's"
-)]
-fn unreserved(_: usize) -> Result<(), StoreError> {
-    Ok(())
-}
-
 /// Constant value transitions proved by this entry's rows in its inventory sources only.
 /// Unequal or unknown incoming values remain uncovered; snapshots alone prove no incoming
 /// transition. These are candidate-completeness ranges, never complete raw-write history.
@@ -309,19 +285,7 @@ pub(crate) fn entry_constant<'inputs>(
     blocks: RangeInclusive<u32>,
     cancelled: &'inputs dyn Fn() -> bool,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
-    entry_constant_counting(chain, published, entry, blocks, cancelled, || {})
-}
-
-/// As [`entry_constant`], and calls `examined` for each catalogue row it takes up as a source.
-fn entry_constant_counting<'inputs, F: Fn() + Copy>(
-    chain: &sp_core::H256,
-    published: &'inputs Published,
-    entry: &Entry,
-    blocks: RangeInclusive<u32>,
-    cancelled: &'inputs dyn Fn() -> bool,
-    examined: F,
-) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
-    entry_ranges(chain, &published.catalogue, entry, blocks, cancelled, examined, Read::Constant)
+    entry_ranges(chain, &published.catalogue, entry, blocks, cancelled, Read::Constant)
 }
 
 /// Gaps between authenticated states whose selected entry has the same value at both
@@ -333,7 +297,7 @@ pub(crate) fn regained(
     entry: &Entry,
     blocks: RangeInclusive<u32>,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
-    entry_ranges(chain, catalogue, entry, blocks, &|| false, || {}, Read::Regained)
+    entry_ranges(chain, catalogue, entry, blocks, &|| false, Read::Regained)
 }
 
 /// One entry's ranges of `read`, exact for every block of `blocks`. The sources read start at
@@ -342,13 +306,12 @@ pub(crate) fn regained(
 /// A child's partial changes carry the value known from the latest `ChildRoots` snapshot before
 /// them; changes merge only between consecutive snapshots and a gap holds none, so the walk
 /// starts at that snapshot.
-fn entry_ranges<'inputs, F: Fn() + Copy>(
+fn entry_ranges<'inputs>(
     chain: &sp_core::H256,
     catalogue: &'inputs crate::store::Catalogue,
     entry: &Entry,
     blocks: RangeInclusive<u32>,
     cancelled: &'inputs dyn Fn() -> bool,
-    examined: F,
     read: Read,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
     let end = *blocks.end();
@@ -372,20 +335,8 @@ fn entry_ranges<'inputs, F: Fn() + Copy>(
         ),
         Entry::Extrinsics | Entry::Index(_) => (from, Vec::new(), [None, None]),
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the count must follow each row as the lazy head stream pulls it, and a loop would collect the rows"
-    )]
-    let heads = kinds.map(|kind| {
-        kind.map(|kind| {
-            catalogue
-                .overlapping(&kind, &(low..=end))
-                .inspect(move |_| examined())
-                .map_while(move |(row_key, record)| source_head(end, row_key, record))
-                .fuse()
-                .peekable()
-        })
-    });
+    let heads =
+        kinds.map(|kind| kind.map(|kind| source_heads(catalogue, &kind, low, end).peekable()));
     let mut constants = Constants {
         chain: *chain,
         key,
@@ -419,21 +370,25 @@ fn entry_ranges<'inputs, F: Fn() + Copy>(
     })
 }
 
-/// The head of the source of the file at `key`, with its last block cut at `end`, or `None` when
-/// the source starts after `end` or is no inventory source.
-fn source_head<'inputs>(
+/// The heads of the overlapping sources of `requested`, cut at `end`.
+fn source_heads<'inputs>(
+    catalogue: &'inputs crate::store::Catalogue,
+    requested: &Kind,
+    low: u32,
     end: u32,
-    key: &'inputs (Kind, u32),
-    record: &'inputs crate::pin::Kept,
-) -> Option<(Head, (&'inputs Kind, &'inputs crate::pin::Kept))> {
-    let (kind, from) = key;
-    let (first, last, complete) = source(kind, &record.record().range)?;
-    if first <= end {
-        let head = Head { first, incomplete: !complete, last: last.min(end), from: *from };
+) -> impl Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kept))> + use<'inputs> {
+    let mut remaining = Some(catalogue.overlapping(requested, &(low..=end)));
+    core::iter::from_fn(move || {
+        let mut rows = remaining.take()?;
+        let ((kind, from), record) = rows.next()?;
+        let (first, last, coverage) = source(kind, &record.record().range)?;
+        if first > end {
+            return None;
+        }
+        let head = Head { first, coverage, last: last.min(end), from: *from };
+        remaining = Some(rows);
         Some((head, (kind, record)))
-    } else {
-        None
-    }
+    })
 }
 
 /// A source's order: its first block, whether it is incomplete, its last block and its file's
@@ -441,7 +396,7 @@ fn source_head<'inputs>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Head {
     first: u32,
-    incomplete: bool,
+    coverage: Coverage,
     last: u32,
     from: u32,
 }
@@ -509,7 +464,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
         kind: &Kind,
         record: &crate::pin::Kept,
     ) -> Result<bool, StoreError> {
-        let Head { first, incomplete, last, from: _ } = head;
+        let Head { first, coverage, last, from: _ } = head;
         let earlier = if self.read == Read::Regained {
             self.known
                 .values()
@@ -521,7 +476,6 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
         };
         self.known.retain(|_, (through, _)| *through >= first.saturating_sub(1));
         let pin = record.held(&self.chain, kind);
-        let coverage = if incomplete { Coverage::Partial } else { Coverage::Complete };
         let Some(fact) = entry_fact(&pin, first, last, coverage, &self.key, self.cancelled)? else {
             return Ok(false);
         };
@@ -529,7 +483,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
             clippy::disallowed_methods,
             reason = "the range has no lower bound, so its bounds cannot be inverted"
         )]
-        let current = match fact.first.map(Known::value) {
+        let current = match fact.first {
             Some(value) => Some(value),
             None => self
                 .known
@@ -651,7 +605,7 @@ pub(crate) mod tests {
             entry_fact(&pin, first, block, Coverage::Complete, key, &|| false).unwrap().unwrap();
         match fact.changes.last() {
             Some((_, value)) => value.is_some(),
-            None => matches!(fact.first, Some(Known::Present { hashed: _, bytes: _ })),
+            None => matches!(fact.first, Some(Some(_))),
         }
     }
 
@@ -712,7 +666,7 @@ pub(crate) mod tests {
         let pin = held.held(&store.chain().genesis_hash(), &kind);
         let mut keys = file::raw::paged::rows::KeyRows::new(pin.sized().unwrap(), 1..=1, None);
         assert_eq!(
-            preceding(&mut keys, &[0x40, 0x19], &mut unreserved, &|| false)
+            preceding(&mut keys, &[0x40, 0x19], &mut |_| Ok(()), &|| false)
                 .unwrap()
                 .continue_value()
                 .unwrap()
@@ -720,7 +674,7 @@ pub(crate) mod tests {
             Some([0x40, 0x17].as_slice()),
         );
         assert_eq!(
-            preceding(&mut keys, &[0x12], &mut unreserved, &|| false).unwrap(),
+            preceding(&mut keys, &[0x12], &mut |_| Ok(()), &|| false).unwrap(),
             ControlFlow::Continue(None),
         );
     }
@@ -824,44 +778,40 @@ pub(crate) mod tests {
             published.insert(store.core(), &(kind.clone(), first), &record).unwrap();
         }
         let chain = store.chain().genesis_hash();
-        let examined = core::cell::Cell::new(0);
-        let count = || examined.set(examined.get() + 1);
-        let historical =
-            entry_constant_counting(&chain, &published, &wanted, 0..=12, &|| false, &count)
-                .map(|next| next.unwrap().continue_value().unwrap())
-                .collect::<Vec<_>>();
+        let historical = entry_constant(&chain, &published, &wanted, 0..=12, &|| false)
+            .map(|next| next.unwrap().continue_value().unwrap())
+            .collect::<Vec<_>>();
         assert_eq!(historical, vec![9..=12]);
-        assert_eq!(examined.get(), 1, "a historical head examines only its source");
-        examined.set(0);
-        let last =
-            entry_constant_counting(&chain, &published, &wanted, 2033..=2040, &|| false, &count)
-                .map(|next| next.unwrap().continue_value().unwrap())
-                .collect::<Vec<_>>();
+        let last = entry_constant(&chain, &published, &wanted, 2033..=2040, &|| false)
+            .map(|next| next.unwrap().continue_value().unwrap())
+            .collect::<Vec<_>>();
         assert!(last.iter().any(|range| range.contains(&2040)));
-        assert_eq!(
-            examined.get(),
-            2,
-            "a query in the last file examines the two sources overlapping it, not the 126 before"
-        );
         let polls = core::cell::Cell::new(0);
         let stopped_before_source = || {
             polls.set(polls.get() + 1);
             true
         };
-        examined.set(0);
-        let mut historical = entry_constant_counting(
-            &chain,
-            &published,
-            &wanted,
-            0..=12,
-            &stopped_before_source,
-            &count,
-        );
+        let mut historical =
+            entry_constant(&chain, &published, &wanted, 0..=12, &stopped_before_source);
         assert!(historical.next().unwrap().unwrap().is_break());
         assert!(historical.next().is_none());
         assert_eq!(polls.get(), 1);
-        assert_eq!(examined.get(), 0, "cancellation precedes catalogue head examination");
         drop(historical);
+        let kind = Kind::Chain(Chain::Merkle);
+        let mut tail = source_heads(&published.catalogue, &kind, 2032, 2040);
+        let mut cancelled = Constants {
+            chain,
+            key: b"six".to_vec(),
+            read: Read::Constant,
+            cancelled: &|| true,
+            heads: [Some(tail.by_ref().peekable()), None],
+            known: BTreeMap::new(),
+            ranges: BTreeMap::new(),
+        };
+        assert_eq!(cancelled.step().unwrap(), Some(ControlFlow::Break(())));
+        drop(cancelled);
+        // Cancellation leaves both overlapping heads untouched, with no earlier files in the walk.
+        assert_eq!(tail.map(|(head, _)| head.from).collect::<Vec<_>>(), [2016, 2032]);
         let walk = |files| {
             let ((emitted, live), peak) = crate::tests::allocated(|| {
                 let mut live = 0;
@@ -964,7 +914,7 @@ pub(crate) mod tests {
         let chain = store.chain().genesis_hash();
         let end = 50;
         let walk = |entry: &Entry, blocks: RangeInclusive<u32>, read: Read| {
-            entry_ranges(&chain, &published.catalogue, entry, blocks, &|| false, || {}, read)
+            entry_ranges(&chain, &published.catalogue, entry, blocks, &|| false, read)
                 .map(|range| range.unwrap().continue_value().unwrap())
                 .collect::<Vec<_>>()
         };

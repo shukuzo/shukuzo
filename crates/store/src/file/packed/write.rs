@@ -8,12 +8,13 @@ use parity_scale_codec::Encode as _;
 
 use crate::StoreError;
 use crate::file::Domain;
+use crate::file::packed::Region;
 use crate::file::packed::directory::{
-    self, DIRECTORY_PAGE_HEADER, Directory, DirectoryRoot, Footer, Format, Region, RegionKey,
-    RegionRole,
+    self, DIRECTORY_PAGE_HEADER, Directory, DirectoryRoot, Footer, Format, RegionKey,
 };
+use crate::file::raw::paged::write::Sampling;
 use crate::file::raw::paged::{Compression, Keys, Pages};
-use crate::file::raw::{Claim, PayloadKind, Reads, length};
+use crate::file::raw::{Claim, Reads, length};
 
 /// The writer's output buffer, and the chunk a region copy streams through.
 pub(crate) const OUTPUT: usize = 64 << 10;
@@ -116,18 +117,8 @@ impl<'pending> DirectoryWriter<'pending> {
         if self.records == 0 {
             return Ok(());
         }
-        let Some(header) = self.page.first_chunk_mut::<DIRECTORY_PAGE_HEADER>() else {
-            return Err(StoreError::MalformedPage);
-        };
-        let [_, count @ ..] = header;
-        *count = self.records.to_le_bytes();
-        let root = DirectoryRoot {
-            at: self.bytes,
-            len: length(self.page.len())?,
-            crc: crate::file::raw::checksum(&self.page),
-        };
-        let bytes = crate::file::raw::add(self.bytes, u64::from(length(self.page.len())?))?;
-        if self.nodes == 0 {
+        let root = self.finish_page(0)?;
+        if self.nodes == 1 {
             let page = core::mem::take(&mut self.page);
             self.held = Some((page, root, core::mem::take(&mut self.first)));
         } else {
@@ -150,9 +141,6 @@ impl<'pending> DirectoryWriter<'pending> {
             root.write(children, &self.first)?;
             self.page.clear();
         }
-        self.bytes = bytes;
-        self.nodes += 1;
-        self.records = 0;
         Ok(())
     }
 
@@ -241,6 +229,14 @@ impl<'pending> DirectoryWriter<'pending> {
         file: &mut dyn Write,
         next: &mut File,
     ) -> Result<(), StoreError> {
+        let root = self.finish_page(height)?;
+        file.write_all(&self.page).map_err(StoreError::Write)?;
+        root.write(next, &self.first)?;
+        self.page.clear();
+        Ok(())
+    }
+
+    fn finish_page(&mut self, height: u8) -> Result<DirectoryRoot, StoreError> {
         let Some(header) = self.page.first_chunk_mut::<DIRECTORY_PAGE_HEADER>() else {
             return Err(StoreError::MalformedPage);
         };
@@ -252,13 +248,10 @@ impl<'pending> DirectoryWriter<'pending> {
             len: length(self.page.len())?,
             crc: crate::file::raw::checksum(&self.page),
         };
-        file.write_all(&self.page).map_err(StoreError::Write)?;
-        root.write(next, &self.first)?;
-        self.bytes = crate::file::raw::add(self.bytes, u64::from(length(self.page.len())?))?;
+        self.bytes = crate::file::raw::add(self.bytes, u64::from(root.len))?;
         self.nodes += 1;
-        self.page.clear();
         self.records = 0;
-        Ok(())
+        Ok(root)
     }
 }
 
@@ -278,23 +271,6 @@ pub(crate) struct Packed<'writer> {
     compression: Compression,
     /// Where the file's Keys dictionary region starts.
     keys: Option<u64>,
-}
-
-/// Samples the Keys pages of a file's paged regions for its dictionary.
-pub(crate) struct Sampling<'borrow> {
-    sample: &'borrow mut crate::file::raw::paged::Sample,
-}
-
-impl Sampling<'_> {
-    /// Samples the region of `kind` over `domain` that `source` delivers.
-    pub(crate) fn region(
-        &mut self,
-        kind: PayloadKind,
-        domain: Domain,
-        source: crate::file::raw::paged::Source<'_>,
-    ) -> Result<(), StoreError> {
-        self.sample.region(kind, domain, source)
-    }
 }
 
 impl<'writer> Packed<'writer> {
@@ -383,9 +359,7 @@ impl<'writer> Packed<'writer> {
         source: crate::file::raw::paged::Source<'_>,
     ) -> Result<(Self, Facts), StoreError> {
         self.follows(&key, domain)?;
-        if key.role == RegionRole::Dictionary {
-            return Err(StoreError::MalformedPage);
-        }
+        let kind = key.role.physical().ok_or(StoreError::MalformedPage)?;
         let mut parts = Parts {
             key: &key,
             first: Vec::new(),
@@ -398,7 +372,7 @@ impl<'writer> Packed<'writer> {
             self.pending,
             &mut self.compression,
             &crate::file::raw::paged::write::Writing {
-                kind: key.role.payload(),
+                kind: kind.payload(),
                 domain,
                 arrays: matches!(arrays, Arrays::Formed),
             },

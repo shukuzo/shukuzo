@@ -74,8 +74,8 @@ extern crate alloc;
 pub use db::ReadOnlyDatabase;
 pub use db::{
     Builder, CacheStats, Database, MultimapTableDefinition, MultimapTableHandle, ReadableDatabase,
-    RepairSession, StorageBackend, StorageRelease, TableDefinition, TableHandle,
-    UntypedMultimapTableHandle, UntypedTableHandle,
+    RepairSession, StorageBackend, TableDefinition, TableHandle, UntypedMultimapTableHandle,
+    UntypedTableHandle,
 };
 pub use error::{
     CommitError, CompactionError, DatabaseError, Error, SavepointError, SetDurabilityError,

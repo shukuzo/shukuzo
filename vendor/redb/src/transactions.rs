@@ -913,7 +913,6 @@ pub struct WriteTransaction {
     poisoned: AtomicBool,
     durability: InternalDurability,
     two_phase_commit: bool,
-    release_unused: Option<crate::StorageRelease>,
     shrink_policy: ShrinkPolicy,
     quick_repair: bool,
     post_commit_free: PostCommitFree,
@@ -954,7 +953,6 @@ impl WriteTransaction {
             poisoned: AtomicBool::new(false),
             durability: InternalDurability::Immediate,
             two_phase_commit: false,
-            release_unused: None,
             quick_repair: false,
             post_commit_free: PostCommitFree::Enabled,
             restored_transaction: None,
@@ -1648,18 +1646,6 @@ impl WriteTransaction {
         self.commit_inner()
     }
 
-    /// Durably commits and releases storage for pages the allocator can reuse. No live readers
-    /// are invalidated. The storage backend must support physical release.
-    pub(crate) fn commit_and_release(mut self) -> Result<crate::StorageRelease, CommitError> {
-        self.completed = true;
-        self.release_unused = Some(crate::StorageRelease::Inactive);
-        self.quick_repair = true;
-        self.two_phase_commit = true;
-        self.durability = InternalDurability::Immediate;
-        self.commit_inner()?;
-        Ok(self.release_unused.take().unwrap())
-    }
-
     fn commit_inner(&mut self) -> Result<(), CommitError> {
         // Covers both the error and the panic-unwind path. Without an allocator state,
         // begin_write() refuses new write transactions and the next open repairs.
@@ -2004,13 +1990,6 @@ impl WriteTransaction {
             self.two_phase_commit,
             self.shrink_policy,
         )?;
-        if self.release_unused.is_some() {
-            self.release_unused = Some(match self.mem.release_unused() {
-                Ok(true) => crate::StorageRelease::Released,
-                Ok(false) => crate::StorageRelease::Unsupported,
-                Err(error) => crate::StorageRelease::Failed(error),
-            });
-        }
         // All of this transaction's allocations are durable; discard the per-txn tracker.
         let _ = page_allocator.take_allocated_since_commit();
 

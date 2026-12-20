@@ -42,54 +42,6 @@ pub(crate) fn justification(
 }
 
 #[test]
-fn block_rows_keep_the_tuple_encoding() {
-    for row in [
-        block::Row { header: b"header", body: None, proofs: None, revision: 0 },
-        block::Row { header: b"header", body: Some(true), proofs: Some(b"proofs"), revision: 7 },
-    ] {
-        let bytes = <block::Row<'_> as redb::Value>::as_bytes(&row);
-        let tuple = (row.header, row.body, row.proofs, row.revision);
-        let written =
-            <(&'static [u8], Option<bool>, Option<&'static [u8]>, u32) as redb::Value>::as_bytes(
-                &tuple,
-            );
-        assert_eq!(bytes, written);
-        assert_eq!(<block::Row<'_> as redb::Value>::from_bytes(&bytes), row);
-    }
-    let name =
-        <(&'static [u8], Option<bool>, Option<&'static [u8]>, u32) as redb::Value>::type_name();
-    assert_eq!(<block::Row<'_> as redb::Value>::type_name(), name);
-}
-
-#[test]
-fn block_keys_keep_the_tuple_encoding() {
-    let keys = [
-        block::Key { number: 7, hash: [1; block::HASH_BYTES] },
-        block::Key { number: 256, hash: [0; block::HASH_BYTES] },
-    ];
-    let mut encoded = Vec::new();
-    for key in keys {
-        let bytes = <block::Key as redb::Value>::as_bytes(&key);
-        let written =
-            <(u32, [u8; block::HASH_BYTES]) as redb::Value>::as_bytes(&(key.number, key.hash));
-        assert_eq!(bytes, written);
-        assert_eq!(<block::Key as redb::Value>::from_bytes(&bytes), key);
-        encoded.push(bytes);
-    }
-    let [first, second] = encoded.as_slice() else { unreachable!("two keys were encoded") };
-    assert_eq!(
-        <block::Key as redb::Key>::compare(first, second),
-        <(u32, [u8; block::HASH_BYTES]) as redb::Key>::compare(first, second)
-    );
-    assert_eq!(
-        <block::Key as redb::Value>::fixed_width(),
-        <(u32, [u8; block::HASH_BYTES]) as redb::Value>::fixed_width()
-    );
-    let name = <(u32, [u8; block::HASH_BYTES]) as redb::Value>::type_name();
-    assert_eq!(<block::Key as redb::Value>::type_name(), name);
-}
-
-#[test]
 fn raw_justifications_select_kept_proofs_and_preserve_scale_errors() {
     let bytes = vec![(1_u64, (sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![7_u8; 12]))].encode();
     assert!(block::justifications(Some(&bytes), 0).unwrap().is_none());

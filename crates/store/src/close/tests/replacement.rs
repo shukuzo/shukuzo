@@ -124,17 +124,19 @@ fn resolved(
         for block in 1..=63 {
             let facts = &published.published;
             let at = Seed::at(facts, block, crate::availability::Provenance::Reported);
-            let row = point::select_files(
+            let seed = Seed::files(facts, entry, at);
+            let (row, point_reads) = point::exact_in(
                 store.core(),
-                &store.chain().genesis_hash(),
                 Arc::clone(captured.at(block).unwrap()),
-                &point::EntryKey { entry, key },
+                &store.chain().genesis_hash(),
+                entry,
+                key,
                 block,
+                (crate::availability::Provenance::Reported, seed),
                 &mut shukuzo_core::memory::Charge::default(),
-                Some(&mut reads),
-                either::Either::Right(Seed::files(facts, entry, at)),
-            )
-            .unwrap();
+            );
+            reads.extend(point_reads);
+            let row = row.unwrap();
             found.push(row.map(|row| {
                 let value = crate::file::storage(row.payload()).unwrap();
                 (row.block, value.map(|value| value.bytes.to_vec()))

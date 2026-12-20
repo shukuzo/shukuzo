@@ -3,8 +3,11 @@
 use core::fmt;
 use core::ops::Bound;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
+use shukuzo_core::memory::{Budget, Charge};
 use sp_storage::ChildInfo;
 
 use crate::frame;
@@ -31,6 +34,16 @@ pub struct Page {
     pub rows: Vec<(Vec<u8>, Vec<u8>)>,
     /// `true` when no further keys exist matching the requested prefix after `rows`.
     pub complete: bool,
+}
+
+impl Page {
+    fn end<E>(&self, prefix: &[u8]) -> Result<End, PageError<E>> {
+        if self.complete {
+            return Ok(End::Prefix(Vec::from(prefix)));
+        }
+        let Some((last, _)) = self.rows.last() else { return Err(PageError::Malformed) };
+        Ok(End::Through(last.clone()))
+    }
 }
 
 /// Error returned by [`StateCache::read`] and [`StateCache::next`].
@@ -82,12 +95,18 @@ pub trait StateFetch {
 }
 
 /// Immutable-block value cache and per-prefix adaptive page ladder.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StateCache {
     tries: Mutex<Tries>,
 }
 
 impl StateCache {
+    /// Retains state against the caller's account until this cache drops.
+    pub fn new(budget: &Arc<Budget>) -> Self {
+        let charge = budget.charge(0).expect("a new account admits a zero charge");
+        Self { tries: Mutex::new(Tries { main: Trie::new(charge), children: BTreeMap::new() }) }
+    }
+
     /// Reads `key` from cache if already known (present or covered as absent), without issuing I/O.
     pub fn cached<T, F: FnOnce(Option<&[u8]>) -> T>(
         &self,
@@ -96,7 +115,7 @@ impl StateCache {
         receive: F,
     ) -> Option<T> {
         let mut tries = self.tries.lock();
-        let trie = tries.trie(child);
+        let trie = tries.get(child)?;
         if trie.values.contains_key(key) || trie.coverage(key).is_some() {
             return Some(receive(trie.take(key, key, ReadKind::Pair)));
         }
@@ -111,29 +130,39 @@ impl StateCache {
         key: &[u8],
         receive: F,
     ) -> Result<T, PageError<S::Error>> {
-        let (reply_id, bytes) = {
-            let mut tries = self.tries.lock();
-            let trie = tries.trie(child);
+        let mut state = self.tries.lock();
+        let request = if let Some(trie) = state.trie(child) {
             if trie.values.contains_key(key) || trie.coverage(key).is_some() {
                 return Ok(receive(trie.take(key, key, ReadKind::Pair)));
             }
             trie.miss(key)
+        } else {
+            None
         };
-        if bytes == 0 {
-            let value = fetch.get(child, key).map_err(PageError::Fetch)?;
-            let answer = receive(value.as_deref());
+        drop(state);
+        if let Some((reply_id, bytes)) = request
+            && bytes > 0
+        {
+            let page = fetch.page(child, &[], key, bytes).map_err(PageError::Fetch)?;
+            let end = page.end(&[])?;
+            let first = page.rows.first().filter(|(row, _)| row == key);
+            let answer = receive(first.map(|(_, value)| value.as_slice()));
             let mut tries = self.tries.lock();
-            let trie = tries.trie(child);
-            let _ = trie
-                .values
-                .insert(Vec::from(key), value.map(|data| Row { bytes: data, used: Used::Both }));
+            if let Some(trie) = tries.get(child) {
+                trie.keep(key, reply_id, key, end, page);
+                let _ = trie.take(key, key, ReadKind::Pair);
+            }
             return Ok(answer);
         }
-        let page = fetch.page(child, &[], key, bytes).map_err(PageError::Fetch)?;
-        let mut tries = self.tries.lock();
-        let trie = tries.trie(child);
-        trie.keep(key, reply_id, &[], key, page)?;
-        Ok(receive(trie.take(key, key, ReadKind::Pair)))
+        let value = fetch.get(child, key).map_err(PageError::Fetch)?;
+        let answer = receive(value.as_deref());
+        if request.is_some() {
+            let mut tries = self.tries.lock();
+            if let Some(trie) = tries.get(child) {
+                trie.insert(key, value);
+            }
+        }
+        Ok(answer)
     }
 
     /// Returns the first live key matching `prefix` at or after `key`, retaining fetched rows and coverage.
@@ -156,9 +185,8 @@ impl StateCache {
             return Ok(None);
         }
 
-        let (reply_id, bytes) = {
-            let mut tries = self.tries.lock();
-            let trie = tries.trie(child);
+        let mut state = self.tries.lock();
+        let request = if let Some(trie) = state.trie(child) {
             let covered = trie.coverage(start);
             if let Some(candidate) =
                 covered.and_then(|end| trie.first(start).filter(|row| end.covers(row)))
@@ -174,15 +202,22 @@ impl StateCache {
                 return Ok(None);
             }
             trie.miss(key)
+        } else {
+            None
         };
-
+        drop(state);
+        let bytes = request.map(|(_, bytes)| bytes).unwrap_or(0);
         let page = fetch.page(child, prefix, start, bytes).map_err(PageError::Fetch)?;
+        let end = page.end(prefix)?;
         let next = page.rows.first().map(|(row, _)| row.clone());
         let mut tries = self.tries.lock();
-        let trie = tries.trie(child);
-        trie.keep(key, reply_id, prefix, start, page)?;
-        if let Some(row) = &next {
-            let _ = trie.take(key, row, ReadKind::Key);
+        if let Some((reply_id, _)) = request
+            && let Some(trie) = tries.get(child)
+        {
+            trie.keep(key, reply_id, start, end, page);
+            if let Some(row) = &next {
+                let _ = trie.take(key, row, ReadKind::Key);
+            }
         }
         Ok(next)
     }
@@ -195,6 +230,12 @@ enum End {
 }
 
 impl End {
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Through(key) | Self::Prefix(key) => key.capacity(),
+        }
+    }
+
     fn covers(&self, key: &[u8]) -> bool {
         match self {
             Self::Through(last) => key <= last.as_slice(),
@@ -260,41 +301,77 @@ struct Row {
     used: Used,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Tries {
     main: Trie,
     children: BTreeMap<Vec<u8>, Trie>,
 }
 
 impl Tries {
-    fn trie(&mut self, child: Option<&ChildInfo>) -> &mut Trie {
-        let Some(child) = child else { return &mut self.main };
-        let key = child.storage_key();
-        if !self.children.contains_key(key) {
-            let _ = self.children.insert(Vec::from(key), Trie::default());
+    fn get(&mut self, child: Option<&ChildInfo>) -> Option<&mut Trie> {
+        match child {
+            Some(info) => self.children.get_mut(info.storage_key()),
+            None => Some(&mut self.main),
         }
-        self.children.get_mut(key).expect("child trie cache inserted above")
+    }
+
+    fn trie(&mut self, child: Option<&ChildInfo>) -> Option<&mut Trie> {
+        let Some(child) = child else { return Some(&mut self.main) };
+        let id = child.storage_key();
+        if !self.children.contains_key(id) {
+            self.main.charge.grow(node::<Trie>() + id.len()).ok()?;
+            let _ = self.children.insert(Vec::from(id), Trie::new(self.main.charge.split(0)));
+        }
+        self.children.get_mut(id)
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Trie {
     values: BTreeMap<Vec<u8>, Option<Row>>,
     pages: BTreeMap<Vec<u8>, End>,
     ladders: BTreeMap<Vec<u8>, Ladder>,
     replies: usize,
+    charge: Charge,
+}
+
+fn node<V>() -> usize {
+    crate::availability::tree_bytes::<(Vec<u8>, V)>(1).expect("one tree node fits in usize")
+}
+
+fn row_bytes(key: usize, value: usize) -> usize {
+    node::<Option<Row>>() + key + value
 }
 
 impl Trie {
-    fn miss(&mut self, key: &[u8]) -> (usize, u32) {
+    fn new(charge: Charge) -> Self {
+        Self {
+            values: BTreeMap::new(),
+            pages: BTreeMap::new(),
+            ladders: BTreeMap::new(),
+            replies: 0,
+            charge,
+        }
+    }
+
+    fn insert(&mut self, key: &[u8], value: Option<Vec<u8>>) {
+        let bytes = row_bytes(key.len(), value.as_ref().map(Vec::capacity).unwrap_or(0));
+        if let Entry::Vacant(slot) = self.values.entry(Vec::from(key))
+            && self.charge.grow(bytes).is_ok()
+        {
+            let _ = slot.insert(value.map(|data| Row { bytes: data, used: Used::Both }));
+        }
+    }
+
+    fn miss(&mut self, key: &[u8]) -> Option<(usize, u32)> {
+        let prefix = item_prefix(key);
+        if !self.ladders.contains_key(prefix) {
+            self.charge.grow(node::<Ladder>() + prefix.len()).ok()?;
+            let _ = self.ladders.insert(Vec::from(prefix), Ladder::default());
+        }
         self.replies += 1;
-        let reply_id = self.replies;
-        let bytes = self
-            .ladders
-            .entry(Vec::from(item_prefix(key)))
-            .or_insert(Ladder::default())
-            .miss(reply_id);
-        (reply_id, bytes)
+        let ladder = self.ladders.get_mut(prefix).expect("the prefix has a ladder");
+        Some((self.replies, ladder.miss(self.replies)))
     }
 
     fn take(&mut self, input: &[u8], key: &[u8], read: ReadKind) -> Option<&[u8]> {
@@ -321,34 +398,35 @@ impl Trie {
         if end.covers(key) { Some(end) } else { None }
     }
 
-    fn keep<E>(
-        &mut self,
-        input: &[u8],
-        reply_id: usize,
-        prefix: &[u8],
-        start: &[u8],
-        page: Page,
-    ) -> Result<(), PageError<E>> {
-        let mut merge_end = if page.complete {
-            End::Prefix(Vec::from(prefix))
-        } else {
-            let Some((last, _)) = page.rows.last() else { return Err(PageError::Malformed) };
-            End::Through(last.clone())
-        };
-        let mut bytes: usize = 0;
-        for (key, value) in page.rows {
+    fn keep(&mut self, input: &[u8], reply_id: usize, start: &[u8], merge_end: End, page: Page) {
+        // Admit coverage and its rows together so a dropped row never looks absent.
+        let mut charge = node::<End>() + start.len() + merge_end.capacity();
+        let mut bytes = 0;
+        for (key, value) in &page.rows {
+            charge += row_bytes(key.capacity(), value.capacity());
             bytes += key.len() + value.len();
-            let _ = self
-                .values
-                .entry(key)
-                .or_insert(Some(Row { bytes: value, used: Used::Neither(reply_id) }));
         }
         if let Some(ladder) = self.ladders.get_mut(item_prefix(input))
             && ladder.reply == reply_id
         {
             ladder.needed = bytes.div_ceil(2);
         }
+        if self.charge.grow(charge).is_err() {
+            return;
+        }
+        for (key, value) in page.rows {
+            let retained = row_bytes(key.capacity(), value.capacity());
+            if let Entry::Vacant(slot) = self.values.entry(key) {
+                let _ = slot.insert(Some(Row { bytes: value, used: Used::Neither(reply_id) }));
+            } else {
+                self.charge.shrink(retained);
+            }
+        }
 
+        self.cover(start, merge_end);
+    }
+
+    fn cover(&mut self, start: &[u8], mut merge_end: End) {
         // Merge any left-hand interval covering `start` so intervals stay pairwise disjoint.
         let mut merge_start = Vec::from(start);
         #[expect(clippy::disallowed_methods, reason = "the lower bound is unbounded")]
@@ -360,9 +438,7 @@ impl Trie {
             .map(|(lo, _)| lo.clone());
         if let Some(prev_lo) = left_overlap {
             let prev_end = self.pages.remove(&prev_lo).expect("left overlapping page exists");
-            if merge_end.is_extended_by(&prev_end) {
-                merge_end = prev_end;
-            }
+            self.merge(&mut merge_end, prev_end, merge_start.capacity());
             merge_start = prev_lo;
         }
 
@@ -377,13 +453,18 @@ impl Trie {
             if !merge_end.covers(lo) {
                 break;
             }
-            let old = self.pages.remove(&lo.clone()).expect("right overlapping page exists");
-            if merge_end.is_extended_by(&old) {
-                merge_end = old;
-            }
+            let lo = lo.clone();
+            let old = self.pages.remove(&lo).expect("right overlapping page exists");
+            self.merge(&mut merge_end, old, lo.len());
         }
         let _ = self.pages.insert(merge_start, merge_end);
-        Ok(())
+    }
+
+    fn merge(&mut self, end: &mut End, mut other: End, discarded: usize) {
+        if end.is_extended_by(&other) {
+            core::mem::swap(end, &mut other);
+        }
+        self.charge.shrink(node::<End>() + discarded + other.capacity());
     }
 
     fn first(&self, start: &[u8]) -> Option<&Vec<u8>> {
@@ -469,11 +550,11 @@ mod tests {
             [(1_u8, 5_u8), (3_u8, 8_u8)],
             [(3_u8, 8_u8), (1_u8, 5_u8)],
         ] {
-            let mut trie = Trie::default();
+            let mut trie = Trie::new(Charge::default());
             for (start, end) in intervals {
-                let (reply_id, _) = trie.miss(&[start]);
+                let (reply_id, _) = trie.miss(&[start]).unwrap();
                 let page = Page { rows: vec![(vec![end], vec![1])], complete: false };
-                trie.keep::<Infallible>(&[start], reply_id, &[], &[start], page).unwrap();
+                trie.keep(&[start], reply_id, &[start], page.end::<Infallible>(&[]).unwrap(), page);
             }
             assert!(trie.coverage(&[2]).is_some());
             assert!(trie.coverage(&[7]).is_some());
@@ -483,12 +564,40 @@ mod tests {
     }
 
     #[test]
+    fn reads_past_the_cache_budget_refetch_without_retaining_the_reply() {
+        let fetch = MemoryFetch {
+            rows: BTreeMap::from([(vec![1], vec![7; 4096])]),
+            gets: Mutex::new(0),
+            pages: Mutex::new(Vec::new()),
+        };
+        let child = ChildInfo::new_default(b"child");
+        for (limit, trie) in [(4096, None), (1, None), (1, Some(&child))] {
+            let budget = Arc::new(Budget::try_new(limit).unwrap());
+            let cache = StateCache::new(&budget);
+            for _ in 0..2 {
+                cache
+                    .read(&fetch, trie, &[1], |value| {
+                        assert_eq!(value, Some(&[7; 4096][..]));
+                    })
+                    .unwrap();
+                assert_eq!(cache.cached(trie, &[1], |_| ()), None);
+            }
+            assert_eq!(cache.next(&fetch, trie, &[], &[1], Seek::At).unwrap(), Some(vec![1]));
+            assert_eq!(cache.cached(trie, &[1], |_| ()), None);
+            drop(cache);
+            assert_eq!(budget.remaining(), budget.limit());
+        }
+        assert_eq!(*fetch.gets.lock() + fetch.pages.lock().len(), 9);
+    }
+
+    #[test]
     fn next_point_rung_retains_value_for_following_read() {
         let mut rows = BTreeMap::new();
         let _ = rows.insert(b"k1".to_vec(), b"v1".to_vec());
         let _ = rows.insert(b"k2".to_vec(), b"v2".to_vec());
         let fetch = MemoryFetch { rows, gets: Mutex::new(0), pages: Mutex::new(Vec::new()) };
-        let cache = StateCache::default();
+        let budget = Arc::new(Budget::try_new(frame::CALL_BYTES).unwrap());
+        let cache = StateCache::new(&budget);
 
         assert_eq!(
             cache.next(&fetch, None, &[], b"k0", Seek::After).unwrap(),
@@ -498,6 +607,9 @@ mod tests {
             cache.read(&fetch, None, b"k1", |value| value.map(Vec::from)).unwrap(),
             Some(b"v1".to_vec())
         );
+        assert!(budget.remaining() < budget.limit());
+        drop(cache);
+        assert_eq!(budget.remaining(), budget.limit());
         assert_eq!(*fetch.gets.lock(), 0);
         assert_eq!(fetch.pages.lock().as_slice(), &[0]);
     }

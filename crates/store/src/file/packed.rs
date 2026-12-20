@@ -6,59 +6,31 @@ pub(crate) mod directory;
 mod tests;
 mod write;
 
-pub(crate) use directory::{
-    Directory, Footer, Format, Location, Region, RegionKey, RegionRole, find_region,
-};
-use parity_scale_codec::{Decode, Encode, EncodeLike, Input, Output};
+pub(crate) use directory::{Directory, Footer, Format, Location, Region, RegionKey, find_region};
+use parity_scale_codec::{Decode as _, Encode as _};
 use sp_core::H256;
-pub(crate) use write::{Arrays, Facts, Finished, Packed, Sampling};
+pub(crate) use write::{Arrays, Facts, Finished, Packed};
 
 use crate::StoreError;
+use crate::file::raw::PayloadKind;
+pub(crate) use crate::file::raw::paged::write::Sampling;
+pub(crate) use crate::file::tags::{Kind, RegionRole};
 use crate::file::{self, Range};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Kind {
-    Changes,
-    Snapshot,
-    Merkle,
-    Bodies,
-    Block,
-    Index,
-}
-
-impl Encode for Kind {
-    fn encode_to<T: Output + ?Sized>(&self, dest: &mut T) {
-        dest.push_byte(match self {
-            Self::Changes => 0,
-            Self::Snapshot => 1,
-            Self::Merkle => 2,
-            Self::Bodies => 3,
-            Self::Block => 4,
-            Self::Index => 5,
-        });
-    }
-}
-
-impl EncodeLike for Kind {}
-
-impl Decode for Kind {
-    fn decode<I: Input>(input: &mut I) -> Result<Self, parity_scale_codec::Error> {
-        match input.read_byte()? {
-            0 => Ok(Self::Changes),
-            1 => Ok(Self::Snapshot),
-            2 => Ok(Self::Merkle),
-            3 => Ok(Self::Bodies),
-            4 => Ok(Self::Block),
-            5 => Ok(Self::Index),
-            _ => Err(parity_scale_codec::Error::from("unknown packed kind")),
-        }
-    }
-}
 
 impl Kind {
     pub(crate) fn of(kind: &file::Kind) -> Self {
         // reason: the dictionary is the one role no catalogue kind names.
         RegionRole::of(kind).physical().expect("a catalogue kind names a row region")
+    }
+
+    pub(crate) fn payload(self) -> PayloadKind {
+        match self {
+            Self::Changes | Self::Snapshot => PayloadKind::Storage,
+            Self::Merkle => PayloadKind::Merkle,
+            Self::Bodies => PayloadKind::Extrinsic,
+            Self::Block => PayloadKind::Block,
+            Self::Index => PayloadKind::Index,
+        }
     }
 
     /// The blocks a file of this kind over `range` spans: a Merkle changes file starts at its

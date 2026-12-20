@@ -153,8 +153,8 @@ pub(crate) fn open(
 
 /// Creates the empty state database of a store being created in `directory`, synchronized
 /// before it is named and before the chain database is, which names the store: a state database
-/// beside no chain database is an interrupted creation's, which the next creating open finishes
-/// by naming its staged chain database.
+/// beside no chain database is an interrupted creation's, which the next creating open discards
+/// before creating again.
 pub(crate) fn create(
     directory: &Path,
     builder: &redb::Builder,

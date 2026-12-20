@@ -1496,7 +1496,7 @@ impl Node {
         Ok(rows)
     }
 
-    fn as_of_rows(&mut self, request: AsOf, _charge: &Charge) -> Answer<AsOf> {
+    fn as_of_rows(&mut self, request: AsOf, charge: &mut Charge) -> Answer<AsOf> {
         let AsOf { entry, block, prefix, rows, provenance } = request;
         let mut retained = self.budget.charge(0)?;
         retained.grow(2 * (entry.encoded_size() + prefix.len()))?;
@@ -1510,7 +1510,7 @@ impl Node {
             scan::size(rows).get(),
             crate::table::BATCH_BYTES,
             provenance,
-            self.budget.charge(0)?,
+            charge.split(0),
         )?;
         drop(validated);
         drop(view);
@@ -1549,14 +1549,15 @@ impl Node {
             point.provenance,
             charge.split(0),
         )?;
-        let next = cursor.next();
+        let next = cursor.next_admitted();
         drop(cursor);
         drop(view);
-        let Some((rows, reads)) = next else {
+        let Some((batch, reads)) = next else {
             point.done = true;
             return Ok(None);
         };
-        let rows = rows?;
+        let (rows, batch_charge) = batch?.into_parts();
+        charge.absorb(batch_charge);
         if let Some(last) = rows.last() {
             let key = Vec::from(last.key());
             point

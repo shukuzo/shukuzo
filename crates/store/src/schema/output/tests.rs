@@ -1,4 +1,3 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use arrow::array::{
@@ -13,35 +12,7 @@ use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, MemoryError};
 
 use crate::StoreError;
-use crate::schema::output::{self, Grant, Share};
-
-/// A grant that records how much its claims took against what was admitted.
-#[derive(Debug)]
-struct Ledger {
-    bytes: usize,
-    taken: Arc<AtomicUsize>,
-}
-
-impl Grant for Ledger {
-    fn admit(&mut self, bytes: usize) -> Result<(), StoreError> {
-        self.bytes = bytes;
-        Ok(())
-    }
-
-    fn take(&mut self, bytes: usize) -> Self {
-        self.bytes = self.bytes.checked_sub(bytes).expect("a share fits in the admitted pot");
-        let _ = self.taken.fetch_add(bytes, Ordering::Relaxed);
-        Self { bytes, taken: Arc::clone(&self.taken) }
-    }
-
-    fn held(&self) -> usize {
-        self.bytes
-    }
-
-    fn settle(&mut self, bytes: usize) {
-        self.bytes = bytes;
-    }
-}
+use crate::schema::output::{self, Share};
 
 fn long(index: u8) -> String {
     format!("a value longer than a view's inline twelve bytes, number {index}")
@@ -117,20 +88,11 @@ fn batches() -> Vec<RecordBatch> {
 }
 
 #[test]
-fn a_claim_takes_no_more_than_the_admitted_size_of_any_layout() {
-    for batch in batches() {
-        let admitted = batch.get_array_memory_size();
-        let taken = Arc::new(AtomicUsize::new(0));
-        let batch = output::owned(batch, Ledger { bytes: 0, taken: Arc::clone(&taken) }).unwrap();
-        let taken = taken.load(Ordering::Relaxed);
-        assert!(taken <= admitted, "{taken} taken of {admitted} admitted for {:?}", batch.schema());
-        assert!(taken > 0);
-    }
+fn a_claim_takes_no_more_than_the_admitted_size_of_any_column() {
     for column in columns() {
-        let admitted = column.get_array_memory_size();
-        let taken = Arc::new(AtomicUsize::new(0));
-        let _ = output::array(&column, Ledger { bytes: 0, taken: Arc::clone(&taken) }).unwrap();
-        assert!(taken.load(Ordering::Relaxed) <= admitted);
+        let budget = Arc::new(Budget::try_new(column.get_array_memory_size()).unwrap());
+        let _ = output::array(&column, budget.charge(0).unwrap()).unwrap();
+        assert!(budget.remaining() < budget.limit());
     }
 }
 

@@ -10,13 +10,13 @@ use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
 
-use crate::StoreError;
 use crate::chain::Chain;
 use crate::file::packed::{self, Directory, RegionRole};
 use crate::file::raw::Pages;
 use crate::file::raw::paged::Keys;
 use crate::file::raw::paged::rows::BlockRows;
 use crate::file::{Input, Range};
+use crate::{StoreError, cast};
 
 #[cfg(test)]
 mod tests;
@@ -50,7 +50,7 @@ pub(crate) fn declared(
     let mut crc = [0; size_of::<u32>()];
     file.read_exact_at(&mut crc, at).map_err(StoreError::Read)?;
     let crc = u32::from_le_bytes(crc);
-    let (directory, binding) = Directory::declared(file, identity, crc, budget)?;
+    let (directory, binding) = Directory::read_declaration(file, identity, crc, budget)?;
     let binding = packed::Binding::read(&binding, chain, blocks_per_file)?;
     if directory.footer.domain != binding.domain() {
         return Err(StoreError::BindingMismatch);
@@ -64,7 +64,6 @@ pub struct Received {
     regions: Vec<Region>,
     /// The blocks not yet read.
     blocks: RangeInclusive<u32>,
-    workspace: usize,
 }
 
 /// One Changes region's reader: of main storage, or of the child trie under `child`.
@@ -101,6 +100,10 @@ impl Received {
         let file = Arc::new(file);
         let mut keys = None;
         let mut changes = Vec::new();
+        let mut least: usize = 0;
+        let mut want: usize = 0;
+        let mut dictionaries: usize = 0;
+        let mut largest = 0;
         // Regions are visited in key order, the file's dictionary before any entry's region.
         directory.visit(&file, |region| {
             if region.key().role == RegionRole::Dictionary {
@@ -108,52 +111,51 @@ impl Received {
             }
             if region.key().role == RegionRole::Changes {
                 let descriptor = region.descriptor()?;
-                let (need, dictionary) = (
-                    crate::file::raw::paged::rows::budget_need(descriptor)?,
-                    descriptor.dictionary_bytes()?,
-                );
-                changes.push((region, need, crate::file::raw::host_len(dictionary)?));
+                let (minimum, wanted) = crate::file::raw::paged::rows::budget_need(descriptor)?;
+                let dictionary = crate::file::raw::host_len(descriptor.dictionary_bytes()?)?;
+                least = least.saturating_add(minimum);
+                want = want.saturating_add(wanted);
+                dictionaries = dictionaries.saturating_add(dictionary);
+                largest = largest.max(dictionary);
+                let child = match &region.key().entry {
+                    Some(Entry::Child(child)) => Some(Vec::from(&**child)),
+                    Some(Entry::Main(_) | Entry::Extrinsics | Entry::Index(_)) | None => None,
+                };
+                changes.push(((child, region.base(), descriptor.clone()), (minimum, wanted)));
             }
             Ok(())
         })?;
-        let mut least: usize = 0;
-        let mut want: usize = 0;
-        let mut dictionaries: usize = 0;
-        let mut largest = 0;
-        for (_, (at_least, wanted), dictionary) in &changes {
-            least = least.saturating_add(*at_least);
-            want = want.saturating_add(*wanted);
-            dictionaries = dictionaries.saturating_add(*dictionary);
-            largest = largest.max(*dictionary);
-        }
         // Every region's least charges the dictionary they share; all but one come back.
         let shared = dictionaries - largest;
         let Some(spare) = REPLAY_BYTES.saturating_add(shared).checked_sub(least) else {
             return Err(StoreError::InsufficientMemory);
         };
         let mut regions = Vec::new();
-        let mut held: usize = 0;
-        for (region, (at_least, wanted), _) in changes {
-            let child = match &region.key().entry {
-                Some(Entry::Child(child)) => Some(Vec::from(&**child)),
-                Some(Entry::Main(_) | Entry::Extrinsics | Entry::Index(_)) | None => None,
-            };
+        for ((child, base, descriptor), (at_least, wanted)) in changes {
             let share = at_least + portion(spare, wanted, want);
-            let descriptor = region.descriptor()?.clone();
             let input = Input::Shared(Arc::clone(&file));
-            let pages = Pages::open(input, region.base(), descriptor, keys.take(), share, None)?;
+            let pages = Pages::open(input, base, descriptor, keys.take(), share, None)?;
             // The file's regions share the dictionary the first of them read and prepared.
             keys = pages.keys();
             let rows = BlockRows::budgeted(pages, range.clone());
-            held = held.saturating_add(rows.block_scan_bytes()?);
             regions.push(Region { child, rows });
         }
-        Ok(Self { regions, blocks: range, workspace: held.saturating_sub(shared) })
+        Ok(Self { regions, blocks: range })
     }
 
-    /// The bytes the file's readers hold, which the open charged.
+    /// The readers' workspace, counting their shared dictionary once.
+    #[cfg(any(test, feature = "testing"))]
     pub fn workspace(&self) -> usize {
-        self.workspace
+        let mut held: usize = 0;
+        let mut largest = 0;
+        for region in &self.regions {
+            let bytes =
+                region.rows.block_scan_bytes().expect("the pass fits its region's admitted share");
+            let dictionary = region.rows.dictionary_bytes();
+            largest = largest.max(dictionary);
+            held = held.saturating_add(bytes - dictionary);
+        }
+        held.saturating_add(largest)
     }
 
     /// The rows block `number` changes, main and child, held within [`BLOCK_BYTES`]; a block
@@ -195,10 +197,7 @@ impl Received {
 
 /// `part`'s portion of `spare`, in proportion to `whole`, of which `part` is a part.
 fn portion(spare: usize, part: usize, whole: usize) -> usize {
-    let portion = wide(spare) * wide(part) / wide(whole).max(1);
+    let portion = cast::widen_usize_to_u128(spare) * cast::widen_usize_to_u128(part)
+        / cast::widen_usize_to_u128(whole).max(1);
     usize::try_from(portion).expect("a portion of spare fits as spare does")
-}
-
-fn wide(value: usize) -> u128 {
-    u128::try_from(value).expect("a usize fits in u128")
 }

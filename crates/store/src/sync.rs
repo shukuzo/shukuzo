@@ -130,17 +130,20 @@ pub(crate) fn report(effects: Effects, directory: &Path, event: &Event) {
 /// them, and the next open restores the last flushed transaction as after any crash.
 #[track_caller]
 pub fn file(effects: Effects, file: &fs::File, path: &Path) {
-    let site = Location::caller();
-    let synchronization = Synchronization { file, path, extent: Extent::All, site };
-    synchronized(effects(&Effect::Synchronize(synchronization)), path);
+    synchronize(effects, file, path, Extent::All);
 }
 
 /// Synchronizes the data of `file`, opened at `path`, and the length that reads it back, as
 /// `file` does; for an appended file, whose other metadata no reader needs.
 #[track_caller]
 pub(crate) fn data(effects: Effects, file: &fs::File, path: &Path) {
+    synchronize(effects, file, path, Extent::Data);
+}
+
+#[track_caller]
+fn synchronize(effects: Effects, file: &fs::File, path: &Path, extent: Extent) {
     let site = Location::caller();
-    let synchronization = Synchronization { file, path, extent: Extent::Data, site };
+    let synchronization = Synchronization { file, path, extent, site };
     synchronized(effects(&Effect::Synchronize(synchronization)), path);
 }
 

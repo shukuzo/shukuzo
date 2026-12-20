@@ -10,16 +10,32 @@
 
 use core::mem;
 use std::collections::BTreeMap;
-use std::io::{Read as _, Seek as _, Write};
+use std::io::Write;
 use std::os::unix::fs::FileExt as _;
 
-use crate::StoreError;
 use crate::file::Domain;
 use crate::file::raw::paged::{
     ARRAY_ROW, ArrayIndex, ArrayPageRow, Counts, Descriptor, Maxima, PageIndex, PageRow, Pages,
     Part, stored,
 };
 use crate::file::raw::{Encoder, PayloadKind, Row};
+use crate::{StoreError, cast};
+
+fn slotted(offsets: &[u16], body: &[u8], page: &mut Vec<u8>) -> Result<(), StoreError> {
+    let table = 2 + 2 * offsets.len();
+    page.clear();
+    crate::file::raw::reserve(page, table + body.len())?;
+    // reason: each slot takes two bytes and a page holds at most 64 KiB.
+    let count = u16::try_from(offsets.len()).expect("a page's count fits u16");
+    // reason: the table precedes at least one body byte within the page.
+    let table_end = u16::try_from(table).expect("a page's table fits u16");
+    page.extend(count.to_le_bytes());
+    for offset in offsets {
+        page.extend((offset + table_end).to_le_bytes());
+    }
+    page.extend_from_slice(body);
+    Ok(())
+}
 
 /// One Keys page as the paginator emits it.
 struct Emitted<'page> {
@@ -115,8 +131,8 @@ trait Emit {
         version: u32,
     ) -> Result<(), StoreError>;
     fn page(&mut self, page: Emitted<'_>) -> Result<(), StoreError>;
-    /// One array page of segment `segment` whose first array has slot `first`.
-    fn array_page(&mut self, page: &[u8], segment: u32, first: u32) -> Result<(), StoreError>;
+    /// One array page whose first array has slot `first`.
+    fn array_page(&mut self, page: &[u8], first: u32) -> Result<(), StoreError>;
 }
 
 /// Where a long run's values stand: its first value page and the value bytes emitted.
@@ -174,13 +190,10 @@ struct ArrayPage {
 /// An array's encoded length: flags, bitmap unless full, value length, the window of `width`
 /// bytes from `low`, the first value and each later version's window.
 fn array_len(versions: usize, len: usize, low: usize, width: usize) -> usize {
-    1 + if versions == crate::file::raw::paged::widen(crate::file::raw::paged::SEGMENT) {
-        0
-    } else {
-        4
-    } + crate::file::raw::compact_len(crate::file::raw::paged::wide(len))
-        + crate::file::raw::compact_len(crate::file::raw::paged::wide(low))
-        + crate::file::raw::compact_len(crate::file::raw::paged::wide(width))
+    1 + if versions == cast::widen_u32_to_usize(crate::file::raw::paged::SEGMENT) { 0 } else { 4 }
+        + crate::file::raw::compact_len(cast::widen_usize_to_u64(len))
+        + crate::file::raw::compact_len(cast::widen_usize_to_u64(low))
+        + crate::file::raw::compact_len(cast::widen_usize_to_u64(width))
         + len
         + (versions - 1) * width
 }
@@ -279,7 +292,7 @@ impl<'emit> Paginator<'emit> {
     fn try_new(pass: Pass, emit: &'emit mut dyn Emit) -> Result<Self, StoreError> {
         let Pass { kind, domain, arrays, counting } = pass;
         let logical = if counting {
-            let blocks = crate::file::raw::paged::widen(domain.last - domain.first) + 1;
+            let blocks = cast::widen_u32_to_usize(domain.last - domain.first) + 1;
             let mut logical = Vec::new();
             crate::file::raw::exact(&mut logical, blocks)?;
             logical.resize(blocks, 0);
@@ -291,9 +304,7 @@ impl<'emit> Paginator<'emit> {
             kind,
             domain,
             block_width: if u16::try_from(domain.last - domain.first).is_ok() { 2 } else { 4 },
-            bitmap: crate::file::raw::paged::widen(
-                crate::file::raw::paged::segments(domain).div_ceil(8),
-            ),
+            bitmap: cast::widen_u32_to_usize(crate::file::raw::paged::segments(domain).div_ceil(8)),
             emit,
             pages: 0,
             body: Vec::new(),
@@ -374,9 +385,9 @@ impl<'emit> Paginator<'emit> {
             };
             let pages = values.div_ceil(crate::file::raw::paged::PAGE)
                 + header.div_ceil(crate::file::raw::paged::PAGE);
-            let limit = crate::file::raw::paged::widen(INDEX_PAGES);
+            let limit = cast::widen_u32_to_usize(INDEX_PAGES);
             if values + header > crate::file::raw::paged::PAGE
-                && crate::file::raw::paged::widen(first) + pages > limit
+                && cast::widen_u32_to_usize(first) + pages > limit
             {
                 // A buffered prefix moves with its member if they fit together.
                 if self.long.is_some() || pages > limit && !self.blocks.is_empty() {
@@ -400,9 +411,8 @@ impl<'emit> Paginator<'emit> {
         self.counts.rows += 1;
         if let Some(counts) = &mut self.logical {
             // reason: an offset lies in the domain, which the counts cover block by block.
-            let count = counts
-                .get_mut(crate::file::raw::paged::widen(offset))
-                .expect("a count for the block");
+            let count =
+                counts.get_mut(cast::widen_u32_to_usize(offset)).expect("a count for the block");
             *count += 1;
         }
     }
@@ -429,7 +439,7 @@ impl<'emit> Paginator<'emit> {
                 Some(&(tag, bytes)) => {
                     if held.offsets.is_empty() {
                         array_len(
-                            crate::file::raw::paged::widen(crate::file::raw::paged::SEGMENT),
+                            cast::widen_u32_to_usize(crate::file::raw::paged::SEGMENT),
                             bytes.len(),
                             0,
                             0,
@@ -461,7 +471,7 @@ impl<'emit> Paginator<'emit> {
 
     /// Appends a version to the current entry's inline run: its stored value's tag and bytes.
     fn inline(&mut self, offset: u32, tag: u8, bytes: &[u8]) -> Result<(), StoreError> {
-        self.version(offset, crate::file::raw::paged::wide(bytes.len()) + 1)?;
+        self.version(offset, cast::widen_usize_to_u64(bytes.len()) + 1)?;
         self.part(&[tag])?;
         self.part(bytes)
     }
@@ -476,7 +486,7 @@ impl<'emit> Paginator<'emit> {
             None => 0,
         };
         crate::file::raw::spare(&mut self.ends, 1)?;
-        self.ends.push(emitted + crate::file::raw::paged::wide(self.values.len()) + len);
+        self.ends.push(emitted + cast::widen_usize_to_u64(self.values.len()) + len);
         self.overflow()
     }
 
@@ -550,7 +560,7 @@ impl<'emit> Paginator<'emit> {
             return Ok(());
         }
         let shift = self.domain.first % crate::file::raw::paged::SEGMENT;
-        let full = versions == crate::file::raw::paged::widen(crate::file::raw::paged::SEGMENT);
+        let full = versions == cast::widen_u32_to_usize(crate::file::raw::paged::SEGMENT);
         let bitmap = self.held_bitmap(shift);
         let building = &self.array_page;
         if 2 + 2 * (building.offsets.len() + 1) + building.body.len() + encoded
@@ -570,9 +580,9 @@ impl<'emit> Paginator<'emit> {
         if !full {
             page.body.extend(bitmap.to_le_bytes());
         }
-        crate::file::raw::compact(&mut page.body, crate::file::raw::paged::wide(len));
-        crate::file::raw::compact(&mut page.body, crate::file::raw::paged::wide(low));
-        crate::file::raw::compact(&mut page.body, crate::file::raw::paged::wide(width));
+        crate::file::raw::compact(&mut page.body, cast::widen_usize_to_u64(len));
+        crate::file::raw::compact(&mut page.body, cast::widen_usize_to_u64(low));
+        crate::file::raw::compact(&mut page.body, cast::widen_usize_to_u64(width));
         let values = &self.held.values;
         // reason: the held values hold `versions` versions of `len` bytes, and the window lies in each.
         page.body.extend_from_slice(values.get(..len).expect("the held values hold a version"));
@@ -613,20 +623,9 @@ impl<'emit> Paginator<'emit> {
             return Ok(());
         }
         let page = mem::take(&mut self.array_page);
-        let table = 2 + 2 * page.offsets.len();
         let mut bytes = mem::take(&mut self.array_bytes);
-        bytes.clear();
-        crate::file::raw::reserve(&mut bytes, table + page.body.len())?;
-        // reason: an array page holds at most ARRAY_PAGE bytes, which fit a u16.
-        let count = u16::try_from(page.offsets.len()).expect("an array page's count fits u16");
-        // reason: an array page holds at most ARRAY_PAGE bytes, which fit a u16.
-        let table_end = u16::try_from(table).expect("an array page's table fits u16");
-        bytes.extend(count.to_le_bytes());
-        for offset in &page.offsets {
-            bytes.extend((offset + table_end).to_le_bytes());
-        }
-        bytes.extend_from_slice(&page.body);
-        let emitted = self.emit.array_page(&bytes, 0, page.first);
+        slotted(&page.offsets, &page.body, &mut bytes)?;
+        let emitted = self.emit.array_page(&bytes, page.first);
         self.array_bytes = bytes;
         emitted?;
         self.counts.array_pages += 1;
@@ -661,11 +660,11 @@ impl<'emit> Paginator<'emit> {
 
     fn header_len(&self, count: usize) -> usize {
         let key = self.key.len();
-        crate::file::raw::compact_len(crate::file::raw::paged::wide(key))
+        crate::file::raw::compact_len(cast::widen_usize_to_u64(key))
             + key
             + 1
             + self.named_len()
-            + crate::file::raw::compact_len(crate::file::raw::paged::wide(count))
+            + crate::file::raw::compact_len(cast::widen_usize_to_u64(count))
             + usize::from(count != 0)
             + count * (self.block_width + 4)
     }
@@ -675,7 +674,7 @@ impl<'emit> Paginator<'emit> {
         let ordinal = self.entry();
         // reason: value pages are emitted only for a long run.
         let long = self.long.as_mut().expect("a value page follows a long run");
-        let (from, to) = (long.emitted, long.emitted + crate::file::raw::paged::wide(bytes));
+        let (from, to) = (long.emitted, long.emitted + cast::widen_usize_to_u64(bytes));
         // reason: the run's value ends cover every byte emitted.
         // Bound: skip one version at a time to the first end beyond the page start.
         while *self.ends.get(long.version).expect("an end covers the emitted bytes") <= from {
@@ -716,19 +715,8 @@ impl<'emit> Paginator<'emit> {
         if self.offsets.is_empty() {
             return Ok(());
         }
-        let table = 2 + 2 * self.offsets.len();
         let mut page = mem::take(&mut self.page);
-        page.clear();
-        crate::file::raw::reserve(&mut page, table + self.body.len())?;
-        // reason: a Runs page holds at most PAGE bytes, whose offsets fit a u16.
-        let count = u16::try_from(self.offsets.len()).expect("a Runs page's count fits u16");
-        // reason: a Runs page holds at most PAGE bytes, whose offsets fit a u16.
-        let table_end = u16::try_from(table).expect("a Runs page's table fits u16");
-        page.extend(count.to_le_bytes());
-        for offset in &self.offsets {
-            page.extend((offset + table_end).to_le_bytes());
-        }
-        page.extend_from_slice(&self.body);
+        slotted(&self.offsets, &self.body, &mut page)?;
         // reason: a Runs page under construction holds a run, so its span is set.
         let span = self.span.take().expect("a Runs page has a span");
         let first = mem::take(&mut self.first);
@@ -755,7 +743,7 @@ impl<'emit> Paginator<'emit> {
         let key = &self.key;
         let end_width =
             if self.ends.last().is_some_and(|end| *end > u64::from(u32::MAX)) { 8_u8 } else { 4 };
-        crate::file::raw::compact(header, crate::file::raw::paged::wide(key.len()));
+        crate::file::raw::compact(header, cast::widen_usize_to_u64(key.len()));
         header.extend_from_slice(key);
         if self.named.is_empty() {
             header.push(0);
@@ -766,7 +754,7 @@ impl<'emit> Paginator<'emit> {
             for named in &self.named {
                 // reason: the bitmap has a bit for each segment of the region, and a named segment lies in it.
                 let byte = header
-                    .get_mut(bitmap + crate::file::raw::paged::widen(named.segment / 8))
+                    .get_mut(bitmap + cast::widen_u32_to_usize(named.segment / 8))
                     .expect("a named segment has a bitmap bit");
                 // the bit within its byte is the segment modulo eight
                 *byte |= 1_u8.wrapping_shl(named.segment);
@@ -781,7 +769,7 @@ impl<'emit> Paginator<'emit> {
                 }
             }
         }
-        crate::file::raw::compact(header, crate::file::raw::paged::wide(self.blocks.len()));
+        crate::file::raw::compact(header, cast::widen_usize_to_u64(self.blocks.len()));
         if self.blocks.is_empty() {
             return;
         }
@@ -819,7 +807,7 @@ impl<'emit> Paginator<'emit> {
         // reason: values_page borrows the restored run without taking it.
         let long = self.long.take().expect("the long run was restored above");
         header.extend(long.first.to_le_bytes());
-        self.maxima.header = self.maxima.header.max(crate::file::raw::paged::wide(header.len()));
+        self.maxima.header = self.maxima.header.max(cast::widen_usize_to_u64(header.len()));
         let key = mem::take(&mut self.key);
         let fence = separator(self.previous.as_deref(), &key);
         let ordinal = self.entry();
@@ -845,7 +833,7 @@ impl<'emit> Paginator<'emit> {
     /// Finish an Index part before the open entry. Its versions stay in the paginator.
     fn cut(&mut self, offset: u32) -> Result<(), StoreError> {
         let mut counts = mem::take(&mut self.counts);
-        self.counts.rows = crate::file::raw::paged::wide(self.blocks.len());
+        self.counts.rows = cast::widen_usize_to_u64(self.blocks.len());
         self.counts.runs = 1;
         counts.rows -= self.counts.rows;
         counts.runs -= 1;
@@ -1065,27 +1053,11 @@ impl Copying<'_, '_> {
         self.value = self.value.max(segment.descriptor.maxima.value);
         let (length, crc) = segment.descriptor.sections[crate::file::raw::paged::ARRAYS];
         let at = segment.base + segment.descriptor.start(crate::file::raw::paged::ARRAYS);
-        if self.buffer.is_empty() {
-            crate::file::raw::exact(&mut self.buffer, crate::file::raw::paged::PAGE)?;
-            self.buffer.resize(crate::file::raw::paged::PAGE, 0);
-        }
-        let (buffer, output) = (&mut self.buffer, &mut *self.output);
-        let file = segment.file.file()?;
-        let (mut copied, mut from, mut left) = (0, at, length);
-        // Bound: each copy subtracts up to one page from the remaining bytes until zero.
-        while left != 0 {
-            // reason: the chunk is at most a page, which the buffer holds.
-            let take = usize::try_from(
-                left.min(crate::file::raw::paged::wide(crate::file::raw::paged::PAGE)),
-            )
-            .expect("a chunk fits usize");
-            let chunk = buffer.get_mut(..take).expect("the buffer holds a page");
-            file.read_exact_at(chunk, from).map_err(StoreError::Read)?;
+        let mut copied = 0;
+        copy(segment.file.file()?, at, length, &mut self.buffer, |chunk| {
             copied = crc32c::crc32c_append(copied, chunk);
-            output.write(chunk)?;
-            from += crate::file::raw::paged::wide(chunk.len());
-            left -= crate::file::raw::paged::wide(chunk.len());
-        }
+            self.output.write(chunk)
+        })?;
         if copied != crc {
             return Err(segment.error(StoreError::ChecksumMismatch));
         }
@@ -1096,7 +1068,7 @@ impl Copying<'_, '_> {
             self.index.extend((arrays.segment(page) + shift).to_le_bytes());
             self.index.extend_from_slice(&row[14..]);
         }
-        self.pages += crate::file::raw::paged::wide(arrays.len());
+        self.pages += cast::widen_usize_to_u64(arrays.len());
         Ok(())
     }
 }
@@ -1163,7 +1135,7 @@ impl Output<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
         self.writer.write_all(bytes).map_err(StoreError::Write)?;
         self.crc = crc32c::crc32c_append(self.crc, bytes);
-        self.at += crate::file::raw::paged::wide(bytes.len());
+        self.at += cast::widen_usize_to_u64(bytes.len());
         Ok(())
     }
 
@@ -1272,7 +1244,7 @@ impl Emit for Compressor<'_, '_> {
         self.rows.push(&page, &frame)
     }
 
-    fn array_page(&mut self, page: &[u8], segment: u32, first: u32) -> Result<(), StoreError> {
+    fn array_page(&mut self, page: &[u8], first: u32) -> Result<(), StoreError> {
         let compressed = self.encoder.compress(page)?;
         let file = match &mut self.staged.file {
             Some(file) => file,
@@ -1281,7 +1253,7 @@ impl Emit for Compressor<'_, '_> {
             ),
         };
         file.write_all(compressed).map_err(StoreError::Write)?;
-        self.staged.at += crate::file::raw::paged::wide(compressed.len());
+        self.staged.at += cast::widen_usize_to_u64(compressed.len());
         crate::file::raw::spare(&mut self.staged.index, ARRAY_ROW)?;
         ArrayIndex::encode_row(
             &mut self.staged.index,
@@ -1290,7 +1262,7 @@ impl Emit for Compressor<'_, '_> {
                 // reason: an array page holds at most ARRAY_PAGE bytes, which fit a u16.
                 decoded: u16::try_from(page.len()).expect("an array page's length"),
                 crc: crate::file::raw::checksum(page),
-                segment,
+                segment: 0,
                 first,
             },
         );
@@ -1313,11 +1285,28 @@ pub(crate) struct Sample {
 }
 
 /// Samples the Keys pages of one region.
-struct Sampler<'sample> {
-    sample: &'sample mut Sample,
+pub(crate) struct Sampling<'sample> {
+    pub sample: &'sample mut Sample,
 }
 
-impl Emit for Sampler<'_> {
+impl Sampling<'_> {
+    /// Paginates one region of the file from `source` into the sample; the pagination's
+    /// workspace ends with it.
+    pub(crate) fn region(
+        &mut self,
+        kind: PayloadKind,
+        domain: Domain,
+        mut source: Source<'_>,
+    ) -> Result<(), StoreError> {
+        if domain.first > domain.last {
+            return Err(StoreError::InvalidOrder);
+        }
+        let _ = paginate(Pass { kind, domain, arrays: false, counting: false }, &mut source, self)?;
+        Ok(())
+    }
+}
+
+impl Emit for Sampling<'_> {
     fn cut(&mut self, _: &Counts, _: Maxima, _: &[u8], _: &[u8], _: u32) -> Result<(), StoreError> {
         Ok(())
     }
@@ -1343,7 +1332,7 @@ impl Emit for Sampler<'_> {
         Ok(())
     }
 
-    fn array_page(&mut self, _: &[u8], _: u32, _: u32) -> Result<(), StoreError> {
+    fn array_page(&mut self, _: &[u8], _: u32) -> Result<(), StoreError> {
         Err(StoreError::MalformedPage)
     }
 }
@@ -1367,25 +1356,6 @@ impl Sample {
         let dictionary = zstd::dict::from_continuous(&self.bytes, &self.sizes, capacity)
             .map_err(StoreError::TrainDictionary)?;
         Ok(dictionary)
-    }
-
-    /// Paginates one region of the file from `source` into the sample; the pagination's
-    /// workspace ends with it.
-    pub(crate) fn region(
-        &mut self,
-        kind: PayloadKind,
-        domain: Domain,
-        mut source: Source<'_>,
-    ) -> Result<(), StoreError> {
-        if domain.first > domain.last {
-            return Err(StoreError::InvalidOrder);
-        }
-        let _ = paginate(
-            Pass { kind, domain, arrays: false, counting: false },
-            &mut source,
-            &mut Sampler { sample: self },
-        )?;
-        Ok(())
     }
 
     /// Drops every other sampled page, in place, and doubles the interval between sampled pages.
@@ -1455,10 +1425,7 @@ impl Compression {
             (0, 0)
         } else {
             let _ = encoder.context.load_dictionary(dictionary).map_err(StoreError::Compress)?;
-            (
-                crate::file::raw::paged::wide(dictionary.len()),
-                crate::file::raw::checksum(dictionary),
-            )
+            (cast::widen_usize_to_u64(dictionary.len()), crate::file::raw::checksum(dictionary))
         };
         Ok(Self { encoder, dictionary: binding })
     }
@@ -1528,32 +1495,42 @@ fn encode_index_row(index: &mut Vec<u8>, row: &IndexRow) {
         },
     );
 }
-/// Writes the `left` bytes of the staged array pages to `output`; returns the buffer it read
+/// Writes the `length` bytes of the staged array pages to `output`; returns the buffer it read
 /// them through, empty when nothing was staged.
 fn replay(
     staged: &mut Option<std::fs::File>,
-    mut left: u64,
+    length: u64,
     output: &mut Output<'_>,
 ) -> Result<Vec<u8>, StoreError> {
     let mut buffer = Vec::new();
     if let Some(file) = staged {
-        file.rewind().map_err(StoreError::Read)?;
-        crate::file::raw::exact(&mut buffer, crate::file::raw::paged::PAGE)?;
-        buffer.resize(crate::file::raw::paged::PAGE, 0);
-        // Bound: each write consumes up to one page of the remaining bytes until zero.
-        while left != 0 {
-            // reason: the chunk is at most a page, which the buffer holds.
-            let take = usize::try_from(
-                left.min(crate::file::raw::paged::wide(crate::file::raw::paged::PAGE)),
-            )
-            .expect("a chunk fits usize");
-            let chunk = buffer.get_mut(..take).expect("the buffer holds a page");
-            file.read_exact(chunk).map_err(StoreError::Read)?;
-            output.write(chunk)?;
-            left -= crate::file::raw::paged::wide(chunk.len());
-        }
+        copy(file, 0, length, &mut buffer, |chunk| output.write(chunk))?;
     }
     Ok(buffer)
+}
+
+fn copy<F: FnMut(&[u8]) -> Result<(), StoreError>>(
+    file: &std::fs::File,
+    mut at: u64,
+    mut left: u64,
+    buffer: &mut Vec<u8>,
+    mut write: F,
+) -> Result<(), StoreError> {
+    if buffer.is_empty() {
+        crate::file::raw::exact(buffer, crate::file::raw::paged::PAGE)?;
+        buffer.resize(crate::file::raw::paged::PAGE, 0);
+    }
+    // Bound: each write consumes up to one page of the remaining bytes until zero.
+    while left != 0 {
+        let take = usize::try_from(left.min(cast::widen_usize_to_u64(buffer.len())))
+            .expect("a chunk fits usize");
+        let chunk = buffer.get_mut(..take).expect("the buffer holds a page");
+        file.read_exact_at(chunk, at).map_err(StoreError::Read)?;
+        write(chunk)?;
+        at += cast::widen_usize_to_u64(take);
+        left -= cast::widen_usize_to_u64(take);
+    }
+    Ok(())
 }
 
 /// Records a completed part and starts the next at its first key.

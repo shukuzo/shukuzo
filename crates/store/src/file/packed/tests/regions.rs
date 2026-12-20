@@ -350,7 +350,8 @@ fn moved_packed_regions_preserve_encoded_content() {
     let mut leaf = vec![0_u8];
     leaf.extend((opened.len() as u32).to_le_bytes());
     opened
-        .visit(&file, |mut region| {
+        .visit(&file, |region| {
+            let mut region = region.clone();
             region.base += delta;
             let mut encoded = Vec::new();
             region.encode_to(&mut encoded);

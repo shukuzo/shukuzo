@@ -9,10 +9,10 @@ use core::cmp::Ordering;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use core::{fmt, mem};
 
-use crate::StoreError;
 use crate::file::raw::paged::{At, Decoding, Descriptor, Loaded, Pages, Version};
 use crate::file::raw::{self, Reads, Row, StorageRow, Workspace};
 use crate::generation::Direction;
+use crate::{StoreError, cast};
 
 #[derive(Clone, Copy)]
 struct Next {
@@ -61,8 +61,8 @@ fn offset(at: usize) -> u32 {
 
 /// The key of the run whose length word starts at `at` in `arena`.
 fn key_at(arena: &[u8], at: u32) -> &[u8] {
-    let at = raw::paged::widen(at);
-    let len = raw::paged::widen(u32::from_le_bytes(raw::paged::chunk(arena, at)));
+    let at = cast::widen_u32_to_usize(at);
+    let len = cast::widen_u32_to_usize(u32::from_le_bytes(raw::paged::chunk(arena, at)));
     arena.get(at + KEY_LEN..).and_then(|key| key.get(..len)).expect("a kept run holds its key")
 }
 
@@ -87,7 +87,10 @@ pub(crate) struct BlockScan {
 
 impl BlockScan {
     fn get(&self, index: u32) -> Kept {
-        *self.kept.get(raw::paged::widen(index)).expect("a pass orders only the rows it keeps")
+        *self
+            .kept
+            .get(cast::widen_u32_to_usize(index))
+            .expect("a pass orders only the rows it keeps")
     }
 
     fn key(&self, kept: Kept) -> &[u8] {
@@ -95,8 +98,10 @@ impl BlockScan {
     }
 
     fn payload(&self, kept: Kept) -> &[u8] {
-        let at = raw::paged::widen(kept.payload);
-        self.arena.get(at..at + raw::paged::widen(kept.len)).expect("a kept row holds its payload")
+        let at = cast::widen_u32_to_usize(kept.payload);
+        self.arena
+            .get(at..at + cast::widen_u32_to_usize(kept.len))
+            .expect("a kept row holds its payload")
     }
 
     /// Orders the kept rows into `order`: by their block's rank in `window`, then in the order
@@ -107,7 +112,7 @@ impl BlockScan {
         for kept in &self.kept {
             *self
                 .counts
-                .get_mut(raw::paged::widen(window.rank(kept.block)))
+                .get_mut(cast::widen_u32_to_usize(window.rank(kept.block)))
                 .expect("a kept row is in its pass") += 1;
         }
         let mut total = 0;
@@ -119,10 +124,12 @@ impl BlockScan {
         for (index, kept) in self.kept.iter().enumerate() {
             let start = self
                 .counts
-                .get_mut(raw::paged::widen(window.rank(kept.block)))
+                .get_mut(cast::widen_u32_to_usize(window.rank(kept.block)))
                 .expect("a kept row is in its pass");
-            *self.order.get_mut(raw::paged::widen(*start)).expect("a block's rows fit its place") =
-                offset(index);
+            *self
+                .order
+                .get_mut(cast::widen_u32_to_usize(*start))
+                .expect("a block's rows fit its place") = offset(index);
             *start += 1;
         }
         // Each count now ends its block's rows.
@@ -130,10 +137,10 @@ impl BlockScan {
             let mut from = 0;
             for &end in &self.counts {
                 self.order
-                    .get_mut(from..raw::paged::widen(end))
+                    .get_mut(from..cast::widen_u32_to_usize(end))
                     .expect("a block's rows fit its place")
                     .reverse();
-                from = raw::paged::widen(end);
+                from = cast::widen_u32_to_usize(end);
             }
         }
     }
@@ -156,7 +163,7 @@ impl Window {
     /// How many blocks the window holds.
     fn ranks(self) -> usize {
         match self.end.checked_sub(self.start) {
-            Some(span) => raw::paged::widen(span) + 1,
+            Some(span) => cast::widen_u32_to_usize(span) + 1,
             None => 0,
         }
     }
@@ -186,7 +193,7 @@ struct Pass<'active> {
 
 /// A count of versions from run headers and block positions; no value is read.
 struct Counting<'active> {
-    count: usize,
+    count: &'active mut usize,
     exact: Option<&'active [u8]>,
     active: Option<&'active dyn Fn() -> bool>,
 }
@@ -200,7 +207,7 @@ impl Counting<'_> {
     /// Counts one selected version, refusing once the count's caller is no longer active.
     fn version(&mut self) -> Result<(), StoreError> {
         crate::import::require_active(self.active)?;
-        self.count = self.count.checked_add(1).ok_or(StoreError::CountOverflow)?;
+        *self.count = self.count.checked_add(1).ok_or(StoreError::CountOverflow)?;
         Ok(())
     }
 }
@@ -237,8 +244,8 @@ impl Pass<'_> {
         let mut stop = row;
         for (count, &index) in self.scan.order.iter().enumerate() {
             let kept = self.scan.get(index);
-            let at = window.place(window.rank(kept.block), raw::paged::widen(index), met);
-            let size = raw::paged::widen(kept.len) + KEY_LEN + self.scan.key(kept).len();
+            let at = window.place(window.rank(kept.block), cast::widen_u32_to_usize(index), met);
+            let size = cast::widen_u32_to_usize(kept.len) + KEY_LEN + self.scan.key(kept).len();
             let first = count == 0 && at < row;
             if !first && (count >= rows || held + size > bytes) {
                 stop = at;
@@ -270,8 +277,12 @@ impl Pass<'_> {
                 Some(_) | None => {
                     let to = offset(write);
                     let len = KEY_LEN + self.scan.key(kept).len();
-                    write =
-                        move_within(&mut self.scan.arena, raw::paged::widen(kept.key), len, write);
+                    write = move_within(
+                        &mut self.scan.arena,
+                        cast::widen_u32_to_usize(kept.key),
+                        len,
+                        write,
+                    );
                     if head == Some(kept.key) {
                         self.head = Some(to);
                     }
@@ -282,8 +293,8 @@ impl Pass<'_> {
             let payload = offset(write);
             write = move_within(
                 &mut self.scan.arena,
-                raw::paged::widen(kept.payload),
-                raw::paged::widen(kept.len),
+                cast::widen_u32_to_usize(kept.payload),
+                cast::widen_u32_to_usize(kept.len),
                 write,
             );
             *self.scan.kept.get_mut(length).expect("a kept row moves no later") =
@@ -351,7 +362,7 @@ impl fmt::Debug for BlockRows<'_> {
 /// segment or of the region.
 fn block_at(loaded: &Loaded, array: Option<usize>, base: u32, version: usize) -> u32 {
     match array {
-        Some(array) => base + loaded.resolved(array).layout.offset(narrow(version)),
+        Some(array) => base + loaded.resolved(array).layout.offset(raw::paged::narrow(version)),
         None => base + loaded.header.block(loaded.held.bytes(), version),
     }
 }
@@ -367,19 +378,19 @@ fn first_version<F: Fn(u32) -> bool>(
     raw::paged::partition(versions, |version| before(block_at(loaded, array, base, version)))
 }
 
-fn version_of(array: Option<usize>, version: usize) -> Version {
-    match array {
-        Some(array) => Version::Array { array, index: narrow(version) },
-        None => Version::Inline(version),
+fn before(key: &[u8], bound: &Bound<&[u8]>) -> bool {
+    match *bound {
+        Bound::Unbounded => false,
+        Bound::Included(from) => key < from,
+        Bound::Excluded(from) => key <= from,
     }
 }
 
-fn narrow(version: usize) -> u32 {
-    u32::try_from(version).expect("an array indexes by u32")
-}
-
-fn exhausted(_: std::collections::TryReserveError) -> StoreError {
-    StoreError::OutOfMemory
+fn version_of(array: Option<usize>, version: usize) -> Version {
+    match array {
+        Some(array) => Version::Array { array, index: raw::paged::narrow(version) },
+        None => Version::Inline(version),
+    }
 }
 
 /// What bounds a block-order pass.
@@ -412,12 +423,12 @@ struct Parts {
 /// What a block-order pass over a region with `descriptor` is sized from.
 fn parts(descriptor: &Descriptor) -> Result<Parts, StoreError> {
     let Descriptor { kind, domain, counts, maxima, dictionary: _, sections: _ } = descriptor;
-    let key = KEY_LEN + raw::paged::widen(maxima.key);
-    let row = raw::paged::widen(raw::length(
+    let key = KEY_LEN + cast::widen_u32_to_usize(maxima.key);
+    let row = cast::widen_u32_to_usize(raw::length(
         key + raw::host_len(raw::paged::native_len(*kind, u64::from(maxima.value)))?,
     )?);
-    let blocks = raw::paged::widen(domain.last - domain.first) + 1;
-    let fixed = 2 * raw::paged::widen(maxima.key) + blocks * size_of::<u32>();
+    let blocks = cast::widen_u32_to_usize(domain.last - domain.first) + 1;
+    let fixed = 2 * cast::widen_u32_to_usize(maxima.key) + blocks * size_of::<u32>();
     let head = raw::host_len(raw::paged::native_len(*kind, 1))?.saturating_sub(1);
     let rows = raw::host_len(counts.rows)?;
     let arrays = raw::host_len(counts.array_pages)?.saturating_mul(raw::paged::ARRAY_PAGE);
@@ -427,9 +438,9 @@ fn parts(descriptor: &Descriptor) -> Result<Parts, StoreError> {
         .saturating_add(rows.saturating_mul(head));
     let (all, most) = (
         rest.saturating_add(arrays),
-        rest.saturating_add(arrays.saturating_mul(raw::paged::widen(raw::paged::SEGMENT))),
+        rest.saturating_add(arrays.saturating_mul(cast::widen_u32_to_usize(raw::paged::SEGMENT))),
     );
-    Ok(Parts { rows: rows.min(raw::paged::widen(u32::MAX)), row, fixed, all, most })
+    Ok(Parts { rows: rows.min(cast::widen_u32_to_usize(u32::MAX)), row, fixed, all, most })
 }
 
 /// A block-order pass's room within `bound`: the rows it keeps at most, the arena bytes of their
@@ -450,7 +461,7 @@ fn batch(pages: &Pages<'_>, bound: PassBound) -> Result<(usize, usize, usize), S
             (capacity, most.max(row).min(row + left))
         }
     };
-    Ok((capacity, arena.min(raw::paged::widen(u32::MAX)), fixed))
+    Ok((capacity, arena.min(cast::widen_u32_to_usize(u32::MAX)), fixed))
 }
 
 /// What a budgeted block-order reader of a region with `descriptor` holds at least, its reader
@@ -607,12 +618,7 @@ impl<'file> KeyRows<'file> {
             }
             // reason: next_key found a row in the current run.
             let key = self.keyed.run.as_ref().expect("next_key found a current run").key();
-            let before = match *from {
-                Bound::Unbounded => false,
-                Bound::Included(from) => key < from,
-                Bound::Excluded(from) => key <= from,
-            };
-            if !before {
+            if !before(key, from) {
                 // reason: the copy of the key is charged before it is allocated.
                 if !key.is_empty() {
                     reserve(key.len())?;
@@ -665,14 +671,9 @@ impl<'file> KeyRows<'file> {
             let Bound::Included(key) = &self.from_key else {
                 unreachable!("an exact cursor has an inclusive key bound")
             };
-            let found = self
-                .pages
-                .find(&mut self.decoding, key)
-                .map_err(|error| self.pages.error(error))?;
+            let found = self.pages.checked(|pages| pages.find(&mut self.decoding, key))?;
             let Some(mut loaded) = found else { return Ok(None) };
-            self.pages
-                .resolve(&mut self.decoding, &mut loaded)
-                .map_err(|error| self.pages.error(error))?;
+            self.pages.checked(|pages| pages.resolve(&mut self.decoding, &mut loaded))?;
             let at = loaded.at;
             self.keyed.run = Some(loaded);
             return Ok(Some(at));
@@ -804,9 +805,7 @@ impl<'file> KeyRows<'file> {
                 }
                 let mut run = self.pages.placed(&mut self.decoding, at)?;
                 if RESOLVE_ARRAYS {
-                    self.pages
-                        .resolve(&mut self.decoding, &mut run)
-                        .map_err(|error| self.pages.error(error))?;
+                    self.pages.checked(|pages| pages.resolve(&mut self.decoding, &mut run))?;
                 }
                 self.keyed.run = Some(run);
             }
@@ -823,21 +822,12 @@ impl<'file> KeyRows<'file> {
                 self.skip_run();
                 continue;
             }
-            let past = match &self.to_key {
-                Bound::Unbounded => false,
-                Bound::Included(to) => key > to.as_slice(),
-                Bound::Excluded(to) => key >= to.as_slice(),
-            };
-            if past {
+            if crate::file::packed::directory::beyond(key, &self.to_key.as_ref().map(Vec::as_slice))
+            {
                 self.keyed.done = true;
                 return Ok(ControlFlow::Continue(false));
             }
-            let before = match &self.from_key {
-                Bound::Unbounded => false,
-                Bound::Included(from) => key < from.as_slice(),
-                Bound::Excluded(from) => key <= from.as_slice(),
-            };
-            if before {
+            if before(key, &self.from_key.as_ref().map(Vec::as_slice)) {
                 self.skip_run();
                 continue;
             }
@@ -938,6 +928,15 @@ impl<'file> BlockRows<'file> {
         scan_bytes(&self.pages, self.bound)
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn dictionary_bytes(&self) -> usize {
+        self.pages
+            .descriptor()
+            .dictionary_bytes()
+            .and_then(raw::host_len)
+            .expect("the reader admitted its dictionary")
+    }
+
     /// True once the last pass of this file has delivered every row in its block range.
     pub(crate) const fn is_exhausted(&self) -> bool {
         self.chrono.started && self.chrono.last && self.chrono.minor == self.chrono.order.len()
@@ -967,7 +966,7 @@ impl<'file> BlockRows<'file> {
         }
         let next = self.next_entry()?;
         Ok(next.map(|kept| {
-            self.chrono.key(kept).len() + raw::paged::widen(kept.len) + size_of::<Row>()
+            self.chrono.key(kept).len() + cast::widen_u32_to_usize(kept.len) + size_of::<Row>()
         }))
     }
 
@@ -997,6 +996,7 @@ impl<'file> BlockRows<'file> {
             return Err(StoreError::InvalidCursor);
         }
         let domain = self.pages.descriptor().domain;
+        let mut count = 0;
         let mut pass = Pass {
             window: Window {
                 reverse: self.reverse,
@@ -1009,10 +1009,10 @@ impl<'file> BlockRows<'file> {
             head: None,
             top: 0,
             cut: None,
-            counted: Some(Counting { count: 0, exact, active }),
+            counted: Some(Counting { count: &mut count, exact, active }),
         };
-        self.walk::<true>(&mut pass)?;
-        Ok(pass.counted.expect("a checked pass keeps its count").count)
+        self.walk(&mut pass)?;
+        Ok(count)
     }
 
     /// The next selected block.
@@ -1108,9 +1108,8 @@ impl<'file> BlockRows<'file> {
             last = Some(kept);
         }
         let Some(last) = last else { return Err(StoreError::MalformedPage) };
-        self.scanned = None;
         let mut key = Vec::new();
-        key.try_reserve_exact(self.chrono.key(last).len()).map_err(exhausted)?;
+        raw::exact(&mut key, self.chrono.key(last).len())?;
         key.extend_from_slice(self.chrono.key(last));
         self.scanned = Some((last.block, key));
         Ok(rows)
@@ -1135,13 +1134,13 @@ impl<'file> BlockRows<'file> {
         let window = Window { reverse: self.reverse, start, end };
         scan.kept.clear();
         scan.arena.clear();
-        scan.kept.try_reserve_exact(capacity).map_err(exhausted)?;
-        scan.order.try_reserve_exact(capacity).map_err(exhausted)?;
-        scan.counts.try_reserve_exact(window.ranks()).map_err(exhausted)?;
-        scan.arena.try_reserve_exact(limit).map_err(exhausted)?;
+        raw::exact(&mut scan.kept, capacity)?;
+        raw::exact(&mut scan.order, capacity)?;
+        raw::exact(&mut scan.counts, window.ranks())?;
+        raw::exact(&mut scan.arena, limit)?;
         let mut pass =
             Pass { window, capacity, limit, scan, head: None, top: 0, cut: None, counted: None };
-        self.walk::<false>(&mut pass)?;
+        self.walk(&mut pass)?;
         pass.scan.sort(window);
         pass.scan.minor = 0;
         pass.scan.last = pass.cut.is_none();
@@ -1151,7 +1150,7 @@ impl<'file> BlockRows<'file> {
 
     /// Reads once each page whose block span meets the pass's blocks before its cut, and keeps
     /// the rows of its runs that the pass has room for.
-    fn walk<const COUNT: bool>(&mut self, pass: &mut Pass<'_>) -> Result<(), StoreError> {
+    fn walk(&mut self, pass: &mut Pass<'_>) -> Result<(), StoreError> {
         let index = self.pages.index();
         let mut page = match self.prefix.as_deref() {
             _ if index.len() == 0 || pass.window.start > pass.window.end => None,
@@ -1166,9 +1165,8 @@ impl<'file> BlockRows<'file> {
         };
         // Bound: advance one fenced page until the prefix, pass or file ends.
         'pages: while let Some(at) = page {
-            if COUNT {
-                let active = pass.counted.as_ref().and_then(|counted| counted.active);
-                crate::import::require_active(active)?;
+            if let Some(counted) = &pass.counted {
+                crate::import::require_active(counted.active)?;
             }
             let fences = self.pages.index();
             page = fences.next_fenced(at);
@@ -1183,10 +1181,7 @@ impl<'file> BlockRows<'file> {
                 raw::paged::Part::Header | raw::paged::Part::More | raw::paged::Part::Values => 1,
             };
             for run in 0..runs {
-                let loaded = self
-                    .pages
-                    .load(&mut self.decoding, at, run)
-                    .map_err(|error| self.pages.error(error))?;
+                let loaded = self.pages.checked(|pages| pages.load(&mut self.decoding, at, run))?;
                 let Some(loaded) = loaded else { break };
                 match self.prefix.as_deref() {
                     Some(prefix) if !loaded.key().starts_with(prefix) && loaded.key() > prefix => {
@@ -1195,7 +1190,7 @@ impl<'file> BlockRows<'file> {
                     Some(prefix) if !loaded.key().starts_with(prefix) => continue,
                     Some(_) | None => {}
                 }
-                self.keep_run::<COUNT>(pass, loaded)?;
+                self.keep_run(pass, loaded)?;
             }
         }
         Ok(())
@@ -1204,18 +1199,14 @@ impl<'file> BlockRows<'file> {
     /// Keeps the versions of one run within the pass: its inline versions, then its array in
     /// each segment the pass's blocks meet. An entry with an array in a segment holds no inline
     /// version there.
-    fn keep_run<const COUNT: bool>(
-        &mut self,
-        pass: &mut Pass<'_>,
-        mut loaded: Loaded,
-    ) -> Result<(), StoreError> {
-        if COUNT && pass.counted.as_ref().is_some_and(|counted| counted.excludes(loaded.key())) {
+    fn keep_run(&mut self, pass: &mut Pass<'_>, mut loaded: Loaded) -> Result<(), StoreError> {
+        if pass.counted.as_ref().is_some_and(|counted| counted.excludes(loaded.key())) {
             return Ok(());
         }
         pass.head = None;
         let domain = self.pages.descriptor().domain;
         let Some((start, end)) = pass.bounds() else { return Ok(()) };
-        self.keep_versions::<COUNT>(pass, &loaded, None, domain.first, start, end)?;
+        self.keep_versions(pass, &loaded, None, domain.first, start, end)?;
         for array in 0..loaded.arrays.len() {
             let from = raw::paged::segment_start(domain, loaded.array(array).place.segment);
             let Some((low, high)) = pass.bounds() else { break };
@@ -1224,16 +1215,15 @@ impl<'file> BlockRows<'file> {
                 continue;
             }
             self.pages
-                .resolve_one(&mut self.decoding, &mut loaded, array)
-                .map_err(|error| self.pages.error(error))?;
-            self.keep_versions::<COUNT>(pass, &loaded, Some(array), from, first, last)?;
+                .checked(|pages| pages.resolve_one(&mut self.decoding, &mut loaded, array))?;
+            self.keep_versions(pass, &loaded, Some(array), from, first, last)?;
         }
         Ok(())
     }
 
     /// Keeps the versions of `loaded`'s inline run, or of its array `array`, whose blocks count
     /// from `base` and lie inside `low` to `high`, in delivery order, until the pass is full.
-    fn keep_versions<const COUNT: bool>(
+    fn keep_versions(
         &mut self,
         pass: &mut Pass<'_>,
         loaded: &Loaded,
@@ -1272,8 +1262,8 @@ impl<'file> BlockRows<'file> {
             if pass.excludes(rank) {
                 break;
             }
-            if COUNT {
-                pass.counted.as_mut().expect("a count pass keeps its count").version()?;
+            if let Some(counted) = &mut pass.counted {
+                counted.version()?;
                 continue;
             }
             let version = version_of(array, version);

@@ -78,22 +78,11 @@ pub use crate::generation::Direction;
 pub use crate::import::blocks::{Blocks, HeaderProof, HeaderSteps};
 pub(crate) mod history;
 pub(crate) mod index;
-pub use crate::import::history::point::Rows;
+pub use crate::import::history::point::{Admitted, AdmittedBatch, Rows};
 pub use crate::import::history::{History, LookupMetadata, Requested, indexed_from, keys_after};
 pub use crate::import::index::LookupEncoding;
 pub use crate::import::index::identity::Occurrence;
 pub use crate::import::index::prepare::{CandidatePosition, Candidates, Index, LookupDeclarations};
-
-/// A storage row.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Row {
-    /// The storage key.
-    pub key: Vec<u8>,
-    /// The block that wrote the row.
-    pub block: u32,
-    /// The value, flagged when it is the value's hash, or `None` for a deletion.
-    pub value: Option<StorageBytes<Vec<u8>>>,
-}
 
 /// A batch's bytes beyond which it ends before reaching `DataFusion`'s row count.
 ///
@@ -112,6 +101,7 @@ const _: () = assert!(
 #[cfg(any(test, feature = "testing"))]
 pub struct Changes {
     pin: Pin<'static>,
+    kind: file::Storage,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -322,11 +312,11 @@ fn binary_length<Lengths: Iterator<Item = usize>>(lengths: Lengths) -> Result<us
 #[cfg(any(test, feature = "testing"))]
 impl Changes {
     pub(crate) fn open(pin: Pin<'static>) -> Result<Self, StoreError> {
-        if !matches!(pin.kind(), file::Kind::Storage(_)) {
+        let file::Kind::Storage(kind) = pin.kind().clone() else {
             return Err(StoreError::InvalidTag);
-        }
+        };
         pin.validate_file()?;
-        Ok(Self { pin })
+        Ok(Self { pin, kind })
     }
 
     /// Reader metadata ownership admitted before cloning the bound entry or allocating its declaration.
@@ -365,12 +355,8 @@ impl Changes {
     /// use shukuzo_store::file::Chain;
     /// fn chain_file(changes: &Changes) -> &Chain { changes.kind() }
     /// ```
-    pub fn kind(&self) -> &file::Storage {
-        let file::Kind::Storage(kind) = self.pin.kind() else {
-            // reason: the only constructor accepts only storage files.
-            unreachable!("Changes::open accepts only storage files");
-        };
-        kind
+    pub const fn kind(&self) -> &file::Storage {
+        &self.kind
     }
 
     /// The blocks the file holds history for.

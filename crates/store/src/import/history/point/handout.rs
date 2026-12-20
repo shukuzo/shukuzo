@@ -4,9 +4,8 @@
 use std::sync::Arc;
 
 use crate::StoreError;
-use crate::file::Row;
 use crate::file::raw::paged::Decoding;
-use crate::file::raw::{KeyRow, RowFacts, StorageRow};
+use crate::file::raw::{RowFacts, StorageRow};
 use crate::import::history::point::{FlatPosition, Handed, Input, Source};
 use crate::state::held::Branch;
 
@@ -28,7 +27,7 @@ pub(crate) trait Handout<R: StorageRow>: Sized {
     fn capacity(&self, previous: Option<&Self>) -> usize;
 }
 
-impl Handout<Self> for Row {
+impl Handout<Self> for crate::file::Row {
     fn take<F: FnMut(usize) -> Result<(), StoreError>>(
         input: &mut Input<'_>,
         _: usize,
@@ -49,7 +48,7 @@ impl Handout<Self> for Row {
     }
 }
 
-impl Handout<Self> for KeyRow {
+impl Handout<Self> for crate::file::raw::KeyRow {
     fn take<F: FnMut(usize) -> Result<(), StoreError>>(
         input: &mut Input<'_>,
         _: usize,
@@ -87,10 +86,10 @@ impl<R: StorageRow> Handout<R> for Handed<R> {
                 let place = held.take_place(bytes, reserve)?;
                 Ok(Self::Held { place, bytes })
             }
-            Source::Keys(keys) => Ok(Self::Walked {
-                source: index,
-                run: keys.head.take().expect("a merge source holds a row"),
-            }),
+            Source::Keys(keys) => {
+                let (run, _, _) = keys.head.take().expect("a merge source holds a row");
+                Ok(Self::Walked { source: index, run })
+            }
             Source::Fenced(_) | Source::Indexed(_) => Ok(Self::Row(input.take(decoding, reserve)?)),
         }
     }

@@ -168,7 +168,7 @@ impl BuddyAllocator {
         self.max_order
     }
 
-    pub(super) fn find_free_order(&self, mut page: u32) -> Option<u8> {
+    fn find_free_order(&self, mut page: u32) -> Option<u8> {
         for order in 0..=self.max_order {
             if page < self.get_order_free(order).len() && !self.get_order_free(order).get(page) {
                 return Some(order);

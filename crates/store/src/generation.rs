@@ -30,13 +30,6 @@ struct Map {
     token: Arc<WriterToken>,
 }
 
-impl Map {
-    /// The sources of the held block.
-    fn sources(&self) -> &crate::state::Lineage {
-        &self.source
-    }
-}
-
 /// One writer generation's token. Selected transition sources do not borrow writer capacity.
 #[clippy::has_significant_drop]
 pub(crate) struct WriterToken(Arc<Event>);
@@ -76,7 +69,7 @@ impl Generation {
         // reason: the writing owner prepares only its active, undrained generation.
         let root = self.map.load_full().expect("active generation has a map");
         let token = &root.token;
-        let previous = root.sources().overlays();
+        let previous = root.source.overlays();
         let selected: Box<[_]> = previous.iter().chain(blocks).cloned().collect();
         Arc::new(Self {
             map: ArcSwapOption::from_pointee(Map {
@@ -104,7 +97,7 @@ impl Generation {
     pub(crate) fn clear(&self) -> Weak<WriterToken> {
         // reason: only the closing owner clears, once, a generation it drained from its map.
         let root = self.map.swap(None).expect("cleared generation has a map");
-        for block in root.sources().overlays() {
+        for block in root.source.overlays() {
             block.release();
         }
         Arc::downgrade(&root.token)
@@ -347,7 +340,7 @@ fn merkle_row(changes: &Changes, position: usize) -> u32 {
 }
 
 /// The rows of `child`'s namespace in `changes`, where it writes any.
-pub(crate) fn namespace<'changes>(
+fn namespace<'changes>(
     changes: &'changes Changes,
     child: Option<&[u8]>,
 ) -> Option<crate::changes::StorageRows<'changes>> {
@@ -370,21 +363,8 @@ pub(crate) fn namespace<'changes>(
     }
 }
 
-/// The first storage row of `changes` in `child`'s namespace from `from` on.
-pub(crate) fn storage_from(
-    changes: &Changes,
-    child: Option<&[u8]>,
-    from: &Bound<&[u8]>,
-) -> Option<u32> {
-    // reason: a block that wrote nothing in this child has no row there.
-    rows_from(&namespace(changes, child)?, from)
-}
-
 /// The first of `rows` from `from` on.
-pub(crate) fn rows_from(
-    rows: &crate::changes::StorageRows<'_>,
-    from: &Bound<&[u8]>,
-) -> Option<u32> {
+fn rows_from(rows: &crate::changes::StorageRows<'_>, from: &Bound<&[u8]>) -> Option<u32> {
     let row = rows.partition_point(|key| match *from {
         Bound::Included(from) => key < from,
         Bound::Excluded(from) => key <= from,
@@ -395,7 +375,7 @@ pub(crate) fn rows_from(
 
 /// The row of `changes` that wrote `key` in `child`'s namespace.
 pub(crate) fn written(changes: &Changes, child: Option<&[u8]>, key: &[u8]) -> Option<u32> {
-    let index = storage_from(changes, child, &Bound::Included(key))?;
+    let index = rows_from(&namespace(changes, child)?, &Bound::Included(key))?;
     if changes.storage_key(index) == key { Some(index) } else { None }
 }
 
@@ -549,7 +529,7 @@ pub(crate) mod tests {
         ) -> Result<Lookup<T>, StoreError> {
             let Some(root) = self.map.load_full() else { return Ok(Lookup::Cleared) };
             Ok(Lookup::held(lineage_next(
-                root.sources().changes(),
+                root.source.changes(),
                 entry,
                 prefix,
                 blocks,
@@ -565,7 +545,7 @@ pub(crate) mod tests {
                 .map
                 .load_full()
                 .as_deref()
-                .and_then(|root| root.sources().overlays().last())
+                .and_then(|root| root.source.overlays().last())
             {
                 Some(block) => Arc::clone(block.rows()),
                 None => Arc::new(crate::state::NonCanonicalOverlay::default()),
@@ -594,7 +574,7 @@ pub(crate) mod tests {
         /// The held handles this generation keeps, in block order; none once cleared.
         pub(crate) fn handles(&self) -> Vec<crate::state::BlockOverlay> {
             match self.map.load_full().as_deref() {
-                Some(root) => Vec::from(root.sources().overlays()),
+                Some(root) => Vec::from(root.source.overlays()),
                 None => Vec::new(),
             }
         }
@@ -928,7 +908,7 @@ pub(crate) mod tests {
         assert!(payloads.len() == 1 && Arc::ptr_eq(&payloads[0], &changes));
         drop((payloads, changes));
         let old = generation.map.load_full().unwrap();
-        let held = Arc::clone(old.sources().overlays()[0].rows());
+        let held = Arc::clone(old.source.overlays()[0].rows());
         let later = tests::changes(10);
         let later_payload = Arc::downgrade(&later);
         let next = generation.prepare(&[crate::state::BlockOverlay::new(

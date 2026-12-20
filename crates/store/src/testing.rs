@@ -33,9 +33,6 @@ pub const RANDOMNESS: crate::Randomness = crate::Randomness { identity: [1; 32] 
 /// The caller-drawn values of a second, independent store beside one opened with [`RANDOMNESS`].
 pub const OTHER_RANDOMNESS: crate::Randomness = crate::Randomness { identity: [2; 32] };
 
-/// A packed footer's bytes, its CRC32C the last four.
-const FOOTER_BYTES: usize = 128;
-
 /// Opens a new store at `path` with the fixed hasher, a 64 MiB cache and [`RANDOMNESS`].
 pub fn open(
     path: &Path,
@@ -126,7 +123,7 @@ pub fn oversized(chain: &Chain, blocks: RangeInclusive<u32>) -> Vec<u8> {
 /// whose page and index sections take 64 bytes each.
 pub(crate) fn declared(blocks: &RangeInclusive<u32>, header: Option<u64>) -> Descriptor {
     let empty = Descriptor {
-        kind: RegionRole::Changes.payload(),
+        kind: packed::Kind::Changes.payload(),
         domain: Domain { first: *blocks.start(), last: *blocks.end() },
         counts: Counts::default(),
         maxima: Maxima::default(),
@@ -202,9 +199,9 @@ pub(crate) fn leaf_file(
 /// A packed footer of `fields` in their SCALE order, written field by field rather than by the
 /// writer: magic, the fields, zeros, then its CRC32C.
 pub(crate) fn footer<Fields: Encode>(fields: Fields) -> Vec<u8> {
-    let mut footer = b"SZPKD001".to_vec();
+    let mut footer = crate::format::FILE.to_vec();
     fields.encode_to(&mut footer);
-    footer.resize(FOOTER_BYTES - 4, 0);
+    footer.resize(packed::directory::PACKED_FOOTER - 4, 0);
     let crc = raw::checksum(&footer);
     footer.extend(crc.to_le_bytes());
     footer

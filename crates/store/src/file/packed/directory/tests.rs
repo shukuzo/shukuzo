@@ -29,6 +29,17 @@ impl Region {
 }
 
 impl Directory {
+    pub(crate) fn declared(
+        file: &File,
+        identity: &crate::File,
+        footer_crc: u32,
+        budget: usize,
+    ) -> Result<(Self, Vec<u8>), StoreError> {
+        let (mut directory, binding) = Self::read_declaration(file, identity, footer_crc, budget)?;
+        directory.visit(file, |_| Ok(()))?;
+        Ok((directory, binding))
+    }
+
     pub(crate) fn open(
         file: &File,
         identity: crate::File,

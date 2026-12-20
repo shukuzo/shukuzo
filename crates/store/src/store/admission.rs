@@ -34,16 +34,7 @@ pub struct Admission {
 pub(crate) enum Source {
     Absent,
     Fresh(Lock),
-    /// A creation that published its state and stopped before naming its staged main, admitted
-    /// as an existing store whose main is the staged one.
-    Unnamed {
-        lock: Lock,
-        admitted: Box<Existing>,
-    },
-    Existing {
-        lock: Lock,
-        admitted: Box<Existing>,
-    },
+    Existing { lock: Lock, admitted: Box<Existing> },
 }
 
 pub(crate) struct Existing {
@@ -125,13 +116,8 @@ impl Admission {
                 lock: held,
                 admitted: Box::new(existing(&directory, &main, cache_bytes, roots)?),
             }
-        } else if incomplete(&directory)? {
-            let staged = store::database(&directory.join("pending"));
-            Source::Unnamed {
-                lock: held,
-                admitted: Box::new(existing(&directory, &staged, cache_bytes, roots)?),
-            }
         } else {
+            incomplete(&directory)?;
             Source::Fresh(held)
         };
         Ok(Self { directory, source })
@@ -146,9 +132,7 @@ impl Admission {
     /// to it; a store not yet made takes any.
     pub fn check_pruning(&self, requested: crate::pruning::Request) -> Result<(), StoreError> {
         match &self.source {
-            Source::Existing { lock: _, admitted } | Source::Unnamed { lock: _, admitted } => {
-                requested.admit(&admitted.pruning).map(drop)
-            }
+            Source::Existing { lock: _, admitted } => requested.admit(&admitted.pruning).map(drop),
             Source::Absent | Source::Fresh(_) => Ok(()),
         }
     }
@@ -157,9 +141,7 @@ impl Admission {
     /// code again; a store not yet made keeps none.
     pub fn chain(&self) -> Option<&Persisted> {
         match &self.source {
-            Source::Existing { lock: _, admitted } | Source::Unnamed { lock: _, admitted } => {
-                Some(&admitted.chain)
-            }
+            Source::Existing { lock: _, admitted } => Some(&admitted.chain),
             Source::Absent | Source::Fresh(_) => None,
         }
     }
@@ -211,8 +193,7 @@ impl Admission {
                 synced_parent(&self.directory, writes);
                 return Ok(self);
             }
-            Source::Unnamed { lock: _, admitted: _ }
-            | Source::Existing { lock: _, admitted: _ } => {
+            Source::Existing { lock: _, admitted: _ } => {
                 return Ok(self);
             }
         }
@@ -578,11 +559,9 @@ fn only(directory: &Path, directories: &[&str], files: &[&str]) -> Result<(), St
     Ok(())
 }
 
-/// Whether the unfinished creation in `directory` published its state: only its synchronized
-/// staged main can explain a published state without the main file, and the creation is finished
-/// by naming that main. Without a published state, the creation's files are its own and
-/// disposable.
-fn incomplete(directory: &Path) -> Result<bool, StoreError> {
+/// Checks that a directory without a main database holds only empty scratch or an interrupted
+/// creation's files, which a creating open discards before creating again.
+fn incomplete(directory: &Path) -> Result<(), StoreError> {
     owned_directories(directory)?;
     let pending = directory.join("pending");
     let published = directory.join(view::FILE);
@@ -604,21 +583,9 @@ fn incomplete(directory: &Path) -> Result<bool, StoreError> {
         if has_pending {
             only(&pending, &[], &[])?;
         }
-        return Ok(false);
+        return Ok(());
     }
     only(directory, &["pending"], &[view::FILE, store::block_times::FILE])?;
     only(&pending, &[CREATING], &["store.redb", view::FILE])?;
-    only(&intent, &[], &[])?;
-    if !has_state {
-        return Ok(false);
-    }
-    let staged = store::database(&pending);
-    if !present(&staged)? {
-        return Err(StoreError::MissingEntry { name: store::named(&staged) });
-    }
-    let staged_state = pending.join(view::FILE);
-    if present(&staged_state)? {
-        return Err(StoreError::UnexpectedEntry { name: store::named(&staged_state) });
-    }
-    Ok(true)
+    only(&intent, &[], &[])
 }

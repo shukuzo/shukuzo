@@ -1,4 +1,4 @@
-//! Deterministic chain-history generator and failure minimizer for held-block
+//! Deterministic chain-history generator for held-block
 //! verification.
 //!
 //! Random choices come from Sebastiano Vigna's `SplitMix64` algorithm seeded
@@ -18,7 +18,6 @@ const MIX_SECOND: u64 = 0x94D0_49BB_1331_11EB;
 const SHIFT_FIRST: u32 = 30;
 const SHIFT_SECOND: u32 = 27;
 const SHIFT_LAST: u32 = 31;
-const MAX_MINIMIZE_ATTEMPTS: usize = 64;
 
 /// Deterministic pseudorandom number generator (`SplitMix64`).
 #[derive(Debug, Clone)]
@@ -1108,218 +1107,12 @@ fn generate_boundary_ranges(seed: u64) -> History {
     History { seed, blocks_per_file: 32, initial_main, initial_children, steps }
 }
 
-/// Runs `history` against the Store and asserts that every step matches the
-/// reference model (and the SDK backend when `with_sdk` is true). On any
-/// discrepancy, minimizes the history and panics with the seed and minimal trace.
 pub(crate) fn assert_history_matches(history: &History, with_sdk: bool) {
-    if let Err(first_error) = comparison::run_history(history, with_sdk) {
-        let mut best = history.clone();
-        let mut best_error = match comparison::run_history(&best, with_sdk) {
-            Ok(()) => panic!(
-                "held-state oracle mismatch: {first_error}\nnot reproduced\n{}",
-                format_history(history)
-            ),
-            Err(error) => error,
-        };
-        let mut attempts = 0_usize;
-
-        // 1. Binary search for the shortest failing prefix.
-        let mut low = 1_usize;
-        let mut high = best.steps.len();
-        // Bound: each prefix test halves the search interval.
-        while low < high && attempts < MAX_MINIMIZE_ATTEMPTS {
-            let mid = low + (high - low) / 2;
-            let mut candidate = best.clone();
-            candidate.steps.truncate(mid);
-            attempts += 1;
-            match comparison::run_history(&candidate, with_sdk) {
-                Err(error) => {
-                    best = candidate;
-                    best_error = error;
-                    high = mid;
-                }
-                Ok(()) => {
-                    low = mid + 1;
-                }
-            }
-        }
-
-        // 2. Remove individual steps (plus any dependent steps) from the back.
-        let mut index = best.steps.len();
-        // Bound: each pass moves one step back or shortens the history.
-        while index > 0 && attempts < MAX_MINIMIZE_ATTEMPTS {
-            index -= 1;
-            let candidate = remove_step_with_dependents(&best, index);
-            if candidate.steps.len() == best.steps.len() || !is_valid_history(&candidate) {
-                continue;
-            }
-            attempts += 1;
-            if let Err(error) = comparison::run_history(&candidate, with_sdk) {
-                best = candidate;
-                best_error = error;
-                index = index.min(best.steps.len());
-            }
-        }
-
-        // 3. Remove individual operations inside remaining Import steps.
-        let mut step_idx = 0_usize;
-        // Bound: one remaining step is checked per pass.
-        while step_idx < best.steps.len() && attempts < MAX_MINIMIZE_ATTEMPTS {
-            let op_count = match &best.steps[step_idx] {
-                Step::Import { ops, id: _, parent: _, version: _, is_best: _ } => ops.len(),
-                _ => 0,
-            };
-            let mut op_idx = op_count;
-            // Bound: each pass removes one operation from consideration.
-            while op_idx > 0 && attempts < MAX_MINIMIZE_ATTEMPTS {
-                op_idx -= 1;
-                let mut candidate = best.clone();
-                if let Step::Import { ops, id: _, parent: _, version: _, is_best: _ } =
-                    &mut candidate.steps[step_idx]
-                {
-                    let _ = ops.remove(op_idx);
-                }
-                attempts += 1;
-                if let Err(error) = comparison::run_history(&candidate, with_sdk) {
-                    best = candidate;
-                    best_error = error;
-                }
-            }
-            step_idx += 1;
-        }
-
-        panic!(
-            "held-state oracle mismatch\n\
-             original error: {first_error}\n\
-             minimized error ({} -> {} steps): {best_error}\n\
-             {}",
-            history.steps.len(),
-            best.steps.len(),
-            format_history(&best),
-        );
+    if let Err(error) = comparison::run_history(history, with_sdk) {
+        panic!("held-state oracle mismatch: {error}\n{}", format_history(history));
     }
 }
 
-fn remove_step_with_dependents(history: &History, drop_index: usize) -> History {
-    let mut dropped_blocks = BTreeSet::new();
-    let mut drop_pin_for = None;
-    match &history.steps[drop_index] {
-        Step::Import { id, parent: _, ops: _, version: _, is_best: _ } => {
-            let _ = dropped_blocks.insert(*id);
-        }
-        Step::Pin { block } => {
-            drop_pin_for = Some(*block);
-        }
-        _ => {}
-    }
-
-    // Transitive closure over descendants of any dropped block.
-    loop {
-        let before = dropped_blocks.len();
-        for step in &history.steps {
-            if let Step::Import { id, parent, ops: _, version: _, is_best: _ } = step
-                && dropped_blocks.contains(parent)
-            {
-                let _ = dropped_blocks.insert(*id);
-            }
-        }
-        if dropped_blocks.len() == before {
-            break;
-        }
-    }
-
-    let mut steps = Vec::with_capacity(history.steps.len());
-    let mut unpin_dropped = false;
-    for (index, step) in history.steps.iter().enumerate() {
-        if index == drop_index {
-            continue;
-        }
-        if !unpin_dropped
-            && let Some(block) = drop_pin_for
-            && matches!(step, Step::Unpin { block: target } if *target == block)
-        {
-            unpin_dropped = true;
-            continue;
-        }
-        let references_dropped = match step {
-            Step::Import { id, parent, ops: _, version: _, is_best: _ } => {
-                dropped_blocks.contains(id) || dropped_blocks.contains(parent)
-            }
-            Step::Finalize { target } => dropped_blocks.contains(target),
-            Step::Pin { block } | Step::Unpin { block } | Step::HoldState { block } => {
-                dropped_blocks.contains(block)
-            }
-            Step::Drain { all: _ }
-            | Step::Close
-            | Step::ReleaseHeldStates
-            | Step::Reopen
-            | Step::Check { full: _ } => false,
-        };
-        if !references_dropped {
-            steps.push(step.clone());
-        }
-    }
-    History {
-        seed: history.seed,
-        blocks_per_file: history.blocks_per_file,
-        initial_main: history.initial_main.clone(),
-        initial_children: history.initial_children.clone(),
-        steps,
-    }
-}
-
-fn is_valid_history(history: &History) -> bool {
-    let mut tracker = TreeTracker::new();
-    let mut known = BTreeSet::from([BlockId(0)]);
-    for step in &history.steps {
-        match step {
-            Step::Import { id, parent, ops: _, version: _, is_best: _ } => {
-                if known.contains(id) || !tracker.extendible_parents().contains(parent) {
-                    return false;
-                }
-                let _ = known.insert(*id);
-                let parent_height = tracker.height[parent];
-                let _ = tracker.parent.insert(*id, *parent);
-                let _ = tracker.height.insert(*id, parent_height + 1);
-                tracker.active_unfinalized.push(*id);
-            }
-            Step::Finalize { target } => {
-                if !tracker.active_unfinalized.contains(target) {
-                    return false;
-                }
-                tracker.apply_finalize(*target);
-            }
-            Step::Pin { block } => {
-                if !tracker.readable_blocks().contains(block) {
-                    return false;
-                }
-                tracker.apply_pin(*block);
-            }
-            Step::Unpin { block } => {
-                if tracker.pins.get(block).copied().unwrap_or(0) == 0 {
-                    return false;
-                }
-                tracker.apply_unpin(*block);
-            }
-            Step::HoldState { block } => {
-                if !tracker.readable_blocks().contains(block) {
-                    return false;
-                }
-                tracker.held_states += 1;
-            }
-            Step::ReleaseHeldStates => {
-                tracker.held_states = 0;
-            }
-            Step::Reopen => {
-                tracker.apply_reopen();
-            }
-            Step::Drain { all: _ } | Step::Close | Step::Check { full: _ } => {}
-        }
-    }
-    true
-}
-
-/// Formats a [`History`] and its seed for test failure diagnostics.
 fn format_history(history: &History) -> String {
     let mut output = String::new();
     let _ = writeln!(

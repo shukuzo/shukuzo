@@ -291,7 +291,6 @@ pub(crate) fn xxh3_checksum(data: &[u8]) -> Checksum {
 }
 
 struct InMemoryState {
-    freed_since_release: Option<BTreeMap<(u32, u32), u64>>,
     header: DatabaseHeader,
     // None until the Database finishes loading allocator state from disk or rebuilding it via
     // repair.
@@ -307,7 +306,6 @@ impl InMemoryState {
         Self {
             header,
             allocators: None,
-            freed_since_release: None,
             read_from_secondary: false,
         }
     }
@@ -1182,86 +1180,6 @@ impl TransactionalMemory {
         Ok(())
     }
 
-    pub(crate) fn tracking_storage_releases(&self) -> bool {
-        self.state.lock().unwrap().freed_since_release.is_some()
-    }
-
-    pub(crate) fn track_storage_releases(&self) {
-        self.state
-            .lock()
-            .unwrap()
-            .freed_since_release
-            .get_or_insert_with(BTreeMap::new);
-    }
-
-    // The durable publication owns the writer. Its allocator excludes every page needed by
-    // readers and savepoints. Recheck marked pages because a later allocation may have reused
-    // them. Coalesce adjacent free pages before calling the filesystem. A word covers 64 pages.
-    pub(crate) fn release_unused(&self) -> Result<bool> {
-        let words = {
-            let mut state = self.state.lock().unwrap();
-            let Some(marked) = &mut state.freed_since_release else {
-                return Ok(false);
-            };
-            mem::take(marked)
-        };
-        let mut pending: Option<core::ops::Range<u64>> = None;
-        for ((region, word), mut bits) in words {
-            // The writer remains exclusive during release, so the free bits cannot be
-            // reallocated between this check and the filesystem operation.
-            let mut free = {
-                let state = self.state.lock().unwrap();
-                if region >= state.header.layout().num_regions() {
-                    continue;
-                }
-                let alloc = state.get_region(region);
-                let mut free = 0;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros();
-                    bits &= bits - 1;
-                    let page = word * 64 + bit;
-                    if page < alloc.len() && alloc.find_free_order(page).is_some() {
-                        free |= 1_u64 << bit;
-                    }
-                }
-                free
-            };
-            while free != 0 {
-                let page = word * 64 + free.trailing_zeros();
-                free &= free - 1;
-                let range = PageNumber::new(region, page, 0).address_range(
-                    self.page_size.into(),
-                    self.region_size,
-                    self.region_header_with_padding_size,
-                    self.page_size,
-                );
-                if let Some(prev) = &mut pending
-                    && prev.end == range.start
-                {
-                    prev.end = range.end;
-                } else if let Some(prev) = pending.replace(range)
-                    && !self.release_range(prev)?
-                {
-                    return Ok(false);
-                }
-            }
-        }
-        if let Some(last) = pending {
-            return self.release_range(last);
-        }
-        Ok(true)
-    }
-
-    fn release_range(&self, range: core::ops::Range<u64>) -> Result<bool> {
-        let supported = self
-            .storage
-            .release_unused(range.start, range.end - range.start)?;
-        if !supported {
-            self.state.lock().unwrap().freed_since_release = None;
-        }
-        Ok(supported)
-    }
-
     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
         Self::check_page_order(page_number)?;
         let range = page_number.address_range(
@@ -1419,16 +1337,6 @@ impl TransactionalMemory {
         let freed_order = state
             .get_region_mut(region_index)
             .free(page.page_index, page.page_order);
-        if let Some(words) = state.freed_since_release.as_mut() {
-            let start = page.page_index << page.page_order;
-            let last = start + (1u32 << page.page_order) - 1;
-            for word in start / 64..=last / 64 {
-                let lo = start.saturating_sub(word * 64);
-                let hi = (last - word * 64).min(63);
-                *words.entry((region_index, word)).or_default() |=
-                    (u64::MAX << lo) & (u64::MAX >> (63 - hi));
-            }
-        }
         // Mark the region free at the merged order, not just page_order: leaving the tracker's
         // higher-order bits stale after a merge would hide the reclaimed space from find_free.
         state

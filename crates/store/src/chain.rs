@@ -207,8 +207,7 @@ pub struct Spec<N> {
     id: String,
     name: String,
     fork_id: Option<String>,
-    checkpoint: Option<(H256, u32)>,
-    recovery: bool,
+    checkpoint: Option<((H256, u32), bool)>,
     warp_begin: H256,
 }
 
@@ -241,12 +240,14 @@ fn validate_blocks_per_file(blocks_per_file: NonZeroU32) -> Result<(), StoreErro
 /// ```
 pub type Request = Spec<Option<NonZeroU32>>;
 
+#[cfg(any(test, feature = "testing"))]
 impl From<Arc<Self>> for Request {
     fn from(request: Arc<Self>) -> Self {
         Self::clone(&request)
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl From<Arc<Chain>> for Request {
     fn from(chain: Arc<Chain>) -> Self {
         let chain = Chain::clone(&chain);
@@ -476,11 +477,9 @@ impl Request {
         let ss58_format = declared_ss58_format(&spec)?;
         let token_symbol = token_property(&mut spec, "tokenSymbol")?;
         let token_decimals = token_property(&mut spec, "tokenDecimals")?;
-        let checkpoint = spec
-            .grandpa_warp_sync_checkpoint
-            .as_ref()
-            .map(GrandpaWarpSyncCheckpoint::hard_fork)
-            .transpose()?;
+        let declared = spec.grandpa_warp_sync_checkpoint.as_ref();
+        let recovery = declared.is_some_and(|fork| fork.finalized_justification.is_some());
+        let checkpoint = declared.map(GrandpaWarpSyncCheckpoint::hard_fork).transpose()?;
         let Some(code_bytes) = storage.top.get(sp_storage::well_known_keys::CODE) else {
             return Err(StoreError::MissingCodeEntry { block: 0 });
         };
@@ -529,10 +528,7 @@ impl Request {
                 id: spec.id,
                 name: spec.name,
                 fork_id: spec.fork_id,
-                checkpoint: checkpoint_block,
-                recovery: spec
-                    .grandpa_warp_sync_checkpoint
-                    .is_some_and(|declared| declared.finalized_justification.is_some()),
+                checkpoint: checkpoint_block.map(|block| (block, recovery)),
                 warp_begin,
             },
             storage,
@@ -554,14 +550,14 @@ impl Request {
         let Persisted { blocks_per_file, genesis, inputs: mut forks, mut substitutes, checkpoint } =
             stored;
         self.check_file_range(blocks_per_file)?;
-        let changed = checkpoint != self.checkpoint;
+        let changed = checkpoint != self.checkpoint();
         let configured = self.extension.inputs(at);
         forks.retain(|fork| fork.block.1 <= at);
         substitutes.retain(|(_, from, _)| *from <= at);
         let removed = checkpoint
             .filter(|block| changed && !configured.iter().any(|fork| fork.block == *block));
         let added = self
-            .checkpoint
+            .checkpoint()
             .filter(|block| changed && !forks.iter().any(|fork| fork.block == *block));
         forks.retain(|fork| Some(fork.block) != removed);
         let configured = configured.iter().filter(|fork| Some(fork.block) != added);
@@ -629,7 +625,7 @@ impl<N> Spec<N> {
             BlakeTwo256::hash_of(&(
                 self.extension.inputs(at),
                 self.substitute_hashes(at),
-                self.checkpoint.filter(|(_, number)| *number <= at),
+                self.checkpoint().filter(|(_, number)| *number <= at),
             )),
         )
     }
@@ -729,18 +725,21 @@ impl<N> Spec<N> {
     }
 
     pub(crate) fn checkpoint(&self) -> Option<(H256, u32)> {
-        self.checkpoint
+        self.checkpoint.map(|(block, _)| block)
     }
 
     /// The ordinary block whose recovery justification the chain input verified.
     pub(crate) fn recovery(&self) -> Option<(H256, u32)> {
-        self.checkpoint.filter(|_| self.recovery)
+        match self.checkpoint {
+            Some((block, true)) => Some(block),
+            Some((_, false)) | None => None,
+        }
     }
 
     /// Warp starts at genesis or requests the checkpoint from its parent. An ordinary
     /// checkpoint ends no set, so serving peers must declare it too.
     pub fn warp_start(&self) -> (H256, Option<&AuthoritySetHardFork>) {
-        let fork = self.checkpoint.map(|block| {
+        let fork = self.checkpoint().map(|block| {
             self.extension
                 .hard_forks()
                 .iter()
@@ -777,7 +776,6 @@ impl<N> Spec<N> {
             name: self.name,
             fork_id: self.fork_id,
             checkpoint: self.checkpoint,
-            recovery: self.recovery,
             warp_begin: self.warp_begin,
         }
     }
@@ -801,7 +799,7 @@ impl Chain {
         self.genesis_hash.encode_to(&mut bytes);
         self.extension.inputs(u32::MAX).encode_to(&mut bytes);
         self.substitute_hashes(u32::MAX).encode_to(&mut bytes);
-        self.checkpoint.encode_to(&mut bytes);
+        self.checkpoint().encode_to(&mut bytes);
         let mut table = write.open_table(crate::store::CHAIN)?;
         if table.get(0)?.is_some_and(|row| row.value() == bytes.as_slice()) {
             return Ok(false);

@@ -12,6 +12,7 @@ use sc_client_api::backend::{self, BlockImportOperation, NewBlockState, TrieCach
 use sc_client_api::{AuxStore, UsageInfo};
 use schnellru::{ByLength, LruMap};
 use shukuzo_core::block::{Block, Header};
+use shukuzo_core::memory::Budget;
 use shukuzo_store::frame::FrameError;
 use shukuzo_store::ladder::{self, PageError, Seek, StateCache, StateFetch};
 use shukuzo_workers::shared_page::SharedPageReader;
@@ -336,7 +337,15 @@ impl RemoteTrie {
     pub fn new(client: BoundaryClient, block: &H256, state_root: &H256) -> Self {
         let db = RemoteTrieDb::new(client.clone(), block);
         let trie = TrieBackendBuilder::new(db, *state_root).build();
-        Self { client, block: *block, trie, cache: StateCache::default() }
+        Self {
+            client,
+            block: *block,
+            trie,
+            cache: StateCache::new(&Arc::new(
+                Budget::try_new(shukuzo_store::frame::CALL_BYTES)
+                    .expect("the call budget is positive"),
+            )),
+        }
     }
 
     /// Returns the block hash this state targets.
@@ -920,7 +929,9 @@ impl backend::Backend<Block> for RemoteBackend {
         hash: H256,
         _trie_cache_context: TrieCacheContext,
     ) -> sp_blockchain::Result<Self::State> {
-        match self.try_state_availability(&hash).map_err(BoundaryError::into_blockchain_error)? {
+        let availability =
+            self.try_state_availability(&hash).map_err(BoundaryError::into_blockchain_error)?;
+        match availability {
             StateAvailability::Available(state_root) => {
                 Ok(RemoteTrie::new(self.client.clone(), &hash, &state_root))
             }

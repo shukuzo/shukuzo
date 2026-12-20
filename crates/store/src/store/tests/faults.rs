@@ -364,7 +364,10 @@ fn a_main_named_before_a_stop_stays_named_through_later_opens() {
             drop(open(&recovery, &root));
         },
     );
-    assert!(root.join("store.redb").exists() && root.join("pending/store.redb").exists());
+    assert!(
+        root.join("store.redb").exists()
+            && root.join("pending").join(crate::store::admission::CREATING).exists()
+    );
     stopped_at(&mut power, &root, |_| true, || drop(open(&recovery, &root)));
     drop(open(&recovery, &root).unwrap());
     for seed in 0..CREATION_SEEDS * 4 {
@@ -385,11 +388,11 @@ fn a_main_named_before_a_stop_stays_named_through_later_opens() {
     }
 }
 
-/// A creation that publishes its state and stops before naming its main is finished by the next
-/// creating open, which names the staged main: the store keeps the identity it was created with,
-/// not the next caller's.
+/// A creation that publishes its state and stops before naming its main is discarded by the next
+/// creating open, which creates a fresh store with the new caller's identity, while an open of an
+/// existing store refuses it without modifying the directory.
 #[test]
-fn a_creation_stopped_after_publishing_its_state_completes_forward() {
+fn a_creation_stopped_after_publishing_its_state_is_discarded() {
     let recovery = Recovery::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let root = fs::canonicalize(directory.path()).unwrap().join("store");
@@ -403,7 +406,20 @@ fn a_creation_stopped_after_publishing_its_state_completes_forward() {
     let staged = root.join("pending").join("store.redb");
     assert!(root.join(crate::store::view::FILE).exists() && staged.exists());
     assert!(!root.join("store.redb").exists());
-    let created = identity(&staged);
+    let discarded = identity(&staged);
+    let before = crate::store::tests::tree(&root);
+    let existing = Store::open_existing(
+        &root,
+        crate::chain::Request::from(Arc::clone(&recovery.chain)),
+        crate::Resources {
+            effects: crate::sync::testing::observed,
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            hasher: crate::SeedableRandomState::fixed(),
+        },
+    )
+    .map(drop);
+    assert!(matches!(existing, Err(StoreError::MissingStore { path: _ })), "{existing:?}");
+    assert!(crate::store::tests::tree(&root) == before, "the existing-only open changed it");
     let store = Store::open(
         &root,
         crate::chain::Request::from(Arc::clone(&recovery.chain)),
@@ -421,132 +437,9 @@ fn a_creation_stopped_after_publishing_its_state_completes_forward() {
     )
     .unwrap();
     drop(store);
-    assert_eq!(identity(&root.join("store.redb")), created);
+    assert_eq!(identity(&root.join("store.redb")), crate::testing::OTHER_RANDOMNESS.identity);
+    assert_ne!(identity(&root.join("store.redb")), discarded);
     assert!(!root.join("pending").exists());
-}
-
-/// Stops a creation in `root` before the synchronization that makes its published state's name
-/// durable, leaving the state, the intent and the staged main beside no main.
-fn unnamed(power: &mut PowerLoss, recovery: &Recovery, root: &Path) {
-    stopped_at(
-        power,
-        root,
-        |root| root.join(crate::store::view::FILE).exists() && !root.join("store.redb").exists(),
-        || drop(open(recovery, root)),
-    );
-    assert!(root.join(crate::store::view::FILE).exists());
-    assert!(root.join("pending").join("store.redb").exists() && !root.join("store.redb").exists());
-}
-
-/// A creating open over `root` with `pruning`, the test chain and `randomness`.
-fn creating(
-    recovery: &Recovery,
-    root: &Path,
-    pruning: Pruning,
-    randomness: &crate::Randomness,
-) -> Result<Arc<Store>, StoreError> {
-    Store::open(
-        root,
-        crate::chain::Request::from(Arc::clone(&recovery.chain)),
-        Some(pruning),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        randomness,
-    )
-}
-
-/// The pruning `open` requests.
-fn eight() -> Pruning {
-    Pruning { states: Some(NonZeroU32::new(8).unwrap()), blocks: Some(NonZeroU32::new(8).unwrap()) }
-}
-
-/// A creation that published its state and stopped before that state's name was durable is
-/// finished by an open that makes the state durable before it names the main: power lost after
-/// the main is named, keeping only that name of what no synchronization covered, leaves a pair.
-#[test]
-fn forward_completion_makes_the_state_durable_before_naming_the_main() {
-    let recovery = Recovery::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = fs::canonicalize(directory.path()).unwrap().join("store");
-    let mut power = PowerLoss::new(directory.path());
-    unnamed(&mut power, &recovery, &root);
-    stopped_at(
-        &mut power,
-        &root,
-        |root| root.join("store.redb").exists(),
-        || {
-            drop(open(&recovery, &root));
-        },
-    );
-    let mut image = power.disk.lock().stable();
-    let main = fs::read(root.join("store.redb")).unwrap();
-    let _ = image.insert(PathBuf::from("store").join("store.redb"), Some(main));
-    let restored = shukuzo_test_utils::directory::scratch();
-    restore(restored.path(), &image);
-    let path = restored.path().join("store");
-    assert!(path.join(crate::store::view::FILE).exists(), "{:?}", image.keys().collect::<Vec<_>>());
-    drop(open(&recovery, &path).unwrap());
-}
-
-/// A staged main of one creation beside the published state of another is refused before
-/// anything is named: the directory and both databases stay as they were.
-#[test]
-fn forward_completion_refuses_a_pair_of_two_creations_before_naming() {
-    let recovery = Recovery::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = fs::canonicalize(directory.path()).unwrap().join("store");
-    let mut power = PowerLoss::new(directory.path());
-    unnamed(&mut power, &recovery, &root);
-    let other = shukuzo_test_utils::directory::scratch();
-    let other_root = fs::canonicalize(other.path()).unwrap().join("store");
-    let mut other_power = PowerLoss::new(other.path());
-    stopped_at(
-        &mut other_power,
-        &other_root,
-        |root| root.join(crate::store::view::FILE).exists() && !root.join("store.redb").exists(),
-        || drop(creating(&recovery, &other_root, eight(), &crate::testing::OTHER_RANDOMNESS)),
-    );
-    let _ = fs::copy(
-        other_root.join("pending").join("store.redb"),
-        root.join("pending").join("store.redb"),
-    )
-    .unwrap();
-    let before = crate::store::tests::tree(&root);
-    let refused = creating(&recovery, &root, eight(), &crate::testing::RANDOMNESS).map(drop);
-    assert!(matches!(refused, Err(StoreError::RecordMismatch)), "{refused:?}");
-    assert!(crate::store::tests::tree(&root) == before, "the refused open changed the directory");
-}
-
-/// A valid unnamed pair under a request it refuses, or under an open of existing stores only,
-/// is left as it was.
-#[test]
-fn forward_completion_names_nothing_for_a_refused_request() {
-    let recovery = Recovery::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = fs::canonicalize(directory.path()).unwrap().join("store");
-    let mut power = PowerLoss::new(directory.path());
-    unnamed(&mut power, &recovery, &root);
-    let before = crate::store::tests::tree(&root);
-    let mismatched = Pruning { states: None, blocks: Some(NonZeroU32::new(8).unwrap()) };
-    let refused = creating(&recovery, &root, mismatched, &crate::testing::RANDOMNESS).map(drop);
-    assert!(matches!(refused, Err(StoreError::PruningMismatch { stored: _ })), "{refused:?}");
-    assert!(crate::store::tests::tree(&root) == before, "the refused open changed the directory");
-    let existing = Store::open_existing(
-        &root,
-        crate::chain::Request::from(Arc::clone(&recovery.chain)),
-        crate::Resources {
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            hasher: crate::SeedableRandomState::fixed(),
-        },
-    )
-    .map(drop);
-    assert!(matches!(existing, Err(StoreError::MissingStore { path: _ })), "{existing:?}");
-    assert!(crate::store::tests::tree(&root) == before, "the existing-only open changed it");
 }
 
 /// Closes and prunes as the node does after each commit.

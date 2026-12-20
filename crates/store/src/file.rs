@@ -21,6 +21,15 @@ use crate::store::Stored;
 pub const PAGE_ROWS: u32 = 512;
 /// The row bytes one batch of a point read holds at most.
 pub(crate) const PAGE_BYTES: usize = 32 << 10;
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod tags;
+pub use tags::{Chain, Range, Storage};
 pub(crate) mod packed;
 pub mod raw;
 #[cfg(any(test, feature = "testing"))]
@@ -251,7 +260,7 @@ pub(crate) fn trie(kind: &Kind) -> bool {
 }
 
 pub(crate) fn payload_kind(kind: &Kind) -> raw::PayloadKind {
-    packed::RegionRole::of(kind).payload()
+    packed::Kind::of(kind).payload()
 }
 
 /// The blocks a file's or a region's payload spans, both ends inside.
@@ -370,92 +379,6 @@ impl LogicalWrites {
     }
 }
 
-/// A state history file's contents for one storage entry.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DecodeWithMemTracking)]
-pub enum Storage {
-    /// The entry's changes over a block range.
-    Changes(Entry),
-    /// The entry's complete state at one block.
-    Snapshot(Entry),
-}
-
-impl Encode for Storage {
-    fn size_hint(&self) -> usize {
-        match self {
-            Self::Changes(entry) | Self::Snapshot(entry) => 1 + entry.size_hint(),
-        }
-    }
-
-    fn encode_to<T: parity_scale_codec::Output + ?Sized>(&self, dest: &mut T) {
-        match self {
-            Self::Changes(entry) => {
-                0_u8.encode_to(dest);
-                entry.encode_to(dest);
-            }
-            Self::Snapshot(entry) => {
-                1_u8.encode_to(dest);
-                entry.encode_to(dest);
-            }
-        }
-    }
-}
-
-impl parity_scale_codec::EncodeLike for Storage {}
-
-impl Decode for Storage {
-    fn decode<I: parity_scale_codec::Input>(
-        input: &mut I,
-    ) -> Result<Self, parity_scale_codec::Error> {
-        match u8::decode(input)? {
-            0 => Ok(Self::Changes(Entry::decode(input)?)),
-            1 => Ok(Self::Snapshot(Entry::decode(input)?)),
-            _ => Err(parity_scale_codec::Error::from(
-                "Could not decode `Storage`, variant doesn't exist",
-            )),
-        }
-    }
-}
-
-/// A chain history file's contents, whose tags follow those of [`Storage`] in a [`Kind`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DecodeWithMemTracking)]
-pub enum Chain {
-    /// A full canonical boundary inventory at the first domain block, then changes whose
-    /// Prefix and `ChildRoots` nodes are standalone suffix roots at their entry's full key depth.
-    /// Short rows keep their inline value or V1 hash; a deletion removes the entry.
-    Merkle,
-    /// Canonical headers, bodies and justifications.
-    Block,
-}
-
-impl Encode for Chain {
-    fn size_hint(&self) -> usize {
-        1
-    }
-
-    fn encode_to<T: parity_scale_codec::Output + ?Sized>(&self, dest: &mut T) {
-        match self {
-            Self::Merkle => 2_u8.encode_to(dest),
-            Self::Block => 3_u8.encode_to(dest),
-        }
-    }
-}
-
-impl parity_scale_codec::EncodeLike for Chain {}
-
-impl Decode for Chain {
-    fn decode<I: parity_scale_codec::Input>(
-        input: &mut I,
-    ) -> Result<Self, parity_scale_codec::Error> {
-        match u8::decode(input)? {
-            2 => Ok(Self::Merkle),
-            3 => Ok(Self::Block),
-            _ => Err(parity_scale_codec::Error::from(
-                "Could not decode `Chain`, variant doesn't exist",
-            )),
-        }
-    }
-}
-
 /// A file's kind: state history of one storage entry, or chain history.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -527,61 +450,6 @@ impl Decode for Kind {
             2 => Ok(Self::Chain(Chain::Merkle)),
             3 => Ok(Self::Chain(Chain::Block)),
             _ => Err(parity_scale_codec::Error::from("invalid Kind variant")),
-        }
-    }
-}
-
-/// Files block facts; this value does not authenticate a file.
-#[derive(Debug, Clone, PartialEq, Eq, DecodeWithMemTracking)]
-pub enum Range {
-    /// The complete state at one block.
-    Snapshot(u32),
-    /// Changes over a block range.
-    Changes(RangeInclusive<u32>),
-    /// A drained segment, replaced by its range merge. Its file declares the
-    /// `Changes` range of the same blocks.
-    Segment(RangeInclusive<u32>),
-}
-
-impl Encode for Range {
-    fn size_hint(&self) -> usize {
-        match self {
-            Self::Snapshot(block) => 1 + block.size_hint(),
-            Self::Changes(blocks) | Self::Segment(blocks) => 1 + Encode::size_hint(blocks),
-        }
-    }
-
-    fn encode_to<T: parity_scale_codec::Output + ?Sized>(&self, dest: &mut T) {
-        match self {
-            Self::Snapshot(block) => {
-                0_u8.encode_to(dest);
-                block.encode_to(dest);
-            }
-            Self::Changes(blocks) => {
-                1_u8.encode_to(dest);
-                blocks.encode_to(dest);
-            }
-            Self::Segment(blocks) => {
-                2_u8.encode_to(dest);
-                blocks.encode_to(dest);
-            }
-        }
-    }
-}
-
-impl parity_scale_codec::EncodeLike for Range {}
-
-impl Decode for Range {
-    fn decode<I: parity_scale_codec::Input>(
-        input: &mut I,
-    ) -> Result<Self, parity_scale_codec::Error> {
-        match u8::decode(input)? {
-            0 => Ok(Self::Snapshot(u32::decode(input)?)),
-            1 => Ok(Self::Changes(RangeInclusive::decode(input)?)),
-            2 => Ok(Self::Segment(RangeInclusive::decode(input)?)),
-            _ => Err(parity_scale_codec::Error::from(
-                "Could not decode `Range`, variant doesn't exist",
-            )),
         }
     }
 }

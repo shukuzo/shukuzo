@@ -932,6 +932,8 @@ fn selected(store: &crate::Store, key: &[u8], block: u32) -> Option<(Option<u32>
     let entry = Entry::Main(Entry::of(key).into_owned());
     let published = store.core.published.load_full();
     let mut reads = Vec::new();
+    let mut selection =
+        crate::state::kept::Selection::try_new(&published, block, &entry, key.len(), None).unwrap();
     crate::import::history::point::select(
         &crate::import::history::point::Lookup {
             core: &store.core,
@@ -944,21 +946,12 @@ fn selected(store: &crate::Store, key: &[u8], block: u32) -> Option<(Option<u32>
         block,
         &mut shukuzo_core::memory::Charge::default(),
         Some(&mut reads),
-        either::Either::Right(crate::import::history::point::Seed::files(
-            &published.published,
-            &entry,
-            block,
-        )),
+        &mut selection,
     )
     .unwrap()
     .map(|selected| match selected {
-        Selected::File {
-            source: crate::import::history::point::Catalogued { key: (_, from), held: _ },
-            written,
-            keys: _,
-        } => (Some(*from), written),
+        Selected::Held { opened, written, chosen: _ } => (Some(opened.row().0.1), written),
         Selected::Flat { row: _, written, snapshot: _ } => (None, written),
-        Selected::Held { opened: _, written: _, chosen: _ } => unreachable!("no selection is held"),
     })
 }
 
