@@ -4049,6 +4049,75 @@ impl Store {
         read_view::retained_writes(&self.core.published.load(), head)
     }
 
+    /// Streams one bounded page of top-level and child storage mutations applied by `hash` to
+    /// `receive(child, key, value)`, charging allocations against `charge` and releasing every
+    /// store view and lease before returning.
+    ///
+    /// `(child, after)` maps bijectively onto the scan cursor:
+    /// - `(None, None)`: start from the first top-level mutation.
+    /// - `(None, Some(key))`: resume top-level mutations strictly after `key`.
+    /// - `(Some(child), None)`: start child `child` from its first mutation.
+    /// - `(Some(child), Some(key))`: resume child `child` strictly after `key`.
+    ///
+    /// Returns `Ok(Some(has_more))` where `has_more` is `true` when additional mutations remain
+    /// after this page, or `Ok(None)` when `hash` is unknown, has no held state, or lies outside
+    /// retained transition history.
+    pub fn block_changes<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+        &self,
+        hash: &H256,
+        child: Option<&[u8]>,
+        after: Option<&[u8]>,
+        max_bytes: usize,
+        charge: &mut shukuzo_core::memory::Charge,
+        receive: &mut F,
+    ) -> Result<Option<bool>, StoreError> {
+        let cursor = ChangesCursor { child, after };
+        let unfinalized = {
+            let tree = self.tree.read();
+            tree.get(hash)
+                .map(|block| block.state.as_ref().map(|(state, _)| Arc::clone(&state.changes)))
+        };
+        if let Some(state) = unfinalized {
+            let Some(changes) = state else { return Ok(None) };
+            let page = collect_changes_page(&changes, &cursor, max_bytes, charge, receive)?;
+            return Ok(Some(page.has_more));
+        }
+        let number = if *hash == self.chain.genesis_hash() {
+            0
+        } else {
+            let Some(number) = self.core.published.load().finalized_number(hash)? else {
+                return Ok(None);
+            };
+            number
+        };
+        let _lease_guard = self.core.lease(number);
+        let published = self.core.published.load_full();
+        let Some(head) = published.published.committed else { return Ok(None) };
+        let Some(writes) = published.published.writes(head.number()) else { return Ok(None) };
+        if !writes.contains(&number) {
+            return Ok(None);
+        }
+        for (_, range, lineage) in &published.sources {
+            if range.contains(&number)
+                && let Some(changes) =
+                    lineage.changes().iter().find(|changes| changes.number() == number)
+            {
+                let page = collect_changes_page(changes, &cursor, max_bytes, charge, receive)?;
+                return Ok(Some(page.has_more));
+            }
+        }
+        let page = collect_packed_changes_page(
+            &self.chain.genesis_hash(),
+            &published,
+            number,
+            &cursor,
+            max_bytes,
+            charge,
+            receive,
+        )?;
+        Ok(Some(page.has_more))
+    }
+
     /// The proof a point read of `entry` at `block` takes, refused where the store keeps no
     /// state at `block` through `head`.
     pub fn require_point(
@@ -5758,6 +5827,301 @@ impl Store {
         prune::retired(self, &files)?;
         Ok(closed)
     }
+}
+
+struct ChangesPage {
+    last_child: Option<Vec<u8>>,
+    bytes: usize,
+    max_bytes: usize,
+    emitted: bool,
+    has_more: bool,
+}
+
+impl ChangesPage {
+    const fn new(max_bytes: usize) -> Self {
+        Self { last_child: None, bytes: 0, max_bytes, emitted: false, has_more: false }
+    }
+
+    const fn is_empty(&self) -> bool {
+        !self.emitted
+    }
+
+    const fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.bytes)
+    }
+
+    fn emit_top<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+        &mut self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        charge: &mut shukuzo_core::memory::Charge,
+        receive: &mut F,
+    ) -> Result<bool, StoreError> {
+        let entry_bytes = key.len()
+            + value.map(<[u8]>::len).unwrap_or(0)
+            + size_of::<(Vec<u8>, Option<Vec<u8>>)>();
+        if self.emitted && self.bytes.saturating_add(entry_bytes) > self.max_bytes {
+            self.has_more = true;
+            return Ok(false);
+        }
+        charge.grow(entry_bytes)?;
+        receive(None, key, value);
+        self.emitted = true;
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+        Ok(true)
+    }
+
+    fn emit_child<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+        &mut self,
+        child_key: &[u8],
+        key: &[u8],
+        value: Option<&[u8]>,
+        charge: &mut shukuzo_core::memory::Charge,
+        receive: &mut F,
+    ) -> Result<bool, StoreError> {
+        let same_child = self.last_child.as_deref() == Some(child_key);
+        let child_overhead = if same_child {
+            0
+        } else {
+            child_key.len() + size_of::<(Vec<u8>, sp_state_machine::StorageCollection)>()
+        };
+        let entry_bytes = child_overhead
+            + key.len()
+            + value.map(<[u8]>::len).unwrap_or(0)
+            + size_of::<(Vec<u8>, Option<Vec<u8>>)>();
+        if self.emitted && self.bytes.saturating_add(entry_bytes) > self.max_bytes {
+            self.has_more = true;
+            return Ok(false);
+        }
+        charge.grow(entry_bytes)?;
+        if !same_child {
+            self.last_child = Some(Vec::from(child_key));
+        }
+        receive(Some(child_key), key, value);
+        self.emitted = true;
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+        Ok(true)
+    }
+}
+
+fn region_sort_key(region: &shukuzo_core::merkle::Key<Box<[u8]>>) -> &[u8] {
+    match region {
+        shukuzo_core::merkle::Key::Prefix(prefix) => prefix,
+        shukuzo_core::merkle::Key::Short(key) => key,
+        shukuzo_core::merkle::Key::ChildRoots => {
+            sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX
+        }
+    }
+}
+
+fn region_at_or_before(region: &shukuzo_core::merkle::Key<Box<[u8]>>, after: &[u8]) -> bool {
+    match region {
+        shukuzo_core::merkle::Key::Short(key) => key.as_ref() <= after,
+        shukuzo_core::merkle::Key::Prefix(prefix) => {
+            prefix.as_ref() < after && !after.starts_with(prefix)
+        }
+        shukuzo_core::merkle::Key::ChildRoots => {
+            let prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
+            prefix < after && !after.starts_with(prefix)
+        }
+    }
+}
+
+fn scan_packed_block<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+    rows: &mut file::raw::paged::rows::BlockRows<'_>,
+    number: u32,
+    child: Option<&[u8]>,
+    page: &mut ChangesPage,
+    charge: &mut shukuzo_core::memory::Charge,
+    receive: &mut F,
+) -> Result<(), StoreError> {
+    // Bound: reads bounded batches of `number` until exhausted or `page` reaches `max_bytes`.
+    while rows.block()? == Some(number) {
+        let remaining = page.remaining_bytes();
+        if !page.is_empty() && remaining == 0 {
+            page.has_more = true;
+            return Ok(());
+        }
+        let mut batch_charge = charge.split(0);
+        let batch_budget = match charge.budget() {
+            Some(budget) => {
+                let half = budget.remaining() / 2;
+                let limit = if page.is_empty() { half } else { remaining.min(half) };
+                batch_charge.grow(limit)?;
+                limit
+            }
+            None => remaining,
+        };
+        let batch = rows.read_block::<file::raw::Row>(batch_budget)?;
+        let actual_bytes: usize = batch
+            .iter()
+            .map(|row| row.key().len() + row.payload().len() + size_of::<file::raw::Row>())
+            .sum();
+        batch_charge.resize(actual_bytes)?;
+        for row in batch {
+            let value = file::storage(row.payload())?;
+            let value_bytes = value.map(|stored| stored.bytes);
+            let fit = match child {
+                None => page.emit_top(row.key(), value_bytes, charge, receive)?,
+                Some(child_key) => {
+                    page.emit_child(child_key, row.key(), value_bytes, charge, receive)?
+                }
+            };
+            if !fit {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ChangesCursor<'cursor> {
+    child: Option<&'cursor [u8]>,
+    after: Option<&'cursor [u8]>,
+}
+
+struct PackedTarget<'target> {
+    chain: &'target H256,
+    catalogue: &'target FileCatalogue<'target>,
+    kind: &'target Kind,
+    number: u32,
+}
+
+fn scan_packed_kind<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+    target: &PackedTarget<'_>,
+    cursor: &ChangesCursor<'_>,
+    page: &mut ChangesPage,
+    charge: &mut shukuzo_core::memory::Charge,
+    receive: &mut F,
+) -> Result<(), StoreError> {
+    let blocks = target.number..=target.number;
+    for (key, kept) in target.catalogue.candidates().overlapping(target.kind, &blocks) {
+        if !target.catalogue.permits(key, kept) {
+            continue;
+        }
+        let pin = kept.held(target.chain, target.kind).owned();
+        let mut rows = file::raw::paged::rows::BlockRows::new(
+            pin.into_sized()?,
+            blocks.clone(),
+            None,
+            crate::generation::Direction::Forward,
+        );
+        let mut workspace_charge = charge.split(0);
+        workspace_charge.grow(rows.block_scan_bytes()?)?;
+        if let Some(after_key) = cursor.after {
+            rows.seek_after(target.number, after_key);
+        }
+        scan_packed_block(&mut rows, target.number, cursor.child, page, charge, receive)?;
+        drop((rows, workspace_charge));
+        if page.has_more {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn collect_packed_changes_page<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+    chain: &H256,
+    published: &Committed,
+    number: u32,
+    cursor: &ChangesCursor<'_>,
+    max_bytes: usize,
+    charge: &mut shukuzo_core::memory::Charge,
+    receive: &mut F,
+) -> Result<ChangesPage, StoreError> {
+    let catalogue = published.public_catalogue();
+    let mut main_kinds = Vec::new();
+    let mut child_kinds = Vec::new();
+    for kind in catalogue.candidates().kinds() {
+        match kind {
+            Kind::Storage(file::Storage::Changes(Entry::Main(region)))
+                if cursor.child.is_none() =>
+            {
+                main_kinds.push((kind, region));
+            }
+            Kind::Storage(file::Storage::Changes(Entry::Child(child_key))) => {
+                child_kinds.push((kind, child_key.as_ref()));
+            }
+            Kind::Chain(_) | Kind::Storage(_) => {}
+        }
+    }
+    main_kinds.sort_unstable_by_key(|(_, region)| region_sort_key(region));
+    child_kinds.sort_unstable_by_key(|(_, child_key)| *child_key);
+
+    let mut page = ChangesPage::new(max_bytes);
+    for (kind, region) in main_kinds {
+        if let Some(after) = cursor.after
+            && region_at_or_before(region, after)
+        {
+            continue;
+        }
+        let target = PackedTarget { chain, catalogue: &catalogue, kind, number };
+        let main_cursor = ChangesCursor { child: None, after: cursor.after };
+        scan_packed_kind(&target, &main_cursor, &mut page, charge, receive)?;
+        if page.has_more {
+            return Ok(page);
+        }
+    }
+    for (kind, child_key) in child_kinds {
+        if let Some(start_child) = cursor.child
+            && child_key < start_child
+        {
+            continue;
+        }
+        let after = if cursor.child == Some(child_key) { cursor.after } else { None };
+        let target = PackedTarget { chain, catalogue: &catalogue, kind, number };
+        let child_cursor = ChangesCursor { child: Some(child_key), after };
+        scan_packed_kind(&target, &child_cursor, &mut page, charge, receive)?;
+        if page.has_more {
+            return Ok(page);
+        }
+    }
+    Ok(page)
+}
+
+fn collect_changes_page<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+    changes: &crate::changes::Changes,
+    cursor: &ChangesCursor<'_>,
+    max_bytes: usize,
+    charge: &mut shukuzo_core::memory::Charge,
+    receive: &mut F,
+) -> Result<ChangesPage, StoreError> {
+    let mut page = ChangesPage::new(max_bytes);
+    if cursor.child.is_none() {
+        let main = changes.main();
+        let start = match cursor.after {
+            Some(after) => main.partition_point(|key| key <= after),
+            None => 0,
+        };
+        for index in start..main.len() {
+            let (key, value) = main.row(index);
+            if !page.emit_top(key, value, charge, receive)? {
+                return Ok(page);
+            }
+        }
+    }
+    for (child_key, rows) in changes.children() {
+        if let Some(start_child) = cursor.child
+            && child_key < start_child
+        {
+            continue;
+        }
+        let start = if cursor.child == Some(child_key) {
+            match cursor.after {
+                Some(after) => rows.partition_point(|key| key <= after),
+                None => 0,
+            }
+        } else {
+            0
+        };
+        for index in start..rows.len() {
+            let (key, value) = rows.row(index);
+            if !page.emit_child(child_key, key, value, charge, receive)? {
+                return Ok(page);
+            }
+        }
+    }
+    Ok(page)
 }
 
 pub(crate) mod backend;

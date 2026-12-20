@@ -3,7 +3,7 @@
 use core::fmt;
 use core::num::NonZeroUsize;
 use std::io::{self, IoSlice, IoSliceMut, Read as _, Write as _};
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
@@ -26,10 +26,61 @@ pub const CALL_BYTES: usize = 32 << 20;
 /// Size of the little-endian length/flag prefix on requests and reply frames.
 pub const PREFIX_BYTES: usize = size_of::<u32>();
 
+/// Maximum serialized payload bytes carried inside one wire frame chunk.
+pub const MAX_FRAME_PAYLOAD: usize = FRAME_BYTES - PREFIX_BYTES;
+
 const LAST: u32 = 1 << 31;
 const ERROR: u32 = 1 << 30;
 const LENGTH_MASK: u32 = !(LAST | ERROR);
 const SPACE: usize = rustix::cmsg_space!(ScmRights(1));
+
+/// Whether a reply frame carries normal reply bytes or an error payload superseding earlier frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyKind {
+    /// Normal reply payload frame.
+    Reply,
+    /// Error payload frame carrying a serialized remote error.
+    Error,
+}
+
+/// Whether a reply frame is followed by more chunks or terminates the reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePosition {
+    /// Additional frames follow this chunk.
+    More,
+    /// Final frame of the reply.
+    Last,
+}
+
+/// Encodes the 4-byte little-endian header for one reply frame chunk.
+pub const fn encode_header(
+    payload_len: usize,
+    kind: ReplyKind,
+    position: FramePosition,
+) -> [u8; PREFIX_BYTES] {
+    assert!(payload_len <= MAX_FRAME_PAYLOAD, "frame payload exceeds MAX_FRAME_PAYLOAD");
+    let [b0, b1, b2, b3, ..] = payload_len.to_le_bytes();
+    let mut header = u32::from_le_bytes([b0, b1, b2, b3]);
+    if matches!(kind, ReplyKind::Error) {
+        header |= ERROR;
+    }
+    if matches!(position, FramePosition::Last) {
+        header |= LAST;
+    }
+    header.to_le_bytes()
+}
+
+/// SCALE-decodes one pre-read request payload, charging decoded allocations against `charge`.
+pub fn decode_charged_request<T: Decode>(
+    bytes: &[u8],
+    charge: &mut Charge,
+) -> Result<T, FrameError> {
+    scale::decode_all_with(
+        bytes,
+        |amount| charge.grow(amount).map_err(FrameError::from_memory),
+        |_error| FrameError::Malformed,
+    )
+}
 
 /// Transport, framing, admission, or codec failure on a boundary socket.
 #[derive(Debug)]
@@ -187,12 +238,7 @@ pub fn read_request<T: Decode>(
     frame.reserve(&mut bytes, len).map_err(FrameError::from_memory)?;
     bytes.resize(len, 0);
     socket.read_exact(&mut bytes).map_err(FrameError::from_io)?;
-    scale::decode_all_with(
-        &bytes,
-        |amount| charge.grow(amount).map_err(FrameError::from_memory),
-        |_error| FrameError::Malformed,
-    )
-    .map(Some)
+    decode_charged_request(&bytes, charge).map(Some)
 }
 
 /// Node-side streaming reply encoder writing `FRAME_BYTES` chunks without buffering whole replies.
@@ -289,10 +335,11 @@ impl<S> Frames<S> {
 
     fn flush(&mut self, tail: &[u8]) {
         if self.error.is_none() {
-            let count = u32::try_from(self.bytes.len() - PREFIX_BYTES + tail.len())
-                .expect("frame payload fits u32");
+            let kind = if self.flags & ERROR != 0 { ReplyKind::Error } else { ReplyKind::Reply };
+            let position =
+                if self.flags & LAST != 0 { FramePosition::Last } else { FramePosition::More };
             *self.bytes.first_chunk_mut().expect("frame buffer begins with prefix") =
-                (self.flags | count).to_le_bytes();
+                encode_header(self.bytes.len() - PREFIX_BYTES + tail.len(), kind, position);
             self.error = self
                 .pass
                 .outside(|| {
@@ -458,7 +505,11 @@ fn read_prefix(socket: &mut &UnixStream) -> Result<Option<u32>, FrameError> {
     Ok(Some(u32::from_le_bytes(prefix)))
 }
 
-fn send_scm_rights(socket: &UnixStream, descriptor: BorrowedFd<'_>) -> Result<(), FrameError> {
+/// Performs one `sendmsg` transfer of a single `SCM_RIGHTS` file descriptor with a 1-byte marker.
+///
+/// Retries `EINTR` internally and returns raw `io::Error` (including `WouldBlock` on non-blocking
+/// sockets) so both blocking `Frames` and async Tokio socket adapters share one implementation.
+pub fn send_descriptor_once(socket: BorrowedFd<'_>, descriptor: BorrowedFd<'_>) -> io::Result<()> {
     #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
     let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
     let rights = [descriptor];
@@ -467,11 +518,15 @@ fn send_scm_rights(socket: &UnixStream, descriptor: BorrowedFd<'_>) -> Result<()
         assert!(control.push(SendAncillaryMessage::ScmRights(&rights)), "space for one descriptor");
         net::sendmsg(socket, &[IoSlice::new(&[0_u8])], &mut control, SendFlags::empty())
     })
-    .map_err(FrameError::from_errno)?;
+    .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
     if sent != 1 {
-        return Err(FrameError::Closed);
+        return Err(io::Error::from_raw_os_error(Errno::PIPE.raw_os_error()));
     }
     Ok(())
+}
+
+fn send_scm_rights(socket: &UnixStream, descriptor: BorrowedFd<'_>) -> Result<(), FrameError> {
+    send_descriptor_once(socket.as_fd(), descriptor).map_err(FrameError::from_io)
 }
 
 #[cfg(target_os = "linux")]

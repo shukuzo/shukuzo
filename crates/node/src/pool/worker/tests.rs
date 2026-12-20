@@ -1240,17 +1240,20 @@ async fn ready_transactions_are_announced_and_a_slow_watcher_loses_its_watch() {
     assert_eq!(within(announcements.next()).await, Some(hash(38)));
     assert!(announcements.next().now_or_never().is_none());
     let peers = vec![String::from("peer")];
-    for _ in 0..crate::pool::worker::STATUSES + 4 {
+    for _ in 0..4 {
         own.on_broadcasted(HashMap::from([(hash(38), peers.clone())]));
-        assert!(within(own.light(&base)).await.is_some());
     }
-    let mut statuses = Vec::new();
-    while let Some(next) = status(&mut watched).await {
-        statuses.push(next);
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::Ready));
+    for _ in 0..4 {
+        assert_eq!(status(&mut watched).await, Some(TransactionStatus::Broadcast(peers.clone())));
     }
-    assert_eq!(statuses.len(), crate::pool::worker::STATUSES + 1);
-    assert_eq!(statuses[0], TransactionStatus::Ready);
-    assert!(statuses[1..].iter().all(|next| *next == TransactionStatus::Broadcast(peers.clone())));
+    // Broadcasts beyond 64 never fabricate Missing; the record stays live until terminal delivery.
+    for _ in 0..70 {
+        own.on_broadcasted(HashMap::from([(hash(38), peers.clone())]));
+    }
+    for _ in 0..70 {
+        assert_eq!(status(&mut watched).await, Some(TransactionStatus::Broadcast(peers.clone())));
+    }
     assert_eq!(ready(&own), [hash(37), hash(38)]);
     drop((external, watched, announcements, own));
     node.shutdown().await;
@@ -1349,10 +1352,10 @@ async fn conclude_ends_superseded_queued_background_validation_without_leaking_p
             &base,
             crate::pool::forks::Submission::Checked(TransactionSource::External),
             incoming,
-            None,
+            crate::pool::WatchMode::Unwatched,
         )
         .await;
-    assert_eq!(answered.result.unwrap(), hash(37));
+    assert_eq!(answered.result.unwrap().hash, hash(37));
     let next = node.child(base);
     let _ = worker.best(&next, &[], &[]);
     let queue = worker.forks.as_ref().unwrap().validator();
@@ -1422,10 +1425,10 @@ async fn pool_submission_waits_for_a_validation_permit_and_succeeds() {
             &base,
             crate::pool::forks::Submission::Checked(TransactionSource::External),
             initial,
-            None,
+            crate::pool::WatchMode::Unwatched,
         )
         .await;
-    assert_eq!(answered.result.unwrap(), hash(37));
+    assert_eq!(answered.result.unwrap().hash, hash(37));
     let queue = worker.forks.as_ref().unwrap().validator();
     let at = node.at(base);
     let mut blocked = Vec::new();
@@ -1452,6 +1455,7 @@ async fn pool_submission_waits_for_a_validation_permit_and_succeeds() {
         at: base,
         source: TransactionSource::External,
         transaction: waiting,
+        watch: crate::pool::WatchMode::Unwatched,
         reply,
     }))
     .await
@@ -1470,7 +1474,7 @@ async fn pool_submission_waits_for_a_validation_permit_and_succeeds() {
     for resume in resumes {
         resume.send(()).unwrap();
     }
-    assert_eq!(within(answer).await.unwrap().unwrap(), hash(44));
+    assert_eq!(within(answer).await.unwrap().unwrap().hash, hash(44));
     for pending in blocked {
         let _ = within(crate::pool::validation::Validation::wait(pending)).await.unwrap();
     }

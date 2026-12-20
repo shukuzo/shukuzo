@@ -20,9 +20,9 @@ pub use engines::Engines;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
-use sc_client_api::HeaderBackend as _;
 use sc_client_api::backend::Backend as _;
 use sc_client_api::execution_extensions::ExecutionExtensions;
+use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
 use sc_consensus::{BasicQueue, ImportQueue as _, LongestChain};
 use sc_consensus_grandpa::{GrandpaParams, LinkHalf, SharedVoterState, VotingRulesBuilder};
 use sc_consensus_manual_seal::rpc::{ManualSeal, ManualSealApiServer as _};
@@ -52,6 +52,8 @@ use shukuzo_executor::Executor;
 use shukuzo_store::chain::{Chain, Persisted, Request};
 use shukuzo_store::genesis::Rooted;
 use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
+use shukuzo_workers::shared_page::{ChainUpdate, SharedPageWriter, Snapshot, SyncUpdate};
+use sp_consensus::SyncOracle as _;
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
 use sp_core::traits::{SpawnEssentialNamed, SpawnNamed};
@@ -870,6 +872,18 @@ fn voter_keystore(
 /// GRANDPA's voter, with the authority keystore when voting. The closing, warp, block-backfill
 /// and informant tasks end the store with their errors (`Store::end`). The store's pruning
 /// selects the SDK's JSON-RPC set.
+enum RpcMode {
+    Boundary { p2p_flag: Option<&'static str>, read_width: core::num::NonZeroUsize },
+    Legacy(Box<Listeners>),
+}
+
+struct Full {
+    network: Arc<dyn NetworkService>,
+    rpc: Option<RpcHandlers>,
+    shutdown: Shutdown,
+    boundary: Boundary,
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own `sc_service::Error`, which Subtensor's `new_full` returns"
@@ -879,13 +893,13 @@ fn voter_keystore(
     reason = "`build_network_advanced` returns the transaction handler's controller, whose crate the node does not depend on, so its type cannot be named and the network build, the tasks that follow it and `spawn_tasks` that takes the controller stay in one scope"
 )]
 fn new_full(
-    listeners: Listeners,
+    rpc_mode: RpcMode,
     mut config: Configuration,
     parts: Parts,
     task_manager: &mut TaskManager,
     process_start: &Moment,
     sealing: Option<crate::cli::Sealing>,
-) -> Result<(Arc<dyn NetworkService>, RpcHandlers, Shutdown), sc_service::Error> {
+) -> Result<Full, sc_service::Error> {
     let Parts {
         client,
         backend: store,
@@ -904,7 +918,10 @@ fn new_full(
     let registry = config.prometheus_registry().cloned();
     let spawn: &dyn SpawnNamed = &task_manager.spawn_handle();
     let essential: &dyn SpawnEssentialNamed = &task_manager.spawn_essential_handle();
-    let p2p_flag = listeners.p2p_flag();
+    let p2p_flag = match &rpc_mode {
+        RpcMode::Boundary { p2p_flag, read_width: _ } => *p2p_flag,
+        RpcMode::Legacy(listeners) => listeners.p2p_flag(),
+    };
     if p2p_flag.is_none() {
         config.network.listen_addresses.clear();
     }
@@ -1058,7 +1075,21 @@ fn new_full(
     let backfill_start = store.lowest_number();
     let (backfill_waiting, waiting) = tokio::sync::watch::channel(None);
     let (backfill_counts, counts) = tokio::sync::watch::channel(crate::backfill::Counts::default());
-    let listeners = listeners.release();
+    let read_width = match &rpc_mode {
+        RpcMode::Boundary { p2p_flag: _, read_width } => *read_width,
+        RpcMode::Legacy(listeners) => listeners.width(),
+    };
+    let reads = crate::boundary::server::read_gate(read_width);
+    let unsafe_gate = crate::boundary::server::unsafe_gate_for(&config.rpc);
+    let peer_policy = if net_config.network_config.boot_nodes.is_empty() {
+        PeerPolicy::Standalone
+    } else {
+        PeerPolicy::ExpectPeers
+    };
+    let legacy_listeners = match rpc_mode {
+        RpcMode::Boundary { p2p_flag: _, read_width: _ } => None,
+        RpcMode::Legacy(listeners) => Some(listeners.release()),
+    };
     let (network, system_rpc_tx, tx_handler_controller, sync_service) =
         sc_service::build_network_advanced(BuildNetworkAdvancedParams {
             role: config.role,
@@ -1275,16 +1306,8 @@ fn new_full(
         .boxed(),
     );
     let (name, role) = (config.network.node_name.clone(), config.role);
-    let rpc_builder = Box::new(move |_| {
-        let mut module = jsonrpsee::RpcModule::new(());
-        crate::rpc::pq_author::register(&mut module, Arc::clone(&keys))?;
-        if let Some(sink) = &manual {
-            module
-                .merge(ManualSeal::new(sink.clone()).into_rpc())
-                .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
-        }
-        Ok(module)
-    });
+    let pq_keys = Arc::clone(&keys);
+    let boundary_manual = manual.clone();
     let informant_trigger = match sealing {
         Some(crate::cli::Sealing::Manual | crate::cli::Sealing::Instant) => {
             crate::informant::Trigger::OnDemand
@@ -1342,27 +1365,108 @@ fn new_full(
         )
         .boxed(),
     );
-    let voter_keys = voter_keystore(&config, &keystore);
-    let rpc = crate::rpc::spawn_tasks(
-        SpawnTasksParams {
-            config,
-            client,
-            backend: Arc::clone(&store),
-            task_manager,
-            keystore: Arc::clone(&keystore),
-            transaction_pool: Arc::clone(&transaction_pool),
-            rpc_builder,
-            network: Arc::clone(&network),
-            system_rpc_tx,
-            tx_handler_controller,
-            sync_service: Arc::clone(&sync_service),
-            telemetry: None,
-        },
-        listeners,
-        &status,
+    let shared_page =
+        create_shared_page(&client, &consensus, &sync_service, &*network, peer_policy)?;
+    let chain_events = Arc::new(crate::boundary::server::ChainEventLog::default());
+    let forms = Arc::new(crate::boundary::server::FormTracker::new(shared_page.clone()));
+    spawn_shared_page_chain(
+        spawn,
+        &client,
+        &store,
+        &sync_service,
         &consensus,
-        sync_transitions,
-    )?;
+        Arc::clone(&chain_events),
+        shared_page.clone(),
+    );
+    if let Some(writer) = &shared_page {
+        transaction_pool.attach_shared_page(Arc::clone(writer));
+        spawn_shared_page_sync(
+            spawn,
+            &store,
+            &sync_transitions,
+            &sync_service,
+            &network,
+            Arc::clone(writer),
+        );
+    }
+    let boundary = Boundary {
+        services: Arc::new(crate::boundary::server::Services {
+            store: Arc::clone(&store),
+            pool: Arc::clone(&transaction_pool),
+            chain_events,
+            forms,
+            keystore: Arc::clone(&keystore),
+            pq_keys: Some(pq_keys),
+            unsafe_gate,
+            reads,
+            runtime: config.tokio_handle.clone(),
+            system_rpc_tx: Some(system_rpc_tx.clone()),
+            status: status.clone(),
+            consensus: consensus.clone(),
+            manual_seal: boundary_manual,
+            registry: registry.clone(),
+            flight: None,
+        }),
+        shared_page,
+    };
+    let voter_keys = voter_keystore(&config, &keystore);
+    let rpc = match legacy_listeners {
+        None => {
+            spawn.spawn(
+                "on-transaction-imported",
+                Some("transaction-pool"),
+                sc_service::propagate_transaction_notifications(
+                    Arc::clone(&transaction_pool),
+                    tx_handler_controller,
+                    None,
+                )
+                .boxed(),
+            );
+            if let Some(prometheus) = config.prometheus_registry() {
+                crate::informant::metrics::register(
+                    prometheus,
+                    status,
+                    config.role,
+                    &config.network.node_name,
+                    &config.impl_version,
+                )?;
+            }
+            task_manager.keep_alive(config.base_path);
+            None
+        }
+        Some(listeners) => {
+            let rpc_builder = Box::new(move |_| {
+                let mut module = jsonrpsee::RpcModule::new(());
+                crate::rpc::pq_author::register(&mut module, Arc::clone(&keys))?;
+                if let Some(sink) = &manual {
+                    module
+                        .merge(ManualSeal::new(sink.clone()).into_rpc())
+                        .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+                }
+                Ok(module)
+            });
+            Some(crate::rpc::spawn_tasks(
+                SpawnTasksParams {
+                    config,
+                    client,
+                    backend: Arc::clone(&store),
+                    task_manager,
+                    keystore: Arc::clone(&keystore),
+                    transaction_pool: Arc::clone(&transaction_pool),
+                    rpc_builder,
+                    network: Arc::clone(&network),
+                    system_rpc_tx,
+                    tx_handler_controller,
+                    sync_service: Arc::clone(&sync_service),
+                    telemetry: None,
+                },
+                listeners,
+                &status,
+                &consensus,
+                sync_transitions,
+            )?)
+        }
+    };
     let voter = if sealing.is_some() {
         core::future::pending().boxed()
     } else {
@@ -1393,7 +1497,7 @@ fn new_full(
     // reason: a commit ending a file range waits for closing; the listener is registered
     // before closing probes, so neither an import nor a completed drain can lose its wake.
     spawn_closing(task_manager, store);
-    Ok((network, rpc, shutdown))
+    Ok(Full { network, rpc, shutdown, boundary })
 }
 
 /// The peers SDK warp sync waits for when none are configured, its crate-private default
@@ -1468,11 +1572,373 @@ pub fn start(
     sealing: Option<crate::cli::Sealing>,
 ) -> Result<Started, StartFailure> {
     let Service { mut task_manager, parts } = service;
-    let started = new_full(listeners, config, parts, &mut task_manager, process_start, sealing);
+    let started = new_full(
+        RpcMode::Legacy(Box::new(listeners)),
+        config,
+        parts,
+        &mut task_manager,
+        process_start,
+        sealing,
+    );
     match started {
-        Ok((network, rpc, shutdown)) => Ok(Started { task_manager, network, rpc, shutdown }),
+        Ok(Full { network, rpc, shutdown, boundary: _ }) => Ok(Started {
+            task_manager,
+            network,
+            rpc: rpc.expect("legacy start always spawns RpcHandlers"),
+            shutdown,
+        }),
         Err(error) => Err(StartFailure { error, task_manager }),
     }
+}
+
+/// Starts the node in boundary mode without opening any client RPC or Prometheus sockets in the
+/// node process, returning the node task handles and the stateless boundary context.
+#[expect(
+    clippy::result_large_err,
+    reason = "the SDK's own `sc_service::Error`, which Subtensor's `new_full` returns"
+)]
+pub fn start_with_boundary(
+    p2p_flag: Option<&'static str>,
+    read_width: core::num::NonZeroUsize,
+    config: Configuration,
+    service: Service,
+    process_start: &Moment,
+    sealing: Option<crate::cli::Sealing>,
+) -> Result<(StartedBoundary, Boundary), StartFailure> {
+    let Service { mut task_manager, parts } = service;
+    let started = new_full(
+        RpcMode::Boundary { p2p_flag, read_width },
+        config,
+        parts,
+        &mut task_manager,
+        process_start,
+        sealing,
+    );
+    match started {
+        Ok(Full { network, rpc: _, shutdown, boundary }) => {
+            Ok((StartedBoundary { task_manager, network, shutdown }, boundary))
+        }
+        Err(error) => Err(StartFailure { error, task_manager }),
+    }
+}
+
+/// Started boundary-mode node handles holding no client RPC or Prometheus sockets.
+pub struct StartedBoundary {
+    pub task_manager: TaskManager,
+    pub network: Arc<dyn NetworkService>,
+    pub shutdown: Shutdown,
+}
+
+/// Node-side boundary services and shared status page publisher wired to a started node.
+pub struct Boundary {
+    services: Arc<crate::boundary::server::Services>,
+    shared_page: Option<Arc<SharedPageWriter>>,
+}
+
+/// Handle owning the spawned boundary socket handler tasks.
+#[derive(Debug)]
+pub struct BoundaryServer(crate::boundary::server::Server);
+
+impl BoundaryServer {
+    /// Waits for every spawned boundary handler task to exit after peer sockets close.
+    pub async fn join(self) {
+        self.0.join().await;
+    }
+}
+
+impl Boundary {
+    /// Linux shared status page writer (`None` on platforms without `memfd`/`eventfd`).
+    pub fn shared_page(&self) -> Option<&Arc<SharedPageWriter>> {
+        self.shared_page.as_ref()
+    }
+
+    /// Spawns blocking handlers for `fast` and `control` sockets and pure async Tokio tasks for
+    /// `flight` sockets.
+    pub fn serve_lanes(
+        &self,
+        fast: Vec<std::os::unix::net::UnixStream>,
+        control: Vec<std::os::unix::net::UnixStream>,
+        flight: Vec<std::os::unix::net::UnixStream>,
+    ) -> BoundaryServer {
+        BoundaryServer(crate::boundary::server::Server::spawn_lanes(
+            fast,
+            control,
+            flight,
+            &self.services,
+        ))
+    }
+
+    /// Attaches a `shukuzo_workers::pool::Pool` to back `FlightExec` on the Flight lane.
+    pub fn with_flight_pool<K: PartialEq + Send + Sync + 'static>(
+        self,
+        pool: Arc<shukuzo_workers::pool::Pool<K>>,
+    ) -> Self {
+        let store = Arc::clone(&self.services.store);
+        let bridge = crate::boundary::server::flight_pool_bridge(store, pool);
+        let services = Arc::new(self.services.with_flight(bridge));
+        Self { services, shared_page: self.shared_page }
+    }
+}
+
+fn chain_update(
+    client: &Client,
+    consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
+) -> ChainUpdate {
+    let info = client.info();
+    ChainUpdate {
+        seq: 0,
+        best_hash: info.best_hash.0,
+        best_number: info.best_number,
+        finalized_hash: info.finalized_hash.0,
+        finalized_number: info.finalized_number,
+        number_leaves: u32::try_from(info.number_leaves).unwrap_or(u32::MAX),
+        block_gap: info.block_gap.map(|gap| (gap.start, gap.end)),
+        has_finalized_state: info.finalized_state.is_some(),
+        is_babe: matches!(consensus.borrow().as_ref(), consensus::ConsensusMode::Babe(_)),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PeerPolicy {
+    Standalone,
+    ExpectPeers,
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "the service helper propagates `sc_service::Error` into `new_full`"
+)]
+fn create_shared_page(
+    client: &Client,
+    consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
+    sync_service: &sc_network_sync::SyncingService<Block>,
+    network: &dyn NetworkService,
+    peer_policy: PeerPolicy,
+) -> Result<Option<Arc<SharedPageWriter>>, sc_service::Error> {
+    let info = client.info();
+    let mut flags: u32 = 0;
+    if sync_service.is_major_syncing() {
+        flags |= shukuzo_workers::shared_page::IS_MAJOR_SYNCING;
+    }
+    if matches!(consensus.borrow().as_ref(), consensus::ConsensusMode::Babe(_)) {
+        flags |= shukuzo_workers::shared_page::IS_BABE;
+    }
+    if info.finalized_state.is_some() {
+        flags |= shukuzo_workers::shared_page::HAS_FINALIZED_STATE;
+    }
+    if !network.listen_addresses().is_empty() {
+        flags |= shukuzo_workers::shared_page::IS_LISTENING;
+    }
+    if matches!(peer_policy, PeerPolicy::ExpectPeers) {
+        flags |= shukuzo_workers::shared_page::SHOULD_HAVE_PEERS;
+    }
+    if info.block_gap.is_some() {
+        flags |= shukuzo_workers::shared_page::HAS_BLOCK_GAP;
+    }
+    let mut initial = Snapshot::initial(&info.genesis_hash.0, flags);
+    initial.best_hash = info.best_hash.0;
+    initial.best_number = info.best_number;
+    initial.finalized_hash = info.finalized_hash.0;
+    initial.finalized_number = info.finalized_number;
+    if let Some(gap) = info.block_gap {
+        initial.block_gap_start = gap.start;
+        initial.block_gap_end = gap.end;
+    }
+    initial.number_leaves = u32::try_from(info.number_leaves).unwrap_or(u32::MAX);
+    initial.connected_peers = u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX);
+    open_shared_page(&initial)
+        .map_err(|error| sc_service::Error::Other(format!("create shared status page: {error}")))
+}
+
+fn open_shared_page(
+    initial: &Snapshot,
+) -> Result<Option<Arc<SharedPageWriter>>, rustix::io::Errno> {
+    cfg_select! {
+        target_os = "linux" => {
+            SharedPageWriter::try_new(initial).map(|writer| Some(Arc::new(writer)))
+        }
+        _ => {
+            match SharedPageWriter::try_new(initial) {
+                Ok(writer) => Ok(Some(Arc::new(writer))),
+                Err(rustix::io::Errno::NOSYS) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+fn record_import_event(
+    import: &sc_client_api::BlockImportNotification<Block>,
+    client: &Client,
+    sync_service: &sc_network_sync::SyncingService<Block>,
+    consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
+    chain_events: &crate::boundary::server::ChainEventLog,
+    writer: Option<&SharedPageWriter>,
+) {
+    let event =
+        crate::boundary::wire::ChainEventKind::Imported(crate::boundary::wire::BlockImportRecord {
+            hash: import.hash,
+            parent: import.header.parent_hash,
+            number: import.header.number,
+            origin: crate::boundary::wire::WireBlockOrigin::from(import.origin),
+            is_new_best: import.is_new_best,
+            is_major_syncing: sync_service.is_major_syncing(),
+        });
+    let publish = writer.map(|page| (page, chain_update(client, consensus)));
+    let _ = chain_events
+        .append_and_publish(event, publish.as_ref().map(|(page, update)| (*page, update)));
+}
+
+fn record_finality_event(
+    finalized: &sc_client_api::FinalityNotification<Block>,
+    client: &Client,
+    consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
+    chain_events: &crate::boundary::server::ChainEventLog,
+    writer: Option<&SharedPageWriter>,
+) {
+    let event = crate::boundary::wire::ChainEventKind::Finalized {
+        hash: finalized.hash,
+        number: finalized.header.number,
+        stale_heads: Vec::from(finalized.stale_heads.as_ref()),
+    };
+    let publish = writer.map(|page| (page, chain_update(client, consensus)));
+    let _ = chain_events
+        .append_and_publish(event, publish.as_ref().map(|(page, update)| (*page, update)));
+}
+
+fn spawn_shared_page_chain(
+    spawn: &dyn SpawnNamed,
+    client: &Arc<Client>,
+    store: &Arc<Store>,
+    sync_service: &Arc<sc_network_sync::SyncingService<Block>>,
+    consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
+    chain_events: Arc<crate::boundary::server::ChainEventLog>,
+    writer: Option<Arc<SharedPageWriter>>,
+) {
+    let mut imports = client.import_notification_stream().fuse();
+    let mut finality = client.finality_notification_stream().fuse();
+    let client = Arc::clone(client);
+    let watched_store = Arc::clone(store);
+    let sync_service = Arc::clone(sync_service);
+    let mut consensus = consensus.clone();
+    spawn.spawn(
+        "shared-page-chain",
+        None,
+        supervised(Arc::downgrade(store), "shared-page-chain", async move {
+            let mut committed = watched_store.changed().ok();
+            // Bound: appends one chain event per import or finalization and publishes chain
+            // snapshots until the notification streams close.
+            loop {
+                tokio::select! {
+                    import = imports.next() => {
+                        let Some(import) = import else { break };
+                        record_import_event(&import, &client, &sync_service, &consensus, &chain_events, writer.as_deref());
+                    }
+                    finalized = finality.next() => {
+                        let Some(finalized) = finalized else { break };
+                        record_finality_event(&finalized, &client, &consensus, &chain_events, writer.as_deref());
+                    }
+                    changed = consensus.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        if let Some(page) = &writer {
+                            let update = chain_update(&client, &consensus);
+                            chain_events.publish_current(page, &update);
+                        }
+                    }
+                    changed = async {
+                        match &mut committed {
+                            Some(wait) => wait.await,
+                            None => core::future::pending().await,
+                        }
+                    } => {
+                        if changed.is_err() {
+                            committed = None;
+                            continue;
+                        }
+                        if let Some(page) = &writer {
+                            let update = chain_update(&client, &consensus);
+                            chain_events.publish_current(page, &update);
+                        }
+                        committed = watched_store.changed().ok();
+                    }
+                }
+            }
+            Ok::<(), core::convert::Infallible>(())
+        })
+        .boxed(),
+    );
+}
+
+fn spawn_shared_page_sync(
+    spawn: &dyn SpawnNamed,
+    store: &Arc<Store>,
+    sync_transitions: &Arc<crate::warp::syncing::Syncing>,
+    sync_service: &Arc<sc_network_sync::SyncingService<Block>>,
+    network: &Arc<dyn NetworkService>,
+    writer: Arc<SharedPageWriter>,
+) {
+    let (mut is_major_syncing, mut transitions) = sync_transitions.subscribe();
+    let mut is_listening = !network.listen_addresses().is_empty();
+    let mut connected_peers = u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX);
+    let mut events = sync_service.event_stream("shared-page-sync").fuse();
+    let sync_service = Arc::clone(sync_service);
+    let network = Arc::clone(network);
+    spawn.spawn(
+        "shared-page-sync",
+        None,
+        supervised(Arc::downgrade(store), "shared-page-sync", async move {
+            writer.publish_sync(SyncUpdate { is_major_syncing, is_listening, connected_peers });
+            // Bound: publishes one sync update whenever major-sync, peer count, or listen status
+            // changes until sync streams close.
+            loop {
+                tokio::select! {
+                    transition = transitions.recv() => {
+                        match transition {
+                            Ok(next) => is_major_syncing = next,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                is_major_syncing = sync_service.is_major_syncing();
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                        is_listening = !network.listen_addresses().is_empty();
+                        connected_peers =
+                            u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX);
+                        writer.publish_sync(SyncUpdate {
+                            is_major_syncing,
+                            is_listening,
+                            connected_peers,
+                        });
+                    }
+                    event = events.next() => {
+                        if event.is_none() {
+                            break;
+                        }
+                        let next_major = sync_service.is_major_syncing();
+                        let next_listening = !network.listen_addresses().is_empty();
+                        let next_peers =
+                            u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX);
+                        if next_major != is_major_syncing
+                            || next_listening != is_listening
+                            || next_peers != connected_peers
+                        {
+                            is_major_syncing = next_major;
+                            is_listening = next_listening;
+                            connected_peers = next_peers;
+                            writer.publish_sync(SyncUpdate {
+                                is_major_syncing,
+                                is_listening,
+                                connected_peers,
+                            });
+                        }
+                    }
+                }
+            }
+            Ok::<(), core::convert::Infallible>(())
+        })
+        .boxed(),
+    );
 }
 
 /// A started node's tasks, network, JSON-RPC handlers and shutdown.

@@ -803,6 +803,8 @@ pub struct PoolSubmitRequest {
 pub struct PoolSubmitReply {
     /// Transaction hash assigned by the pool.
     pub hash: H256,
+    /// Continuous zero-based status index where this watch begins (`0` for unwatched or first watch).
+    pub start_index: u64,
 }
 
 impl Operation for PoolSubmitRequest {
@@ -907,14 +909,14 @@ const _: () = assert!(
 /// Outcome for one watched transaction hash queried via `PoolStatuses`.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub enum TxStatusOutcome {
-    /// Contiguous status transitions starting at zero-based `start_index`.
+    /// Contiguous status transitions starting at `start_index`.
     Entries {
-        /// Zero-based index of the first entry in `statuses` (must not skip past a watcher's cursor).
-        start_index: u32,
+        /// Monotonic index of the first entry in `statuses` (must not skip past a watcher's cursor).
+        start_index: u64,
         /// Contiguous status transitions from `start_index` onward.
         statuses: Vec<TxStatus>,
     },
-    /// The node holds no status record for this transaction hash (distinct from "no new transitions yet").
+    /// The node holds no status record for this transaction hash or the requested index was already trimmed.
     Missing,
 }
 
@@ -935,8 +937,9 @@ const _: () = assert!(
 /// Request for `PoolStatuses`, reading per-transaction status records from each watcher's next index.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct PoolStatusesRequest {
-    /// Deduplicated `(tx_hash, next_index)` pairs; the node returns transitions at indices `>= next_index`.
-    pub watches: Vec<(H256, u32)>,
+    /// Deduplicated `(tx_hash, next_index)` pairs; `next_index` acknowledges earlier statuses so the
+    /// node may trim entries `< next_index` and return transitions at indices `>= next_index`.
+    pub watches: Vec<(H256, u64)>,
 }
 
 /// Reply for `PoolStatuses`.

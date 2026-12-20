@@ -1,13 +1,11 @@
 //! The runtime sees one immutable state. Points and pages share the values they brought in.
 
 use core::marker::PhantomData;
-use core::ops::Bound;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::common::DataFusionError;
-use parking_lot::Mutex;
 use shukuzo_core::merkle;
+use shukuzo_store::ladder::{self, PageError, Seek, StateCache, StateFetch};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{
@@ -17,192 +15,48 @@ use sp_state_machine::{
 use sp_storage::{ChildInfo, StateVersion};
 use sp_trie::MerkleValue;
 
-use crate::boundary::{Client, Failure, Opened, Page};
-
-#[cfg(test)]
-mod tests;
+use crate::boundary::{Client, Failure, Handle, Opened};
 
 type Transaction = BackendTransaction<BlakeTwo256>;
 
-#[derive(Debug)]
-enum End {
-    Through(Vec<u8>),
-    Prefix(Vec<u8>),
+struct SqlFetch<'call> {
+    client: &'call Client,
+    handle: Handle,
 }
 
-impl End {
-    fn covers(&self, key: &[u8]) -> bool {
-        match self {
-            Self::Through(last) => key <= last.as_slice(),
-            Self::Prefix(prefix) => key.starts_with(prefix),
-        }
-    }
-}
+impl StateFetch for SqlFetch<'_> {
+    type Error = Failure;
 
-#[derive(Debug, Default)]
-struct Ladder {
-    reply: usize,
-    bytes: u32,
-    needed: usize,
-}
-
-impl Ladder {
-    fn miss(&mut self, reply: usize) -> u32 {
-        let limit = u32::try_from(crate::boundary::FRAME_BYTES).expect("a frame fits u32");
-        self.bytes = match (self.reply, self.needed, self.bytes) {
-            (0, _, _) => 0,
-            (_, 0, 0) => 1024,
-            (_, 0, bytes) => (2 * bytes).min(limit),
-            (_, _, 0 | 1024) => 0,
-            (_, _, bytes) => bytes / 2,
-        };
-        self.needed = 0;
-        self.reply = reply;
-        self.bytes
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Read {
-    Key,
-    Pair,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Seek {
-    At,
-    After,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Used {
-    Neither(usize),
-    Key(usize),
-    Both,
-}
-
-#[derive(Debug)]
-struct Row {
-    bytes: Vec<u8>,
-    used: Used,
-}
-
-#[derive(Debug, Default)]
-struct Tries {
-    main: Trie,
-    children: BTreeMap<Vec<u8>, Trie>,
-}
-
-impl Tries {
-    fn trie(&mut self, child: Option<&ChildInfo>) -> &mut Trie {
-        let Some(child) = child else { return &mut self.main };
-        let key = child.storage_key();
-        if !self.children.contains_key(key) {
-            let _ = self.children.insert(Vec::from(key), Trie::default());
-        }
-        self.children.get_mut(key).expect("the child has a cache")
-    }
-}
-
-#[derive(Debug, Default)]
-struct Trie {
-    values: BTreeMap<Vec<u8>, Option<Row>>,
-    pages: BTreeMap<Vec<u8>, End>,
-    ladders: BTreeMap<Vec<u8>, Ladder>,
-    replies: usize,
-}
-
-fn item(key: &[u8]) -> &[u8] {
-    key.get(..32).unwrap_or(key)
-}
-
-impl Trie {
-    fn miss(&mut self, key: &[u8]) -> u32 {
-        self.replies += 1;
-        self.ladders.entry(Vec::from(item(key))).or_insert(Ladder::default()).miss(self.replies)
+    fn get(&self, child: Option<&ChildInfo>, key: &[u8]) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.client.state_get(
+            self.handle,
+            child.map(|info| Vec::from(info.storage_key())),
+            Vec::from(key),
+        )
     }
 
-    // A successor uses only its key. A later read may use the value too.
-    fn take(&mut self, input: &[u8], key: &[u8], read: Read) -> Option<&[u8]> {
-        let row = self.values.get_mut(key)?.as_mut()?;
-        let (reply, bytes) = match (row.used, read) {
-            (Used::Neither(reply), Read::Pair) => (reply, key.len() + row.bytes.len()),
-            (Used::Neither(reply), Read::Key) => (reply, key.len()),
-            (Used::Key(reply), Read::Pair) => (reply, row.bytes.len()),
-            (Used::Key(_) | Used::Both, _) => return Some(&row.bytes),
-        };
-        row.used = if matches!(read, Read::Pair) { Used::Both } else { Used::Key(reply) };
-        if let Some(ladder) = self.ladders.get_mut(item(input))
-            && ladder.reply == reply
-        {
-            ladder.needed = ladder.needed.saturating_sub(bytes);
-        }
-        Some(&row.bytes)
-    }
-
-    fn coverage(&self, key: &[u8]) -> Option<&End> {
-        #[expect(clippy::disallowed_methods, reason = "the lower bound is unbounded")]
-        let (_, end) =
-            self.pages.range::<[u8], _>((Bound::Unbounded, Bound::Included(key))).next_back()?;
-        if end.covers(key) { Some(end) } else { None }
-    }
-
-    fn keep(
-        &mut self,
-        input: &[u8],
+    fn page(
+        &self,
+        child: Option<&ChildInfo>,
         prefix: &[u8],
         start: &[u8],
-        page: (Page, bool),
-    ) -> Result<(), Failure> {
-        let (rows, complete) = page;
-        let mut end = if complete {
-            End::Prefix(Vec::from(prefix))
-        } else {
-            let (last, _) = rows.0.last().ok_or(Failure::Malformed)?;
-            End::Through(last.clone())
-        };
-        let mut bytes = 0;
-        for (key, value) in rows.0 {
-            bytes += key.len() + value.len();
-            let _ = self
-                .values
-                .entry(key)
-                .or_insert(Some(Row { bytes: value, used: Used::Neither(self.replies) }));
-        }
-        self.ladders.get_mut(item(input)).expect("a miss selected this page").needed =
-            bytes.div_ceil(2);
-        // An earlier, wider page must not leave a shorter page hiding part of its range.
-        #[expect(clippy::disallowed_methods, reason = "the upper bound is unbounded")]
-        // Bound: each pass removes a kept interval until the first disjoint page.
-        while let Some((lo, _)) =
-            self.pages.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)).next()
-        {
-            if !end.covers(lo) {
-                break;
-            }
-            let old = self.pages.remove(&lo.clone()).expect("the overlapping page exists");
-            let extends = match (&end, &old) {
-                (_, End::Through(last)) => !end.covers(last),
-                (End::Through(last), End::Prefix(done)) => last.starts_with(done),
-                (End::Prefix(outer), End::Prefix(inner)) => outer.starts_with(inner),
-            };
-            if extends {
-                end = old;
-            }
-        }
-        let _ = self.pages.insert(Vec::from(start), end);
-        Ok(())
+        bytes: u32,
+    ) -> Result<ladder::Page, Self::Error> {
+        let (rows, complete) = self.client.state_page(
+            self.handle,
+            child.map(|info| Vec::from(info.storage_key())),
+            Vec::from(prefix),
+            Vec::from(start),
+            bytes,
+        )?;
+        Ok(ladder::Page { rows: rows.0, complete })
     }
+}
 
-    fn first(&self, start: &[u8]) -> Option<&Vec<u8>> {
-        #[expect(clippy::disallowed_methods, reason = "the upper bound is unbounded")]
-        let range = self.values.range::<[u8], _>((Bound::Included(start), Bound::Unbounded));
-        for (key, value) in range {
-            if value.is_some() {
-                return Some(key);
-            }
-        }
-        None
+fn map_page_error(error: PageError<Failure>) -> DataFusionError {
+    match error {
+        PageError::Fetch(failure) => failure.into_error(),
+        PageError::Malformed => Failure::Malformed.into_error(),
     }
 }
 
@@ -235,7 +89,7 @@ impl Calls {
                 &mut slot.insert((block, opened)).1
             }
         };
-        Ok(Remote { client: &self.client, opened, tries: Mutex::default() })
+        Ok(Remote { client: &self.client, opened, cache: StateCache::default() })
     }
 }
 
@@ -244,7 +98,7 @@ impl Calls {
 pub struct Remote<'call> {
     client: &'call Client,
     opened: &'call mut Opened,
-    tries: Mutex<Tries>,
+    cache: StateCache,
 }
 
 impl Remote<'_> {
@@ -258,36 +112,17 @@ impl Remote<'_> {
         self.opened.form.take()
     }
 
+    const fn fetch(&self) -> SqlFetch<'_> {
+        SqlFetch { client: self.client, handle: self.opened.handle }
+    }
+
     fn read<T, F: FnOnce(Option<&[u8]>) -> T>(
         &self,
         child: Option<&ChildInfo>,
         key: &[u8],
         receive: F,
     ) -> Result<T, DataFusionError> {
-        let mut tries = self.tries.lock();
-        let trie = tries.trie(child);
-        if !trie.values.contains_key(key) && trie.coverage(key).is_none() {
-            let bytes = trie.miss(key);
-            let child = child.map(|info| Vec::from(info.storage_key()));
-            if bytes == 0 {
-                let value = self
-                    .client
-                    .state_get(self.opened.handle, child, Vec::from(key))
-                    .map_err(Failure::into_error)?;
-                let answer = receive(value.as_deref());
-                let _ = trie.values.insert(
-                    Vec::from(key),
-                    value.map(|data| Row { bytes: data, used: Used::Both }),
-                );
-                return Ok(answer);
-            }
-            let page = self
-                .client
-                .state_page(self.opened.handle, child, Vec::new(), Vec::from(key), bytes)
-                .map_err(Failure::into_error)?;
-            trie.keep(key, &[], key, page).map_err(Failure::into_error)?;
-        }
-        Ok(receive(trie.take(key, key, Read::Pair)))
+        self.cache.read(&self.fetch(), child, key, receive).map_err(map_page_error)
     }
 
     fn next(
@@ -297,43 +132,7 @@ impl Remote<'_> {
         key: &[u8],
         seek: Seek,
     ) -> Result<Option<Vec<u8>>, DataFusionError> {
-        let lower;
-        let start = if matches!(seek, Seek::After) {
-            lower = after(key);
-            lower.as_slice()
-        } else {
-            key
-        };
-        if !start.starts_with(prefix) {
-            return Ok(None);
-        }
-        let mut tries = self.tries.lock();
-        let trie = tries.trie(child);
-        let covered = trie.coverage(start);
-        let next = if let Some(candidate) =
-            covered.and_then(|end| trie.first(start).filter(|row| end.covers(row)))
-        {
-            if !candidate.starts_with(prefix) {
-                return Ok(None);
-            }
-            Some(candidate.clone())
-        } else if matches!(covered, Some(End::Prefix(done)) if prefix.starts_with(done)) {
-            None
-        } else {
-            let bytes = trie.miss(key);
-            let child = child.map(|info| Vec::from(info.storage_key()));
-            let page = self
-                .client
-                .state_page(self.opened.handle, child, Vec::from(prefix), Vec::from(start), bytes)
-                .map_err(Failure::into_error)?;
-            let next = page.0.0.first().map(|(row, _)| row.clone());
-            trie.keep(key, prefix, start, page).map_err(Failure::into_error)?;
-            next
-        };
-        if let Some(row) = &next {
-            let _ = trie.take(key, row, Read::Key);
-        }
-        Ok(next)
+        self.cache.next(&self.fetch(), child, prefix, key, seek).map_err(map_page_error)
     }
 
     fn update(
@@ -370,13 +169,6 @@ impl Remote<'_> {
             Err(error) => shukuzo_store::refuse(&format!("{error}")),
         }
     }
-}
-
-fn after(key: &[u8]) -> Vec<u8> {
-    let mut next = Vec::with_capacity(key.len() + 1);
-    next.extend_from_slice(key);
-    next.push(0);
-    next
 }
 
 /// A cursor over the pages held by this call.

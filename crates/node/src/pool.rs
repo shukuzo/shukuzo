@@ -12,9 +12,9 @@ use core::time::Duration;
 use core::{error, fmt, iter, mem};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::SyncSender;
 
-use futures::channel::mpsc::{Receiver, Sender};
+pub(crate) use forks::{Ready, SdkError};
+use futures::channel::mpsc::Sender;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_service::Role;
@@ -28,6 +28,7 @@ use sc_transaction_pool_api::{
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_store::{SeedableRandomState, Store, StoreError};
+use shukuzo_workers::shared_page::SharedPageWriter;
 use sp_core::H256;
 use sp_core::traits::SpawnNamed;
 use sp_runtime::OpaqueExtrinsic;
@@ -38,8 +39,12 @@ use sp_runtime::transaction_validity::{
 use substrate_prometheus_endpoint::{Counter, PrometheusError, Registry, U64};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::boundary::wire::{
+    InvalidityKind, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
+    PooledTransaction, ReadyPromotion, WireTransactionSource,
+};
 use crate::pool::validation::Valid;
-use crate::pool::worker::{Chain, Maintenance, Metrics, WatchStreams, Worker};
+use crate::pool::worker::{Chain, Maintenance, Metrics, StatusLog, Worker};
 use crate::service::Client;
 
 /// sc-cli's default `--pool-limit`.
@@ -209,28 +214,34 @@ impl Transaction {
     }
 }
 
+/// Whether a submission records per-transaction status transitions in the node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchMode {
+    Unwatched,
+    Watched { generation: u64 },
+}
+
+/// Error returned when a boundary pool command arrives after the pool worker has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PoolStopped;
+
 /// What the handle asks of the pool's task.
 pub(crate) enum Command {
     Submit {
         at: H256,
         source: TransactionSource,
         transaction: Incoming,
-        reply: oneshot::Sender<Result<H256, forks::SdkError>>,
+        watch: WatchMode,
+        reply: oneshot::Sender<Result<PoolSubmitReply, SdkError>>,
     },
     /// A local transaction, whose submitter's thread waits for the answer.
-    Local { at: H256, transaction: Incoming, reply: SyncSender<Result<H256, forks::SdkError>> },
-    Watch {
-        at: H256,
-        source: TransactionSource,
-        transaction: Incoming,
-        reply: oneshot::Sender<Result<Receiver<forks::Status>, forks::SdkError>>,
-    },
+    Local { at: H256, transaction: Incoming, reply: oneshot::Sender<Result<H256, SdkError>> },
     /// The ready transactions at a block, once the pool has a fork there.
     Ready { at: H256, reply: oneshot::Sender<Arc<Ready>> },
     /// The ready transactions at a block from what the pool holds now.
     Light { at: H256, reply: oneshot::Sender<Arc<Ready>> },
     /// An invalidity report takes effect before the caller receives the removed transactions.
-    Report { report: Report, reply: SyncSender<Vec<Arc<Valid>>> },
+    Report { report: Report, reply: oneshot::Sender<Vec<Arc<Valid>>> },
 }
 
 /// The best fork's transactions as the pool's task last published them.
@@ -262,9 +273,15 @@ pub(crate) struct Report {
     pub invalid: Vec<H256>,
 }
 
+impl Report {
+    fn is_noop(&self) -> bool {
+        self.invalid.is_empty() && (self.at.is_none() || self.momentary.is_empty())
+    }
+}
+
 struct Published {
     snapshot: Arc<Snapshot>,
-    ready_revision: Option<u64>,
+    ready_revision: u64,
     former: forks::FormerReady,
     sinks: Vec<Sender<H256>>,
     promotions: Option<broadcast::Sender<(H256, Arc<Valid>)>>,
@@ -293,7 +310,7 @@ impl Published {
 /// What the pool's task publishes for the answers that do not wait for it.
 pub(crate) struct Shared {
     published: Mutex<Published>,
-    watches: Arc<WatchStreams>,
+    status_log: Arc<StatusLog>,
 }
 
 impl Shared {
@@ -304,9 +321,34 @@ impl Shared {
     }
 
     /// Publishes `snapshot` and announces the transactions that became ready to the subscribers.
-    fn publish(&self, snapshot: Snapshot, former: Option<forks::FormerReady>, announced: &[H256]) {
+    fn publish(
+        &self,
+        snapshot: Snapshot,
+        maintained: Option<&(u32, H256)>,
+        former: Option<forks::FormerReady>,
+        announced: &[H256],
+    ) {
+        let counts = snapshot.status().cloned().unwrap_or(PoolStatus {
+            ready: 0,
+            ready_bytes: 0,
+            future: 0,
+            future_bytes: 0,
+        });
+        let mut ready_promotions = Vec::new();
+        if !announced.is_empty()
+            && let Some(ready) = &snapshot.ready
+        {
+            let at = ready.at();
+            for hash in announced {
+                if let Some((transaction, _)) = ready.find(hash) {
+                    let mut extrinsic = Vec::with_capacity(transaction.data().encoded_size());
+                    transaction.data().encode_to(&mut extrinsic);
+                    ready_promotions.push(ReadyPromotion { hash: *hash, at, extrinsic });
+                }
+            }
+        }
         let snapshot = Arc::new(snapshot);
-        let (previous, previous_ready) = {
+        let (ready_revision, previous, previous_ready) = {
             let mut published = self.published.lock();
             let same_ready = match (&published.snapshot.ready, &snapshot.ready) {
                 (Some(current), Some(next)) => Arc::ptr_eq(current, next),
@@ -314,16 +356,27 @@ impl Shared {
                 (Some(_), None) | (None, Some(_)) => false,
             };
             if !same_ready {
-                published.ready_revision =
-                    published.ready_revision.and_then(|revision| revision.checked_add(1));
+                published.ready_revision = published.ready_revision.saturating_add(1);
             }
+            let ready_revision = published.ready_revision;
             let previous = mem::replace(&mut published.snapshot, snapshot);
             if !announced.is_empty() {
                 published.sinks.retain_mut(|sink| announce(sink, announced));
                 published.promote(announced);
             }
-            (previous, former.map(|replacement| mem::replace(&mut published.former, replacement)))
+            (
+                ready_revision,
+                previous,
+                former.map(|replacement| mem::replace(&mut published.former, replacement)),
+            )
         };
+        let maintained_raw = maintained.map(|(number, hash)| (*number, hash.0));
+        self.status_log.publish_snapshot(
+            ready_revision,
+            maintained_raw.as_ref(),
+            &counts,
+            &ready_promotions,
+        );
         drop((previous, previous_ready));
     }
 
@@ -407,8 +460,6 @@ impl ReadyTransactions for Transactions {
     }
 }
 
-pub(crate) use forks::Ready;
-
 fn transactions(
     ready: Option<Arc<Ready>>,
     hasher: SeedableRandomState,
@@ -421,8 +472,40 @@ fn transactions(
     }
 }
 
-fn stopped() -> forks::SdkError {
-    forks::SdkError::from(Error::ImmediatelyDropped)
+fn stopped() -> SdkError {
+    SdkError::from(Error::ImmediatelyDropped)
+}
+
+/// Converts one pool-validated transaction into its wire `PooledTransaction`, charging its owned
+/// byte buffers against `charge`.
+pub(crate) fn pooled_transaction(
+    transaction: &Valid,
+    charge: &mut Charge,
+) -> Result<PooledTransaction, MemoryError> {
+    let extrinsic_len = transaction.data().encoded_size();
+    let requires_bytes: usize =
+        transaction.requires().iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum();
+    let provides_bytes: usize =
+        transaction.provides().iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum();
+    charge
+        .grow(size_of::<PooledTransaction>() + extrinsic_len + requires_bytes + provides_bytes)?;
+    let mut extrinsic = Vec::with_capacity(extrinsic_len);
+    transaction.data().encode_to(&mut extrinsic);
+    Ok(PooledTransaction {
+        hash: *transaction.hash(),
+        extrinsic,
+        priority: *transaction.priority(),
+        longevity: *transaction.longevity(),
+        requires: Vec::from(transaction.requires()),
+        provides: Vec::from(transaction.provides()),
+        propagate: transaction.is_propagable(),
+        source: match transaction.source() {
+            TransactionSource::Local => WireTransactionSource::Local,
+            TransactionSource::External | TransactionSource::InBlock => {
+                WireTransactionSource::External
+            }
+        },
+    })
 }
 
 /// What bounds the pool: the limits of its ready and future queues, and how long a refused
@@ -481,13 +564,14 @@ impl TransactionPool {
         let snapshot = Arc::new(Snapshot { ready: None, future: Vec::new() });
         let published = Mutex::new(Published {
             snapshot,
-            ready_revision: Some(0),
+            ready_revision: 0,
             former: forks::FormerReady::EMPTY,
             sinks: Vec::new(),
             promotions: None,
         });
         let hasher = *store.hasher();
-        let shared = Arc::new(Shared { published, watches: Arc::new(WatchStreams::new(hasher)) });
+        let status_log = Arc::new(StatusLog::new(hasher, &limits.ready));
+        let shared = Arc::new(Shared { published, status_log });
         let validators = validation::threads()?;
         let chain = Chain { client, store, spawn, validators, limits, role };
         let submitted = metrics.as_ref().map(Metrics::submitted);
@@ -506,6 +590,114 @@ impl TransactionPool {
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
         Arc::clone(&self.shared.published.lock().snapshot)
+    }
+
+    /// Attaches the node's shared status page so every pool status append and count change
+    /// publishes `PoolUpdate` atomically.
+    pub(crate) fn attach_shared_page(&self, writer: Arc<SharedPageWriter>) {
+        self.shared.status_log.attach_shared_page(writer);
+    }
+
+    /// Submits one transaction with explicit watch mode.
+    pub(crate) async fn submit_boundary(
+        &self,
+        at: &H256,
+        source: TransactionSource,
+        xt: OpaqueExtrinsic,
+        watch: WatchMode,
+    ) -> Result<PoolSubmitReply, Box<SdkError>> {
+        let transaction = self.incoming(xt).map_err(|error| Box::new(SdkError::from(error)))?;
+        let (reply, answer) = oneshot::channel();
+        let command = Command::Submit { at: *at, source, transaction, watch, reply };
+        if self.commands.send(command).await.is_err() {
+            return Err(Box::new(stopped()));
+        }
+        match answer.await {
+            Ok(result) => result.map_err(Box::new),
+            Err(_) => Err(Box::new(stopped())),
+        }
+    }
+
+    /// Reads per-transaction watched status transitions from each watcher's `next_index`.
+    pub(crate) fn poll_statuses(
+        &self,
+        watches: &[(H256, u64)],
+        charge: &mut Charge,
+    ) -> Result<PoolStatusesReply, MemoryError> {
+        self.shared.status_log.poll_statuses(watches, charge)
+    }
+
+    /// Reads newly-ready transaction promotions with `entry.seq > since_seq`.
+    pub(crate) fn poll_ready(
+        &self,
+        since_seq: u64,
+        charge: &mut Charge,
+    ) -> Result<PoolReadyReply, MemoryError> {
+        self.shared.status_log.poll_ready(since_seq, charge)
+    }
+
+    /// Captures the current published pool snapshot immediately without waiting for any block.
+    pub(crate) fn snapshot_reply(
+        &self,
+        charge: &mut Charge,
+    ) -> Result<PoolSnapshotReply, MemoryError> {
+        let (snapshot, ready_revision) = {
+            let published = self.shared.published.lock();
+            (Arc::clone(&published.snapshot), published.ready_revision)
+        };
+        let at = snapshot.ready().map(Ready::at);
+        let mut ready = Vec::new();
+        if let Some(view) = snapshot.ready() {
+            charge.reserve(&mut ready, view.transactions().len())?;
+            for transaction in view.transactions() {
+                ready.push(pooled_transaction(transaction, charge)?);
+            }
+        }
+        let mut future = Vec::new();
+        charge.reserve(&mut future, snapshot.future.len())?;
+        for transaction in &snapshot.future {
+            future.push(pooled_transaction(transaction, charge)?);
+        }
+        Ok(PoolSnapshotReply { ready_revision, at, ready, future })
+    }
+
+    /// Removes transactions reported invalid or momentarily stale/future on `at`.
+    pub(crate) async fn remove_invalid(
+        &self,
+        at: Option<&H256>,
+        reports: &[(H256, InvalidityKind)],
+    ) -> Result<Vec<Arc<Valid>>, PoolStopped> {
+        let mut report = Report {
+            at: at.copied(),
+            momentary: Vec::new(),
+            invalid: Vec::with_capacity(reports.len()),
+        };
+        for &(hash, kind) in reports {
+            match kind {
+                InvalidityKind::Momentary => report.momentary.push(hash),
+                InvalidityKind::Permanent => report.invalid.push(hash),
+            }
+        }
+        if report.is_noop() {
+            return Ok(Vec::new());
+        }
+        let (reply, answer) = oneshot::channel();
+        if self.commands.send(Command::Report { report, reply }).await.is_err() {
+            return Err(PoolStopped);
+        }
+        answer.await.map_err(|_closed| PoolStopped)
+    }
+
+    /// Starts a new boundary-server watch generation so an unwinding prior server cannot clear
+    /// watches registered by a newly respawned serving process.
+    pub(crate) fn begin_watch_generation(&self) -> u64 {
+        self.shared.status_log.begin_generation()
+    }
+
+    /// Drops watched status records belonging to `generation` or earlier when a serving process
+    /// disconnects, leaving any newer generation's watches intact.
+    pub(crate) fn clear_watched_statuses(&self, generation: u64) {
+        self.shared.status_log.clear_watched(generation);
     }
 
     /// Ready promotions carry their transaction through removal. A slow reader receives
@@ -533,7 +725,7 @@ impl TransactionPool {
             Some(current) => Arc::ptr_eq(current, ready),
             None => ready.transactions().len() == 0,
         };
-        if current { published.ready_revision } else { None }
+        if current { Some(published.ready_revision) } else { None }
     }
 
     fn incoming(&self, data: OpaqueExtrinsic) -> Result<Incoming, Error> {
@@ -550,14 +742,14 @@ impl TransactionPool {
         Ok(incoming)
     }
 
-    fn synchronous<T, F: FnOnce(SyncSender<T>) -> Command>(&self, command: F) -> Option<T> {
-        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    fn synchronous<T, F: FnOnce(oneshot::Sender<T>) -> Command>(&self, command: F) -> Option<T> {
+        let (reply, answer) = oneshot::channel();
         let command = command(reply);
         // reason: a node runtime worker hands its other tasks, including the pool, to another
         // worker while the SDK's synchronous call waits.
         tokio::task::block_in_place(|| {
             self.commands.blocking_send(command).ok()?;
-            answer.recv().ok()
+            answer.blocking_recv().ok()
         })
     }
 
@@ -584,14 +776,14 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
     type Block = Block;
     type Hash = H256;
     type InPoolTransaction = Valid;
-    type Error = forks::SdkError;
+    type Error = SdkError;
 
     async fn submit_at(
         &self,
         at: H256,
         source: TransactionSource,
         xts: Vec<OpaqueExtrinsic>,
-    ) -> Result<Vec<Result<H256, forks::SdkError>>, forks::SdkError> {
+    ) -> Result<Vec<Result<H256, SdkError>>, SdkError> {
         let mut results = Vec::with_capacity(xts.len());
         for xt in xts {
             results.push(self.submit_one(at, source, xt).await);
@@ -604,17 +796,11 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
         at: H256,
         source: TransactionSource,
         xt: OpaqueExtrinsic,
-    ) -> Result<H256, forks::SdkError> {
-        let transaction = self.incoming(xt)?;
-        let (reply, answer) = oneshot::channel();
-        let command = Command::Submit { at, source, transaction, reply };
-        if self.commands.send(command).await.is_err() {
-            return Err(stopped());
-        }
-        match answer.await {
-            Ok(result) => result,
-            Err(_) => Err(stopped()),
-        }
+    ) -> Result<H256, SdkError> {
+        self.submit_boundary(&at, source, xt, WatchMode::Unwatched)
+            .await
+            .map(|reply| reply.hash)
+            .map_err(|error| *error)
     }
 
     async fn submit_and_watch(
@@ -622,18 +808,12 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
         at: H256,
         source: TransactionSource,
         xt: OpaqueExtrinsic,
-    ) -> Result<Pin<Box<TransactionStatusStream<H256, H256>>>, forks::SdkError> {
-        let transaction = self.incoming(xt)?;
-        let (reply, answer) = oneshot::channel();
-        let command = Command::Watch { at, source, transaction, reply };
-        if self.commands.send(command).await.is_err() {
-            return Err(stopped());
-        }
-        match answer.await {
-            Ok(Ok(statuses)) => Ok(Box::pin(statuses)),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(stopped()),
-        }
+    ) -> Result<Pin<Box<TransactionStatusStream<H256, H256>>>, SdkError> {
+        let reply = self
+            .submit_boundary(&at, source, xt, WatchMode::Watched { generation: u64::MAX })
+            .await
+            .map_err(|error| *error)?;
+        Ok(self.shared.status_log.watch_stream(&reply.hash, reply.start_index))
     }
 
     async fn ready_at(&self, at: H256) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {
@@ -670,13 +850,10 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
                 report.invalid.push(*hash);
             }
         }
-        if report.invalid.is_empty() && (report.at.is_none() || report.momentary.is_empty()) {
+        if report.is_noop() {
             return Vec::new();
         }
-        match self.synchronous(|reply| Command::Report { report, reply }) {
-            Some(removed) => removed,
-            None => Vec::new(),
-        }
+        self.synchronous(|reply| Command::Report { report, reply }).unwrap_or(Vec::new())
     }
 
     fn futures(&self) -> Vec<Valid> {
@@ -698,7 +875,7 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
     }
 
     fn on_broadcasted(&self, propagations: HashMap<H256, Vec<String>>) {
-        self.shared.watches.broadcast(propagations);
+        self.shared.status_log.broadcast(propagations);
     }
 
     fn hash_of(&self, xt: &OpaqueExtrinsic) -> H256 {
@@ -736,13 +913,13 @@ impl MaintainedTransactionPool for TransactionPool {
 impl LocalTransactionPool for TransactionPool {
     type Block = Block;
     type Hash = H256;
-    type Error = forks::SdkError;
+    type Error = SdkError;
 
     /// Submits a local transaction and waits for the pool's task on the caller's thread, as
     /// the SDK's pool answers where it is called. The answer is the SDK's: an error for a
     /// transaction the pool already holds or has no room for, and otherwise the hash, also of
     /// a transaction no fork admits.
-    fn submit_local(&self, at: H256, xt: OpaqueExtrinsic) -> Result<H256, forks::SdkError> {
+    fn submit_local(&self, at: H256, xt: OpaqueExtrinsic) -> Result<H256, SdkError> {
         let transaction = self.incoming(xt)?;
         match self.synchronous(|reply| Command::Local { at, transaction, reply }) {
             Some(result) => result,

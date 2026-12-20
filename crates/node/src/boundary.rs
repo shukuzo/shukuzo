@@ -22,6 +22,8 @@ use shukuzo_store::frame::{self, FrameError, Frames, Wire};
 )]
 pub mod wire;
 
+pub(crate) mod server;
+
 #[cfg(test)]
 mod tests;
 

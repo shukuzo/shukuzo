@@ -1,11 +1,13 @@
 //! Compiler-less serving-process `CallExecutor` with a bounded compiled `FormFile` cache.
 
 use core::fmt;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fs::File;
 use std::sync::Arc;
 
+use parity_scale_codec::Decode as _;
 use parking_lot::{Condvar, Mutex};
 use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_client_api::{Backend as _, CallExecutor};
@@ -17,41 +19,26 @@ use shukuzo_store::runtime::{self, RecordedVersion};
 use shukuzo_wasm_form::FormFile;
 use sp_api::ProofRecorder;
 use sp_core::H256;
-use sp_core::traits::{CallContext, Externalities, RuntimeCode};
+use sp_core::traits::{
+    CallContext, CodeExecutor, Externalities, FetchRuntimeCode, ReadRuntimeVersion, RuntimeCode,
+};
 use sp_externalities::Extensions;
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::{OverlayedChanges, StorageProof};
+use sp_state_machine::backend::AsTrieBackend as _;
+use sp_state_machine::{OverlayedChanges, StateMachine, StorageProof, TrieBackendBuilder};
 
 use crate::boundary::BoundaryError;
 use crate::boundary::wire::{self, StateCodeRequest, StateFormRequest, WireError};
-use crate::rpc::remote::backend::RemoteBackend;
+use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 
 /// Trusted converter wrapping a read-only `SCM_RIGHTS` form file descriptor into a `FormFile`.
 pub type FormReceiver = Arc<dyn Fn(File) -> FormFile + Send + Sync>;
 
-/// Linked runtime form resolved either from the worker's pre-linked head or the dynamic form LRU.
-pub enum LinkedForm {
-    /// The worker's inherited head form, reused directly without fetching or re-linking.
-    Head(Arc<Worker>),
-    /// A runtime form fetched via `StateForm` and linked into the bounded form cache.
-    Cached(Arc<Linked>),
-}
-
-impl LinkedForm {
-    /// Borrows the underlying linked runtime form ready to invoke on the worker.
-    pub fn as_linked(&self) -> &Linked {
-        match self {
-            Self::Head(worker) => worker.head().1,
-            Self::Cached(linked) => linked,
-        }
-    }
-}
-
 /// Resolved linked runtime form, version, and state root for a block.
 pub struct ResolvedCode {
     /// Linked compiler-less runtime form ready to invoke.
-    pub linked: LinkedForm,
+    pub linked: Arc<Linked>,
     /// Recorded runtime version at the block.
     pub version: RecordedVersion,
     /// Committed state root of the block.
@@ -134,6 +121,65 @@ impl Drop for LoadCleanup<'_> {
     }
 }
 
+struct PrelinkedCode;
+
+impl FetchRuntimeCode for PrelinkedCode {
+    fn fetch_runtime_code(&self) -> Option<Cow<'_, [u8]>> {
+        None
+    }
+}
+
+const PRELINKED_CODE: PrelinkedCode = PrelinkedCode;
+
+const fn prelinked_runtime_code() -> RuntimeCode<'static> {
+    RuntimeCode { code_fetcher: &PRELINKED_CODE, hash: Vec::new(), heap_pages: None }
+}
+
+#[derive(Clone)]
+struct LinkedExecutor {
+    worker: Arc<Worker>,
+    linked: Arc<Linked>,
+}
+
+impl ReadRuntimeVersion for LinkedExecutor {
+    fn read_runtime_version(
+        &self,
+        wasm_code: &[u8],
+        ext: &mut dyn Externalities,
+    ) -> sc_executor::sp_wasm_interface::Result<Vec<u8>> {
+        self.worker.read_runtime_version(wasm_code, ext)
+    }
+}
+
+impl CodeExecutor for LinkedExecutor {
+    type Error = sc_executor::error::Error;
+
+    fn call(
+        &self,
+        ext: &mut dyn Externalities,
+        _runtime_code: &RuntimeCode<'_>,
+        method: &str,
+        data: &[u8],
+        _context: CallContext,
+    ) -> (Result<Vec<u8>, Self::Error>, bool) {
+        let outcome = self
+            .worker
+            .call(&self.linked, ext, method, data)
+            .map_err(shukuzo_executor::Failure::sdk);
+        (outcome, false)
+    }
+}
+
+fn map_execution_error(
+    state: &RemoteTrie,
+    error: Box<dyn sp_state_machine::Error>,
+) -> sp_blockchain::Error {
+    match state.take_blockchain_error() {
+        Some(blockchain_error) => blockchain_error,
+        None => sp_blockchain::Error::Execution(error),
+    }
+}
+
 /// Executes client runtime calls in the serving process on the compiler-less `Worker` over `RemoteBackend`.
 pub struct RemoteCallExecutor {
     backend: Arc<RemoteBackend>,
@@ -192,20 +238,48 @@ impl RemoteCallExecutor {
             .call(StateCodeRequest { block: BlockId::Hash(*at_hash) })
             .map_err(|error| Box::new(error.into_blockchain_error()))?;
 
-        if code.code_hash == *self.worker.head().0 {
+        if let Some((head_hash, linked)) = self.worker.head_linked()
+            && code.code_hash == *head_hash
+        {
             return Ok(ResolvedCode {
-                linked: LinkedForm::Head(Arc::clone(&self.worker)),
+                linked: Arc::clone(linked),
                 version: code.version,
                 root: code.root,
             });
         }
 
         let linked = self.load_form(&code.code_hash)?;
-        Ok(ResolvedCode {
-            linked: LinkedForm::Cached(linked),
-            version: code.version,
-            root: code.root,
-        })
+        Ok(ResolvedCode { linked, version: code.version, root: code.root })
+    }
+
+    /// Runs `method` at `at_hash` on the compiler-less worker, returning `Ok(None)` when unexported.
+    pub fn call_if_present(
+        &self,
+        at_hash: &H256,
+        method: &str,
+        call_data: &[u8],
+    ) -> Result<Option<Vec<u8>>, Box<sp_blockchain::Error>> {
+        let (state, exec) = self.prepare_call(at_hash)?;
+        if !exec.linked.exports(method) {
+            return Ok(None);
+        }
+        let mut changes = OverlayedChanges::default();
+        let mut extensions = self.extensions_for(at_hash)?;
+        let runtime_code = prelinked_runtime_code();
+        StateMachine::new(
+            &state,
+            &mut changes,
+            &exec,
+            method,
+            call_data,
+            &mut extensions,
+            &runtime_code,
+            CallContext::Offchain,
+        )
+        .set_parent_hash(*at_hash)
+        .execute()
+        .map(Some)
+        .map_err(|error| Box::new(map_execution_error(&state, error)))
     }
 
     /// Borrows the underlying `RemoteBackend`.
@@ -295,6 +369,28 @@ impl RemoteCallExecutor {
             self.forms_ready.wait(&mut current);
         }
     }
+
+    fn prepare_call(
+        &self,
+        at_hash: &H256,
+    ) -> Result<(RemoteTrie, LinkedExecutor), Box<sp_blockchain::Error>> {
+        let resolved = self.resolve_code(at_hash)?;
+        let state = RemoteTrie::new(self.backend.boundary().clone(), at_hash, &resolved.root);
+        let exec = LinkedExecutor { worker: Arc::clone(&self.worker), linked: resolved.linked };
+        Ok((state, exec))
+    }
+
+    fn extensions_for(&self, at_hash: &H256) -> Result<Extensions, Box<sp_blockchain::Error>> {
+        let number = match sp_blockchain::HeaderBackend::number(self.backend.blockchain(), *at_hash)
+        {
+            Ok(Some(number)) => number,
+            Ok(None) => {
+                return Err(Box::new(sp_blockchain::Error::UnknownBlock(format!("{at_hash:?}"))));
+            }
+            Err(error) => return Err(Box::new(error)),
+        };
+        Ok(self.execution_extensions.extensions(*at_hash, number))
+    }
 }
 
 impl fmt::Debug for RemoteCallExecutor {
@@ -308,10 +404,18 @@ impl fmt::Debug for RemoteCallExecutor {
 impl RuntimeVersionOf for RemoteCallExecutor {
     fn runtime_version(
         &self,
-        _ext: &mut dyn Externalities,
-        _runtime_code: &RuntimeCode<'_>,
+        ext: &mut dyn Externalities,
+        runtime_code: &RuntimeCode<'_>,
     ) -> Result<RuntimeVersion, sc_executor::error::Error> {
-        Err(sc_executor::error::Error::ApiError(Box::new(BoundaryError::Unsupported)))
+        let Some(code) = runtime_code.fetch_runtime_code() else {
+            return Err(sc_executor::error::Error::ApiError(Box::new(BoundaryError::Unsupported)));
+        };
+        let encoded = self
+            .worker
+            .read_runtime_version(code.as_ref(), ext)
+            .map_err(sc_executor::error::Error::Other)?;
+        RuntimeVersion::decode(&mut encoded.as_slice())
+            .map_err(|error| sc_executor::error::Error::Other(format!("{error}")))
     }
 }
 
@@ -325,12 +429,28 @@ impl CallExecutor<Block> for RemoteCallExecutor {
 
     fn call(
         &self,
-        _at_hash: H256,
-        _method: &str,
-        _call_data: &[u8],
-        _context: CallContext,
+        at_hash: H256,
+        method: &str,
+        call_data: &[u8],
+        context: CallContext,
     ) -> Result<Vec<u8>, sp_blockchain::Error> {
-        Err(sp_blockchain::Error::Backend(String::from("runtime worker dispatch unattached")))
+        let (state, exec) = self.prepare_call(&at_hash).map_err(|error| *error)?;
+        let mut changes = OverlayedChanges::default();
+        let mut extensions = self.extensions_for(&at_hash).map_err(|error| *error)?;
+        let runtime_code = prelinked_runtime_code();
+        StateMachine::new(
+            &state,
+            &mut changes,
+            &exec,
+            method,
+            call_data,
+            &mut extensions,
+            &runtime_code,
+            context,
+        )
+        .set_parent_hash(at_hash)
+        .execute()
+        .map_err(|error| map_execution_error(&state, error))
     }
 
     #[expect(
@@ -339,15 +459,51 @@ impl CallExecutor<Block> for RemoteCallExecutor {
     )]
     fn contextual_call(
         &self,
-        _at_hash: H256,
-        _method: &str,
-        _call_data: &[u8],
-        _changes: &core::cell::RefCell<OverlayedChanges<BlakeTwo256>>,
-        _proof_recorder: &Option<ProofRecorder<Block>>,
-        _call_context: CallContext,
-        _extensions: &core::cell::RefCell<Extensions>,
+        at_hash: H256,
+        method: &str,
+        call_data: &[u8],
+        changes: &core::cell::RefCell<OverlayedChanges<BlakeTwo256>>,
+        proof_recorder: &Option<ProofRecorder<Block>>,
+        call_context: CallContext,
+        extensions: &core::cell::RefCell<Extensions>,
     ) -> sp_blockchain::Result<Vec<u8>> {
-        Err(sp_blockchain::Error::Backend(String::from("runtime worker dispatch unattached")))
+        let (state, exec) = self.prepare_call(&at_hash).map_err(|error| *error)?;
+        let mut changes_guard = changes.borrow_mut();
+        let mut extensions_guard = extensions.borrow_mut();
+        let runtime_code = prelinked_runtime_code();
+        match proof_recorder {
+            Some(recorder) => {
+                let recorded = TrieBackendBuilder::wrap(state.as_trie_backend())
+                    .with_recorder(recorder.clone())
+                    .build();
+                StateMachine::new(
+                    &recorded,
+                    &mut changes_guard,
+                    &exec,
+                    method,
+                    call_data,
+                    &mut extensions_guard,
+                    &runtime_code,
+                    call_context,
+                )
+                .set_parent_hash(at_hash)
+                .execute()
+                .map_err(|error| map_execution_error(&state, error))
+            }
+            None => StateMachine::new(
+                &state,
+                &mut changes_guard,
+                &exec,
+                method,
+                call_data,
+                &mut extensions_guard,
+                &runtime_code,
+                call_context,
+            )
+            .set_parent_hash(at_hash)
+            .execute()
+            .map_err(|error| map_execution_error(&state, error)),
+        }
     }
 
     fn runtime_version(&self, at_hash: H256) -> Result<RuntimeVersion, sp_blockchain::Error> {
@@ -361,11 +517,24 @@ impl CallExecutor<Block> for RemoteCallExecutor {
 
     fn prove_execution(
         &self,
-        _at_hash: H256,
-        _method: &str,
-        _call_data: &[u8],
+        at_hash: H256,
+        method: &str,
+        call_data: &[u8],
     ) -> Result<(Vec<u8>, StorageProof), sp_blockchain::Error> {
-        Err(sp_blockchain::Error::Backend(String::from("runtime worker dispatch unattached")))
+        let (state, exec) = self.prepare_call(&at_hash).map_err(|error| *error)?;
+        let mut changes = OverlayedChanges::default();
+        let mut extensions = self.extensions_for(&at_hash).map_err(|error| *error)?;
+        let runtime_code = prelinked_runtime_code();
+        sp_state_machine::prove_execution_on_trie_backend(
+            state.as_trie_backend(),
+            &mut changes,
+            &exec,
+            method,
+            call_data,
+            &runtime_code,
+            &mut extensions,
+        )
+        .map_err(|error| map_execution_error(&state, error))
     }
 }
 

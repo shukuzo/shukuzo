@@ -161,6 +161,24 @@ enum Outcome {
 }
 
 impl PendingForm {
+    /// Returns the compiled form if ready, `Some(Err(..))` if compilation failed or was refused,
+    /// or `None` if compilation is still running on the background thread.
+    pub fn try_ready(&self) -> Option<Result<FormFile, Arc<WasmError>>> {
+        let state = self.0.state.lock();
+        let Status::Complete(result) = &*state else { return None };
+        let outcome = match result {
+            Outcome::Ready => Ok(()),
+            Outcome::Refused(error) | Outcome::Failed(error) => Err(Arc::clone(error)),
+        };
+        drop(state);
+        match outcome {
+            Ok(()) => {
+                Some(self.0.directory.open(&self.0.name).map_err(|error| Arc::new(access(error))))
+            }
+            Err(error) => Some(Err(error)),
+        }
+    }
+
     /// Wait for compilation or the end of the requesting connection.
     pub fn wait(&self, peer: Option<&UnixStream>) -> Result<FormFile, Arc<WasmError>> {
         let mut state = self.0.state.lock();
@@ -190,17 +208,10 @@ impl PendingForm {
             if events.first().expect("always polls the completion socket").revents().is_empty() {
                 return Err(Arc::new(access(io::ErrorKind::BrokenPipe)));
             }
-            state = self.0.state.lock();
+        } else {
+            drop(state);
         }
-        let Status::Complete(result) = &*state else {
-            unreachable!("publication closes the completion socket")
-        };
-        match result {
-            Outcome::Ready => {}
-            Outcome::Refused(error) | Outcome::Failed(error) => return Err(Arc::clone(error)),
-        }
-        drop(state);
-        self.0.directory.open(&self.0.name).map_err(|error| Arc::new(access(error)))
+        self.try_ready().expect("publication closes the completion socket")
     }
 }
 

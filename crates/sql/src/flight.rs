@@ -280,9 +280,20 @@ fn ending_status(
     stack_bytes: Option<usize>,
     metrics: Option<&Metrics>,
 ) -> Status {
-    let Some(Ending { status, refusal }) = ending else {
+    let Some(Ending { status, refusal, preempted }) = ending else {
         return Status::internal("query worker terminated without exit status");
     };
+    if *preempted {
+        return match refusal {
+            Some(pool::Refusal { asked_bytes, limit_bytes, free_bytes, query_memory }) => {
+                Status::resource_exhausted(format!(
+                    "query preempted by serving memory pressure: asked {asked_bytes} bytes, \
+                     limit {limit_bytes} bytes, free {free_bytes} bytes, budget {query_memory} bytes"
+                ))
+            }
+            None => Status::resource_exhausted("query preempted by serving memory pressure"),
+        };
+    }
     if status.code() == Some(shukuzo_allocator::EXIT_ALLOCATION) {
         return match refusal {
             Some(pool::Refusal { asked_bytes, limit_bytes, free_bytes, query_memory }) => {

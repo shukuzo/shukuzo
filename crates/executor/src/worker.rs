@@ -1,6 +1,7 @@
-//! Execution of the node's precompiled forms in a single-threaded worker.
+//! Execution of the node's precompiled forms in single-threaded and multi-threaded workers.
 
 use core::panic::AssertUnwindSafe;
+use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use sc_executor::error::WasmError;
@@ -10,6 +11,13 @@ use sp_core::traits::{Externalities, ReadRuntimeVersion, ReadRuntimeVersionExt};
 use wasmtime::{Engine, Linker};
 
 use crate::{CallError, Failure, Guest, Linked, MissingImports, Worker, form};
+
+impl Linked {
+    /// Returns whether this linked runtime exports `method` without instantiating it.
+    pub fn exports(&self, method: &str) -> bool {
+        self.0.module().get_export(method).is_some()
+    }
+}
 
 impl Worker {
     /// Initializes the zygote's only thread and links the head, if any, before any worker forks.
@@ -32,6 +40,11 @@ impl Worker {
 
     /// The inherited form and its identity, even while a worker uses a different code.
     pub fn head(&self) -> Option<(&[u8; form::HASH_BYTES], &Linked)> {
+        self.head.as_ref().map(|(hash, linked)| (hash, linked.as_ref()))
+    }
+
+    /// The inherited form as a shared handle, when pre-linked into this worker.
+    pub fn head_linked(&self) -> Option<(&[u8; form::HASH_BYTES], &Arc<Linked>)> {
         self.head.as_ref().map(|(hash, linked)| (hash, linked))
     }
 
@@ -48,19 +61,7 @@ impl Worker {
         method: &str,
         input: &[u8],
     ) -> Result<Vec<u8>, Failure> {
-        assert!(
-            Engine::same(self.linker.engine(), form.0.module().engine()),
-            "the worker calls its own linked form"
-        );
-        let result = sc_executor::with_externalities_safe(
-            ext,
-            AssertUnwindSafe(|| crate::invoke(&form.0, method, input)),
-        );
-        let _ = shukuzo_allocator::settle(0);
-        match result {
-            Ok(answer) => answer.map_err(|failure| Failure::of(failure, method)),
-            Err(error) => Err(Failure::of(CallError::Unwind(Box::new(error)), method)),
-        }
+        self.invoke(form, ext, method, input).map_err(|failure| Failure::of(failure, method))
     }
 
     /// Keeps only the current form between calls in a statement.
@@ -69,8 +70,31 @@ impl Worker {
         hash: &[u8; form::HASH_BYTES],
         file: FormFile,
     ) -> Result<(), WasmError> {
-        self.head = Some((*hash, self.link(file)?));
+        self.head = Some((*hash, Arc::new(self.link(file)?)));
         Ok(())
+    }
+
+    fn invoke(
+        &self,
+        form: &Linked,
+        ext: &mut dyn Externalities,
+        method: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>, CallError> {
+        assert!(
+            Engine::same(self.linker.engine(), form.0.module().engine()),
+            "the worker calls its own linked form"
+        );
+        Engine::tls_eager_initialize();
+        let result = sc_executor::with_externalities_safe(
+            ext,
+            AssertUnwindSafe(|| crate::invoke(&form.0, method, input)),
+        );
+        let _ = shukuzo_allocator::settle(0);
+        match result {
+            Ok(answer) => answer,
+            Err(error) => Err(CallError::Unwind(Box::new(error))),
+        }
     }
 
     fn link_head(
@@ -79,10 +103,20 @@ impl Worker {
     ) -> Result<Self, WasmError> {
         let linker = initialize(config)?;
         let head = match head {
-            Some((hash, file)) => Some((*hash, attach(&linker, file)?)),
+            Some((hash, file)) => Some((*hash, Arc::new(attach(&linker, file)?))),
             None => None,
         };
         Ok(Self { linker, head })
+    }
+}
+
+impl ReadRuntimeVersion for Worker {
+    fn read_runtime_version(
+        &self,
+        wasm_code: &[u8],
+        ext: &mut dyn Externalities,
+    ) -> sp_wasm_interface::Result<Vec<u8>> {
+        Embedded.read_runtime_version(wasm_code, ext)
     }
 }
 
@@ -130,6 +164,33 @@ impl ReadRuntimeVersion for Embedded {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroU32;
+    use std::sync::Arc;
+
+    use sp_core::traits::Externalities as _;
+    use sp_state_machine::BasicExternalities;
+
+    use crate::{Executor, Worker};
+
+    const MODULE_V1: &str = r#"(module
+        (import "env" "memory" (memory 1))
+        (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
+        (global (export "__heap_base") i32 (i32.const 1024))
+        (data (i32.const 0) "k")
+        (func (export "echo") (param $input i32) (param $len i32) (result i64)
+            (i64.or
+                (i64.shl (i64.extend_i32_u (local.get $len)) (i64.const 32))
+                (i64.extend_i32_u (local.get $input))))
+        (func (export "read_k") (param i32 i32) (result i64)
+            (call $get (i64.const 0x100000000))))"#;
+
+    const MODULE_V2: &str = r#"(module
+        (import "env" "memory" (memory 1))
+        (global (export "__heap_base") i32 (i32.const 1024))
+        (data (i32.const 0) "v2")
+        (func (export "version_tag") (param i32 i32) (result i64)
+            (i64.const 0x200000000)))"#;
+
     #[test]
     fn the_worker_engine_has_no_compiler() {
         shukuzo_test_utils::process::alone(|| {
@@ -140,6 +201,59 @@ mod tests {
             assert!(format!("{error}").contains("compiler"), "{error:#}");
             assert_eq!(rayon::current_num_threads(), 1);
             assert_eq!(rayon::current_thread_index(), Some(0));
+        });
+    }
+
+    #[test]
+    fn in_process_worker_runs_concurrent_calls_and_live_upgrade_forms() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let compiler =
+            Executor::try_new(8, NonZeroU32::MIN, NonZeroU32::MIN, Some(directory.path())).unwrap();
+
+        let wasm_v1 = wat::parse_str(MODULE_V1).unwrap();
+        let hash_v1 = sp_crypto_hashing::blake2_256(&wasm_v1);
+        let form_v1 = compiler
+            .worker_form(&hash_v1, move || Ok(Arc::from(wasm_v1.as_slice())))
+            .unwrap()
+            .wait(None)
+            .unwrap();
+
+        let wasm_v2 = wat::parse_str(MODULE_V2).unwrap();
+        let hash_v2 = sp_crypto_hashing::blake2_256(&wasm_v2);
+        let form_v2 = compiler
+            .worker_form(&hash_v2, move || Ok(Arc::from(wasm_v2.as_slice())))
+            .unwrap()
+            .wait(None)
+            .unwrap();
+
+        let worker = Arc::new(Worker::in_process(Some((&hash_v1, form_v1))).unwrap());
+        let linked_v2 = Arc::new(worker.link(form_v2).unwrap());
+        let head = Arc::clone(worker.head_linked().unwrap().1);
+
+        assert!(head.exports("echo"));
+        assert!(!head.exports("version_tag"));
+        assert!(linked_v2.exports("version_tag"));
+        assert!(!linked_v2.exports("echo"));
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(8);
+            for slot in 0_u8..8 {
+                let worker = Arc::clone(&worker);
+                let head = Arc::clone(&head);
+                let v2 = Arc::clone(&linked_v2);
+                handles.push(scope.spawn(move || {
+                    let mut local = BasicExternalities::new_empty();
+                    local.set_storage(b"k".to_vec(), vec![slot; 16]);
+                    let payload = vec![slot; 64];
+                    let echoed = worker.call(&head, &mut local, "echo", &payload).unwrap();
+                    assert_eq!(echoed, payload);
+                    let upgraded = worker.call(&v2, &mut local, "version_tag", &[]).unwrap();
+                    assert_eq!(upgraded, b"v2");
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
         });
     }
 }

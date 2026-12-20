@@ -2,7 +2,9 @@
 
 use core::convert::Infallible;
 use core::fmt;
-use std::collections::HashSet;
+use core::hash::BuildHasherDefault;
+use std::collections::{HashMap, HashSet};
+use std::hash::DefaultHasher;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
@@ -11,6 +13,7 @@ use sc_client_api::{AuxStore, UsageInfo};
 use schnellru::{ByLength, LruMap};
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::frame::FrameError;
+use shukuzo_store::ladder::{self, PageError, Seek, StateCache, StateFetch};
 use shukuzo_workers::shared_page::SharedPageReader;
 use sp_blockchain::{
     BlockGap, BlockGapType, BlockStatus, CachedHeaderMetadata, HeaderBackend, HeaderMetadata, Info,
@@ -18,7 +21,7 @@ use sp_blockchain::{
 use sp_core::H256;
 use sp_core::offchain::storage::InMemOffchainStorage;
 use sp_runtime::generic::BlockId;
-use sp_runtime::traits::BlakeTwo256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{Justification, Justifications, OpaqueExtrinsic};
 use sp_state_machine::backend::AsTrieBackend;
 use sp_state_machine::{
@@ -36,17 +39,62 @@ use crate::boundary::wire::{
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
 
+type NodeCache = HashMap<H256, DBValue, BuildHasherDefault<DefaultHasher>>;
+
+enum CapturedError {
+    BackendMessage(String),
+    Boundary(BoundaryError),
+}
+
+impl CapturedError {
+    fn into_blockchain_error(self) -> sp_blockchain::Error {
+        match self {
+            Self::BackendMessage(message) => sp_blockchain::Error::Backend(message),
+            Self::Boundary(error) => error.into_blockchain_error(),
+        }
+    }
+}
+
 /// Trie node reader backing `TrieBackend` proofs and child-trie operations in the serving process.
 #[derive(Clone)]
 pub struct RemoteTrieDb {
     client: BoundaryClient,
     block: H256,
+    nodes: Arc<Mutex<NodeCache>>,
+    error: Arc<Mutex<Option<CapturedError>>>,
 }
 
 impl RemoteTrieDb {
     /// Creates a trie node reader targeting `block`.
-    pub const fn new(client: BoundaryClient, block: &H256) -> Self {
-        Self { client, block: *block }
+    pub fn new(client: BoundaryClient, block: &H256) -> Self {
+        Self {
+            client,
+            block: *block,
+            nodes: Arc::new(Mutex::new(HashMap::with_hasher(BuildHasherDefault::new()))),
+            error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Takes the first boundary error observed during state or trie lookups, if any.
+    pub(crate) fn take_blockchain_error(&self) -> Option<sp_blockchain::Error> {
+        self.error.lock().take().map(CapturedError::into_blockchain_error)
+    }
+
+    fn capture_error(&self, error: &BoundaryError) {
+        let mut slot = self.error.lock();
+        if slot.is_none() {
+            let captured = match error {
+                BoundaryError::Remote(wire_error) => {
+                    CapturedError::Boundary(BoundaryError::Remote(wire_error.clone()))
+                }
+                BoundaryError::Frame(frame_error) => {
+                    CapturedError::BackendMessage(format!("{frame_error}"))
+                }
+                BoundaryError::ReadOnly => CapturedError::Boundary(BoundaryError::ReadOnly),
+                BoundaryError::Unsupported => CapturedError::Boundary(BoundaryError::Unsupported),
+            };
+            *slot = Some(captured);
+        }
     }
 }
 
@@ -62,12 +110,86 @@ impl TrieBackendStorage<BlakeTwo256> for RemoteTrieDb {
         key: &H256,
         prefix: (&[u8], Option<u8>),
     ) -> Result<Option<DBValue>, DefaultError> {
+        let cached = self.nodes.lock().get(key).cloned();
+        if let Some(node) = cached {
+            return Ok(Some(node));
+        }
         let request = StateNodeRequest {
             block: self.block,
             node_hash: *key,
             prefix: (Vec::from(prefix.0), prefix.1),
         };
-        self.client.call(request).map_err(|error| format!("{error}"))
+        match self.client.call(request) {
+            Ok(node) => {
+                if let Some(bytes) = &node {
+                    let _ = self.nodes.lock().insert(*key, bytes.clone());
+                }
+                Ok(node)
+            }
+            Err(error) => {
+                let text = format!("{error}");
+                self.capture_error(&error);
+                Err(text)
+            }
+        }
+    }
+}
+
+struct RemoteFetch<'trie> {
+    client: &'trie BoundaryClient,
+    block: H256,
+}
+
+impl StateFetch for RemoteFetch<'_> {
+    type Error = BoundaryError;
+
+    fn get(&self, child: Option<&ChildInfo>, key: &[u8]) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.client.call(StateGetRequest {
+            block: self.block,
+            child: child.map(|info| Vec::from(info.storage_key())),
+            key: Vec::from(key),
+        })
+    }
+
+    fn page(
+        &self,
+        child: Option<&ChildInfo>,
+        prefix: &[u8],
+        start: &[u8],
+        bytes: u32,
+    ) -> Result<ladder::Page, Self::Error> {
+        let (max_bytes, max_entries) = if bytes == 0 {
+            let frame_limit =
+                u32::try_from(boundary::FRAME_BYTES).expect("boundary frame size fits u32");
+            (frame_limit, Some(1))
+        } else {
+            (bytes, None)
+        };
+        let reply = self.client.call(StatePageRequest {
+            block: self.block,
+            child: child.map(|info| Vec::from(info.storage_key())),
+            prefix: Vec::from(prefix),
+            start: Some(Vec::from(start)),
+            start_exclusive: false,
+            values: true,
+            max_bytes,
+            max_entries,
+        })?;
+        let mut rows = Vec::with_capacity(reply.entries.len());
+        for (key, value) in reply.entries {
+            let Some(value) = value else {
+                return Err(BoundaryError::Frame(FrameError::Malformed));
+            };
+            rows.push((key, value));
+        }
+        Ok(ladder::Page { rows, complete: !reply.has_more })
+    }
+}
+
+fn map_page_error(error: PageError<BoundaryError>) -> BoundaryError {
+    match error {
+        PageError::Fetch(boundary_error) => boundary_error,
+        PageError::Malformed => BoundaryError::Frame(FrameError::Malformed),
     }
 }
 
@@ -201,11 +323,12 @@ impl StorageIterator<BlakeTwo256> for RemoteStorageIter {
     }
 }
 
-/// Read-only state backend for one block backed by `StateGet`, `StatePage`, and `StateNode`.
+/// Read-only state backend for one block backed by `StateGet`, `StateHash`, `StatePage`, and `StateNode`.
 pub struct RemoteTrie {
     client: BoundaryClient,
     block: H256,
     trie: TrieBackend<RemoteTrieDb, BlakeTwo256>,
+    cache: StateCache,
 }
 
 impl RemoteTrie {
@@ -213,7 +336,7 @@ impl RemoteTrie {
     pub fn new(client: BoundaryClient, block: &H256, state_root: &H256) -> Self {
         let db = RemoteTrieDb::new(client.clone(), block);
         let trie = TrieBackendBuilder::new(db, *state_root).build();
-        Self { client, block: *block, trie }
+        Self { client, block: *block, trie, cache: StateCache::default() }
     }
 
     /// Returns the block hash this state targets.
@@ -226,35 +349,50 @@ impl RemoteTrie {
         *self.trie.root()
     }
 
-    fn read_value(
-        &self,
-        child: Option<Vec<u8>>,
-        key: &[u8],
-    ) -> Result<Option<StorageValue>, BoundaryError> {
-        self.client.call(StateGetRequest { block: self.block, child, key: Vec::from(key) })
+    /// Takes the first boundary error observed during state or trie lookups, if any.
+    pub(crate) fn take_blockchain_error(&self) -> Option<sp_blockchain::Error> {
+        self.trie.backend_storage().take_blockchain_error()
     }
 
-    fn read_hash(&self, child: Option<Vec<u8>>, key: &[u8]) -> Result<Option<H256>, BoundaryError> {
-        self.client.call(StateHashRequest { block: self.block, child, key: Vec::from(key) })
+    const fn fetch(&self) -> RemoteFetch<'_> {
+        RemoteFetch { client: &self.client, block: self.block }
+    }
+
+    fn fail(&self, error: BoundaryError) -> sp_blockchain::Error {
+        self.trie.backend_storage().capture_error(&error);
+        error.into_blockchain_error()
+    }
+
+    fn read_hash(
+        &self,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+    ) -> Result<Option<H256>, BoundaryError> {
+        if let Some(cached) = self.cache.cached(child, key, |value| value.map(BlakeTwo256::hash)) {
+            return Ok(cached);
+        }
+        self.client.call(StateHashRequest {
+            block: self.block,
+            child: child.map(|info| Vec::from(info.storage_key())),
+            key: Vec::from(key),
+        })
+    }
+
+    fn read<T, F: FnOnce(Option<&[u8]>) -> T>(
+        &self,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+        receive: F,
+    ) -> Result<T, BoundaryError> {
+        self.cache.read(&self.fetch(), child, key, receive).map_err(map_page_error)
     }
 
     fn next_key(
         &self,
-        child: Option<Vec<u8>>,
+        child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<StorageKey>, BoundaryError> {
-        let max_bytes = u32::try_from(boundary::FRAME_BYTES).expect("boundary frame size fits u32");
-        let page = self.client.call(StatePageRequest {
-            block: self.block,
-            child,
-            prefix: Vec::new(),
-            start: Some(Vec::from(key)),
-            start_exclusive: true,
-            values: false,
-            max_bytes,
-            max_entries: Some(1),
-        })?;
-        Ok(page.entries.into_iter().next().map(|(next_key, _)| next_key))
+        self.cache.next(&self.fetch(), child, &[], key, Seek::After).map_err(map_page_error)
     }
 }
 
@@ -263,7 +401,7 @@ impl fmt::Debug for RemoteTrie {
         f.debug_struct("RemoteTrie")
             .field("block", &self.block)
             .field("root", self.trie.root())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -273,11 +411,11 @@ impl sp_state_machine::Backend<BlakeTwo256> for RemoteTrie {
     type RawIter = RemoteStorageIter;
 
     fn storage(&self, key: &[u8]) -> Result<Option<StorageValue>, Self::Error> {
-        self.read_value(None, key).map_err(BoundaryError::into_blockchain_error)
+        self.read(None, key, |value| value.map(Vec::from)).map_err(|error| self.fail(error))
     }
 
     fn storage_hash(&self, key: &[u8]) -> Result<Option<H256>, Self::Error> {
-        self.read_hash(None, key).map_err(BoundaryError::into_blockchain_error)
+        self.read_hash(None, key).map_err(|error| self.fail(error))
     }
 
     fn child_storage(
@@ -285,8 +423,8 @@ impl sp_state_machine::Backend<BlakeTwo256> for RemoteTrie {
         child_info: &ChildInfo,
         key: &[u8],
     ) -> Result<Option<StorageValue>, Self::Error> {
-        self.read_value(Some(Vec::from(child_info.storage_key())), key)
-            .map_err(BoundaryError::into_blockchain_error)
+        self.read(Some(child_info), key, |value| value.map(Vec::from))
+            .map_err(|error| self.fail(error))
     }
 
     fn child_storage_hash(
@@ -294,12 +432,23 @@ impl sp_state_machine::Backend<BlakeTwo256> for RemoteTrie {
         child_info: &ChildInfo,
         key: &[u8],
     ) -> Result<Option<H256>, Self::Error> {
-        self.read_hash(Some(Vec::from(child_info.storage_key())), key)
-            .map_err(BoundaryError::into_blockchain_error)
+        self.read_hash(Some(child_info), key).map_err(|error| self.fail(error))
+    }
+
+    fn exists_storage(&self, key: &[u8]) -> Result<bool, Self::Error> {
+        self.read(None, key, |value| value.is_some()).map_err(|error| self.fail(error))
+    }
+
+    fn exists_child_storage(
+        &self,
+        child_info: &ChildInfo,
+        key: &[u8],
+    ) -> Result<bool, Self::Error> {
+        self.read(Some(child_info), key, |value| value.is_some()).map_err(|error| self.fail(error))
     }
 
     fn next_storage_key(&self, key: &[u8]) -> Result<Option<StorageKey>, Self::Error> {
-        self.next_key(None, key).map_err(BoundaryError::into_blockchain_error)
+        self.next_key(None, key).map_err(|error| self.fail(error))
     }
 
     fn next_child_storage_key(
@@ -307,8 +456,7 @@ impl sp_state_machine::Backend<BlakeTwo256> for RemoteTrie {
         child_info: &ChildInfo,
         key: &[u8],
     ) -> Result<Option<StorageKey>, Self::Error> {
-        self.next_key(Some(Vec::from(child_info.storage_key())), key)
-            .map_err(BoundaryError::into_blockchain_error)
+        self.next_key(Some(child_info), key).map_err(|error| self.fail(error))
     }
 
     fn raw_iter(&self, args: IterArgs<'_>) -> Result<Self::RawIter, Self::Error> {
@@ -341,9 +489,13 @@ impl sp_state_machine::Backend<BlakeTwo256> for RemoteTrie {
     }
 
     fn closest_merkle_value(&self, key: &[u8]) -> Result<Option<MerkleValue<H256>>, Self::Error> {
-        self.trie
-            .closest_merkle_value(key)
-            .map_err(|error| sp_blockchain::Error::Backend(error.clone()))
+        match self.trie.closest_merkle_value(key) {
+            Ok(value) => Ok(value),
+            Err(error) => match self.take_blockchain_error() {
+                Some(blockchain_error) => Err(blockchain_error),
+                None => Err(sp_blockchain::Error::Backend(error)),
+            },
+        }
     }
 
     fn child_closest_merkle_value(
@@ -351,9 +503,13 @@ impl sp_state_machine::Backend<BlakeTwo256> for RemoteTrie {
         child_info: &ChildInfo,
         key: &[u8],
     ) -> Result<Option<MerkleValue<H256>>, Self::Error> {
-        self.trie
-            .child_closest_merkle_value(child_info, key)
-            .map_err(|error| sp_blockchain::Error::Backend(error.clone()))
+        match self.trie.child_closest_merkle_value(child_info, key) {
+            Ok(value) => Ok(value),
+            Err(error) => match self.take_blockchain_error() {
+                Some(blockchain_error) => Err(blockchain_error),
+                None => Err(sp_blockchain::Error::Backend(error)),
+            },
+        }
     }
 }
 
@@ -742,7 +898,11 @@ impl backend::Backend<Block> for RemoteBackend {
     fn unpin_block(&self, _hash: H256) {}
 
     fn have_state_at(&self, hash: H256, _number: u32) -> bool {
-        matches!(self.try_state_availability(&hash), Ok(StateAvailability::Available(_)))
+        matches!(
+            self.try_state_availability(&hash)
+                .expect("Backend::have_state_at is infallible; boundary state query failed"),
+            StateAvailability::Available(_)
+        )
     }
 
     fn state_at(

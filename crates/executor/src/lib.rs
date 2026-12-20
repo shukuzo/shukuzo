@@ -115,7 +115,7 @@ pub struct Walk<'engine> {
 /// The engine and host functions inherited from the zygote.
 pub struct Worker {
     linker: Linker<Bound<Guest, Growing>>,
-    head: Option<([u8; form::HASH_BYTES], Linked)>,
+    head: Option<([u8; form::HASH_BYTES], Arc<Linked>)>,
 }
 
 /// A runtime ready for calls in this worker.

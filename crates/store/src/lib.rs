@@ -98,6 +98,7 @@ mod generation;
 pub mod genesis;
 pub mod import;
 mod inventory;
+pub mod ladder;
 pub mod limits;
 pub mod metrics;
 mod nodes;

@@ -196,7 +196,7 @@ impl CachedSnapshot {
 
 struct Watcher {
     hash: H256,
-    next_index: u32,
+    next_index: u64,
     sink: UnboundedSender<TransactionStatus<H256, H256>>,
 }
 
@@ -375,7 +375,7 @@ impl RemotePool {
         }
     }
 
-    fn poll_status_chunk(&self, initial_watches: &[(H256, u32)]) -> Result<(), BoundaryError> {
+    fn poll_status_chunk(&self, initial_watches: &[(H256, u64)]) -> Result<(), BoundaryError> {
         let mut watches = Vec::from(initial_watches);
         // Bound: each `has_more` page must advance at least one watcher index or remove a watcher.
         while !watches.is_empty() {
@@ -464,7 +464,7 @@ enum StatusLife {
     Terminal,
 }
 
-fn requested_watch_index(watches: &[(H256, u32)], target: &H256) -> Result<u32, BoundaryError> {
+fn requested_watch_index(watches: &[(H256, u64)], target: &H256) -> Result<u64, BoundaryError> {
     for &(hash, next_index) in watches {
         if hash == *target {
             return Ok(next_index);
@@ -475,7 +475,7 @@ fn requested_watch_index(watches: &[(H256, u32)], target: &H256) -> Result<u32, 
 
 fn deliver_status_record(
     cache: &mut PoolCache,
-    requested_index: u32,
+    requested_index: u64,
     record: TxStatusRecord,
 ) -> Result<bool, BoundaryError> {
     match record.outcome {
@@ -493,8 +493,8 @@ fn deliver_status_record(
 fn deliver_status_entries(
     cache: &mut PoolCache,
     record_hash: &H256,
-    requested_index: u32,
-    start_index: u32,
+    requested_index: u64,
+    start_index: u64,
     statuses: Vec<boundary::wire::TxStatus>,
 ) -> Result<bool, BoundaryError> {
     if start_index > requested_index {
@@ -503,7 +503,7 @@ fn deliver_status_entries(
     let mut progressed = false;
     for (offset, wire_status) in statuses.into_iter().enumerate() {
         let step =
-            u32::try_from(offset).map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
+            u64::try_from(offset).map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
         let index =
             start_index.checked_add(step).ok_or(BoundaryError::Frame(FrameError::Malformed))?;
         let next_index = index.checked_add(1).ok_or(BoundaryError::Frame(FrameError::Malformed))?;
@@ -518,8 +518,8 @@ fn deliver_status_entries(
 fn deliver_status_step(
     cache: &mut PoolCache,
     record_hash: &H256,
-    index: u32,
-    next_index: u32,
+    index: u64,
+    next_index: u64,
     status: &TransactionStatus<H256, H256>,
     life: StatusLife,
 ) -> bool {
@@ -546,9 +546,9 @@ fn deliver_status_step(
 
 fn collect_remaining_watches(
     watchers: &BTreeMap<u64, Watcher>,
-    previous: &[(H256, u32)],
-) -> Vec<(H256, u32)> {
-    let mut per_hash: BTreeMap<H256, u32> = BTreeMap::new();
+    previous: &[(H256, u64)],
+) -> Vec<(H256, u64)> {
+    let mut per_hash: BTreeMap<H256, u64> = BTreeMap::new();
     for watcher in watchers.values() {
         if !previous.iter().any(|&(hash, _)| hash == watcher.hash) {
             continue;
@@ -566,8 +566,8 @@ fn collect_remaining_watches(
     per_hash.into_iter().collect()
 }
 
-fn deduplicate_watchers(watchers: &BTreeMap<u64, Watcher>) -> Vec<(H256, u32)> {
-    let mut per_hash: BTreeMap<H256, u32> = BTreeMap::new();
+fn deduplicate_watchers(watchers: &BTreeMap<u64, Watcher>) -> Vec<(H256, u64)> {
+    let mut per_hash: BTreeMap<H256, u64> = BTreeMap::new();
     for watcher in watchers.values() {
         match per_hash.entry(watcher.hash) {
             Entry::Vacant(slot) => {
@@ -727,6 +727,7 @@ impl TransactionPool for RemotePool {
         let watcher_notify = Arc::clone(&self.watcher_notify);
         let rx = tokio::task::spawn_blocking(move || {
             let submitted = client.call(request).map_err(RemotePoolError::from_boundary)?;
+            let next_index = submitted.start_index;
             let (tx, rx) = mpsc::unbounded();
             {
                 let mut guard = cache.lock();
@@ -734,7 +735,7 @@ impl TransactionPool for RemotePool {
                 let id = guard.next_watcher_id;
                 let _ = guard
                     .watchers
-                    .insert(id, Watcher { hash: submitted.hash, next_index: 0, sink: tx });
+                    .insert(id, Watcher { hash: submitted.hash, next_index, sink: tx });
             }
             watcher_notify.notify_one();
             Ok::<_, RemotePoolError>(rx)

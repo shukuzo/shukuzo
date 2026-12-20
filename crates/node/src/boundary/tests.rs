@@ -379,7 +379,8 @@ fn typed_operations_route_to_fast_and_control_lanes_and_round_trip() {
         match &request {
             Request::PoolSubmit(op) => {
                 assert!(op.watch);
-                boundary::reply_op(op, frames, Ok(&PoolSubmitReply { hash })).unwrap();
+                boundary::reply_op(op, frames, Ok(&PoolSubmitReply { hash, start_index: 0 }))
+                    .unwrap();
             }
             Request::PoolRemove(op) => {
                 assert_eq!(op.reports, vec![(hash, InvalidityKind::Permanent)]);
@@ -545,7 +546,7 @@ fn typed_operations_route_to_fast_and_control_lanes_and_round_trip() {
                 watch: true,
             })
             .unwrap(),
-        PoolSubmitReply { hash }
+        PoolSubmitReply { hash, start_index: 0 }
     );
     assert_eq!(
         client

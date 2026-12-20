@@ -198,6 +198,7 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
                 free_bytes: 50,
                 query_memory: 1000,
             }),
+            preempted: false,
         }),
         Some(flight::STACK_BYTES),
         Some(&metrics),
@@ -212,6 +213,7 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
         Some(&Ending {
             status: std::process::ExitStatus::from_raw(shukuzo_workers::zygote::EXIT_STACK << 8),
             refusal: None,
+            preempted: false,
         }),
         Some(custom_stack),
         Some(&metrics),
@@ -226,6 +228,7 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
         Some(&Ending {
             status: std::process::ExitStatus::from_raw(shukuzo_workers::zygote::EXIT_STACK << 8),
             refusal: None,
+            preempted: false,
         }),
         None,
         Some(&metrics),
@@ -235,7 +238,11 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
     assert_eq!(metrics.stack_refusals.get(), 2);
 
     let segv = flight::ending_status(
-        Some(&Ending { status: std::process::ExitStatus::from_raw(11), refusal: None }),
+        Some(&Ending {
+            status: std::process::ExitStatus::from_raw(11),
+            refusal: None,
+            preempted: false,
+        }),
         Some(flight::STACK_BYTES),
         Some(&metrics),
     );

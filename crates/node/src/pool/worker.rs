@@ -1,19 +1,20 @@
+use core::pin::Pin;
 use core::{error, future, iter, mem};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
 use futures::FutureExt as _;
-use futures::channel::mpsc::{self, Sender};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use sc_client_api::backend::Backend as _;
 use sc_client_api::{BlockBackend as _, HeaderBackend as _};
 use sc_service::Role;
-use sc_transaction_pool_api::{ChainEvent, TransactionStatus};
+use sc_transaction_pool_api::{ChainEvent, PoolStatus, TransactionStatus, TransactionStatusStream};
 use shukuzo_core::block::Block;
-use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_store::{SeedableRandomState, Store};
+use shukuzo_workers::shared_page::{self, PoolUpdate, SharedPageWriter};
 use sp_blockchain::{Backend as _, HashAndNumber, TreeRoute};
 use sp_core::H256;
 use sp_core::traits::SpawnNamed;
@@ -25,27 +26,29 @@ use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{
     Counter, Histogram, HistogramOpts, PrometheusError, Registry, U64,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
+use crate::boundary::wire::{
+    PoolReadyReply, PoolStatusesReply, PoolSubmitReply, ReadyPromotion, TxStatus, TxStatusOutcome,
+    TxStatusRecord,
+};
 use crate::pool::forks::{
     self, Changed, Enactment, Forks, FormerReady, Stale, StaleTransaction, Status, Submission,
     Submitted,
 };
 use crate::pool::validation::{At, Completed, Queue, Valid, Validation};
-use crate::pool::{Command, Incoming, Limits, PoolError, Report, Shared, Snapshot, Transaction};
+use crate::pool::{
+    self, Command, Incoming, Limits, PoolError, Report, Shared, Snapshot, Transaction, WatchMode,
+};
 use crate::service::Client;
 
 /// The SDK's count of blocks after which an included transaction that is not finalized leaves
 /// the pool.
 const FINALITY_TIMEOUT: u32 = 128;
-/// How many statuses wait for one watcher before its watch ends.
-const STATUSES: usize = 16;
 /// How many requests may wait for the ready transactions of a block that is not best yet.
 const WAITING: usize = 16;
 /// How many finalized blocks can wait for a mempool validation to finish.
 const FINALITY_BACKLOG: usize = 16;
-
-type Watches = HashMap<H256, Watch, SeedableRandomState>;
 
 /// The SDK pool's metrics whose events this pool has, under the SDK's names.
 pub(crate) struct Metrics {
@@ -108,17 +111,12 @@ impl Metrics {
     }
 }
 
-/// The queue a watcher has been told its transaction reached.
+/// The queue a transaction has already been reported as reaching.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Seen {
     Nothing,
     Future,
     Ready,
-}
-
-struct Watch {
-    sender: Sender<Status>,
-    seen: Seen,
 }
 
 /// Where the best chain includes a transaction of the pool.
@@ -414,60 +412,135 @@ fn started<'forks>(
     }
 }
 
-/// Sends `status` to the transaction's watcher, whose watch ends with a final status or when
-/// the watcher does not keep up.
-fn send(watches: &mut Watches, hash: &H256, status: Status) {
-    let Some(watch) = watches.get_mut(hash) else { return };
-    let last = status.is_final();
-    if watch.sender.try_send(status).is_err() || last {
-        let _ = watches.remove(hash);
+struct WatchedTx {
+    generation: u64,
+    seen: Seen,
+    start_index: u64,
+    statuses: VecDeque<TxStatus>,
+    terminal: bool,
+}
+
+const _: () =
+    assert!(size_of::<WatchedTx>() <= 64, "WatchedTx stays compact inside watched status records");
+
+impl WatchedTx {
+    fn end_index(&self) -> u64 {
+        self.start_index.saturating_add(u64::try_from(self.statuses.len()).unwrap_or(u64::MAX))
+    }
+
+    fn trim_before(&mut self, next_index: u64) {
+        let drop_count = usize::try_from(next_index.saturating_sub(self.start_index))
+            .unwrap_or(usize::MAX)
+            .min(self.statuses.len());
+        for _ in 0..drop_count {
+            let _ = self.statuses.pop_front();
+        }
+        self.start_index = self
+            .start_index
+            .saturating_add(u64::try_from(drop_count).expect("trimmed status count fits u64"));
     }
 }
 
-pub(crate) struct WatchStreams(Mutex<Watches>);
+struct ReadyEntry {
+    seq: u64,
+    promotion: ReadyPromotion,
+}
 
-impl WatchStreams {
-    pub(crate) fn new(hasher: SeedableRandomState) -> Self {
-        Self(Mutex::new(HashMap::with_hasher(hasher)))
-    }
+const _: () = assert!(
+    size_of::<ReadyEntry>() <= 128,
+    "ReadyEntry stays compact inside bounded ready promotion queues"
+);
 
-    pub(crate) fn broadcast(&self, peers: HashMap<H256, Vec<String>>) {
-        let mut ordered = Vec::with_capacity(peers.len());
-        ordered.extend(peers);
-        ordered.sort_unstable_by_key(|(hash, _)| *hash);
-        let mut watches = self.0.lock();
-        for (hash, recipients) in ordered {
-            send(&mut watches, &hash, TransactionStatus::Broadcast(recipients));
+struct StatusRecords {
+    generation: u64,
+    pool_seq: u64,
+    status_seq: u64,
+    ready_revision: u64,
+    maintained: Option<(u32, [u8; shared_page::HASH_BYTES])>,
+    counts: PoolStatus,
+    ready_limit_count: usize,
+    ready_limit_bytes: usize,
+    ready_entries: VecDeque<ReadyEntry>,
+    ready_log_bytes: usize,
+    records: HashMap<H256, WatchedTx, SeedableRandomState>,
+    shared_page: Option<Arc<SharedPageWriter>>,
+    closed: bool,
+}
+
+impl StatusRecords {
+    fn earliest_ready_seq(&self) -> u64 {
+        match self.ready_entries.front() {
+            Some(entry) => entry.seq,
+            None => self.pool_seq.saturating_add(1),
         }
     }
-}
 
-#[clippy::has_significant_drop]
-struct Watchers {
-    streams: Arc<WatchStreams>,
-    included: Vec<Included>,
-}
-
-impl Drop for Watchers {
-    fn drop(&mut self) {
-        let mut watches = self.streams.0.lock();
-        let mut keys: Vec<_> = watches.keys().copied().collect();
-        keys.sort_unstable();
-        for hash in keys {
-            let _ = watches.remove(&hash);
+    fn begin_watch(&mut self, hash: &H256, generation: u64) -> u64 {
+        match self.records.get_mut(hash) {
+            Some(watched) => {
+                // Continue the existing index so prior watchers finish draining their terminal
+                // status without leaking into the new watch starting at `start_index`.
+                let start_index = watched.end_index();
+                watched.generation = watched.generation.max(generation);
+                watched.seen = Seen::Nothing;
+                watched.terminal = false;
+                start_index
+            }
+            None => {
+                let start_index = self.status_seq;
+                let _ = self.records.insert(
+                    *hash,
+                    WatchedTx {
+                        generation,
+                        seen: Seen::Nothing,
+                        start_index,
+                        statuses: VecDeque::new(),
+                        terminal: false,
+                    },
+                );
+                start_index
+            }
         }
     }
-}
 
-impl Watchers {
-    /// Reports the future queue once and the ready queue once, and no queue after the ready
-    /// one, as the SDK's listener reports over its views.
-    fn progress(&self, hash: &H256, status: &Status) {
-        let mut watches = self.streams.0.lock();
-        let Some(watch) = watches.get_mut(hash) else { return };
-        let seen = match status {
-            TransactionStatus::Ready if watch.seen != Seen::Ready => Seen::Ready,
-            TransactionStatus::Future if watch.seen == Seen::Nothing => Seen::Future,
+    fn push_ready(&mut self, promotion: ReadyPromotion) {
+        self.pool_seq = self.pool_seq.saturating_add(1);
+        let added = promotion.extrinsic.len();
+        let count_cap = self.ready_limit_count.max(1);
+        // Bound: evicts oldest entries until count and retained bytes fit within configured limits.
+        while self.ready_entries.len() >= count_cap
+            || (!self.ready_entries.is_empty()
+                && self.ready_log_bytes.saturating_add(added) > self.ready_limit_bytes)
+        {
+            if let Some(evicted) = self.ready_entries.pop_front() {
+                self.ready_log_bytes =
+                    self.ready_log_bytes.saturating_sub(evicted.promotion.extrinsic.len());
+            }
+        }
+        self.ready_log_bytes = self.ready_log_bytes.saturating_add(added);
+        self.ready_entries.push_back(ReadyEntry { seq: self.pool_seq, promotion });
+    }
+
+    fn append_status(&mut self, hash: &H256, status: TxStatus) -> bool {
+        let Some(watched) = self.records.get_mut(hash) else { return false };
+        if watched.terminal {
+            return false;
+        }
+        let terminal = status.is_terminal();
+        watched.statuses.push_back(status);
+        watched.terminal = terminal;
+        self.status_seq = self.status_seq.saturating_add(1);
+        true
+    }
+
+    fn progress(&mut self, hash: &H256, status: &Status) -> bool {
+        let Some(watched) = self.records.get_mut(hash) else { return false };
+        if watched.terminal {
+            return false;
+        }
+        let next = match status {
+            TransactionStatus::Ready if watched.seen != Seen::Ready => Seen::Ready,
+            TransactionStatus::Future if watched.seen == Seen::Nothing => Seen::Future,
             TransactionStatus::Ready
             | TransactionStatus::Future
             | TransactionStatus::Broadcast(_)
@@ -477,48 +550,554 @@ impl Watchers {
             | TransactionStatus::Finalized(_)
             | TransactionStatus::Usurped(_)
             | TransactionStatus::Dropped
-            | TransactionStatus::Invalid => return,
+            | TransactionStatus::Invalid => return false,
         };
-        watch.seen = seen;
-        send(&mut watches, hash, status.clone());
+        watched.seen = next;
+        self.append_status(hash, TxStatus::from(status.clone()))
     }
 
-    /// Ends the watch of a transaction that left the pool and forgets where it was included.
+    fn end(&mut self, hash: &H256, status: Status) -> bool {
+        self.append_status(hash, TxStatus::from(status))
+    }
+
+    fn publish_shared_page(&self) {
+        if let Some(writer) = &self.shared_page {
+            writer.publish_pool(&PoolUpdate {
+                seq: self.pool_seq,
+                status_seq: self.status_seq,
+                ready_revision: self.ready_revision,
+                maintained: self.maintained,
+                ready: u64::try_from(self.counts.ready).unwrap_or(u64::MAX),
+                ready_bytes: u64::try_from(self.counts.ready_bytes).unwrap_or(u64::MAX),
+                future: u64::try_from(self.counts.future).unwrap_or(u64::MAX),
+                future_bytes: u64::try_from(self.counts.future_bytes).unwrap_or(u64::MAX),
+            });
+        }
+    }
+}
+
+fn tx_status_bytes(status: &TxStatus) -> usize {
+    let extra = match status {
+        TxStatus::Broadcast(peers) => {
+            peers.iter().map(|peer| size_of::<String>() + peer.len()).sum()
+        }
+        TxStatus::Future
+        | TxStatus::Ready
+        | TxStatus::InBlock(_)
+        | TxStatus::Retracted(_)
+        | TxStatus::FinalityTimeout(_)
+        | TxStatus::Finalized(_)
+        | TxStatus::Usurped(_)
+        | TxStatus::Dropped
+        | TxStatus::Invalid => 0,
+    };
+    size_of::<TxStatus>() + extra
+}
+
+/// Per-transaction watched status records and bounded ready-promotion log shared between the pool
+/// worker and boundary handlers.
+///
+/// Holds zero per-watcher channels in the node: status records exist only for transactions
+/// submitted with `watch = true`, are freed as soon as a `PoolStatuses` reply delivers their
+/// terminal status, and are dropped wholesale when the serving process disconnects.
+pub(crate) struct StatusLog {
+    state: Mutex<StatusRecords>,
+    changed: Notify,
+}
+
+impl StatusLog {
+    pub(crate) fn new(
+        hasher: SeedableRandomState,
+        ready_limit: &sc_transaction_pool::PoolLimit,
+    ) -> Self {
+        Self {
+            state: Mutex::new(StatusRecords {
+                generation: 0,
+                pool_seq: 0,
+                status_seq: 0,
+                ready_revision: 0,
+                maintained: None,
+                counts: PoolStatus { ready: 0, ready_bytes: 0, future: 0, future_bytes: 0 },
+                ready_limit_count: ready_limit.count,
+                ready_limit_bytes: ready_limit.total_bytes,
+                ready_entries: VecDeque::new(),
+                ready_log_bytes: 0,
+                records: HashMap::with_hasher(hasher),
+                shared_page: None,
+                closed: false,
+            }),
+            changed: Notify::new(),
+        }
+    }
+
+    pub(crate) fn attach_shared_page(&self, writer: Arc<SharedPageWriter>) {
+        let mut state = self.state.lock();
+        state.shared_page = Some(writer);
+        state.publish_shared_page();
+    }
+
+    pub(crate) fn begin_generation(&self) -> u64 {
+        let mut state = self.state.lock();
+        state.generation = state.generation.saturating_add(1);
+        state.generation
+    }
+
+    pub(crate) fn publish_snapshot(
+        &self,
+        ready_revision: u64,
+        maintained: Option<&(u32, [u8; shared_page::HASH_BYTES])>,
+        counts: &PoolStatus,
+        promotions: &[ReadyPromotion],
+    ) {
+        let mut state = self.state.lock();
+        for promotion in promotions {
+            state.push_ready(promotion.clone());
+        }
+        state.ready_revision = ready_revision;
+        state.maintained = maintained.copied();
+        state.counts = counts.clone();
+        state.publish_shared_page();
+    }
+
+    pub(crate) fn clear_watched(&self, generation: u64) {
+        let mut state = self.state.lock();
+        state.records.retain(|_, watched| watched.generation > generation);
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn broadcast(&self, peers: HashMap<H256, Vec<String>>) {
+        let mut ordered = Vec::with_capacity(peers.len());
+        ordered.extend(peers);
+        ordered.sort_unstable_by_key(|(hash, _)| *hash);
+        let mut state = self.state.lock();
+        let before = state.status_seq;
+        for (hash, recipients) in ordered {
+            let _ = state.append_status(&hash, TxStatus::Broadcast(recipients));
+        }
+        if state.status_seq != before {
+            state.publish_shared_page();
+            drop(state);
+            self.changed.notify_waiters();
+        }
+    }
+
+    pub(crate) fn poll_statuses(
+        &self,
+        watches: &[(H256, u64)],
+        charge: &mut Charge,
+    ) -> Result<PoolStatusesReply, MemoryError> {
+        let mut state = self.state.lock();
+        let mut records = Vec::new();
+        let mut page_bytes: usize = 0;
+        let mut has_more = false;
+        let mut completed = Vec::new();
+
+        for &(hash, next_index) in watches {
+            let fill = if records.is_empty() { PageFill::Empty } else { PageFill::NonEmpty };
+            let outcome = match state.records.get_mut(&hash) {
+                None => PollRecord::Missing,
+                Some(watched) => poll_watched_tx(watched, next_index, fill, page_bytes, charge)?,
+            };
+            match outcome {
+                PollRecord::Unchanged => {}
+                PollRecord::Deferred => {
+                    has_more = true;
+                    break;
+                }
+                PollRecord::Missing | PollRecord::MissingTerminal => {
+                    if !push_missing(&mut records, &mut page_bytes, &hash, charge)? {
+                        has_more = true;
+                        break;
+                    }
+                    if matches!(outcome, PollRecord::MissingTerminal) {
+                        completed.push(hash);
+                    }
+                }
+                PollRecord::Batch {
+                    start_index,
+                    statuses,
+                    bytes,
+                    remove,
+                    more_after,
+                    truncated,
+                } => {
+                    charge.grow(size_of::<TxStatusRecord>())?;
+                    records.push(TxStatusRecord {
+                        hash,
+                        outcome: TxStatusOutcome::Entries { start_index, statuses },
+                    });
+                    page_bytes = page_bytes.saturating_add(bytes);
+                    if remove {
+                        completed.push(hash);
+                    }
+                    if more_after {
+                        has_more = true;
+                    }
+                    if truncated {
+                        has_more = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for hash in completed {
+            let _ = state.records.remove(&hash);
+        }
+        Ok(PoolStatusesReply { records, has_more })
+    }
+
+    pub(crate) fn poll_ready(
+        &self,
+        since_seq: u64,
+        charge: &mut Charge,
+    ) -> Result<PoolReadyReply, MemoryError> {
+        let state = self.state.lock();
+        let latest_seq = state.pool_seq;
+        let earliest_seq = state.earliest_ready_seq();
+        let start_seq = since_seq.saturating_add(1).max(earliest_seq);
+        if state.ready_entries.is_empty() || start_seq > latest_seq {
+            return Ok(PoolReadyReply {
+                seq: latest_seq,
+                earliest_seq,
+                entries: Vec::new(),
+                has_more: false,
+            });
+        }
+        let start_idx =
+            usize::try_from(start_seq - earliest_seq).expect("ready log offset fits usize");
+        let mut entries = Vec::new();
+        let mut page_bytes: usize = 0;
+        let mut last_seq = latest_seq;
+        let mut has_more = false;
+        for entry in state.ready_entries.iter().skip(start_idx) {
+            let entry_bytes = size_of::<ReadyPromotion>() + entry.promotion.extrinsic.len();
+            if !entries.is_empty()
+                && page_bytes.saturating_add(entry_bytes) > crate::boundary::FRAME_BYTES
+            {
+                has_more = true;
+                break;
+            }
+            charge.grow(entry_bytes)?;
+            entries.push(entry.promotion.clone());
+            page_bytes = page_bytes.saturating_add(entry_bytes);
+            last_seq = entry.seq;
+        }
+        let seq = if has_more { last_seq } else { latest_seq };
+        Ok(PoolReadyReply { seq, earliest_seq, entries, has_more })
+    }
+
+    pub(crate) fn watch_stream(
+        self: &Arc<Self>,
+        hash: &H256,
+        start_index: u64,
+    ) -> Pin<Box<TransactionStatusStream<H256, H256>>> {
+        let initial = WatchCursor {
+            log: Arc::clone(self),
+            hash: *hash,
+            next_index: start_index,
+            done: false,
+        };
+        Box::pin(futures::stream::unfold(initial, async move |mut watch| {
+            if watch.done {
+                return None;
+            }
+            // Bound: each pass reads the next status transition or awaits an append until terminal
+            // delivery, record eviction, or pool worker shutdown.
+            let status = loop {
+                let notified = watch.log.changed.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                match watch.log.next_for_watch(&watch.hash, &mut watch.next_index) {
+                    WatchStep::Emit(status) => break status,
+                    WatchStep::Ended => {
+                        watch.done = true;
+                        return None;
+                    }
+                    WatchStep::Pending => {}
+                }
+                notified.await;
+            };
+            watch.done = status.is_terminal();
+            Some((TransactionStatus::from(status), watch))
+        }))
+    }
+
+    fn next_for_watch(&self, hash: &H256, next_index: &mut u64) -> WatchStep {
+        let mut state = self.state.lock();
+        let closed = state.closed;
+        let Some(watched) = state.records.get_mut(hash) else { return WatchStep::Ended };
+        watched.trim_before(*next_index);
+        if *next_index < watched.start_index {
+            return WatchStep::Ended;
+        }
+        let offset = usize::try_from(*next_index - watched.start_index).unwrap_or(usize::MAX);
+        if let Some(status) = watched.statuses.get(offset).cloned() {
+            *next_index = next_index.saturating_add(1);
+            watched.trim_before(*next_index);
+            if status.is_terminal() && *next_index >= watched.end_index() && watched.terminal {
+                let _ = state.records.remove(hash);
+            }
+            return WatchStep::Emit(status);
+        }
+        if watched.terminal || closed {
+            if *next_index >= watched.end_index() {
+                let _ = state.records.remove(hash);
+            }
+            WatchStep::Ended
+        } else {
+            WatchStep::Pending
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        drop(state);
+        self.changed.notify_waiters();
+    }
+}
+
+enum PollRecord {
+    Unchanged,
+    Deferred,
+    Missing,
+    MissingTerminal,
+    Batch {
+        start_index: u64,
+        statuses: Vec<TxStatus>,
+        bytes: usize,
+        remove: bool,
+        more_after: bool,
+        truncated: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PageFill {
+    Empty,
+    NonEmpty,
+}
+
+fn push_missing(
+    records: &mut Vec<TxStatusRecord>,
+    page_bytes: &mut usize,
+    hash: &H256,
+    charge: &mut Charge,
+) -> Result<bool, MemoryError> {
+    let entry_bytes = size_of::<TxStatusRecord>();
+    if !records.is_empty() && page_bytes.saturating_add(entry_bytes) > crate::boundary::FRAME_BYTES
+    {
+        return Ok(false);
+    }
+    charge.grow(entry_bytes)?;
+    records.push(TxStatusRecord { hash: *hash, outcome: TxStatusOutcome::Missing });
+    *page_bytes = page_bytes.saturating_add(entry_bytes);
+    Ok(true)
+}
+
+fn poll_watched_tx(
+    watched: &mut WatchedTx,
+    requested: u64,
+    fill: PageFill,
+    page_bytes: usize,
+    charge: &mut Charge,
+) -> Result<PollRecord, MemoryError> {
+    watched.trim_before(requested);
+    if requested < watched.start_index {
+        return Ok(PollRecord::Missing);
+    }
+    let offset = usize::try_from(requested - watched.start_index).unwrap_or(usize::MAX);
+    if offset >= watched.statuses.len() {
+        return Ok(if watched.terminal {
+            PollRecord::MissingTerminal
+        } else {
+            PollRecord::Unchanged
+        });
+    }
+    let mut batch = Vec::new();
+    let mut record_bytes = size_of::<TxStatusRecord>();
+    let mut truncated = false;
+    for status in watched.statuses.iter().skip(offset) {
+        let status_bytes = tx_status_bytes(status);
+        if (matches!(fill, PageFill::NonEmpty) || !batch.is_empty())
+            && page_bytes.saturating_add(record_bytes).saturating_add(status_bytes)
+                > crate::boundary::FRAME_BYTES
+        {
+            truncated = true;
+            break;
+        }
+        charge.grow(status_bytes)?;
+        record_bytes = record_bytes.saturating_add(status_bytes);
+        let terminal = status.is_terminal();
+        batch.push(status.clone());
+        if terminal {
+            break;
+        }
+    }
+    if batch.is_empty() {
+        return Ok(PollRecord::Deferred);
+    }
+    let delivered_end =
+        requested.saturating_add(u64::try_from(batch.len()).expect("status batch length fits u64"));
+    let ends_terminal = batch.last().is_some_and(TxStatus::is_terminal);
+    let end_index = watched.end_index();
+    let remove = ends_terminal && delivered_end == end_index && watched.terminal;
+    let more_after = delivered_end < end_index;
+    Ok(PollRecord::Batch {
+        start_index: requested,
+        statuses: batch,
+        bytes: record_bytes,
+        remove,
+        more_after,
+        truncated,
+    })
+}
+
+#[clippy::has_significant_drop]
+struct WatchCursor {
+    log: Arc<StatusLog>,
+    hash: H256,
+    next_index: u64,
+    done: bool,
+}
+
+impl Drop for WatchCursor {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut state = self.log.state.lock();
+            if let Some(watched) = state.records.get(&self.hash)
+                && watched.generation == u64::MAX
+            {
+                let _ = state.records.remove(&self.hash);
+            }
+        }
+    }
+}
+
+enum WatchStep {
+    Pending,
+    Ended,
+    Emit(TxStatus),
+}
+
+#[derive(Clone, Copy)]
+enum SubmissionOutcome {
+    Admitted,
+    Refused,
+}
+
+#[clippy::has_significant_drop]
+struct Watchers {
+    log: Arc<StatusLog>,
+    included: Vec<Included>,
+}
+
+impl Drop for Watchers {
+    fn drop(&mut self) {
+        self.log.close();
+    }
+}
+
+impl Watchers {
+    fn record_submit(
+        &mut self,
+        hash: &H256,
+        outcome: SubmissionOutcome,
+        watch: WatchMode,
+        changes: &[(H256, pool::graph::Updates)],
+        removed: Vec<(H256, Status)>,
+        best: &H256,
+    ) -> (u64, Vec<H256>) {
+        let mut state = self.log.state.lock();
+        let before = state.status_seq;
+        let start_index = match (outcome, watch) {
+            (SubmissionOutcome::Admitted, WatchMode::Watched { generation }) => {
+                state.begin_watch(hash, generation)
+            }
+            (SubmissionOutcome::Admitted, WatchMode::Unwatched)
+            | (SubmissionOutcome::Refused, _) => 0,
+        };
+        let mut announced = Vec::new();
+        for (fork, updates) in changes {
+            for (changed, status) in &updates.statuses {
+                let _ = state.progress(changed, status);
+                if *fork == *best && matches!(status, TransactionStatus::Ready) {
+                    announced.push(*changed);
+                }
+            }
+        }
+        for (left, status) in removed {
+            let _ = state.end(&left, status);
+            self.included.retain(|record| record.transaction != left);
+        }
+        if state.status_seq != before {
+            state.publish_shared_page();
+            drop(state);
+            self.log.changed.notify_waiters();
+        }
+        (start_index, announced)
+    }
+
+    /// Ends the lifecycle of a transaction that left the pool and forgets where it was included.
     fn end(&mut self, hash: &H256, status: Status) {
-        send(&mut self.streams.0.lock(), hash, status);
+        let mut state = self.log.state.lock();
+        let changed = state.end(hash, status);
+        if changed {
+            state.publish_shared_page();
+            drop(state);
+            self.log.changed.notify_waiters();
+        }
         self.included.retain(|record| record.transaction != *hash);
     }
 
-    /// Reports what the pool changed.
+    /// Records what the pool changed.
     fn settle(&mut self, changed: Changed) {
         let Changed { statuses, removed } = changed;
+        let mut state = self.log.state.lock();
+        let before = state.status_seq;
         for (hash, status) in &statuses {
-            self.progress(hash, status);
+            let _ = state.progress(hash, status);
         }
         for (hash, status) in removed {
-            self.end(&hash, status);
+            let _ = state.end(&hash, status);
+            self.included.retain(|record| record.transaction != hash);
+        }
+        if state.status_seq != before {
+            state.publish_shared_page();
+            drop(state);
+            self.log.changed.notify_waiters();
         }
     }
 
-    /// Forgets every inclusion `status` answers for, sends its watcher the answer, and returns
-    /// the transactions.
+    /// Forgets every inclusion `status` answers for, logs its terminal status, and returns the
+    /// transactions.
     fn leave<F: Fn(&Included) -> Option<Status>>(&mut self, status: F) -> Vec<H256> {
         let mut left = Vec::new();
-        let mut watches = self.streams.0.lock();
+        let mut state = self.log.state.lock();
+        let before = state.status_seq;
         for record in &self.included {
             if let Some(answer) = status(record) {
-                send(&mut watches, &record.transaction, answer);
+                let _ = state.end(&record.transaction, answer);
                 left.push(record.transaction);
             }
         }
-        drop(watches);
+        if state.status_seq != before {
+            state.publish_shared_page();
+            drop(state);
+            self.log.changed.notify_waiters();
+        } else {
+            drop(state);
+        }
         self.included.retain(|record| status(record).is_none());
         left
     }
 
-    /// Records the pool's transactions that `block` holds and reports each one included.
+    /// Records the pool's transactions that `block` holds and logs each one included.
     fn include(&mut self, client: &Client, forks: &Forks, block: &HashAndNumber<Block>) {
         let Ok(Some(body)) = client.block_body(block.hash) else { return };
+        let mut state = self.log.state.lock();
+        let before = state.status_seq;
         for (index, extrinsic) in body.iter().enumerate() {
             let transaction = BlakeTwo256::hash_of(extrinsic);
             let recorded = self
@@ -535,12 +1114,19 @@ impl Watchers {
                 number: block.number,
                 index,
             });
-            let mut watches = self.streams.0.lock();
-            if let Some(watch) = watches.get_mut(&transaction) {
+            if let Some(watched) = state.records.get_mut(&transaction) {
                 // reason: the SDK's listener reports no queue after an inclusion.
-                watch.seen = Seen::Ready;
+                watched.seen = Seen::Ready;
             }
-            send(&mut watches, &transaction, TransactionStatus::InBlock((block.hash, index)));
+            let _ = state.append_status(
+                &transaction,
+                TxStatus::from(TransactionStatus::InBlock((block.hash, index))),
+            );
+        }
+        if state.status_seq != before {
+            state.publish_shared_page();
+            drop(state);
+            self.log.changed.notify_waiters();
         }
     }
 
@@ -641,14 +1227,14 @@ impl Worker {
             return Err(PoolError::LimitOverflow);
         };
         let bytes = Arc::new(Budget::try_new(held).map_err(shukuzo_store::StoreError::from)?);
-        let streams = Arc::clone(&shared.watches);
+        let log = Arc::clone(&shared.status_log);
         Ok(Self {
             chain,
             commands,
             maintenance,
             bytes,
             forks: None,
-            watchers: Watchers { streams, included: Vec::new() },
+            watchers: Watchers { log, included: Vec::new() },
             waiting: Vec::new(),
             shared,
             metrics,
@@ -814,27 +1400,25 @@ impl Worker {
 
     async fn handle(&mut self, command: Command) {
         match command {
-            Command::Submit { at, source, transaction, reply } => {
+            Command::Submit { at, source, transaction, watch, reply } => {
                 let answered =
-                    self.submit(&at, Submission::Checked(source), transaction, None).await;
+                    self.submit(&at, Submission::Checked(source), transaction, watch).await;
                 // reason: a dropped receiver means the caller no longer waits for the answer.
                 reply.send(answered.result).unwrap_or(());
             }
             Command::Local { at, transaction, reply } => {
                 let hash = transaction.hash;
-                let answered = self.submit(&at, Submission::Local, transaction, None).await;
+                let answered =
+                    self.submit(&at, Submission::Local, transaction, WatchMode::Unwatched).await;
                 // reason: the SDK's pool answers with the hash of a local transaction it took,
                 // whatever its views then made of it.
-                let result = if answered.held { Ok(hash) } else { answered.result };
+                let result = if answered.held {
+                    Ok(hash)
+                } else {
+                    answered.result.map(|submitted| submitted.hash)
+                };
                 // reason: a dropped receiver means the caller no longer waits for the answer.
                 reply.send(result).unwrap_or(());
-            }
-            Command::Watch { at, source, transaction, reply } => {
-                let (sender, statuses) = mpsc::channel(STATUSES);
-                let answered =
-                    self.submit(&at, Submission::Checked(source), transaction, Some(sender)).await;
-                // reason: a dropped receiver means the caller no longer waits for the answer.
-                reply.send(answered.result.map(|_| statuses)).unwrap_or(());
             }
             Command::Ready { at, reply } => self.ready(&at, reply),
             Command::Light { at, reply } => self.light(&at, reply),
@@ -851,7 +1435,7 @@ impl Worker {
         at: &H256,
         submission: Submission,
         incoming: Incoming,
-        watch: Option<Sender<Status>>,
+        watch: WatchMode,
     ) -> Answered {
         let forks = match started(&mut self.forks, &self.chain) {
             Ok(forks) => forks,
@@ -879,26 +1463,18 @@ impl Worker {
             };
             forks.note_submission(&hash, number);
         }
-        if let (Ok(_), Some(sender)) = (&result, watch) {
-            let _ =
-                self.watchers.streams.0.lock().insert(hash, Watch { sender, seen: Seen::Nothing });
-        }
         let best = forks.best().hash;
-        let mut announced = Vec::new();
-        for (fork, updates) in &changes {
-            for (changed, status) in &updates.statuses {
-                self.watchers.progress(changed, status);
-                if *fork == best && matches!(status, TransactionStatus::Ready) {
-                    announced.push(*changed);
-                }
-            }
-        }
-        for (left, status) in removed {
-            self.watchers.end(&left, status);
-        }
+        let outcome =
+            if result.is_ok() { SubmissionOutcome::Admitted } else { SubmissionOutcome::Refused };
+        let (start_index, announced) =
+            self.watchers.record_submit(&hash, outcome, watch, &changes, removed, &best);
         drop((changes, charge));
         publish(&self.shared, forks, None, &announced);
-        Answered { result, held }
+        Answered {
+            result: result
+                .map(|submitted_hash| PoolSubmitReply { hash: submitted_hash, start_index }),
+            held,
+        }
     }
 
     fn begin_maintenance(&mut self, event: Maintenance) {
@@ -962,7 +1538,7 @@ impl Worker {
             self.waiting.clear();
             self.background = Background::EMPTY;
             let parked = Snapshot { ready: None, future: Vec::new() };
-            self.shared.publish(parked, Some(FormerReady::EMPTY), &[]);
+            self.shared.publish(parked, None, Some(FormerReady::EMPTY), &[]);
         } else {
             publish(&self.shared, forks, former, announced);
         }
@@ -1158,7 +1734,7 @@ impl Worker {
 /// The answer to a submission, and whether the pool took the transaction before its forks
 /// judged it.
 struct Answered {
-    result: Result<H256, forks::SdkError>,
+    result: Result<PoolSubmitReply, forks::SdkError>,
     held: bool,
 }
 
@@ -1225,8 +1801,10 @@ fn entered(changed: &Changed) -> Vec<H256> {
 
 fn publish(shared: &Shared, forks: &Forks, former: Option<FormerReady>, announced: &[H256]) {
     let future = forks.future().map(Arc::clone).collect();
+    let best = forks.best();
+    let maintained = (best.number, best.hash);
     let snapshot = Snapshot { ready: Some(forks.ready()), future };
-    shared.publish(snapshot, former, announced);
+    shared.publish(snapshot, Some(&maintained), former, announced);
 }
 
 #[cfg(test)]
