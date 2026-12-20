@@ -27,7 +27,7 @@ use crate::history::Peers;
 use crate::history::files::Files;
 use crate::history::hashes::Hashes;
 use crate::prepared::RuntimeCalls;
-use crate::request::rep;
+use crate::request::{Decoded, rep};
 use crate::warp::{Climb, WarpError, Warping};
 
 /// A served block, its header the one its record names and its body the one the header commits
@@ -161,7 +161,7 @@ pub(crate) async fn climb(
             BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
         let _ = fetch.request(peers.downloader, &mut busy, fields).await?;
         tokio::select! {
-            Some(answer) = fetch.requests.next() => answered(&mut fetch, answer, peers, hashes)?,
+            Some(answer) = fetch.requests.next() => answered(&mut fetch, answer, fields, peers, hashes)?,
             event = peers.events.next() => {
                 let _ = fetch.connect(event)?;
             }
@@ -212,7 +212,7 @@ pub(crate) async fn block(
         let fields = BlockAttributes::HEADER | BlockAttributes::BODY;
         let _ = fetch.request(peers.downloader, &mut busy, fields).await?;
         tokio::select! {
-            Some(answer) = fetch.requests.next() => answered(&mut fetch, answer, peers, hashes)?,
+            Some(answer) = fetch.requests.next() => answered(&mut fetch, answer, fields, peers, hashes)?,
             event = peers.events.next() => {
                 let _ = fetch.connect(event)?;
             }
@@ -288,13 +288,14 @@ fn ended(
 fn answered(
     fetch: &mut Fetch<Blocks>,
     answer: Answer,
+    fields: BlockAttributes,
     peers: &Peers<'_>,
     hashes: &Hashes,
 ) -> Result<(), WarpError> {
     let Target::Window(key) = answer.target else { return Ok(()) };
     let Some(mut window) = fetch.answered(key, &answer) else { return Ok(()) };
     let Answer { target: _, peer, response, elapsed } = answer;
-    match crate::fetch::served(response, &peer, window.blocks, &peers.handlers) {
+    match crate::fetch::served(response, &peer, window.blocks, fields, &peers.handlers) {
         Served::Blocks(blocks) => {
             let records: Result<Vec<H256>, WarpError> =
                 (key..).take(blocks.len()).map(|number| hashes.record(number)).collect();
@@ -319,18 +320,16 @@ fn answered(
 
 /// The served `blocks`, each header the one its record in `records` names and each body the one
 /// its header commits to, or the reputation change of the peer that served them.
-fn checked(
-    blocks: Vec<sc_network_sync::BlockData>,
-    records: &[H256],
-) -> Result<Vec<Fetched>, ReputationChange> {
+fn checked(blocks: Vec<Decoded>, records: &[H256]) -> Result<Vec<Fetched>, ReputationChange> {
     let mut fetched = Vec::with_capacity(blocks.len());
     // reason: the caller reads one record for each served block.
-    for (mut block, record) in blocks.into_iter().zip(records) {
-        let header = crate::backfill::header(&block)?;
+    for (block, record) in blocks.into_iter().zip(records) {
+        let Some(header) = block.header else { return Err(rep::BAD_RESPONSE) };
         if header.hash() != *record || !crate::warp::commits(&header, &block.body) {
             return Err(rep::VERIFICATION_FAIL);
         }
-        let justification = crate::backfill::legacy(&mut block)?
+        let justification = block
+            .justifications
             .and_then(|proofs| proofs.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID));
         let body: Result<Vec<OpaqueExtrinsic>, _> = (block.body.iter())
             .map(|extrinsic| OpaqueExtrinsic::decode_all(&mut extrinsic.as_slice()))

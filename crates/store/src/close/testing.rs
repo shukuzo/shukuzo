@@ -121,19 +121,15 @@ fn persisted(
     record: &file::Record,
 ) -> Result<(), StoreError> {
     let file = record.file;
-    let result = crate::close::persist_at(
-        &store.core().directory,
-        &store.core().writes,
-        |destination| {
+    let result =
+        crate::close::persist_at(&store.core().directory, &store.core().writes, |destination| {
             let _ = std::io::copy(
                 &mut temporary.reopen().map_err(crate::error::access(temporary.path()))?,
                 destination,
             )
             .map_err(StoreError::Write)?;
             Ok(Some((file::raw::Claim { file, footer_crc: record.crc }, ())))
-        },
-        |_, ()| Ok(()),
-    );
+        });
     crate::close::synced(&store.core().directory, &store.core().writes);
     result.map(drop)
 }

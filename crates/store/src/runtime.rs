@@ -29,7 +29,7 @@ use crate::code::history::Content;
 use crate::{Store, StoreError};
 
 /// The length of a BLAKE2-256 digest in bytes: a code hash and a metadata identity.
-pub(crate) const DIGEST_BYTES: usize = 32;
+pub(crate) const DIGEST_BYTES: usize = crate::code::HASH_BYTES;
 
 /// A runtime's decoded metadata, identified by the hash of its encoding, with its admission outcomes and
 /// storage declarations.
@@ -80,13 +80,7 @@ impl Metadata {
             return Err(StoreError::UnsupportedMetadata);
         };
         let mut names = Names::new();
-        let _ = compile::resolve(
-            &self.original.0,
-            &self.original.1,
-            pallets,
-            Some(Arc::clone(&self.resolution)),
-            Some(&mut names),
-        )?;
+        compile::rebuild(&self.original.0, pallets, &self.resolution, &mut names)?;
         Ok(names)
     }
 
@@ -103,15 +97,19 @@ impl Metadata {
             )));
         }
         let declarations = crate::schema::pallets(&metadata.1).map(Arc::new);
-        let resolution = match (known, declarations.as_deref()) {
-            (Some(held), _) if names.is_none() || held.is_err() => held,
-            (_, None) => Arc::new(Err(Unread::Version(metadata.1.version()))),
-            (held, Some(pallets)) => {
-                match compile::resolve(&metadata, &identity, pallets, held, names) {
-                    Ok(outcome) => outcome,
+        let resolution = match (known, declarations.as_deref(), names) {
+            (Some(held), _, _) if held.is_err() => held,
+            (Some(held), _, None) => held,
+            (Some(held), Some(pallets), Some(names)) => {
+                match compile::rebuild(&metadata, pallets, &held, names) {
+                    Ok(()) => held,
                     Err(error) => Arc::new(Err(compile::unread(error))),
                 }
             }
+            (None, Some(pallets), names) => Arc::new(
+                compile::resolve(&metadata, &identity, pallets, names).map_err(compile::unread),
+            ),
+            (_, None, _) => Arc::new(Err(Unread::Version(metadata.1.version()))),
         };
         Ok(Self { original: (metadata, identity), resolution, declarations })
     }
@@ -235,7 +233,8 @@ impl core::fmt::Debug for Code {
 pub const RUNTIMES: u32 = 16;
 /// Successful runtime preparations, keyed by the executed code hash. Raw code discovery never
 /// promises a metadata API.
-pub(crate) const PREPARED: TableDefinition<'_, [u8; 32], &[u8]> = TableDefinition::new("runtimes");
+pub(crate) const PREPARED: TableDefinition<'_, [u8; DIGEST_BYTES], &[u8]> =
+    TableDefinition::new("runtimes");
 
 const CORE_TAG: u8 = 0;
 const METADATA_TAG: u8 = 1;
@@ -247,7 +246,7 @@ pub(crate) const RESPONSES: TableDefinition<'_, ([u8; DIGEST_BYTES], u8, u32), &
     TableDefinition::new("runtime-responses");
 
 /// Admission records the consensus outcome by executed code hash, even for untyped code.
-pub(crate) const DURATIONS: TableDefinition<'_, [u8; 32], &[u8]> =
+pub(crate) const DURATIONS: TableDefinition<'_, [u8; DIGEST_BYTES], &[u8]> =
     TableDefinition::new("slot-durations");
 
 /// Metadata and exact successful code-constant call results belong to the executed code hash.
@@ -291,32 +290,8 @@ impl PreparedResponse {
     }
 }
 
-/// The listed versions, each once: the contiguous run from the first listed version, indexed by
-/// its offset from that version, then the ascending versions past the run's first gap.
-#[derive(Clone, Default)]
-struct Versioned {
-    first: u32,
-    run: Arc<[PreparedResponse]>,
-    rest: Arc<[(u32, PreparedResponse)]>,
-}
-
-impl Versioned {
-    fn past_run(&self, version: u32) -> Option<&PreparedResponse> {
-        match self.rest.binary_search_by_key(&version, |(listed, _)| *listed) {
-            Ok(index) => self.rest.get(index).map(|(_, response)| response),
-            Err(_) => None,
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (u32, &PreparedResponse)> {
-        // reason: a run version is its offset from the first, so the sum stays within u32.
-        (self.run.iter().enumerate())
-            .map(|(offset, response)| {
-                (self.first + u32::try_from(offset).expect("a run offset fits in u32"), response)
-            })
-            .chain(self.rest.iter().map(|(version, response)| (*version, response)))
-    }
-}
+/// Every advertised version, once, in ascending order.
+type Versioned = Arc<[(u32, PreparedResponse)]>;
 
 #[derive(Default)]
 #[expect(
@@ -333,38 +308,15 @@ impl Versions {
         let mut versions = scale::decode_all::<Vec<u32>>(response)?;
         versions.sort_unstable();
         versions.dedup();
-        let Some(&first) = versions.first() else { return Ok(Versioned::default()) };
-        let run = versions
-            .iter()
-            .enumerate()
-            .take_while(|(offset, version)| {
-                usize::try_from(*version - first).is_ok_and(|distance| distance == *offset)
-            })
-            .count();
-        Ok(Versioned {
-            first,
-            run: core::iter::repeat_with(PreparedResponse::default).take(run).collect(),
-            rest: versions
-                .iter()
-                .skip(run)
-                .map(|&version| (version, PreparedResponse::default()))
-                .collect(),
-        })
+        Ok(versions.into_iter().map(|version| (version, PreparedResponse::default())).collect())
     }
 
     #[inline]
     fn requested(calls: &Result<Versioned, ScaleError>, version: u32) -> Option<&PreparedResponse> {
         // SHUKUZO 6.5: malformed lists leave successful raw answers unchanged and unkept.
-        match calls {
-            Ok(calls) => {
-                let offset = usize::try_from(version.wrapping_sub(calls.first));
-                match offset.ok().and_then(|offset| calls.run.get(offset)) {
-                    Some(response) => Some(response),
-                    None => calls.past_run(version),
-                }
-            }
-            Err(_) => None,
-        }
+        let calls = calls.as_ref().ok()?;
+        let index = calls.binary_search_by_key(&version, |(listed, _)| *listed).ok()?;
+        calls.get(index).map(|(_, response)| response)
     }
 }
 
@@ -563,8 +515,8 @@ impl Prepared {
         let listed = self.versions.calls.get().and_then(|calls| calls.as_ref().ok());
         let numbered = listed
             .into_iter()
-            .flat_map(Versioned::iter)
-            .map(|(number, slot)| (Call::version(number), slot));
+            .flat_map(|calls| calls.iter())
+            .map(|(number, slot)| (Call::version(*number), slot));
         fixed
             .into_iter()
             .chain(numbered)
@@ -631,8 +583,8 @@ pub fn record(
 ) -> Result<(RuntimeVersion, Option<Vec<u8>>), StoreError> {
     let read = &view.committed().read;
     let Some(charge) = metadata else {
-        let facts =
-            row::<Resolution>(read, hash, crate::error::scale)?.ok_or(StoreError::MissingRecord)?;
+        let facts = row::<Resolution, _>(read.open_table(PREPARED), hash, crate::error::scale)?
+            .ok_or(StoreError::MissingRecord)?;
         return Ok((facts.version, None));
     };
     let store = view.store();
@@ -692,39 +644,29 @@ fn preparation<F: FnOnce() -> Result<Option<Arc<Prepared>>, StoreError>>(
     load: F,
 ) -> Result<Option<Arc<Prepared>>, StoreError> {
     store.core().report(&crate::sync::Event::RuntimeLookup);
-    {
-        let mut preparations = store.runtimes().preparations.lock();
-        trim(&mut preparations, 0, idle_preparation);
-        if let Some(facts) = preparations.get(hash) {
-            return Ok(Some(Arc::clone(facts)));
-        }
-    }
-    if let Some(facts) = load()? {
-        let mut preparations = store.runtimes().preparations.lock();
-        trim(&mut preparations, 0, idle_preparation);
-        if let Some(existing) = preparations.get(hash) {
-            return Ok(Some(Arc::clone(existing)));
-        }
-        let _ = preparations.insert(*hash, Arc::clone(&facts));
+    let cache = store.runtimes();
+    if let Some(facts) = cache.prepared(hash) {
         return Ok(Some(facts));
     }
-    Ok(None)
+    Ok(load()?.map(|facts| cache.share(hash, facts)))
 }
 
 fn load(
     read: &redb::ReadTransaction,
     hash: &[u8; DIGEST_BYTES],
 ) -> Result<Option<Arc<Prepared>>, StoreError> {
-    let Some(row) = row(read, hash, StoreError::from)? else { return Ok(None) };
+    let Some(row) = row(read.open_table(PREPARED), hash, StoreError::from)? else {
+        return Ok(None);
+    };
     Ok(Some(Arc::new(Prepared::restore(row, hash, &read.open_table(RESPONSES)?)?)))
 }
 
-fn row<T: Decode>(
-    read: &redb::ReadTransaction,
+fn row<T: Decode, Table: redb::ReadableTable<[u8; DIGEST_BYTES], &'static [u8]>>(
+    table: Result<Table, redb::TableError>,
     hash: &[u8; DIGEST_BYTES],
     invalid: fn(ScaleError) -> StoreError,
 ) -> Result<Option<RuntimeRow<T>>, StoreError> {
-    let table = match read.open_table(PREPARED) {
+    let table = match table {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
         Err(error) => return Err(StoreError::from(error)),
@@ -756,8 +698,7 @@ pub(crate) fn current(
     write: &redb::WriteTransaction,
     hash: &[u8; DIGEST_BYTES],
 ) -> Result<Option<RuntimeRow<Arc<Resolution>>>, StoreError> {
-    let table = write.open_table(PREPARED)?;
-    Ok(table.get(*hash)?.map(|row| scale::decode_all(row.value())).transpose()?)
+    row(write.open_table(PREPARED), hash, StoreError::from)
 }
 
 fn write_row(
@@ -789,30 +730,12 @@ fn write_responses<'response, R: Iterator<Item = (Call, &'response [u8])>>(
 /// Keys are content hashes already, so the maps hash them deterministically, as the node cache does.
 type Map<K, V> = LruMap<K, V, ByLength, BuildHasherDefault<DefaultHasher>>;
 
-/// Live consumers keep their owner; of the map-sole-owned idle values, `trim` keeps the number its
-/// caller names. Dropped consumer ownership is collected on the next touch, not by an independent
-/// registry.
-type Owners<V> = HashMap<[u8; DIGEST_BYTES], V, BuildHasherDefault<DefaultHasher>>;
-
-fn trim<V, F: Fn(&V) -> bool>(owners: &mut Owners<V>, idle_kept: u32, idle: F) {
-    let kept = usize::try_from(idle_kept).expect("the idle bound fits in usize");
-    let runtimes = usize::try_from(RUNTIMES).expect("the runtime bound fits in usize");
-    if owners.len() <= kept && owners.capacity() <= runtimes * 4 {
-        return;
-    }
-    let remove: Vec<_> =
-        owners.iter().filter(|(_, value)| idle(value)).skip(kept).map(|(hash, _)| *hash).collect();
-    for hash in remove {
-        let _ = owners.remove(&hash);
-    }
-    if owners.capacity() > owners.len().saturating_mul(4).max(runtimes * 4) {
-        owners.shrink_to(owners.len().saturating_mul(2).max(runtimes));
-    }
-}
-
-fn idle_preparation(facts: &Arc<Prepared>) -> bool {
-    Arc::strong_count(facts) == 1
-}
+/// Runtime facts live as long as their readers or cached code.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the registry shares live preparations without owning them"
+)]
+type Owners = HashMap<[u8; DIGEST_BYTES], Weak<Prepared>, BuildHasherDefault<DefaultHasher>>;
 
 fn map<K: core::hash::Hash + PartialEq, V>(capacity: u32) -> Map<K, V> {
     LruMap::with_hasher(ByLength::new(capacity), BuildHasherDefault::default())
@@ -822,7 +745,7 @@ fn map<K: core::hash::Hash + PartialEq, V>(capacity: u32) -> Map<K, V> {
 /// Every key is content, so no entry is stale.
 pub(crate) struct Cache {
     codes: Mutex<Map<[u8; DIGEST_BYTES], Arc<Code>>>,
-    preparations: Mutex<Owners<Arc<Prepared>>>,
+    preparations: Mutex<Owners>,
     executor: Executor,
     #[expect(
         clippy::disallowed_types,
@@ -855,11 +778,10 @@ impl Cache {
         }
     }
 
-    /// Each map's entries, in `MAPS` order: the count each evicts or trims by. Each count is its
-    /// own statement, so each leaf guard drops before the next map's lock is taken.
+    /// Live entries in `MAPS` order. Each guard drops before the next map's lock is taken.
     pub(crate) fn entries(&self) -> [usize; MAPS.len()] {
         let codes = self.codes.lock().len();
-        let preparations = self.preparations.lock().len();
+        let preparations = self.owners().len();
         [codes, preparations]
     }
 
@@ -868,13 +790,7 @@ impl Cache {
         reason = "cached code holds the store weakly, so the cache does not keep it open"
     )]
     pub(crate) fn attach(&self, code: &Arc<Code>) -> Arc<Code> {
-        let mut codes = self.codes.lock();
-        if let Some(code) = codes.get(&code.hash()) {
-            return Arc::clone(code);
-        }
-        let code = Arc::new(code.attached(Weak::clone(&self.store)));
-        let _ = codes.insert(code.hash(), Arc::clone(&code));
-        code
+        self.insert(&code.hash(), || code.attached(Weak::clone(&self.store)))
     }
 
     /// The derived code named by `hash`, when the cache holds it.
@@ -911,11 +827,12 @@ impl Cache {
     ) -> Result<Option<RuntimeVersion>, StoreError> {
         let Some(store) = self.store.upgrade() else { return Ok(None) };
         store.core().report(&crate::sync::Event::RuntimeLookup);
-        if let Some(facts) = self.preparations.lock().get(hash) {
+        if let Some(facts) = self.prepared(hash) {
             return Ok(Some(facts.version.clone()));
         }
         let read = store.core().db.begin_read()?;
-        Ok(row::<Resolution>(&read, hash, crate::error::scale)?.map(|facts| facts.version))
+        Ok(row::<Resolution, _>(read.open_table(PREPARED), hash, crate::error::scale)?
+            .map(|facts| facts.version))
     }
 
     /// A cache miss uses the caller's one lookup of prepared facts.
@@ -937,13 +854,14 @@ impl Cache {
             return Ok(code);
         }
         let blob = blob()?;
-        Ok(self.insert(Code::authenticated(
+        let code = Code::authenticated(
             blob.as_ref(),
             hash,
             facts()?,
             &self.executor,
             Weak::clone(&self.store),
-        )?))
+        )?;
+        Ok(self.insert(hash, || code))
     }
 
     /// The facts `runtimes` holds of the code `hash` in `write`, and beside them the code
@@ -1016,9 +934,8 @@ impl Cache {
         let aura = held.aura.get().map(|aura| aura.response.as_slice());
         write_row(write, &code.hash, &held.version, held.selected.get(), aura)?;
         write_responses(write, &code.hash, held.responses())?;
-        let mut preparations = self.preparations.lock();
-        trim(&mut preparations, 0, idle_preparation);
-        let _ = preparations.insert(code.hash, held);
+        // Earlier readers may still hold facts without this selection.
+        let _ = self.preparations.lock().remove(&code.hash);
         Ok(names)
     }
 
@@ -1037,15 +954,28 @@ impl Cache {
         blob: &[u8],
         heap_pages: Option<u64>,
     ) -> Result<RuntimeVersion, StoreError> {
-        version_of(
-            &self.executor,
-            &mut BasicExternalities::new_empty(),
-            &RuntimeCode {
-                code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(blob)),
-                hash: Vec::from(identity.0),
-                heap_pages,
-            },
-        )
+        version_of(&self.executor, blob, &identity.0, heap_pages)
+    }
+
+    fn prepared(&self, hash: &[u8; DIGEST_BYTES]) -> Option<Arc<Prepared>> {
+        self.preparations.lock().get(hash)?.upgrade()
+    }
+
+    fn owners(&self) -> parking_lot::MutexGuard<'_, Owners> {
+        let mut owners = self.preparations.lock();
+        owners.retain(|_, owner| owner.strong_count() != 0);
+        owners
+    }
+
+    fn share(&self, hash: &[u8; DIGEST_BYTES], facts: Arc<Prepared>) -> Arc<Prepared> {
+        let mut owners = self.owners();
+        if let Some(owner) = owners.get(hash)
+            && let Some(existing) = owner.upgrade()
+        {
+            return existing;
+        }
+        let _ = owners.insert(*hash, Arc::downgrade(&facts));
+        facts
     }
 
     /// A block under import still owns its write. After it drains, history supplies the bytes.
@@ -1076,14 +1006,13 @@ impl Cache {
         })
     }
 
-    fn insert(&self, code: Code) -> Arc<Code> {
-        let code = Arc::new(code);
+    fn insert<F: FnOnce() -> Code>(&self, hash: &[u8; DIGEST_BYTES], make: F) -> Arc<Code> {
         let mut codes = self.codes.lock();
-        // reason: the authenticated content hash keys the entry.
-        if let Some(existing) = codes.get(&code.hash()) {
+        if let Some(existing) = codes.get(hash) {
             return Arc::clone(existing);
         }
-        let _ = codes.insert(code.hash(), Arc::clone(&code));
+        let code = Arc::new(make());
+        let _ = codes.insert(*hash, Arc::clone(&code));
         code
     }
 }
@@ -1145,11 +1074,7 @@ impl Code {
     }
 
     pub(crate) fn validate_execution(&self, heap_pages: Option<u64>) -> Result<(), StoreError> {
-        let _ = version_of(
-            &self.executor,
-            &mut BasicExternalities::new_empty(),
-            &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
-        )?;
+        let _ = version_of(&self.executor, &self.blob, &self.hash, heap_pages)?;
         Ok(())
     }
 
@@ -1194,7 +1119,7 @@ impl Code {
         let bytes = call(
             &self.executor,
             ext,
-            &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
+            &code(&self.hash, &WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
             method,
             input,
             context,
@@ -1249,15 +1174,7 @@ impl Code {
         drop(runtime_blob);
         let version = match embedded {
             Some(version) => version,
-            None => version_of(
-                executor,
-                &mut BasicExternalities::new_empty(),
-                &RuntimeCode {
-                    code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(blob)),
-                    hash: Vec::from(hash),
-                    heap_pages: None,
-                },
-            )?,
+            None => version_of(executor, blob, hash, None)?,
         };
         Ok(Self {
             blob: Arc::from(blob),
@@ -1304,46 +1221,17 @@ impl Code {
         }
     }
 
-    fn runtime_code<'code>(
-        &self,
-        fetcher: &'code WrappedRuntimeCode<'_>,
-        heap_pages: Option<u64>,
-    ) -> RuntimeCode<'code> {
-        RuntimeCode { code_fetcher: fetcher, hash: Vec::from(self.hash), heap_pages }
-    }
-
     fn unserialized_call(&self, call: Call) -> Result<Arc<RawValue>, StoreError> {
-        if let Some(facts) = self.facts.get() {
-            return self.prepare_serialized_call(facts, call, facts.requested(call));
-        }
         let facts = self.record()?;
-        self.prepare_serialized_call(&facts, call, facts.requested(call))
-    }
-
-    fn prepare_serialized_call(
-        &self,
-        facts: &Prepared,
-        call: Call,
-        requested: Requested<'_>,
-    ) -> Result<Arc<RawValue>, StoreError> {
         let _preparing_guard = facts.preparing.lock();
-        let requested = match requested {
-            Requested::Version(version) => match facts.versions.calls.get() {
-                Some(versions) => match Versions::requested(versions, version) {
-                    Some(response) => Requested::Known(response),
-                    None => Requested::Unlisted,
-                },
-                None => Requested::Version(version),
-            },
-            known @ (Requested::Known(..) | Requested::Unlisted) => known,
-        };
+        let requested = facts.requested(call);
         if let Requested::Known(prepared) = requested
             && let Some(response) = prepared.response.get()
         {
             return prepared.serialized(response);
         }
         let fetcher = WrappedRuntimeCode(Cow::Borrowed(&self.blob));
-        let runtime_code = self.runtime_code(&fetcher, None);
+        let runtime_code = code(&self.hash, &fetcher, None);
         let raw = Arc::<[u8]>::from(self.execute(&runtime_code, call)?);
         let value = response_json(&raw)?;
         let versions;
@@ -1371,7 +1259,7 @@ impl Code {
             }
         };
         preparation.responses.push((call, selected, raw));
-        self.publish(facts, preparation)?;
+        self.publish(&facts, preparation)?;
         let _ = selected.serialized.get_or_init(|| Arc::clone(&value));
         Ok(value)
     }
@@ -1465,37 +1353,16 @@ impl Code {
         if let Some(facts) = self.facts.get() {
             return Ok(Arc::clone(facts));
         }
-        let found = match self.store.upgrade() {
-            Some(store) => stored_preparation(&store, &self.hash)?,
-            None => None,
-        };
-        Ok(self.recorded(found))
-    }
-
-    /// The facts of this code given what `runtimes` holds for its hash.
-    fn recorded(&self, found: Option<Arc<Prepared>>) -> Arc<Prepared> {
-        if let Some(facts) = self.facts.get() {
-            return Arc::clone(facts);
-        }
-        let store = self.store.upgrade();
-        let facts = match found {
-            Some(facts) => facts,
+        let facts = match self.store.upgrade() {
+            Some(store) => match stored_preparation(&store, &self.hash)? {
+                Some(held) => held,
+                None => store
+                    .runtimes()
+                    .share(&self.hash, Arc::new(Prepared::new(self.version.clone()))),
+            },
             None => Arc::new(Prepared::new(self.version.clone())),
         };
-        let facts = if let Some(store) = &store {
-            let mut preparations = store.runtimes().preparations.lock();
-            trim(&mut preparations, 0, idle_preparation);
-            match preparations.get(&self.hash) {
-                Some(existing) => Arc::clone(existing),
-                None => {
-                    let _ = preparations.insert(self.hash, Arc::clone(&facts));
-                    facts
-                }
-            }
-        } else {
-            facts
-        };
-        Arc::clone(self.facts.get_or_init(|| facts))
+        Ok(Arc::clone(self.facts.get_or_init(|| facts)))
     }
 
     /// The owned facts remain usable after the Store drops; their weak persistence owner keeps no
@@ -1565,7 +1432,7 @@ impl Code {
                 let Some((version, selected)) = newest else {
                     return Err(StoreError::UnsupportedMetadata);
                 };
-                (Call::version(version), selected, Some(version))
+                (Call::version(*version), selected, Some(*version))
             }
             Some(_) | None => return Err(StoreError::UnsupportedMetadata),
         };
@@ -1604,13 +1471,24 @@ pub(crate) fn call(
     executor.execute_call(ext, code, method, input, context).map_err(refused)
 }
 
-/// The version of the runtime `code`, refused as [`call`] refuses.
+fn code<'code>(
+    hash: &[u8; DIGEST_BYTES],
+    fetcher: &'code WrappedRuntimeCode<'_>,
+    heap_pages: Option<u64>,
+) -> RuntimeCode<'code> {
+    RuntimeCode { code_fetcher: fetcher, hash: Vec::from(hash), heap_pages }
+}
+
 fn version_of(
     executor: &Executor,
-    ext: &mut dyn sp_externalities::Externalities,
-    code: &RuntimeCode<'_>,
+    blob: &[u8],
+    hash: &[u8; DIGEST_BYTES],
+    heap_pages: Option<u64>,
 ) -> Result<RuntimeVersion, StoreError> {
-    executor.version(ext, code).map_err(refused)
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(blob));
+    executor
+        .version(&mut BasicExternalities::new_empty(), &code(hash, &fetcher, heap_pages))
+        .map_err(refused)
 }
 
 /// `failure` as the store states it: code this binary cannot prepare as its own refusal.

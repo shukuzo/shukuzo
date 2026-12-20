@@ -12,6 +12,13 @@ use crate::{BlockTrie, StoreError};
 /// block deleted it.
 type Answer = Option<Option<Vec<u8>>>;
 
+fn segment_blocks(range: &file::Range) -> Option<RangeInclusive<u32>> {
+    match range {
+        file::Range::Segment(blocks) => Some(blocks.clone()),
+        file::Range::Snapshot(_) | file::Range::Changes(_) => None,
+    }
+}
+
 /// The blocks of each kept segment interval overlapping `blocks`: its Merkle segment lists every entry the interval
 /// writes, and each written entry has a Changes segment of the same blocks, so every other entry
 /// is unchanged there.
@@ -24,62 +31,6 @@ fn drained<'map>(
         .catalogue
         .overlapping(&merkle, blocks)
         .filter_map(|(_, record)| segment_blocks(&record.record().range))
-}
-
-/// The blocks of a segment record, and nothing for any other record.
-fn segment_blocks(range: &file::Range) -> Option<RangeInclusive<u32>> {
-    match range {
-        file::Range::Segment(blocks) => Some(blocks.clone()),
-        file::Range::Snapshot(_) | file::Range::Changes(_) => None,
-    }
-}
-
-/// The first block of `persisted` that the recorded ranges and the generations do not cover, or
-/// past its end when they cover it all; `Break` when the read was cancelled.
-fn covered(
-    published: &crate::store::Published,
-    entry: &Entry,
-    persisted: &RangeInclusive<u32>,
-    stop: &dyn Fn() -> bool,
-) -> ControlFlow<(), u64> {
-    let persisted_end = *persisted.end();
-    let kind = Kind::Storage(Storage::Changes(entry.clone()));
-    let mut changed = published
-        .catalogue
-        .overlapping(&kind, persisted)
-        .map(|(_, record)| record.record().range.blocks())
-        .peekable();
-    let mut intervals = drained(published, persisted).peekable();
-    let mut generations = published
-        .generations
-        .iter()
-        .map(|crate::store::LiveGeneration { ordinal: _, blocks: range, generation: _ }| {
-            range.clone()
-        })
-        .peekable();
-    let mut next = u64::from((*persisted.start()).max(1));
-    // Bound: consumes one earliest interval per pass until past persisted_end, a gap or stop.
-    while next <= u64::from(persisted_end) {
-        if stop() {
-            return ControlFlow::Break(());
-        }
-        let source = [changed.peek(), intervals.peek(), generations.peek()]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, range)| range.map(|range| (index, *range.start())))
-            .min_by_key(|(_, start)| *start)
-            .map(|(index, _)| index);
-        let range = match source {
-            Some(0) => changed.next(),
-            Some(1) => intervals.next(),
-            Some(_) => generations.next(),
-            None => None,
-        };
-        let Some(range) = range else { break };
-        let Some(end) = blocks::advance(next, *range.start(), *range.end()) else { break };
-        next = end;
-    }
-    ControlFlow::Continue(next)
 }
 
 /// The first block of `persisted` at which the entry may have changed without a recorded range
@@ -95,18 +46,7 @@ fn gap(
     if persisted.is_empty() {
         return Ok(ControlFlow::Continue(()));
     }
-    let ControlFlow::Continue(reached) = covered(published, entry, &persisted, stop) else {
-        return Ok(ControlFlow::Break(None));
-    };
-    if reached > u64::from(persisted_end) {
-        return Ok(ControlFlow::Continue(()));
-    }
-    let mut constants =
-        crate::inventory::entry_constant(chain, published, entry, persisted.clone(), stop);
-    let mut closed = match next_constant(&mut constants)? {
-        ControlFlow::Continue(range) => range,
-        ControlFlow::Break(()) => return Ok(ControlFlow::Break(None)),
-    };
+    let mut constants = None;
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
     let mut changed = published
         .catalogue
@@ -122,53 +62,40 @@ fn gap(
         })
         .peekable();
     let mut next = u64::from((*persisted.start()).max(1));
-    // Bound: consumes one earliest interval per pass until past persisted_end, a gap or stop.
+    // Bound: consume one interval reaching or preceding next, or report the gap.
     while next <= u64::from(persisted_end) {
         if stop() {
             return Ok(ControlFlow::Break(None));
         }
-        let selected = [closed.as_ref(), changed.peek(), intervals.peek(), generations.peek()]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, range)| range.map(|range| (index, *range.start())))
-            .min_by_key(|(_, start)| *start)
-            .map(|(index, _)| index);
-        let range = match selected {
-            Some(0) => {
-                let taken = closed.take();
-                closed = match next_constant(&mut constants)? {
-                    ControlFlow::Continue(following) => following,
-                    ControlFlow::Break(()) => return Ok(ControlFlow::Break(None)),
-                };
-                taken
+        let block = u32::try_from(next).expect("a block below the persisted end is a number");
+        let range = if let Some(range) = changed.next_if(|range| *range.start() <= block) {
+            range
+        } else if let Some(range) = intervals.next_if(|range| *range.start() <= block) {
+            range
+        } else if let Some(range) = generations.next_if(|range| *range.start() <= block) {
+            range
+        } else {
+            let remaining = constants.get_or_insert_with(|| {
+                crate::inventory::entry_constant(
+                    chain,
+                    published,
+                    entry,
+                    block..=persisted_end,
+                    stop,
+                )
+            });
+            match remaining.next().transpose()? {
+                Some(ControlFlow::Continue(range)) => range,
+                Some(ControlFlow::Break(())) => return Ok(ControlFlow::Break(None)),
+                None => return Ok(ControlFlow::Break(Some(block))),
             }
-            Some(1) => changed.next(),
-            Some(2) => intervals.next(),
-            Some(_) => generations.next(),
-            None => None,
         };
-        let Some(end) = range.and_then(|range| blocks::advance(next, *range.start(), *range.end()))
-        else {
-            let block = u32::try_from(next).expect("a block below the persisted end is a number");
+        let Some(end) = blocks::advance(next, *range.start(), *range.end()) else {
             return Ok(ControlFlow::Break(Some(block)));
         };
         next = end;
     }
     Ok(ControlFlow::Continue(()))
-}
-
-/// The next constant interval of the entry, or `Continue(None)` when there is none.
-fn next_constant<I: Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, E>>, E>(
-    constants: &mut I,
-) -> Result<ControlFlow<(), Option<RangeInclusive<u32>>>, StoreError>
-where
-    StoreError: From<E>,
-{
-    match constants.next().transpose()? {
-        Some(ControlFlow::Continue(range)) => Ok(ControlFlow::Continue(Some(range))),
-        Some(ControlFlow::Break(())) => Ok(ControlFlow::Break(())),
-        None => Ok(ControlFlow::Continue(None)),
-    }
 }
 
 pub(crate) fn read<'read, F: FnMut() -> bool>(

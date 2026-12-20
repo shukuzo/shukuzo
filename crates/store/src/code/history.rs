@@ -15,8 +15,7 @@ use crate::file::{self, Kind, Storage};
 use crate::runtime::{Cache, Code};
 use crate::{Store, StoreError, availability};
 
-/// Bytes of a blob identity.
-pub(crate) const HASH_BYTES: usize = size_of::<H256>();
+pub(crate) const HASH_BYTES: usize = code::HASH_BYTES;
 
 /// A key of the SDK's `RuntimeCode` whose authenticated writes code history records by block,
 /// derived from the key's kept sources: `:code` by its blob identity and `:heappages` as the
@@ -249,14 +248,8 @@ pub(crate) fn kept(
     states: &RangeInclusive<u32>,
     charge: &mut Charge,
 ) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
-    let metadata = current.read.open_table(crate::store::METADATA)?;
-    let start = crate::close::start_at(
-        &current.read,
-        current.published.committed.as_ref(),
-        &metadata,
-        chain.blocks_per_file(),
-    )?
-    .map(crate::close::HistoryStart::flat);
+    let start =
+        current.history_start(chain.blocks_per_file())?.map(crate::close::HistoryStart::flat);
     let head = current.published.committed.map(|head| head.number());
     if let (Some(from), Some(to)) = (start, head)
         && from <= *states.start()
@@ -335,18 +328,12 @@ fn resolve_in(
 ) -> Result<(Vec<Resolved>, Charge), StoreError> {
     let mut charge = crate::import::charge(budget, 0)?;
     let mut working = crate::import::charge(budget, 0)?;
-    let read = &current.read;
     let identities = identities(current.identities()?, states.clone(), |bytes| {
         working.grow(bytes).map_err(StoreError::from)
     })?;
-    let metadata = read.open_table(crate::store::METADATA)?;
-    let start = crate::close::start_at(
-        read,
-        current.published.committed.as_ref(),
-        &metadata,
-        store.chain().blocks_per_file(),
-    )?
-    .map(crate::close::HistoryStart::flat);
+    let start = current
+        .history_start(store.chain().blocks_per_file())?
+        .map(crate::close::HistoryStart::flat);
     let head = current.published.committed.map(|head| head.number());
     let available = if let (Some(from), Some(to)) = (start, head)
         && from <= *states.start()

@@ -23,6 +23,12 @@ use crate::state::backend::tests::{top, value};
 use crate::state::held::Trie;
 use crate::{Store, Unfinalized};
 
+impl Lineage {
+    pub(crate) fn payloads(&self) -> Vec<Arc<Changes>> {
+        Vec::from(self.changes())
+    }
+}
+
 /// What a writer or reader of the index calls at each point.
 pub(crate) type Pause = Arc<dyn Fn(OverlayEvent) + Send + Sync>;
 

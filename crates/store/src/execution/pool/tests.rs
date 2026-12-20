@@ -322,7 +322,7 @@ fn child_trie_walks_borrow_the_owned_namespace() {
     assert_eq!(nodes, 1);
     let owned = child.clone();
     let (rows, row_copies) = crate::tests::allocations_of(CHILD_BYTES, || {
-        testing::rows_in(source.backend_storage(), Some(owned), &[], &root)
+        testing::rows_in(source.backend_storage(), Some(owned), &root)
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()

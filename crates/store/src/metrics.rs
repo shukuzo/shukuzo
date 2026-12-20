@@ -849,12 +849,16 @@ mod tests {
                 ("shukuzo_cache_entries{cache=preparations}", preparations),
             ]
         };
-        reads(&registry, &entries(1, 1));
+        reads(&registry, &entries(1, 0));
         let code = sp_crypto_hashing::blake2_256(
             &store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap(),
         );
+        let held = store.runtimes().stored(&code).unwrap().unwrap();
+        reads(&registry, &entries(1, 1));
         store.runtimes().forget_code(code);
         reads(&registry, &entries(0, 1));
+        drop(held);
+        reads(&registry, &entries(0, 0));
         drop(store);
         assert!(occupancy(&registry).is_empty());
     }

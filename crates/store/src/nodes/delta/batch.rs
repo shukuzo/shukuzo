@@ -6,16 +6,13 @@ use trie_db::triedbmut::Value;
 use trie_db::{ChildReference, NibbleSlice, NibbleVec, NodeCodec as _, TrieError, node};
 
 use crate::StoreError;
-use crate::nodes::stored::Position;
+use crate::nodes::stored::{self, Position};
 
 type Codec = sp_trie::NodeCodec<BlakeTwo256>;
 type Reference = ChildReference<H256>;
 type Layout = sp_trie::LayoutV1<BlakeTwo256>;
 type Prior = Value<Layout>;
 type Database<'db> = dyn HashDB<BlakeTwo256, Vec<u8>> + 'db;
-
-const CHILDREN: usize = 16;
-const HIGH_NIBBLE: u8 = 0xF0;
 
 enum Row<'rows> {
     Prior(Prior),
@@ -32,7 +29,7 @@ struct Top<'rows> {
     original: Option<Reference>,
     partial: NibbleVec,
     value: Option<Row<'rows>>,
-    children: [Option<Link<'rows>>; CHILDREN],
+    children: [Option<Link<'rows>>; stored::CHILDREN],
 }
 
 struct Update<'db, 'rows, C> {
@@ -201,7 +198,7 @@ impl<'rows, C: FnMut(Option<Prior>)> Update<'_, 'rows, C> {
     ) -> Result<Option<u8>, StoreError> {
         // Bound: each pass splits a partial once, consumes the first change, or exits when leaving this prefix.
         while let Some(&(key, write)) = self.rows.first() {
-            if !within(key, path) {
+            if !stored::within(key, path) {
                 break;
             }
             let key = NibbleSlice::new(key);
@@ -341,7 +338,7 @@ impl<'rows, C: FnMut(Option<Prior>)> Update<'_, 'rows, C> {
         top: &mut Top<'rows>,
         path: &mut NibbleVec,
     ) -> Result<(), StoreError> {
-        let Some((key, _)) = self.rows.first().filter(|(key, _)| within(key, path)) else {
+        let Some((key, _)) = self.rows.first().filter(|(key, _)| stored::within(key, path)) else {
             return Ok(());
         };
         let rest = NibbleSlice::new_offset(key, path.len());
@@ -465,12 +462,12 @@ impl<'rows, C: FnMut(Option<Prior>)> Update<'_, 'rows, C> {
         } else {
             return Err(StoreError::UnsupportedChange);
         };
-        if position == Position::Root || bytes.len() >= size_of::<H256>() {
+        if let Some(inline) = stored::inline(&bytes, position) {
+            Ok(inline)
+        } else {
             let hash = <BlakeTwo256 as hash_db::Hasher>::hash(&bytes);
             self.db.emplace(hash, path.as_prefix(), bytes);
             Ok(Reference::Hash(hash))
-        } else {
-            Ok(inline(&bytes))
         }
     }
 }
@@ -489,25 +486,6 @@ fn pending_child<'rows>(top: &mut Top<'rows>) -> Option<(usize, Box<Top<'rows>>)
 
 fn edge(index: usize) -> u8 {
     u8::try_from(index).expect("a branch slot fits a nibble")
-}
-
-fn inline(bytes: &[u8]) -> Reference {
-    let mut padded = H256::zero();
-    let slot = padded.as_mut().get_mut(..bytes.len()).expect("an inline node fits its slot");
-    #[expect(clippy::disallowed_methods, reason = "the slot is cut to the length of the bytes")]
-    slot.copy_from_slice(bytes);
-    Reference::Inline(padded, bytes.len())
-}
-
-fn within(key: &[u8], prefix: &NibbleVec) -> bool {
-    let (bytes, nibble) = prefix.as_prefix();
-    if !key.starts_with(bytes) {
-        return false;
-    }
-    match nibble {
-        None => true,
-        Some(nibble) => key.get(bytes.len()).is_some_and(|byte| byte & HIGH_NIBBLE == nibble),
-    }
 }
 
 fn common(prefix: &NibbleVec, key: &NibbleSlice<'_>) -> usize {
@@ -552,7 +530,7 @@ fn decode<'rows>(data: &[u8], hash: &H256) -> Result<Top<'rows>, StoreError> {
                     node::NodeHandle::Hash(bytes) => {
                         Link::Stored(Reference::Hash(H256::from_slice(bytes)))
                     }
-                    node::NodeHandle::Inline(bytes) => Link::Stored(inline(bytes)),
+                    node::NodeHandle::Inline(bytes) => Link::Stored(stored::embedded(bytes)),
                 });
             }
         }

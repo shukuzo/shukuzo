@@ -135,8 +135,7 @@ pub struct Rows {
     done: bool,
     /// The one publication every call reads through, when the reader holds its own; otherwise
     /// each call reads the current one.
-    through: Option<Arc<crate::store::Committed>>,
-    fixed: bool,
+    captured: Option<Arc<crate::store::Committed>>,
     hold: crate::store::Hold,
 }
 
@@ -260,13 +259,13 @@ impl Rows {
             direction: Direction::Forward,
             after: None,
             done: false,
-            through: None,
-            fixed: false,
+            captured: None,
             hold,
         })
     }
 
     /// Per file read: the bytes, payloads, metadata and cache hits read so far.
+    #[cfg(any(test, feature = "testing"))]
     pub fn reads(&self) -> core::iter::Copied<core::slice::Iter<'_, FileReads>> {
         self.counters().iter().copied()
     }
@@ -276,45 +275,10 @@ impl Rows {
         &self.reads
     }
 
-    /// The portion of `visit`'s output reservation kept after its delivery ends:
-    /// snapshot tails, read counters and the current position key. Core, lease and prefix
-    /// ownership are independent of that reservation.
-    pub fn retained_output_bytes(&self) -> Result<usize, StoreError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "An unpositioned cursor keeps no position key."
-        )]
-        let position = self.after.as_ref().map_or(0, |(_, key)| key.capacity());
-        self.retained().checked_add(position).ok_or(StoreError::SizeOverflow)
-    }
-
-    /// The last `(block, key)` delivered in the active block or source, if any.
-    pub fn after(&self) -> Option<(u32, &[u8])> {
-        self.after.as_ref().map(|(block, key)| (*block, key.as_slice()))
-    }
-
-    /// Captures the cursor's stateless logical position for resuming on a fresh reader.
-    pub fn position(&self) -> Position {
-        if self.done || !self.blocks.contains(&self.first) {
-            Position(CursorMark::Done)
-        } else {
-            Position(CursorMark::At { first: self.first, after: self.after.clone() })
-        }
-    }
-
-    /// Reads every call through `published` instead of the current publication: an execution
-    /// reads its parent state through its own, which holds its records that no installed
-    /// publication names yet. A generation the drain clears meanwhile moves it to the current
-    /// publication, which names the drained files.
-    pub(crate) fn read_through(&mut self, published: Arc<crate::store::Committed>) {
-        self.through = Some(published);
-        self.file = None;
-    }
-
     /// Uses the owned source version, including its lineage after it drains.
     pub(crate) fn capture_through(&mut self, published: Arc<crate::store::Committed>) {
-        self.read_through(published);
-        self.fixed = true;
+        self.captured = Some(published);
+        self.file = None;
     }
 
     /// Selects block direction before the first read. Rows within one block have no public order.
@@ -404,7 +368,7 @@ impl Rows {
         active: Option<&dyn Fn() -> bool>,
         rows: NonZeroUsize,
     ) -> Result<Option<usize>, StoreError> {
-        if !self.fixed
+        if self.captured.is_none()
             || !matches!(
                 self.kind.0,
                 Kind::Storage(
@@ -585,14 +549,14 @@ impl Rows {
         let rollback_bytes = call.original_after.as_ref().map_or(0, |(_, key)| key.len());
         call.cursor_bytes = cursor_bytes;
         call.rollback_bytes = rollback_bytes;
-        if self.fixed
+        if self.captured.is_some()
             && let Some(FileProgress::Open(file)) = self.file.take()
         {
             return self.read_open(call, file);
         }
         let core = Arc::clone(&self.core);
-        let _files_guard = if self.fixed { None } else { Some(core.files.read()) };
-        let published = match &self.through {
+        let _files_guard = if self.captured.is_some() { None } else { Some(core.files.read()) };
+        let published = match &self.captured {
             Some(published) => Arc::clone(published),
             None => core.published.load_full(),
         };
@@ -647,17 +611,12 @@ impl Rows {
         blocks: RangeInclusive<u32>,
         published: &crate::store::Committed,
     ) -> Result<Turn, StoreError> {
-        let source = if self.fixed {
+        let source = if self.captured.is_some() {
             Arc::clone(published.lineage(generation))
         } else if let Some(source) = generation.source() {
             source
         } else {
-            // reason: a cleared generation's rows lie in the files the drain installed, which
-            // the lease keeps and a later publication names, so a held publication moves on,
-            // as a kept reader's does.
-            if let Some(through) = &mut self.through {
-                *through = self.core.published.load_full();
-            }
+            // A moving reader picks up the drained files on its next turn.
             return Ok(Turn::Again);
         };
         if self.is_merkle() {
@@ -793,11 +752,11 @@ impl Rows {
         let prefix_bytes = self.prefix.as_ref().map(Vec::len).unwrap_or(0);
         let workspace = region_bytes.checked_add(prefix_bytes).ok_or(StoreError::SizeOverflow)?;
         let charge = file_workspace(call, workspace)?;
-        let owner = if self.fixed { size_of::<FileCursor<'_>>() } else { 0 };
+        let owner = if self.captured.is_some() { size_of::<FileCursor<'_>>() } else { 0 };
         call.reserve(self.retained() + owner + call.rollback_bytes + call.cursor_bytes)?;
         let scanned = FilePosition { file, first: self.first, blocks };
         let cursor = FileOpen { scanned, workspace, charge };
-        if self.fixed {
+        if self.captured.is_some() {
             let pages = pin.owned().into_region(&region, opening, region_bytes)?;
             let cursor = self.open_cursor(pages, cursor)?;
             return self.read_open(call, Box::new(cursor));
@@ -1776,7 +1735,8 @@ mod tests {
             None,
         );
         let first = page.map(|page| page.unwrap().first().unwrap().block);
-        output.lock().resize(rows.retained_output_bytes().unwrap()).unwrap();
+        let position = rows.after.as_ref().map(|(_, key)| key.capacity()).unwrap_or(0);
+        output.lock().resize(rows.retained() + position).unwrap();
         (first, totals.into_inner(), limit - budget.remaining())
     }
 
@@ -1842,7 +1802,7 @@ mod tests {
             while let Some(page) = rows.copied(&mut workspace, &|_| Ok(()), None, wanted).unwrap() {
                 lengths.push(page.len());
             }
-            assert_eq!(rows.reads().count(), 1, "the changes lie in one file");
+            assert_eq!(rows.counters().len(), 1, "the changes lie in one file");
             lengths
         };
 
@@ -2283,7 +2243,7 @@ mod tests {
             assert!(refused > 1, "a page is refused at each of its reservations");
             assert_eq!(found, expected);
             assert_eq!(
-                rows.reads().map(|read| read.payloads).sum::<u64>(),
+                rows.counters().iter().map(|read| read.payloads).sum::<u64>(),
                 if split { 2 } else { 1 },
                 "each located native unit is decoded once across resumed store calls"
             );

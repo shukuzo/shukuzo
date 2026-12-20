@@ -36,17 +36,6 @@ pub struct Inventory {
 }
 
 impl Inventory {
-    /// Copies a sorted unique entry set under admission kept by its final shared owner.
-    pub fn try_new(
-        source: &BTreeSet<Entry>,
-        budget: Option<&Arc<Budget>>,
-    ) -> Result<Arc<Self>, StoreError> {
-        let charge = crate::import::charge(budget, Self::resident(source.iter())?)?;
-        let mut entries = Self::buffer(source.len())?;
-        entries.extend(source.iter().cloned());
-        Ok(Arc::new(Self { entries, charge }))
-    }
-
     /// The bytes a shared set of `entries` holds: its owner, its slots and each entry's own.
     pub(crate) fn resident<'entry, I: Iterator<Item = &'entry Entry>>(
         entries: I,
@@ -132,16 +121,7 @@ impl PartialEq<BTreeSet<Entry>> for Inventory {
 fn owned_entry_bytes(entry: &Entry) -> Result<usize, StoreError> {
     match entry {
         Entry::Index(path) => {
-            let Some(mut bytes) = path.segments.capacity().checked_mul(size_of::<String>()) else {
-                return Err(StoreError::SizeOverflow);
-            };
-            for segment in &path.segments {
-                let Some(total) = bytes.checked_add(segment.capacity()) else {
-                    return Err(StoreError::SizeOverflow);
-                };
-                bytes = total;
-            }
-            Ok(bytes)
+            path_bytes(path.segments.capacity(), path.segments.iter().map(String::capacity))
         }
         Entry::Main(_) | Entry::Child(_) | Entry::Extrinsics => entry_bytes(entry),
     }
@@ -245,20 +225,22 @@ pub fn tree_bytes<T>(count: usize) -> Result<usize, StoreError> {
     Ok(bytes)
 }
 
+pub(crate) fn path_bytes<I: Iterator<Item = usize>>(
+    slots: usize,
+    lengths: I,
+) -> Result<usize, StoreError> {
+    let mut bytes = slots.checked_mul(size_of::<String>()).ok_or(StoreError::SizeOverflow)?;
+    for length in lengths {
+        bytes = bytes.checked_add(length).ok_or(StoreError::SizeOverflow)?;
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn entry_bytes(entry: &Entry) -> Result<usize, StoreError> {
     match entry {
         Entry::Main(Key::Short(key)) | Entry::Child(key) => Ok(key.len()),
         Entry::Index(path) => {
-            let Some(mut bytes) = path.segments.len().checked_mul(size_of::<String>()) else {
-                return Err(StoreError::SizeOverflow);
-            };
-            for segment in &path.segments {
-                let Some(total) = bytes.checked_add(segment.len()) else {
-                    return Err(StoreError::SizeOverflow);
-                };
-                bytes = total;
-            }
-            Ok(bytes)
+            path_bytes(path.segments.len(), path.segments.iter().map(String::len))
         }
         Entry::Main(Key::Prefix(_) | Key::ChildRoots) | Entry::Extrinsics => Ok(0),
     }
@@ -740,13 +722,7 @@ fn closed(
     chain: &crate::chain::Chain,
     published: &crate::store::Committed,
 ) -> Result<Option<u32>, StoreError> {
-    Ok(crate::close::start_at(
-        &published.read,
-        published.published.committed.as_ref(),
-        &published.read.open_table(crate::store::METADATA)?,
-        chain.blocks_per_file(),
-    )?
-    .map(crate::close::HistoryStart::history))
+    Ok(published.history_start(chain.blocks_per_file())?.map(crate::close::HistoryStart::history))
 }
 
 /// The first block from which the store keeps `entry`'s history for reconstruction
@@ -886,30 +862,6 @@ fn filed_bodies<'map>(
         .flat_map(move |storage| filed_ranges(catalogue, storage, &blocks))
 }
 
-/// Gives `rows` the bodies named by their committed file records and open rows.
-fn add_closed_bodies(
-    rows: &mut Rows,
-    tables: crate::finality::HeaderTables<'_>,
-    head: u32,
-    blocks: &RangeInclusive<u32>,
-    requested: &BTreeSet<Entry>,
-) -> Result<(), StoreError> {
-    let closed = filed_bodies(&tables.published.catalogue, blocks);
-    native_bodies(rows, tables.blocks, head, closed, blocks, requested)
-}
-
-/// Whether `prior` holds exactly the entries of `row` and the `additions`.
-fn holds_exactly<'entry, I: Iterator<Item = &'entry Entry>, F: Fn() -> I>(
-    prior: &Inventory,
-    row: &Inventory,
-    additions: &F,
-) -> bool {
-    let size = row.as_slice().len() + additions().filter(|entry| !row.contains(entry)).count();
-    size == prior.as_slice().len()
-        && row.as_slice().iter().all(|entry| prior.contains(entry))
-        && additions().all(|entry| prior.contains(entry))
-}
-
 /// Where the blocks that hold a body are read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bodies {
@@ -979,38 +931,24 @@ fn add_bodies(
     if let Some(after) = to.checked_add(1).filter(|after| blocks.contains(after)) {
         split(rows, after)?;
     }
-    let start = rows.as_slice().partition_point(|row| row.at < from);
-    for index in start..rows.points.len() {
-        let row = rows.points.get(index).expect("the index is below the row count");
+    let body = Entry::Extrinsics;
+    let start = rows.points.partition_point(|row| row.at < from);
+    let (before, after) =
+        rows.points.split_at_mut_checked(start).expect("the partition is within the rows");
+    let mut prior = before.last().map(|row| &row.available);
+    for row in after {
         if row.at > to {
             break;
         }
-        let body = Entry::Extrinsics;
-        if body_additions(&body, requested, source).all(|entry| row.available.contains(entry)) {
-            continue;
+        if !body_additions(&body, requested, source).all(|entry| row.available.contains(entry)) {
+            let mut charge = crate::import::charge(rows.charge.budget(), 0)?;
+            let mut available = entries(row.available.as_slice().iter(), &mut charge)?;
+            for entry in body_additions(&body, requested, source) {
+                insert(&mut available, entry, &mut charge)?;
+            }
+            row.available = shared_entries(Inventory::owned(available, charge.budget())?, prior);
         }
-        let prior = index
-            .checked_sub(1)
-            .and_then(|prior| rows.points.get(prior))
-            .map(|before| &before.available);
-        if let Some(prior) = prior.filter(|prior| {
-            crate::import::same(prior.charge.budget(), rows.charge.budget())
-                && holds_exactly(prior, &row.available, &|| {
-                    body_additions(&body, requested, source)
-                })
-        }) {
-            let shared = Arc::clone(prior);
-            rows.points.get_mut(index).expect("the index is below the row count").available =
-                shared;
-            continue;
-        }
-        let mut charge = crate::import::charge(rows.charge.budget(), 0)?;
-        let mut available = entries(row.available.as_slice().iter(), &mut charge)?;
-        for entry in body_additions(&body, requested, source) {
-            insert(&mut available, entry, &mut charge)?;
-        }
-        let shared = shared_entries(Inventory::owned(available, charge.budget())?, prior);
-        rows.points.get_mut(index).expect("the index is below the row count").available = shared;
+        prior = Some(&row.available);
     }
     Ok(())
 }

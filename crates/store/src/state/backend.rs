@@ -17,28 +17,45 @@ use sp_trie::{LayoutV1, MerkleValue};
 
 use crate::StoreError;
 use crate::nodes::delta::Delta;
+use crate::state::kept::{HistoryRows, Scan};
 use crate::state::{BlockTrie, FlatStorage, OverlayEvent};
 
 /// The length of a block hash in bytes.
 const BLOCK_HASH_LENGTH: usize = 32;
 
-/// An iteration over one trie of a `BlockTrie`.
-///
-/// It owns its cursors over the flat table, the overlay at the state's head and the unfinalized
-/// writes, so each step continues where the last ended and passes each overlay key once.
-pub struct RawIter {
-    prefix: StorageKey,
-    /// The trie's rows from the iteration's start; `None` once iteration has ended.
-    rows: Option<crate::state::Rows>,
-    complete: bool,
+/// A captured trie walk. The first step selects keys or pairs for the entire walk.
+pub struct RawIter(Walk);
+
+enum Walk {
+    Start(Scan),
+    Keys(HistoryRows<crate::file::raw::KeyRow>),
+    Pairs(HistoryRows<crate::file::Row>),
+    Complete,
+    Failed,
+}
+
+impl RawIter {
+    fn start<F: FnOnce(Scan) -> Walk>(&mut self, open: F) {
+        if matches!(self.0, Walk::Start(_))
+            && let Walk::Start(scan) = core::mem::replace(&mut self.0, Walk::Failed)
+        {
+            self.0 = open(scan);
+        }
+    }
+
+    fn step<T>(&mut self, next: Option<Result<T, StoreError>>) -> Option<Result<T, StoreError>> {
+        match next {
+            None => self.0 = Walk::Complete,
+            Some(Err(_)) => self.0 = Walk::Failed,
+            Some(Ok(_)) => {}
+        }
+        next
+    }
 }
 
 impl fmt::Debug for RawIter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RawIter")
-            .field("prefix", &self.prefix)
-            .field("complete", &self.complete)
-            .finish_non_exhaustive()
+        f.debug_struct("RawIter").field("complete", &self.was_complete()).finish_non_exhaustive()
     }
 }
 
@@ -47,40 +64,30 @@ impl StorageIterator<BlakeTwo256> for RawIter {
     type Error = StoreError;
 
     fn next_key(&mut self, _: &BlockTrie) -> Option<Result<StorageKey, StoreError>> {
-        match self.rows.as_mut()?.next_key() {
-            Some(Ok(key)) if key.starts_with(&self.prefix) => Some(Ok(key)),
-            Some(Err(error)) => {
-                self.rows = None;
-                Some(Err(error))
-            }
-            Some(Ok(_)) | None => {
-                self.rows = None;
-                self.complete = true;
-                None
-            }
-        }
+        self.start(|scan| Walk::Keys(scan.rows()));
+        let next = match &mut self.0 {
+            Walk::Keys(rows) => rows.next().map(|row| row.map(|(key, ())| key)),
+            Walk::Pairs(_) | Walk::Start(_) => Some(Err(StoreError::InvalidSource)),
+            Walk::Complete | Walk::Failed => return None,
+        };
+        self.step(next)
     }
 
     fn next_pair(
         &mut self,
         _: &BlockTrie,
     ) -> Option<Result<(StorageKey, StorageValue), StoreError>> {
-        match self.rows.as_mut()?.next() {
-            Some(Ok((key, value))) if key.starts_with(&self.prefix) => Some(Ok((key, value.bytes))),
-            Some(Err(error)) => {
-                self.rows = None;
-                Some(Err(error))
-            }
-            Some(Ok(_)) | None => {
-                self.rows = None;
-                self.complete = true;
-                None
-            }
-        }
+        self.start(|scan| Walk::Pairs(scan.rows()));
+        let next = match &mut self.0 {
+            Walk::Pairs(rows) => rows.next().map(|row| row.map(|(key, value)| (key, value.bytes))),
+            Walk::Keys(_) | Walk::Start(_) => Some(Err(StoreError::InvalidSource)),
+            Walk::Complete | Walk::Failed => return None,
+        };
+        self.step(next)
     }
 
     fn was_complete(&self) -> bool {
-        self.complete
+        matches!(self.0, Walk::Complete)
     }
 }
 
@@ -230,7 +237,7 @@ impl FlatStorage {
         key: &[u8],
         receive: &mut Receive,
     ) -> Result<T, StoreError> {
-        self.overlay().pause(OverlayEvent::Classified);
+        self.core().held.pause(OverlayEvent::Classified);
         self.layered(self.layers(self.branch()), child, key, receive)
     }
 
@@ -325,9 +332,9 @@ impl Backend<BlakeTwo256> for BlockTrie {
             return self.flat().code_hash();
         }
         if let Key::Short(_) = Entry::of(key)
-            && self.flat().held_merkle().is_some()
+            && let Some(merkle) = self.flat().held_merkle()
         {
-            return Ok(self.flat().held_merkle().and_then(|merkle| merkle_hash(merkle, key)));
+            return Ok(merkle_hash(merkle, key));
         }
         self.flat().cached_hash(None, key)
     }
@@ -486,27 +493,18 @@ impl Backend<BlakeTwo256> for BlockTrie {
     }
 
     fn raw_iter(&self, args: IterArgs<'_>) -> Result<Self::RawIter, StoreError> {
-        let prefix = match args.prefix {
-            Some(prefix) => prefix,
-            None => &[],
-        };
-        let to = match crate::state::prefix_end(prefix, Vec::from) {
-            Some(end) => Bound::Excluded(end),
-            None => Bound::Unbounded,
-        };
-        let prefix = Vec::from(prefix);
+        let prefix = args.prefix.unwrap_or(&[]);
+        let to = crate::state::prefix_end(prefix, Vec::from);
         let from = match args.start_at {
-            Some(start) if start >= prefix.as_slice() && args.start_at_exclusive => {
-                Bound::Excluded(Vec::from(start))
-            }
-            Some(start) if start >= prefix.as_slice() => Bound::Included(Vec::from(start)),
-            Some(_) | None => Bound::Included(prefix.clone()),
+            Some(start) if start >= prefix && args.start_at_exclusive => Bound::Excluded(start),
+            Some(start) if start >= prefix => Bound::Included(start),
+            Some(_) | None => Bound::Included(prefix),
         };
-        let rows = self.flat().owned_rows(
-            args.child_info.as_ref(),
-            &(from.as_ref().map(Vec::as_slice), to.as_ref().map(Vec::as_slice)),
-        )?;
-        Ok(RawIter { prefix, rows: Some(rows), complete: false })
+        let bounds = (from, to.as_deref().map(Bound::Excluded).unwrap_or(Bound::Unbounded));
+        let flat = self.flat();
+        let entries =
+            crate::state::entries(args.child_info.as_ref(), &bounds, || Ok(flat.held()?.clone()))?;
+        Ok(RawIter(Walk::Start(flat.scan(entries, &bounds, flat.branch())?)))
     }
 
     fn register_overlay_stats(&self, _: &StateMachineStats) {}
@@ -754,17 +752,6 @@ pub(crate) mod tests {
         }
         assert!(keys.next_key(backend).is_none());
         assert!(keys.next_key(backend).is_none());
-        let mut mixed = backend.raw_iter(args()).unwrap();
-        for (index, expected) in yielded.iter().enumerate() {
-            if index % 2 == 0 {
-                assert_eq!(mixed.next_key(backend).unwrap().unwrap(), expected.0);
-            } else {
-                assert_eq!(mixed.next_pair(backend).unwrap().unwrap(), *expected);
-            }
-        }
-        assert!(mixed.next_key(backend).is_none());
-        assert!(mixed.next_pair(backend).is_none());
-        assert_eq!(mixed.was_complete(), pairs.was_complete());
         (yielded, pairs.was_complete(), named, keys.was_complete())
     }
 
@@ -998,7 +985,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn key_and_mixed_iteration_follow_large_and_empty_values() {
+    fn key_iteration_skips_large_and_empty_values() {
         for entry in [vec![0x42; 32], b"short".to_vec()] {
             let large = [entry.as_slice(), &[0]].concat();
             let small = [entry.as_slice(), &[1]].concat();
@@ -1022,9 +1009,14 @@ pub(crate) mod tests {
                 assert!(keys.was_complete());
                 let mut mixed = state.raw_iter(args(child, Some(&entry), None, false)).unwrap();
                 assert_eq!(mixed.next_key(&state).unwrap().unwrap(), large);
-                assert_eq!(mixed.next_pair(&state).unwrap().unwrap(), (small.clone(), Vec::new()));
+                assert!(matches!(mixed.next_pair(&state), Some(Err(StoreError::InvalidSource))));
                 assert!(mixed.next_key(&state).is_none());
-                assert!(mixed.was_complete());
+                assert!(!mixed.was_complete());
+                let mut pairs =
+                    state.raw_iter(args(child, Some(&entry), Some(&small), false)).unwrap();
+                assert_eq!(pairs.next_pair(&state).unwrap().unwrap(), (small.clone(), Vec::new()));
+                assert!(matches!(pairs.next_key(&state), Some(Err(StoreError::InvalidSource))));
+                assert!(!pairs.was_complete());
             }
         }
     }
@@ -1825,10 +1817,10 @@ pub(crate) mod tests {
         check(&state, &noop, version);
         let key = crate::block::Key { number: target.number, hash: target.hash().0 };
         let head = store.state().unwrap();
-        let mut mixed = head.raw_iter(args(None, Some(b"written"), None, false)).unwrap();
-        assert_eq!(mixed.next_key(&head).unwrap().unwrap(), b"written");
-        let mut mixed_all = head.raw_iter(args(None, None, Some(b"written"), false)).unwrap();
-        assert_eq!(mixed_all.next_key(&head).unwrap().unwrap(), b"written");
+        let mut keys = head.raw_iter(args(None, Some(b"written"), None, false)).unwrap();
+        assert_eq!(keys.next_key(&head).unwrap().unwrap(), b"written");
+        let mut pairs = head.raw_iter(args(None, None, Some(b"written"), false)).unwrap();
+        assert_eq!(pairs.next_pair(&head).unwrap().unwrap().0, b"written");
         let core::ops::ControlFlow::Continue(Some(candidates)) =
             head.transition_keys(&state, parent.number, &|| false).unwrap()
         else {
@@ -1893,15 +1885,12 @@ pub(crate) mod tests {
                 .is_none(),
             "closing must retire the live Block row"
         );
-        assert!(mixed.next_pair(&head).is_none());
-        assert!(mixed.was_complete());
-        assert_eq!(
-            mixed_all.next_pair(&head).unwrap().unwrap(),
-            (b"z_written".to_vec(), vec![9; 40])
-        );
-        assert!(mixed_all.next_key(&head).is_none());
-        assert!(mixed_all.was_complete());
-        drop((mixed, mixed_all));
+        assert!(keys.next_key(&head).is_none());
+        assert!(keys.was_complete());
+        assert_eq!(pairs.next_pair(&head).unwrap().unwrap(), (b"z_written".to_vec(), vec![9; 40]));
+        assert!(pairs.next_pair(&head).is_none());
+        assert!(pairs.was_complete());
+        drop((keys, pairs));
         let core::ops::ControlFlow::Continue(Some(next_key)) =
             candidates.next(None, &[], Some(&first_key), &|| false).unwrap()
         else {
@@ -2104,21 +2093,6 @@ pub(crate) mod tests {
             .inspect(|_| store.core().cache.clear())
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
-        store.core().cache.clear();
-        let mut mixed = below.raw_iter(args(None, Some(&prefix), None, false)).unwrap();
-        for (index, expected) in expected.iter().enumerate() {
-            if index % 2 == 0 {
-                assert_eq!(mixed.next_key(&below).unwrap().unwrap(), expected.0);
-            } else {
-                assert_eq!(mixed.next_pair(&below).unwrap().unwrap(), *expected);
-            }
-            store.core().cache.clear();
-        }
-        assert!(mixed.next_key(&below).is_none());
-        assert!(mixed.next_pair(&below).is_none());
-        assert!(mixed.was_complete());
-        drop(mixed);
-
         store.core().cache.clear();
         let mut after = prefix.to_vec();
         for (key, _) in &expected {
@@ -2538,6 +2512,14 @@ pub(crate) mod tests {
                 BTreeSet::from([b"0x".to_vec(), b"0y".to_vec()]),
                 BTreeSet::from([b"x".to_vec(), b"y".to_vec()]),
             ]) {
+                let root = storage.child_root(child).unwrap().unwrap();
+                let mut charge = shukuzo_core::memory::Charge::default();
+                let node = state
+                    .read_node(Some(child), &root, &hash_db::EMPTY_PREFIX, &mut charge)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(BlakeTwo256::hash(&node), root);
+                assert!(charge.bytes() >= child.storage_key().len() + node.len());
                 let keys = probes(&keys);
                 assert_eq!(
                     sp_state_machine::prove_child_read_on_trie_backend(

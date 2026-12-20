@@ -25,9 +25,6 @@ use crate::nodes::stored::{self, StoredRow};
 use crate::store::FileBackend;
 use crate::{Store, StoreError};
 
-/// Byte length of a trie root.
-const ROOT_BYTES: usize = 32;
-
 // A row's value is whether it was received hashed, then its bytes; a child row's key is its
 // trie's root, then its key in that trie.
 const MAIN: TableDefinition<'static, &'static [u8], crate::state::MerkleBytes> =
@@ -39,7 +36,7 @@ const CHILDREN: TableDefinition<'static, ChildKey<'static>, crate::state::Merkle
 /// tuple of its fields in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ChildKey<'key> {
-    root: [u8; ROOT_BYTES],
+    root: [u8; H256::len_bytes()],
     key: &'key [u8],
 }
 
@@ -54,14 +51,15 @@ impl redb::Value for ChildKey<'_> {
         Self: 'child;
 
     fn fixed_width() -> Option<usize> {
-        <([u8; ROOT_BYTES], &'static [u8]) as redb::Value>::fixed_width()
+        <([u8; H256::len_bytes()], &'static [u8]) as redb::Value>::fixed_width()
     }
 
     fn from_bytes<'key>(data: &'key [u8]) -> ChildKey<'key>
     where
         Self: 'key,
     {
-        let (root, key) = <([u8; ROOT_BYTES], &'static [u8]) as redb::Value>::from_bytes(data);
+        let (root, key) =
+            <([u8; H256::len_bytes()], &'static [u8]) as redb::Value>::from_bytes(data);
         ChildKey { root, key }
     }
 
@@ -69,17 +67,19 @@ impl redb::Value for ChildKey<'_> {
     where
         Self: 'key,
     {
-        <([u8; ROOT_BYTES], &'static [u8]) as redb::Value>::as_bytes(&(value.root, value.key))
+        <([u8; H256::len_bytes()], &'static [u8]) as redb::Value>::as_bytes(&(
+            value.root, value.key,
+        ))
     }
 
     fn type_name() -> redb::TypeName {
-        <([u8; ROOT_BYTES], &'static [u8]) as redb::Value>::type_name()
+        <([u8; H256::len_bytes()], &'static [u8]) as redb::Value>::type_name()
     }
 }
 
 impl redb::Key for ChildKey<'_> {
     fn compare(data1: &[u8], data2: &[u8]) -> Ordering {
-        <([u8; ROOT_BYTES], &'static [u8]) as redb::Key>::compare(data1, data2)
+        <([u8; H256::len_bytes()], &'static [u8]) as redb::Key>::compare(data1, data2)
     }
 }
 
@@ -136,7 +136,7 @@ impl Response {
         root: &H256,
     ) -> Result<Self, StoreError> {
         let main: Result<Vec<StoredRow>, StoreError> =
-            testing::rows_in(storage, None, &[], root)?.collect();
+            testing::rows_in(storage, None, root)?.collect();
         let main = main?;
         let mut children = Vec::new();
         for row in &main {
@@ -146,7 +146,7 @@ impl Response {
                 let child_trie_root = crate::execution::trie::child_root(&row.value.bytes)?;
                 let child = ChildInfo::new_default(storage_key);
                 let rows: Result<Vec<StoredRow>, StoreError> =
-                    testing::rows_in(storage, Some(child), &[], &child_trie_root)?.collect();
+                    testing::rows_in(storage, Some(child), &child_trie_root)?.collect();
                 let rows = rows?;
                 children.push((child_trie_root, rows));
             }
@@ -318,7 +318,7 @@ fn row(key: &[u8], value: &StorageBytes<&[u8]>) -> StoredRow {
 
 fn child_rows(
     table: &ChildTable,
-    child: &[u8; ROOT_BYTES],
+    child: &[u8; H256::len_bytes()],
     start: &Bound<&[u8]>,
 ) -> Result<Stream, StoreError> {
     let root = *child;
@@ -363,7 +363,7 @@ impl Completed {
     }
 
     /// The root of `child`, the empty trie's when the main trie names none.
-    pub(crate) fn root_of(&self, child: &ChildInfo) -> Result<[u8; ROOT_BYTES], StoreError> {
+    pub(crate) fn root_of(&self, child: &ChildInfo) -> Result<[u8; H256::len_bytes()], StoreError> {
         match self.main.get(child.prefixed_storage_key().as_slice())? {
             Some(value) => Ok(crate::execution::trie::child_root(value.value().bytes)?.0),
             None => Ok(shukuzo_core::merkle::EMPTY_TRIE_ROOT.0),

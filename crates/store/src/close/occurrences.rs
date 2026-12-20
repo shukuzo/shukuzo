@@ -200,8 +200,7 @@ fn emit(
     if pieces.is_empty() {
         return Ok(());
     }
-    let mut encoded = Vec::new();
-    let output = close::write_kind(writing, &binding, |mut packed| {
+    let output = close::write_kind(writing, &binding, |mut packed, encoded| {
         for interval in pieces.chunk_by(Piece::joins) {
             let first = interval.first().expect("an interval is not empty");
             let last = interval.last().expect("an interval is not empty");
@@ -241,7 +240,7 @@ fn emit(
         }
         Ok(packed)
     })?;
-    written.extend(close::finished(output, encoded)?);
+    written.extend(output);
     Ok(())
 }
 

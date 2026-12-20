@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
-use hash_db::HashDB as _;
+use hash_db::{HashDB as _, Prefix};
 use sp_trie::{LayoutV1, PrefixedMemoryDB, Trie as _, TrieConfiguration as _, TrieDBBuilder};
 
-use crate::nodes::update::successors::{BlakeTwo256, H256, Prefix, Successors};
+use crate::nodes::update::successors::{BlakeTwo256, H256, Successors};
 
 #[test]
 fn sorted_seeks_reuse_the_decoded_trail_and_match_the_sdk() {

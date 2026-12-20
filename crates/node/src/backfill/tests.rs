@@ -1820,10 +1820,11 @@ fn unrelated_headers_are_refused_before_a_window_can_be_held() {
     headers[2].parent_hash = H256::repeat_byte(7);
     let bytes =
         encoded_response(vec![(headers[2].clone(), Vec::new()), (headers[1].clone(), Vec::new())]);
-    let response = crate::request::block_response(&bytes, 2).unwrap();
+    let fields = BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
+    let blocks = crate::request::decode_blocks(&bytes, 2, fields).unwrap();
     let checked = crate::backfill::Response::try_new(
         &PeerId::random(),
-        response.blocks,
+        blocks,
         crate::backfill::Occupancy { holding: 0, limit: crate::backfill::MAX_HELD_JUSTIFICATIONS },
         Duration::ZERO,
         crate::backfill::Occupancy {
@@ -2411,10 +2412,15 @@ fn response_limits_justifications_to_the_remaining_count() {
             }
             block
         });
+        let fields =
+            BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
+        let encoded = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
+            blocks: blocks.to_vec(),
+        });
         for (count, bytes, kept, size) in [(1, 3, 2, 9), (2, 3, 1, 6), (1, 4, 1, 6)] {
             let received = crate::backfill::Response::try_new(
                 &PeerId::random(),
-                blocks.to_vec(),
+                crate::request::decode_blocks(&encoded, 2, fields).unwrap(),
                 crate::backfill::Occupancy { holding: count, limit: 3 },
                 Duration::ZERO,
                 crate::backfill::Occupancy { holding: bytes, limit: 12 },
@@ -2434,15 +2440,22 @@ fn response_limits_justifications_to_the_remaining_count() {
 #[test]
 fn held_and_waiting_justifications_share_the_byte_bound() {
     let peer = PeerId::random();
-    let block = |number, bytes| sc_network_sync::BlockData {
-        header: shukuzo_test_support::history::header(number, H256::zero(), H256::zero()).encode(),
-        justification: vec![0; bytes],
-        ..Default::default()
+    let fields = BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
+    let block = |number, bytes| {
+        let raw = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
+            blocks: vec![sc_network_sync::BlockData {
+                header: shukuzo_test_support::history::header(number, H256::zero(), H256::zero())
+                    .encode(),
+                justification: vec![0; bytes],
+                ..Default::default()
+            }],
+        });
+        crate::request::decode_blocks(&raw, 1, fields).unwrap()
     };
     let held = std::collections::BTreeMap::from([(1, (H256::zero(), vec![0; 3], peer))]);
     let response = crate::backfill::Response::try_new(
         &peer,
-        vec![block(2, 6)],
+        block(2, 6),
         crate::backfill::Occupancy { holding: 1, limit: 10 },
         Duration::ZERO,
         crate::backfill::Occupancy { holding: 3, limit: 12 },
@@ -2458,7 +2471,7 @@ fn held_and_waiting_justifications_share_the_byte_bound() {
     assert_eq!((count, bytes), (2, 9));
     let incoming = crate::backfill::Response::try_new(
         &peer,
-        vec![block(3, 4)],
+        block(3, 4),
         crate::backfill::Occupancy { holding: count, limit: 10 },
         Duration::ZERO,
         crate::backfill::Occupancy { holding: bytes, limit: 12 },
@@ -2476,7 +2489,7 @@ fn held_and_waiting_justifications_share_the_byte_bound() {
     assert_eq!(bytes, 3);
     let _ = crate::backfill::Response::try_new(
         &peer,
-        vec![block(3, 4)],
+        block(3, 4),
         crate::backfill::Occupancy { holding: 1, limit: 10 },
         Duration::ZERO,
         crate::backfill::Occupancy { holding: bytes, limit: 12 },
@@ -2491,13 +2504,17 @@ fn speculative_proof_bytes_do_not_block_the_frontier() {
     let store = warped(directory.path(), &headers, None);
     let top = headers.last().unwrap().number - 1;
     let header = headers[top as usize].clone();
-    let response = crate::backfill::Response::try_new(
-        &PeerId::random(),
-        vec![sc_network_sync::BlockData {
+    let raw = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
+        blocks: vec![sc_network_sync::BlockData {
             header: header.encode(),
             justification: vec![0; 2],
             ..Default::default()
         }],
+    });
+    let fields = BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
+    let response = crate::backfill::Response::try_new(
+        &PeerId::random(),
+        crate::request::decode_blocks(&raw, 1, fields).unwrap(),
         crate::backfill::Occupancy { holding: 18, limit: crate::backfill::MAX_HELD_JUSTIFICATIONS },
         Duration::ZERO,
         crate::backfill::Occupancy { holding: 18, limit: 19 },
@@ -2527,8 +2544,13 @@ fn response_scale_headers_bound_digest_allocation() {
     let decoded = Header::decode_all(&mut encoded.as_slice()).unwrap();
     assert_eq!(decoded.digest.logs().len(), items);
     drop(decoded);
-    let block = sc_network_sync::BlockData { header: encoded, ..Default::default() };
-    assert_eq!(crate::backfill::header(&block).err(), Some(rep::BAD_MESSAGE));
+    let bytes = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
+        blocks: vec![sc_network_sync::BlockData { header: encoded, ..Default::default() }],
+    });
+    assert_eq!(
+        crate::request::decode_blocks(&bytes, 1, BlockAttributes::HEADER).err(),
+        Some(rep::BAD_MESSAGE)
+    );
 }
 
 #[test]
@@ -2542,8 +2564,77 @@ fn response_scale_justifications_bound_list_allocation() {
     let decoded = sp_runtime::Justifications::decode_all(&mut encoded.as_slice()).unwrap();
     assert_eq!(decoded.iter().count(), items);
     drop(decoded);
-    let mut block = sc_network_sync::BlockData { justifications: encoded, ..Default::default() };
-    assert_eq!(crate::backfill::legacy(&mut block).err(), Some(rep::BAD_MESSAGE));
+    let bytes = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
+        blocks: vec![sc_network_sync::BlockData {
+            hash: H256::zero().0.to_vec(),
+            justifications: encoded,
+            ..Default::default()
+        }],
+    });
+    assert_eq!(
+        crate::request::decode_blocks(&bytes, 1, BlockAttributes::JUSTIFICATION).err(),
+        Some(rep::BAD_MESSAGE)
+    );
+}
+
+#[test]
+fn native_response_shares_one_decode_budget_across_header_and_justifications() {
+    let maximum = sc_network::MAX_RESPONSE_SIZE as usize;
+    let digest_items = maximum / (2 * size_of::<sp_runtime::DigestItem>()) + 1;
+    let mut header = shukuzo_test_support::history::header(1, H256::zero(), H256::zero());
+    header.digest.logs.clear();
+    let mut encoded_header = header.encode();
+    assert_eq!(encoded_header.pop(), Some(0));
+    encoded_header.extend(Encode::encode(&Compact(u32::try_from(digest_items).unwrap())));
+    let digest_item = sp_runtime::DigestItem::RuntimeEnvironmentUpdated.encode();
+    encoded_header.resize(encoded_header.len() + digest_items, digest_item[0]);
+
+    let proof_items = maximum / (2 * size_of::<([u8; 4], Vec<u8>)>()) + 1;
+    let mut encoded_proofs = Encode::encode(&Compact(u32::try_from(proof_items).unwrap()));
+    encoded_proofs.extend(
+        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, Vec::<u8>::new()).encode().repeat(proof_items),
+    );
+
+    let block = sc_network_sync::BlockData {
+        header: encoded_header,
+        justifications: encoded_proofs,
+        ..Default::default()
+    };
+    let bytes =
+        prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse { blocks: vec![block] });
+    let response = Ok(Ok((bytes, ProtocolName::from("/sync/2"))));
+    let peer = PeerId::random();
+    let fields = BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
+    let served = crate::fetch::served(
+        response,
+        &peer,
+        1,
+        fields,
+        &crate::backfill::Handlers { report: &|_, _| {}, disconnect: &|_| {} },
+    );
+    let outcome = match served {
+        crate::fetch::Served::Blocks(blocks) => crate::backfill::Response::try_new(
+            &peer,
+            blocks,
+            crate::backfill::Occupancy {
+                holding: 0,
+                limit: crate::backfill::MAX_HELD_JUSTIFICATIONS,
+            },
+            Duration::ZERO,
+            crate::backfill::Occupancy {
+                holding: 0,
+                limit: crate::backfill::MAX_HELD_JUSTIFICATION_BYTES,
+            },
+        )
+        .err(),
+        crate::fetch::Served::Failed(change) => change,
+        crate::fetch::Served::Empty => None,
+    };
+    assert_eq!(
+        outcome,
+        Some(rep::BAD_MESSAGE),
+        "header and justification SCALE expansions must share one response budget"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2885,14 +2976,19 @@ async fn backfill_selects_peers_by_their_response_time() {
 #[test]
 fn received_headers_require_complete_scale_values() {
     let expected = generated::genesis();
-    let mut block = sc_network_sync::BlockData::default();
-    assert_eq!(crate::backfill::header(&block).unwrap_err(), rep::BAD_RESPONSE);
-    block.header = vec![1];
-    assert_eq!(crate::backfill::header(&block).unwrap_err(), rep::BAD_MESSAGE);
-    block.header = expected.encode();
-    assert_eq!(crate::backfill::header(&block).unwrap(), expected);
-    block.header.push(0);
-    assert_eq!(crate::backfill::header(&block).unwrap_err(), rep::BAD_MESSAGE);
+    let decode = |header: Vec<u8>| {
+        let bytes = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
+            blocks: vec![sc_network_sync::BlockData { header, ..Default::default() }],
+        });
+        crate::request::decode_blocks(&bytes, 1, BlockAttributes::HEADER)
+            .map(|mut blocks| blocks.pop().unwrap().header.unwrap())
+    };
+    assert_eq!(decode(Vec::new()).unwrap_err(), rep::BAD_RESPONSE);
+    assert_eq!(decode(vec![1]).unwrap_err(), rep::BAD_MESSAGE);
+    let mut encoded = expected.encode();
+    assert_eq!(decode(encoded.clone()).unwrap(), expected);
+    encoded.push(0);
+    assert_eq!(decode(encoded).unwrap_err(), rep::BAD_MESSAGE);
 }
 
 #[test]
@@ -2901,12 +2997,17 @@ fn received_justifications_preserve_sdk_legacy_mapping() {
     let expected =
         sp_runtime::Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()));
     let legacy = |justifications: Vec<u8>, justification: Vec<u8>, empty: bool| {
-        crate::backfill::legacy(&mut sc_network_sync::BlockData {
-            justifications,
-            justification,
-            is_empty_justification: empty,
-            ..Default::default()
-        })
+        let bytes = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
+            blocks: vec![sc_network_sync::BlockData {
+                hash: H256::zero().0.to_vec(),
+                justifications,
+                justification,
+                is_empty_justification: empty,
+                ..Default::default()
+            }],
+        });
+        crate::request::decode_blocks(&bytes, 1, BlockAttributes::JUSTIFICATION)
+            .map(|mut blocks| blocks.pop().unwrap().justifications)
     };
     assert_eq!(legacy(Vec::new(), Vec::new(), false).unwrap(), None);
     assert_eq!(legacy(Vec::new(), proof.clone(), false).unwrap(), Some(expected.clone()));
@@ -2953,9 +3054,12 @@ fn held_justifications_use_the_received_headers_hash() {
         .encode(),
         indexed_body: Vec::new(),
     };
+    let bytes =
+        prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse { blocks: vec![block] });
+    let fields = BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
     let response = crate::backfill::Response::try_new(
         &PeerId::random(),
-        vec![block],
+        crate::request::decode_blocks(&bytes, 1, fields).unwrap(),
         crate::backfill::Occupancy { holding: 0, limit: crate::backfill::MAX_HELD_JUSTIFICATIONS },
         Duration::ZERO,
         crate::backfill::Occupancy {
@@ -3414,19 +3518,25 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
     let elapsed = Duration::from_millis(11);
     let mut trailing = response.hash.clone();
     trailing.push(0);
-    for hash in [
-        Vec::new(),
-        response.hash[..31].to_vec(),
-        trailing,
-        H256::repeat_byte(7).encode(),
-        headers[2].hash().encode(),
-    ] {
+    let decode = |block| {
+        let bytes = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
+            blocks: vec![block],
+        });
+        crate::request::decode_blocks(&bytes, 1, BlockAttributes::JUSTIFICATION)
+    };
+    for hash in [Vec::new(), response.hash[..31].to_vec(), trailing] {
+        let mut altered = response.clone();
+        altered.hash = hash;
+        assert_eq!(decode(altered).err(), Some(rep::BAD_MESSAGE));
+        assert_eq!(snapshot(), before);
+    }
+    for hash in [H256::repeat_byte(7).encode(), headers[2].hash().encode()] {
         let mut altered = response.clone();
         altered.hash = hash;
         let peer = PeerId::random();
-        let result = crate::backfill::verify(Arc::clone(&store), 1, &peer, vec![altered], elapsed)
-            .await
-            .unwrap();
+        let blocks = decode(altered).unwrap();
+        let result =
+            crate::backfill::verify(Arc::clone(&store), 1, &peer, blocks, elapsed).await.unwrap();
         let crate::backfill::Done::Proof { number, peer: serving, elapsed: measured, kept } =
             result
         else {
@@ -3437,9 +3547,10 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
         assert_eq!(snapshot(), before);
     }
     let peer = PeerId::random();
-    let result = crate::backfill::verify(Arc::clone(&store), 1, &peer, vec![response], elapsed)
-        .await
-        .unwrap();
+    let result =
+        crate::backfill::verify(Arc::clone(&store), 1, &peer, decode(response).unwrap(), elapsed)
+            .await
+            .unwrap();
     let crate::backfill::Done::Proof { number, peer: serving, elapsed: measured, kept } = result
     else {
         panic!("a required proof retains its number and serving peer")
@@ -3483,6 +3594,7 @@ fn backfill_refuses_malformed_protobuf_and_unrequested_blocks() {
             response,
             &peer,
             maximum,
+            BlockAttributes::empty(),
             &crate::backfill::Handlers {
                 report: &|peer, change| reports.lock().push((peer, change)),
                 disconnect: &|peer| {
@@ -3501,7 +3613,7 @@ fn backfill_refuses_malformed_protobuf_and_unrequested_blocks() {
                 let crate::backfill::Served::Blocks(blocks) = result else {
                     panic!("the requested number of blocks was refused");
                 };
-                assert_eq!(blocks, vec![sc_network_sync::BlockData::default()]);
+                assert_eq!(blocks.len(), 1);
             }
         }
         assert_eq!(*counts.borrow(), Counts { bytes: size, ..Default::default() });

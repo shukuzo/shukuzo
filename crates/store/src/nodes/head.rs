@@ -502,16 +502,6 @@ fn nibbles(key: &[u8]) -> usize {
     key.len() * 2
 }
 
-/// The nibbles `left` and `right` share.
-fn common(left: &[u8], right: &[u8]) -> usize {
-    // reason: the shorter key bounds the loop on purpose: no byte past its end is shared.
-    let bytes = left.iter().zip(right).take_while(|(one, other)| one == other).count();
-    match (left.get(bytes), right.get(bytes)) {
-        (Some(one), Some(other)) if one >> 4 == other >> 4 => 2 * bytes + 1,
-        _ => 2 * bytes,
-    }
-}
-
 /// `nibbles`, one to a byte, packed as the codec takes a partial key: an odd count's first
 /// nibble alone, then pairs.
 fn packed(nibbles: &[u8]) -> impl Iterator<Item = u8> {
@@ -600,7 +590,8 @@ fn subtrie<I: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>>(
     for row in rows {
         let (key, value) = row?;
         if let Some((previous, held)) = last.take() {
-            let shared = common(&previous, &key);
+            let shared = trie_db::NibbleSlice::new(&previous)
+                .common_prefix(&trie_db::NibbleSlice::new(&key));
             if shared == nibbles(&previous) {
                 stack.push(Frame {
                     depth: shared,

@@ -1,4 +1,3 @@
-use hash_db::Prefix;
 use shukuzo_core::merkle::MerkleError;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
@@ -8,11 +7,10 @@ use trie_db::{NibbleSlice, NibbleVec, TrieError};
 use crate::StoreError;
 
 type Codec = sp_trie::NodeCodec<BlakeTwo256>;
-type Read<'state> = dyn Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + 'state;
+use crate::nodes::stored;
+use crate::nodes::update::Read;
 
 const INITIAL_DEPTH: usize = 8;
-const BRANCH_WIDTH: usize = 16;
-const HIGH_NIBBLE: u8 = 0xF0;
 
 struct Frame {
     hash: Option<H256>,
@@ -58,7 +56,7 @@ impl<'state> Successors<'state> {
             )?);
         }
         // Bound: each pass pops one frame from `self.trail` until `self.path` is a prefix of `key` or empty.
-        while !within(key, &self.path) {
+        while !stored::within(key, &self.path) {
             let _ = self.ascend();
         }
         let mut seek = Seek::Key(NibbleSlice::new(key));
@@ -176,7 +174,7 @@ fn bound(key: &NibbleSlice<'_>, partial: &NibbleSlice<'_>) -> Bound {
 fn branch<'node>(
     data: &'node [u8],
     partial: &NibbleSlice<'node>,
-    children: &[Option<NodeHandlePlan>; BRANCH_WIDTH],
+    children: &[Option<NodeHandlePlan>; stored::CHILDREN],
     bound: &Bound,
 ) -> Step<'node> {
     let start = match bound {
@@ -196,14 +194,6 @@ fn branch<'node>(
         }
     }
     Step::After
-}
-
-fn within(key: &[u8], path: &NibbleVec) -> bool {
-    let (bytes, nibble) = path.as_prefix();
-    key.starts_with(bytes)
-        && nibble.is_none_or(|nibble| {
-            key.get(bytes.len()).is_some_and(|byte| byte & HIGH_NIBBLE == nibble)
-        })
 }
 
 fn key_at(prefix: &NibbleVec, partial: &NibbleSlice<'_>) -> Result<Vec<u8>, StoreError> {

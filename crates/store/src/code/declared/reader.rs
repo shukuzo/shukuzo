@@ -262,7 +262,7 @@ pub(crate) fn steps(
     scratch: &mut Charge,
 ) -> Result<Vec<Row>, StoreError> {
     let Some(states) = states else { return Ok(Vec::new()) };
-    let name = (kind.tag(), pallet);
+    let name = (kind.code(), pallet);
     let mut rows = Vec::new();
     let mut first = *states.start();
     let last = *states.end();
@@ -513,7 +513,7 @@ fn outer_end(
     end: u32,
 ) -> Result<u32, StoreError> {
     if state < end {
-        let key = (name.tag(), "");
+        let key = (name.code(), "");
         let mut changes = table.range((key, ("", state + 1))..=(key, ("", end)))?;
         if let Some((next, _)) = changes.next().transpose()? {
             return Ok(next.value().1.1 - 1);
@@ -567,35 +567,23 @@ impl Definitions {
         after: Option<&Resume<'_>>,
     ) -> Result<Self, StoreError> {
         let table = view.committed().read.open_table(code::declared::DECLARATIONS)?;
-        let end = ((kind.tag() + 1, ""), ("", 0));
+        let end = ((kind.code() + 1, ""), ("", 0));
         let rows = match after {
             Some(Resume { pallet, member, end: state }) => {
                 let bound = if *state >= through { u32::MAX } else { *state };
                 table.range((
-                    core::ops::Bound::Excluded(((kind.tag(), *pallet), (*member, bound))),
+                    core::ops::Bound::Excluded(((kind.code(), *pallet), (*member, bound))),
                     core::ops::Bound::Excluded(end),
                 ))?
             }
             None => {
-                let first = ((kind.tag(), ""), ("", 0));
+                let first = ((kind.code(), ""), ("", 0));
                 table.range(first..end)?
             }
         }
         .enumerate()
         .peekable();
         Ok(Self { table, rows, through })
-    }
-
-    /// Binds the value through its next outer change, skipping unchanged runs unless projected.
-    pub fn value_layout(
-        &self,
-        tree: &Tree,
-        definitions: &[Tree],
-        states: &RangeInclusive<u32>,
-        usage: ValueUse,
-        charge: &mut Charge,
-    ) -> Result<Option<(u32, [Layout; 2])>, StoreError> {
-        self.layout(References::reachable(tree, definitions), states, usage, charge)
     }
 
     /// Resolves a value's reachable references through their next change.
@@ -729,7 +717,7 @@ fn load_table<T: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), 
     member: &str,
     charge: &mut Charge,
 ) -> Result<Option<Row>, StoreError> {
-    let name = (kind.tag(), pallet);
+    let name = (kind.code(), pallet);
     let mut range = table.range((name, (member, 0))..=(name, (member, state)))?;
     let last = range.next_back().transpose()?;
     let Some((key, value)) = last else { return Ok(None) };
@@ -747,8 +735,8 @@ fn collect_indices<
     entries: &mut BTreeSet<Entry>,
     charge: &mut Charge,
 ) -> Result<(), StoreError> {
-    let start = (Kind::Index.tag(), "");
-    let end = (Kind::Index.tag() + 1, "");
+    let start = (Kind::Index.code(), "");
+    let end = (Kind::Index.code() + 1, "");
     let mut current = String::new();
     let mut active = false;
     for item in table.range((start, ("", 0))..(end, ("", 0)))? {
@@ -1476,8 +1464,8 @@ pub(crate) fn errors_at(
         unread: Vec::new(),
     };
 
-    let start = (Kind::Error.tag(), "");
-    let end = (Kind::Error.tag() + 1, "");
+    let start = (Kind::Error.code(), "");
+    let end = (Kind::Error.code() + 1, "");
     let mut current: Option<(String, String)> = None;
     let mut latest = None;
     let (mut names, mut bytes) = (charge.split(0), charge.split(0));

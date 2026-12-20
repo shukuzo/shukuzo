@@ -71,15 +71,12 @@ fn key_error(
 }
 
 pub(crate) fn signer<'encoded>(
-    signer: Option<&Signer>,
+    signer: &Signer,
     payload: &mut Payload<'encoded>,
     block: u32,
     position: u32,
     admit: &mut Charge,
 ) -> Result<Option<&'encoded [u8]>, StoreError> {
-    let Some(signer) = signer else {
-        return Err(at_input(block, IndexInput::Signer(position), StoreError::UnsupportedMetadata));
-    };
     signer.account(payload, admit).map_err(|error| {
         at_input(block, IndexInput::Signer(position), StoreError::from(error).reservation())
     })
@@ -87,14 +84,13 @@ pub(crate) fn signer<'encoded>(
 
 /// One wanted event file, its value domain, and its `(report_id, candidate_slot)` bindings.
 struct Target {
-    at: usize,
     domain: Arc<TypeDomain>,
     slots: Vec<(u32, usize)>,
 }
 
 const _: () = assert!(
-    size_of::<Target>() == 40,
-    "an event target holds its index, shared domain and slot bindings",
+    size_of::<Target>() == 32,
+    "an event target holds its shared domain and slot bindings",
 );
 
 /// The complete event record and the extent of its unique direct event member, for every Events
@@ -108,7 +104,7 @@ pub(crate) struct Events {
 impl Events {
     pub(crate) fn try_new(
         storage: &Resolved,
-        domains: &[(usize, &str, &Arc<TypeDomain>)],
+        domains: &[(&str, &Arc<TypeDomain>)],
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
         let declared::EventRecord { record, event, position: _ } = storage.event_record()?;
@@ -118,8 +114,8 @@ impl Events {
         }
         let mut targets = Vec::new();
         admit.reserve(&mut targets, domains.len())?;
-        for &(at, _, domain) in domains {
-            targets.push(Target { at, domain: Arc::clone(domain), slots: Vec::new() });
+        for &(_, domain) in domains {
+            targets.push(Target { domain: Arc::clone(domain), slots: Vec::new() });
         }
         let mut next_report: u32 = 1;
         let mut bind = admit.split(0);
@@ -140,9 +136,8 @@ impl Events {
         Ok(Self { program, outer, targets })
     }
 
-    /// Walks the event records of `value` once, handing each of the wanted files `takers` its
-    /// rows through `emit`, or the failure of a member only its index reads. A failure of the walk
-    /// itself is returned, the same input failing for every taker.
+    /// Visits every target in declaration order. A member error belongs to its target,
+    /// while a failed walk refuses all targets.
     pub(crate) fn values<
         'value,
         F: FnMut(usize, Result<Event<'value>, StoreError>) -> Result<bool, StoreError>,
@@ -150,7 +145,6 @@ impl Events {
         &self,
         block: u32,
         value: &'value [u8],
-        takers: &[usize],
         names: &mut Ordinals<[u8; 2]>,
         admit: &mut Charge,
         mut emit: F,
@@ -168,7 +162,6 @@ impl Events {
                     &Record { block, position, bytes: record },
                     found,
                     names,
-                    takers,
                     admit,
                     &mut emit,
                 ) {
@@ -198,7 +191,6 @@ impl Events {
         source: &Record<'value>,
         found: &[ScannedMember],
         names: &mut Ordinals<[u8; 2]>,
-        takers: &[usize],
         admit: &mut Charge,
         emit: &mut F,
     ) -> Result<bool, StoreError> {
@@ -218,15 +210,12 @@ impl Events {
         }
         names.push(Occurrence::EventNames, tags, block, position, &[]);
         let payload = event.range().start + 2;
-        for Target { at, domain, slots } in &self.targets {
-            if !takers.contains(at) {
-                continue;
-            }
+        for (at, Target { domain, slots }) in self.targets.iter().enumerate() {
             let mut scratch = admit.split(0);
             let values = match occurrences(domain, slots, source, members, payload, &mut scratch) {
                 Ok(values) => values,
                 Err(error @ StoreError::InvalidIndexInput { block: _, input: _, cause: _ }) => {
-                    if !emit(*at, Err(error))? {
+                    if !emit(at, Err(error))? {
                         return Ok(false);
                     }
                     continue;
@@ -235,7 +224,7 @@ impl Events {
             };
             for member in values {
                 admit.grow(member.len() + size_of::<Event<'_>>())?;
-                if !emit(*at, Ok(Event { member, tags, position }))? {
+                if !emit(at, Ok(Event { member, tags, position }))? {
                     return Ok(false);
                 }
             }
@@ -335,7 +324,7 @@ pub(crate) fn alignment_error(error: AlignmentError) -> StoreError {
 
 fn bind_aliases(
     site: &Site<'_>,
-    domains: &[(usize, &str, &Arc<TypeDomain>)],
+    domains: &[(&str, &Arc<TypeDomain>)],
     targets: &mut [Target],
     next_report: &mut u32,
     bind: &mut Charge,
@@ -343,7 +332,7 @@ fn bind_aliases(
     let Site::Stored(aliases) = *site else { return Ok(None) };
     let mut matched = false;
     // reason: `targets` was built with one entry per domain.
-    for ((_, path, _), target) in domains.iter().zip(targets) {
+    for ((path, _), target) in domains.iter().zip(targets) {
         let Some(&(_, slot)) = aliases.iter().find(|(alias, _)| alias.as_str() == *path) else {
             continue;
         };

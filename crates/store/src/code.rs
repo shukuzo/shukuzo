@@ -18,7 +18,7 @@ use crate::store::Lease;
 use crate::{Store, StoreError};
 
 /// The bytes of a runtime code hash.
-pub(crate) const HASH_BYTES: usize = 32;
+pub(crate) const HASH_BYTES: usize = H256::len_bytes();
 
 pub mod declared;
 pub(crate) mod history;
@@ -149,39 +149,16 @@ pub fn prepare<
     context: CallContext,
     charge: &mut Charge,
 ) -> Result<Vec<Run>, StoreError> {
-    project(sources, context, charge, Some)
-}
-
-/// Projects each coalesced run as its boundary is reached. The charge covers the collected
-/// rows, so a consumer of hashes retains only its projected values.
-pub fn project<
-    S: Borrow<Source>,
-    T,
-    Sources: IntoIterator<Item = (RangeInclusive<u32>, Option<S>)>,
-    Row: FnMut(Run) -> Option<T>,
->(
-    sources: Sources,
-    context: CallContext,
-    charge: &mut Charge,
-    mut row: Row,
-) -> Result<Vec<T>, StoreError> {
     let mut rows = Vec::new();
-    let mut previous = None;
     for (states, source) in sources {
         let selection = match source {
             Some(source) => source.borrow().prepare(context)?,
             None => None,
         };
         let run = Run { states, selection };
-        if previous.as_mut().is_some_and(|kept| merge(&run, kept)) {
-            continue;
+        if !rows.last_mut().is_some_and(|kept| merge(&run, kept)) {
+            history::push(&mut rows, run, charge)?;
         }
-        if let Some(last) = previous.replace(run).and_then(&mut row) {
-            history::push(&mut rows, last, charge)?;
-        }
-    }
-    if let Some(last) = previous.and_then(row) {
-        history::push(&mut rows, last, charge)?;
     }
     Ok(rows)
 }

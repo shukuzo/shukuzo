@@ -83,7 +83,7 @@ impl Envelope {
                 continue;
             };
             if let (Some((table, domain)), Some(rows)) = (&self.signer, &mut signers) {
-                let row = signer(Some(table), domain, &mut payload, number, position, &mut charge);
+                let row = signer(table, domain, &mut payload, number, position, &mut charge);
                 match supported(row)? {
                     Some(Some(member)) => {
                         rows.push(Occurrence::Signers, member, number, position, &[])
@@ -121,7 +121,6 @@ impl Envelope {
 struct EventSource {
     entry: Entry,
     scan: extract::Events,
-    takers: Vec<usize>,
     default: Option<Arc<[u8]>>,
 }
 
@@ -184,15 +183,14 @@ impl Schema {
             }
             let mut domains = Vec::with_capacity(indices.len());
             // reason: `paths` was built with one entry per key of `indices`.
-            for (at, (path, run)) in paths.iter().zip(indices.values()).enumerate() {
-                domains.push((at, path.as_str(), &run.domain));
+            for (path, run) in paths.iter().zip(indices.values()) {
+                domains.push((path.as_str(), &run.domain));
             }
             let compiled = supported(extract::Events::try_new(&storage, &domains, &mut charge))?;
             if let Some(scan) = compiled {
                 events = Some(EventSource {
                     entry,
                     scan,
-                    takers: (0..indices.len()).collect(),
                     default: storage.storage().root.default_value().map(Arc::from),
                 });
             }
@@ -206,24 +204,24 @@ impl Schema {
         value: Option<&[u8]>,
         output: &mut Block,
     ) -> Result<(), StoreError> {
-        let Some(EventSource { entry, scan: scanner, takers, default }) = &self.events else {
+        let Some(EventSource { entry, scan: scanner, default }) = &self.events else {
             return Ok(());
         };
-        let mut rows: Vec<_> = takers.iter().map(|_| Some(items::Ordinals::default())).collect();
+        let mut rows: Vec<_> =
+            self.indices.keys().map(|_| Some(items::Ordinals::default())).collect();
         let mut names = items::Ordinals::default();
         if let (Some(value), _) | (None, Some(value)) = (value, default.as_deref()) {
             let mut charge = Charge::default();
-            let walked =
-                scanner.values(number, value, takers, &mut names, &mut charge, |at, row| {
-                    let target = rows.get_mut(at).expect("each event target has one output");
-                    if let Some(current) = target {
-                        match supported(row)? {
-                            Some(event) => current.event(number, event),
-                            None => *target = None,
-                        }
+            let walked = scanner.values(number, value, &mut names, &mut charge, |at, row| {
+                let target = rows.get_mut(at).expect("each event target has one output");
+                if let Some(current) = target {
+                    match supported(row)? {
+                        Some(event) => current.event(number, event),
+                        None => *target = None,
                     }
-                    Ok(true)
-                });
+                }
+                Ok(true)
+            });
             if supported(walked)?.is_none() {
                 return Ok(());
             }
@@ -255,7 +253,7 @@ fn signer_entry() -> Entry {
 }
 
 fn signer<'body>(
-    table: Option<&Signer>,
+    table: &Signer,
     domain: &TypeDomain,
     payload: &mut Payload<'body>,
     number: u32,
@@ -287,10 +285,8 @@ fn keys(
             }
         }
         let entry = Entry::Main(Entry::of(key).into_owned());
-        let Some(Source::Keys { storage, keys, positions }) = run.sources.get(&entry) else {
-            continue;
-        };
-        let declaration = Some(KeyDeclaration { storage, keys, positions, domain: &run.domain });
+        let Some(source) = KeyDeclaration::get(run, &entry) else { continue };
+        let declaration = Some(source);
         Transition {
             entry: &entry,
             key,
@@ -307,18 +303,6 @@ fn keys(
     items::pack(rows, before.as_deref().unwrap_or(&slots), &slots)
 }
 
-fn derive<F: FnOnce(&mut Block) -> Result<(), StoreError>>(
-    schema: &Schema,
-    number: u32,
-    body: &[u8],
-    state: F,
-) -> Result<Block, StoreError> {
-    let mut output = Block::default();
-    schema.envelope.body(body, number, &mut output)?;
-    state(&mut output)?;
-    Ok(output)
-}
-
 pub(crate) fn imported<F: FnOnce(&[u8]) -> Result<Option<Vec<u8>>, StoreError>>(
     write: &redb::WriteTransaction,
     number: u32,
@@ -331,13 +315,12 @@ pub(crate) fn imported<F: FnOnce(&[u8]) -> Result<Option<Vec<u8>>, StoreError>>(
         (_, Some(bytes)) => (Schema::default(), bytes),
         (_, None) => return Ok(None),
     };
-    derive(&schema, number, body, |output| {
-        if let Some(Entry::Main(key)) = schema.events.as_ref().map(|source| &source.entry) {
-            schema.event_rows(number, value(key.bytes())?.as_deref(), output)?;
-        }
-        Ok(())
-    })
-    .map(Some)
+    let mut output = Block::default();
+    schema.envelope.body(body, number, &mut output)?;
+    if let Some(Entry::Main(key)) = schema.events.as_ref().map(|source| &source.entry) {
+        schema.event_rows(number, value(key.bytes())?.as_deref(), &mut output)?;
+    }
+    Ok(Some(output))
 }
 
 pub(crate) fn finalized<F: FnOnce() -> Result<BlockTrie, StoreError>>(
@@ -365,56 +348,52 @@ pub(crate) fn finalized<F: FnOnce() -> Result<BlockTrie, StoreError>>(
     let previous = head.schema.as_ref();
     let mut state = None;
     let mut parent = Some(parent);
-    let output = derive(&schema, number, body, |output| {
-        if let Some(Entry::Main(key)) = schema.events.as_ref().map(|item| &item.entry) {
-            let entry = key.bytes();
-            if let Some(at) = generation::written(&block.changes, None, entry) {
-                head.events = block.changes.storage_value(at).map(Arc::from);
-            } else if fresh
-                || previous.is_none_or(|prior| {
-                    prior.events.as_ref().map(|item| &item.entry)
-                        != schema.events.as_ref().map(|item| &item.entry)
-                })
-            {
-                let trie = parent.take().expect("the event read takes the parent first")()?;
-                head.events = trie.flat().get(None, entry)?.map(|value| Arc::from(value.bytes));
-                state = Some(trie);
-            }
-            schema.event_rows(number, head.events.as_deref(), output)?;
-        } else {
-            head.events = None;
+    let mut output = Block::default();
+    schema.envelope.body(body, number, &mut output)?;
+    if let Some(Entry::Main(key)) = schema.events.as_ref().map(|item| &item.entry) {
+        let entry = key.bytes();
+        if let Some(at) = generation::written(&block.changes, None, entry) {
+            head.events = block.changes.storage_value(at).map(Arc::from);
+        } else if fresh
+            || previous.is_none_or(|prior| {
+                prior.events.as_ref().map(|item| &item.entry)
+                    != schema.events.as_ref().map(|item| &item.entry)
+            })
+        {
+            let trie = parent.take().expect("the event read takes the parent first")()?;
+            head.events = trie.flat().get(None, entry)?.map(|value| Arc::from(value.bytes));
+            state = Some(trie);
         }
-        let replaced = previous.filter(|prior| !Arc::ptr_eq(prior, &schema));
-        for (logical, run) in &schema.indices {
-            if number == first {
-                break;
-            }
-            let prior = replaced.and_then(|old| old.indices.get(logical));
-            if replaced.is_some() && changed(prior, run, &mut state, &mut parent)? {
-                let _ = output.0.insert(Occurrence::Keys.entry(logical)?, Rows::Pending);
-                continue;
-            }
-            if let Some(rows) = supported(keys(block, prior, run))? {
-                let _ = output.0.insert(Occurrence::Keys.entry(logical)?, Rows::Ready(rows));
-            }
+        schema.event_rows(number, head.events.as_deref(), &mut output)?;
+    } else {
+        head.events = None;
+    }
+    let replaced = previous.filter(|prior| !Arc::ptr_eq(prior, &schema));
+    for (logical, run) in &schema.indices {
+        if number == first {
+            break;
         }
-        Ok(())
-    })?;
+        let prior = replaced.and_then(|old| old.indices.get(logical));
+        if replaced.is_some() && changed(prior, run, &mut state, &mut parent)? {
+            let _ = output.0.insert(Occurrence::Keys.entry(logical)?, Rows::Pending);
+            continue;
+        }
+        if let Some(rows) = supported(keys(block, prior, run))? {
+            let _ = output.0.insert(Occurrence::Keys.entry(logical)?, Rows::Ready(rows));
+        }
+    }
     head.changed =
         generation::written(&block.changes, None, sp_storage::well_known_keys::CODE).is_some();
     head.schema = Some(schema);
     Ok(output)
 }
 
-fn changed<F: FnOnce() -> Result<BlockTrie, StoreError>>(
+pub(crate) fn changed<F: FnOnce() -> Result<BlockTrie, StoreError>>(
     prior: Option<&IndexRun>,
     run: &IndexRun,
     state: &mut Option<BlockTrie>,
     parent: &mut Option<F>,
 ) -> Result<bool, StoreError> {
-    if crate::import::index::same(prior, Some(run)) {
-        return Ok(false);
-    }
     let Some(prior) = prior else { return Ok(true) };
     if !prior.domain.same_encoding(&run.domain) {
         return Ok(true);
@@ -455,8 +434,6 @@ fn changed<F: FnOnce() -> Result<BlockTrie, StoreError>>(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Arc;
-
     use shukuzo_core::extrinsic::table::{Payload, Signer};
     use shukuzo_core::merkle::Entry;
 
@@ -467,7 +444,7 @@ pub(crate) mod tests {
 
     pub(crate) fn body_row(
         index: &Entry,
-        table: Option<&Arc<Signer>>,
+        table: &Signer,
         encoded: &[u8],
         block: u32,
         position: u32,
@@ -478,7 +455,7 @@ pub(crate) mod tests {
         let domain = TypeDomain::account(&mut tests::admission())?;
         let mut rows = items::Ordinals::default();
         if let Some(member) = derive::signer(
-            table.map(Arc::as_ref),
+            table,
             &domain,
             &mut Payload::encoded(encoded).map_err(|error| {
                 extract::at_input(block, IndexInput::Signer(position), StoreError::from(error))

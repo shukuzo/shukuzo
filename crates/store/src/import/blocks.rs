@@ -201,34 +201,6 @@ impl Blocks {
         if header.hash() == self.at.1 { Ok(()) } else { Err(StoreError::RecordMismatch) }
     }
 
-    /// Checks header coverage in the captured catalogue and open rows without decoding payloads.
-    pub fn require_headers(&self, blocks: &RangeInclusive<u32>) -> Result<(), StoreError> {
-        let at = &self.headers;
-        let kind = Kind::Chain(file::Chain::Block);
-        let last = u64::from(*blocks.end());
-        let mut next = u64::from((*blocks.start()).max(1));
-        // Bound: each header or closed range advances `next` until it exceeds `last`.
-        while next <= last {
-            // reason: `last` is a u32 block number.
-            let number = u32::try_from(next).expect("a requested block fits its number type");
-            let closed = at
-                .files
-                .nearest(&kind, ..=number, Direction::Reverse)
-                .map(|(_, record)| *record.record().range.blocks().end())
-                .filter(|end| *end >= number);
-            next = match closed {
-                Some(end) => u64::from(end) + 1,
-                None => {
-                    if crate::block::at(&at.rows, number, at.committed)?.is_none() {
-                        return Err(StoreError::MissingHeader { block: number });
-                    }
-                    next + 1
-                }
-            };
-        }
-        Ok(())
-    }
-
     /// Each step yields its row with the bytes the row holds, which the caller admits.
     /// `reads` accumulates this iterator's native header reads, including failed point reads.
     /// Genesis and headers kept in the flat tables contribute no native reads.

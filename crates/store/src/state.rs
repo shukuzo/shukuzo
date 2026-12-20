@@ -205,10 +205,6 @@ impl Lineage {
         Ok(Arc::new(Self::new(blocks.into_boxed_slice())))
     }
 
-    pub(crate) fn payloads(&self) -> Vec<Arc<Changes>> {
-        Vec::from(&*self.payloads)
-    }
-
     /// The captured payloads in block order.
     pub(crate) fn changes(&self) -> &[Arc<Changes>] {
         &self.payloads
@@ -657,46 +653,9 @@ impl BlockTrie {
         prefix: &Prefix<'_>,
         charge: &mut Charge,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let flat = self.flat();
         charge
             .grow(4 * prefix.0.len() + child.map(|info| info.storage_key().len()).unwrap_or(0))?;
-        if let Some(head) = flat.head() {
-            let trie = match child {
-                Some(child) => {
-                    let Some(trie) = head.children.get(child.storage_key()) else {
-                        return Ok(None);
-                    };
-                    trie
-                }
-                None => &head.main,
-            };
-            let held = parking_lot::Mutex::new(charge.split(0));
-            let rows = TrieRows { state: flat, child, held: Some(&held) };
-            let node = trie.node(hash, prefix, &rows)?;
-            charge.absorb(held.into_inner());
-            return Ok(node);
-        }
-        if let Some(value) = flat.cache.read(hash, charge)? {
-            return Ok(Some(value));
-        }
-        let mut workspace = charge.split(0);
-        let mut pass = crate::import::Pass::default();
-        let mut lengths = (0, 0);
-        let result = flat.historical_node(child, hash, prefix, charge, &mut |key, value| {
-            pass.row(&workspace, key + value + 1)?;
-            if key > lengths.0 || value > lengths.1 {
-                lengths = (lengths.0.max(key), lengths.1.max(value));
-                workspace.resize(crate::verify::trie_workspace(
-                    lengths.0,
-                    lengths.1,
-                    usize::MAX,
-                )?)?;
-            }
-            Ok(())
-        })?;
-        // The rebuild workspace includes the returned encoded node until it is sent.
-        charge.absorb(workspace);
-        Ok(result)
+        self.flat().lookup_node(child, hash, prefix, Some(charge))
     }
 
     pub(crate) fn flat(&self) -> &FlatStorage {
@@ -1018,15 +977,6 @@ impl FlatStorage {
         }
     }
 
-    /// The captured finalized base and the selected transitions above it.
-    pub(crate) fn resolved(&self) -> (Option<u32>, Vec<Arc<Changes>>) {
-        let payloads = match &self.unfinalized {
-            Some(applied) => applied.source.payloads(),
-            None => Vec::new(),
-        };
-        (self.at.map(|at| at.number), payloads)
-    }
-
     /// The merkle values held without reconstruction: an unfinalized block's or the head's.
     pub(crate) fn held_merkle(&self) -> Option<&MerkleValues> {
         match &self.unfinalized {
@@ -1052,7 +1002,7 @@ impl FlatStorage {
         hash: &H256,
         prefix: &Prefix<'_>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.overlay().pause(OverlayEvent::Classified);
+        self.core().held.pause(OverlayEvent::Classified);
         let position = match child {
             Some(child) => (
                 // reason: the `KeySpacedDBMut` wrapper prepends `child.keyspace()` to each prefix.
@@ -1064,28 +1014,7 @@ impl FlatStorage {
             ),
             None => *prefix,
         };
-        let Some(head) = self.head() else {
-            if let Some(value) = self.cache.get(hash) {
-                return Ok(Some(value));
-            }
-            let value = self.historical_node(
-                child,
-                hash,
-                &position,
-                &mut Charge::default(),
-                &mut |_, _| Ok(()),
-            )?;
-            return if value.is_none() && child.is_none() {
-                self.keyspaced_node(hash, prefix)
-            } else {
-                Ok(value)
-            };
-        };
-        if let Some(child) = child {
-            let Some(trie) = head.children.get(child.storage_key()) else { return Ok(None) };
-            return trie.node(hash, &position, &self.rows(Some(child)));
-        }
-        head.node(self, hash, prefix)
+        self.lookup_node(child, hash, &position, None)
     }
 
     /// The tries of this state, where the store keeps them: at the drained block and above.
@@ -1149,7 +1078,75 @@ impl FlatStorage {
         child: Option<&ChildInfo>,
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
     ) -> Result<Rows, StoreError> {
-        self.rows_of(child, bounds, self.branch())
+        Ok(Rows(Some(self.pair_rows(child, bounds, self.branch())?)))
+    }
+
+    /// The selected transitions above the captured finalized base.
+    fn changes(&self) -> &[Arc<Changes>] {
+        match &self.unfinalized {
+            Some(applied) => applied.source.changes(),
+            None => &[],
+        }
+    }
+
+    /// The SDK may pass a child keyspace in a main prefix. A charged read always names its trie.
+    fn lookup_node(
+        &self,
+        child: Option<&ChildInfo>,
+        hash: &H256,
+        prefix: &Prefix<'_>,
+        mut charge: Option<&mut Charge>,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(head) = self.head() {
+            let trie = match child {
+                Some(child) => {
+                    let Some(trie) = head.children.get(child.storage_key()) else {
+                        return Ok(None);
+                    };
+                    trie
+                }
+                None if charge.is_none() => return head.node(self, hash, prefix),
+                None => &head.main,
+            };
+            let Some(charge) = charge else { return trie.node(hash, prefix, &self.rows(child)) };
+            let held = parking_lot::Mutex::new(charge.split(0));
+            let rows = TrieRows { state: self, child, held: Some(&held) };
+            let node = trie.node(hash, prefix, &rows)?;
+            charge.absorb(held.into_inner());
+            return Ok(node);
+        }
+        let cached = match &mut charge {
+            Some(charge) => self.cache.read(hash, charge)?,
+            None => self.cache.get(hash),
+        };
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        let mut workspace = charge.as_mut().map(|charge| charge.split(0));
+        let mut uncharged = Charge::default();
+        let charge = charge.unwrap_or(&mut uncharged);
+        let mut pass = crate::import::Pass::default();
+        let mut lengths = (0, 0);
+        let result = self.historical_node(child, hash, prefix, charge, &mut |key, value| {
+            let Some(workspace) = &mut workspace else { return Ok(()) };
+            pass.row(workspace, key + value + 1)?;
+            if key > lengths.0 || value > lengths.1 {
+                lengths = (lengths.0.max(key), lengths.1.max(value));
+                workspace.resize(crate::verify::trie_workspace(
+                    lengths.0,
+                    lengths.1,
+                    usize::MAX,
+                )?)?;
+            }
+            Ok(())
+        })?;
+        if let Some(workspace) = workspace {
+            // The rebuild workspace includes the returned encoded node until it is sent.
+            charge.absorb(workspace);
+        } else if result.is_none() && child.is_none() {
+            return self.keyspaced_node(hash, prefix);
+        }
+        Ok(result)
     }
 
     /// The layers of this state, or of the finalized state beneath any held chain where `branch`
@@ -1429,7 +1426,7 @@ impl FlatStorage {
             }
             _ => entries(child, bounds, || Ok(self.held()?.clone()))?,
         };
-        let rows = self.history_rows(entries, bounds, self.branch())?;
+        let rows = self.scan(entries, bounds, self.branch())?.rows();
         self.advance_cursor(Box::new(ReadCursor { child: child.cloned(), rows, position: None }))
     }
 
@@ -1441,19 +1438,6 @@ impl FlatStorage {
         Ok(next)
     }
 
-    /// The rows within `bounds` of the state whose held part is `branch`: this state, or the
-    /// finalized state beneath any held chain.
-    fn rows_of(
-        &self,
-        child: Option<&ChildInfo>,
-        bounds: &(Bound<&[u8]>, Bound<&[u8]>),
-        branch: &Arc<Branch>,
-    ) -> Result<Rows, StoreError> {
-        let current = self.pair_rows(child, bounds, branch)?;
-        let ended = crate::store::inverted(&bounds.0, &bounds.1);
-        Ok(Rows { current: Some(Current::Pairs { rows: current, next: None }), last: None, ended })
-    }
-
     fn pair_rows(
         &self,
         child: Option<&ChildInfo>,
@@ -1461,26 +1445,19 @@ impl FlatStorage {
         branch: &Arc<Branch>,
     ) -> Result<kept::HistoryRows<crate::file::raw::Row>, StoreError> {
         let entries = entries(child, bounds, || Ok(self.held()?.clone()))?;
-        self.history_rows(entries, bounds, branch)
+        Ok(self.scan(entries, bounds, branch)?.rows())
     }
 
-    fn history_rows(
+    fn scan(
         &self,
         entries: kept::Entries,
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
         branch: &Arc<Branch>,
-    ) -> Result<kept::HistoryRows<crate::file::raw::Row>, StoreError> {
-        let genesis = self.chain.genesis_hash();
-        if matches!(entries, kept::Entries::Single(_) | kept::Entries::First(_))
-            && self.merkle.get().is_none()
-        {
-            let _ = self.position()?;
-        }
-        let layers = self.layers(branch);
-        kept::HistoryRows::of(
+    ) -> Result<kept::Scan, StoreError> {
+        kept::Scan::open(
             &self.publication,
-            &genesis,
-            layers,
+            &self.chain.genesis_hash(),
+            self.layers(branch),
             entries,
             self.publication.budget(),
             bounds,
@@ -1488,129 +1465,23 @@ impl FlatStorage {
     }
 }
 
-/// A state's rows, with one position shared by key and pair iteration.
-pub struct Rows {
-    current: Option<Current>,
-    /// The last key handed out, after which a change of read mode resumes.
-    last: Option<Vec<u8>>,
-    ended: bool,
-}
+/// Owned pairs from one captured state, in key order.
+pub struct Rows(Option<kept::HistoryRows<crate::file::raw::Row>>);
 
 impl core::fmt::Debug for Rows {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Rows")
-            .field("last", &self.last)
-            .field("ended", &self.ended)
-            .finish_non_exhaustive()
-    }
-}
-
-enum Current {
-    /// Pairs, and the pair read ahead while a change to keys waits for the batch's last.
-    Pairs {
-        rows: kept::HistoryRows<crate::file::raw::Row>,
-        next: Option<StoragePair>,
-    },
-    Keys(kept::HistoryRows<crate::file::raw::KeyRow>),
-}
-
-/// A row of a walk, owned: the key, and its value with the threshold flag or `None` for a
-/// projection to keys.
-struct ReadRow {
-    key: Vec<u8>,
-    value: Option<StorageBytes<Vec<u8>>>,
-}
-
-/// What a step hands out: keys alone, or keys with their values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadMode {
-    Keys,
-    Pairs,
-}
-
-impl Current {
-    fn next(&mut self) -> Result<Option<ReadRow>, StoreError> {
-        Ok(match self {
-            Self::Pairs { rows, next } => {
-                let row = match next.take() {
-                    row @ Some(_) => row,
-                    None => rows.next(),
-                };
-                row.transpose()?.map(|(key, value)| ReadRow { key, value: Some(value) })
-            }
-            Self::Keys(rows) => {
-                rows.next().transpose()?.map(|(key, ())| ReadRow { key, value: None })
-            }
-        })
-    }
-}
-
-impl Rows {
-    pub(crate) fn next_key(&mut self) -> Option<Result<Vec<u8>, StoreError>> {
-        self.step(ReadMode::Keys).map(|row| row.map(|step| step.key))
-    }
-
-    /// Projects the rows to pairs for `Pairs`, or to keys once no pair is buffered.
-    fn project(&mut self, projection: ReadMode) -> Result<(), StoreError> {
-        let projected = match &mut self.current {
-            Some(Current::Keys(_)) => projection == ReadMode::Pairs,
-            Some(Current::Pairs { rows, next }) if projection == ReadMode::Keys => {
-                if next.is_none() {
-                    *next = rows.buffered();
-                }
-                next.is_none()
-            }
-            Some(Current::Pairs { rows: _, next: _ }) | None => false,
-        };
-        if projected {
-            let after = self.last.as_deref();
-            self.current = Some(match self.current.take().expect("a live cursor keeps its rows") {
-                Current::Keys(rows) => Current::Pairs { rows: rows.project(after)?, next: None },
-                Current::Pairs { rows, next: _ } => Current::Keys(rows.project(after)?),
-            });
-        }
-        Ok(())
-    }
-
-    fn step(&mut self, projection: ReadMode) -> Option<Result<ReadRow, StoreError>> {
-        if self.ended {
-            return None;
-        }
-        let result = (|| {
-            self.project(projection)?;
-            let current =
-                self.current.as_mut().expect("a live cursor keeps its rows until it ends");
-            let next = current.next()?;
-            if let Some(row) = &next {
-                self.remember(&row.key);
-            }
-            Ok(next)
-        })();
-        if !matches!(result, Ok(Some(_))) {
-            self.ended = true;
-            self.current = None;
-        }
-        result.transpose()
-    }
-
-    /// Records `key` as the last key handed out.
-    fn remember(&mut self, key: &[u8]) {
-        match &mut self.last {
-            Some(last) => {
-                last.clear();
-                last.extend_from_slice(key);
-            }
-            None => self.last = Some(Vec::from(key)),
-        }
+        f.debug_struct("Rows").field("ended", &self.0.is_none()).finish_non_exhaustive()
     }
 }
 
 impl Iterator for Rows {
     type Item = StoragePair;
     fn next(&mut self) -> Option<Self::Item> {
-        self.step(ReadMode::Pairs).map(|row| {
-            row.map(|step| (step.key, step.value.expect("a pair step projects its value")))
-        })
+        let next = self.0.as_mut()?.next();
+        if !matches!(next, Some(Ok(_))) {
+            self.0 = None;
+        }
+        next
     }
 }
 

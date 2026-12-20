@@ -7,7 +7,6 @@ use parity_scale_codec::Encode as _;
 use redb::{
     ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _, TableDefinition,
 };
-use sp_core::H256;
 
 use crate::error::VersionedArtifact;
 use crate::store::FileBackend;
@@ -16,14 +15,15 @@ use crate::{Store, StoreError};
 
 /// The most live duplicate identities the store's request ledger keeps. Every row belongs to
 /// one SDK protocol, peer and request identity; retries of the same tuple reuse its row.
-/// The cap applies across all protocols and across restarts.
+/// The cap applies across all protocols and across restarts. Block rows retire once finality
+/// passes them; state rows have no retire path in production.
 const MAX_LIVE_REQUEST_IDENTITIES: u64 = 1 << 20;
 
 /// A request's key: its protocol, its peer, then its identity. Stored in the layout of the tuple
 /// of its fields in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RequestKey<'key> {
-    /// [`BLOCK`], [`WARP`] or the hash of the block whose state is requested.
+    /// [`BLOCK`] or the hash of the block whose state is requested.
     protocol: &'key [u8],
     peer: &'key [u8],
     request: &'key [u8],
@@ -81,7 +81,6 @@ const REQUESTS: TableDefinition<'static, RequestKey<'static>, (u32, u8)> =
     TableDefinition::new("state_requests");
 // reason: a one-byte protocol cannot be a state request's block hash.
 const BLOCK: &[u8] = &[0];
-const WARP: &[u8] = &[1];
 
 /// Whether an existing ledger's regular file and persisted format can be opened.
 pub(crate) fn check_existing(
@@ -209,21 +208,11 @@ impl Requests {
         self.reserve_key(&RequestKey { protocol: BLOCK, peer, request }, number)
     }
 
-    /// Reserves a warp proof request from `begin` before transmission.
-    pub fn reserve_warp(&self, peer: &[u8], number: u32, begin: &H256) -> Result<bool, StoreError> {
-        self.reserve_key(&RequestKey { protocol: WARP, peer, request: begin.as_bytes() }, number)
-    }
-
-    /// Forgets a block request for every peer after flushed progress makes it unreachable on restart.
-    /// `request` is the same SDK duplicate identity supplied to `reserve_block`.
-    pub fn retire_block(&self, request: &[u8]) -> Result<(), StoreError> {
-        self.retire(BLOCK, Some(request))
-    }
-
-    /// Retires block identities their owner proves unreachable after durable progress. Every
-    /// matching count leaves in one flushed transaction; a failed check aborts all removals.
-    /// State and warp identities are not considered.
-    pub fn retire_blocks<F: FnMut(&[u8]) -> Result<bool, StoreError>>(
+    /// Retires block identities their owner proves unreachable after durable progress, handing
+    /// each row's request key and recorded block number to `unreachable`. Every matching count
+    /// leaves in one flushed transaction; a failed check aborts all removals. State identities are
+    /// not considered.
+    pub fn retire_blocks<F: FnMut(&[u8], u32) -> Result<bool, StoreError>>(
         &self,
         mut unreachable: F,
     ) -> Result<(), StoreError> {
@@ -236,11 +225,11 @@ impl Requests {
             // Stream its rows without retaining an allocation for every historical identity.
             let start = RequestKey { protocol: BLOCK, peer: &[], request: &[] };
             let end = RequestKey { protocol: &[0, 0], peer: &[], request: &[] };
-            for row in rows.extract_from_if(start..end, |key, _| {
+            for row in rows.extract_from_if(start..end, |key, (number, _)| {
                 if failed.is_some() {
                     return false;
                 }
-                match unreachable(key.request) {
+                match unreachable(key.request, number) {
                     Ok(unreachable) => unreachable,
                     Err(error) => {
                         failed = Some(error);
@@ -259,16 +248,6 @@ impl Requests {
             return Ok(());
         }
         crate::sync::commit(write, &self.writes)
-    }
-
-    /// Forgets a warp proof request after flushed target import makes it unreachable on restart.
-    pub fn retire_warp(&self, begin: &H256) -> Result<(), StoreError> {
-        self.retire(WARP, Some(begin.as_bytes()))
-    }
-
-    /// Forgets every cursor after the received state's durable seed or import can recover it.
-    pub fn retire_state(&self, block: &H256) -> Result<(), StoreError> {
-        self.retire(block.as_bytes(), None)
     }
 
     fn reserve_key(&self, key: &RequestKey<'_>, number: u32) -> Result<bool, StoreError> {
@@ -303,24 +282,6 @@ impl Requests {
         }
         crate::sync::commit(write, &self.writes)?;
         Ok(true)
-    }
-
-    fn retire(&self, protocol: &[u8], request: Option<&[u8]>) -> Result<(), StoreError> {
-        let write = self.db.begin_write()?;
-        let mut removed = false;
-        {
-            let mut rows = write.open_table(REQUESTS)?;
-            for row in rows.extract_if(|key, _| {
-                key.protocol == protocol && request.is_none_or(|request| key.request == request)
-            })? {
-                let _ = row?;
-                removed = true;
-            }
-        }
-        if !removed {
-            return Ok(());
-        }
-        crate::sync::commit(write, &self.writes)
     }
 }
 

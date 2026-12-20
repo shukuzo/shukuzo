@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
-use parity_scale_codec::DecodeAll as _;
 use sc_network::{PeerId, ReputationChange};
 use sc_network_common::sync::message::{BlockAttributes, Direction};
 use sc_network_sync::SyncEvent;
@@ -22,7 +21,7 @@ use sp_runtime::Justifications;
 use tokio::sync::watch;
 
 use crate::fetch::{Answer, Delivery, Fetch, Hold, Reply, Served, Target, Window};
-use crate::request::{Downloader, rep};
+use crate::request::{Decoded, Downloader, rep};
 
 #[cfg(test)]
 mod tests;
@@ -113,7 +112,7 @@ impl Response {
     /// top that fit beside the proofs already held. Local occupancy never refuses block data.
     fn try_new(
         peer: &PeerId,
-        mut blocks: Vec<sc_network_sync::BlockData>,
+        mut blocks: Vec<Decoded>,
         budget: Occupancy,
         elapsed: Duration,
         byte_budget: Occupancy,
@@ -122,14 +121,10 @@ impl Response {
         let Occupancy { holding: holding_bytes, limit: byte_limit } = byte_budget;
         let mut justifications = BTreeMap::new();
         for block in &mut blocks {
-            let proof = {
-                let proof = legacy(block)?;
-                proof.and_then(|proofs| {
-                    proofs.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
-                })
-            };
-            if let Some(proof) = proof {
-                let header = header(block)?;
+            if let Some(proof) = block.justifications.take().and_then(|proofs| {
+                proofs.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
+            }) {
+                let Some(header) = block.header.as_ref() else { return Err(rep::BAD_RESPONSE) };
                 let _ = justifications.insert(header.number, (header.hash(), proof, *peer));
             }
         }
@@ -905,7 +900,9 @@ impl Backfill {
         let holding = self.held.len() + waiting;
         let holding_bytes = justification_bytes(&self.held) + waiting_bytes;
         received(&response, counts);
-        match crate::fetch::served(response, &peer, window.blocks, handlers) {
+        let fields =
+            BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
+        match crate::fetch::served(response, &peer, window.blocks, fields, handlers) {
             Served::Blocks(blocks) => match Response::try_new(
                 &peer,
                 blocks,
@@ -944,7 +941,7 @@ impl Backfill {
         self.fetch.hold(&Hold { target: answer.target, peer: answer.peer, blocks: 1 }, &answer);
         let Answer { target: _, peer, response, elapsed } = answer;
         received(&response, counts);
-        match crate::fetch::served(response, &peer, 1, handlers) {
+        match crate::fetch::served(response, &peer, 1, BlockAttributes::JUSTIFICATION, handlers) {
             Served::Blocks(blocks) => {
                 counts.send_modify(|counts| counts.held += 1);
                 required.state = Proof::Verifying;
@@ -990,17 +987,19 @@ fn verify(
     store: Arc<Store>,
     number: u32,
     sender: &PeerId,
-    blocks: Vec<sc_network_sync::BlockData>,
+    blocks: Vec<Decoded>,
     elapsed: Duration,
 ) -> impl Future<Output = Result<Done, BackfillError>> + 'static {
     let peer = *sender;
     async move {
-        let blocks = match with_proofs(blocks) {
-            Ok(blocks) => blocks,
-            Err(change) => return Ok(Done::Proof { number, peer, elapsed, kept: Err(change) }),
-        };
+        let mut pairs = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            if let Some(hash) = block.hash {
+                pairs.push((hash, block.justifications));
+            }
+        }
         let kept = crate::blocking::run(move || {
-            let [(hash, proofs)] = blocks.as_slice() else { return Ok(Err(rep::BAD_MESSAGE)) };
+            let [(hash, proofs)] = pairs.as_slice() else { return Ok(Err(rep::BAD_MESSAGE)) };
             if sp_blockchain::HeaderBackend::hash(&*store, number)
                 .map_err(shukuzo_store::StoreError::from)?
                 != Some(*hash)
@@ -1013,7 +1012,7 @@ fn verify(
             let refused = if has_proof { rep::VERIFICATION_FAIL } else { rep::BAD_RESPONSE };
             let top = store.justified()?.ok_or(shukuzo_store::StoreError::MissingWarpTarget)?;
             // A checkpoint mismatch is a terminal store error, never a peer refusal.
-            Ok::<_, shukuzo_store::StoreError>(match store.settle_justifications(top, &blocks)? {
+            Ok::<_, shukuzo_store::StoreError>(match store.settle_justifications(top, &pairs)? {
                 Settlement::InvalidJustification(_) => Err(rep::VERIFICATION_FAIL),
                 Settlement::JustificationRequired(at) if at == number => Err(refused),
                 Settlement::JustificationRequired(_) | Settlement::Settled(_) => Ok(number),
@@ -1022,22 +1021,6 @@ fn verify(
         .await??;
         Ok(Done::Proof { number, peer, elapsed, kept })
     }
-}
-
-/// The hash and the justifications of each of `blocks`, or the reputation change of the peer
-/// that sent one that does not decode.
-fn with_proofs(
-    blocks: Vec<sc_network_sync::BlockData>,
-) -> Result<Vec<(H256, Option<Justifications>)>, ReputationChange> {
-    let mut proven = Vec::with_capacity(blocks.len());
-    for mut block in blocks {
-        let Ok(hash) = H256::decode_all(&mut block.hash.as_slice()) else {
-            return Err(rep::BAD_MESSAGE);
-        };
-        let proofs = legacy(&mut block)?;
-        proven.push((hash, proofs));
-    }
-    Ok(proven)
 }
 
 /// A store result, with an input the store refuses as its source's fault handed back as the
@@ -1073,44 +1056,4 @@ fn waiting_proofs(windows: &BTreeMap<u32, Window<Response>>) -> (usize, usize) {
 
 fn justification_bytes(proofs: &JustificationsHeld) -> usize {
     proofs.values().map(|(_, proof, _)| proof.len()).sum()
-}
-
-pub(crate) fn header(
-    block: &sc_network_sync::BlockData,
-) -> Result<shukuzo_core::block::Header, ReputationChange> {
-    if block.header.is_empty() {
-        return Err(rep::BAD_RESPONSE);
-    }
-    let Ok(header) = crate::request::decode_all(&block.header) else {
-        return Err(rep::BAD_MESSAGE);
-    };
-    Ok(header)
-}
-
-/// A served block's justifications, taken out of `block`; a peer that does not support multiple
-/// justifications sends GRANDPA's alone, as sync maps it (`chain_sync.rs`
-/// `legacy_justification_mapping`).
-pub(crate) fn legacy(
-    block: &mut sc_network_sync::BlockData,
-) -> Result<Option<Justifications>, ReputationChange> {
-    let justifications = core::mem::take(&mut block.justifications);
-    let justification = core::mem::take(&mut block.justification);
-    let multiple = if justifications.is_empty() {
-        None
-    } else {
-        let Ok(multiple) = crate::request::decode_all::<Justifications>(&justifications) else {
-            return Err(rep::BAD_MESSAGE);
-        };
-        Some(multiple)
-    };
-    let single = if !justification.is_empty() || block.is_empty_justification {
-        Some(justification)
-    } else {
-        None
-    };
-    Ok(match multiple {
-        Some(multiple) => Some(multiple),
-        None => single
-            .map(|proof| Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))),
-    })
 }

@@ -1,7 +1,6 @@
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::FileTypeExt as _;
 use std::sync::Arc;
 
 use redb::{ReadableDatabase as _, ReadableTable as _};
@@ -14,9 +13,6 @@ use crate::pruning::Pruning;
 use crate::{Store, StoreError};
 
 const PRUNE_SELECTIONS: usize = 2;
-
-/// The length of a content-named file's name: a hex-encoded 32-byte hash.
-const HASH_NAME_LEN: usize = 64;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -46,21 +42,9 @@ pub(crate) fn committed(
     Some(first(&head, states, published.first_kept)..=end)
 }
 
-/// The first block whose body pruning keeps: the publication's body floor, no higher than the
-/// lowest leased block. A body is kept apart from its block's state, so this is above or below
-/// the window's first block.
-pub(crate) fn first_body(store: &Store, published: &crate::store::Published) -> u32 {
-    let bodies = published.first_body(store.pruning(), store.pin_floor());
-    leased_floor(store, bodies)
-}
-
 /// `window` from the lowest block the SDK client pins, where that is lower.
 pub(crate) fn pinned(store: &Store, window: RangeInclusive<u32>) -> RangeInclusive<u32> {
-    pin_window(store.pin_floor(), window)
-}
-
-fn pin_window(floor: Option<u32>, window: RangeInclusive<u32>) -> RangeInclusive<u32> {
-    match floor {
+    match store.pin_floor() {
         Some(pinned) => (*window.start()).min(pinned)..=*window.end(),
         None => window,
     }
@@ -107,8 +91,7 @@ pub(crate) fn coalesce(ranges: &mut Vec<RangeInclusive<u32>>) {
 struct Removal {
     kind: Kind,
     from: u32,
-    range: file::Range,
-    file: file::File,
+    row: crate::pin::Kept,
     previously_private: bool,
 }
 
@@ -137,16 +120,13 @@ fn retains(
         Kind::Storage(file::Storage::Changes(entry)) => {
             to >= start || floors.get(entry).copied().is_some_and(|floor| to > floor)
         }
-        Kind::Chain(file::Chain::Merkle) => {
+        Kind::Chain(_) => {
             let own = range.blocks();
             let floor_inside = floors
                 .iter()
                 .any(|(entry, floor)| !runtime_code.contains(entry) && own.contains(floor));
             let bound = floor_inside || closing.is_some_and(|parent| own.contains(&parent));
             to >= start || own.contains(&start.saturating_sub(1)) || bound
-        }
-        Kind::Chain(file::Chain::Block) => {
-            unreachable!("the kind seek skips Block and Open before visiting candidates")
         }
     }
 }
@@ -155,18 +135,16 @@ fn retains(
 /// other files, in the order of `remove`.
 fn derive_points(
     store: &Store,
-    files: &crate::store::Catalogue,
     remove: &[Removal],
 ) -> Result<Vec<Option<crate::point::ChangesKeys<'static>>>, StoreError> {
     let mut derived = Vec::with_capacity(remove.len());
-    for Removal { kind, from, range: _, file: _, previously_private: _ } in remove {
+    for Removal { kind, from, row, previously_private: _ } in remove {
         let Kind::Storage(storage @ file::Storage::Changes(Entry::Main(_) | Entry::Child(_))) =
             kind
         else {
             derived.push(None);
             continue;
         };
-        let row = files.get(&(kind.clone(), *from)).expect("the selection read this file");
         let reader = row.held(&store.chain().genesis_hash(), kind).owned().into_sized()?;
         derived.push(crate::point::derive(reader, storage, *from, None)?);
     }
@@ -321,13 +299,12 @@ fn removals(
             Kind::Storage(_) | Kind::Chain(file::Chain::Merkle) => start,
         };
         for ((_, from), record) in files.range(kind, ..start) {
-            let file::Record { file, range, crc: _, writes: _ } = record.record();
+            let range = &record.record().range;
             if !retains(kind, *from, range, start, floors, runtime_code, closing) {
                 remove.push(Removal {
                     kind: kind.clone(),
                     from: *from,
-                    range: range.clone(),
-                    file: *file,
+                    row: record.clone(),
                     previously_private: false,
                 });
             }
@@ -355,16 +332,12 @@ fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
         drop(published);
         return settled(store, revision, start);
     }
-    let bodies = first_body(store, &published.published);
-    let read = &published.read;
-    let closing = crate::close::start_at(
-        read,
-        published.published.committed.as_ref(),
-        &read.open_table(crate::store::METADATA)?,
-        store.chain().blocks_per_file(),
-    )?
-    .map(crate::close::HistoryStart::flat);
-    let (files, revision) = (published.published.catalogue.clone(), published.published.revision);
+    let bodies =
+        leased_floor(store, published.published.first_body(store.pruning(), store.pin_floor()));
+    let closing = published
+        .history_start(store.chain().blocks_per_file())?
+        .map(crate::close::HistoryStart::flat);
+    let revision = published.published.revision;
     // reason: the state at the window's first block below the head reads each entry's latest
     // snapshot at or before it, the changes files after that snapshot and the merkle values at
     // it, so the window keeps them, as the SDK's state pruning keeps the window's states; an
@@ -375,10 +348,10 @@ fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
     // reason: code prerequisites, the SDK `RuntimeCode` pair `:code` and `:heappages`, keep their
     // sources and code history for every kept block and its execution parent, never merkle files
     // solely for themselves.
-    let runtime_code = [well_known_keys::CODE, well_known_keys::HEAP_PAGES]
-        .map(|key| Entry::Main(Entry::of(key).into_owned()));
+    let runtime_code = crate::pruning::runtime_code();
     let floors = snapshot_floors(store, &published, start, bodies, closing, head, &runtime_code)?;
-    let mut remove = removals(&files, start, bodies, &floors, &runtime_code, closing);
+    let mut remove =
+        removals(&published.published.catalogue, start, bodies, &floors, &runtime_code, closing);
     crate::probe::reach(crate::probe::Site::PruneSelected);
     // Dependencies are prepared before excluding file readers; the revision is checked below.
     if remove.is_empty() {
@@ -387,9 +360,8 @@ fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
     // reason: only records outside every public window and prerequisite can become replay-only.
     let replay = separate_replay(store, &published, &mut remove, start, closing, &runtime_code)?;
     drop(published);
-    // reason: the captured catalogue owns the removed files' identities, so their keys are read
-    // before readers are excluded; a selection gone stale derives in vain and selects again.
-    let derived = derive_points(store, &files, &remove)?;
+    // Each removal pins its file while keys are read before excluding readers.
+    let derived = derive_points(store, &remove)?;
     let files_guard = store.core().files.write();
     if store.core().published.load().published.revision != revision {
         return retired(store, &files_guard).map(|()| None);
@@ -397,13 +369,13 @@ fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
     if remove.is_empty() && replay.hidden.is_empty() {
         return retired(store, &files_guard).map(|()| Some(start));
     }
-    // reason: the captured catalogue owns the selected identities, which retire only once the
-    // last publication naming them drops, before this run's unlink pass.
-    drop(files);
     let retiring = pin_removals(store, &remove)?;
     crate::probe::reach(crate::probe::Site::PrunePublishing);
     let removal_window = RemovalWindow { start, bodies, replay };
-    commit_removal(store, &files_guard, &remove, derived, retiring, removal_window)
+    let result = commit_removal(store, &remove, derived, retiring, removal_window)?;
+    drop(remove);
+    retired(store, &files_guard)?;
+    Ok(result)
 }
 
 /// Holds the files selected for removal until their catalogue rows are committed.
@@ -412,7 +384,8 @@ fn pin_removals(
     remove: &[Removal],
 ) -> Result<Vec<Arc<crate::pin::Identity>>, StoreError> {
     let mut retiring = Vec::with_capacity(remove.len());
-    for Removal { kind, from, range: _, file, previously_private: _ } in remove {
+    for Removal { kind, from, row, previously_private: _ } in remove {
+        let file = &row.record().file;
         retiring.push(crate::pin::identity(store.core(), &(kind.clone(), *from), file)?);
     }
     Ok(retiring)
@@ -444,9 +417,6 @@ fn separate_replay(
     closing: Option<u32>,
     runtime_code: &[Entry],
 ) -> Result<ReplaySelection, StoreError> {
-    if remove.is_empty() {
-        return Ok(ReplaySelection { hidden: Vec::new(), advances: false });
-    }
     let public = published.published.first_kept;
     let recorded = published.read.open_table(crate::store::REPLAY_FILES)?;
     let mut advances = false;
@@ -454,7 +424,9 @@ fn separate_replay(
         let state = !holds_bodies(&removal.kind);
         let prior = if state && public != 0 {
             let key = (removal.kind.clone(), removal.from);
-            recorded.get(&key)?.is_some_and(|file| file.value() == removal.file.hash().0)
+            recorded
+                .get(&key)?
+                .is_some_and(|file| file.value() == removal.row.record().file.hash().0)
         } else {
             false
         };
@@ -483,7 +455,7 @@ fn physical_removal(
     if retained && !removal.previously_private {
         hidden.push(ReplayFile {
             key: (removal.kind.clone(), removal.from),
-            hash: removal.file.hash().0,
+            hash: removal.row.record().file.hash().0,
         });
     }
     !retained
@@ -500,7 +472,6 @@ struct RemovalWindow {
 /// The final catalogue commit drops the remaining rows before the pass unlinks files.
 fn commit_removal(
     store: &Store,
-    files_guard: &parking_lot::RwLockWriteGuard<'_, ()>,
     remove: &[Removal],
     derived: Vec<Option<crate::point::ChangesKeys<'static>>>,
     retiring: Vec<Arc<crate::pin::Identity>>,
@@ -515,10 +486,7 @@ fn commit_removal(
     // removes a body its claim excludes the leases below the higher of the two.
     let removes_bodies = remove.iter().any(|removal| holds_bodies(&removal.kind));
     let below = if removes_bodies { start.max(bodies) } else { start };
-    let Some(claim) = store.core().claim_below(below) else {
-        drop(writing);
-        return retired(store, files_guard).map(|()| None);
-    };
+    let Some(claim) = store.core().claim_below(below) else { return Ok(None) };
     // reason: files protects the selection, while writing also excludes finality's publication.
     let mut next = store.core().facts();
     let forgetting = derived.iter().any(Option::is_some);
@@ -574,7 +542,6 @@ fn commit_removal(
     for identity in retiring {
         identity.retire();
     }
-    retired(store, files_guard)?;
     Ok(Some(start))
 }
 
@@ -597,7 +564,7 @@ fn forget_removals<
         };
         // reason: the catalogue left after each removal determines whether a key still
         // has a file in that range. The bound is durable before these flat rows change.
-        for (Removal { kind, from, range: _, file: _, previously_private: _ }, point) in removals {
+        for (Removal { kind, from, row: _, previously_private: _ }, point) in removals {
             next.remove(&(kind.clone(), *from));
             let _ = files.remove((kind.clone(), *from))?;
             if let (Kind::Storage(file::Storage::Changes(entry)), Some(point), Some(flat)) =
@@ -630,7 +597,8 @@ fn bound_retirements(
     let mut marked = bound.open_table(crate::store::REPLAY_FILES)?;
     record_retirements(&mut marked, &mut next.catalogue, hidden)?;
     let mut body_rows = None;
-    for Removal { kind, from, range: _, file, previously_private } in remove {
+    for Removal { kind, from, row, previously_private } in remove {
+        let file = &row.record().file;
         if holds_bodies(kind) {
             let rows = match &mut body_rows {
                 Some(rows) => rows,
@@ -642,7 +610,7 @@ fn bound_retirements(
                 }
             };
             let key = (kind.clone(), *from);
-            let removed = rows.remove(&key)?.map(|row| row.value().file);
+            let removed = rows.remove(&key)?.map(|removed| removed.value().file);
             if removed != Some(*file) {
                 return Err(StoreError::CatalogueMismatch);
             }
@@ -680,7 +648,7 @@ fn prune_code_history(
     next: &crate::store::Published,
     remove: &[Removal],
 ) -> Result<(), StoreError> {
-    let removed = remove.iter().map(|removal| (&removal.kind, &removal.range));
+    let removed = remove.iter().map(|removal| (&removal.kind, &removal.row.record().range));
     let forgotten = code::history::prune::<code::history::CodeHash, _>(
         &mut write.open_table(code::history::IDENTITIES)?,
         &next.catalogue,
@@ -706,7 +674,8 @@ fn replay_retains(
     floors: &BTreeMap<Entry, ReplayAnchor>,
     runtime_code: &[Entry],
 ) -> bool {
-    let Removal { kind, from, range, file: _, previously_private: _ } = removal;
+    let Removal { kind, from, row, previously_private: _ } = removal;
+    let range = &row.record().range;
     match kind {
         Kind::Storage(file::Storage::Snapshot(entry @ (Entry::Main(_) | Entry::Child(_)))) => {
             match floors.get(entry) {
@@ -747,25 +716,19 @@ pub(crate) fn unreferenced(store: &Store) -> Result<(), StoreError> {
         let kind = entry.file_type().map_err(crate::error::access(&entry.path()))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let is_hash_name = name.len() == HASH_NAME_LEN
-            && name.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        if is_hash_name && regular(kind) {
-            let mut hash = sp_core::H256::zero();
-            hex::decode_to_slice(name, hash.as_mut())
-                .expect("the name was checked to be 64 lowercase hex digits just above");
+        let mut hash = sp_core::H256::zero();
+        #[expect(
+            clippy::filetype_is_file,
+            reason = "only regular files can be history files, excluding links and special files"
+        )]
+        if kind.is_file()
+            && !name.bytes().any(|byte| byte.is_ascii_uppercase())
+            && hex::decode_to_slice(name, hash.as_mut()).is_ok()
+        {
             held.push(hash);
         }
     }
     unlink(store, held)
-}
-
-/// Whether `kind`, the type directory enumeration reports without following a link, is a regular
-/// file, the only kind of name a writer leaves.
-fn regular(kind: fs::FileType) -> bool {
-    let device = kind.is_block_device() || kind.is_char_device();
-    let channel = kind.is_fifo() || kind.is_socket();
-    let special = device || channel;
-    !(kind.is_dir() || kind.is_symlink() || special)
 }
 
 /// Unlinks files that no catalogue row or pin names. A packed file holds

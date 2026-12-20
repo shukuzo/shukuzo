@@ -20,11 +20,7 @@ fn scanner(source: &Entry, runs: &[(String, IndexRun)]) -> extract::Events {
     let Some(Source::Events { storage }) = runs.first().unwrap().1.sources.get(source) else {
         panic!("an events source")
     };
-    let domains = runs
-        .iter()
-        .enumerate()
-        .map(|(at, (path, run))| (at, path.as_str(), &run.domain))
-        .collect::<Vec<_>>();
+    let domains = runs.iter().map(|(path, run)| (path.as_str(), &run.domain)).collect::<Vec<_>>();
     extract::Events::try_new(storage, &domains, &mut tests::admission()).unwrap()
 }
 
@@ -41,7 +37,7 @@ fn collect(
     charge: &mut Charge,
     rows: &mut Vec<Posting>,
 ) -> Result<bool, StoreError> {
-    scanner.values(block, value, &[0], &mut Ordinals::default(), charge, |_, row| {
+    scanner.values(block, value, &mut Ordinals::default(), charge, |_, row| {
         rows.push(posting(block, row?));
         Ok(true)
     })
@@ -66,7 +62,7 @@ impl Evented {
         let Some(Source::Events { storage }) = self.run.sources.get(&self.source) else {
             panic!("an events source")
         };
-        extract::Events::try_new(storage, &[(0, self.path.as_str(), &self.run.domain)], charge)
+        extract::Events::try_new(storage, &[(self.path.as_str(), &self.run.domain)], charge)
     }
 }
 
@@ -131,8 +127,7 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     let alone = Arc::new(Budget::try_new(32 << 20).unwrap());
     let mut charge = alone.charge(0).unwrap();
     let scanner =
-        extract::Events::try_new(storage, &[(0, region.path.as_str(), domain)], &mut charge)
-            .unwrap();
+        extract::Events::try_new(storage, &[(region.path.as_str(), domain)], &mut charge).unwrap();
     let program = alone.limit() - alone.remaining();
     drop((scanner, charge));
 
@@ -153,14 +148,9 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     let (compiled, heap) = crate::tests::allocated(|| region.compile(&mut charge));
     let scan = compiled.unwrap();
     assert!(
-        scan.values(
-            10,
-            &[0],
-            &[0],
-            &mut Ordinals::default(),
-            &mut tests::admission(),
-            |_, _| panic!("an empty value has no rows")
-        )
+        scan.values(10, &[0], &mut Ordinals::default(), &mut tests::admission(), |_, _| panic!(
+            "an empty value has no rows"
+        ))
         .unwrap()
     );
     let retained = before - budget.remaining();
@@ -243,14 +233,9 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
         .unwrap(),
     );
     let error = scan
-        .values(
-            10,
-            &value,
-            &[0],
-            &mut Ordinals::default(),
-            &mut failing.charge(0).unwrap(),
-            |_, _| panic!("a refused scan emits no rows"),
-        )
+        .values(10, &value, &mut Ordinals::default(), &mut failing.charge(0).unwrap(), |_, _| {
+            panic!("a refused scan emits no rows")
+        })
         .unwrap_err();
     let StoreError::MemoryAdmission(cause) = error else {
         panic!("original scanner error: {error}")
@@ -295,13 +280,8 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
     }
     for fail in [false, true] {
         let mut rows = Vec::new();
-        let result = scan.values(
-            10,
-            &value,
-            &[0],
-            &mut Ordinals::default(),
-            &mut tests::admission(),
-            |_, row| {
+        let result =
+            scan.values(10, &value, &mut Ordinals::default(), &mut tests::admission(), |_, row| {
                 rows.push(posting(10, row?));
                 if rows.len() == 2 {
                     if fail {
@@ -312,8 +292,7 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
                 } else {
                     Ok(true)
                 }
-            },
-        );
+            });
         if fail {
             let error = result.unwrap_err();
             let StoreError::Write(cause) = error else { panic!("the receiver's error: {error}") };
@@ -380,21 +359,14 @@ impl Paired {
         &self,
         runs: &[(String, IndexRun)],
         value: &[u8],
-        takers: &[usize],
     ) -> (Vec<Vec<Posting>>, Result<bool, StoreError>) {
         let scan = scanner(&self.source, runs);
         let mut rows = vec![Vec::new(); runs.len()];
-        let result = scan.values(
-            10,
-            value,
-            takers,
-            &mut Ordinals::default(),
-            &mut tests::admission(),
-            |at, row| {
+        let result =
+            scan.values(10, value, &mut Ordinals::default(), &mut tests::admission(), |at, row| {
                 rows[at].push(posting(10, row?));
                 Ok(true)
-            },
-        );
+            });
         (rows, result)
     }
 }
@@ -405,11 +377,11 @@ impl Paired {
 fn one_event_walk_gives_each_index_its_own_rows() {
     let paired = Paired::new();
     let value = Paired::value();
-    let (rows, result) = paired.walk(&paired.runs, &value, &[0, 1]);
+    let (rows, result) = paired.walk(&paired.runs, &value);
     assert!(result.unwrap());
     assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
     for (at, own) in rows.iter().enumerate() {
-        let (alone, result) = paired.walk(paired.runs.get(at..=at).unwrap(), &value, &[0]);
+        let (alone, result) = paired.walk(paired.runs.get(at..=at).unwrap(), &value);
         assert!(result.unwrap());
         assert_eq!(alone, core::slice::from_ref(own));
     }
@@ -422,7 +394,7 @@ fn event_walk_failure_refuses_each_reader_and_a_refused_index_no_other() {
     let paired = Paired::new();
     // `Moved(alice)`, then a record whose event index no variant has.
     let broken = [Compact(2_u32).encode(), vec![1, 0, 0], vec![3; 32], vec![0, 1, 9, 0]].concat();
-    let (rows, result) = paired.walk(&paired.runs, &broken, &[0, 1]);
+    let (rows, result) = paired.walk(&paired.runs, &broken);
     assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0]);
     assert!(matches!(
         result,
@@ -434,9 +406,18 @@ fn event_walk_failure_refuses_each_reader_and_a_refused_index_no_other() {
     ));
 
     let value = Paired::value();
-    let (rows, result) = paired.walk(&paired.runs, &value, &[1]);
-    assert!(result.unwrap());
-    let (alone, result) = paired.walk(paired.runs.get(1..).unwrap(), &value, &[0]);
+    let mut rows = [Vec::new(), Vec::new()];
+    assert!(
+        scanner(&paired.source, &paired.runs)
+            .values(10, &value, &mut Ordinals::default(), &mut tests::admission(), |at, row| {
+                if at == 1 {
+                    rows[at].push(posting(10, row?));
+                }
+                Ok(true)
+            })
+            .unwrap()
+    );
+    let (alone, result) = paired.walk(paired.runs.get(1..).unwrap(), &value);
     assert!(result.unwrap());
     assert_eq!(rows, [Vec::new(), alone.concat()]);
 }
@@ -517,7 +498,6 @@ fn synthetic_run(source: &Entry, storage: &Resolved, candidates: Vec<Wire<Tree>>
     let domain =
         crate::import::index::domain::TypeDomain::try_new(&index, &mut Charge::default()).unwrap();
     IndexRun {
-        index,
         domain,
         sources: std::collections::BTreeMap::from([(
             source.clone(),
@@ -568,17 +548,10 @@ fn overlapping_non_equal_event_domains_both_post() {
     let value = [Compact(1_u32).encode(), vec![0, 0, 7]].concat();
     let mut rows = [Vec::new(), Vec::new()];
     assert!(
-        scan.values(
-            10,
-            &value,
-            &[0, 1],
-            &mut Ordinals::default(),
-            &mut tests::admission(),
-            |at, row| {
-                rows.get_mut(at).unwrap().push(posting(10, row?));
-                Ok(true)
-            }
-        )
+        scan.values(10, &value, &mut Ordinals::default(), &mut tests::admission(), |at, row| {
+            rows.get_mut(at).unwrap().push(posting(10, row?));
+            Ok(true)
+        })
         .unwrap()
     );
     let expected = |term: &[u8]| (term.encode(), vec![10, 0, 0, 0]);

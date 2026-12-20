@@ -59,13 +59,9 @@ impl Publication {
         if let Some(hold) = &hold {
             hold.check(&installed.published, serving)?;
         }
-        Ok(Self {
-            core: Arc::clone(core),
-            installed,
-            hold,
-            selections: parking_lot::Mutex::new(None),
-            budget: None,
-        })
+        let mut reader = Self::new(core, installed);
+        reader.hold = hold;
+        Ok(reader)
     }
 
     /// A hold at `block` of this reader's owner: the node's own work where it has none.
@@ -108,13 +104,9 @@ impl Publication {
         self.budget.as_ref()
     }
 
-    pub(crate) fn account_to(&mut self, budget: Option<&Arc<Budget>>) {
-        self.budget = budget.cloned();
-    }
-
     /// This reader with what it holds across reads charged to `budget`.
     pub(crate) fn charged(mut self, budget: Option<&Arc<Budget>>) -> Self {
-        self.account_to(budget);
+        self.budget = budget.cloned();
         self
     }
 }
@@ -182,62 +174,28 @@ pub(crate) enum Entries {
 /// (`state_getKeysPaged` reopening per page) has stepped at most this many keys past it.
 const AHEAD: usize = 64;
 
-/// One bounded batch of a block's trie, resumed by entry and key through its captured sources.
-pub(crate) struct HistoryRows<R: StorageRow> {
+/// The capture and bounds of a walk, before the reader chooses keys or pairs.
+pub(crate) struct Scan {
     publication: Arc<Publication>,
     chain: H256,
     /// The layers read, or none before the first block.
-    layers: Option<(u32, Arc<Branch>)>,
+    layers: Option<(u32, Arc<Branch>, crate::store::Hold)>,
     entries: Entries,
-    budget: Option<Arc<Budget>>,
     from: Bound<Vec<u8>>,
     to: Bound<Vec<u8>>,
     /// The next listed entry.
     entry: usize,
     /// The main trie's held position between entries of a listed walk.
     held_cursor: Option<Cursor>,
-    /// The guard for the last returned flat position, released before the next step.
-    flat: Option<FlatPosition>,
-    rows: Option<crate::import::history::point::Rows<R>>,
-    /// The first batch of the next cursor this reader opens: one row, then where the last
-    /// cursor's growth reached, so a projection between keys and pairs keeps its batch size.
-    batch: usize,
-    page: std::vec::IntoIter<Handed<R>>,
     charge: Charge,
-    /// The workspace that read the current entry and its batch; a returned row carries none, so
-    /// the charge bounds the batch rather than the rows a caller keeps.
-    page_charge: Charge,
-    hold: Option<crate::store::Hold>,
     ended: bool,
 }
 
-/// The selected row of a walk, through its captured branch and base.
-pub(crate) enum PositionedRow<V> {
-    Ready { key: Vec<u8>, value: V },
-    File { key: file::raw::paged::WalkedKey, value: Option<file::raw::paged::WalkedBytes> },
-    Flat,
-    Held(Place),
-}
-
-impl<R: StorageRow> HistoryRows<R> {
-    /// The selected main entries or child trie of the finalized state after the leased block,
-    /// through the reader's publication.
-    pub(crate) fn try_new(
-        publication: &Arc<Publication>,
-        chain: &H256,
-        block: Option<u32>,
-        entries: Entries,
-        budget: Option<&Arc<Budget>>,
-        bounds: &(Bound<&[u8]>, Bound<&[u8]>),
-    ) -> Result<Self, StoreError> {
-        let layers = block.map(|block| publication.layers(block));
-        Self::of(publication, chain, layers, entries, budget, bounds)
-    }
-
+impl Scan {
     /// The selected main entries or child trie of the state of `layers`, through the reader's
     /// publication. Listed entries are those of the finalized state beneath the held part, which
     /// adds its own.
-    pub(crate) fn of(
+    pub(crate) fn open(
         publication: &Arc<Publication>,
         chain: &H256,
         layers: Option<Layers<'_>>,
@@ -282,22 +240,66 @@ impl<R: StorageRow> HistoryRows<R> {
         Ok(Self {
             publication: Arc::clone(publication),
             chain: *chain,
-            layers: layers.map(|layers| (layers.block, Arc::clone(layers.branch))),
+            layers: layers.map(|layers| {
+                (layers.block, Arc::clone(layers.branch), publication.hold(layers.block))
+            }),
             entries,
-            budget: budget.cloned(),
             from: from.map(Vec::from),
             to: to.map(Vec::from),
             entry,
             held_cursor,
+            charge,
+            ended,
+        })
+    }
+
+    pub(crate) fn rows<R: StorageRow>(self) -> HistoryRows<R> {
+        HistoryRows {
             flat: None,
             rows: None,
             batch: 1,
             page: Vec::new().into_iter(),
-            charge,
             page_charge: Charge::default(),
-            hold: layers.map(|layers| publication.hold(layers.block)),
-            ended,
-        })
+            scan: self,
+        }
+    }
+}
+
+/// One bounded batch of a block's trie, resumed by entry and key through its captured sources.
+pub(crate) struct HistoryRows<R: StorageRow> {
+    /// The guard for the last returned flat position, released before the next step.
+    flat: Option<FlatPosition>,
+    rows: Option<crate::import::history::point::Rows<R>>,
+    /// Start at one row and carry the batch size across entries.
+    batch: usize,
+    page: std::vec::IntoIter<Handed<R>>,
+    /// The workspace that read the current entry and its batch; a returned row carries none, so
+    /// the charge bounds the batch rather than the rows a caller keeps.
+    page_charge: Charge,
+    scan: Scan,
+}
+
+/// The selected row of a walk, through its captured branch and base.
+pub(crate) enum PositionedRow<V> {
+    Ready { key: Vec<u8>, value: V },
+    File { key: file::raw::paged::WalkedKey, value: Option<file::raw::paged::WalkedBytes> },
+    Flat,
+    Held(Place),
+}
+
+impl<R: StorageRow> HistoryRows<R> {
+    /// The selected main entries or child trie of the finalized state after the leased block,
+    /// through the reader's publication.
+    pub(crate) fn try_new(
+        publication: &Arc<Publication>,
+        chain: &H256,
+        block: Option<u32>,
+        entries: Entries,
+        budget: Option<&Arc<Budget>>,
+        bounds: &(Bound<&[u8]>, Bound<&[u8]>),
+    ) -> Result<Self, StoreError> {
+        let layers = block.map(|block| publication.layers(block));
+        Ok(Scan::open(publication, chain, layers, entries, budget, bounds)?.rows())
     }
 
     /// The selected row's key in this cursor's capture.
@@ -324,11 +326,11 @@ impl<R: StorageRow> HistoryRows<R> {
     /// Whether this unbounded cursor's next buffered row is already live, so stepping it yields
     /// the next live key directly without consulting the trie or walking any removal.
     pub(crate) fn has_live_buffered(&self) -> bool {
-        if !matches!(self.to, Bound::Unbounded) || self.ended {
+        if !matches!(self.scan.to, Bound::Unbounded) || self.scan.ended {
             return false;
         }
         let Some(first) = self.page.as_slice().first() else { return false };
-        let Some((_, branch)) = &self.layers else { return false };
+        let Some((_, branch, _)) = &self.scan.layers else { return false };
         match first {
             Handed::Flat { row: _, bytes: _ } => true,
             Handed::Held { place, bytes: _ } => {
@@ -346,10 +348,6 @@ impl<R: StorageRow> HistoryRows<R> {
         if let Some(rows) = &mut self.rows {
             rows.recycle(value);
         }
-    }
-
-    pub(crate) fn buffered(&mut self) -> Option<<Self as Iterator>::Item> {
-        self.buffered_position().map(|row| row.and_then(|row| self.pair(row)))
     }
 
     /// Hands the next live pair to its reader before any copy of the key or value.
@@ -418,7 +416,7 @@ impl<R: StorageRow> HistoryRows<R> {
         inventory: F,
     ) -> Option<Result<PositionedRow<R::Value>, StoreError>> {
         let mut inventory = Some(inventory);
-        if self.ended {
+        if self.scan.ended {
             return None;
         }
         let result = (||
@@ -427,7 +425,7 @@ impl<R: StorageRow> HistoryRows<R> {
                 if let Some(row) = self.buffered_position() {
                     return row.map(Some);
                 }
-                if self.ended {
+                if self.scan.ended {
                     return Ok(None);
                 }
                 if self.rows.is_none() {
@@ -439,83 +437,26 @@ impl<R: StorageRow> HistoryRows<R> {
                         continue;
                     }
                 }
-                crate::import::check(&self.charge)?;
+                crate::import::check(&self.scan.charge)?;
                 self.page = Vec::new().into_iter();
                 let Some((rows, _)) =
                     self.rows.as_mut().expect("the open entry installed its cursor").handed(None)
                 else {
                     if let Some(mut rows) = self.rows.take() {
                         self.batch = rows.batch();
-                        self.held_cursor = rows.take_held();
+                        self.scan.held_cursor = rows.take_held();
                     }
                     continue;
                 };
                 self.page = rows?.into_iter();
             })();
         if !matches!(&result, Ok(Some(_))) {
-            self.ended = true;
+            self.scan.ended = true;
             self.page = Vec::new().into_iter();
             self.rows = None;
-            self.held_cursor = None;
+            self.scan.held_cursor = None;
         }
         result.transpose()
-    }
-
-    pub(crate) fn project<S: StorageRow>(
-        mut self,
-        after: Option<&[u8]>,
-    ) -> Result<HistoryRows<S>, StoreError> {
-        self.page = Vec::new().into_iter();
-        if let Some(rows) = self.rows.take() {
-            self.batch = rows.batch();
-        }
-        self.page_charge = Charge::default();
-        if let Some(key) = after {
-            self.charge.grow(key.len())?;
-            let from = Bound::Excluded(Vec::from(key));
-            let old = match &self.from {
-                Bound::Included(held) | Bound::Excluded(held) => held.len(),
-                Bound::Unbounded => 0,
-            };
-            self.from = from;
-            self.charge.shrink(old);
-        }
-        let entry = if let Entries::Listed(merkle) = &self.entries
-            && let Some(entry) = entry_from_bounds(&(
-                self.from.as_ref().map(Vec::as_slice),
-                self.to.as_ref().map(Vec::as_slice),
-            )) {
-            merkle.elements().partition_point(|element| element.key() < entry.bytes())
-        } else {
-            0
-        };
-        let held_cursor = match (&self.entries, &self.layers) {
-            (Entries::First(_) | Entries::Listed(_), Some((_, branch)))
-                if !self.ended && branch.wrote(Trie::Main) =>
-            {
-                Some(branch.cursor(Trie::Main, &self.from.as_ref().map(Vec::as_slice)))
-            }
-            _ => None,
-        };
-        Ok(HistoryRows {
-            publication: self.publication,
-            chain: self.chain,
-            layers: self.layers,
-            entries: self.entries,
-            budget: self.budget,
-            from: self.from,
-            to: self.to,
-            entry,
-            held_cursor,
-            flat: None,
-            rows: None,
-            batch: self.batch,
-            page: Vec::new().into_iter(),
-            charge: self.charge,
-            page_charge: self.page_charge,
-            hold: self.hold,
-            ended: self.ended,
-        })
     }
 
     /// Continues this unbounded cursor to `lower` without walking removals before it, or drops it
@@ -523,11 +464,11 @@ impl<R: StorageRow> HistoryRows<R> {
     /// already at or above `lower`, or when standing between listed entries (advancing the entry
     /// index and held cursor to `lower`).
     pub(crate) fn continue_at(mut self, lower: &[u8]) -> Result<Option<Self>, StoreError> {
-        if !matches!(self.to, Bound::Unbounded) || self.ended {
+        if !matches!(self.scan.to, Bound::Unbounded) || self.scan.ended {
             return Ok(None);
         }
         if let Some(first) = self.page.as_slice().first() {
-            if self.layers.as_ref().is_none_or(|(_, branch)| first.key(branch) < lower) {
+            if self.scan.layers.as_ref().is_none_or(|(_, branch, _)| first.key(branch) < lower) {
                 return Ok(None);
             }
             return Ok(Some(self));
@@ -544,12 +485,13 @@ impl<R: StorageRow> HistoryRows<R> {
             self.page = batch.into_iter();
             return Ok(Some(self));
         }
-        let Entries::Listed(merkle) = &self.entries else { return Ok(None) };
-        self.from = Bound::Included(Vec::from(lower));
-        if let Some(rest) = merkle.elements().get(self.entry..) {
-            self.entry += rest.partition_point(|element| element.key() < Entry::of(lower).bytes());
+        let Entries::Listed(merkle) = &self.scan.entries else { return Ok(None) };
+        self.scan.from = Bound::Included(Vec::from(lower));
+        if let Some(rest) = merkle.elements().get(self.scan.entry..) {
+            self.scan.entry +=
+                rest.partition_point(|element| element.key() < Entry::of(lower).bytes());
         }
-        if let Some(held) = &mut self.held_cursor {
+        if let Some(held) = &mut self.scan.held_cursor {
             // Bound: each advance consumes one write until the lower bound or the end of the trie.
             while held.write().is_some_and(|(key, _)| key < lower) {
                 held.advance();
@@ -563,7 +505,7 @@ impl<R: StorageRow> HistoryRows<R> {
     }
 
     fn held_changes(&self, place: Place) -> &crate::changes::Changes {
-        let (_, branch) = self.layers.as_ref().expect("a held place has a branch");
+        let (_, branch, _) = self.scan.layers.as_ref().expect("a held place has a branch");
         branch.changes(place)
     }
 
@@ -639,32 +581,32 @@ impl<R: StorageRow> HistoryRows<R> {
 
     fn buffered_position(&mut self) -> Option<Result<PositionedRow<R::Value>, StoreError>> {
         self.flat = None;
-        if self.ended {
+        if self.scan.ended {
             return None;
         }
         let result = self.next_buffered();
-        if self.ended || result.is_err() {
-            self.ended = true;
+        if self.scan.ended || result.is_err() {
+            self.scan.ended = true;
             self.page = Vec::new().into_iter();
             self.rows = None;
-            self.held_cursor = None;
+            self.scan.held_cursor = None;
         }
         result.transpose()
     }
 
     fn next_buffered(&mut self) -> Result<Option<PositionedRow<R::Value>>, StoreError> {
-        let Some((_, branch)) = &self.layers else { return Ok(None) };
+        let Some((_, branch, _)) = &self.scan.layers else { return Ok(None) };
         for row in self.page.by_ref() {
             let current = row.key(branch);
-            if match &self.from {
+            if match &self.scan.from {
                 Bound::Included(from) => current < from.as_slice(),
                 Bound::Excluded(from) => current <= from.as_slice(),
                 Bound::Unbounded => false,
             } {
                 continue;
             }
-            if beyond(current, &self.to) {
-                self.ended = true;
+            if beyond(current, &self.scan.to) {
+                self.scan.ended = true;
                 return Ok(None);
             }
             let (source, walked) = match row {
@@ -705,9 +647,9 @@ impl<R: StorageRow> HistoryRows<R> {
 
     /// The held cursor's first in-range entry when it precedes the next listed one.
     fn unlisted(&self, listed: Option<&[u8]>) -> Option<Key<&[u8]>> {
-        let (key, _) = self.held_cursor.as_ref()?.write()?;
+        let (key, _) = self.scan.held_cursor.as_ref()?.write()?;
         let entry = Entry::of(key);
-        if beyond(key, &self.to) || listed.is_some_and(|listed| entry.bytes() >= listed) {
+        if beyond(key, &self.scan.to) || listed.is_some_and(|listed| entry.bytes() >= listed) {
             None
         } else {
             Some(entry)
@@ -726,74 +668,65 @@ impl<R: StorageRow> HistoryRows<R> {
         let Layers { block, branch } = layers;
         if let Some(place) = place {
             let value = crate::generation::value(branch.changes(place), place.item());
-            if value.is_none() {
-                return Ok((Vec::new(), Charge::default()));
-            }
-            let bytes = key.len() + R::payload_bytes(value);
-            let added =
-                bytes.checked_add(size_of::<Handed<R>>()).ok_or(StoreError::SizeOverflow)?;
-            let charge = crate::import::charge(self.budget.as_ref(), added)?;
-            let mut page = Vec::new();
-            let Ok(()) = page.try_reserve_exact(1) else { return Err(StoreError::OutOfMemory) };
-            page.push(Handed::Held { place, bytes });
-            return Ok((page, charge));
+            let Some(value) = value else { return Ok((Vec::new(), Charge::default())) };
+            return self.short_row(key, block, &value, Some(place));
         }
         if !R::VALUES {
             let value = element.expect("an unwritten entry is listed").value();
-            return self.short_row(key, block, &value);
+            return self.short_row(key, block, &value, None);
         }
         // reason: the cursor already proved that no held write hides this listed row.
-        let base = self.publication.committed().published.held.drained();
+        let base = self.scan.publication.committed().published.held.drained();
         value_of(
-            &self.publication,
-            &self.chain,
+            &self.scan.publication,
+            &self.scan.chain,
             Layers { block, branch: base },
             &Target { child: None, key },
             &mut Charge::default(),
             &mut |found| {
                 let Some(value) = found else { return Ok((Vec::new(), Charge::default())) };
-                self.short_row(key, block, &value.as_slice())
+                self.short_row(key, block, &value.as_slice(), None)
             },
         )
     }
 
-    /// The one present row of a short entry's base.
     fn short_row(
         &self,
         key: &[u8],
         block: u32,
         value: &StorageBytes<&[u8]>,
+        place: Option<Place>,
     ) -> Result<(Vec<Handed<R>>, Charge), StoreError> {
         let bytes = key.len() + R::payload_bytes(Some(*value));
         let added = bytes.checked_add(size_of::<Handed<R>>()).ok_or(StoreError::SizeOverflow)?;
+        let charge = crate::import::charge(self.scan.charge.budget(), added)?;
         let mut page = Vec::new();
-        let charge = crate::import::charge(self.budget.as_ref(), added)?;
-        // reason: a short entry has at most one row.
-        if page.try_reserve_exact(1).is_err() {
-            return Err(StoreError::OutOfMemory);
-        }
-        page.push(Handed::Row(R::storage(key, block, Some(*value), bytes)?));
+        let Ok(()) = page.try_reserve_exact(1) else { return Err(StoreError::OutOfMemory) };
+        page.push(match place {
+            Some(place) => Handed::Held { place, bytes },
+            None => Handed::Row(R::storage(key, block, Some(*value), bytes)?),
+        });
         Ok((page, charge))
     }
 
     fn open(&mut self) -> Result<bool, StoreError> {
         // reason: the previous entry's workspace and batch are dropped.
         self.page_charge = Charge::default();
-        let child = match &self.entries {
+        let child = match &self.scan.entries {
             Entries::Child(child) => Some(child),
             Entries::First(_) | Entries::Listed(_) | Entries::Single(_) => None,
         };
-        let listed_entries = matches!(self.entries, Entries::Listed(_));
-        let Some((block, branch)) = &self.layers else { return Ok(false) };
+        let listed_entries = matches!(self.scan.entries, Entries::Listed(_));
+        let Some((block, branch, _)) = &self.scan.layers else { return Ok(false) };
         let layers = Layers { block: *block, branch };
         let unlisted;
-        let (key, element) = match &self.entries {
-            Entries::Child(trie) if self.entry == 0 => (trie.storage_key(), None),
-            Entries::Single(key) if self.entry == 0 => (key.bytes(), None),
+        let (key, element) = match &self.scan.entries {
+            Entries::Child(trie) if self.scan.entry == 0 => (trie.storage_key(), None),
+            Entries::Single(key) if self.scan.entry == 0 => (key.bytes(), None),
             Entries::First(prefix) => (prefix.as_slice(), None),
             Entries::Child(_) | Entries::Single(_) => return Ok(false),
             Entries::Listed(listed) => {
-                let element = listed.elements().get(self.entry);
+                let element = listed.elements().get(self.scan.entry);
                 unlisted = self.unlisted(element.map(Element::key));
                 match (&unlisted, element) {
                     (Some(entry), _) => (entry.bytes(), None),
@@ -802,13 +735,14 @@ impl<R: StorageRow> HistoryRows<R> {
                 }
             }
         };
-        if child.is_none() && beyond(key, &self.to) {
+        if child.is_none() && beyond(key, &self.scan.to) {
             return Ok(false);
         }
         let listed = element.is_some() || !listed_entries;
         if listed_entries && matches!(Entry::of(key), Key::Short(_)) {
-            if !matches!(&self.from, Bound::Excluded(from) if key == from.as_slice()) {
+            if !matches!(&self.scan.from, Bound::Excluded(from) if key == from.as_slice()) {
                 let place = self
+                    .scan
                     .held_cursor
                     .as_ref()
                     .and_then(Cursor::write)
@@ -816,7 +750,7 @@ impl<R: StorageRow> HistoryRows<R> {
                     .map(|(_, place)| place);
                 let (page, charge) = self.short_page(key, element, layers, place)?;
                 if place.is_some()
-                    && let Some(cursor) = &mut self.held_cursor
+                    && let Some(cursor) = &mut self.scan.held_cursor
                 {
                     cursor.advance();
                 }
@@ -825,10 +759,10 @@ impl<R: StorageRow> HistoryRows<R> {
             }
         } else {
             let mut rows = self.batch_of(key, layers, child)?;
-            rows.continue_held(self.held_cursor.take());
+            rows.continue_held(self.scan.held_cursor.take());
             self.rows = Some(rows);
         }
-        self.entry += usize::from(listed);
+        self.scan.entry += usize::from(listed);
         Ok(true)
     }
 
@@ -841,13 +775,13 @@ impl<R: StorageRow> HistoryRows<R> {
     ) -> Result<crate::import::history::point::Rows<R>, StoreError> {
         let Layers { block, branch } = layers;
         let admit =
-            crate::import::charge(self.budget.as_ref(), 2 * key.len() + size_of::<Entry>())?;
+            crate::import::charge(self.scan.charge.budget(), 2 * key.len() + size_of::<Entry>())?;
         let entry = match child {
             Some(_) => Entry::Child(Box::from(key)),
             None => Entry::Main(Entry::of(key).into_owned()),
         };
         let prefix = if child.is_none() { Vec::from(key) } else { Vec::new() };
-        let from = match self.from.as_ref().map(Vec::as_slice) {
+        let from = match self.scan.from.as_ref().map(Vec::as_slice) {
             Bound::Included(from) | Bound::Excluded(from) if child.is_none() && from < key => {
                 Bound::Unbounded
             }
@@ -856,8 +790,8 @@ impl<R: StorageRow> HistoryRows<R> {
             Bound::Unbounded => Bound::Unbounded,
         };
         let mut rows = crate::import::history::point::Rows::<R>::new(
-            Arc::clone(self.publication.core()),
-            &self.chain,
+            Arc::clone(self.scan.publication.core()),
+            &self.scan.chain,
             crate::import::history::point::Request {
                 entry,
                 block,
@@ -869,12 +803,12 @@ impl<R: StorageRow> HistoryRows<R> {
                 provenance: crate::import::history::point::Provenance::Applied,
                 admit,
             },
-            self.publication.hold(block),
-            Arc::clone(&self.publication),
+            self.scan.publication.hold(block),
+            Arc::clone(&self.scan.publication),
         )
         .with_branch(Arc::clone(branch))
         .growing(self.batch);
-        rows.seek(&from, &self.to.as_ref().map(Vec::as_slice))?;
+        rows.seek(&from, &self.scan.to.as_ref().map(Vec::as_slice))?;
         Ok(rows)
     }
 
@@ -883,14 +817,14 @@ impl<R: StorageRow> HistoryRows<R> {
         &mut self,
         inventory: &mut Option<F>,
     ) -> Result<(), StoreError> {
-        if self.entry != 0
-            && let Entries::First(prefix) = &self.entries
+        if self.scan.entry != 0
+            && let Entries::First(prefix) = &self.scan.entries
         {
             let load = inventory.take().expect("a deferred walk loads its inventory once");
             let merkle = load()?;
-            self.entry =
+            self.scan.entry =
                 merkle.elements().partition_point(|element| element.key() <= prefix.as_slice());
-            self.entries = Entries::Listed(merkle);
+            self.scan.entries = Entries::Listed(merkle);
         }
         Ok(())
     }
@@ -2621,16 +2555,17 @@ pub(crate) mod tests {
         let writes = [(vec![0x71; 40], vec![1; 40]), (vec![0x72; 40], vec![2; 40])];
         let (_directory, chain, store, headers) = imported(&writes);
         let captured = state(&store, headers[2].number);
-        let (base, payloads) = captured.flat().resolved();
+        let base = captured.flat().at.map(|at| at.number);
+        let payloads = captured.flat().changes();
         assert_eq!(base, Some(headers[0].number));
         let blocks: Vec<_> = payloads.iter().map(|changes| changes.number()).collect();
         assert_eq!(blocks, [headers[1].number, headers[2].number]);
-        drop(payloads);
 
         finalize(&store, &chain, &headers[1..]);
         crate::store::tests::drain(&store);
         assert_eq!(store.core().published.load().published.drained(), headers[2].number);
-        let (after, payloads) = captured.flat().resolved();
+        let after = captured.flat().at.map(|at| at.number);
+        let payloads = captured.flat().changes();
         assert_eq!(after, base, "finality and drain never move a captured base");
         assert_eq!(
             payloads.iter().map(|changes| changes.number()).collect::<Vec<_>>(),

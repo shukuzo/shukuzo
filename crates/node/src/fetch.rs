@@ -15,11 +15,10 @@ use futures::stream::FuturesUnordered;
 use sc_network::{PeerId, ProtocolName, RequestFailure};
 use sc_network_common::sync::message::{BlockAttributes, BlockRequest, Direction, FromBlock};
 use sc_network_sync::SyncEvent;
-use sc_network_sync::block_relay_protocol::BlockResponseError;
 use shukuzo_core::block::Block;
 
 use crate::backfill::{BackfillError, Handlers, Reporting};
-use crate::request::{Downloader, Reserved, rep};
+use crate::request::{Decoded, Downloader, Reserved};
 
 /// Each connected peer's response time to its last accepted response, kept while it stays
 /// connected.
@@ -298,7 +297,7 @@ pub(crate) fn block_request(
 
 /// What a peer's answer to a request gave.
 pub(crate) enum Served {
-    Blocks(Vec<sc_network_sync::BlockData>),
+    Blocks(Vec<Decoded>),
     /// No block: the SDK's block request handler answers so for a block it holds no header or
     /// requested body of (`block_request_handler.rs:368-407`).
     Empty,
@@ -306,23 +305,21 @@ pub(crate) enum Served {
     Failed(Option<sc_network::ReputationChange>),
 }
 
-/// What a response to a request for at most `blocks` blocks gave: request failures report sync's
-/// penalties and disconnect sync's failure set through `disconnect`.
+/// What a response to a request for at most `blocks` blocks with `fields` gave: request failures
+/// report sync's penalties and disconnect sync's failure set through `disconnect`.
 pub(crate) fn served(
     response: Reply,
     peer: &PeerId,
     blocks: u32,
+    fields: BlockAttributes,
     handlers: &Reporting<'_>,
 ) -> Served {
     let Handlers { report, disconnect } = *handlers;
     match response {
-        Ok(Ok((bytes, _))) => match crate::request::block_response(&bytes, blocks) {
-            Ok(decoded) if decoded.blocks.is_empty() => Served::Empty,
-            Err(BlockResponseError::ExtractionFailed(_)) => {
-                Served::Failed(Some(rep::NOT_REQUESTED))
-            }
-            Ok(decoded) => Served::Blocks(decoded.blocks),
-            Err(BlockResponseError::DecodeFailed(_)) => Served::Failed(Some(rep::BAD_MESSAGE)),
+        Ok(Ok((bytes, _))) => match crate::request::decode_blocks(&bytes, blocks, fields) {
+            Ok(decoded) if decoded.is_empty() => Served::Empty,
+            Ok(decoded) => Served::Blocks(decoded),
+            Err(change) => Served::Failed(Some(change)),
         },
         Ok(Err(failure)) => {
             let (change, disconnecting) = crate::request::failed(&failure);

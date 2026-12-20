@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BinaryHeap, btree_map};
 
 use shukuzo_core::merkle::Entry;
 
-use crate::StoreError;
 use crate::file::{self, raw};
 use crate::pin::Pin;
+use crate::{StoreError, close};
 
 struct Head {
     row: file::Row,
@@ -326,8 +326,6 @@ pub(crate) struct Merged<'segments> {
     pub entry: &'segments Entry,
     /// The region's first block.
     pub from: u32,
-    /// What each segment reader and one built row may hold.
-    pub allowance: usize,
 }
 
 /// The segment readers a pass opens, by first block, and the one decoding they use in turn.
@@ -368,24 +366,10 @@ impl<'segments> Merged<'segments> {
         let present = if array.full {
             u32::MAX
         } else {
-            let (pages, decoding) = readers.reader(place.segment, || pin.raw(self.allowance))?;
+            let (pages, decoding) = readers.reader(place.segment, || pin.raw(close::UNBOUNDED))?;
             pages.array_blocks(decoding, array)?
         };
         merging.array(start / segment - self.from / segment, array.slot, present)
-    }
-
-    /// One key's inline versions in a kept segment, streamed to `merging` a page at a time.
-    fn inline_place(
-        &self,
-        readers: &mut Readers<'segments>,
-        pin: &'segments Pin<'segments>,
-        place: &crate::state::index::KeyLocation,
-        merging: &mut raw::paged::Merging<'_, '_>,
-    ) -> Result<(), StoreError> {
-        let (pages, decoding) = readers.reader(place.segment, || pin.raw(self.allowance))?;
-        let mut run = pages.run_at(decoding, place.at)?;
-        let count = run.inline();
-        inline(&mut run, 0..count, merging)
     }
 
     fn place(
@@ -399,7 +383,13 @@ impl<'segments> Merged<'segments> {
         };
         match place.array {
             Some(array) => self.array_place(readers, pin, place, array, merging),
-            None => self.inline_place(readers, pin, place, merging),
+            None => {
+                let (pages, decoding) =
+                    readers.reader(place.segment, || pin.raw(close::UNBOUNDED))?;
+                let mut run = pages.run_at(decoding, place.at)?;
+                let count = run.inline();
+                inline(&mut run, 0..count, merging)
+            }
         }
     }
 }
@@ -416,7 +406,7 @@ impl Merged<'_> {
         let mut previous: Option<(RangeInclusive<u32>, bool)> = None;
         for pin in self.segments.pins.values() {
             let blocks = pin.declared_range().blocks();
-            let pages = pin.raw(self.allowance)?;
+            let pages = pin.raw(close::UNBOUNDED)?;
             let arrays = pages.descriptor().counts.arrays != 0;
             if let Some((before, held)) = &previous
                 && before.end() / segment == blocks.start() / segment
@@ -451,24 +441,20 @@ pub(crate) struct Merge<'pin> {
     inputs: Vec<Input<'pin>>,
     heads: BinaryHeap<Reverse<Head>>,
     pending: Option<usize>,
-    allowance: usize,
 }
 
 impl<'pin> Merge<'pin> {
     /// Merges each pin's rows within its window, in key and block order.
-    pub(crate) fn files(
-        pins: &'pin [(RangeInclusive<u32>, Pin<'_>)],
-        allowance: usize,
-    ) -> Result<Self, StoreError> {
+    pub(crate) fn files(pins: &'pin [(RangeInclusive<u32>, Pin<'_>)]) -> Result<Self, StoreError> {
         let mut inputs = Vec::with_capacity(pins.len());
         for (window, pin) in pins {
             inputs.push(Input {
-                rows: pin.scan_keys(allowance, window.clone(), None)?,
+                rows: pin.scan_keys(close::UNBOUNDED, window.clone(), None)?,
                 page: Vec::new().into_iter(),
             });
         }
         let heads = BinaryHeap::with_capacity(inputs.len());
-        let mut merge = Self { inputs, heads, pending: None, allowance };
+        let mut merge = Self { inputs, heads, pending: None };
         for input in 0..merge.inputs.len() {
             merge.push(input)?;
         }
@@ -483,7 +469,7 @@ impl<'pin> Merge<'pin> {
                 self.heads.push(Reverse(Head { row, input }));
                 return Ok(());
             }
-            source.page = match source.rows.read(self.allowance)? {
+            source.page = match source.rows.read(close::UNBOUNDED)? {
                 Some(page) => page.into_iter(),
                 None => return Ok(()),
             };
@@ -571,15 +557,7 @@ mod tests {
 
     /// The range merge's rows over `pins`, each read within its window.
     fn merged(pins: &[(RangeInclusive<u32>, Pin<'static>)]) -> Vec<raw::Row> {
-        let allowance = pins
-            .iter()
-            .map(|(_, pin)| {
-                let (bounds, bytes) = pin.row_bounds(None).unwrap();
-                bounds.maximum.max(bounds.page).max(bytes)
-            })
-            .max()
-            .unwrap();
-        let mut merge = Merge::files(pins, allowance).unwrap();
+        let mut merge = Merge::files(pins).unwrap();
         merge.by_ref().collect::<Result<Vec<_>, _>>().unwrap()
     }
 
@@ -616,7 +594,6 @@ mod tests {
                     segments: &segments,
                     entry: &entry,
                     from: 32,
-                    allowance,
                 })
             };
             let range = Range::Changes(32..=63);

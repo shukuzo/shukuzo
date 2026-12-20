@@ -16,7 +16,6 @@ use crate::nodes::stored::StoredRow;
 pub(crate) fn rows_in<'input, S: TrieBackendStorage<BlakeTwo256>>(
     storage: &'input S,
     child: Option<ChildInfo>,
-    prefix: &'input [u8],
     trie_root: &H256,
 ) -> Result<impl Iterator<Item = Result<StoredRow, StoreError>> + use<'input, S>, StoreError> {
     let root = *trie_root;
@@ -34,8 +33,7 @@ pub(crate) fn rows_in<'input, S: TrieBackendStorage<BlakeTwo256>>(
         let source: &dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> = &db;
         let spaced = KeySpacedDB::<_, BlakeTwo256>::new(&source, space);
         let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&spaced, &root).build();
-        let mut iter = TrieDBNodeIterator::new(&trie).map_err(merkle::MerkleError::from)?;
-        iter.prefix(prefix).map_err(merkle::MerkleError::from)?;
+        let iter = TrieDBNodeIterator::new(&trie).map_err(merkle::MerkleError::from)?;
         iter.into_raw()
     };
     let mut raw = Some(raw);

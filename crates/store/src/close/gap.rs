@@ -181,7 +181,7 @@ pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), S
         let mut written = Vec::new();
         // reason: unsettled justification rows can outlive their immutable closed bodies.
         if let Some(range) = range.filter(|_| !covered) {
-            written.extend(rewrite(store, &state, kind, range)?);
+            written.extend(rewrite(store, &state, &kind, range)?);
         }
         written.push(headers(store, &state, header_blocks)?);
         drop(state);
@@ -256,23 +256,15 @@ fn header_span<T: redb::ReadableTable<(Kind, u32), file::Record>>(
 fn rewrite(
     store: &Store,
     state: &crate::BlockTrie,
-    kind: Kind,
+    kind: &Kind,
     blocks: RangeInclusive<u32>,
 ) -> Result<Option<Replacement>, StoreError> {
-    let removed = crate::close::removed(store.core(), &kind, blocks.clone())?;
-    let written = crate::close::persist_at(
-        &store.core().directory,
-        &store.core().writes,
-        |output| {
-            crate::close::write(store, state, &kind, file::Range::Changes(blocks.clone()), output)
-        },
-        |_, counts| Ok(counts),
-    )?;
-    written
-        .map(|(claim, counts)| {
-            Replacement::try_new(kind, file::Range::Changes(blocks), &claim, &counts, removed)
-        })
-        .transpose()
+    let removed = crate::close::removed(store.core(), kind, blocks.clone())?;
+    let writing = crate::close::Writing::try_new(store)?;
+    let published = store.core().published.load_full();
+    let range = file::Range::Changes(blocks);
+    let file = crate::close::Writer::prepare(&writing, &published, state, kind, range)?.file()?;
+    Ok(file.map(|file| Replacement { kind: file.kind, record: file.record, removed }))
 }
 
 /// The block file of `blocks`, which their header rows always write.
@@ -281,7 +273,7 @@ fn headers(
     state: &crate::BlockTrie,
     blocks: RangeInclusive<u32>,
 ) -> Result<Replacement, StoreError> {
-    rewrite(store, state, Kind::Chain(file::Chain::Block), blocks)?
+    rewrite(store, state, &Kind::Chain(file::Chain::Block), blocks)?
         .ok_or(StoreError::MissingAncestry)
 }
 
@@ -307,26 +299,13 @@ pub(crate) fn record<
     let _files_guard = store.core().files.write();
     let writing = store.core().writing.lock();
     let transaction = store.core().db.begin_write()?;
-    let mut catalogue_revision = transaction.open_table(crate::store::CATALOGUE_REVISION)?;
-    let mut metadata = transaction.open_table(crate::store::METADATA)?;
-    let mut files = transaction.open_table(crate::store::FILES)?;
-    let mut block_rows = transaction.open_table(crate::block::BLOCKS)?;
-    if let Some(revisions) = revisions
-        && !revisions.matches(&block_rows)?
-    {
+    if crate::close::outdated(&transaction, revisions, written.iter().map(|file| &file.removed))? {
         return Ok(false);
     }
-    for file in &written {
-        if !file.removed.matches(&files)? {
-            return Ok(false);
-        }
-    }
-    let mut next = store.core().facts();
-    install(store, &mut written, &mut next, &mut files, &mut catalogue_revision)?;
-    also(&transaction, &mut next, &mut files, &mut block_rows, &mut metadata)?;
-    drop((files, block_rows, metadata));
-    drop(catalogue_revision);
-    store.commit_flushed(transaction, next)?;
+    crate::close::publish(store, transaction, |transaction, next, files, metadata, revision| {
+        install(store, &mut written, next, files, revision)?;
+        also(transaction, next, files, &mut transaction.open_table(crate::block::BLOCKS)?, metadata)
+    })?;
     for file in written {
         file.removed.retire_except(Some(&file.record.file));
     }
@@ -369,44 +348,28 @@ pub(crate) fn write_rows<
         kind: file::packed::Kind::of(&kind),
         range: range.clone(),
     };
-    let binding = declaration.bytes(store.chain().blocks_per_file());
-    let removed = crate::close::removed(store.core(), &kind, blocks.clone())?;
-    let written = crate::close::persist_at(
-        directory,
-        &store.core().writes,
-        |output| {
-            let pending = directory.join("pending");
-            let packed =
-                file::packed::Packed::try_new(&pending, &binding, declaration.domain(), 0, output)?;
-            let (packed, facts) = packed.append(
-                file::packed::RegionKey::of(&kind, &range),
-                file::domain(&kind, &range),
-                file::packed::Arrays::Absent,
-                file::raw::paged::Source::Rows(&mut |sink| {
-                    for row in rows()? {
-                        sink(row?)?;
-                    }
-                    Ok(())
-                }),
-            )?;
-            let (claim, closed, _) = packed.finish()?;
-            store.core().checked.lock().record_directory(
-                &claim.file.hash(),
-                closed.footer,
-                std::sync::Arc::<[u8]>::from(binding.clone()),
-            );
-            let counts = if matches!(kind, Kind::Storage(_)) {
-                facts.blocks
-            } else {
-                crate::close::snapshot::Counts::new()
-            };
-            Ok(Some((claim, counts)))
-        },
-        |_, facts| Ok(facts),
-    )?;
-    // reason: this writer returns Some after every successful native write.
-    let (claim, facts) = written.expect("authenticated source produces a native file");
-    Replacement::try_new(kind, range, &claim, &facts, removed)
+    let removed = crate::close::removed(store.core(), &kind, blocks)?;
+    let written = crate::close::persist_at(directory, &store.core().writes, |output| {
+        crate::close::pack(
+            &directory.join("pending"),
+            &declaration,
+            store.chain().blocks_per_file(),
+            &store.core().checked,
+            |packed| {
+                let (packed, facts) = packed.append(
+                    file::packed::RegionKey::of(&kind, &range),
+                    file::domain(&kind, &range),
+                    file::packed::Arrays::Absent,
+                    file::raw::paged::Source::Rows(&mut |sink| crate::close::stream(rows()?, sink)),
+                )?;
+                Ok((packed, Some(crate::close::Encoded::new(kind, range, facts))))
+            },
+            output,
+        )
+    })?;
+    let (claim, (encoded, _)) = written.expect("an authenticated source always writes one region");
+    let record = crate::close::file_record(&encoded.kind, encoded.range, &claim, &encoded.counts)?;
+    Ok(Replacement { kind: encoded.kind, record, removed })
 }
 
 /// A finalized block's hash, its header and its GRANDPA justification proof.

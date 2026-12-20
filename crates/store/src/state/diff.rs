@@ -125,7 +125,7 @@ impl TransitionKeys<'_> {
             match self.cursor.take().filter(|cursor| cursor.matches(child, prefix, after)) {
                 Some(cursor) => cursor,
                 None => {
-                    let payloads = [flat.resolved().1, self.previous.flat().resolved().1];
+                    let payloads = [flat.changes(), self.previous.flat().changes()];
                     let opened = DiffCursor::try_new(
                         self.published,
                         &flat.chain,
@@ -178,7 +178,7 @@ impl DiffCursor {
         first: u64,
         end: u32,
         scan: &Scan<'_>,
-        payloads: &[Vec<Arc<crate::changes::Changes>>; 2],
+        payloads: &[&[Arc<crate::changes::Changes>]; 2],
         cancelled: &dyn Fn() -> bool,
     ) -> Result<ControlFlow<(), Self>, StoreError> {
         let facts = &published.published;
@@ -216,8 +216,10 @@ impl DiffCursor {
                 }
             }
         }
-        let changes =
-            payloads.iter().flatten().filter(|changes| u64::from(changes.number()) >= first);
+        let changes = (*payloads)
+            .into_iter()
+            .flatten()
+            .filter(|changes| u64::from(changes.number()) >= first);
         if cursor.overlay(changes, child, prefix, after, cancelled).is_break() {
             return Ok(ControlFlow::Break(()));
         }
@@ -449,7 +451,7 @@ pub(crate) mod tests {
             u64::from(*blocks.start()),
             *blocks.end(),
             &Scan { child, prefix, after: None },
-            &[Vec::new(), Vec::new()],
+            &[&[], &[]],
             cancelled,
         )? {
             ControlFlow::Break(()) => Ok(ControlFlow::Break(())),

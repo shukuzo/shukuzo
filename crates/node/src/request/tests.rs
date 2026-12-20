@@ -3,14 +3,17 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use parity_scale_codec::{Compact, DecodeAll as _, Encode as _};
+use parity_scale_codec::{Compact, Encode as _};
 use parking_lot::Mutex;
 use prost_sdk::Message as _;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_network::PeerId;
 use sc_network_common::sync::message::{BlockAttributes, BlockRequest, Direction, FromBlock};
 use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
 use shukuzo_core::block::Block;
 use shukuzo_store::execution::Requests;
+use sp_blockchain::HeaderBackend as _;
+use sp_state_machine::Backend as _;
 
 use crate::execution::state;
 use crate::request;
@@ -344,16 +347,6 @@ fn admitted_block_responses_match_the_sdk_decoder() {
 
 #[test]
 fn block_justifications_consume_their_entire_encoding() {
-    for value in [Vec::<u8>::new(), vec![1, 2, 3]] {
-        let mut encoded = parity_scale_codec::Encode::encode(&value);
-        assert_eq!(
-            request::decode_all::<Vec<u8>>(&encoded).unwrap(),
-            Vec::<u8>::decode_all(&mut encoded.as_slice()).unwrap()
-        );
-        encoded.push(0);
-        assert_matches!(Vec::<u8>::decode_all(&mut encoded.as_slice()), Err(_));
-        assert_matches!(request::decode_all::<Vec<u8>>(&encoded), Err(_));
-    }
     let justifications = vec![(*b"FRNK", vec![1_u8, 2])].encode();
     let response = |bytes| sc_network_sync::BlockResponse {
         blocks: vec![sc_network_sync::BlockData {
@@ -462,4 +455,105 @@ fn spent_budget_states_peer_from_and_max() {
             "      Debug shukuzo::sync: Spent duplicate request budget peer=\"{peer}\" from=\"10\" max=128\n      Debug shukuzo::sync: Spent duplicate request budget peer=\"{peer}\" from=\"{hash:#x}\" max=32\n"
         )
     );
+}
+
+#[tokio::test]
+async fn non_canonical_and_unknown_hash_requests_retire_after_finality() {
+    let (_directory, store, _) = state::tests::starting();
+    let genesis = store.chain().genesis();
+    let canonical_one = shukuzo_test_support::history::child(genesis, genesis.state_root);
+    let mut fork_one = canonical_one.clone();
+    fork_one.digest.push(sp_runtime::DigestItem::Other(vec![1]));
+    let canonical_two = shukuzo_test_support::history::child(&canonical_one, genesis.state_root);
+    let mut fork_two = canonical_two.clone();
+    fork_two.digest.push(sp_runtime::DigestItem::Other(vec![2]));
+
+    let import = |header: &shukuzo_core::block::Header, state: NewBlockState| {
+        let mut operation = store.begin_operation().unwrap();
+        store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
+        let (_, transaction) = operation.state().unwrap().unwrap().storage_root(
+            core::iter::empty::<(&[u8], Option<&[u8]>)>(),
+            sp_storage::StateVersion::V1,
+        );
+        operation.update_db_storage(transaction).unwrap();
+        operation.update_storage(Vec::new(), Vec::new()).unwrap();
+        operation.set_block_data(header.clone(), Some(Vec::new()), None, None, state).unwrap();
+        store.commit_operation(operation).unwrap();
+    };
+    import(&canonical_one, NewBlockState::Best);
+    import(&fork_one, NewBlockState::Normal);
+    import(&canonical_two, NewBlockState::Best);
+    import(&fork_two, NewBlockState::Normal);
+
+    let inner = Arc::new(Decoding {
+        protocol: "/blocks/1".into(),
+        sent: Mutex::default(),
+        calls: AtomicUsize::new(0),
+        records: AtomicUsize::new(0),
+    });
+    let counts = Arc::new(
+        Requests::open(Arc::clone(&store), crate::service::STATE_REQUEST_CACHE_BYTES).unwrap(),
+    );
+    let downloader = request::Downloader::new(inner, Arc::clone(&store), Arc::clone(&counts));
+    let peer = PeerId::random();
+    let by_hash = |hash| BlockRequest::<Block> {
+        id: 0,
+        fields: BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION,
+        from: FromBlock::Hash(hash),
+        direction: Direction::Descending,
+        max: Some(1),
+    };
+    let unknown_at_zero = sp_core::H256::repeat_byte(7);
+    let legacy_zero = sp_core::H256::repeat_byte(8);
+    let unknown_at_one = sp_core::H256::repeat_byte(9);
+
+    for hash in [unknown_at_zero, fork_one.hash(), fork_two.hash()] {
+        for _ in 0..2 {
+            assert!(downloader.reserve(&peer, by_hash(hash)).await.unwrap().is_some());
+        }
+        assert!(downloader.reserve(&peer, by_hash(hash)).await.unwrap().is_none());
+    }
+    let legacy_key = request::block_key(&by_hash(legacy_zero));
+    for _ in 0..2 {
+        assert!(counts.reserve_block(&peer.to_bytes(), 0, &legacy_key).unwrap());
+    }
+    assert!(downloader.reserve(&peer, by_hash(legacy_zero)).await.unwrap().is_none());
+
+    let mut operation = store.begin_operation().unwrap();
+    operation.mark_finalized(canonical_one.hash(), None).unwrap();
+    store.commit_operation(operation).unwrap();
+    assert_eq!(store.info().finalized_number, 1);
+
+    for _ in 0..2 {
+        assert!(downloader.reserve(&peer, by_hash(unknown_at_one)).await.unwrap().is_some());
+    }
+    assert!(downloader.reserve(&peer, by_hash(unknown_at_one)).await.unwrap().is_none());
+
+    downloader.retire_finalized().unwrap();
+
+    for hash in [unknown_at_zero, fork_one.hash(), legacy_zero] {
+        assert!(
+            downloader.reserve(&peer, by_hash(hash)).await.unwrap().is_some(),
+            "hash {hash:#x} reserved before finality passed must retire"
+        );
+    }
+    assert!(
+        downloader.reserve(&peer, by_hash(unknown_at_one)).await.unwrap().is_none(),
+        "hash reserved at current finalized head stays until finality passes it"
+    );
+    assert!(
+        downloader.reserve(&peer, by_hash(fork_two.hash())).await.unwrap().is_none(),
+        "non-best fork block above finality stays until finality reaches its height"
+    );
+
+    let mut operation = store.begin_operation().unwrap();
+    operation.mark_finalized(canonical_two.hash(), None).unwrap();
+    store.commit_operation(operation).unwrap();
+    downloader.retire_finalized().unwrap();
+    for hash in [unknown_at_one, fork_two.hash()] {
+        assert!(
+            downloader.reserve(&peer, by_hash(hash)).await.unwrap().is_some(),
+            "hash {hash:#x} retires once finality passes its height"
+        );
+    }
 }

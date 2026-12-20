@@ -791,12 +791,20 @@ fn encoding_run_splits_keys_at_encoding_change_boundary() {
         4095..=4095
     );
     let value = arrow::array::UInt64Array::from(vec![7_u64]);
-    let boundary = view.lookup_encoding(&entry, Occurrence::Keys, 4094, &mut charge).unwrap();
-    let [older, newer] = boundary.prefixes(&value, 0, None, &mut charge).unwrap();
-    assert!(older.is_some() && newer.is_some(), "boundary block is side-framed");
-    let unframed = view.lookup_encoding(&entry, Occurrence::Keys, 4095, &mut charge).unwrap();
-    let [older, newer] = unframed.prefixes(&value, 0, None, &mut charge).unwrap();
-    assert!(older.is_none() && newer.is_some(), "post-boundary blocks are unframed");
+    for (block, framed) in [(4094, true), (4095, false)] {
+        let declarations = crate::import::index::prepare::lookup_declarations(
+            view.committed(),
+            &entry,
+            Occurrence::Keys,
+            block,
+            &mut charge,
+        )
+        .unwrap();
+        let encoding = declarations.encoding(&mut charge).unwrap();
+        let [older, newer] = encoding.prefixes(&value, 0, None, &mut charge).unwrap();
+        assert_eq!(older.is_some(), framed, "block {block}");
+        assert!(newer.is_some());
+    }
 
     // Same-encoding source changes coalesce into one encoding run.
     let two = crate::import::tests::kept::runtime(false);

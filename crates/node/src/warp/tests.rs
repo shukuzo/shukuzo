@@ -1225,15 +1225,21 @@ async fn completed_import_batches_recover_their_best_state_bodies_and_consensus(
         let mut indexed = request(FromBlock::Number(blocks));
         indexed.fields |= BlockAttributes::INDEXED_BODY;
         let unfinished = [
-            crate::request::block_key(&request(FromBlock::Number(blocks + 1))),
-            crate::request::block_key(&request(FromBlock::Hash(sp_core::H256::repeat_byte(7)))),
-            crate::request::block_key(&crossing),
-            crate::request::block_key(&indexed),
+            (0, crate::request::block_key(&request(FromBlock::Number(blocks + 1)))),
+            (
+                blocks,
+                crate::request::block_key(&request(FromBlock::Hash(sp_core::H256::repeat_byte(7)))),
+            ),
+            (0, crate::request::block_key(&crossing)),
+            (0, crate::request::block_key(&indexed)),
         ];
+        let retired_unknown =
+            crate::request::block_key(&request(FromBlock::Hash(sp_core::H256::repeat_byte(8))));
         for (number, key) in completed
             .iter()
             .map(|(number, key)| (*number, key))
-            .chain(unfinished.iter().map(|key| (0, key)))
+            .chain(unfinished.iter().map(|(number, key)| (*number, key)))
+            .chain(core::iter::once((0, &retired_unknown)))
         {
             for _ in 0..2 {
                 assert!(counts.reserve_block(&peer, number, key).unwrap());
@@ -1242,7 +1248,6 @@ async fn completed_import_batches_recover_their_best_state_bodies_and_consensus(
         let genesis = store.chain().genesis_hash();
         for _ in 0..2 {
             assert!(counts.reserve(&peer, 0, genesis.as_bytes(), &[]).unwrap());
-            assert!(counts.reserve_warp(&peer, 0, &genesis).unwrap());
         }
         let admitted = crate::request::Downloader::new(
             downloader.clone(),
@@ -1369,14 +1374,17 @@ async fn completed_import_batches_recover_their_best_state_bodies_and_consensus(
                 "finalized, fully held ranges must leave both durable ledger tables"
             );
         }
-        for key in unfinished {
+        assert!(
+            counts.reserve_block(&peer, 0, &retired_unknown).unwrap(),
+            "unknown hash rows recorded before finality passed must retire"
+        );
+        for (number, key) in unfinished {
             assert!(
-                !counts.reserve_block(&peer, 0, &key).unwrap(),
-                "finality cannot retire future, crossing, unknown or unsupported requests"
+                !counts.reserve_block(&peer, number, &key).unwrap(),
+                "finality cannot retire future, crossing, current-head unknown or unsupported requests"
             );
         }
         assert!(!counts.reserve(&peer, 0, genesis.as_bytes(), &[]).unwrap());
-        assert!(!counts.reserve_warp(&peer, 0, &genesis).unwrap());
     }
 }
 

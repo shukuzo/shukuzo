@@ -301,8 +301,15 @@ pub(crate) fn project(
         )?;
         rows.push(at, available, absent, available_charge, absent_charge)?;
     }
-    let tables = crate::finality::HeaderTables { blocks: published.blocks()?, published: facts };
-    availability::add_closed_bodies(&mut rows, tables, through, blocks, requested)?;
+    let closed = availability::filed_bodies(&facts.catalogue, blocks);
+    availability::native_bodies(
+        &mut rows,
+        published.blocks()?,
+        through,
+        closed,
+        blocks,
+        requested,
+    )?;
     Ok(rows)
 }
 

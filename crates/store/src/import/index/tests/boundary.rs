@@ -217,15 +217,17 @@ fn a_missing_named_field_and_zero_are_different_key_members() {
 
 #[test]
 fn equivalent_declarations_share_one_unframed_seek() {
-    let (old_key, old) = declaration::<u16>();
+    let (_, old) = declaration::<u16>();
     let (_, new) = declaration_with_registry::<u16>(true);
-    let boundary = Boundary::try_new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
-    let key = [7, 0];
-    let before = members(&key, &[old_key], &[0]);
     let mut charge = tests::admission();
-    assert_eq!(boundary.changes(&before, &[], &mut charge).unwrap(), [(vec![8, 7, 0], false)]);
+    let encoding = crate::import::index::LookupEncoding::try_new(
+        &domain(new),
+        Some(&domain(old)),
+        &mut charge,
+    )
+    .unwrap();
     assert_eq!(
-        boundary.seeks(&UInt32Array::from(vec![7]), 0, None, &mut charge).unwrap(),
+        encoding.prefixes(&UInt32Array::from(vec![7]), 0, None, &mut charge).unwrap(),
         [None, Some(vec![8, 7, 0])]
     );
 }

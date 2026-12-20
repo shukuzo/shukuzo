@@ -75,69 +75,46 @@ type Table<'transaction> =
 
 /// What a declared name is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[repr(u8)]
 pub enum Kind {
     /// A storage entry of a pallet.
-    Storage,
+    Storage = 0,
     /// A call of a pallet.
-    Call,
+    Call = 1,
     /// An event of a pallet.
-    Event,
+    Event = 2,
     /// The extrinsic envelope under its empty name: the address, the signature, the call and
     /// every extension of every version.
-    Extension,
+    Extension = 3,
     /// A pallet error.
-    Error,
+    Error = 4,
     /// A pallet constant.
-    Constant,
+    Constant = 5,
     /// A runtime API method.
-    Api,
+    Api = 6,
     /// A pallet view function.
-    View,
+    View = 7,
     /// The actual outer call, independent of any pallet's declared calls.
-    OuterCall,
+    OuterCall = 8,
     /// The actual outer event.
-    OuterEvent,
+    OuterEvent = 9,
     /// The reversible storage key sources and all declarations at one path.
-    Index,
+    Index = 10,
     /// Every readable runtime declares the pair of optional event entry and signer path.
     /// A gap in this timeline marks missing or unreadable metadata.
-    Sources,
+    Sources = 11,
 }
 
+const _: () = assert!(size_of::<Kind>() == 1, "a declaration key starts with one kind byte");
+
 impl Kind {
-    const fn tag(self) -> u8 {
-        match self {
-            Self::Storage => 0,
-            Self::Call => 1,
-            Self::Event => 2,
-            Self::Extension => 3,
-            Self::Error => 4,
-            Self::Constant => 5,
-            Self::Api => 6,
-            Self::View => 7,
-            Self::OuterCall => 8,
-            Self::OuterEvent => 9,
-            Self::Index => 10,
-            Self::Sources => 11,
-        }
+    #[expect(clippy::as_conversions, reason = "Kind has a u8 discriminant in declaration keys")]
+    const fn code(self) -> u8 {
+        self as u8
     }
 
     fn of(tag: u8) -> Result<Self, StoreError> {
-        match tag {
-            0 => Ok(Self::Storage),
-            1 => Ok(Self::Call),
-            2 => Ok(Self::Event),
-            3 => Ok(Self::Extension),
-            4 => Ok(Self::Error),
-            5 => Ok(Self::Constant),
-            6 => Ok(Self::Api),
-            7 => Ok(Self::View),
-            8 => Ok(Self::OuterCall),
-            9 => Ok(Self::OuterEvent),
-            10 => Ok(Self::Index),
-            11 => Ok(Self::Sources),
-            _ => Err(StoreError::RecordMismatch),
-        }
+        Self::decode(&mut &[tag][..]).map_err(|_invalid| StoreError::RecordMismatch)
     }
 }
 
@@ -305,7 +282,7 @@ impl Name {
 
     /// The key of the name's row at state `block`.
     fn key(&self, block: u32) -> ((u8, &str), (&str, u32)) {
-        ((self.kind.tag(), &self.pallet), (&self.member, block))
+        ((self.kind.code(), &self.pallet), (&self.member, block))
     }
 }
 
@@ -335,9 +312,8 @@ impl Admission {
 }
 
 /// Drops each step that repeats the one before it, `initial` before the first.
-fn distinct<T: PartialEq + Clone>(steps: &mut BTreeMap<u32, T>, initial: &T) {
-    let mut last = initial.clone();
-    steps.retain(|_, step| *step != core::mem::replace(&mut last, step.clone()));
+fn distinct<T: PartialEq + Clone>(steps: &mut BTreeMap<u32, T>, mut initial: Option<T>) {
+    steps.retain(|_, step| initial.replace(step.clone()).as_ref() != Some(step));
 }
 
 /// The step in force at state `at`.
@@ -402,11 +378,10 @@ impl History {
 
     fn settle(&mut self) {
         for steps in self.names.values_mut() {
-            distinct(steps, &None);
+            distinct(steps, Some(None));
         }
         self.names.retain(|_, steps| !steps.is_empty());
-        let mut last = None;
-        self.selected.retain(|_, step| last.replace(step.clone()).as_ref() != Some(step));
+        distinct(&mut self.selected, None);
     }
 
     /// Keeps the first known state after the insertion as a boundary even for names whose
@@ -653,7 +628,7 @@ pub(crate) fn names<
         }
     }
     let Some(from) = from else { return Ok(names) };
-    let (first, end) = (kind.tag(), kind.tag().saturating_add(1));
+    let (first, end) = (kind.code(), kind.code().saturating_add(1));
     let rows = table.range(((first, ""), ("", 0))..((end, ""), ("", 0)))?;
     for (position, row) in rows.enumerate() {
         crate::import::check_batch(charge, position)?;
@@ -710,7 +685,7 @@ pub(crate) fn selections<
     table: &R,
     states: core::ops::RangeInclusive<u32>,
 ) -> Result<impl DoubleEndedIterator<Item = Result<(u32, Runtime), StoreError>>, StoreError> {
-    let runtime = (Kind::Storage.tag(), "");
+    let runtime = (Kind::Storage.code(), "");
     let (first, last) = states.into_inner();
     let start = if first != 0
         && let Some((previous, _)) =

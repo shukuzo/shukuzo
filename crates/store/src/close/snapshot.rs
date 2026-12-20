@@ -80,44 +80,6 @@ fn stored(
     file::raw::storage(&key, number, Some(value.as_slice()), allowance)
 }
 
-/// Logical writes and changes files intersecting the interval after the base snapshot.
-fn rows_after(
-    chain: &sp_core::H256,
-    files: &crate::store::Catalogue,
-    kind: &Kind,
-    entry: &Entry,
-    since: u32,
-    end: u32,
-) -> Result<(u128, usize), StoreError> {
-    if since >= end {
-        return Ok((0, 0));
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "without an earlier file, every relevant file begins after the snapshot"
-    )]
-    let first = files.range(kind, ..=since).next_back().map_or(since, |(key, _)| key.1);
-    let (mut rows, mut count) = (0, 0);
-    for (_, kept) in files.range(kind, first..=end) {
-        let record = kept.record();
-        // reason: a range merge's outputs count through `current`, and its segments count nowhere.
-        if matches!(record.range, file::Range::Segment(_)) {
-            continue;
-        }
-        let blocks = record.range.blocks();
-        if *blocks.end() <= since || *blocks.start() > end {
-            continue;
-        }
-        count += 1;
-        if *blocks.start() > since && *blocks.end() <= end {
-            rows += u128::from(record.writes.count(entry));
-        } else {
-            rows += kept_rows(kept, chain, kind, since, end)?;
-        }
-    }
-    Ok((rows, count))
-}
-
 /// Logical writes of one kept file's blocks after `since` through `end`, read from the file.
 fn kept_rows(
     kept: &crate::pin::Kept,
@@ -136,41 +98,6 @@ fn kept_rows(
         Ok(())
     })?;
     Ok(rows)
-}
-
-/// The logical writes of the files this closing wrote that intersect the interval after `since`,
-/// with their number.
-fn written_rows(
-    current: &BTreeMap<(Kind, u32), Current>,
-    changes: Kind,
-    since: u32,
-    boundary: u32,
-) -> (u128, usize) {
-    let mut written = 0;
-    let mut files = 0;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the lower key holds block 0 and the upper key the boundary, so it is not the greater"
-    )]
-    let written_files = current.range((changes.clone(), 0)..=(changes, boundary));
-    for (_, file) in written_files {
-        let file_blocks = file.range.blocks();
-        if *file_blocks.end() <= since || *file_blocks.start() > boundary {
-            continue;
-        }
-        files += 1;
-        if *file_blocks.start() > since && *file_blocks.end() <= boundary {
-            written += file.blocks.values().map(|count| u128::from(*count)).sum::<u128>();
-            continue;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the latest snapshot is selected at or below the boundary, so since is not above it"
-        )]
-        let later = file.blocks.range((Bound::Excluded(since), Bound::Included(boundary)));
-        written += later.map(|(_, count)| u128::from(*count)).sum::<u128>();
-    }
-    (written, files)
 }
 
 /// The live keys `entry` holds at the closing's end.
@@ -200,9 +127,45 @@ fn changed(
     boundary: u32,
 ) -> Result<(u128, bool), StoreError> {
     let changes = Kind::Storage(Storage::Changes(entry.clone()));
-    let (kept, kept_files) = rows_after(chain, files, &changes, entry, since, boundary)?;
-    let (written, written_files) = written_rows(current, changes, since, boundary);
-    Ok((kept + written, kept_files + written_files >= crate::close::SNAPSHOT_FILES))
+    if since >= boundary {
+        return Ok((0, false));
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "without an earlier file, every relevant file begins after the snapshot"
+    )]
+    let first = files.range(&changes, ..=since).next_back().map_or(since, |(key, _)| key.1);
+    let recorded = files
+        .range(&changes, first..=boundary)
+        .filter(|(_, kept)| !matches!(kept.record().range, file::Range::Segment(_)))
+        .map(|(_, kept)| (&kept.record().range, either::Either::Left(kept)));
+    #[expect(clippy::disallowed_methods, reason = "the lower key starts at zero")]
+    let written = current
+        .range((changes.clone(), 0)..=(changes.clone(), boundary))
+        .map(|(_, file)| (&file.range, either::Either::Right(&file.blocks)));
+    let (mut rows, mut count) = (0, 0);
+    for (range, source) in recorded.chain(written) {
+        let blocks = range.blocks();
+        if *blocks.end() <= since || *blocks.start() > boundary {
+            continue;
+        }
+        count += 1;
+        rows += match source {
+            either::Either::Left(kept) if *blocks.start() > since && *blocks.end() <= boundary => {
+                u128::from(kept.record().writes.count(entry))
+            }
+            either::Either::Left(kept) => kept_rows(kept, chain, &changes, since, boundary)?,
+            either::Either::Right(counts) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "since is below the closing boundary"
+                )]
+                let later = counts.range((Bound::Excluded(since), Bound::Included(boundary)));
+                later.map(|(_, writes)| u128::from(*writes)).sum::<u128>()
+            }
+        };
+    }
+    Ok((rows, count >= crate::close::SNAPSHOT_FILES))
 }
 
 /// The first history point snapshots every entry. Later closings count changes since
@@ -214,9 +177,9 @@ pub(crate) fn select_storage<'entries, I: IntoIterator<Item = &'entries Entry>>(
     entries: I,
     current: &BTreeMap<(Kind, u32), Current>,
     closing: &file::Range,
-) -> Result<Vec<Entry>, StoreError> {
+) -> Result<Vec<&'entries Entry>, StoreError> {
     if matches!(closing, file::Range::Snapshot(_)) {
-        return Ok(entries.into_iter().cloned().collect());
+        return Ok(entries.into_iter().collect());
     }
     let boundary = *closing.blocks().end();
     let mut selected = Vec::new();
@@ -224,7 +187,7 @@ pub(crate) fn select_storage<'entries, I: IntoIterator<Item = &'entries Entry>>(
         let source =
             crate::state::kept::holding::source(published, &published.catalogue, entry, boundary);
         let Some(snapshot) = source.snapshot() else {
-            selected.push(entry.clone());
+            selected.push(entry);
             continue;
         };
         let since = snapshot.key.1;
@@ -232,7 +195,7 @@ pub(crate) fn select_storage<'entries, I: IntoIterator<Item = &'entries Entry>>(
             changed(chain, &published.catalogue, current, entry, since, boundary)?;
         let live = live_count(view, entry)?;
         if many_files || written > u128::from(crate::close::SNAPSHOT_MULTIPLE) * u128::from(live) {
-            selected.push(entry.clone());
+            selected.push(entry);
         }
     }
     Ok(selected)
@@ -364,7 +327,7 @@ mod tests {
                 &closing,
             )
             .unwrap(),
-            [storage]
+            [&storage]
         );
     }
 
@@ -404,12 +367,12 @@ mod tests {
                 &store.chain().genesis_hash(),
                 &store.core().published.load().published,
                 &view,
-                &BTreeSet::from([entry.clone()]),
+                [&entry],
                 &current(&store, &entry, 8192, rows),
                 &Range::Changes(8192..=12287),
             )
             .unwrap();
-            assert_eq!(selected.contains(&entry), expected);
+            assert_eq!(selected.contains(&&entry), expected);
         }
         let absent = Entry::Main(Entry::of(b"absent").into_owned());
         assert_eq!(
@@ -417,12 +380,12 @@ mod tests {
                 &store.chain().genesis_hash(),
                 &store.core().published.load().published,
                 &store.core().published.load().published.view,
-                &BTreeSet::from([absent.clone()]),
+                [&absent],
                 &BTreeMap::new(),
                 &Range::Changes(u32::MAX..=u32::MAX),
             )
             .unwrap(),
-            [absent]
+            [&absent]
         );
     }
 
@@ -443,12 +406,12 @@ mod tests {
                 &store.chain().genesis_hash(),
                 &store.core().published.load().published,
                 &store.core().published.load().published.view,
-                &BTreeSet::from([entry.clone()]),
+                [&entry],
                 &current(&store, &entry, 4096, &(4096..=last).collect::<Vec<_>>()),
                 &Range::Changes(4097..=8191),
             )
             .unwrap();
-            assert_eq!(selected.contains(&entry), expected, "{last}");
+            assert_eq!(selected.contains(&&entry), expected, "{last}");
         }
     }
 
@@ -527,12 +490,12 @@ mod tests {
                 &store.chain().genesis_hash(),
                 &store.core().published.load().published,
                 &store.core().published.load().published.view,
-                &BTreeSet::from([entry.clone()]),
+                [&entry],
                 &current(&store, &entry, 4096, &[4096, 4097, 4098, 4099, 4100]),
                 &Range::Changes(4096..=8191),
             )
             .unwrap(),
-            [entry]
+            [&entry]
         );
     }
 

@@ -264,7 +264,13 @@ fn answered(fetch: &mut Fetch<Linked>, answer: Answer, peers: &Peers<'_>) {
     let Target::Window(key) = answer.target else { return };
     let Some(mut window) = fetch.answered(key, &answer) else { return };
     let Answer { target: _, peer, response, elapsed } = answer;
-    match crate::fetch::served(response, &peer, window.blocks, &peers.handlers) {
+    match crate::fetch::served(
+        response,
+        &peer,
+        window.blocks,
+        BlockAttributes::HEADER,
+        &peers.handlers,
+    ) {
         Served::Blocks(blocks) => match Linked::try_new(&peer, blocks) {
             Ok(linked) => {
                 if window.asked.contains(&peer)

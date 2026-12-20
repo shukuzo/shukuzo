@@ -139,7 +139,7 @@ fn missing_old_capture_is_not_authenticated_absence() {
             &mut rows,
             PriorRows { old: Vec::new(), taken: Vec::new() },
             StateVersion::V1,
-            &mut |_, _, _| {},
+            |_| {},
         )
         .is_err_and(|error| matches!(error, crate::StoreError::MissingRecord))
     );
@@ -148,7 +148,7 @@ fn missing_old_capture_is_not_authenticated_absence() {
         &mut rows,
         PriorRows { old: vec![None], taken: Vec::new() },
         StateVersion::V1,
-        &mut |_, _, _| {},
+        |_| {},
     )
     .unwrap();
     assert_eq!(rows, []);
@@ -177,19 +177,12 @@ fn transition_drops_rows_that_write_the_held_form_again() {
         &mut kept,
         PriorRows { old, taken: Vec::new() },
         StateVersion::V1,
-        &mut |key, was, value| changes.push((key.to_vec(), was, value.map(<[u8]>::to_vec))),
+        |was| changes.push(was),
     )
     .unwrap();
     assert!(rewritten, "the dropped rows are a rewrite");
     assert_eq!(kept, rows[1..4]);
-    assert_eq!(
-        changes,
-        [
-            (b"changed".to_vec(), true, Some(vec![2; 40])),
-            (b"inline".to_vec(), true, Some(vec![3; 40])),
-            (b"new".to_vec(), false, Some(vec![4; 40])),
-        ]
-    );
+    assert_eq!(changes, [true, true, false]);
 }
 
 type Delta = (sp_state_machine::StorageCollection, sp_state_machine::ChildStorageCollection);
@@ -1157,16 +1150,11 @@ fn a_removal_the_previous_writes_extend_is_updated_directly() {
 /// Asserts that a continued update equals the direct update of its delta over the parent: its
 /// root, rows, old values and references, and every record with a non-zero count, before and
 /// after canonicalization.
-fn compare<
-    F: Fn(&H256, hash_db::Prefix<'_>) -> Result<Option<Vec<u8>>, crate::StoreError>
-        + Send
-        + Sync
-        + ?Sized,
->(
+fn compare(
     continued: &TrieUpdate,
     direct: TrieUpdate,
     version: StateVersion,
-    read: &F,
+    read: &crate::nodes::update::Read<'_>,
 ) -> Result<(), crate::StoreError> {
     let continued = TrieUpdate {
         root: continued.root,

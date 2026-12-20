@@ -494,15 +494,7 @@ fn names(metadata: frame_metadata::RuntimeMetadataPrefixed) -> declared::compile
     let identity = sp_core::blake2_256(&metadata.encode());
     let pallets = crate::schema::pallets(&metadata.1).unwrap();
     let mut names = declared::compile::Names::new();
-    let resolved = declared::compile::resolve(
-        &Arc::new(metadata),
-        &identity,
-        &pallets,
-        None,
-        Some(&mut names),
-    )
-    .unwrap();
-    assert!(resolved.is_ok(), "{resolved:?}");
+    let _ = declared::compile::resolve(&metadata, &identity, &pallets, Some(&mut names)).unwrap();
     names
 }
 
@@ -1099,25 +1091,16 @@ fn a_broken_sequence_refuses_event_discovery_on_admission_and_refold() {
         outcome.events,
         Err(declared::Unread::Invalid(String::from("Generated.Noise: portable schema is invalid")))
     );
-    let retained = Arc::new(shukuzo_core::scale::decode_all(&fresh.encode()).unwrap());
-    let metadata = Arc::new(frame_metadata::RuntimeMetadataPrefixed::from(native));
+    let retained = shukuzo_core::scale::decode_all(&fresh.encode()).unwrap();
+    let metadata = frame_metadata::RuntimeMetadataPrefixed::from(native);
     let pallets = crate::schema::pallets(&metadata.1).unwrap();
-    let compile = |known| {
-        let mut rows = declared::compile::Names::new();
-        let resolved = declared::compile::resolve(
-            &metadata,
-            &outcome.identity,
-            &pallets,
-            known,
-            Some(&mut rows),
-        )
-        .unwrap();
-        assert_eq!(resolved.as_ref(), &fresh);
-        (resolved, rows)
-    };
-    let (_, written) = compile(None);
-    let (held, rebuilt) = compile(Some(Arc::clone(&retained)));
-    assert!(Arc::ptr_eq(&held, &retained));
+    let mut written = declared::compile::Names::new();
+    let resolved =
+        declared::compile::resolve(&metadata, &outcome.identity, &pallets, Some(&mut written))
+            .unwrap();
+    assert_eq!(&resolved, outcome);
+    let mut rebuilt = declared::compile::Names::new();
+    declared::compile::rebuild(&metadata, &pallets, &retained, &mut rebuilt).unwrap();
     assert!(written == rebuilt);
     let row =
         |entry| written.values().find(|row| row.prefix == Some(prefix("Physical", entry))).unwrap();

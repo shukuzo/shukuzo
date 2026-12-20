@@ -356,13 +356,26 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
     let directory = tempfile::tempdir().unwrap();
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    let blob = shukuzo_test_support::runtime::metadata_code(
-        1,
-        1,
-        shukuzo_test_support::runtime::empty_metadata(),
-    );
-    let code = store.runtime(&blob).unwrap();
-    let raw = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
+    let runtime = |name| {
+        let version =
+            shukuzo_test_support::runtime::version(name, 1, 1, &[("Core", 5), ("Metadata", 1)]);
+        store
+            .runtime(&shukuzo_test_support::runtime::module(&[
+                ("Core_version", version.encode()),
+                (
+                    "Metadata_metadata",
+                    shukuzo_test_support::runtime::empty_metadata().encode().encode(),
+                ),
+                ("Metadata_metadata_versions", vec![123_u32].encode()),
+                ("Metadata_metadata_at_version", vec![1]),
+            ]))
+            .unwrap()
+    };
+    let code = runtime("warm");
+    let cold = runtime("cold");
+    let empty = cold.record().unwrap();
+    let initial = empty.snapshot();
+    let raw = code.serialized_call(Call::CORE).unwrap();
     let facts = code.record().unwrap();
     let before = facts.snapshot();
     let wrong = redb::TableDefinition::<u8, u8>::new(runtime::PREPARED.name());
@@ -371,6 +384,12 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
     let _ = write.open_table(wrong).unwrap();
     write.commit().unwrap();
 
+    for call in [Call::CORE, Call::METADATA, Call::VERSIONS, Call::version(123)] {
+        for _ in 0..2 {
+            assert!(matches!(cold.serialized_call(call), Err(StoreError::AccessDatabase(_))));
+            assert_eq!(empty.snapshot(), initial);
+        }
+    }
     let error = code.metadata().unwrap_err();
     assert!(
         matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::TableTypeMismatch { table: _, key: _, value: _ })),
@@ -529,35 +548,6 @@ fn metadata_state_call_retains_the_codes_list() {
 }
 
 #[test]
-fn metadata_state_call_cold_flushes_before_sharing() {
-    let directory = tempfile::tempdir().unwrap();
-    let store =
-        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    let blob = metadata_calls(Some(&parity_scale_codec::Encode::encode(&vec![123_u32])));
-    let code = store.runtime(&blob).unwrap();
-    let facts = code.record().unwrap();
-    let before = facts.snapshot();
-    let wrong = redb::TableDefinition::<u8, u8>::new(runtime::PREPARED.name());
-    let write = store.core().db.begin_write().unwrap();
-    let _ = write.delete_table(runtime::PREPARED).unwrap();
-    let _ = write.open_table(wrong).unwrap();
-    write.commit().unwrap();
-    for (method, input) in [
-        ("Metadata_metadata", Vec::new()),
-        ("Metadata_metadata_versions", Vec::new()),
-        ("Metadata_metadata_at_version", 123_u32.to_le_bytes().to_vec()),
-    ] {
-        for _ in 0..2 {
-            assert!(
-                code.serialized_call(Call::parse(method, &input).unwrap()).is_err(),
-                "failed flush must remain unpublished: {method}"
-            );
-            assert_eq!(facts.snapshot(), before);
-        }
-    }
-}
-
-#[test]
 fn metadata_state_call_keys_and_errors() {
     let directory = tempfile::tempdir().unwrap();
     let store =
@@ -578,13 +568,13 @@ fn metadata_state_call_keys_and_errors() {
     assert!(row().is_none(), "an unlisted call must create no runtime record");
     let facts = code.record().unwrap();
     let call = Call::parse("Metadata_metadata_at_version", &17_u32.encode()).unwrap();
-    let waiting = facts.requested(call);
+    assert!(matches!(facts.requested(call), runtime::Requested::Version(17)));
     let listed = code
         .serialized_call(Call::parse("Metadata_metadata_at_version", &17_u32.encode()).unwrap())
         .unwrap();
     assert_eq!(listed.get(), "\"0x11000000\"");
     let written = row().unwrap();
-    let shared = code.prepare_serialized_call(&facts, call, waiting).unwrap();
+    let shared = code.unserialized_call(call).unwrap();
     assert!(Arc::ptr_eq(&listed, &shared));
     assert_eq!(row().unwrap(), written);
     assert_eq!(
@@ -642,7 +632,7 @@ fn metadata_state_call_keys_and_errors() {
 }
 
 #[test]
-fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
+fn blocked_preparation_survives_code_eviction() {
     let directory = tempfile::tempdir().unwrap();
     let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
     let blob = chain.code().blob().to_vec();
@@ -689,22 +679,15 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
         readiness.unwrap();
         assert_eq!(first.join().unwrap(), second.join().unwrap());
         assert!(Arc::ptr_eq(&original, &replacement_record));
+        let evicted = live.first().unwrap().hash();
+        assert!(store.runtimes().prepared(&evicted).is_some());
         drop((replacement_record, live));
+        assert!(store.runtimes().prepared(&evicted).is_none());
     });
     drop((original, code));
-    let touched = runtime::stored_preparation(&store, &sp_crypto_hashing::blake2_256(&blob))
-        .unwrap()
-        .unwrap();
-    let owners = store.runtimes().preparations.lock();
-    assert_eq!(owners.values().filter(|value| runtime::idle_preparation(value)).count(), 0);
-    assert!(
-        owners.len() <= runtime::RUNTIMES as usize + 1,
-        "only code-cache and current consumer ownership remains"
-    );
-    assert!(
-        owners.capacity() <= owners.len().saturating_mul(4).max(runtime::RUNTIMES as usize * 4)
-    );
-    drop((owners, touched));
+    let hash = sp_crypto_hashing::blake2_256(&blob);
+    let touched = runtime::stored_preparation(&store, &hash).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&touched, &store.runtimes().prepared(&hash).unwrap()));
 }
 
 #[test]

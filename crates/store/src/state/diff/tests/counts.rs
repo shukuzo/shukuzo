@@ -84,7 +84,7 @@ fn paused_file_difference_retains_admitted_decoding_workspaces() {
                 32,
                 31 + sources * 32,
                 &Scan { child: None, prefix: &[], after: None },
-                &[Vec::new(), Vec::new()],
+                &[&[], &[]],
                 &|| false,
             )
             .unwrap()
@@ -169,7 +169,7 @@ fn exhausted_file_difference_releases_its_decoder() {
         32,
         95,
         &Scan { child: None, prefix: &[], after: None },
-        &[Vec::new(), Vec::new()],
+        &[&[], &[]],
         &|| false,
     )
     .unwrap()
@@ -257,7 +257,7 @@ fn generation_only_difference_releases_each_payload_without_writer_capacity_or_a
             32,
             95,
             &Scan { child: None, prefix: &[], after: None },
-            &[Vec::new(), Vec::new()],
+            &[&[], &[]],
             &|| false,
         )
         .unwrap()
@@ -554,7 +554,7 @@ fn scanned(store: &Store, published: &crate::store::Published, block: u32) -> Ve
         u64::from(block),
         block,
         &Scan { child: None, prefix: &[], after: None },
-        &[Vec::new(), Vec::new()],
+        &[&[], &[]],
         &|| false,
     )
     .unwrap() else {

@@ -77,16 +77,6 @@ impl CoverageCursor {
         Self { from: Some(from), blocks, pending: None, direction }
     }
 
-    fn with_pending(
-        piece: RangeInclusive<u32>,
-        pending: Option<RangeInclusive<u32>>,
-        direction: Direction,
-    ) -> Self {
-        let mut cursor = Self::new(piece, direction);
-        cursor.pending = pending;
-        cursor
-    }
-
     fn next<'index>(&mut self, index: &'index Index) -> Option<(Piece<'index>, bool)> {
         let switched = if self.from.is_none()
             && let Some(next_blocks) = self.pending.take()
@@ -147,11 +137,6 @@ impl Index {
         charge: &mut Charge,
     ) -> Result<(RangeInclusive<u32>, Arc<declared::Definition>), StoreError> {
         index_definition(&self.published, self.head, &self.entry, block, charge)
-    }
-
-    /// The encoder of the run in force at `block`, with its predecessor on a key boundary.
-    pub fn encoding(&self, block: u32, charge: &mut Charge) -> Result<LookupEncoding, StoreError> {
-        lookup_encoding(&self.published, &self.entry, self.coverage.occurrence, block, charge)
     }
 
     /// The declarations a reader needs to encode its literal at this block.
@@ -365,7 +350,8 @@ impl Candidates {
                     return Err(StoreError::InvalidCursor);
                 }
                 let single_block = piece.start() == piece.end();
-                self.files = CoverageCursor::with_pending(piece, after_piece, self.files.direction);
+                self.files = CoverageCursor::new(piece, self.files.direction);
+                self.files.pending = after_piece;
                 self.resume = Some(ResumePoint {
                     member,
                     block,
@@ -660,56 +646,6 @@ impl Candidates {
         false
     }
 
-    fn should_skip_resumed(&mut self, member: &[u8], block: u32) -> (bool, usize) {
-        let Some(resume) = self.resume.as_mut() else { return (false, 0) };
-        let passed_key = self.prefix.is_empty() && member > resume.member.as_slice();
-        let passed_exact_block = !self.prefix.is_empty() && block != resume.block;
-        if passed_key || passed_exact_block {
-            self.resume = None;
-            return (false, 0);
-        }
-        let before = match self.files.direction {
-            Direction::Forward => block < resume.block,
-            Direction::Reverse => block > resume.block,
-        };
-        if before {
-            return (true, 0);
-        }
-        if block == resume.block {
-            if !resume.continues {
-                return (true, 0);
-            }
-            if resume.skip_remaining > 0 {
-                resume.skip_remaining -= 1;
-                return (true, 0);
-            }
-            let base = resume.delivered_before;
-            self.resume = None;
-            return (false, base);
-        }
-        self.resume = None;
-        (false, 0)
-    }
-
-    fn record_delivered(&mut self, item: DeliveredItem<'_>) {
-        if let Some(last) = &mut self.last_delivered
-            && last.piece == item.piece
-            && last.member.as_slice() == item.member
-            && last.block == item.block
-        {
-            last.in_block += 1;
-            last.continues = item.continues;
-            return;
-        }
-        self.last_delivered = Some(LastDelivered {
-            piece: item.piece,
-            member: Vec::from(item.member),
-            block: item.block,
-            in_block: item.base_in_block + 1,
-            continues: item.continues,
-        });
-    }
-
     fn next_decoded_item(
         &mut self,
         index: &Index,
@@ -731,20 +667,30 @@ impl Candidates {
                 self.items = None;
                 return Ok(None);
             };
-            let member = Vec::from(cursor.key());
-            let continues = cursor.continues();
-            let (skip, base_in_block) = self.should_skip_resumed(&member, row.block);
-            if skip {
+            let member = if self.prefix.is_empty() { Some(cursor.key()) } else { None };
+            let Some(base) = resumed(&mut self.resume, member, row.block, self.files.direction)
+            else {
                 continue;
+            };
+            let member = member.unwrap_or(&[]);
+            let piece = self.piece.as_ref().expect("the row belongs to an open piece");
+            let continues = cursor.continues();
+            if let Some(last) = &mut self.last_delivered
+                && last.member == member
+                && last.piece == *piece
+                && last.block == row.block
+            {
+                last.in_block += 1;
+                last.continues = continues;
+            } else {
+                self.last_delivered = Some(LastDelivered {
+                    piece: piece.clone(),
+                    member: Vec::from(member),
+                    block: row.block,
+                    in_block: base + 1,
+                    continues,
+                });
             }
-            let piece = self.piece.clone().expect("the row belongs to an open piece");
-            self.record_delivered(DeliveredItem {
-                piece,
-                member: &member,
-                block: row.block,
-                continues,
-                base_in_block,
-            });
             self.left = self.left.checked_sub(1).ok_or(StoreError::TooManyRows)?;
             return Ok(Some((row, output.output)));
         }
@@ -798,12 +744,43 @@ impl Candidates {
     }
 }
 
-struct DeliveredItem<'key> {
-    piece: RangeInclusive<u32>,
-    member: &'key [u8],
+/// The number already delivered in this block, or no value while replaying earlier items.
+fn resumed(
+    position: &mut Option<ResumePoint>,
+    member: Option<&[u8]>,
     block: u32,
-    continues: bool,
-    base_in_block: usize,
+    direction: Direction,
+) -> Option<usize> {
+    let Some(resume) = position.as_mut() else { return Some(0) };
+    let passed = match member {
+        Some(key) => key > resume.member.as_slice(),
+        None => block != resume.block,
+    };
+    if passed {
+        *position = None;
+        return Some(0);
+    }
+    let before = match direction {
+        Direction::Forward => block < resume.block,
+        Direction::Reverse => block > resume.block,
+    };
+    if before {
+        return None;
+    }
+    if block != resume.block {
+        *position = None;
+        return Some(0);
+    }
+    if !resume.continues {
+        return None;
+    }
+    if resume.skip_remaining > 0 {
+        resume.skip_remaining -= 1;
+        return None;
+    }
+    let base = resume.delivered_before;
+    *position = None;
+    Some(base)
 }
 
 fn exact_position(
@@ -848,9 +825,7 @@ pub(crate) fn prepare(
     direction: Direction,
     budget: &Arc<Budget>,
 ) -> Result<(Index, Option<StoreError>), StoreError> {
-    if occurrence.path(&entry).is_err() {
-        return Err(StoreError::InvalidSource);
-    }
+    let Ok(physical) = occurrence.entry(&entry) else { return Err(StoreError::InvalidSource) };
     availability::requested(&blocks, head)?;
     let published = view.committed();
     let capped_head = view.head().ok_or(StoreError::MissingHead)?.0;
@@ -864,7 +839,6 @@ pub(crate) fn prepare(
         .checked_add(1)
         .map(|first| first.max(*blocks.start()))
         .filter(|first| first <= blocks.end());
-    let physical = occurrence.entry(&entry)?;
     let path = availability::entry_bytes(&physical)?;
     charge.grow(path * (1 + usize::from(occurrence == Occurrence::Keys)))?;
     let genesis = if occurrence == Occurrence::Keys {
@@ -1347,8 +1321,8 @@ pub(crate) fn encoding_run(
     let at = rows.partition_point(|(state, _)| *state <= code::state(block).0).checked_sub(1);
     let Some(at) = at else { return Ok(block..=block) };
     let Some(current_span) = span_in(&rows, at, &bounds) else { return Ok(block..=block) };
-    let Some(current_row) = rows.get(at) else { return Ok(block..=block) };
-    if !matches!(current_row.1, declared::Held::Typed { declared: Some(_), retained: _ }) {
+    if !matches!(rows.get(at), Some((_, declared::Held::Typed { declared: Some(_), retained: _ })))
+    {
         return Ok(current_span);
     }
     let mut lower = at;

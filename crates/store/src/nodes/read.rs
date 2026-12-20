@@ -2,7 +2,6 @@ use shukuzo_core::merkle::StorageBytes;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::NodeCodec;
-use trie_db::node::Value;
 use trie_db::{ChildReference, NibbleSlice, NodeCodec as _};
 
 use crate::StoreError;
@@ -10,43 +9,56 @@ use crate::nodes::stored::{self, Position, StoredRow};
 
 type Codec = NodeCodec<BlakeTwo256>;
 
-/// A row as the visitor reads it: its key and its tagged value (`stored::tag`).
-fn tagged(row: Result<StoredRow, StoreError>) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
-    let StoredRow { key, value: StorageBytes { hashed, bytes } } = row?;
-    Ok((key, stored::tag(&StorageBytes { hashed, bytes: &bytes })))
-}
-
 struct Read<'cache> {
     output: H256,
     cache: Option<&'cache crate::nodes::SharedCache>,
     depth: usize,
-    found: Option<Vec<u8>>,
 }
 
 impl Read<'_> {
     /// Hashes `bytes` once, a node or value its parent refers to by that hash, and keeps it in
     /// the requested node and in the shared cache, which takes the bytes.
-    fn keep(&mut self, bytes: Vec<u8>) -> H256 {
+    fn keep(&self, bytes: Vec<u8>, found: &mut Option<Vec<u8>>) -> H256 {
         let hash = BlakeTwo256::hash(&bytes);
-        let requested = self.found.is_none() && hash == self.output;
+        let requested = found.is_none() && hash == self.output;
         if let Some(cache) = self.cache {
             if requested {
-                self.found = Some(bytes.clone());
+                *found = Some(bytes.clone());
             }
             cache.insert(&hash, bytes);
         } else if requested {
-            self.found = Some(bytes);
+            *found = Some(bytes);
         }
         hash
     }
 
+    fn tagged(
+        &self,
+        row: Result<StoredRow, StoreError>,
+        found: &mut Option<Vec<u8>>,
+    ) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+        let StoredRow { key, value } = row?;
+        if self.depth > NibbleSlice::new(&key).len() {
+            return Err(StoreError::from(shukuzo_core::merkle::MerkleError::DepthTooLarge));
+        }
+        // Pass only the digest through the visitor so the cache can take the original value.
+        let tagged = if value.hashed {
+            let hash = self.keep(value.bytes, found);
+            stored::tag(&StorageBytes::hashed(hash.as_bytes()))
+        } else {
+            stored::tag(&value.as_slice())
+        };
+        Ok((key, tagged))
+    }
+
     fn node(
-        &mut self,
+        &self,
         visited: Vec<u8>,
         position: Position,
+        found: &mut Option<Vec<u8>>,
     ) -> Result<ChildReference<H256>, StoreError> {
         let restored =
-            stored::restore(&visited, |_, value| self.keep(Vec::from(value)))?.unwrap_or(visited);
+            stored::restore(&visited, |_, value| H256::from_slice(value))?.unwrap_or(visited);
         // reason: the empty root has no partial to move, and `reposition` refuses it.
         let encoded =
             if position == Position::Root && self.depth > 0 && restored != Codec::empty_node() {
@@ -59,7 +71,7 @@ impl Read<'_> {
         if let Some(inline) = stored::inline(&encoded, position) {
             return Ok(inline);
         }
-        Ok(ChildReference::Hash(self.keep(encoded)))
+        Ok(ChildReference::Hash(self.keep(encoded, found)))
     }
 }
 
@@ -68,46 +80,20 @@ impl Read<'_> {
 pub(crate) fn rebuild<Rows: Iterator<Item = Result<StoredRow, StoreError>>>(
     output: &H256,
     depth: usize,
-    mut rows: Rows,
+    rows: Rows,
     cache: Option<&crate::nodes::SharedCache>,
 ) -> Result<(H256, Option<Vec<u8>>), StoreError> {
-    let mut read = Read {
-        output: *output,
-        cache: cache.filter(|shared| shared.enabled()),
-        depth,
-        found: None,
+    let read = Read { output: *output, cache: cache.filter(|shared| shared.enabled()), depth };
+    let mut found_value = None;
+    let mut found_node = None;
+    let input = rows.map(|row| read.tagged(row, &mut found_value));
+    let root =
+        stored::visit(input, |_, visited, position| read.node(visited, position, &mut found_node))?;
+    let found = match found_value {
+        Some(bytes) => Some(bytes),
+        None => found_node,
     };
-    let Some(first) = rows.next().transpose()? else {
-        // reason: the visitor's empty input emits the empty root.
-        let root = stored::visit(
-            core::iter::empty::<Result<(&[u8], &[u8]), StoreError>>(),
-            |_, visited, position| read.node(visited, position),
-        )?;
-        return Ok((root, read.found));
-    };
-    let Some(second) = rows.next() else {
-        // reason: one row's trie is one leaf, which the SDK's visitor encodes by itself
-        // (iter_build.rs:307-325); encoding it at its depth needs neither the visitor's
-        // depth stack nor a re-encoding of its partial.
-        let StoredRow { key, value: StorageBytes { hashed, bytes } } = first;
-        if depth > NibbleSlice::new(&key).len() {
-            return Err(StoreError::from(shukuzo_core::merkle::MerkleError::DepthTooLarge));
-        }
-        let partial = NibbleSlice::new_offset(&key, depth);
-        let hash;
-        let value = if hashed {
-            hash = read.keep(bytes);
-            Value::Node(hash.as_bytes())
-        } else {
-            Value::Inline(&bytes)
-        };
-        let encoded = Codec::leaf_node(partial.right_iter(), partial.len(), value);
-        let root = read.keep(encoded);
-        return Ok((root, read.found));
-    };
-    let input = [Ok(first), second].into_iter().chain(rows).map(tagged);
-    let root = stored::visit(input, |_, visited, position| read.node(visited, position))?;
-    Ok((root, read.found))
+    Ok((root, found))
 }
 
 #[cfg(test)]

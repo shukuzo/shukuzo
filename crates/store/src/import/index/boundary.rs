@@ -25,7 +25,6 @@ pub(crate) struct Boundary {
     newer: Arc<TypeDomain>,
     common: Domain,
     newer_at: usize,
-    side_framed: bool,
     older_matches_common: bool,
     newer_matches_common: bool,
 }
@@ -38,7 +37,6 @@ impl Boundary {
     ) -> Result<Self, AlignmentError> {
         let newer_at = older.declarations().len();
         let common = Domain::across(older.declarations(), newer.declarations(), admit)?;
-        let side_framed = !older.same_encoding(newer);
         let older_matches_common = common.same_encoding(older.domain());
         let newer_matches_common = common.same_encoding(newer.domain());
         Ok(Self {
@@ -46,7 +44,6 @@ impl Boundary {
             newer: Arc::clone(newer),
             common,
             newer_at,
-            side_framed,
             older_matches_common,
             newer_matches_common,
         })
@@ -76,10 +73,7 @@ impl Boundary {
                     Some(local) => local.as_ref(),
                     None => member.logical.as_ref(),
                 };
-                changes.push((
-                    prefix(value, if self.side_framed { Some(present) } else { None }, admit)?,
-                    present,
-                ));
+                changes.push((prefix(value, Some(present), admit)?, present));
             }
         }
         Ok(changes)
@@ -98,11 +92,6 @@ impl Boundary {
         admit: &mut Charge,
     ) -> Result<[Option<Vec<u8>>; 2], AlignmentError> {
         let mut scratch = admit.split(0);
-        if !self.side_framed {
-            let value = self.newer.domain().literal(literal, row, format, &mut scratch)?;
-            let seek = value.as_deref().map(|bytes| prefix(bytes, None, admit)).transpose()?;
-            return Ok([None, seek]);
-        }
         let older = self.older.domain().literal(literal, row, format, &mut scratch)?;
         let newer = self.newer.domain().literal(literal, row, format, &mut scratch)?;
         let mut prefixes = admit.split(0);

@@ -76,7 +76,7 @@ impl Sorted {
 #[expect(dead_code, reason = "keeps the run directory and snapshot lease until the readers drop")]
 pub(crate) struct Runs {
     source: Sorted,
-    directory: Option<tempfile::TempDir>,
+    directory: tempfile::TempDir,
     charge: Charge,
     lease: Arc<crate::store::Lease>,
 }
@@ -359,11 +359,8 @@ pub(crate) struct Scratch {
 pub(crate) struct RunBuilder {
     rows: Vec<raw::Row>,
     bytes: usize,
-    limit: usize,
     runs: Vec<Run>,
-    /// Where full batches spill and how many runs one merge reads; none for a builder that
-    /// never spills.
-    scratch: Option<Scratch>,
+    scratch: Scratch,
     charge: Charge,
     lease: Arc<crate::store::Lease>,
     point: u32,
@@ -377,24 +374,11 @@ impl RunBuilder {
         budget: Option<&Arc<Budget>>,
         lease: Arc<crate::store::Lease>,
     ) -> Result<Self, StoreError> {
-        let mut builder = Self::in_memory(point, budget, lease)?;
-        builder.scratch = Some(scratch);
-        builder.limit = crate::import::BATCH_BYTES;
-        Ok(builder)
-    }
-
-    /// A builder that never spills: `budget` bounds what it holds.
-    pub(crate) fn in_memory(
-        point: u32,
-        budget: Option<&Arc<Budget>>,
-        lease: Arc<crate::store::Lease>,
-    ) -> Result<Self, StoreError> {
         Ok(Self {
             rows: Vec::new(),
             bytes: 0,
-            limit: usize::MAX,
             runs: Vec::new(),
-            scratch: None,
+            scratch,
             charge: crate::import::charge(budget, 0)?,
             lease,
             point,
@@ -410,7 +394,7 @@ impl RunBuilder {
     pub(crate) fn push(&mut self, row: raw::Row) -> Result<(), StoreError> {
         let bytes = row.capacity();
         let held = bytes.checked_add(size_of::<raw::Row>()).ok_or(StoreError::SizeOverflow)?;
-        if held > self.limit.saturating_sub(self.bytes) && !self.rows.is_empty() {
+        if held > crate::import::BATCH_BYTES.saturating_sub(self.bytes) && !self.rows.is_empty() {
             self.spill()?;
         }
         if self.rows.len() == self.rows.capacity() {
@@ -425,23 +409,19 @@ impl RunBuilder {
 
     pub(crate) fn finish(mut self) -> Result<Runs, StoreError> {
         sort(&mut self.rows, &mut self.charge)?;
-        let runs = match &self.scratch {
-            Some(Scratch { directory, fan_in }) => {
-                let budget = self.charge.budget().cloned();
-                finish_runs(
-                    self.runs,
-                    *fan_in,
-                    directory.path(),
-                    &mut self.next_run,
-                    &mut self.charge,
-                    budget.as_ref(),
-                )?
-            }
-            None => self.runs,
-        };
+        let Scratch { directory, fan_in } = self.scratch;
+        let budget = self.charge.budget().cloned();
+        let runs = finish_runs(
+            self.runs,
+            fan_in,
+            directory.path(),
+            &mut self.next_run,
+            &mut self.charge,
+            budget.as_ref(),
+        )?;
         Ok(Runs {
             source: Sorted { runs, rows: self.rows },
-            directory: self.scratch.map(|scratch| scratch.directory),
+            directory,
             charge: self.charge,
             lease: self.lease,
         })
@@ -450,7 +430,7 @@ impl RunBuilder {
     /// Writes the rows in memory as one sorted run, then merges any level that grew past the
     /// fan-in.
     fn spill(&mut self) -> Result<(), StoreError> {
-        let Some(Scratch { directory, fan_in }) = &self.scratch else { return Ok(()) };
+        let Scratch { directory, fan_in } = &self.scratch;
         let budget = self.charge.budget().cloned();
         let budget = budget.as_ref();
         let mut rows = core::mem::take(&mut self.rows);
@@ -538,7 +518,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn directory(&self) -> &tempfile::TempDir {
-            self.directory.as_ref().expect("a builder with scratch keeps its directory")
+            &self.directory
         }
 
         /// The bytes sorted rows hold: their run descriptors and the rows kept in memory.
@@ -583,7 +563,7 @@ pub(crate) mod tests {
             Arc::new(lease),
         )
         .unwrap();
-        ordered.scratch.as_mut().unwrap().fan_in = 1;
+        ordered.scratch.fan_in = 1;
         let term = |value: u8| (vec![value], Entry::Extrinsics, vec![0_u8]).encode();
         let row = |value, block, present: bool| {
             raw::storage(
@@ -628,7 +608,7 @@ pub(crate) mod tests {
             Arc::new(lease),
         )
         .unwrap();
-        ordered.scratch.as_mut().unwrap().fan_in = 2;
+        ordered.scratch.fan_in = 2;
         assert_eq!(ordered.charge.bytes(), 0);
         for batch in 0..batches {
             ordered.batch(&[key(&[batch], 11)]).unwrap();
@@ -679,7 +659,7 @@ pub(crate) mod tests {
                 Arc::new(lease),
             )
             .unwrap();
-            ordered.scratch.as_mut().unwrap().fan_in = fan_in;
+            ordered.scratch.fan_in = fan_in;
             for (batch, present) in [true, false, true, false].into_iter().enumerate() {
                 let expected = raw::storage(
                     b"term",

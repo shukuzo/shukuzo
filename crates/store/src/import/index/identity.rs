@@ -61,15 +61,13 @@ pub(crate) fn decode(entry: &Entry) -> Result<(Occurrence, &[String]), StoreErro
     let Some((role, logical)) = path.segments.split_first() else {
         return Err(StoreError::InvalidTag);
     };
-    let occurrence = match (role.as_str(), logical) {
-        ("events", [_, ..]) => Occurrence::Events,
-        ("keys", [_, ..]) => Occurrence::Keys,
-        ("signers", [_, ..]) => Occurrence::Signers,
-        ("hashes", []) => Occurrence::Hashes,
-        ("calls", []) => Occurrence::Calls,
-        ("event_names", []) => Occurrence::EventNames,
-        _ => return Err(StoreError::InvalidTag),
+    let roles = if logical.is_empty() {
+        [Occurrence::Hashes, Occurrence::Calls, Occurrence::EventNames]
+    } else {
+        Occurrence::TYPED
     };
+    let occurrence =
+        roles.into_iter().find(|kind| kind.name() == role).ok_or(StoreError::InvalidTag)?;
     Ok((occurrence, logical))
 }
 

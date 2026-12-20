@@ -334,7 +334,7 @@ fn write_files(
     let end = *closing.blocks().end();
     let opened = applied_state(store, &published, closing, head)?;
     let Captured { published: captured, revisions, state_pending, execution_pending } =
-        captures(store, origin, closing)?;
+        captures(store, origin, closing, head)?;
     let mut entries = merkle_entries(&published, &opened.state, origin, closing)?;
     drop((published, counting));
     settled_entries(&opened.state, origin, closing, &mut entries)?;
@@ -357,15 +357,16 @@ pub(crate) fn awaiting(
     published: &crate::store::Committed,
 ) -> Result<Option<(HistoryStart, u32, file::Range)>, StoreError> {
     let blocks_per_file = store.chain().blocks_per_file();
-    let read = &published.read;
-    let store_metadata = read.open_table(crate::store::METADATA)?;
     let Some(committed) = published.published.committed else { return Ok(None) };
     let head = committed.number();
-    let Some(origin) = start_at(read, Some(&committed), &store_metadata, blocks_per_file)? else {
-        return Ok(None);
-    };
-    let Some(closing) =
-        boundary_at(origin, head, published.published.drained(), &store_metadata, blocks_per_file)?
+    let Some(origin) = published.history_start(blocks_per_file)? else { return Ok(None) };
+    let Some(closing) = boundary_at(
+        origin,
+        head,
+        published.published.drained(),
+        published.metadata()?,
+        blocks_per_file,
+    )?
     else {
         return Ok(None);
     };
@@ -389,10 +390,10 @@ fn applied_state(
     head: u32,
 ) -> Result<Opened, StoreError> {
     let end = *closing.blocks().end();
-    let block_rows = published.read.open_table(crate::block::BLOCKS)?;
+    let block_rows = published.blocks()?;
     let Some(crate::finality::Row { header, proof: _, encoded: _ }) = crate::finality::header(
         store,
-        crate::finality::HeaderTables { blocks: &block_rows, published: &published.published },
+        crate::finality::HeaderTables { blocks: block_rows, published: &published.published },
         end,
         Some(head),
     )?
@@ -434,19 +435,15 @@ fn captures(
     store: &Store,
     origin: HistoryStart,
     closing: &file::Range,
+    head: u32,
 ) -> Result<Captured, StoreError> {
     let end = *closing.blocks().end();
     let captured = store.core().published.load_full();
-    let committed = captured.published.committed.map(|head| head.number());
     let (revisions, committed_head) = {
-        let captured_rows = captured.read.open_table(crate::block::BLOCKS)?;
-        let revisions = Revisions::capture(&captured_rows, origin.headers()..=end, committed)?;
-        let head = committed.expect("closing has a committed head");
-        let tables = crate::finality::HeaderTables {
-            blocks: &captured_rows,
-            published: &captured.published,
-        };
-        let Some(committed_head) = crate::finality::at(store, tables, head, committed)? else {
+        let blocks = captured.blocks()?;
+        let revisions = Revisions::capture(blocks, origin.headers()..=end, Some(head))?;
+        let tables = crate::finality::HeaderTables { blocks, published: &captured.published };
+        let Some(committed_head) = crate::finality::at(store, tables, head, Some(head))? else {
             return Err(StoreError::MissingHeader { block: head });
         };
         (revisions, committed_head)
@@ -668,7 +665,7 @@ fn record_files(
     let files_guard = store.core().files.write();
     let writing_guard = store.core().writing.lock();
     let transaction = store.core().db.begin_write()?;
-    if outdated(&transaction, &revisions, &removed)? {
+    if outdated(&transaction, Some(&revisions), removed.iter())? {
         drop(transaction);
         drop(writing_guard);
         for identity in generated {
@@ -697,18 +694,23 @@ fn record_files(
 
 /// Whether the catalogue or the blocks the closing captured changed before its write, or the
 /// files it replaces, `removed`, left the catalogue.
-fn outdated(
+fn outdated<'file, I: Iterator<Item = &'file Removed>>(
     transaction: &redb::WriteTransaction,
-    revisions: &Revisions,
-    removed: &[Removed],
+    revisions: Option<&Revisions>,
+    removed: I,
 ) -> Result<bool, StoreError> {
-    let file_rows = transaction.open_table(crate::store::FILES)?;
-    let stored_rows = transaction.open_table(crate::block::BLOCKS)?;
-    let mut stale = !revisions.matches(&stored_rows)?;
-    for old in removed {
-        stale = stale || !old.matches(&file_rows)?;
+    let files = transaction.open_table(crate::store::FILES)?;
+    if let Some(revisions) = revisions
+        && !revisions.matches(&transaction.open_table(crate::block::BLOCKS)?)?
+    {
+        return Ok(true);
     }
-    Ok(stale)
+    for old in removed {
+        if !old.matches(&files)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What recording a closing needs from the work before it.
@@ -787,7 +789,7 @@ fn extrinsics_changes(
     {
         return context
             .file(
-                Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
+                &Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
                 file::Range::Changes(origin.flat..=origin.flat),
             )
             .map(|file| file.into_iter().collect());
@@ -864,8 +866,8 @@ struct Closing<'output> {
 
 impl Closing<'_> {
     /// Writes one Merkle, block, or bootstrap body file.
-    fn file(&self, kind: Kind, range: file::Range) -> Result<Option<Written>, StoreError> {
-        written_file(self.writing, self.published, self.state, kind, range)
+    fn file(&self, kind: &Kind, range: file::Range) -> Result<Option<Written>, StoreError> {
+        Writer::prepare(self.writing, self.published, self.state, kind, range)?.file()
     }
 
     /// Writes the regions of one physical file, with one shared Keys dictionary where needed.
@@ -881,8 +883,7 @@ impl Closing<'_> {
             kind: physical,
             range: range.clone(),
         };
-        let mut encoded = Vec::new();
-        let output = write_kind(self.writing, &binding, |mut packed| {
+        write_kind(self.writing, &binding, |mut packed, encoded| {
             if matches!(physical, file::packed::Kind::Changes | file::packed::Kind::Snapshot) {
                 packed = packed.train_keys(|sampling| {
                     self.sample_entries(physical, &entries, range, sampling)
@@ -905,8 +906,7 @@ impl Closing<'_> {
                 }
             }
             Ok(packed)
-        })?;
-        finished(output, encoded)
+        })
     }
 
     /// Samples every region's keys for the file's shared dictionary.
@@ -932,27 +932,19 @@ impl Closing<'_> {
         current: &BTreeMap<(Kind, u32), snapshot::Current>,
     ) -> Result<Vec<Written>, StoreError> {
         let end = *self.range.blocks().end();
-        let binding = file::packed::Binding {
-            chain: self.writing.chain,
-            kind: file::packed::Kind::Snapshot,
-            range: file::Range::Snapshot(end),
-        };
-        let mut encoded = Vec::new();
-        let output = write_kind(self.writing, &binding, |packed| {
-            let selected = snapshot::select_storage(
-                &self.writing.chain,
-                &self.published.published,
-                self.view,
-                entries.iter().filter(|entry| matches!(entry, Entry::Main(_) | Entry::Child(_))),
-                current,
-                self.range,
-            )?;
-            let (packed, regions) =
-                snapshots(self.writing, self.published, self.state, &selected, end, packed)?;
-            encoded.extend(regions);
-            Ok(packed)
-        })?;
-        finished(output, encoded)
+        let entries = snapshot::select_storage(
+            &self.writing.chain,
+            &self.published.published,
+            self.view,
+            entries.iter().filter(|entry| matches!(entry, Entry::Main(_) | Entry::Child(_))),
+            current,
+            self.range,
+        )?;
+        self.entries_file(
+            (file::packed::Kind::Snapshot, entries),
+            Filed::Missing,
+            &file::Range::Snapshot(end),
+        )
     }
 
     /// Runs a closing's `tasks` in their order: its Merkle and block files, and each physical file
@@ -967,10 +959,10 @@ impl Closing<'_> {
             .into_iter()
             .map(|task| match task {
                 Task::Merkle(merkle) => self
-                    .file(Kind::Chain(file::Chain::Merkle), merkle)
+                    .file(&Kind::Chain(file::Chain::Merkle), merkle)
                     .map(|file| file.into_iter().collect()),
                 Task::Headers(headers) => self
-                    .file(Kind::Chain(file::Chain::Block), headers)
+                    .file(&Kind::Chain(file::Chain::Block), headers)
                     .map(|file| file.into_iter().collect()),
                 Task::Entries { physical, entries } => {
                     self.entries_file((physical, entries), held_bodies, range)
@@ -985,8 +977,7 @@ impl Closing<'_> {
             kind: file::packed::Kind::Index,
             range: file::Range::Snapshot(point),
         };
-        let mut encoded = Vec::new();
-        let output = write_kind(self.writing, &binding, |mut packed| {
+        write_kind(self.writing, &binding, |mut packed, encoded| {
             for (entry, declarations) in self.indices {
                 let Some((_, Some(run))) = declarations.last() else { continue };
                 let physical = Occurrence::Keys.entry(entry)?;
@@ -1019,11 +1010,10 @@ impl Closing<'_> {
                     }),
                 )?;
                 packed = next;
-                encoded.push(Encoded { kind, range, region: facts.region, counts: facts.blocks });
+                encoded.push(Encoded::new(kind, range, facts));
             }
             Ok(packed)
-        })?;
-        finished(output, encoded)
+        })
     }
 }
 
@@ -1054,37 +1044,6 @@ fn output_order(kind: &Kind) -> u8 {
     }
 }
 
-/// Writes the snapshot regions of `entries` at `end` into `packed`, a Snapshot file: one Keys
-/// dictionary from every region's pages, then each region.
-fn snapshots<'packed>(
-    writing: &Writing<'_>,
-    published: &crate::store::Committed,
-    state_source: &BlockTrie,
-    entries: &[Entry],
-    end: u32,
-    packed: file::packed::Packed<'packed>,
-) -> Result<(file::packed::Packed<'packed>, Vec<Encoded>), StoreError> {
-    let range = file::Range::Snapshot(end);
-    let mut packed = packed.train_keys(|sampling| {
-        for entry in entries {
-            let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
-            Writer::prepare(writing, published, state_source, &kind, range.clone())?
-                .sample(sampling)?;
-        }
-        Ok(())
-    })?;
-    let mut written = Vec::new();
-    for entry in entries {
-        let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
-        let (next, encoded) =
-            Writer::prepare(writing, published, state_source, &kind, range.clone())?
-                .append(packed)?;
-        packed = next;
-        written.extend(encoded);
-    }
-    Ok((packed, written))
-}
-
 struct Encoded {
     kind: Kind,
     range: file::Range,
@@ -1093,7 +1052,17 @@ struct Encoded {
 }
 
 impl Encoded {
-    fn finish(self, finished: &file::packed::Finished) -> Result<Outcome, StoreError> {
+    fn new(kind: Kind, range: file::Range, facts: file::packed::Facts) -> Self {
+        let counts =
+            if matches!(kind, Kind::Storage(_)) { facts.blocks } else { snapshot::Counts::new() };
+        Self { kind, range, region: facts.region, counts }
+    }
+
+    fn finish(
+        self,
+        claim: &file::raw::Claim,
+        finished: &file::packed::Finished,
+    ) -> Result<Written, StoreError> {
         let points = match &self.kind {
             Kind::Storage(storage) if crate::point::keyed(storage) => {
                 let reader = finished.reader(&self.region)?;
@@ -1101,14 +1070,9 @@ impl Encoded {
             }
             Kind::Storage(_) | Kind::Chain(_) => None,
         };
-        Ok(Outcome { counts: self.counts, points })
+        let record = file_record(&self.kind, self.range, claim, &self.counts)?;
+        Ok(Written { kind: self.kind, record, blocks: self.counts, points })
     }
-}
-
-/// A finished region's per-block counts and key locations.
-struct Outcome {
-    counts: snapshot::Counts,
-    points: Option<crate::point::ChangesKeys<'static>>,
 }
 
 pub(crate) struct Written {
@@ -1162,17 +1126,6 @@ pub(crate) struct Replacement {
 }
 
 impl Replacement {
-    pub(crate) fn try_new(
-        kind: Kind,
-        range: file::Range,
-        claim: &file::raw::Claim,
-        counts: &snapshot::Counts,
-        removed: Removed,
-    ) -> Result<Self, StoreError> {
-        let record = file_record(&kind, range, claim, counts)?;
-        Ok(Self { kind, record, removed })
-    }
-
     pub(crate) fn install(
         &mut self,
         core: &Arc<crate::store::Core>,
@@ -1204,32 +1157,27 @@ pub(crate) fn record<
     applied: Option<(u32, Arc<crate::store::view::View>)>,
     progress: F,
 ) -> Result<(), StoreError> {
-    let mut files = transaction.open_table(crate::store::FILES)?;
-    let mut metadata = transaction.open_table(crate::store::METADATA)?;
-    let mut revisions = transaction.open_table(crate::store::CATALOGUE_REVISION)?;
-    crate::store::catalogue_changed(&mut revisions)?;
-    let mut next = store.core().facts();
-    if let Some((range, view)) = applied {
-        let _ = next.indexes.remove(&range);
-        next.view = view;
-    }
-    crate::code::history::written::<crate::code::history::CodeHash, _>(
-        &transaction,
-        written_starts(&written),
-    )?;
-    crate::code::history::written::<crate::code::history::HeapPages, _>(
-        &transaction,
-        written_starts(&written),
-    )?;
-    // reason: every written file replaces one removal, so the two lists have one length.
-    for (mut file, old) in written.into_iter().zip(&mut removed) {
-        replace(store.core(), &mut files, &mut next, &file.kind, &file.record, old)?;
-        file.index(&mut next.indexes, store.chain().blocks_per_file(), next.view.applied)?;
-    }
-    let obsolete = progress(&transaction, &mut next, &mut files, &mut metadata)?;
-    drop((files, metadata));
-    drop(revisions);
-    store.commit_flushed(transaction, next)?;
+    let obsolete = publish(store, transaction, |transaction, next, files, metadata, revisions| {
+        crate::store::catalogue_changed(revisions)?;
+        if let Some((range, view)) = applied {
+            let _ = next.indexes.remove(&range);
+            next.view = view;
+        }
+        crate::code::history::written::<crate::code::history::CodeHash, _>(
+            transaction,
+            written_starts(&written),
+        )?;
+        crate::code::history::written::<crate::code::history::HeapPages, _>(
+            transaction,
+            written_starts(&written),
+        )?;
+        // reason: every written file replaces one removal, so the two lists have one length.
+        for (mut file, old) in written.into_iter().zip(&mut removed) {
+            replace(store.core(), files, next, &file.kind, &file.record, old)?;
+            file.index(&mut next.indexes, store.chain().blocks_per_file(), next.view.applied)?;
+        }
+        progress(transaction, next, files, metadata)
+    })?;
     for old in removed {
         old.retire();
     }
@@ -1237,6 +1185,32 @@ pub(crate) fn record<
         identity.retire();
     }
     Ok(())
+}
+
+fn publish<
+    T,
+    F: FnOnce(
+        &redb::WriteTransaction,
+        &mut crate::store::Published,
+        &mut Files<'_>,
+        &mut redb::Table<'_, u8, u32>,
+        &mut redb::Table<'_, (), u64>,
+    ) -> Result<T, StoreError>,
+>(
+    store: &Store,
+    transaction: redb::WriteTransaction,
+    install: F,
+) -> Result<T, StoreError> {
+    let mut next = store.core().facts();
+    let result = install(
+        &transaction,
+        &mut next,
+        &mut transaction.open_table(crate::store::FILES)?,
+        &mut transaction.open_table(crate::store::METADATA)?,
+        &mut transaction.open_table(crate::store::CATALOGUE_REVISION)?,
+    )?;
+    store.commit_flushed(transaction, next)?;
+    Ok(result)
 }
 
 /// The kind and first block of each written file.
@@ -1279,18 +1253,6 @@ impl Written {
         Ok(())
     }
 
-    /// The file `claim` names, written as `kind` over `range` with the `outcome` of its region.
-    fn try_new(
-        kind: Kind,
-        range: file::Range,
-        claim: &file::raw::Claim,
-        outcome: Outcome,
-    ) -> Result<Self, StoreError> {
-        let Outcome { counts, points } = outcome;
-        let record = file_record(&kind, range, claim, &counts)?;
-        Ok(Self { kind, record, blocks: counts, points })
-    }
-
     /// This closing's view of the file: its record and the per-block counts its writer returned.
     /// The counts move to the view, the counts' only reader.
     fn current(&mut self) -> snapshot::Current {
@@ -1301,70 +1263,68 @@ impl Written {
     }
 }
 
+type Output<T> = Option<(file::raw::Claim, T)>;
+
+fn stream<I: Iterator<Item = Result<file::raw::Row, StoreError>>>(
+    rows: I,
+    sink: &mut file::raw::paged::Sink<'_>,
+) -> Result<(), StoreError> {
+    for row in rows {
+        sink(row?)?;
+    }
+    Ok(())
+}
+
+fn pack<
+    T,
+    F: for<'packed> FnOnce(
+        file::packed::Packed<'packed>,
+    ) -> Result<(file::packed::Packed<'packed>, Option<T>), StoreError>,
+>(
+    pending: &Path,
+    binding: &file::packed::Binding,
+    blocks_per_file: u32,
+    checked: &parking_lot::Mutex<crate::pin::Checked>,
+    write: F,
+    output: &mut fs::File,
+) -> Result<Output<(T, file::packed::Finished)>, StoreError> {
+    let bytes = binding.bytes(blocks_per_file);
+    let packed = file::packed::Packed::try_new(pending, &bytes, binding.domain(), 0, output)?;
+    let (packed, encoded) = write(packed)?;
+    let Some(encoded) = encoded else { return Ok(None) };
+    let (claim, directory, finished) = packed.finish()?;
+    if directory.is_empty() {
+        return Ok(None);
+    }
+    checked.lock().record_directory(&claim.file.hash(), directory.footer, Arc::<[u8]>::from(bytes));
+    Ok(Some((claim, (encoded, finished))))
+}
+
 fn write_kind<
     F: for<'packed> FnOnce(
         file::packed::Packed<'packed>,
+        &mut Vec<Encoded>,
     ) -> Result<file::packed::Packed<'packed>, StoreError>,
 >(
     writing: &Writing<'_>,
     binding: &file::packed::Binding,
     write: F,
-) -> Result<Option<(file::raw::Claim, file::packed::Directory, file::packed::Finished)>, StoreError>
-{
-    let bytes = binding.bytes(writing.blocks_per_file);
-    let output = persist_at(
-        writing.directory,
-        writing.writes,
-        |output| {
-            let packed = file::packed::Packed::try_new(
-                writing.pending.path(),
-                &bytes,
-                binding.domain(),
-                0,
-                output,
-            )?;
-            let (claim, packed_directory, finished) = write(packed)?.finish()?;
-            Ok(if !packed_directory.is_empty() {
-                Some((claim, (packed_directory, finished)))
-            } else {
-                None
-            })
-        },
-        |_, facts| Ok(facts),
-    )?;
-    let Some((claim, (packed_directory, finished))) = output else { return Ok(None) };
-    writing.checked.lock().record_directory(
-        &claim.file.hash(),
-        packed_directory.footer.clone(),
-        Arc::<[u8]>::from(bytes),
-    );
-    Ok(Some((claim, packed_directory, finished)))
-}
-
-fn finished(
-    output: Option<(file::raw::Claim, file::packed::Directory, file::packed::Finished)>,
-    encoded: Vec<Encoded>,
 ) -> Result<Vec<Written>, StoreError> {
-    let Some((claim, _, finished)) = output else { return Ok(Vec::new()) };
-    let mut written = Vec::with_capacity(encoded.len());
-    for region in encoded {
-        let kind = region.kind.clone();
-        let range = region.range.clone();
-        written.push(Written::try_new(kind, range, &claim, region.finish(&finished)?)?);
-    }
-    Ok(written)
-}
-
-/// Writes one closing region with its own physical file.
-fn written_file(
-    writing: &Writing<'_>,
-    published: &crate::store::Committed,
-    state: &BlockTrie,
-    kind: Kind,
-    range: file::Range,
-) -> Result<Option<Written>, StoreError> {
-    let written = Writer::prepare(writing, published, state, &kind, range.clone())?.file()?;
-    written.map(|(claim, outcome)| Written::try_new(kind, range, &claim, outcome)).transpose()
+    let output = persist_at(writing.directory, writing.writes, |output| {
+        pack(
+            writing.pending.path(),
+            binding,
+            writing.blocks_per_file,
+            writing.checked,
+            |packed| {
+                let mut encoded = Vec::new();
+                Ok((write(packed, &mut encoded)?, Some(encoded)))
+            },
+            output,
+        )
+    })?;
+    let Some((claim, (encoded, finished))) = output else { return Ok(Vec::new()) };
+    encoded.into_iter().map(|region| region.finish(&claim, &finished)).collect()
 }
 
 /// Whether one file holds the complete declared domain of `range`.
@@ -1657,17 +1617,11 @@ pub(crate) fn replace(
 }
 
 /// Syncs and names a completed file. The caller syncs the directory after naming all files.
-fn persist_at<
-    T,
-    U,
-    W: FnOnce(&mut fs::File) -> Result<Option<(file::raw::Claim, T)>, StoreError>,
-    D: FnOnce(&fs::File, T) -> Result<U, StoreError>,
->(
+fn persist_at<T, W: FnOnce(&mut fs::File) -> Result<Output<T>, StoreError>>(
     directory: &Path,
     writes: &crate::metrics::Writes,
     write: W,
-    derive: D,
-) -> Result<Option<(file::raw::Claim, U)>, StoreError> {
+) -> Result<Output<T>, StoreError> {
     let pending = directory.join("pending");
     fs::create_dir_all(&pending).map_err(crate::error::access(&pending))?;
     let (mut output, temporary) = tempfile::NamedTempFile::new_in(&pending)
@@ -1677,13 +1631,12 @@ fn persist_at<
     crate::sync::file(writes.effects, &output, &temporary);
     writes.history_syncs.inc();
     writes.history_bytes.inc_by(claim.file.bytes());
-    let derived = derive(&output, written)?;
     drop(output);
     let destination = directory.join(claim.file.name());
     temporary
         .persist(&destination)
         .map_err(|error| crate::error::access(&destination)(error.error))?;
-    Ok(Some((claim, derived)))
+    Ok(Some((claim, written)))
 }
 
 /// Synchronizes the names in `directory`, counting the sync in `writes`.
@@ -1692,17 +1645,18 @@ pub(crate) fn synced(directory: &Path, writes: &crate::metrics::Writes) {
     writes.directory_syncs.inc();
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn write(
     store: &Store,
     state: &BlockTrie,
     kind: &Kind,
     range: file::Range,
     output: &mut fs::File,
-) -> Result<Option<(file::raw::Claim, snapshot::Counts)>, StoreError> {
+) -> Result<Output<snapshot::Counts>, StoreError> {
     let writing = Writing::try_new(store)?;
     let published = store.core().published.load_full();
     let written = Writer::prepare(&writing, &published, state, kind, range)?.write(output)?;
-    Ok(written.map(|(claim, outcome)| (claim, outcome.counts)))
+    Ok(written.map(|(claim, file)| (claim, file.blocks)))
 }
 
 /// Whether the catalogue already holds a file of the range a closing writes.
@@ -1777,194 +1731,135 @@ pub(crate) fn windows(
     Ok(windows)
 }
 
-fn block_table(
-    published: &crate::store::Committed,
-    kind: &Kind,
-) -> Result<Option<redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>, StoreError>
-{
-    match kind {
-        Kind::Chain(file::Chain::Block)
-        | Kind::Storage(
-            file::Storage::Changes(Entry::Extrinsics) | file::Storage::Snapshot(Entry::Extrinsics),
-        ) => Ok(Some(published.read.open_table(crate::block::BLOCKS)?)),
-        Kind::Storage(_) | Kind::Chain(_) => Ok(None),
-    }
-}
-
-fn body_table(
-    published: &crate::store::Committed,
-    kind: &Kind,
-) -> Result<Option<redb::ReadOnlyTable<crate::block::Key, &'static [u8]>>, StoreError> {
-    match kind {
-        Kind::Storage(
-            file::Storage::Changes(Entry::Extrinsics) | file::Storage::Snapshot(Entry::Extrinsics),
-        ) => Ok(Some(published.read.open_table(crate::block::BODIES)?)),
-        Kind::Storage(_) | Kind::Chain(_) => Ok(None),
-    }
-}
-
-fn file_pins(
-    writing: &Writing<'_>,
-    published: &crate::store::Committed,
-    kind: &Kind,
-    range: &file::Range,
-) -> Vec<(u32, crate::pin::Pin<'static>)> {
-    if matches!(
-        kind,
-        Kind::Chain(file::Chain::Block) | Kind::Storage(file::Storage::Changes(Entry::Extrinsics))
-    ) && matches!(range, file::Range::Changes(_))
-    {
-        pins(&writing.chain, &published.published, kind, &range.blocks(), Selection::Others)
-            .collect()
-    } else {
-        Vec::new()
-    }
-}
-
-fn merged_segments(
-    writing: &Writing<'_>,
-    published: &crate::store::Committed,
-    kind: &Kind,
-    range: &file::Range,
-) -> Result<Windows, StoreError> {
-    let blocks = range.blocks();
-    if matches!(kind, Kind::Chain(file::Chain::Merkle)) && matches!(range, file::Range::Changes(_))
-    {
-        windows(
-            kind,
-            &blocks,
-            pins(&writing.chain, &published.published, kind, &blocks, Selection::Segments)
-                .collect(),
-        )
-    } else {
-        Ok(Vec::new())
-    }
-}
-
-fn kept_segments<'kind>(
-    writing: &Writing<'_>,
-    published: &crate::store::Committed,
-    kind: &'kind Kind,
-    range: &file::Range,
-) -> Option<(&'kind Entry, merge::Segments<'static>)> {
-    let blocks = range.blocks();
-    match kind {
-        Kind::Storage(file::Storage::Changes(entry @ (Entry::Main(_) | Entry::Child(_))))
-            if matches!(range, file::Range::Changes(_)) =>
-        {
-            Some((
-                entry,
-                merge::Segments {
-                    index: match crate::state::index::covering(
-                        &published.published.indexes,
-                        *blocks.start(),
-                    ) {
-                        Some(index) => index.clone(),
-                        None => {
-                            crate::state::index::Index::of(*blocks.start(), writing.blocks_per_file)
-                        }
-                    },
-                    pins: pins(
-                        &writing.chain,
-                        &published.published,
-                        kind,
-                        &blocks,
-                        Selection::Segments,
-                    )
-                    .collect(),
-                },
-            ))
-        }
-        Kind::Storage(_) | Kind::Chain(_) => None,
-    }
-}
-
-/// The read allowance of a closing's own sources: rows the node wrote or authenticated, none of
-/// which a closing refuses for its size.
+/// Closing reads only rows the node wrote or authenticated, without a size limit.
 const UNBOUNDED: usize = usize::MAX;
 
-/// One region's sources, opened from the captured publication.
+enum Input<'writer> {
+    Headers {
+        table: &'writer redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
+        pins: Vec<(u32, crate::pin::Pin<'static>)>,
+        committed: u32,
+    },
+    Bodies {
+        table: &'writer redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
+        bodies: &'writer redb::ReadOnlyTable<crate::block::Key, &'static [u8]>,
+        pins: Vec<(u32, crate::pin::Pin<'static>)>,
+        committed: u32,
+    },
+    Snapshot {
+        state: &'writer BlockTrie,
+        entry: &'writer Entry,
+    },
+    Merkle {
+        state: &'writer BlockTrie,
+        point: u32,
+    },
+    Segments(Windows),
+    Kept {
+        entry: &'writer Entry,
+        segments: merge::Segments<'static>,
+    },
+}
+
 struct Writer<'writer> {
     writing: &'writer Writing<'writer>,
-    state: &'writer BlockTrie,
     kind: &'writer Kind,
     range: file::Range,
-    block_rows: Option<redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>,
-    body_rows: Option<redb::ReadOnlyTable<crate::block::Key, &'static [u8]>>,
-    committed: u32,
-    pins: Vec<(u32, crate::pin::Pin<'static>)>,
-    /// A Merkle file range's segments, each with the window its merge reads.
-    segments: Vec<(RangeInclusive<u32>, crate::pin::Pin<'static>)>,
-    /// A storage entry's kept segments, which its file range's region merges.
-    kept: Option<(&'writer Entry, merge::Segments<'static>)>,
+    input: Input<'writer>,
 }
 
 impl<'writer> Writer<'writer> {
     fn prepare(
         writing: &'writer Writing<'writer>,
-        published: &crate::store::Committed,
+        published: &'writer crate::store::Committed,
         state: &'writer BlockTrie,
         kind: &'writer Kind,
         range: file::Range,
     ) -> Result<Self, StoreError> {
-        let block_rows = block_table(published, kind)?;
-        let body_rows = body_table(published, kind)?;
+        let facts = &published.published;
+        let blocks = range.blocks();
+        let held = if matches!(range, file::Range::Changes(_))
+            && (matches!(kind, Kind::Chain(file::Chain::Block)) || crate::prune::holds_bodies(kind))
+        {
+            pins(&writing.chain, facts, kind, &blocks, Selection::Others).collect()
+        } else {
+            Vec::new()
+        };
         #[expect(
             clippy::disallowed_methods,
             reason = "Before the first committed state, the block-row reader can include only genesis."
         )]
-        let committed = published.published.committed.map_or(0, |head| head.number());
-        let pins = file_pins(writing, published, kind, &range);
-        let segments = merged_segments(writing, published, kind, &range)?;
-        let kept = kept_segments(writing, published, kind, &range);
-        Ok(Self {
-            writing,
-            state,
-            kind,
-            range,
-            block_rows,
-            body_rows,
-            committed,
-            pins,
-            segments,
-            kept,
-        })
+        let committed = facts.committed.map_or(0, |head| head.number());
+        let input = match kind {
+            Kind::Chain(file::Chain::Block) => {
+                Input::Headers { table: published.blocks()?, pins: held, committed }
+            }
+            Kind::Storage(
+                file::Storage::Changes(Entry::Extrinsics)
+                | file::Storage::Snapshot(Entry::Extrinsics),
+            ) => Input::Bodies {
+                table: published.blocks()?,
+                bodies: published.bodies()?,
+                pins: held,
+                committed,
+            },
+            Kind::Storage(
+                file::Storage::Changes(Entry::Index(_)) | file::Storage::Snapshot(Entry::Index(_)),
+            ) => return Err(StoreError::InvalidSource),
+            Kind::Storage(file::Storage::Snapshot(entry)) => Input::Snapshot { state, entry },
+            Kind::Storage(file::Storage::Changes(entry)) => {
+                let index = match crate::state::index::covering(&facts.indexes, *blocks.start()) {
+                    Some(index) => index.clone(),
+                    None => {
+                        crate::state::index::Index::of(*blocks.start(), writing.blocks_per_file)
+                    }
+                };
+                Input::Kept {
+                    entry,
+                    segments: merge::Segments {
+                        index,
+                        pins: pins(&writing.chain, facts, kind, &blocks, Selection::Segments)
+                            .collect(),
+                    },
+                }
+            }
+            Kind::Chain(file::Chain::Merkle) => match &range {
+                file::Range::Snapshot(point) => Input::Merkle { state, point: *point },
+                file::Range::Changes(_) | file::Range::Segment(_) => Input::Segments(windows(
+                    kind,
+                    &blocks,
+                    pins(&writing.chain, facts, kind, &blocks, Selection::Segments).collect(),
+                )?),
+            },
+        };
+        Ok(Self { writing, kind, range, input })
     }
 
-    fn write(
-        self,
-        output: &mut fs::File,
-    ) -> Result<Option<(file::raw::Claim, Outcome)>, StoreError> {
+    fn write(self, output: &mut fs::File) -> Result<Output<Written>, StoreError> {
         let writing = self.writing;
-        let kind = self.kind.clone();
-        let range = self.range.clone();
         let binding = file::packed::Binding {
             chain: writing.chain,
-            kind: file::packed::Kind::of(&kind),
-            range: range.clone(),
+            kind: file::packed::Kind::of(self.kind),
+            range: self.range.clone(),
         };
-        let bytes = binding.bytes(writing.blocks_per_file);
-        let packed = file::packed::Packed::try_new(
+        let result = pack(
             writing.pending.path(),
-            &bytes,
-            binding.domain(),
-            0,
+            &binding,
+            writing.blocks_per_file,
+            writing.checked,
+            |packed| {
+                let packed = if file::trie(self.kind) {
+                    packed.train_keys(|sampling| self.sample(sampling))?
+                } else {
+                    packed
+                };
+                self.append(packed)
+            },
             output,
         )?;
-        let packed = if file::trie(&kind) {
-            packed.train_keys(|sampling| self.sample(sampling))?
-        } else {
-            packed
-        };
-        let (packed, encoded) = self.append(packed)?;
-        let Some(encoded) = encoded else { return Ok(None) };
-        let (claim, directory, finished) = packed.finish()?;
-        writing.checked.lock().record_directory(
-            &claim.file.hash(),
-            directory.footer,
-            Arc::<[u8]>::from(bytes),
-        );
-        Ok(Some((claim, encoded.finish(&finished)?)))
+        let Some((claim, (encoded, finished))) = result else { return Ok(None) };
+        let written = encoded.finish(&claim, &finished)?;
+        Ok(Some((claim, written)))
     }
 
     /// Samples this trie region's Keys pages for its file's Keys dictionary.
@@ -1973,94 +1868,49 @@ impl<'writer> Writer<'writer> {
         self.source(|source| sampling.region(file::payload_kind(self.kind), domain, source))
     }
 
-    /// Runs `region` over this region's source, once per pass: a trie's file range's kept
-    /// segments merged, or the rows [`Writer::rows`] builds.
     fn source<R, F: FnOnce(file::raw::paged::Source<'_>) -> Result<R, StoreError>>(
         &self,
         region: F,
     ) -> Result<R, StoreError> {
-        if let Some((entry, segments)) = &self.kept {
-            return region(file::raw::paged::Source::Merged(merge::Merged {
-                segments,
-                entry,
-                from: file::domain(self.kind, &self.range).first,
-                allowance: UNBOUNDED,
-            }));
-        }
-        region(file::raw::paged::Source::Rows(&mut |sink: &mut file::raw::paged::Sink<'_>| {
-            let mut segments = if self.segments.is_empty() {
-                None
-            } else {
-                Some(merge::Merge::files(&self.segments, UNBOUNDED)?)
-            };
-            for row in self.rows(segments.as_mut())? {
-                let row = row?;
-                sink(row)?;
-            }
-            Ok(())
-        }))
-    }
-
-    /// This region's rows over its whole domain: a block or body file's from their tables and
-    /// pins, a snapshot's from the state, and a Merkle file's from
-    /// its inventory or `merge`, the merge of its file range's segments.
-    fn rows<'region, 'merge: 'region>(
-        &'region self,
-        merge: Option<&'region mut merge::Merge<'merge>>,
-    ) -> Result<Box<dyn Iterator<Item = Result<file::raw::Row, StoreError>> + 'region>, StoreError>
-    {
-        let blocks = self.range.blocks();
-        let allowance = UNBOUNDED;
         let domain = file::domain(self.kind, &self.range);
+        let blocks = self.range.blocks();
         let restricted = (*blocks.start()).max(domain.first)..=(*blocks.end()).min(domain.last);
-        match self.kind {
-            // reason: the block writer opens its native table before streaming.
-            Kind::Chain(file::Chain::Block) => Ok(Box::new(block::rows(
-                self.block_rows.as_ref().expect("the block writer table is open"),
-                &self.pins,
-                restricted,
-                self.committed,
-                allowance,
-            )?)),
-            Kind::Storage(
-                file::Storage::Changes(Entry::Extrinsics)
-                | file::Storage::Snapshot(Entry::Extrinsics),
-            ) => Ok(Box::new(block::merge(
-                // reason: the body writer opens both native tables before streaming.
-                extrinsics::rows(
-                    self.block_rows.as_ref().expect("body writer block table"),
-                    self.body_rows.as_ref().expect("the body writer table is open"),
-                    restricted.clone(),
-                    self.committed,
-                    &self.pins,
-                    allowance,
-                )?,
-                &self.pins,
-                restricted,
-                allowance,
-            ))),
-            Kind::Storage(
-                file::Storage::Changes(Entry::Index(_)) | file::Storage::Snapshot(Entry::Index(_)),
-            ) => Err(StoreError::InvalidSource),
-            Kind::Storage(file::Storage::Snapshot(entry)) => {
-                snapshot::rows(self.state, entry, *blocks.start(), allowance)
-            }
-            // reason: a file range's storage changes are merged from its kept segments.
-            Kind::Storage(file::Storage::Changes(_)) => unreachable!("kept segments merge"),
-            Kind::Chain(file::Chain::Merkle) => match &self.range {
-                file::Range::Snapshot(point) => {
-                    Ok(Box::new(self.state.merkle()?.elements().iter().map(move |element| {
-                        file::raw::storage(element.key(), *point, Some(element.value()), allowance)
-                    })))
+        let mut rows: Box<dyn Iterator<Item = Result<file::raw::Row, StoreError>> + '_> =
+            match &self.input {
+                Input::Kept { entry, segments } => {
+                    return region(file::raw::paged::Source::Merged(merge::Merged {
+                        segments,
+                        entry,
+                        from: domain.first,
+                    }));
                 }
-                file::Range::Changes(_) | file::Range::Segment(_) => {
-                    let merge = merge.expect(
-                        "the caller passes the merge for every changes or segment range it closes",
-                    );
-                    Ok(Box::new(merge))
+                Input::Headers { table, pins, committed } => {
+                    Box::new(block::rows(table, pins, restricted, *committed, UNBOUNDED)?)
                 }
-            },
-        }
+                Input::Bodies { table, bodies, pins, committed } => Box::new(block::merge(
+                    extrinsics::rows(
+                        table,
+                        bodies,
+                        restricted.clone(),
+                        *committed,
+                        pins,
+                        UNBOUNDED,
+                    )?,
+                    pins,
+                    restricted,
+                    UNBOUNDED,
+                )),
+                Input::Snapshot { state, entry } => {
+                    snapshot::rows(state, entry, *blocks.start(), UNBOUNDED)?
+                }
+                Input::Merkle { state, point } => {
+                    Box::new(state.merkle()?.elements().iter().map(move |element| {
+                        file::raw::storage(element.key(), *point, Some(element.value()), UNBOUNDED)
+                    }))
+                }
+                Input::Segments(segments) => Box::new(merge::Merge::files(segments)?),
+            };
+        region(file::raw::paged::Source::Rows(&mut |sink| stream(rows.by_ref(), sink)))
     }
 
     fn append(
@@ -2072,37 +1922,23 @@ impl<'writer> Writer<'writer> {
         let domain = file::domain(kind, &range);
         let key = file::packed::RegionKey::of(kind, &range);
         // An entry whose kept segments hold no key of the range writes no region.
-        let keyless = match &self.kept {
-            Some((entry, segments)) => segments.is_empty(entry)?,
-            None => false,
-        };
-        let (packed, facts) = if keyless {
-            (packed, None)
-        } else {
-            let (packed, facts) = self.source(|source| {
-                packed.append(key, domain, file::packed::Arrays::Absent, source)
-            })?;
-            // A block file of no block writes no file.
-            if facts.blocks.is_empty() && matches!(kind, Kind::Chain(file::Chain::Block)) {
-                (packed, None)
-            } else {
-                (packed, Some(facts))
-            }
-        };
-        let Some(facts) = facts else { return Ok((packed, None)) };
-        let counts =
-            if matches!(kind, Kind::Storage(_)) { facts.blocks } else { snapshot::Counts::new() };
-        Ok((packed, Some(Encoded { kind: kind.clone(), range, region: facts.region, counts })))
+        if let Input::Kept { entry, segments } = &self.input
+            && segments.is_empty(entry)?
+        {
+            return Ok((packed, None));
+        }
+        let (packed, facts) =
+            self.source(|source| packed.append(key, domain, file::packed::Arrays::Absent, source))?;
+        if facts.blocks.is_empty() && matches!(kind, Kind::Chain(file::Chain::Block)) {
+            return Ok((packed, None));
+        }
+        Ok((packed, Some(Encoded::new(kind.clone(), range, facts))))
     }
 
-    fn file(self) -> Result<Option<(file::raw::Claim, Outcome)>, StoreError> {
+    fn file(self) -> Result<Option<Written>, StoreError> {
         let writing = self.writing;
-        persist_at(
-            writing.directory,
-            writing.writes,
-            |output| self.write(output),
-            |_, facts| Ok(facts),
-        )
+        let output = persist_at(writing.directory, writing.writes, |output| self.write(output))?;
+        Ok(output.map(|(_, written)| written))
     }
 }
 

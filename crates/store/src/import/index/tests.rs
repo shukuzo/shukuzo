@@ -17,19 +17,13 @@ use sp_runtime::generic::Preamble;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
 
-use crate::file::raw::{Presence, presence};
-use crate::file::{Row, Storage};
+use crate::file::Row;
+use crate::file::raw::{self, Presence};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{self, derive};
 use crate::{ErrorKind, IndexInput, StoreError};
 
 pub(crate) type Keys = BTreeMap<Entry, BTreeSet<Vec<u8>>>;
-
-fn sort(rows: &mut [Row]) {
-    rows.sort_unstable_by(|left, right| {
-        left.key().cmp(right.key()).then_with(|| left.block.cmp(&right.block))
-    });
-}
 
 fn storage_key(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
     // reason: index storage sources are main-storage entries.
@@ -38,111 +32,36 @@ fn storage_key(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn storage(
-    kind: &Storage,
-    range: &RangeInclusive<u32>,
-    schemas: &[(RangeInclusive<u32>, Option<index::IndexRun>)],
-    mut keys: Keys,
-    mut writes: BTreeMap<Entry, Vec<(Vec<u8>, u32, bool)>>,
+    point: u32,
+    run: &index::IndexRun,
+    keys: &Keys,
     allocate: &mut Charge,
 ) -> Result<Vec<Row>, StoreError> {
-    let index::Selection { runs: schemas, required } =
-        index::declarations(kind, range, schemas, allocate)?;
-    let point = if matches!(kind, Storage::Snapshot(_)) {
-        *range.start()
-    } else {
-        // reason: declarations validated the changes range's preceding point.
-        range.start() - 1
-    };
-    let points = range.clone();
-    for entry in &required {
-        if !keys.contains_key(entry) {
-            return Err(StoreError::MissingHistory { block: point });
-        }
-    }
-    if matches!(kind, Storage::Snapshot(_)) {
-        let mut members = BTreeSet::new();
-        let run = schemas[0].sources.ok_or(StoreError::UnsupportedMetadata)?;
-        let domain = &run.domain;
-        for (entry, source) in &run.sources {
-            let index::Source::Keys { storage, positions, keys: programs } = source else {
-                continue;
-            };
-            // reason: storage checks the union of all declared source keys before deriving membership.
-            for suffix in keys.get(entry).expect("required source keys") {
-                let key = storage_key(entry, suffix);
-                for member in index::extract::storage_members(
-                    storage, programs, positions, entry, &key, point, allocate,
-                )? {
-                    let bytes = domain
-                        .encoded(member.declaration, member.bytes, allocate)
-                        .map_err(index::extract::alignment_error)?;
-                    let term = (bytes.as_ref(), entry, suffix.as_slice());
-                    let bytes = term.encoded_size();
-                    allocate.grow(bytes + crate::availability::tree_bytes::<Vec<u8>>(2)?)?;
-                    let mut encoded = Vec::with_capacity(bytes);
-                    term.encode_to(&mut encoded);
-                    let _ = members.insert(encoded);
-                }
+    let mut members = BTreeSet::new();
+    let domain = &run.domain;
+    for (entry, source) in &run.sources {
+        let index::Source::Keys { storage, positions, keys: programs } = source else {
+            continue;
+        };
+        for suffix in keys.get(entry).expect("required source keys") {
+            let key = storage_key(entry, suffix);
+            for member in index::extract::storage_members(
+                storage, programs, positions, entry, &key, point, allocate,
+            )? {
+                let bytes = domain
+                    .encoded(member.declaration, member.bytes, allocate)
+                    .map_err(index::extract::alignment_error)?;
+                let term = (bytes.as_ref(), entry, suffix.as_slice());
+                let bytes = term.encoded_size();
+                allocate.grow(bytes + crate::availability::tree_bytes::<Vec<u8>>(2)?)?;
+                let mut encoded = Vec::with_capacity(bytes);
+                term.encode_to(&mut encoded);
+                let _ = members.insert(encoded);
             }
         }
-        allocate.grow(3 * members.len() * size_of::<Row>())?;
-        return Ok(members
-            .into_iter()
-            .map(|key| presence(key, point, Presence::Present))
-            .collect());
     }
-    // Each term includes its source entry and suffix, so different source keys never share a
-    // membership. Fold one key's writes and declaration boundaries before the next key.
-    let domains = index::membership::Domains::try_new(&schemas, allocate)?;
-    let mut output = Vec::new();
-    for entry in &required {
-        // reason: every required source's keys were checked above.
-        let initial = keys.remove(entry).expect("required source keys");
-        let mut written = Vec::new();
-        if let Some(rows) = writes.remove(entry) {
-            written = rows;
-        }
-        written.retain(|(_, block, _)| points.contains(block));
-        let sorted = crate::import::charge(
-            allocate.budget(),
-            written.len() * size_of::<(Vec<u8>, u32, bool)>(),
-        )?;
-        // Stable ordering preserves the final write when a key is repeated at the same block.
-        written.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        drop(sorted);
-        let mut initial = initial.iter().peekable();
-        let mut at = 0;
-        while initial.peek().is_some() || at < written.len() {
-            let key = match (initial.peek(), written.get(at)) {
-                (Some(key), Some(row)) => (*key).as_slice().min(row.0.as_slice()),
-                (Some(key), None) => (*key).as_slice(),
-                (None, Some(row)) => row.0.as_slice(),
-                (None, None) => break,
-            };
-            let present = initial.next_if(|next| next.as_slice() == key).is_some();
-            let end = at + written[at..].partition_point(|row| row.0.as_slice() == key);
-            let fold = &mut index::KeyFold {
-                domains: &domains,
-                schemas: &schemas,
-                points: &points,
-                entry,
-                key: &storage_key(entry, key),
-                output: &mut output,
-                snapshot: None,
-                admit: allocate,
-            };
-            let mut folded =
-                index::Folded::new(if present { Presence::Present } else { Presence::Absent });
-            for &(_, block, present) in &written[at..end] {
-                let presence = if present { Presence::Present } else { Presence::Absent };
-                folded.write(block, presence, point, fold)?;
-            }
-            folded.end(fold)?;
-            at = end;
-        }
-    }
-    sort(&mut output);
-    Ok(output)
+    allocate.grow(3 * members.len() * size_of::<Row>())?;
+    Ok(members.into_iter().map(|key| raw::presence(key, point, Presence::Present)).collect())
 }
 
 #[derive(Clone, Encode, TypeInfo)]
@@ -378,7 +297,7 @@ fn prefixed<E: TypeInfo + 'static, Address: TypeInfo + 'static>(
 }
 
 pub(crate) fn row(value: &[u8], source: &str, suffix: &[u8], block: u32, present: bool) -> Row {
-    presence(
+    raw::presence(
         (value, entry(source), suffix).encode(),
         block,
         if present { Presence::Present } else { Presence::Absent },
@@ -409,40 +328,28 @@ fn event_type_change_keeps_written_membership() {
     let after = evented::<UpgradedRuntimeEvent>(false, true, false);
     let events = before.resolution().as_ref().unwrap().event().unwrap();
     assert_eq!(after.resolution().as_ref().unwrap().event(), Some(events.clone()));
-    let schemas = vec![
-        (10..=11, schema(&before, &index).unwrap()),
-        (12..=13, schema(&after, &index).unwrap()),
-    ];
-    let selected = index::declarations(
-        &Storage::Changes(index.clone()),
-        &(11..=13),
-        &schemas,
-        &mut admission(),
-    )
-    .unwrap();
-    assert_eq!(selected.runs.len(), 1);
-    assert!(schemas[0].1.as_ref().unwrap().sources.contains_key(&events));
-    // reason: an event type change alone derives from the written keys only.
-    let keys = BTreeMap::from([
-        (entry("First"), BTreeSet::new()),
-        (entry("Second"), BTreeSet::from([vec![0xFF]])),
-        (entry("Repeated"), BTreeSet::new()),
-        (events, BTreeSet::from([Vec::new()])),
-    ]);
+    let prior = schema(&before, &index).unwrap().unwrap();
+    let current = schema(&after, &index).unwrap().unwrap();
+    assert!(prior.sources.contains_key(&events));
+    let mut parent = Some(|| panic!("unchanged storage needs no parent read"));
+    assert!(!derive::changed(Some(&prior), &current, &mut None, &mut parent).unwrap());
     let alice = [3_u8; 32];
-    let writes = BTreeMap::from([(entry("First"), vec![(alice.to_vec(), 12, true)])]);
-    assert_eq!(
-        storage(
-            &Storage::Changes(index.clone()),
-            &(11..=13),
-            &schemas,
-            keys,
-            writes,
-            &mut admission()
-        )
-        .unwrap(),
-        vec![row(&alice, "First", &alice, 12, true)]
-    );
+    let source = entry("First");
+    let key = storage_key(&source, &alice);
+    let declaration = index::membership::KeyDeclaration::get(&current, &source);
+    let mut rows = Vec::new();
+    index::membership::Transition {
+        entry: &source,
+        key: &key,
+        block: 12,
+        before: index::membership::KeyPresence { declaration, present: false },
+        after: index::membership::KeyPresence { declaration, present: true },
+        boundary: None,
+        written: true,
+    }
+    .rows(&mut admission(), None, &mut rows)
+    .unwrap();
+    assert_eq!(rows, [row(&alice, "First", &alice, 12, true)]);
 }
 
 fn body(preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>) -> Vec<u8> {
@@ -459,10 +366,10 @@ fn index_membership_is_derived_from_signers() {
     let table = signer_of(&metadata).unwrap();
     let index = Entry::Index(path(AccountId32::type_info()));
     let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new([31; 32])), [37; 64], ()));
-    let row = derive::tests::body_row(&index, Some(&table), &signed, 19, 3).unwrap().unwrap();
+    let row = derive::tests::body_row(&index, &table, &signed, 19, 3).unwrap().unwrap();
     assert_eq!(row, (vec![31_u8; 32].encode(), vec![19, 12]));
     let unsigned = body(Preamble::Bare(4));
-    assert!(derive::tests::body_row(&index, Some(&table), &unsigned, 19, 0).unwrap().is_none());
+    assert!(derive::tests::body_row(&index, &table, &unsigned, 19, 0).unwrap().is_none());
     for address in [
         MultiAddress::Raw(vec![31; 32]),
         MultiAddress::Raw([[31; 32], [41; 32]].concat()),
@@ -472,24 +379,12 @@ fn index_membership_is_derived_from_signers() {
         MultiAddress::Index(5),
     ] {
         let signed = body(Preamble::Signed(address, [37; 64], ()));
-        assert_eq!(derive::tests::body_row(&index, Some(&table), &signed, 19, 4).unwrap(), None);
-    }
-    for raw in [&unsigned, &signed] {
-        assert!(matches!(
-            derive::tests::body_row(&index, None, raw, 19, 4),
-            Err(StoreError::InvalidIndexInput { block: 19, input: _, cause: _ })
-        ));
+        assert_eq!(derive::tests::body_row(&index, &table, &signed, 19, 4).unwrap(), None);
     }
     assert!(
-        derive::tests::body_row(
-            &Entry::Index(path(Alias::type_info())),
-            Some(&table),
-            &signed,
-            19,
-            3
-        )
-        .unwrap()
-        .is_none()
+        derive::tests::body_row(&Entry::Index(path(Alias::type_info())), &table, &signed, 19, 3)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -500,10 +395,10 @@ fn undecodable_signer_refuses_only_its_account_index() {
     let other = Entry::Index(path(Alias::type_info()));
     let signed = vec![0x84_u8, 0, 31].encode();
     assert!(matches!(
-        derive::tests::body_row(&index, Some(&table), &signed, 19, 3),
+        derive::tests::body_row(&index, &table, &signed, 19, 3),
         Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(3), cause: _ })
     ));
-    assert!(derive::tests::body_row(&other, Some(&table), &signed, 19, 3).unwrap().is_none());
+    assert!(derive::tests::body_row(&other, &table, &signed, 19, 3).unwrap().is_none());
 }
 
 #[test]
@@ -517,7 +412,7 @@ fn signer_preserves_its_decoder_reservation_error() {
     let signer = AccountId32::new([17; 32]);
     let expected = signer.encode();
     let encoded = body(Preamble::Signed(MultiAddress::Id(signer), [37; 64], ()));
-    let row = derive::tests::body_row(&index, Some(&table), &encoded, 19, 3).unwrap().unwrap();
+    let row = derive::tests::body_row(&index, &table, &encoded, 19, 3).unwrap().unwrap();
     assert_eq!(row, (expected.encode(), vec![19, 12]));
 
     let budget = Arc::new(
@@ -530,7 +425,7 @@ fn signer_preserves_its_decoder_reservation_error() {
         .unwrap(),
     );
     let error = index::extract::signer(
-        Some(&*table),
+        &table,
         &mut Payload::encoded(&encoded).unwrap(),
         19,
         3,
@@ -565,7 +460,7 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
         [vec![0x84, 5], [31; 32].to_vec(), [37; 64].to_vec()].concat(),
     ] {
         assert!(matches!(
-            derive::tests::body_row(&index, Some(&table), &payload.encode(), 19, 3),
+            derive::tests::body_row(&index, &table, &payload.encode(), 19, 3),
             Err(StoreError::InvalidIndexInput {
                 block: 19,
                 input: IndexInput::Signer(3),
@@ -584,14 +479,9 @@ fn finalized_raw_address_has_no_signer_posting() {
     let index = Entry::Index(path(AccountId32::type_info()));
     let mut rows = Vec::new();
     for (position, encoded) in extrinsics.iter().enumerate() {
-        let row = derive::tests::body_row(
-            &index,
-            Some(&table),
-            encoded,
-            raw_signer::NUMBER,
-            position as u32,
-        )
-        .unwrap();
+        let row =
+            derive::tests::body_row(&index, &table, encoded, raw_signer::NUMBER, position as u32)
+                .unwrap();
         let mut payload = &encoded[..];
         let _ = <Compact<u32> as parity_scale_codec::Decode>::decode(&mut payload).unwrap();
         assert_eq!(row.is_some(), payload[..2] == [0x84, 0], "extrinsic {position}");
@@ -603,7 +493,7 @@ fn finalized_raw_address_has_no_signer_posting() {
             );
             assert_eq!(
                 index::extract::signer(
-                    Some(&table),
+                    &table,
                     &mut Payload::encoded(encoded).unwrap(),
                     raw_signer::NUMBER,
                     position as u32,
@@ -627,7 +517,7 @@ fn finalized_raw_address_has_no_signer_posting() {
             .unwrap();
         assert_eq!(
             index::extract::signer(
-                Some(&*table),
+                &table,
                 &mut Payload::encoded(encoded).unwrap(),
                 raw_signer::NUMBER,
                 position as u32,
@@ -707,15 +597,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     store.commit_flushed(write, store.core().facts()).unwrap();
     crate::store::tests::overlay(&store, merkle);
     let schemas = [(10..=10, declaration)];
-    let expected = storage(
-        &Storage::Snapshot(index.clone()),
-        &(10..=10),
-        &schemas,
-        keys.clone(),
-        BTreeMap::new(),
-        &mut admission(),
-    )
-    .unwrap();
+    let expected = storage(10, schemas[0].1.as_ref().unwrap(), &keys, &mut admission()).unwrap();
     assert_eq!(expected.len(), 448);
     let state = crate::store::tests::state(&store).unwrap();
     let budget = Arc::new(Budget::try_new(32 << 20).unwrap());
@@ -819,7 +701,7 @@ fn v14_bodies_resolve_their_signers() {
         .unwrap();
         let metadata = crate::runtime::Metadata::try_new(&bytes).unwrap();
         let RuntimeMetadata::V14(declared) = &metadata.original().1 else { panic!("V14 metadata") };
-        let table = signer_of(&metadata);
+        let table = signer_of(&metadata).unwrap();
         let mut signed = 0;
         for block in runtime["blocks"].as_array().unwrap() {
             let number = u32::try_from(block["number"].as_u64().unwrap()).unwrap();
@@ -839,8 +721,7 @@ fn v14_bodies_resolve_their_signers() {
             for (position, encoded) in extrinsics.iter().enumerate() {
                 let position = u32::try_from(position).unwrap();
                 let row =
-                    derive::tests::body_row(&index, table.as_ref(), encoded, number, position)
-                        .unwrap();
+                    derive::tests::body_row(&index, &table, encoded, number, position).unwrap();
                 let decoded = frame_decode::extrinsics::decode_extrinsic(
                     &mut &encoded[..],
                     declared,
@@ -848,7 +729,7 @@ fn v14_bodies_resolve_their_signers() {
                 )
                 .unwrap();
                 let signer = index::extract::signer(
-                    table.as_deref(),
+                    &table,
                     &mut Payload::encoded(encoded).unwrap(),
                     number,
                     position,

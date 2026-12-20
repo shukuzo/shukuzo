@@ -6,7 +6,7 @@ use std::sync::Arc;
 use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
 
 use crate::changes::Changes;
-use crate::close::{Encoded, Written, snapshot};
+use crate::close::{Encoded, Written};
 use crate::file::{self, Chain, Kind, Range, Storage, raw};
 use crate::generation::{self, KeyRef};
 use crate::{Store, StoreError};
@@ -296,35 +296,27 @@ pub(crate) fn write(
     let range = Range::Changes(first..=last);
     let chain = store.chain().genesis_hash();
     let writing = crate::close::Writing::try_new(store)?;
-    let mut encoded = Vec::new();
     let mut logical = Vec::new();
-    let changes_output = crate::close::write_kind(
+    let mut written = crate::close::write_kind(
         &writing,
         &file::packed::Binding { chain, kind: file::packed::Kind::Changes, range: range.clone() },
-        |packed| {
+        |packed, encoded| {
             entries(blocks, packed, |packed, entry, runs| {
                 let entry = entry.entry();
                 let kind = Kind::Storage(Storage::Changes(entry.clone()));
                 let segment = Range::Segment(first..=last);
                 let domain = file::Domain { first, last };
                 let (packed, facts, count) = region(packed, &kind, &range, domain, runs)?;
-                encoded.push(Encoded {
-                    kind,
-                    range: segment,
-                    region: facts.region,
-                    counts: facts.blocks,
-                });
+                encoded.push(Encoded::new(kind, segment, facts));
                 logical.push((entry, count));
                 Ok(packed)
             })
         },
     )?;
-    let mut written = crate::close::finished(changes_output, encoded)?;
-    let mut merkle_encoded = Vec::new();
-    let merkle_output = crate::close::write_kind(
+    let mut segment = crate::close::write_kind(
         &writing,
         &file::packed::Binding { chain, kind: file::packed::Kind::Merkle, range: range.clone() },
-        |packed| {
+        |packed, encoded| {
             let kind = Kind::Chain(Chain::Merkle);
             let key = file::packed::RegionKey::of(&kind, &range);
             let (packed, facts) = packed.append(
@@ -333,16 +325,10 @@ pub(crate) fn write(
                 file::packed::Arrays::Absent,
                 raw::paged::Source::Rows(&mut |sink| merkle_region(sink, blocks, parent, before)),
             )?;
-            merkle_encoded.push(Encoded {
-                kind,
-                range: Range::Segment(first..=last),
-                region: facts.region,
-                counts: snapshot::Counts::new(),
-            });
+            encoded.push(Encoded::new(kind, Range::Segment(first..=last), facts));
             Ok(packed)
         },
     )?;
-    let mut segment = crate::close::finished(merkle_output, merkle_encoded)?;
     // reason: the range merge finds the entries its segments hold through their Merkle records.
     let logical = file::LogicalWrites::try_new(logical)?;
     for merkle in &mut segment {

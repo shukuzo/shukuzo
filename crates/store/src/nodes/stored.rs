@@ -21,7 +21,15 @@ use crate::StoreError;
 type Codec = sp_trie::NodeCodec<BlakeTwo256>;
 
 /// The children of a branch node.
-pub(crate) const CHILDREN: usize = 16;
+pub(crate) const CHILDREN: usize = trie_db::nibble_ops::NIBBLE_LENGTH;
+
+pub(crate) fn within(key: &[u8], path: &NibbleVec) -> bool {
+    let (bytes, nibble) = path.as_prefix();
+    key.starts_with(bytes)
+        && nibble.is_none_or(|nibble| {
+            key.get(bytes.len()).is_some_and(|byte| trie_db::nibble_ops::pad_left(*byte) == nibble)
+        })
+}
 
 /// One row of a trie in its stored form: its key and its value with the `hashed` fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,12 +245,15 @@ pub(crate) fn inline(encoded: &[u8], position: Position) -> Option<ChildReferenc
     if position == Position::Root || encoded.len() >= H256::len_bytes() {
         return None;
     }
-    let mut inline = H256::zero();
-    // reason: `encoded` is shorter than the hash, so it bounds the copy.
-    for (slot, byte) in inline.as_bytes_mut().iter_mut().zip(encoded) {
-        *slot = *byte;
-    }
-    Some(ChildReference::Inline(inline, encoded.len()))
+    Some(embedded(encoded))
+}
+
+pub(crate) fn embedded(bytes: &[u8]) -> ChildReference<H256> {
+    let mut padded = H256::zero();
+    let slot = padded.as_mut().get_mut(..bytes.len()).expect("an inline node fits its slot");
+    #[expect(clippy::disallowed_methods, reason = "the slot is cut to the length of the bytes")]
+    slot.copy_from_slice(bytes);
+    ChildReference::Inline(padded, bytes.len())
 }
 
 #[cfg(test)]

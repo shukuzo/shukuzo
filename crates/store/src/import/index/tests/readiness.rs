@@ -49,9 +49,9 @@ fn event_rows(
     let mut admit = tests::admission();
     let Entry::Index(path) = index else { unreachable!("index entry") };
     let path = path.to_string();
-    let events = extract::Events::try_new(storage, &[(0, path.as_str(), domain)], &mut admit)?;
+    let events = extract::Events::try_new(storage, &[(path.as_str(), domain)], &mut admit)?;
     let mut rows = Ordinals::default();
-    assert!(events.values(10, bytes, &[0], &mut Ordinals::default(), &mut admit, |_, row| {
+    assert!(events.values(10, bytes, &mut Ordinals::default(), &mut admit, |_, row| {
         rows.event(10, row?);
         Ok(true)
     })?);
@@ -135,7 +135,7 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
     let table = tests::signer_of(&tests::metadata(false)).unwrap();
     let signed =
         tests::body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
-    let signer = derive::tests::body_row(&index, Some(&table), &signed, 19, 64).unwrap().unwrap();
+    let signer = derive::tests::body_row(&index, &table, &signed, 19, 64).unwrap().unwrap();
     assert_eq!(signer, ([&[0x80][..], &account].concat(), vec![19, 1, 1]));
 
     let runtime = tests::evented::<RuntimeEvent>(false, true, false);
@@ -148,22 +148,9 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
         (tests::entry("Second"), BTreeSet::new()),
         (tests::entry("Repeated"), BTreeSet::new()),
     ]);
-    let declaration = tests::schema(&runtime, &index).unwrap().map(|mut run| {
-        run.sources.retain(|_, source| {
-            matches!(source, Source::Keys { storage: _, positions: _, keys: _ })
-        });
-        run
-    });
-    let storage = tests::storage(
-        &Storage::Snapshot(index),
-        &(19..=19),
-        &[(19..=19, declaration)],
-        keys,
-        BTreeMap::new(),
-        &mut tests::admission(),
-    )
-    .unwrap()
-    .remove(0);
+    let declaration = tests::schema(&runtime, &index).unwrap().unwrap();
+    let storage =
+        tests::storage(19, &declaration, &keys, &mut tests::admission()).unwrap().remove(0);
     assert_eq!(
         storage.key(),
         [&[0x80][..], &account, &[0], &storage_prefix, &[0x80], &account].concat()
@@ -279,7 +266,12 @@ fn prepared_rows(
         let value =
             arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::once(member)).unwrap();
         assert_eq!(
-            pinned.encoding(3, &mut charge)?.prefixes(&value, 0, None, &mut charge)?,
+            pinned.declarations(3, &mut charge)?.encoding(&mut charge)?.prefixes(
+                &value,
+                0,
+                None,
+                &mut charge
+            )?,
             [None, Some(member.encode())]
         );
     }
@@ -511,7 +503,7 @@ fn prepared_lookup_matches_plain_and_compact_members() {
             if first.encode() != other.encode() {
                 expected.push(tests::row(&other.encode(), "Repeated", &suffix, 3, true));
             }
-            tests::sort(&mut expected);
+            expected.sort_unstable_by(|left, right| left.key().cmp(right.key()));
             assert_eq!(rows, expected);
         }
     }

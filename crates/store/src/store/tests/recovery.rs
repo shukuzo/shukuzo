@@ -1064,12 +1064,12 @@ mod tests {
                 if point != "requests-create" {
                     assert!(
                         counts
-                            .reserve(b"peer", 61, store.head().unwrap().1.as_bytes(), &[])
+                            .reserve_block(b"peer", 61, store.head().unwrap().1.as_bytes())
                             .unwrap()
                     );
                 }
                 if point == "requests-prune" {
-                    counts.retire_state(&store.head().unwrap().1).unwrap();
+                    counts.retire_blocks(|_, _| Ok(true)).unwrap();
                 }
                 requests = Some(counts);
             }

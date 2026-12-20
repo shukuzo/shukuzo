@@ -1,7 +1,6 @@
 //! Encodes the names of one runtime and collects the matches needed by its readers.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use frame_metadata::v14::StorageEntryType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
@@ -35,12 +34,12 @@ macro_rules! pallets {
                     };
                     let owner = || format!("{}.{name}", pallet.name);
                     let candidate = if let StorageEntryType::Plain(value) = &raw.ty
-                        && matches!($events, Some(Ok(_)))
+                        && let Some(events @ Ok(_)) = $events.as_deref_mut()
                     {
                         match $types.registry().resolve(value.id) {
                             Some(ty) => matches!(ty.type_def, scale_info::TypeDef::Sequence(_)),
                             None => {
-                                $events = Some(Err(Unread::UnknownType { entry: owner(), id: value.id }));
+                                *events = Err(Unread::UnknownType { entry: owner(), id: value.id });
                                 false
                             }
                         }
@@ -52,16 +51,17 @@ macro_rules! pallets {
                     }
                     let data = (|| -> Result<_, StoreError> {
                         let info = info.map_err(|error| StoreError::from(error.clone()))?;
-                        let mut compiler = Compiler::new(&$types);
+                        let mut compiler = Compiler::new($types);
                         let value = compiler.tree(info.value_id)?;
                         let keys = info.keys.iter().map(|key| compiler.tree(key.key_id)).collect::<Result<Vec<_>, _>>()?;
                         compiler.finish((keys, value)).map_err(StoreError::from)
                     })();
-                    if candidate && let Some(Ok(found)) = &mut $events {
+                    if candidate && let Some(events) = $events.as_deref_mut() {
                         match &data {
                             Ok(wire) => {
                                 if let Some((_, mut direct)) = crate::schema::events::members(&wire.root.1)
                                     && direct.next().is_some()
+                                    && let Ok(found) = events
                                 {
                                     found.push(StorageName {
                                         pallet: pallet.name.clone(),
@@ -70,7 +70,7 @@ macro_rules! pallets {
                                     });
                                 }
                             }
-                            Err(error) => $events = Some(Err(Unread::Invalid(format!("{}: {error}", owner())))),
+                            Err(error) => *events = Err(Unread::Invalid(format!("{}: {error}", owner()))),
                         }
                     }
                     let Some(names) = $names.as_deref_mut() else { continue };
@@ -99,7 +99,7 @@ macro_rules! pallets {
                 (Kind::Error, pallet.error.as_ref().map(|item| item.ty.id)),
             ] {
                 if let Some(id) = ty {
-                    arms(&$types, names, &pallet.name, pallet.index, kind, id);
+                    arms($types, names, &pallet.name, pallet.index, kind, id);
                 }
             }
             for constant in &pallet.constants {
@@ -128,7 +128,7 @@ macro_rules! methods {
         for method in &$owner.$methods {
             let name = Name::new(Kind::$kind, &$owner.name, &method.name);
             let data = (|| -> Result<_, StoreError> {
-                let mut compiler = Compiler::new(&$types);
+                let mut compiler = Compiler::new($types);
                 let mut inputs = Vec::with_capacity(method.inputs.len());
                 for param in &method.inputs {
                     inputs.push((param.name.clone(), compiler.tree(param.ty.id)?));
@@ -143,25 +143,64 @@ macro_rules! methods {
     };
 }
 
-/// A freshly decoded code supplies its structural answers and, when selected, its names.
-/// A refold with known answers compiles only the names.
+/// Compile declarations against an already recorded resolution.
+pub(crate) fn rebuild(
+    original: &RuntimeMetadataPrefixed,
+    pallets: &crate::schema::Declarations,
+    held: &Resolution,
+    names: &mut Names,
+) -> Result<(), StoreError> {
+    if let Ok(outcomes) = held {
+        let types = Runtime::try_new(&original.1, &outcomes.outer)?;
+        declarations(original, pallets, &types, Some(names), None);
+        let data = extension(&types).map_err(unread);
+        finish(&types, pallets, outcomes, names, data);
+    }
+    Ok(())
+}
+
+/// Read structural answers once, collecting declarations on the same walk when needed.
 pub(crate) fn resolve(
-    original: &Arc<RuntimeMetadataPrefixed>,
+    original: &RuntimeMetadataPrefixed,
     identity: &[u8; crate::runtime::DIGEST_BYTES],
     pallets: &crate::schema::Declarations,
-    known: Option<Arc<Resolution>>,
     mut names: Option<&mut Names>,
-) -> Result<Arc<Resolution>, StoreError> {
-    let mut fresh = None;
-    let outer = match &known {
-        Some(held) => &held.as_ref().as_ref().expect("a readable runtime declares names").outer,
-        None => fresh.insert(Outer::read(
-            &original.1,
-            shukuzo_core::schema::registry(&original.1).ok_or(StoreError::UnsupportedMetadata)?,
-        )?),
+) -> Result<Outcomes, StoreError> {
+    let outer = Outer::read(
+        &original.1,
+        shukuzo_core::schema::registry(&original.1).ok_or(StoreError::UnsupportedMetadata)?,
+    )?;
+    let types = Runtime::try_new(&original.1, &outer)?;
+    let mut events = Ok(Vec::new());
+    declarations(original, pallets, &types, names.as_deref_mut(), Some(&mut events));
+    let mut compiler = Compiler::new(&types);
+    let address = address_tree(&types, &mut compiler).map_err(unread);
+    let (address, data) = match address {
+        Ok((envelope, tree, address)) => {
+            let data = if names.is_some() {
+                encode_extension(compiler, envelope, tree).map_err(unread)
+            } else {
+                Ok(Vec::new())
+            };
+            (Ok(address), data)
+        }
+        Err(error) => (Err(error.clone()), Err(error)),
     };
-    let types = Runtime::try_new(&original.1, outer)?;
-    let mut events = known.is_none().then(|| Ok(Vec::new()));
+    let outcomes =
+        Outcomes { identity: *identity, outer, events, accounts: types.accounts(), address };
+    if let Some(names) = names {
+        finish(&types, pallets, &outcomes, names, data);
+    }
+    Ok(outcomes)
+}
+
+fn declarations(
+    original: &RuntimeMetadataPrefixed,
+    pallets: &crate::schema::Declarations,
+    types: &Runtime<'_>,
+    mut names: Option<&mut Names>,
+    mut events: Option<&mut Result<Vec<StorageName>, Unread>>,
+) {
     #[expect(clippy::wildcard_enum_match_arm, reason = "only V14 to V16 have a registry")]
     match &original.1 {
         RuntimeMetadata::V14(native) => {
@@ -175,53 +214,38 @@ pub(crate) fn resolve(
         }
         _ => unreachable!("read metadata has a portable registry"),
     }
-    let mut address = None;
-    let mode = match (known.is_none(), names.is_some()) {
-        (true, false) => EnvelopeMode::AddressOnly,
-        (true, true) => EnvelopeMode::AddressAndTree,
-        (false, _) => EnvelopeMode::TreeOnly,
-    };
-    let data = envelope(&types, mode, &mut address).map_err(unread);
-    let resolved = match known {
-        Some(held) => held,
-        None => Arc::new(Ok(Outcomes {
-            identity: *identity,
-            outer: fresh.expect("a new code resolves its outer enums"),
-            events: events.expect("a new code classifies storage"),
-            accounts: types.accounts(),
-            address: address.ok_or_else(|| {
-                data.as_ref().expect_err("an unread address has no envelope").clone()
-            }),
-        })),
-    };
-    if let Some(names) = names {
-        let _ =
-            names.insert(Name::new(Kind::Extension, "", ""), Declaration { prefix: None, data });
-        let outcomes = resolved.as_ref().as_ref().expect("a readable runtime declares names");
-        let event = outcomes.event_source();
-        let signer = match &outcomes.address {
-            Ok(Address::One { path, id: _ }) => Some(path),
-            Ok(Address::None | Address::Several(_)) | Err(_) => None,
-        };
+}
 
-        let sources = Ok((event, signer).encode());
-        let _ = names
-            .insert(Name::new(Kind::Sources, "", ""), Declaration { prefix: None, data: sources });
-        let candidates = domains(&types, pallets, names);
-        // reason: both arrays hold two entries, outer call then outer event.
-        for ((kind, outer_kind), id) in
-            [(Kind::OuterCall, OuterEnum::Call), (Kind::OuterEvent, OuterEnum::Event)]
-                .into_iter()
-                .zip(types.outer())
-        {
-            if let Some(id) = id {
-                let encoded = encode_outer(&types, outer_kind, id, &candidates);
-                let _ = names
-                    .insert(Name::new(kind, "", ""), Declaration { prefix: None, data: encoded });
-            }
+fn finish(
+    types: &Runtime<'_>,
+    pallets: &crate::schema::Declarations,
+    outcomes: &Outcomes,
+    names: &mut Names,
+    data: Result<Vec<u8>, Unread>,
+) {
+    let _ = names.insert(Name::new(Kind::Extension, "", ""), Declaration { prefix: None, data });
+    let event = outcomes.event_source();
+    let signer = match &outcomes.address {
+        Ok(Address::One { path, id: _ }) => Some(path),
+        Ok(Address::None | Address::Several(_)) | Err(_) => None,
+    };
+
+    let sources = Ok((event, signer).encode());
+    let _ =
+        names.insert(Name::new(Kind::Sources, "", ""), Declaration { prefix: None, data: sources });
+    let candidates = domains(types, pallets, names);
+    // reason: both arrays hold two entries, outer call then outer event.
+    for ((kind, outer_kind), id) in
+        [(Kind::OuterCall, OuterEnum::Call), (Kind::OuterEvent, OuterEnum::Event)]
+            .into_iter()
+            .zip(types.outer())
+    {
+        if let Some(id) = id {
+            let encoded = encode_outer(types, outer_kind, id, &candidates);
+            let _ =
+                names.insert(Name::new(kind, "", ""), Declaration { prefix: None, data: encoded });
         }
     }
-    Ok(resolved)
 }
 
 fn encode_outer(
@@ -252,32 +276,28 @@ fn outer_aliases(
     Ok(aliases)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EnvelopeMode {
-    AddressOnly,
-    AddressAndTree,
-    TreeOnly,
+fn address_tree(
+    types: &Runtime<'_>,
+    compiler: &mut Compiler<'_>,
+) -> Result<(Envelope<u32>, Tree, Address), StoreError> {
+    let envelope = shukuzo_core::extrinsic::table::envelope(types)?;
+    let (tree, address) = compiler.address(envelope.components[0])?;
+    Ok((envelope, tree, address))
 }
 
-fn envelope(
-    types: &Runtime<'_>,
-    mode: EnvelopeMode,
-    result: &mut Option<Address>,
-) -> Result<Vec<u8>, StoreError> {
-    let Envelope { general, components: [address, signature, call], versions } =
-        shukuzo_core::extrinsic::table::envelope(types)?;
+fn extension(types: &Runtime<'_>) -> Result<Vec<u8>, StoreError> {
+    let envelope = shukuzo_core::extrinsic::table::envelope(types)?;
     let mut compiler = Compiler::new(types);
-    let tree = match mode {
-        EnvelopeMode::AddressOnly | EnvelopeMode::AddressAndTree => {
-            let (tree, found) = compiler.address(address)?;
-            *result = Some(found);
-            if mode == EnvelopeMode::AddressOnly {
-                return Ok(Vec::new());
-            }
-            tree
-        }
-        EnvelopeMode::TreeOnly => compiler.tree(address)?,
-    };
+    let tree = compiler.tree(envelope.components[0])?;
+    encode_extension(compiler, envelope, tree)
+}
+
+fn encode_extension(
+    mut compiler: Compiler<'_>,
+    envelope: Envelope<u32>,
+    tree: Tree,
+) -> Result<Vec<u8>, StoreError> {
+    let Envelope { general, components: [_, signature, call], versions } = envelope;
     let components = [tree, compiler.tree(signature)?, compiler.tree(call)?];
     let mut directory = Vec::with_capacity(versions.len());
     for (version, roots) in versions {

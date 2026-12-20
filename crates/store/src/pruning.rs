@@ -107,7 +107,7 @@ impl Pruning {
 }
 
 /// The pruning as the flags that state it are spelled: `--state-pruning` and `--blocks-pruning`,
-/// each with its count, or `all`, which keeps every block.
+/// each with its count, or `archive-canonical`, which keeps every block.
 impl fmt::Display for Pruning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.states {
@@ -129,12 +129,15 @@ fn with_entry(node: usize, entry: &Entry) -> Result<usize, StoreError> {
     Ok(bytes)
 }
 
+pub(crate) fn runtime_code() -> [Entry; 2] {
+    [sp_storage::well_known_keys::CODE, sp_storage::well_known_keys::HEAP_PAGES]
+        .map(|key| Entry::Main(Entry::of(key).into_owned()))
+}
+
 /// Adds what every kept item depends on: the SDK `RuntimeCode` pair, `:code` and
 /// `:heappages`, which code history derives from, and the child roots of kept child tries.
 pub(crate) fn dependencies(entries: &mut BTreeSet<Entry>) {
-    let _ = entries.insert(Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned()));
-    let _ = entries
-        .insert(Entry::Main(Entry::of(sp_storage::well_known_keys::HEAP_PAGES).into_owned()));
+    entries.extend(runtime_code());
     if entries.iter().any(|entry| matches!(entry, Entry::Child(_))) {
         let _ = entries.insert(Entry::Main(
             Entry::of(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned(),
@@ -169,9 +172,6 @@ pub(crate) fn indices(
             return Err(StoreError::SizeOverflow);
         };
         released = total;
-    }
-    if indices.is_empty() {
-        indices = BTreeMap::new();
     }
     charge.shrink(released);
     for sources in indices.values_mut() {
@@ -243,37 +243,34 @@ fn add_entry(
         }) {
             continue;
         }
-        let Some(mut path_bytes) = path.segments.len().checked_mul(size_of::<String>()) else {
-            return Err(StoreError::SizeOverflow);
-        };
-        for segment in &path.segments {
-            let Some(total) = path_bytes.checked_add(segment.len()) else {
-                return Err(StoreError::SizeOverflow);
-            };
-            path_bytes = total;
-        }
+        let path_bytes = crate::availability::path_bytes(
+            path.segments.len(),
+            path.segments.iter().map(String::len),
+        )?;
         let path_charge = crate::import::charge(charge.budget(), path_bytes)?;
         let index = Entry::Index(path.clone());
-        if !indices.contains_key(&index) {
-            let Some(bytes) =
-                crate::availability::tree_bytes::<(Entry, BTreeMap<Entry, Vec<usize>>)>(1)?
-                    .checked_add(path_bytes)
-            else {
-                return Err(StoreError::SizeOverflow);
-            };
-            charge.grow(bytes)?;
-        }
-        let sources = indices.entry(index).or_insert(BTreeMap::new());
+        let sources = match indices.entry(index) {
+            std::collections::btree_map::Entry::Occupied(held) => held.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let bytes =
+                    crate::availability::tree_bytes::<(Entry, BTreeMap<Entry, Vec<usize>>)>(1)?
+                        .checked_add(path_bytes)
+                        .ok_or(StoreError::SizeOverflow)?;
+                charge.grow(bytes)?;
+                slot.insert(BTreeMap::new())
+            }
+        };
         drop(path_charge);
-        if !sources.contains_key(entry) {
-            charge.grow(with_entry(
-                crate::availability::tree_bytes::<(Entry, Vec<usize>)>(1)?,
-                entry,
-            )?)?;
-            let _ = sources.insert(entry.clone(), Vec::new());
-        }
-        // reason: the vacant branch inserts this source before lookup.
-        let positions = sources.get_mut(entry).expect("the source was inserted");
+        let positions = match sources.get_mut(entry) {
+            Some(positions) => positions,
+            None => {
+                charge.grow(with_entry(
+                    crate::availability::tree_bytes::<(Entry, Vec<usize>)>(1)?,
+                    entry,
+                )?)?;
+                sources.entry(entry.clone()).or_insert(Vec::new())
+            }
+        };
         charge.reserve(positions, 1)?;
         positions.push(position);
     }

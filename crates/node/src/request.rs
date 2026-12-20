@@ -223,6 +223,14 @@ pub(crate) fn transient(failure: &RequestFailure) -> bool {
     )
 }
 
+/// One block decoded from a native block response under the response's shared memory budget.
+pub(crate) struct Decoded {
+    pub hash: Option<sp_core::H256>,
+    pub header: Option<shukuzo_core::block::Header>,
+    pub body: Vec<Vec<u8>>,
+    pub justifications: Option<sp_runtime::Justifications>,
+}
+
 /// Descending headers linked to each other, with their sender. Their connection to a trusted
 /// child and their bodies' commitments remain the consuming `Ancestry::push` transition's work.
 pub(crate) struct Linked {
@@ -233,22 +241,11 @@ pub(crate) struct Linked {
 type BlockBodies = Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)>;
 
 impl Linked {
-    pub(crate) fn try_new(
-        peer: &PeerId,
-        blocks: Vec<sc_network_sync::BlockData>,
-    ) -> Result<Self, ReputationChange> {
-        let mut budget = response_budget();
+    pub(crate) fn try_new(peer: &PeerId, blocks: Vec<Decoded>) -> Result<Self, ReputationChange> {
         let mut linked: Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)> =
             Vec::with_capacity(blocks.len());
         for block in blocks {
-            if block.header.is_empty() {
-                return Err(rep::BAD_RESPONSE);
-            }
-            let Ok(header) =
-                decode_retained::<shukuzo_core::block::Header>(&block.header, &mut budget)
-            else {
-                return Err(rep::BAD_MESSAGE);
-            };
+            let Some(header) = block.header else { return Err(rep::BAD_RESPONSE) };
             if let Some((child, _)) = linked.last()
                 && (child.number.checked_sub(1) != Some(header.number)
                     || child.parent_hash != header.hash())
@@ -306,11 +303,98 @@ fn decode_retained<T: parity_scale_codec::Decode>(
     Ok(value)
 }
 
-/// The whole SCALE encoding of one value a peer sent, within one response's memory.
-pub(crate) fn decode_all<T: parity_scale_codec::Decode>(
+/// Decodes a native block response's requested fields under one response memory budget.
+pub(crate) fn decode_blocks(
     bytes: &[u8],
-) -> Result<T, BlockResponseError> {
-    decode_retained(bytes, &mut response_budget())
+    maximum: u32,
+    fields: BlockAttributes,
+) -> Result<Vec<Decoded>, ReputationChange> {
+    let response = match block_response(bytes, maximum) {
+        Ok(response) => response,
+        Err(BlockResponseError::ExtractionFailed(_)) => return Err(rep::NOT_REQUESTED),
+        Err(BlockResponseError::DecodeFailed(_)) => return Err(rep::BAD_MESSAGE),
+    };
+    let mut memory = response_budget();
+    if spend(&mut memory, response.blocks.len() * size_of::<Decoded>()).is_err() {
+        return Err(rep::BAD_MESSAGE);
+    }
+    let mut decoded = Vec::with_capacity(response.blocks.len());
+    for mut block in response.blocks {
+        let header = if fields.contains(BlockAttributes::HEADER) {
+            if block.header.is_empty() {
+                return Err(rep::BAD_RESPONSE);
+            }
+            let Ok(header) = decode_retained(&block.header, &mut memory) else {
+                return Err(rep::BAD_MESSAGE);
+            };
+            Some(header)
+        } else {
+            None
+        };
+        let hash = if !fields.contains(BlockAttributes::HEADER)
+            && fields.contains(BlockAttributes::JUSTIFICATION)
+        {
+            let Ok(hash) = decode_retained(&block.hash, &mut memory) else {
+                return Err(rep::BAD_MESSAGE);
+            };
+            Some(hash)
+        } else {
+            None
+        };
+        let body = if fields.contains(BlockAttributes::BODY) {
+            decode_body(&mut block, &mut memory)?
+        } else {
+            Vec::new()
+        };
+        let justifications = if fields.contains(BlockAttributes::JUSTIFICATION) {
+            decode_justifications(&mut block, &mut memory)?
+        } else {
+            None
+        };
+        decoded.push(Decoded { hash, header, body, justifications });
+    }
+    Ok(decoded)
+}
+
+fn decode_body(
+    block: &mut sc_network_sync::BlockData,
+    memory: &mut Budget,
+) -> Result<Vec<Vec<u8>>, ReputationChange> {
+    if spend(memory, block.body.capacity() * size_of::<Vec<u8>>()).is_err() {
+        return Err(rep::BAD_MESSAGE);
+    }
+    for extrinsic in &block.body {
+        if spend(memory, extrinsic.capacity()).is_err() {
+            return Err(rep::BAD_MESSAGE);
+        }
+    }
+    Ok(core::mem::take(&mut block.body))
+}
+
+/// A served block's justifications, taken out of `block`; a peer that does not support multiple
+/// justifications sends GRANDPA's alone, as sync maps it (`chain_sync.rs`
+/// `legacy_justification_mapping`).
+fn decode_justifications(
+    block: &mut sc_network_sync::BlockData,
+    memory: &mut Budget,
+) -> Result<Option<sp_runtime::Justifications>, ReputationChange> {
+    if !block.justifications.is_empty() {
+        let Ok(multiple) = decode_retained(&block.justifications, memory) else {
+            return Err(rep::BAD_MESSAGE);
+        };
+        return Ok(Some(multiple));
+    }
+    if !block.justification.is_empty() || block.is_empty_justification {
+        let proof = core::mem::take(&mut block.justification);
+        if spend(memory, proof.capacity()).is_err() {
+            return Err(rep::BAD_MESSAGE);
+        }
+        return Ok(Some(sp_runtime::Justifications::from((
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+            proof,
+        ))));
+    }
+    Ok(None)
 }
 
 pub(crate) fn state_response(bytes: &[u8]) -> Result<sc_network_sync::StateResponse, DecodeError> {
@@ -344,13 +428,7 @@ fn undecodable(error: &DecodeError) -> BlockResponseError {
 }
 
 fn vector_bytes<T>(count: usize) -> usize {
-    if count == 0 {
-        return 0;
-    }
-    // Rust's amortized Vec growth doubles capacity, starting at eight bytes for u8 and four
-    // elements for the protobuf records and byte vectors (Rust 1.96, alloc/raw_vec/mod.rs).
-    let minimum = if size_of::<T>() == 1 { 8 } else { 4 };
-    count.next_power_of_two().max(minimum) * size_of::<T>()
+    count.saturating_mul(2 * size_of::<T>())
 }
 
 /// Refuses a response of more than `maximum` blocks, or one whose decoded records would exceed
@@ -567,10 +645,12 @@ impl Downloader {
 
     /// Finality is already durable when sync calls this. Imported best alone is insufficient:
     /// fork recovery may ask for its range again. A finalized range with all required bodies
-    /// held needs neither SDK download nor historical backfill.
+    /// held needs neither SDK download nor historical backfill. A hash-addressed row whose hash
+    /// is unknown or off the canonical chain retires once finality passes the head recorded at
+    /// reservation.
     pub(crate) fn retire_finalized(&self) -> Result<(), shukuzo_store::StoreError> {
         let Some((head, _)) = self.store.head() else { return Ok(()) };
-        self.counts.retire_blocks(|encoded| {
+        self.counts.retire_blocks(|encoded, recorded| {
             let BlockKey { from, maximum, direction, fields, multiple }: BlockKey<
                 FromBlock<sp_core::H256, u32>,
             > = parity_scale_codec::DecodeAll::decode_all(&mut &*encoded)
@@ -587,9 +667,14 @@ impl Downloader {
             let first = match from {
                 FromBlock::Number(number) => number,
                 FromBlock::Hash(hash) => {
-                    let Some(number) = self.store.number(hash)? else { return Ok(false) };
-                    if number > head || self.store.hash(number)? != Some(hash) {
+                    let Some(number) = self.store.number(hash)? else {
+                        return Ok(head > recorded);
+                    };
+                    if number > head {
                         return Ok(false);
+                    }
+                    if self.store.hash(number)? != Some(hash) {
+                        return Ok(head > recorded);
                     }
                     number
                 }
@@ -616,6 +701,13 @@ impl Downloader {
         })
     }
 
+    fn block_number(&self, request: &BlockRequest<Block>) -> u32 {
+        match request.from {
+            FromBlock::Number(number) => number,
+            FromBlock::Hash(_) => self.store.head().map(|(head, _)| head).unwrap_or(0),
+        }
+    }
+
     async fn admit(
         &self,
         peer: &PeerId,
@@ -630,7 +722,8 @@ impl Downloader {
         {
             return Ok(true);
         }
-        Ok(reserve_block(Arc::clone(&self.counts), peer, block_number(request), request).await??)
+        Ok(reserve_block(Arc::clone(&self.counts), peer, self.block_number(request), request)
+            .await??)
     }
 
     async fn reserve_sync(
@@ -661,7 +754,8 @@ impl Downloader {
         }
         let counts = Arc::clone(&self.counts);
         let peer = peer.to_bytes();
-        Ok(crate::blocking::run(move || replan(&counts, &peer, request)).await??)
+        let number = self.block_number(&request);
+        Ok(crate::blocking::run(move || replan(&counts, &peer, number, request)).await??)
     }
 }
 
@@ -721,20 +815,12 @@ fn spent(peer: &PeerId, request: &BlockRequest<Block>) {
     .emit();
 }
 
-fn block_number(request: &BlockRequest<Block>) -> u32 {
-    match request.from {
-        FromBlock::Number(number) => number,
-        // Block rows retire by identity. Only state rows interpret the numeric checkpoint.
-        FromBlock::Hash(_) => 0,
-    }
-}
-
 fn replan(
     counts: &Requests,
     peer: &[u8],
+    number: u32,
     mut request: BlockRequest<Block>,
 ) -> Result<Option<BlockRequest<Block>>, shukuzo_store::StoreError> {
-    let number = block_number(&request);
     let maximum = maximum_blocks(&request);
     if maximum == 1 {
         // Both directions name exactly the same block when the maximum is one.
