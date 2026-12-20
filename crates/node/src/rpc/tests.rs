@@ -2389,8 +2389,6 @@ async fn cancelling_queued_paged_reads_starts_no_worker() {
 
 #[tokio::test]
 async fn storage_reads_answer_as_the_sdk() {
-    use serde_json::json;
-
     let (_directory, store, client) = runtime_client();
     let child = sp_storage::ChildInfo::new_default(b"listed");
     let parent = store.chain().genesis();
@@ -2435,22 +2433,31 @@ async fn storage_reads_answer_as_the_sdk() {
     for key in ["0x61", "0xff"] {
         let keys = [key, "0xff", "0x61"];
         for (method, named, positional) in [
-            ("state_getStorageHash", json!({"key":key,"hash":hash}), json!([key])),
-            ("state_getStorageSize", json!({"key":key,"hash":hash}), json!([key])),
+            (
+                "state_getStorageHash",
+                serde_json::json!({"key":key,"hash":hash}),
+                serde_json::json!([key]),
+            ),
+            (
+                "state_getStorageSize",
+                serde_json::json!({"key":key,"hash":hash}),
+                serde_json::json!([key]),
+            ),
             (
                 "childstate_getStorage",
-                json!({"child_storage_key":child,"key":key,"hash":hash}),
-                json!([child, key]),
+                serde_json::json!({"child_storage_key":child,"key":key,"hash":hash}),
+                serde_json::json!([child, key]),
             ),
             (
                 "childstate_getStorageEntries",
-                json!({"child_storage_key":child,"keys":keys,"hash":hash}),
-                json!([child, keys]),
+                serde_json::json!({"child_storage_key":child,"keys":keys,"hash":hash}),
+                serde_json::json!([child, keys]),
             ),
         ] {
             for params in [named, positional] {
                 let request =
-                    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+                    serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+                        .to_string();
                 let expected =
                     wait::completed("SDK storage read", sdk.raw_json_request(&request, 1))
                         .await

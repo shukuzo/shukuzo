@@ -14,6 +14,8 @@ mod catalog;
 mod catalog_cases;
 mod choices;
 mod columns;
+#[path = "../../command.rs"]
+mod command;
 mod compiling;
 mod contracts;
 mod declarations;
@@ -47,16 +49,6 @@ mod variants;
 use shukuzo_test_utils::bench::counts;
 
 fn main() -> std::process::ExitCode {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "main reads the arguments and opens the standard streams for the benchmark"
-    )]
-    let (arguments, program, output, errors) = (
-        std::env::args_os().skip(1).collect::<Vec<_>>(),
-        std::env::current_exe(),
-        std::io::stdout().lock(),
-        std::io::stderr().lock(),
-    );
     let catalogue = counts::Catalogue::new(
         &[
             ("value", value::run),
@@ -94,5 +86,5 @@ fn main() -> std::process::ExitCode {
         ],
         &[],
     );
-    counts::main(&arguments, program, output, errors, &catalogue)
+    command::run(&catalogue)
 }

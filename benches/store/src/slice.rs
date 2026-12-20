@@ -25,6 +25,7 @@ use sp_state_machine::{Backend as _, ChildStorageCollection, StorageChanges, Sto
 use sp_storage::{ChildInfo, StateVersion};
 
 pub(crate) const CACHE_BYTES: u64 = 256 << 20;
+pub(crate) const DATABASE_CACHE_BYTES: usize = CACHE_BYTES as usize * 15 / 32 / 2;
 
 /// A store holding the slice's first state, and the state version of the slice's runtime.
 pub(crate) struct Bootstrapped {
@@ -92,7 +93,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
             budgets: shukuzo_store::Budgets { cache_bytes },
         },
         None,
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     let mut authorities = store.authority_set();

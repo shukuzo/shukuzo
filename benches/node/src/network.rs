@@ -4,27 +4,21 @@ use std::path::Path;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode;
-use sc_client_api::backend::{
-    Backend as _, BlockImportOperation as _, LocalBackend, NewBlockState,
-};
 use sc_network::PeerId;
 use sc_network::request_responses::IncomingRequest;
-use shukuzo_core::block::{Block, Header};
+use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
-use shukuzo_executor::Executor;
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::directory::Scratch;
-use sp_blockchain::Backend as _;
 use sp_consensus_grandpa::AuthorityPair;
 use sp_core::Pair as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{DigestItem, OpaqueExtrinsic};
-use sp_state_machine::Backend as _;
-use sp_storage::{ChildInfo, StateVersion, Storage};
+use sp_storage::{ChildInfo, StateVersion};
 use tokio::runtime::Runtime;
 
 pub(crate) const BLOCKS_PER_FILE: u32 = 64;
@@ -34,53 +28,37 @@ pub(crate) const KEYS: u32 = 256;
 pub(crate) const CODES: usize = (LAST / BLOCKS_PER_FILE + 1) as usize;
 
 pub(crate) struct Serving {
-    pub client: Arc<service::Client>,
-    pub memory: Arc<service::ClientOf<sc_client_api::in_mem::Backend<Block>, Executor>>,
     pub store: Arc<Store>,
     pub headers: Vec<Header>,
-    pub bodies: Vec<Vec<OpaqueExtrinsic>>,
-    pub proofs: Vec<Vec<u8>>,
     pub document: Vec<u8>,
     pub storage: shukuzo_store::genesis::Rooted,
     pub directory: Scratch,
 }
 
-pub(crate) fn prepare() -> Serving {
-    prepare_sizes(&[], 0, None, |index, _| key(index), value, None)
+pub(crate) struct Fixture<'a> {
+    pub sizes: &'a [usize],
+    pub digest: usize,
+    pub codes: Option<&'a [Vec<u8>; CODES]>,
+    pub key: fn(u32, u32) -> Vec<u8>,
+    pub value: fn(u32) -> Option<Vec<u8>>,
+    pub child: Option<&'a ChildInfo>,
 }
 
-pub(crate) fn prepare_values() -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, None, |index, _| key(index), value, None)
+impl Default for Fixture<'_> {
+    fn default() -> Self {
+        Self {
+            sizes: &[1, 16, 256],
+            digest: 0,
+            codes: None,
+            key: |index, _| key(index),
+            value,
+            child: None,
+        }
+    }
 }
 
-pub(crate) fn prepare_keys(key: fn(u32, u32) -> Vec<u8>) -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, None, key, value, None)
-}
-
-pub(crate) fn prepare_child(child: &ChildInfo, key: fn(u32, u32) -> Vec<u8>) -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, None, key, value, Some(child))
-}
-
-pub(crate) fn prepare_changes(value: fn(u32) -> Option<Vec<u8>>) -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, None, |index, _| key(index), value, None)
-}
-
-pub(crate) fn prepare_headers(bytes: usize) -> Serving {
-    prepare_sizes(&[1, 16, 256], bytes, None, |index, _| key(index), value, None)
-}
-
-pub(crate) fn prepare_codes(codes: &[Vec<u8>; CODES]) -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, Some(codes), |index, _| key(index), value, None)
-}
-
-fn prepare_sizes(
-    sizes: &[usize],
-    digest: usize,
-    codes: Option<&[Vec<u8>; CODES]>,
-    key: fn(u32, u32) -> Vec<u8>,
-    value: fn(u32) -> Option<Vec<u8>>,
-    child: Option<&ChildInfo>,
-) -> Serving {
+pub(crate) fn prepare(fixture: Fixture<'_>) -> Serving {
+    let Fixture { codes, digest, .. } = fixture;
     let mut prepared = Vec::new();
     let name = if let Some(codes) = codes {
         let bytes: usize = codes.iter().map(Vec::len).sum();
@@ -90,20 +68,12 @@ fn prepare_sizes(
     } else {
         format!("prepare {} blocks with {digest} digest bytes", LAST + 1)
     };
-    shukuzo_test_utils::bench::bench(&name, 1, || {
-        prepared.push(build(sizes, digest, codes, key, value, child))
-    });
+    shukuzo_test_utils::bench::bench(&name, 1, || prepared.push(build(&fixture)));
     prepared.pop().unwrap()
 }
 
-fn build(
-    sizes: &[usize],
-    digest: usize,
-    codes: Option<&[Vec<u8>; CODES]>,
-    key: fn(u32, u32) -> Vec<u8>,
-    value: fn(u32) -> Option<Vec<u8>>,
-    child: Option<&ChildInfo>,
-) -> Serving {
+fn build(fixture: &Fixture<'_>) -> Serving {
+    let Fixture { sizes, digest, codes, key, value, child } = *fixture;
     let mut top: BTreeMap<_, _> = (0..KEYS).map(|index| (key(index, 0), vec![9; 64])).collect();
     for (index, size) in sizes.iter().enumerate() {
         let _ = top.insert(key(index as u32, 0), vec![9; *size]);
@@ -228,22 +198,17 @@ fn build(
     )
     .unwrap();
     let mut authorities = store.authority_set();
-    let proofs: Vec<_> = headers
-        .iter()
-        .map(|header| {
-            shukuzo_test_support::justification::justification(
-                header,
-                core::slice::from_ref(&signer),
-                1,
-                0,
-            )
-            .encode()
-        })
-        .collect();
-    for ((header, body), proof) in headers.iter().zip(&bodies).zip(&proofs) {
+    for (header, body) in headers.iter().zip(&bodies) {
+        let proof = shukuzo_test_support::justification::justification(
+            header,
+            core::slice::from_ref(&signer),
+            1,
+            0,
+        )
+        .encode();
         store.close_all().unwrap();
         let finalized =
-            authorities.advance(core::slice::from_ref(header), Some(proof)).unwrap().unwrap();
+            authorities.advance(core::slice::from_ref(header), Some(&proof)).unwrap().unwrap();
         let _import = store.import_lock().write();
         if header.number == 0 {
             let _ = store
@@ -304,87 +269,14 @@ fn build(
     store.close_all().unwrap();
     let _ = store.prune().unwrap();
     assert_eq!(store.window().start, FIRST);
-    let memory = Arc::new(sc_client_api::in_mem::Backend::<Block>::new());
-    for ((header, body), proof) in headers.iter().zip(&bodies).zip(&proofs) {
-        let mut operation = memory.begin_operation().unwrap();
-        if header.number == 0 {
-            // reason: the SDK memory reset derives child roots and requires prefixed child-map keys.
-            let mut genesis = storage.pairs().clone();
-            genesis.top.retain(|key, _| !sp_storage::well_known_keys::is_child_storage_key(key));
-            genesis.children_default = genesis
-                .children_default
-                .into_values()
-                .map(|child| (child.child_info.prefixed_storage_key().into_inner(), child))
-                .collect();
-            let root = operation.reset_storage(genesis, StateVersion::V1).unwrap();
-            assert_eq!(root, header.state_root);
-        } else {
-            memory.begin_state_operation(&mut operation, header.parent_hash).unwrap();
-            let changes: Vec<_> = writes(header.number, codes, key, value).collect();
-            let child_changes: Vec<_> = child
-                .map(|child| {
-                    (
-                        child.clone(),
-                        writes(header.number, None, key, child_value).collect::<Vec<_>>(),
-                    )
-                })
-                .into_iter()
-                .collect();
-            let (root, transaction) = operation.state().unwrap().unwrap().full_storage_root(
-                changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                child_changes.iter().map(|(child, rows)| {
-                    (child, rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref())))
-                }),
-                StateVersion::V1,
-            );
-            assert_eq!(root, header.state_root);
-            operation.update_db_storage(transaction).unwrap();
-            operation
-                .update_storage(
-                    changes,
-                    child_changes
-                        .into_iter()
-                        .map(|(child, rows)| (child.storage_key().to_vec(), rows))
-                        .collect(),
-                )
-                .unwrap();
-        }
-        operation
-            .set_block_data(
-                header.clone(),
-                if header.number >= FIRST { Some(body.clone()) } else { None },
-                None,
-                Some(sp_runtime::Justifications::from((
-                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                    proof.clone(),
-                ))),
-                NewBlockState::Final,
-            )
-            .unwrap();
-        memory.commit_operation(operation).unwrap();
-    }
-    assert!(store.body(headers[(FIRST - 1) as usize].hash()).unwrap().is_none());
-    assert!(store.body(headers[FIRST as usize].hash()).unwrap().is_some());
-    Serving {
-        client: client(Arc::clone(&store), storage.pairs().clone()),
-        memory: client(memory, storage.pairs().clone()),
-        store,
-        headers,
-        bodies,
-        proofs,
-        document,
-        storage,
-        directory,
-    }
+    Serving { store, headers, document, storage, directory }
 }
 
-fn client<B: LocalBackend<Block> + 'static>(
-    backend: Arc<B>,
-    storage: Storage,
-) -> Arc<service::ClientOf<B, Executor>> {
+pub(crate) fn client(built: &Serving) -> Arc<service::Client> {
+    let backend = Arc::clone(&built.store);
     let executor = runtime::executor();
     let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
-        storage,
+        built.storage.pairs().clone(),
         false,
         Arc::clone(&backend),
         executor.clone(),

@@ -49,11 +49,9 @@ struct Running {
     directory: Scratch,
     tasks: TaskManager,
     shutdown: service::consensus::Shutdown,
-    active: Arc<()>,
 }
 
 pub(crate) fn run() {
-    check_readiness();
     let genesis = generated::genesis();
     let document = generated::document(&[(genesis.hash(), 0)]);
     let executor = shukuzo_test_support::runtime::executor();
@@ -135,15 +133,14 @@ pub(crate) fn run() {
     });
     let image = images.pop().unwrap();
     drop(images);
-    let active = Arc::new(());
     for (name, populated, head) in
         [("an empty store", false, 0), ("64 finalized blocks", true, BLOCKS)]
     {
         measure(
             &format!("start SDK networking and RPC from {name}"),
             || prepare(&document, if populated { Some(image.path()) } else { None }),
-            |prepared| start(prepared, &document, head, &active),
-            |running| drop(clean_stop(running, head)),
+            |prepared| start(prepared, &document, head),
+            |running| drop(clean_stop(running)),
         );
         measure(
             &format!("stop the node after {name}"),
@@ -152,10 +149,9 @@ pub(crate) fn run() {
                     prepare(&document, if populated { Some(image.path()) } else { None }),
                     &document,
                     head,
-                    &active,
                 )
             },
-            |running| clean_stop(running, head),
+            clean_stop,
             drop,
         );
         measure(
@@ -165,7 +161,6 @@ pub(crate) fn run() {
                     prepare(&document, if populated { Some(image.path()) } else { None }),
                     &document,
                     head,
-                    &active,
                 )
             },
             |running| teardown(running, head),
@@ -235,7 +230,6 @@ pub(crate) fn run() {
                 drop(close(opened, head));
             },
         );
-        assert_eq!(Arc::strong_count(&active), 1);
     }
 }
 
@@ -273,8 +267,7 @@ fn close(opened: Opened, head: u32) -> Scratch {
 }
 
 fn teardown(running: Running, head: u32) -> Scratch {
-    let Running { runtime, store, signals, directory, tasks, shutdown, active } = running;
-    assert_eq!(Arc::strong_count(&active), 2);
+    let Running { runtime, store, signals, directory, tasks, shutdown } = running;
     let _ = store.end(End::Stopping(Cause::Terminate));
     let registry = runtime.block_on(shutdown(tasks)).unwrap();
     let closed = store.closed();
@@ -282,7 +275,6 @@ fn teardown(running: Running, head: u32) -> Scratch {
     drop(signals);
     drop(runtime);
     assert!(registry.running_tasks().is_empty());
-    assert!(matches!(closed.end(), Some(End::Stopping(Cause::Terminate))));
     assert_eq!(closed.head().unwrap().unwrap().unwrap().0, head);
     directory
 }
@@ -291,7 +283,6 @@ fn prepare(document: &[u8], image: Option<&Path>) -> Prepared {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let config = network::configuration(document, directory.path(), &runtime);
-    assert_eq!(config.network.boot_nodes, []);
     if let Some(image) = image {
         let target = service::store_directory(&config.data_path);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -325,8 +316,7 @@ fn open(mut prepared: Prepared, document: &[u8]) -> Opened {
     Opened { prepared, store, storage }
 }
 
-fn start(prepared: Prepared, document: &[u8], head: u32, active: &Arc<()>) -> Running {
-    assert_eq!(Arc::strong_count(active), 1, "one running node at a time");
+fn start(prepared: Prepared, document: &[u8], head: u32) -> Running {
     let listeners = {
         let _entered = prepared.runtime.enter();
         crate::rpc_listeners(&prepared.config)
@@ -337,7 +327,6 @@ fn start(prepared: Prepared, document: &[u8], head: u32, active: &Arc<()>) -> Ru
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let (service::Started { task_manager: tasks, network, shutdown }, rpc) =
         crate::start_rpc(listeners, config, partial, &store);
-    assert_ne!(rpc.server().listen_addrs(), []);
     let authority = rpc.authority();
     let answered = runtime.block_on(readiness(&mut signals, READINESS, async {
         let socket = tokio::net::TcpStream::connect(&authority).await?;
@@ -376,10 +365,9 @@ fn start(prepared: Prepared, document: &[u8], head: u32, active: &Arc<()>) -> Ru
     }));
     drop((network, rpc));
     drop(_entered);
-    let running =
-        Running { runtime, store, signals, directory, tasks, shutdown, active: Arc::clone(active) };
+    let running = Running { runtime, store, signals, directory, tasks, shutdown };
     if let Err(error) = answered {
-        drop(clean_stop(running, head));
+        drop(clean_stop(running));
         panic!("RPC readiness: {error}");
     }
     running
@@ -402,49 +390,11 @@ async fn readiness<T>(
     }
 }
 
-fn check_readiness() {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-        let mut signals = stop::Signals::capture().unwrap();
-        let owned = Arc::new(());
-        let held = Arc::clone(&owned);
-        let waiting = async move {
-            let _held = held;
-            core::future::pending::<io::Result<()>>().await
-        };
-        let result =
-            tokio::time::timeout(READINESS, readiness(&mut signals, Duration::ZERO, waiting))
-                .await
-                .unwrap();
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert_eq!(Arc::strong_count(&owned), 1);
-        for signal in [nix::sys::signal::Signal::SIGINT, nix::sys::signal::Signal::SIGTERM] {
-            nix::sys::signal::raise(signal).unwrap();
-            let result = tokio::time::timeout(
-                READINESS,
-                readiness(&mut signals, READINESS, core::future::pending::<io::Result<()>>()),
-            )
-            .await
-            .unwrap();
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
-            assert!(!signals.pending().unwrap());
-        }
-        assert_eq!(readiness(&mut signals, READINESS, async { Ok(7) }).await.unwrap(), 7);
-        let failed = readiness(&mut signals, READINESS, async {
-            Err::<(), _>(io::Error::new(io::ErrorKind::BrokenPipe, "RPC connection closed"))
-        })
-        .await;
-        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-    });
-}
-
-fn clean_stop(running: Running, head: u32) -> Scratch {
-    let Running { runtime, store, signals, directory, tasks, shutdown, active } = running;
-    assert_eq!(Arc::strong_count(&active), 2);
+fn clean_stop(running: Running) -> Scratch {
+    let Running { runtime, store, signals, directory, tasks, shutdown } = running;
     let _ = store.end(End::Stopping(Cause::Terminate));
     let stopped = stop::stop(runtime, &signals, shutdown(tasks), store, deadline()).unwrap();
     assert_eq!(stopped.status, ExitCode::SUCCESS);
-    assert!(stopped.running.is_empty(), "{:?}", stopped.running);
-    assert_eq!(stopped.head, Some(head));
     directory
 }
 

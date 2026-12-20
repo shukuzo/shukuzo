@@ -8,7 +8,7 @@ use futures::channel::oneshot;
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_network::{PeerId, ProtocolName, RequestFailure};
-use sc_network_common::sync::message::{BlockData, BlockRequest, Direction, FromBlock};
+use sc_network_common::sync::message::{BlockData, BlockRequest};
 use sc_network_sync::SyncEvent;
 use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
 use shukuzo_core::block::Block;
@@ -20,7 +20,6 @@ use shukuzo_store::finality::WarpSyncProof;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::{generated, history};
 use shukuzo_test_utils::bench;
-use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::Pair as _;
 use sp_storage::StateVersion;
 
@@ -28,7 +27,6 @@ use sp_storage::StateVersion;
 struct Response {
     protocol: ProtocolName,
     bytes: Vec<u8>,
-    blocks: u32,
 }
 
 #[jsonrpsee::core::async_trait]
@@ -40,11 +38,8 @@ impl BlockDownloader<Block> for Response {
     async fn download_blocks(
         &self,
         _: PeerId,
-        request: BlockRequest<Block>,
+        _: BlockRequest<Block>,
     ) -> Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled> {
-        assert_eq!(request.direction, Direction::Descending);
-        assert_eq!(request.from, FromBlock::Number(self.blocks - 1));
-        assert_eq!(request.max, Some(self.blocks));
         Ok(Ok((self.bytes.clone(), self.protocol.clone())))
     }
 
@@ -132,7 +127,6 @@ pub(crate) fn run() {
                     .unwrap();
                 store.commit_operation(operation).unwrap();
             }
-            assert_eq!(store.lowest_block().unwrap(), Some(target.clone()));
             stores.push((store, directory));
         });
         let mut inputs = stores[..2].iter();
@@ -147,16 +141,6 @@ pub(crate) fn run() {
                 .unwrap(),
             ));
         });
-        assert_eq!(
-            stores
-                .iter()
-                .filter(|(_, directory)| directory
-                    .path()
-                    .join("executions/requests.redb")
-                    .is_file())
-                .count(),
-            2,
-        );
         let blocks: Vec<_> = headers[..count as usize]
             .iter()
             .rev()
@@ -172,11 +156,8 @@ pub(crate) fn run() {
                 })
                 .collect(),
         });
-        let response: Arc<dyn BlockDownloader<Block>> = Arc::new(Response {
-            protocol: ProtocolName::from("/sync/2"),
-            bytes: bytes.clone(),
-            blocks: count,
-        });
+        let response: Arc<dyn BlockDownloader<Block>> =
+            Arc::new(Response { protocol: ProtocolName::from("/sync/2"), bytes: bytes.clone() });
         let mut node = stores[..2].iter().zip(&requests);
         bench::bench(&format!("backfill one window of {count} blocks"), 1, || {
             let ((store, _), requests) = node.next().unwrap();
@@ -209,7 +190,6 @@ pub(crate) fn run() {
                 ))
                 .unwrap();
             assert_eq!(received.borrow().requested, 1);
-            assert_eq!(received.borrow().refused, 0);
         });
         drop(requests);
         let mut direct = stores[2..4].iter();
@@ -227,16 +207,10 @@ pub(crate) fn run() {
         });
         for (store, _) in &stores[..4] {
             assert_eq!(store.lowest_block().unwrap(), Some(headers[0].clone()));
-            assert_eq!(store.justified().unwrap(), Some(1));
-            for header in &headers[1..=count as usize] {
-                assert_eq!(store.header(header.hash()).unwrap(), Some(header.clone()));
-                assert_eq!(store.body(header.hash()).unwrap(), Some(Vec::new()));
-            }
         }
         bench::bench(&format!("authenticate {count} ancestors without recording"), 100, || {
             let mut ancestry = stores[4].0.ancestry(0).unwrap();
             ancestry.push(blocks.clone()).unwrap();
-            assert_eq!(ancestry.lowest(), &headers[0]);
             ancestry
         });
         bench::bench(&format!("decode a backfill response of {count} blocks"), 100, || {

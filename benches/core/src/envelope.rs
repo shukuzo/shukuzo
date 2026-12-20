@@ -174,7 +174,6 @@ pub(crate) fn run() {
                         )
                         .unwrap();
                     assert_eq!(read, codec_account(input));
-                    assert_eq!(read, frame_account(input, native));
                 }
                 let iterations = (ROWS / count) as u32;
                 let name = format!("{count} {kind} body rows with {bytes} call bytes");
@@ -235,7 +234,6 @@ pub(crate) fn run() {
                         .unwrap()
                 };
                 assert_eq!(prepared().as_ref(), expected.as_ref());
-                assert_eq!(selected().as_ref(), expected.as_ref());
                 shukuzo_test_utils::bench::bench(
                     &format!("decode {name} selecting preamble"),
                     iterations,

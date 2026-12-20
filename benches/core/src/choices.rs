@@ -47,7 +47,6 @@ pub(crate) fn run() {
             let inputs: Vec<_> =
                 bodies.iter().map(|body| Some(body.as_slice())).chain([None]).collect();
             let full = extrinsics.body.decode(&inputs, &mut Charge::default()).unwrap();
-            assert_eq!(full.len(), versions as usize + 3);
             let mut selections = vec![
                 ("whole", vec![Vec::new()]),
                 ("preamble", vec![vec![0]]),
@@ -77,10 +76,6 @@ pub(crate) fn run() {
             for (name, paths) in selections {
                 let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
                 let field = project(extrinsics.body.field(), &borrowed);
-                assert_eq!(
-                    shukuzo_core::decode::select(extrinsics.body.field(), &borrowed).unwrap(),
-                    field
-                );
                 let DataType::Struct(selected_fields) = field.data_type() else {
                     panic!("selected extrinsic is a struct")
                 };

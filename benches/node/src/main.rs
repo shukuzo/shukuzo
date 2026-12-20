@@ -11,6 +11,8 @@ mod cases;
 mod changes;
 mod childkeys;
 mod childproof;
+#[path = "../../command.rs"]
+mod command;
 mod cursors;
 mod defaults;
 mod entries;
@@ -21,6 +23,8 @@ mod heights;
 mod history;
 mod keysets;
 mod lifecycle;
+#[path = "../../loopback.rs"]
+mod loopback;
 mod metadata;
 mod namedchild;
 mod network;
@@ -271,16 +275,6 @@ fn main() -> std::process::ExitCode {
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "main reads the arguments and opens the standard streams for the benchmark"
-    )]
-    let (arguments, program, output, errors) = (
-        std::env::args_os().skip(1).collect::<Vec<_>>(),
-        std::env::current_exe(),
-        std::io::stdout().lock(),
-        std::io::stderr().lock(),
-    );
     let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
         &[("announcement", announcement::run)],
         // Serving fixtures retain an assembled service.
@@ -313,5 +307,5 @@ fn main() -> std::process::ExitCode {
             ("pageedges", pageedges::run),
         ],
     );
-    shukuzo_test_utils::bench::counts::main(&arguments, program, output, errors, &catalogue)
+    command::run(&catalogue)
 }

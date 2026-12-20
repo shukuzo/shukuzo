@@ -18,7 +18,7 @@ pub(crate) fn run() {
     let (_directory, store) = small::store();
     let owner = Head::new(store);
     let runtime = query::runtime();
-    let session = || owner.session(None, memory::QUERY_BYTES).unwrap().unwrap();
+    let session = || owner.session(None);
     shukuzo_test_utils::bench::bench(
         "construct a SQL session and register its catalog",
         ITERATIONS,
@@ -26,7 +26,7 @@ pub(crate) fn run() {
     );
     let prepare = |sql: &str| {
         let session = session();
-        session.execute(sql, Vec::new()).unwrap()
+        session.execute(sql).unwrap()
     };
     let answer = |sql: &str| prepare(sql).collect::<Result<Vec<RecordBatch>, _>>().unwrap();
 

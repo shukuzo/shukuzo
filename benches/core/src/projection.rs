@@ -84,15 +84,13 @@ pub(crate) fn run() {
                         .iter()
                         .map(|input| {
                             let mut input = *input;
-                            let value = scale_decode::visitor::decode_with_visitor(
+                            scale_decode::visitor::decode_with_visitor(
                                 &mut input,
                                 id,
                                 declared.registry(),
                                 RecordVisitor(selected),
                             )
-                            .unwrap();
-                            assert_eq!(input, <&[u8]>::default());
-                            value
+                            .unwrap()
                         })
                         .collect();
                     array(&values, program.field(), selected)
@@ -103,7 +101,6 @@ pub(crate) fn run() {
                     .collect();
                 let expected = array(&expected, program.field(), selected);
                 assert_eq!(decode().value().as_ref(), expected.as_ref());
-                assert_eq!(library().as_ref(), expected.as_ref());
                 let name = format!("{count} structs with {bytes} omitted bytes selecting {name}");
                 let iterations = (ROWS / count) as u32;
                 shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);

@@ -24,7 +24,6 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
 jsonrpsee = { workspace = true, features = ["async-client", "client-core", "client-ws-transport-no-tls", "jsonrpsee-types", "macros", "server", "server-core"] }
-nix = { workspace = true, features = ["signal"] }
 parity-scale-codec.workspace = true
 prost.workspace = true
 prost-sdk.workspace = true
@@ -36,11 +35,9 @@ sc-rpc.workspace = true
 sc-rpc-api.workspace = true
 sc-service.workspace = true
 scale-info = { workspace = true, features = ["derive"] }
-serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["preserve_order", "raw_value", "std"] }
 shukuzo-allocator.workspace = true
 shukuzo-core = { path = "../../crates/core" }
-shukuzo-executor.workspace = true
 shukuzo-flight = { path = "../../crates/flight" }
 shukuzo-node = { path = "../../crates/node" }
 shukuzo-sql = { path = "../../crates/sql" }
@@ -49,8 +46,6 @@ shukuzo-workers = { path = "../../crates/workers" }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 soketto.workspace = true
-sp-api = { workspace = true, features = ["std"] }
-sp-blockchain.workspace = true
 sp-consensus.workspace = true
 sp-consensus-aura = { workspace = true, features = ["std"] }
 sp-consensus-grandpa = { workspace = true, features = ["std"] }
@@ -60,9 +55,7 @@ sp-inherents = { workspace = true, features = ["std"] }
 sp-rpc.workspace = true
 sp-runtime = { workspace = true, features = ["std"] }
 sp-runtime-interface.workspace = true
-sp-state-machine.workspace = true
 sp-storage.workspace = true
-sp-trie.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync"] }
 tonic.workspace = true
 wat.workspace = true

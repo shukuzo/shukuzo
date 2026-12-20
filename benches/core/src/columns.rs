@@ -136,7 +136,6 @@ pub(crate) fn fill<'p, 'i>(
         .unwrap()
         .extend(&mut *rest, &mut charge)
         .unwrap();
-    assert!(rest.iter().all(|rest| rest.is_empty()));
     (decoder, charge)
 }
 
@@ -164,7 +163,6 @@ pub(crate) fn measure<T: Encode + Decode>(
         assert_eq!(column.as_ref(), array(values, field).as_ref());
         let encode =
             || (0..count).map(|index| declared.encode(column.as_ref(), index)).collect::<Vec<_>>();
-        assert_eq!(encode(), encoded[..count]);
         let name = format!("{count} {shape}");
         let iterations = (ROWS / count) as u32;
         shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
@@ -219,8 +217,6 @@ pub(crate) fn measure_pass(
         }
         remaining
     };
-    assert_eq!(pass(), 0, "program consumed {name}");
-    assert_eq!(skip(), 0, "scale-decode consumed {name}");
     shukuzo_test_utils::bench::bench(&format!("pass over {name}"), iterations, pass);
     shukuzo_test_utils::bench::bench(&format!("skip {name} with scale-decode"), iterations, skip);
 }

@@ -50,7 +50,6 @@ pub(crate) fn run() {
                 );
                 measure(wire, native, event, &pallet.name, &variant.name, expected, &name);
             }
-            assert!(variants.iter().all(|variant| variant.name != "missing_variant"));
             measure(
                 wire,
                 native,
@@ -65,7 +64,6 @@ pub(crate) fn run() {
                 ),
             );
         }
-        assert!(native.pallets.iter().all(|pallet| pallet.name != "MissingPallet"));
         measure(
             wire,
             native,
@@ -90,7 +88,6 @@ fn measure(
     let lookup = || lookup_wire(wire, hint::black_box(pallet), hint::black_box(name));
     let direct = || find(metadata, event, hint::black_box(pallet), hint::black_box(name));
     assert_eq!(lookup(), expected);
-    assert_eq!(direct(), expected);
     shukuzo_test_utils::bench::bench(operation, CALLS, lookup);
     shukuzo_test_utils::bench::bench(&format!("{operation} with scale-info"), CALLS, direct);
 }

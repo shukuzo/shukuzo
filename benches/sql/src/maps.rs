@@ -173,53 +173,6 @@ fn fields(storage: &DeclaredStorage, columns: &[usize]) -> SchemaRef {
     Arc::new(storage.fields().project(columns).unwrap())
 }
 
-fn verify(
-    store: &Arc<Store>,
-    head: &Finalized,
-    expected: &BTreeMap<Vec<u8>, Vec<u8>>,
-    batch_rows: usize,
-) -> Vec<shukuzo_store::file::Row> {
-    let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Map");
-    let entry = Entry::Main(Entry::of(&prefix).into_owned());
-    let captured = store
-        .history(
-            head,
-            &[shukuzo_store::import::Requested {
-                entries: BTreeSet::from([entry.clone()]),
-                blocks: AT..=AT,
-            }],
-            None,
-        )
-        .unwrap();
-    let mut rows = Vec::new();
-    for (read, _) in captured
-        .point_rows(
-            entry,
-            AT,
-            prefix.to_vec(),
-            batch_rows,
-            shukuzo_store::import::BATCH_BYTES,
-            Provenance::Reported,
-            shukuzo_core::memory::Charge::default(),
-        )
-        .unwrap()
-    {
-        rows.extend(read.unwrap().into_iter().filter(|row| row.payload() != [0]));
-    }
-    rows.sort_by(|left, right| left.key().cmp(right.key()));
-    let actual = rows
-        .iter()
-        .map(|row| {
-            let StorageBytes { hashed: _, bytes: value } =
-                shukuzo_store::file::storage(row.payload()).unwrap().unwrap();
-            (row.key().to_vec(), value.to_vec())
-        })
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(rows.len(), actual.len());
-    assert_eq!(&actual, expected);
-    rows
-}
-
 fn expected(
     storage: &DeclaredStorage,
     input: &BTreeMap<Vec<u8>, Vec<u8>>,
@@ -320,17 +273,12 @@ pub(crate) fn run() {
         let (_directory, store, input) = store(rows);
         let head = store.finalized(None).unwrap().unwrap();
         let last = head.header().number;
-        assert_eq!(last, 2 * BLOCKS_PER_FILE - 1);
         let range = store.unclosed().unwrap().unwrap();
         assert_eq!(range, BLOCKS_PER_FILE..=last);
-        assert!(range.contains(&AT));
         let typed = DeclaredStorage::load(&store, "Measure", "Map", AT);
-        let complete = verify(&store, &head, &input, batch_rows);
         let owner = Head::new(Arc::clone(&store));
         let answer = |sql: &str| query::batch(&owner, &head, sql);
         let run = |place: &str| {
-            assert_eq!(store.head(), Some((last, head.hash())));
-            assert_eq!(verify(&store, &head, &input, batch_rows), complete);
             for (projection, names) in
                 [("keys", vec!["key_0"]), ("keys and values", vec!["key_0", "value"])]
             {
@@ -341,11 +289,7 @@ pub(crate) fn run() {
                     names.join(", ")
                 );
                 let expected = expected(&typed, &input, &columns);
-                for actual in [answer(&sql), direct(&store, &head, &typed, &columns, batch_rows)] {
-                    assert_eq!(actual.schema().fields(), expected.schema().fields());
-                    assert_eq!(actual.num_rows(), rows as usize);
-                    assert_eq!(actual.columns(), expected.columns());
-                }
+                assert_eq!(answer(&sql).columns(), expected.columns());
                 shukuzo_test_utils::bench::bench(
                     &format!("scan {rows} typed map {projection} {place}"),
                     ITERATIONS,

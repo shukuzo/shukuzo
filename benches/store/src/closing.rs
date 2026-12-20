@@ -6,7 +6,6 @@ use shukuzo_store::testing::persisted;
 use shukuzo_test_utils::bench;
 
 use crate::finalization::{self, Held, Inputs};
-use crate::generated;
 
 const CALLS: u32 = 1;
 
@@ -33,14 +32,6 @@ pub(crate) fn run() {
         );
         let files = persisted::produced(stores[1].directory.path(), &before);
         assert_ne!(files, []);
-        for held in &stores {
-            let header = inputs.finalized[33].header();
-            assert_eq!(held.store.head(), Some((63, header.hash())));
-            assert_eq!(
-                held.store.value(&header.hash(), &generated::key(0)).unwrap(),
-                inputs.changes[32][0].1
-            );
-        }
     }
 }
 

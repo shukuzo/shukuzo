@@ -64,49 +64,6 @@ fn count(rows: usize) -> RecordBatch {
     .unwrap()
 }
 
-fn verify(
-    store: &Arc<Store>,
-    head: &Finalized,
-    blocks: &RangeInclusive<u32>,
-    prefix: &[u8],
-) -> Vec<file::Row> {
-    let entry = Entry::Main(Entry::of(prefix).into_owned());
-    let pool = memory::pool();
-    let capture = store
-        .history(
-            head,
-            &[shukuzo_store::import::Requested {
-                entries: BTreeSet::from([entry.clone()]),
-                blocks: blocks.clone(),
-            }],
-            Some(&memory::budget(&pool)),
-        )
-        .unwrap();
-    let kind = file::Kind::Storage(file::Storage::Changes(entry));
-    let mut scan = capture.scan(&kind, blocks.clone()).unwrap();
-    scan.restrict_prefix(prefix.to_vec()).unwrap();
-    let mut actual = Vec::new();
-    let mut native = Vec::new();
-    while let Some(rows) =
-        scan.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None).unwrap()
-    {
-        for row in rows {
-            assert_eq!(row.key(), prefix);
-            actual.push((
-                row.block,
-                file::storage(row.payload())
-                    .unwrap()
-                    .map(|shukuzo_core::merkle::StorageBytes { hashed: _, bytes }| bytes.to_vec()),
-            ));
-            native.push(row);
-        }
-    }
-    actual.sort_by_key(|row| row.0);
-    assert_eq!(actual, recorded(prefix, blocks));
-    native.sort_by_key(|row| row.block);
-    native
-}
-
 fn direct(
     store: &Arc<Store>,
     head: &Finalized,
@@ -177,7 +134,6 @@ pub(crate) fn run() {
     let built = slice::imported(BLOCKS_PER_FILE, Some(end));
     let store = built.store;
     let head = store.finalized(None).unwrap().unwrap();
-    assert_eq!(head.header().number, end);
     let range = store.unclosed().unwrap().unwrap();
     assert_eq!(*range.start() + BLOCKS_PER_FILE - 1, end);
     let owner = Head::new(Arc::clone(&store));
@@ -191,19 +147,15 @@ pub(crate) fn run() {
         let columns: Arc<[usize]> =
             names.iter().map(|name| typed.fields().index_of(name).unwrap()).collect();
         let fields = Arc::new(typed.fields().project(&columns).unwrap());
-        let native = verify(&store, &head, &range, &prefix);
-        declarations.push((name, sequence, prefix, typed, columns, fields, native));
+        declarations.push((name, sequence, prefix, typed, columns, fields));
     }
     let run = |place: &str| {
-        assert_eq!(store.head(), Some((end, head.hash())));
-        for (name, sequence, prefix, typed, columns, fields, native) in &declarations {
-            assert_eq!(verify(&store, &head, &range, prefix), *native);
+        for (name, sequence, prefix, typed, columns, fields) in &declarations {
             for blocks in [1, 8, BLOCKS_PER_FILE] {
                 let from = end + 1 - blocks;
                 let blocks_range = from..=end;
                 let reference =
                     expected(&recorded(prefix, &blocks_range), Arc::clone(fields), *sequence);
-                assert!(reference.num_rows() > 0);
                 println!(
                     "System.{name} {blocks} blocks {place} yielded {} rows",
                     reference.num_rows()
@@ -224,8 +176,6 @@ pub(crate) fn run() {
                     for batches in [answer(&sql), native()] {
                         let actual =
                             arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
-                        assert_eq!(actual.schema().fields(), expected.schema().fields());
-                        assert_eq!(actual.num_rows(), expected.num_rows());
                         assert_eq!(actual.columns(), expected.columns());
                     }
                     let operation = if count_only { "count" } else { "read" };

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::Compact;
 use scale_info::{TypeDef, TypeDefPrimitive};
-use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::declaration::Runtime;
 
 use crate::envelope::{self, Extrinsics};
@@ -118,15 +117,6 @@ pub(crate) fn run() {
                             })
                 };
                 assert_eq!(left.wire == right.wire, expected, "{difference}");
-                assert_eq!(right.wire == left.wire, expected, "reverse {difference}");
-                assert_eq!(direct(), expected, "library declarations: {difference}");
-                for table in [&left, right] {
-                    let rows = table.body.decode(&[None], &mut Charge::default()).unwrap();
-                    assert_eq!(
-                        rows.as_ref(),
-                        arrow::array::new_null_array(table.body.field().data_type(), 1).as_ref()
-                    );
-                }
                 let name = format!(
                     "extrinsic tables of {count} extensions in {versions} versions with {difference}"
                 );

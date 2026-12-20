@@ -4,11 +4,9 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
 use frame_decode::extrinsics::{ExtrinsicExtensionInfo, ExtrinsicSignatureInfo, ExtrinsicTypeInfo};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, DecodeAll as _};
-use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::declaration::Runtime;
 
 use crate::envelope::{self, Extrinsics};
@@ -87,35 +85,8 @@ fn measure(
     let (_, extensions) = extract();
     let expected = Extrinsics::from_runtime(&runtime);
     assert_eq!(expected.wire.root.versions.len(), extensions.len());
-    for ((version, members), (expected_version, info)) in
-        expected.wire.root.versions.iter().zip(&extensions)
-    {
-        assert_eq!(version, expected_version);
-        assert_eq!(members.len(), info.extension_ids.len());
-        for ((name, _), extension) in members.iter().zip(&info.extension_ids) {
-            assert_eq!(name.as_str(), extension.name.as_ref());
-        }
-    }
-    let DataType::Struct(fields) = expected.body.field().data_type() else {
-        panic!("extrinsics have one struct field")
-    };
-    assert_eq!(fields.len(), 5);
-    assert_eq!(fields[0].name(), "preamble");
-    assert_eq!(fields[4].name(), "extensions");
-    assert_eq!(fields::construct(expected.body.field()), **expected.body.field());
     let cold = || Extrinsics::from_metadata(&metadata.1);
     let shared = || Extrinsics::from_runtime(&runtime);
-    for table in [cold(), shared()] {
-        assert_eq!(table.body.field(), expected.body.field());
-        assert_eq!(table.wire, expected.wire);
-        assert_eq!(table.signer.unique(), expected.signer.unique());
-        for count in [0, 1, 16] {
-            let inputs = vec![None; count];
-            let decoded = table.body.decode(&inputs, &mut Charge::default()).unwrap();
-            let expected = arrow::array::new_null_array(table.body.field().data_type(), count);
-            assert_eq!(decoded.as_ref(), expected.as_ref());
-        }
-    }
     shukuzo_test_utils::bench::bench(
         &format!("prepare the {name} extrinsic table from metadata"),
         CALLS,

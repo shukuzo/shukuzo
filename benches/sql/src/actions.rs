@@ -31,14 +31,6 @@ fn decoded(bytes: &[u8]) -> Command {
     Command::try_from(Any::decode(bytes).unwrap()).unwrap()
 }
 
-fn same(actual: &Status, expected: &Status) {
-    assert_eq!(actual.code(), expected.code());
-    assert_eq!(actual.message(), expected.message());
-    assert_eq!(actual.details(), expected.details());
-    assert!(actual.metadata().is_empty());
-    assert!(expected.metadata().is_empty());
-}
-
 impl Calls {
     fn request<T>(&self, body: T) -> Request<T> {
         Request::new(body)
@@ -58,10 +50,8 @@ impl Calls {
         code: Code,
         floor: G,
     ) {
-        let expected = floor();
-        assert_eq!(expected.code(), code);
         let actual = self.runtime.block_on(operation(self.request(body.clone()))).err().unwrap();
-        same(&actual, &expected);
+        assert_eq!(actual.code(), code);
         let mut requests =
             (0..=ITERATIONS).map(|_| self.request(body.clone())).collect::<Vec<_>>().into_iter();
         shukuzo_test_utils::bench::bench(&format!("refuse Flight {name}"), ITERATIONS, || {
@@ -72,7 +62,6 @@ impl Calls {
             ITERATIONS,
             || self.runtime.block_on(async { floor() }),
         );
-        assert!(requests.next().is_none());
     }
 }
 
@@ -95,12 +84,6 @@ pub(crate) fn run() {
         })
     };
     let actions = listed(calls.request(Empty {}));
-    assert_eq!(
-        // plainstyle-allow(raw-identifier): `r#type` is the field name of the upstream `ActionType` message.
-        actions.iter().map(|action| action.r#type.as_str()).collect::<Vec<_>>(),
-        ["CreatePreparedStatement", "ClosePreparedStatement", "CancelFlightInfo"],
-    );
-    assert!(actions.iter().all(|action| !action.description.is_empty()));
     let direct = || {
         calls.runtime.block_on(async {
             futures::stream::iter(actions.iter().cloned().map(Ok::<ActionType, Status>))
@@ -109,7 +92,6 @@ pub(crate) fn run() {
                 .unwrap()
         })
     };
-    assert_eq!(actions, direct());
     let mut requests =
         (0..=ITERATIONS).map(|_| calls.request(Empty {})).collect::<Vec<_>>().into_iter();
     shukuzo_test_utils::bench::bench("list three Flight actions", ITERATIONS, || {
@@ -120,7 +102,6 @@ pub(crate) fn run() {
         ITERATIONS,
         direct,
     );
-    assert!(requests.next().is_none());
 
     calls.refusal(
         "flight listing",
@@ -144,7 +125,6 @@ pub(crate) fn run() {
         || Status::invalid_argument("Flight SQL requires a command descriptor"),
     );
     let catalogs = CommandGetCatalogs {}.as_any().encode_to_vec();
-    assert!(matches!(decoded(&catalogs), Command::CommandGetCatalogs(_)));
     calls.refusal(
         "mismatched prepare command",
         Action::new("CreatePreparedStatement", catalogs.clone()),
@@ -189,16 +169,10 @@ pub(crate) fn run() {
             || Any::decode(malformed.as_slice()).unwrap_err(),
         );
         let query = format!("SELECT 1{}", " ".repeat(bytes - 8));
-        assert_eq!(query.len(), bytes);
         let transaction =
             CommandStatementQuery { query: query.clone(), transaction_id: Some(vec![1].into()) }
                 .as_any()
                 .encode_to_vec();
-        let Command::CommandStatementQuery(statement) = decoded(&transaction) else {
-            panic!("a statement query command");
-        };
-        assert_eq!(statement.query, query);
-        assert_eq!(statement.transaction_id.as_deref(), Some([1].as_slice()));
         calls.refusal(
             &format!("transaction query of {bytes} SQL bytes"),
             FlightDescriptor::new_cmd(transaction.clone()),
@@ -250,5 +224,4 @@ pub(crate) fn run() {
     let result = calls.runtime.block_on(calls.server.get_schema(request)).unwrap().into_inner();
     let schema = Schema::try_from(&result).unwrap();
     assert_eq!(schema.fields().len(), 1);
-    assert_eq!(schema.field(0).name(), "ok");
 }

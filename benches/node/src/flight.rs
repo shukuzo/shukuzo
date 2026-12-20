@@ -10,9 +10,7 @@ use arrow_flight::{Action, CancelFlightInfoRequest, FlightInfo};
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_flight::flight;
-use shukuzo_sql::boundary::ReadGate;
 use shukuzo_store::Store;
-use shukuzo_workers::pool::{self, Limits};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tonic::transport::Channel;
@@ -37,36 +35,15 @@ fn serve<F: FnOnce(&Runtime, Channel)>(store: Arc<Store>, run: F) {
         tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
-    let cpus = core::num::NonZero::new(2).unwrap();
-    let limits = Limits {
-        query_memory: 2 << 30,
-        query_bytes: shukuzo_sql::flight::QUERY_BYTES,
-        stack_bytes: shukuzo_sql::flight::STACK_BYTES,
-        call_bytes: shukuzo_sql::boundary::CALL_BYTES,
-        cpus,
-        pre_fork: 2,
-    };
-    let gate = ReadGate::new(cpus);
-    let (pool, supervisor) =
-        pool::channel(&limits, shukuzo_sql::flight::declaration_key(&store).unwrap()).unwrap();
-    let loader = shukuzo_sql::flight::DeclarationLoader::new(
-        Arc::clone(&store),
-        gate.clone(),
-        runtime.handle().clone(),
-    );
-    let (_, running) = runtime.block_on(supervisor.start(|key| loader.load(key))).unwrap();
-    let supervisor = runtime.spawn(async move {
-        let mut stderr = std::io::stderr();
-        let _ = running.run(|key| loader.load(key), |_| {}, &mut stderr).await;
-    });
-    let (server, _loopback) =
-        flight::loopback_server(store, pool, gate, runtime.handle().clone(), 4, None);
-    let serving =
-        runtime.spawn(flight::serve_serving(vec![listener], server, Duration::from_secs(10)));
+    let loopback = crate::loopback::Loopback::new(store, &runtime, std::io::stderr());
+    let serving = runtime.spawn(flight::serve_serving(
+        vec![listener],
+        loopback.server(),
+        Duration::from_secs(10),
+    ));
     let channel = runtime.block_on(Channel::from_shared(uri).unwrap().connect()).unwrap();
     run(&runtime, channel);
     serving.abort();
-    supervisor.abort();
 }
 
 fn rows(

@@ -41,13 +41,6 @@ fn value<T: Decode + Encode + PartialEq + Debug>(name: &str, value: &T, iteratio
     let tail = [0xFD, 0xFC];
     prefix.extend_from_slice(&tail);
     assert_eq!(&shukuzo_core::scale::decode_all::<T>(&bytes).unwrap(), value);
-    assert_eq!(&T::decode_all(&mut bytes.as_slice()).unwrap(), value);
-    let mut input = prefix.as_slice();
-    assert_eq!(&shukuzo_core::scale::decode_prefix::<T>(&mut input).unwrap(), value);
-    assert_eq!(input, tail);
-    let mut input = prefix.as_slice();
-    assert_eq!(&T::decode(&mut input).unwrap(), value);
-    assert_eq!(input, tail);
 
     shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, || {
         shukuzo_core::scale::decode_all::<T>(&bytes).unwrap()

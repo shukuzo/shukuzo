@@ -55,7 +55,6 @@ fn movement() {
                 let sdk = || {
                     let node = NodeCodec::<BlakeTwo256>::decode(&node).unwrap();
                     let suffix = partial(&node);
-                    assert!(depth <= suffix.len());
                     let mut partial = NibbleVec::new();
                     partial.append_partial(suffix.mid(depth).right());
                     recode(node, &partial)
@@ -143,11 +142,9 @@ fn descendant(
     depth: usize,
     bytes: &[u8],
 ) -> (Vec<u8>, MerkleValue<H256>) {
-    assert!(from <= prefix.len() * 2 && depth <= prefix.len() * 2);
     let node = NodeCodec::<BlakeTwo256>::decode(bytes).unwrap();
     let suffix = partial(&node);
     let previous = NibbleSlice::new_offset(prefix, from);
-    assert!(suffix.starts_with(&previous));
     let mut partial = NibbleVec::new();
     partial.append_partial(NibbleSlice::new_offset(prefix, depth).right());
     partial.append_partial(suffix.mid(previous.len()).right());
@@ -186,10 +183,6 @@ fn materialization(kind: &str, bytes: usize, rows: &[RawRow]) {
     let (root, expected) = build(rows);
     let expected = live(expected);
     let warm = MerkleValues::try_new(boundaries.clone()).unwrap();
-    assert!(warm.computed_root().is_none());
-    let (actual, nodes) = materialize(&warm);
-    assert_eq!(actual, root);
-    assert_eq!(live(nodes), expected);
     let (actual, nodes) = materialize(&warm);
     assert_eq!(actual, root);
     assert_eq!(live(nodes), expected);

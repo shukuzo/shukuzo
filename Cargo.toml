@@ -82,7 +82,6 @@ sc-executor-common = { git = "https://github.com/RaoFoundation/subtensor.git", r
 datafusion = { version = "=56.0.0", default-features = false }
 petgraph = { version = "=0.8.3", default-features = false }
 bytes = { version = "=1.12.1", default-features = false }
-arrow-csv = { version = "=60.2.0", default-features = false }
 arrow-json = { version = "=60.2.0", default-features = false }
 tempfile = { version = "=3.27.0", default-features = false }
 thread_local = { version = "=1.1.9", default-features = false }

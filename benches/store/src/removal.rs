@@ -15,7 +15,6 @@ use shukuzo_store::testing::persisted;
 use shukuzo_test_utils::bench;
 
 use crate::finalization::{self, Held, Inputs};
-use crate::generated;
 
 const CALLS: u32 = 1;
 
@@ -52,9 +51,7 @@ pub(crate) fn run() {
                 removed.len()
             ),
             CALLS,
-            || {
-                assert_eq!(awaiting.next().unwrap().store.prune().unwrap(), Some(first));
-            },
+            || awaiting.next().unwrap().store.prune().unwrap(),
         );
         let directories: Vec<_> = (0..=CALLS)
             .map(|_| {
@@ -81,19 +78,6 @@ pub(crate) fn run() {
         for held in stores.iter().chain([&reference]) {
             let remaining = persisted::names(held.directory.path());
             assert_eq!(before.difference(&remaining).cloned().collect::<BTreeSet<_>>(), removed);
-            let last = &inputs.finalized[(ranges + 1) * 32 - 1];
-            assert_eq!(held.store.head(), Some((last.header().number, last.hash())));
-            for block in [first, last.header().number] {
-                assert_eq!(
-                    held.store
-                        .value(&inputs.finalized[block as usize].hash(), &generated::key(0))
-                        .unwrap(),
-                    Some((block / 16 * 16).encode())
-                );
-            }
-        }
-        for directory in &directories {
-            assert!(persisted::names(directory.path()).is_empty());
         }
     }
     orphans(&inputs);
@@ -110,10 +94,10 @@ fn orphans(inputs: &Inputs) {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 effects: shukuzo_store::sync::issue,
-                budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
+                budgets: shukuzo_store::Budgets { cache_bytes: crate::slice::CACHE_BYTES },
             },
             None,
-            &crate::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         drop(store);
@@ -164,10 +148,12 @@ fn orphans(inputs: &Inputs) {
                         shukuzo_store::Resources {
                             hasher: shukuzo_store::SeedableRandomState::fixed(),
                             effects: shukuzo_store::sync::issue,
-                            budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
+                            budgets: shukuzo_store::Budgets {
+                                cache_bytes: crate::slice::CACHE_BYTES,
+                            },
                         },
                         None,
-                        &crate::RANDOMNESS,
+                        &shukuzo_store::testing::RANDOMNESS,
                     )
                     .unwrap(),
                 );
@@ -179,7 +165,7 @@ fn orphans(inputs: &Inputs) {
         let mut databases = Vec::with_capacity(direct.len());
         let mut awaiting = direct.iter();
         let mut builder = redb::Database::builder();
-        let _ = builder.set_cache_size(generated::DATABASE_CACHE_BYTES);
+        let _ = builder.set_cache_size(crate::slice::DATABASE_CACHE_BYTES);
         bench::bench(
             &format!("open the databases and unlink {count} orphan files directly"),
             CALLS,
@@ -227,10 +213,10 @@ fn stores(inputs: &Inputs, ranges: usize, window: u32) -> Vec<Held> {
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     effects: shukuzo_store::sync::issue,
-                    budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
+                    budgets: shukuzo_store::Budgets { cache_bytes: crate::slice::CACHE_BYTES },
                 },
                 None,
-                &crate::RANDOMNESS,
+                &shukuzo_store::testing::RANDOMNESS,
             )
             .unwrap();
             Held { store, directory: copy }

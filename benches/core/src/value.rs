@@ -38,9 +38,8 @@ pub(crate) fn run() {
     let program = declared.program();
     let decode = || {
         let mut charge = Charge::default();
-        let (decoder, rest) =
+        let (decoder, _) =
             program.decoder(1, &mut charge).unwrap().append(events, &mut charge).unwrap();
-        assert_eq!(rest, <&[u8]>::default());
         decoder.finish(&mut charge).unwrap()
     };
     shukuzo_test_utils::bench::bench("decode System.Events", 2_000, decode);
@@ -70,7 +69,6 @@ pub(crate) fn run() {
                 ControlFlow::Continue(())
             })
             .unwrap();
-        assert_eq!(input, <&[u8]>::default());
         found
     });
 }

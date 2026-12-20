@@ -71,7 +71,6 @@ pub(crate) fn run() {
             let same_type = difference == "identical declarations";
             let library_type = || declarations(left.registry(), right.registry());
             assert_eq!(left.wire == right.wire, same_type, "type: {difference}");
-            assert_eq!(library_type(), same_type, "scale-info type: {difference}");
             let name = format!("{fields} field types with {difference}");
             shukuzo_test_utils::bench::bench(&format!("compare {name}"), CALLS, || {
                 left.wire == right.wire

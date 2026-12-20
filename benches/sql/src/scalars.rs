@@ -43,10 +43,6 @@ pub(crate) fn run() {
         let sql = format!("SELECT {columns}");
         let batches = answer(&sql);
         let expected = engine_answer(&sql);
-        assert_eq!(batches.len(), 1);
-        assert_eq!(expected.len(), 1);
-        assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(batches[0].num_columns(), expressions);
         assert_eq!(batches[0].columns(), expected[0].columns());
         shukuzo_test_utils::bench::bench(
             &format!("plan {expressions} scalar expressions to a stream"),

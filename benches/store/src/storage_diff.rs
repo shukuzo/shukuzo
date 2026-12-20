@@ -15,8 +15,6 @@ use shukuzo_test_support::slice;
 use sp_state_machine::Backend as _;
 use sp_storage::ChildInfo;
 
-use crate::generated;
-
 pub(crate) fn run() {
     let directory = shukuzo_test_utils::directory::scratch();
     let executor = shukuzo_test_support::runtime::executor();
@@ -29,10 +27,10 @@ pub(crate) fn run() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::issue,
-            budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::slice::CACHE_BYTES },
         },
         None,
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     let slice = slice::slice();

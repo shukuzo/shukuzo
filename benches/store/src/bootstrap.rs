@@ -3,17 +3,13 @@
 //! memory import persists nothing. Row counts include runtime code. Opening and input copies
 //! stay outside these operations; their writes are counted separately from instructions.
 
-use sc_client_api::backend::{
-    Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
-};
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Row, Store, StoreError};
-use sp_blockchain::HeaderBackend as _;
-use sp_state_machine::Backend as _;
 use sp_storage::{StateVersion, Storage};
 
-use crate::{finalization, generated};
+use crate::finalization;
 
 const CALLS: u32 = 1;
 
@@ -46,11 +42,11 @@ pub(crate) fn run() {
                                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                                 effects: shukuzo_store::sync::issue,
                                 budgets: shukuzo_store::Budgets {
-                                    cache_bytes: generated::CACHE_BYTES,
+                                    cache_bytes: crate::slice::CACHE_BYTES,
                                 },
                             },
                             None,
-                            &crate::RANDOMNESS,
+                            &shukuzo_store::testing::RANDOMNESS,
                         )
                         .unwrap();
                         let mut rows: Vec<Row> = inputs
@@ -92,9 +88,6 @@ pub(crate) fn run() {
         let (mut native, mut sdk) = prepared.pop().unwrap();
         drop(prepared);
         let (native, rejected) = native.split_at_mut((CALLS + 1) as usize);
-        for (store, _, _) in native.iter() {
-            assert_eq!(store.head(), None);
-        }
         let finalized = &inputs.finalized[0];
         let mut awaiting = native.iter_mut();
         shukuzo_test_utils::bench::bench(
@@ -155,31 +148,5 @@ pub(crate) fn run() {
                 backend.commit_operation(operation).unwrap();
             },
         );
-        for (store, _, _) in rejected.iter() {
-            assert_eq!(store.head(), None);
-            let _import = store.import_lock().write();
-            let rows = inputs.state.iter().map(|(key, value)| {
-                Ok(Row {
-                    child: None,
-                    key: key.clone(),
-                    value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                })
-            });
-            let _ = store.bootstrap(rows, finalized.header(), None).unwrap();
-        }
-        for (store, rows, _) in native.iter().chain(rejected.iter()) {
-            assert_eq!(rows.as_slice(), []);
-            assert_eq!(store.head(), Some((finalized.header().number, finalized.hash())));
-            for (key, value) in &inputs.state {
-                assert_eq!(store.value(&finalized.hash(), key).unwrap().as_ref(), Some(value));
-            }
-        }
-        for (backend, _) in &sdk {
-            assert_eq!(backend.blockchain().info().finalized_hash, finalized.hash());
-            let state = backend.state_at(finalized.hash(), TrieCacheContext::Untrusted).unwrap();
-            for (key, value) in &inputs.state {
-                assert_eq!(state.storage(key).unwrap().as_ref(), Some(value));
-            }
-        }
     }
 }

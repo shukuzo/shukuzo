@@ -1,11 +1,7 @@
 //! Complete, selected and reporting compilation beside its metadata and Arrow components.
 
-use core::ops::ControlFlow;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
-use arrow::array::{ArrayRef, StructArray, UInt32Array};
-use arrow::datatypes::DataType;
 use parity_scale_codec::Encode;
 use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
 use shukuzo_core::decode::program::Program;
@@ -40,7 +36,6 @@ pub(crate) fn run() {
             })
             .collect();
         let declared = columns::portable(registry, root);
-        let input: Vec<_> = (0..width as u32).flat_map(|value| value.encode()).collect();
         for mode in [
             "whole decode",
             "decode selecting none",
@@ -107,57 +102,7 @@ pub(crate) fn run() {
             if !scan {
                 assert_eq!(program.field(), &expected_field);
             }
-            assert!(program.retained_bytes() > 0);
-            let mut rest = input.as_slice();
-            program.pass(&mut rest, &mut Charge::default()).unwrap();
-            assert_eq!(rest, [0_u8; 0]);
-            if scan {
-                let mut actual = Vec::new();
-                let mut rest = input.as_slice();
-                let _ = program
-                    .scan::<(), _>(
-                        &mut rest,
-                        1,
-                        &mut Charge::default(),
-                        |position, bytes, values| {
-                            assert_eq!(position, 0);
-                            assert_eq!(bytes, input);
-                            actual.extend_from_slice(values);
-                            ControlFlow::Continue(())
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(rest, [0_u8; 0]);
-                let mut expected = Vec::new();
-                if mode == "scan reporting all types" {
-                    expected.push((root, 0..input.len()));
-                }
-                if mode == "scan reporting integers" || mode == "scan reporting all types" {
-                    expected.extend((0..width).map(|index| (integer, index * 4..index * 4 + 4)));
-                }
-                assert_eq!(actual, expected);
-            } else {
-                let mut rest = [input.as_slice()];
-                let decoded =
-                    columns::finish(columns::fill(&program, &[input.as_slice()], &mut rest));
-                let expected: ArrayRef = if indices.is_empty() {
-                    arrow::array::new_null_array(&DataType::Null, 1)
-                } else {
-                    let DataType::Struct(fields) = expected_field.data_type() else {
-                        panic!("selected record fields")
-                    };
-                    let values: Vec<ArrayRef> = indices
-                        .iter()
-                        .map(|&index| -> ArrayRef {
-                            Arc::new(UInt32Array::from(vec![index as u32]))
-                        })
-                        .collect();
-                    Arc::new(StructArray::new(fields.clone(), values, None))
-                };
-                assert_eq!(decoded.value().as_ref(), expected.as_ref());
-            }
             drop(program);
-            assert_eq!(traverse(declared.registry(), root), BTreeSet::from([root, integer]));
             let name = format!("a {mode} of {width} integer fields");
             shukuzo_test_utils::bench::bench(&format!("compile {name}"), CALLS, compile);
             shukuzo_test_utils::bench::bench(

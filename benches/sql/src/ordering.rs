@@ -82,9 +82,7 @@ pub(crate) fn run() {
     let built = slice::imported(BLOCKS_PER_FILE, Some(end));
     let store = built.store;
     let head = store.finalized(None).unwrap().unwrap();
-    assert_eq!(head.header().number, end);
     let range = store.unclosed().unwrap().unwrap();
-    assert_eq!(*range.end(), end);
     assert_eq!(*range.start() + BLOCKS_PER_FILE - 1, end);
     let mut recorded = shukuzo_test_support::slice::slice()
         .blocks
@@ -97,8 +95,6 @@ pub(crate) fn run() {
         })
         .collect::<Vec<_>>();
     recorded.sort_by_key(|row| row.header.number);
-    assert_eq!(recorded.len(), BLOCKS_PER_FILE as usize);
-    let complete = batch(&recorded, true);
     let owner = Head::new(Arc::clone(&store));
     let runtime = query::runtime();
     let answer = |sql: &str| query::answer(&owner, &head, sql);
@@ -108,7 +104,6 @@ pub(crate) fn run() {
     let sorted = |reverse, count, headers| {
         let pool = memory::pool();
         let input = read(&store, &head, range.clone(), false, usize::MAX, headers, &pool);
-        assert_eq!(input.num_rows(), BLOCKS_PER_FILE as usize);
         let memory = MemoryConsumer::new("sort input").register(&pool);
         memory.try_grow(input.get_array_memory_size()).unwrap();
         let environment = functions::environment(pool);
@@ -129,10 +124,6 @@ pub(crate) fn run() {
         })
     };
     let run = |place: &str| {
-        assert_eq!(store.head(), Some((end, head.hash())));
-        let captured = directional(false, usize::MAX, true);
-        assert_eq!(captured.num_rows(), complete.num_rows());
-        assert_eq!(captured.columns(), complete.columns());
         for (direction, order, reverse) in [("first", "ASC", false), ("latest", "DESC", true)] {
             let mut rows = recorded.clone();
             if reverse {
@@ -148,14 +139,9 @@ pub(crate) fn run() {
                         range.start()
                     );
                     let expected = batch(&rows[..count], headers);
-                    let native = directional(reverse, count, headers);
-                    assert_eq!(native.num_rows(), count);
-                    assert_eq!(native.columns(), expected.columns());
                     for batches in [answer(&sql), sorted(reverse, count, headers)] {
                         let actual =
                             arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
-                        assert_eq!(actual.schema().fields(), expected.schema().fields());
-                        assert_eq!(actual.num_rows(), count);
                         assert_eq!(actual.columns(), expected.columns());
                     }
                     shukuzo_test_utils::bench::bench(

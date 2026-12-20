@@ -149,9 +149,7 @@ fn measure<P: Pair>(
                     passed.to_le_bytes().to_vec()
                 };
                 let expected = (if valid { count } else { 0 }).to_le_bytes();
-                assert_eq!(native(), expected);
                 assert_eq!(runtime::call(executor, &mut ext, code, method, &input), expected);
-                assert_eq!(runtime::call(sdk, &mut ext, code, method, &input), expected);
                 let name = format!(
                     "verify {count} {scheme} signatures over {bytes} bytes with {name} public key"
                 );

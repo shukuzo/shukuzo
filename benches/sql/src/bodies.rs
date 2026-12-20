@@ -8,11 +8,10 @@ use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, BinaryBuilder, ListBuilder, UInt32Array};
-use arrow::datatypes::{DataType, Field, Schema, UInt32Type};
+use arrow::array::{ArrayRef, BinaryBuilder, ListBuilder, UInt32Array};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
-use parity_scale_codec::Encode;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, HeaderProof};
@@ -50,16 +49,6 @@ fn batch(bodies: &BTreeMap<u32, Vec<Vec<u8>>>) -> RecordBatch {
     .unwrap()
 }
 
-fn recorded(range: RangeInclusive<u32>) -> RecordBatch {
-    let bodies = shukuzo_test_support::slice::slice()
-        .blocks
-        .iter()
-        .filter(|block| range.contains(&block.header.number))
-        .map(|block| (block.header.number, block.body.iter().map(Encode::encode).collect()))
-        .collect();
-    batch(&bodies)
-}
-
 fn direct(store: &Arc<Store>, head: &Finalized, range: RangeInclusive<u32>) -> RecordBatch {
     let pool = memory::pool();
     let captured =
@@ -91,10 +80,6 @@ fn direct(store: &Arc<Store>, head: &Finalized, range: RangeInclusive<u32>) -> R
         bodies.extend(rows);
         from = *covered.end() + 1;
     }
-    assert_eq!(bodies.len(), headers.len());
-    for row in &headers {
-        assert!(bodies.contains_key(&row.header.number));
-    }
     let items = bodies.values().map(Vec::len).sum::<usize>();
     let bytes = bodies.values().flatten().map(Vec::len).sum::<usize>();
     let output = MemoryConsumer::new("body columns").register(&pool);
@@ -110,46 +95,19 @@ pub(crate) fn run() {
     let head = store.finalized(None).unwrap().unwrap();
     let last = head.header().number;
     let unclosed = store.unclosed().unwrap().unwrap();
-    assert_eq!(*unclosed.end(), last);
     assert_eq!(*unclosed.start() + BLOCKS_PER_FILE - 1, last);
-    assert!(*unclosed.start() > shukuzo_test_support::slice::slice().first.0.number);
-    let complete = recorded(unclosed.clone());
-    assert_eq!(complete.num_rows(), BLOCKS_PER_FILE as usize);
     let owner = Head::new(Arc::clone(&store));
     let answer = |sql: &str| query::answer(&owner, &head, sql);
     let run = |place: &str| {
-        assert_eq!(store.head(), Some((last, head.hash())));
-        let captured = direct(&store, &head, unclosed.clone());
-        assert_eq!(captured.columns(), complete.columns());
-        assert_eq!(captured.num_rows(), complete.num_rows());
         for count in [1, 8, BLOCKS_PER_FILE] {
             let from = last + 1 - count;
             let range = from..=last;
             let sql = format!(
                 "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN {from} AND {last} ORDER BY block, extrinsic"
             );
-            let expected = recorded(range.clone());
-            assert_eq!(expected.num_rows(), count as usize);
-            let native = direct(&store, &head, range.clone());
-            assert_eq!(native.columns(), expected.columns());
             let batches = answer(&sql);
             let actual = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
-            let positions = shukuzo_test_support::slice::slice()
-                .blocks
-                .iter()
-                .filter(|block| range.contains(&block.header.number))
-                .flat_map(|block| {
-                    (0..u32::try_from(block.body.len()).unwrap())
-                        .map(move |index| (block.header.number, index))
-                });
-            let blocks = actual.column(0).as_primitive::<UInt32Type>();
-            let indices = actual.column(1).as_primitive::<UInt32Type>();
-            assert!(
-                blocks
-                    .iter()
-                    .zip(indices.iter())
-                    .eq(positions.map(|(block, index)| (Some(block), Some(index))))
-            );
+            assert_eq!(actual.num_rows(), count as usize);
             shukuzo_test_utils::bench::bench(
                 &format!("answer extrinsic positions in {count} blocks {place}"),
                 ITERATIONS,

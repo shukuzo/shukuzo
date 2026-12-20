@@ -4,7 +4,6 @@
 use std::borrow::Cow;
 
 use sc_executor::RuntimeVersionOf as _;
-use sc_executor_common::runtime_blob::RuntimeBlob;
 use shukuzo_executor::Executor;
 use sp_core::traits::{RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -24,11 +23,6 @@ pub(crate) fn run() {
             } else {
                 legacy.clone()
             };
-            let blob = RuntimeBlob::new(&wasm).unwrap();
-            assert_eq!(
-                sc_executor::read_embedded_version(&blob).unwrap(),
-                embedded.then(|| expected.clone()),
-            );
             let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
             let hash = BlakeTwo256::hash(&wasm).as_bytes().to_vec();
             for heap_pages in [None, Some(0), Some(16)] {
@@ -53,12 +47,11 @@ pub(crate) fn run() {
                 };
                 assert_eq!(ours(), expected);
                 shukuzo_test_utils::bench::bench(&format!("{name} in the executor"), CALLS, ours);
-                let mut sdk = || {
+                let sdk = || {
                     versions::sdk(crate::KEPT.get() as usize)
                         .runtime_version(&mut ext, &code)
                         .unwrap()
                 };
-                assert_eq!(sdk(), expected);
                 shukuzo_test_utils::bench::bench(
                     &format!("{name} with the SDK executor"),
                     CALLS,

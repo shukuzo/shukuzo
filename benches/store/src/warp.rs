@@ -11,8 +11,6 @@ use shukuzo_store::chain::Request;
 use shukuzo_test_support::slice;
 use sp_consensus_grandpa::GrandpaJustification;
 
-use crate::generated;
-
 type Fragment = (Header, GrandpaJustification<Header>);
 
 pub(crate) fn run() {
@@ -27,10 +25,10 @@ pub(crate) fn run() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::issue,
-            budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::slice::CACHE_BYTES },
         },
         None,
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     let slice = slice::slice();

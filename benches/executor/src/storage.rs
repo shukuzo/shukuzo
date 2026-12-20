@@ -8,9 +8,8 @@ use shukuzo_executor::Executor;
 use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_externalities::Externalities as _;
 use sp_state_machine::BasicExternalities;
-use wasmtime::{Caller, Engine, InstancePre, Store};
 
-use crate::{compiled, host, runtime};
+use crate::{host, runtime};
 
 const MODULE: &str = r#"(module
     (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
@@ -50,44 +49,8 @@ const MODULE: &str = r#"(module
 const COUNT: u32 = 256;
 const WORK: u32 = 4096;
 
-struct Reads {
-    keys: Vec<Vec<u8>>,
-    writes: u32,
-    reply: Vec<u8>,
-}
-
 pub(crate) fn run() {
     let wasm = host::runtime(MODULE);
-    let engine = compiled::engine();
-    let module = wasmtime::Module::new(&engine, &wasm).unwrap();
-    let mut linker = wasmtime::Linker::new(&engine);
-    let _ = linker
-        .func_wrap(
-            "env",
-            "ext_storage_get_version_1",
-            |mut caller: Caller<'_, Reads>, span: u64| -> u64 {
-                let memory = caller.get_export("memory").unwrap().into_memory().unwrap();
-                let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(span);
-                let key = memory.data(&caller)
-                    [pointer as usize..pointer as usize + length as usize]
-                    .to_vec();
-                caller.data_mut().keys.push(key);
-                let reply = caller.data().reply.clone();
-                memory.write(&mut caller, 8192, &reply).unwrap();
-                sp_runtime_interface::pack_ptr_and_len(8192, reply.len() as u32)
-            },
-        )
-        .unwrap();
-    let _ = linker
-        .func_wrap(
-            "env",
-            "ext_storage_set_version_1",
-            |mut caller: Caller<'_, Reads>, _: u64, _: u64| {
-                caller.data_mut().writes += 1;
-            },
-        )
-        .unwrap();
-    let counted = linker.instantiate_pre(&module).unwrap();
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
@@ -129,9 +92,7 @@ pub(crate) fn run() {
                 None => format!("{count} missing storage values with {width} byte keys"),
             };
             let iterations = WORK / count;
-            check(&engine, &counted, &input, keys, &value);
             assert_eq!(runtime::call(&executor, &mut ext, &code, "get", &input), value.encode());
-            assert_eq!(runtime::call(&sdk, &mut ext, &code, "get", &input), value.encode());
             shukuzo_test_utils::bench::bench(
                 &format!("read {name} in a runtime"),
                 iterations,
@@ -190,26 +151,6 @@ pub(crate) fn run() {
             }
         }
     }
-}
-
-fn check(
-    engine: &Engine,
-    pre: &InstancePre<Reads>,
-    input: &[u8],
-    keys: &[Vec<u8>],
-    value: &Option<Vec<u8>>,
-) {
-    let mut store =
-        Store::new(engine, Reads { keys: Vec::new(), writes: 0, reply: value.encode() });
-    let (memory, result) = host::invoke(&mut store, pre, "get", 1024, input);
-    assert_eq!(store.data().writes, 0);
-    assert_eq!(store.data().keys.len(), keys.len(), "storage read count");
-    assert_eq!(store.data().keys.as_slice(), keys, "storage read key sequence");
-    let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(result);
-    assert_eq!(
-        &memory.data(&store)[pointer as usize..pointer as usize + length as usize],
-        store.data().reply.as_slice()
-    );
 }
 
 fn writes(

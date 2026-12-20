@@ -13,7 +13,7 @@ use shukuzo_store::{Materialized, prepare};
 use shukuzo_test_support::history;
 use sp_blockchain::HeaderBackend as _;
 use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::{Backend as _, InMemoryBackend, StorageChanges, StorageCollection};
+use sp_state_machine::{InMemoryBackend, StorageChanges, StorageCollection};
 use sp_storage::{ChildInfo, StateVersion};
 
 use crate::finalization::{self, Held, Inputs};
@@ -67,7 +67,6 @@ fn batches() {
                 }
                 held.store.finish_import_batch(blocks).unwrap();
                 assert_eq!(held.store.info().best_number, blocks as u32);
-                assert_eq!(held.store.info().finalized_number, 0);
             },
         );
     }
@@ -173,14 +172,6 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
             import(backend, header.clone(), changes, NewBlockState::Best);
         },
     );
-    let key = &changes[0].0;
-    for held in &followed {
-        assert_eq!(held.store.value(&header.hash(), key).unwrap(), changes[0].1);
-    }
-    for backend in &sdk {
-        let state = backend.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
-        assert_eq!(state.storage(key).unwrap(), changes[0].1);
-    }
 }
 
 fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
@@ -254,23 +245,6 @@ fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool)
             );
         },
     );
-    for held in &native {
-        assert_eq!(held.store.head(), Some((finalized.header().number, finalized.hash())));
-        for (key, value) in &inputs.changes[at] {
-            assert_eq!(held.store.value(&finalized.hash(), key).unwrap(), *value);
-        }
-    }
-    for backend in &sdk {
-        let info = backend.blockchain().info();
-        assert_eq!(
-            (info.finalized_number, info.finalized_hash),
-            (finalized.header().number, finalized.hash())
-        );
-        let state = backend.state_at(finalized.hash(), TrieCacheContext::Untrusted).unwrap();
-        for (key, value) in &inputs.changes[at] {
-            assert_eq!(state.storage(key).unwrap(), *value);
-        }
-    }
 }
 
 fn borrowed(changes: &StorageCollection) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {

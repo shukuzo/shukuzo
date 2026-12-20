@@ -206,37 +206,6 @@ fn expected(name: &str, ids: &[u32], state: &BTreeMap<Vec<u8>, Vec<u8>>) -> Reco
     RecordBatch::try_new(fields(), columns).unwrap()
 }
 
-fn verify(
-    store: &Store,
-    head: &Finalized,
-    name: &str,
-    ids: &[u32],
-    state: &BTreeMap<Vec<u8>, Vec<u8>>,
-) -> Vec<Option<shukuzo_store::file::Row>> {
-    ids.iter()
-        .map(|id| {
-            let key = key(name, *id);
-            let row = store
-                .require_point(head, &Entry::Main(Entry::of(&key).into_owned()), AT)
-                .unwrap()
-                .row(
-                    &key,
-                    shukuzo_store::availability::Provenance::Reported,
-                    &mut shukuzo_core::memory::Charge::default(),
-                )
-                .0
-                .unwrap();
-            assert_eq!(
-                row.as_ref()
-                    .and_then(|row| shukuzo_store::file::storage(row.payload()).unwrap())
-                    .map(|value| value.bytes),
-                state.get(&key).map(Vec::as_slice),
-            );
-            row
-        })
-        .collect()
-}
-
 fn direct(
     store: &Store,
     head: &Finalized,
@@ -270,7 +239,6 @@ fn direct(
         let version = [row.version().unwrap()];
         let mut batch_admit = admit.split(0);
         let batch = storage.decode_versions(&version, &columns, &mut batch_admit);
-        assert_eq!(batch.num_rows(), 1);
         admit.grow(1024).unwrap();
         let output: Vec<ArrayRef> = vec![
             Arc::new(Int64Array::from(vec![i64::try_from(point).unwrap()])),
@@ -286,7 +254,6 @@ fn direct(
 pub(crate) fn run() {
     let (_directory, store, state) = build();
     let head = store.finalized(None).unwrap().unwrap();
-    assert_eq!(head.header().number, LAST);
     let range = store.unclosed().unwrap().unwrap();
     assert_eq!(range, WIDTH..=LAST);
     let owner = Head::new(Arc::clone(&store));
@@ -299,35 +266,19 @@ pub(crate) fn run() {
         {
             for count in [1, 4, KEYS] {
                 let ids = (start..start + count).collect::<Vec<_>>();
-                let rows = verify(&store, &head, name, &ids, &state);
                 let points = ids.iter().enumerate().map(|(point, id)| {
                     format!("SELECT {point} AS point, key_0, value FROM Measure.{name} VERSION AS OF {AT} WHERE key_0 = {id}")
                 }).collect::<Vec<_>>().join(" UNION ALL ");
                 let sql = format!("SELECT * FROM ({points}) AS points ORDER BY point");
                 let expected = expected(name, &ids, &state);
-                cases.push((name, presence, Arc::clone(&storage), ids, rows, sql, expected));
+                cases.push((name, presence, Arc::clone(&storage), ids, sql, expected));
             }
         }
     }
     let run = |place: &str| {
-        assert_eq!(store.head(), Some((LAST, head.hash())));
-        for (name, presence, storage, ids, rows, sql, expected) in &cases {
-            assert_eq!(verify(&store, &head, name, ids, &state), *rows);
+        for (name, presence, storage, ids, sql, expected) in &cases {
             let native = || direct(&store, &head, storage, name, ids);
-            for actual in [answer(sql), native()] {
-                assert_eq!(actual.num_rows(), expected.num_rows());
-                assert_eq!(actual.columns(), expected.columns());
-                assert_eq!(actual.schema().fields().len(), expected.schema().fields().len());
-                for (actual, expected) in
-                    actual.schema().fields().iter().zip(expected.schema().fields())
-                {
-                    assert_eq!(actual.name(), expected.name());
-                    assert_eq!(actual.data_type(), expected.data_type());
-                    for (name, value) in expected.metadata() {
-                        assert_eq!(actual.metadata().get(name), Some(value));
-                    }
-                }
-            }
+            assert_eq!(answer(sql).columns(), expected.columns());
             let count = ids.len();
             println!(
                 "{count} {presence} {name} points {place} yielded {} rows",

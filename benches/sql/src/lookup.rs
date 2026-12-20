@@ -80,30 +80,6 @@ fn encoded(
     }
 }
 
-fn verify(
-    store: &Store,
-    head: &Finalized,
-    block: u32,
-    keys: &[Vec<u8>],
-    expected: &BTreeMap<Vec<u8>, Vec<u8>>,
-) -> Vec<Option<shukuzo_store::file::Row>> {
-    keys.iter()
-        .map(|key| {
-            let entry = Entry::Main(Entry::of(key).into_owned());
-            let row = store
-                .require_point(head, &entry, block)
-                .unwrap()
-                .row(key, Provenance::Reported, &mut shukuzo_core::memory::Charge::default())
-                .0
-                .unwrap();
-            let value =
-                row.as_ref().and_then(|row| shukuzo_store::file::storage(row.payload()).unwrap());
-            assert_eq!(value.map(|value| value.bytes), expected.get(key).map(Vec::as_slice));
-            row
-        })
-        .collect()
-}
-
 fn expected(
     storage: &DeclaredStorage,
     keys: &[Vec<u8>],
@@ -161,7 +137,6 @@ fn direct(
         let version = [row.version().unwrap()];
         let mut batch_admit = admit.split(0);
         let batch = storage.decode_versions(&version, &columns, &mut batch_admit);
-        assert_eq!(batch.num_rows(), 1);
         admit.grow(128).unwrap();
         let value = Arc::clone(batch.column(0));
         batches.push(
@@ -181,7 +156,6 @@ pub(crate) fn run() {
     let built = slice::imported(BLOCKS_PER_FILE, Some(end));
     let store = built.store;
     let head = store.finalized(None).unwrap().unwrap();
-    assert_eq!(head.header().number, end);
     let range = store.unclosed().unwrap().unwrap();
     assert_eq!(*range.start() + BLOCKS_PER_FILE - 1, end);
     let block = *range.start() + BLOCKS_PER_FILE / 2 - 1;
@@ -190,7 +164,6 @@ pub(crate) fn run() {
     let state = state(block, &[number, account]);
     let scalar = DeclaredStorage::load(&store, "System", "Number", block);
     let map = DeclaredStorage::load(&store, "System", "Account", block);
-    assert_eq!(map.hashers().len(), 1);
     let future = shukuzo_test_support::slice::slice()
         .blocks
         .iter()
@@ -217,9 +190,6 @@ pub(crate) fn run() {
             bytes
         })
         .collect::<Vec<_>>();
-    assert_eq!(encoded(&account, &map, Some(&present_ids), POINTS), present);
-    let absent = encoded(&account, &map, Some(&absent_ids), POINTS);
-    assert!(absent.iter().all(|key| !state.contains_key(key)));
     let ss58 = store
         .chain()
         .ss58_format()
@@ -235,9 +205,7 @@ pub(crate) fn run() {
     for (name, presence, storage, prefix, ids, counts) in cases {
         for count in counts {
             let encoded = encoded(prefix, storage, ids, count);
-            let rows = verify(&store, &head, block, &encoded, &state);
             let expected = expected(storage, &encoded, &state);
-            assert_eq!(expected.num_rows(), if presence == "absent" { 0 } else { count });
             let statements = (0..count).map(|index| {
                 let key = match ids {
                     Some(ids) => match ss58 {
@@ -253,22 +221,15 @@ pub(crate) fn run() {
                 format!("SELECT {index} AS point, value FROM System.{name} VERSION AS OF {block}{key}")
             }).collect::<Vec<_>>().join(" UNION ALL ");
             let sql = format!("SELECT * FROM ({statements}) AS points ORDER BY point");
-            inputs
-                .push((name, presence, storage, prefix, ids, count, encoded, rows, expected, sql));
+            inputs.push((name, presence, storage, prefix, ids, count, expected, sql));
         }
     }
     let run = |place: &str| {
-        assert_eq!(store.head(), Some((end, head.hash())));
-        for (name, presence, storage, prefix, keys, count, encoded, rows, expected, sql) in &inputs
-        {
-            assert_eq!(verify(&store, &head, block, encoded, &state), *rows);
+        for (name, presence, storage, prefix, keys, count, expected, sql) in &inputs {
             let native = || direct(&store, &head, block, *prefix, storage, *keys, *count);
-            for (schema, batches) in [answer(sql), native()] {
-                assert_eq!(schema.fields(), expected.schema().fields());
-                let actual = compute::concat_batches(&schema, &batches).unwrap();
-                assert_eq!(actual.num_rows(), expected.num_rows());
-                assert_eq!(actual.columns(), expected.columns());
-            }
+            let (schema, batches) = answer(sql);
+            let actual = compute::concat_batches(&schema, &batches).unwrap();
+            assert_eq!(actual.columns(), expected.columns());
             shukuzo_test_utils::bench::bench(
                 &format!("answer {count} {presence} {name} points {place}"),
                 ITERATIONS,

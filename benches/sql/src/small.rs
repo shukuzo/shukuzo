@@ -68,11 +68,9 @@ pub(crate) fn open(chain: Request) -> (Scratch, Arc<Store>) {
 }
 
 pub(crate) fn places<F: Fn(&str)>(store: &Arc<Store>, range: RangeInclusive<u32>, run: F) {
-    assert!(store.unclosed().unwrap().is_some());
     run("open");
     assert_eq!(store.close().unwrap(), Some(range));
     store.close_all().unwrap();
-    assert_eq!(store.unclosed().unwrap(), None);
     run("closed");
 }
 

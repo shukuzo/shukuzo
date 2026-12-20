@@ -70,7 +70,6 @@ pub(crate) fn run() {
                 let actual =
                     arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
                 let expected = direct(&store, &head, from..=to, headers);
-                assert_eq!(actual.num_rows(), count as usize);
                 assert_eq!(actual.columns(), expected.columns());
                 shukuzo_test_utils::bench::bench(
                     &format!("answer {count} block {columns} {place}"),

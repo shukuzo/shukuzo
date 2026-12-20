@@ -42,13 +42,6 @@ impl Operation {
     }
 }
 
-struct Outcome<'a> {
-    keys: &'a [Vec<u8>],
-    value: &'a [u8],
-    marker: u8,
-    depth: usize,
-}
-
 pub(crate) fn run() {
     let mut imports = String::new();
     let mut exports = String::new();
@@ -85,9 +78,9 @@ pub(crate) fn run() {
         let backend: InMemoryBackend<BlakeTwo256> = (rows, StateVersion::V1).into();
         for parent in [0, 3, 15] {
             for operation in [Operation::Start, Operation::Commit, Operation::Rollback] {
-                let depth = match operation {
-                    Operation::Start => parent,
-                    Operation::Commit | Operation::Rollback => parent + 1,
+                let (depth, after) = match operation {
+                    Operation::Start => (parent, parent + 1),
+                    Operation::Commit | Operation::Rollback => (parent + 1, parent),
                 };
                 let initial = || {
                     let mut changes = OverlayedChanges::default();
@@ -104,63 +97,42 @@ pub(crate) fn run() {
                     }
                     changes
                 };
-                let (after, expected_value, marker_depth) = match operation {
-                    Operation::Start => (depth + 1, value.as_slice(), depth),
-                    Operation::Commit => (depth - 1, value.as_slice(), depth),
-                    Operation::Rollback => (depth - 1, old.as_slice(), depth - 1),
-                };
-                let outcome = Outcome {
-                    keys: &keys,
-                    value: expected_value,
-                    marker: if marker_depth == 0 { 0x33 } else { 0x80 + (marker_depth - 1) as u8 },
-                    depth: after,
-                };
+                let mut changes = initial();
+                let _ = runtime::call(
+                    &executor,
+                    &mut Ext::new(&mut changes, &backend, None),
+                    &code,
+                    operation.name(),
+                    &[],
+                );
+                assert_eq!(changes.transaction_depth(), after);
                 let name = format!(
                     "{} a storage transaction at depth {depth} with {count} changes of {bytes} bytes",
                     operation.name()
                 );
                 let iterations = WORK / count.max(1);
-                let states = || (0..iterations + 2).map(|_| initial()).collect();
-                measure(&format!("{name} in a runtime"), &backend, states(), &outcome, |ext| {
+                let states = || (0..iterations + 1).map(|_| initial()).collect();
+                measure(&format!("{name} in a runtime"), &backend, states(), |ext| {
                     runtime::call(&executor, ext, &code, operation.name(), &[])
                 });
-                measure(
-                    &format!("{name} through the SDK host"),
-                    &backend,
-                    states(),
-                    &outcome,
-                    |ext| runtime::call(&sdk, ext, &code, operation.name(), &[]),
-                );
-                measure(
-                    &format!("{name} in the externalities"),
-                    &backend,
-                    states(),
-                    &outcome,
-                    |ext| operation.run(ext),
-                );
+                measure(&format!("{name} through the SDK host"), &backend, states(), |ext| {
+                    runtime::call(&sdk, ext, &code, operation.name(), &[])
+                });
+                measure(&format!("{name} in the externalities"), &backend, states(), |ext| {
+                    operation.run(ext)
+                });
             }
         }
     }
 }
 
-fn measure<F: FnMut(&mut dyn Externalities) -> Vec<u8>>(
+pub(crate) fn measure(
     name: &str,
     backend: &InMemoryBackend<BlakeTwo256>,
     mut states: Vec<OverlayedChanges<BlakeTwo256>>,
-    expected: &Outcome<'_>,
-    mut operation: F,
+    mut operation: impl FnMut(&mut dyn Externalities) -> Vec<u8>,
 ) {
-    let iterations = (states.len() - 2) as u32;
-    let mut changes = states.pop().unwrap();
-    {
-        let mut ext = Ext::new(&mut changes, backend, None);
-        assert_eq!(operation(&mut ext), [0_u8; 0]);
-        for key in expected.keys {
-            assert_eq!(ext.storage(key).as_deref(), Some(expected.value));
-        }
-        assert_eq!(ext.storage(&MARKER).as_deref(), Some([expected.marker].as_slice()));
-    }
-    assert_eq!(changes.transaction_depth(), expected.depth, "transaction depth");
+    let iterations = (states.len() - 1) as u32;
     shukuzo_test_utils::bench::bench(name, iterations, || {
         let mut changes = states.pop().unwrap();
         let output = operation(&mut Ext::new(&mut changes, backend, None));

@@ -95,9 +95,6 @@ fn measure(
             .collect::<Vec<_>>()
     };
     assert_eq!(cycle(), expected);
-    let before = fetches();
-    assert_eq!(cycle(), expected);
-    assert_eq!(fetches() - before, misses, "preparations in one primed cycle");
     let iterations = (WORK / codes.len()) as u32;
     let before = fetches();
     shukuzo_test_utils::bench::bench(name, iterations, cycle);

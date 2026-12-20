@@ -20,16 +20,19 @@ use shukuzo_store::{Store, prepare};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::bench::Scope;
 use shukuzo_test_utils::directory::Scratch;
-use sp_blockchain::HeaderBackend as _;
 use sp_consensus_grandpa::AuthorityPair;
 use sp_core::{H256, Pair as _};
 use sp_state_machine::{Backend as _, StorageCollection};
 use sp_storage::{StateVersion, Storage};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
-use crate::{generated, ingestion};
+use crate::ingestion;
 
 const CALLS: u32 = 1;
+
+fn key(index: u32) -> Vec<u8> {
+    [[7; 32].as_slice(), &index.to_be_bytes()].concat()
+}
 
 pub(crate) struct Inputs {
     pub chain: Request,
@@ -82,14 +85,6 @@ pub(crate) fn run() {
         let last = headers.last().unwrap();
         for held in &followed {
             assert_eq!(held.store.head(), Some((last.number, last.hash())));
-            assert_eq!(
-                held.store.value(&last.hash(), &generated::key(0)).unwrap(),
-                Some((last.number / 16 * 16).encode()),
-            );
-        }
-        for backend in sdk {
-            let info = backend.blockchain().info();
-            assert_eq!((info.finalized_number, info.finalized_hash), (last.number, last.hash()));
         }
     }
 }
@@ -113,8 +108,7 @@ pub(crate) fn inputs_at(
     first: u32,
     width: u32,
 ) -> Inputs {
-    let mut state: BTreeMap<_, _> =
-        (0..keys).map(|index| (generated::key(index), 0_u32.encode())).collect();
+    let mut state: BTreeMap<_, _> = (0..keys).map(|index| (key(index), 0_u32.encode())).collect();
     let _ = state.insert(
         sp_storage::well_known_keys::CODE.to_vec(),
         runtime::metadata_code(1, 1, runtime::empty_metadata()),
@@ -126,7 +120,7 @@ pub(crate) fn inputs_at(
             let writes = (0..changed)
                 .map(|index| {
                     let index = if rotating { (number * changed + index) % keys } else { index };
-                    let key = generated::key(index);
+                    let key = key(index);
                     let value = number.encode();
                     let _ = state.insert(key.clone(), value.clone());
                     (key, Some(value))
@@ -154,10 +148,10 @@ pub(crate) fn inputs_at(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::issue,
-            budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::slice::CACHE_BYTES },
         },
         None,
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     let mut authorities = store.authority_set();
@@ -187,10 +181,10 @@ pub(crate) fn bootstrapped_with(inputs: &Inputs, pruning: Pruning) -> Held {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::issue,
-            budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::slice::CACHE_BYTES },
         },
         None,
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     {

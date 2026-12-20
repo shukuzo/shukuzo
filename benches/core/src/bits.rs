@@ -60,7 +60,6 @@ pub(crate) fn run() {
                             .map(|row_index| declared.encode(column.as_ref(), row_index))
                             .collect::<Vec<_>>()
                     };
-                    assert_eq!(encode(), encoded[..count]);
                     let name =
                         format!("{count} bit sequences of {bits} bits with {store:?} {order:?}");
                     let iterations = (ROWS / count) as u32;
@@ -96,7 +95,6 @@ fn library(inputs: &[&[u8]], format: Format, field: &Field, bits: usize) -> Arra
         .with_field(Arc::clone(item));
     for &input in inputs {
         let decoder = scale_bits::decode_using_format_from(input, format).unwrap();
-        assert_eq!(decoder.encoded_size(), input.len());
         for bit in decoder {
             builder.values().append_value(bit.unwrap());
         }

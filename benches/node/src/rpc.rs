@@ -1,17 +1,9 @@
 //! JSON-RPC calls a client sends the node's server, the node and the client on one current-thread
 //! runtime, over a node serving a store built from the committed slice of recorded Finney blocks.
-//! A storage read is measured as a ladder on one input: a method no module registers, which the
-//! server answers alone; `system_name`, a constant behind the SDK's method wrapper;
-//! `state_getStorage`; and the store's value read under it, without the server. Each rung runs
-//! over one kept WebSocket, over one kept HTTP/1.1 connection, and over a new connection of each
-//! per call, beside a connection opened and closed with no call; and the read at the head, in
-//! the open range above the last closed file range, in a closed range, at the oldest kept block
-//! and at the slice's first block, of a plain value, `System.Number`, and one key of a map,
-//! `System.Account`. Then the methods Bittensor's tools call and the ones the node answers from
-//! the store, at each place that takes a block, over series of keys, blocks and batched calls; a
-//! runtime call at a block not yet called and again from the node's memo; and a subscription to
-//! its first notification. The first count covers every thread, the runtime's execution on the
-//! node's blocking threads included; the calling thread's is the client's work.
+//! The SDK's storage call is the floor for a read over the wire. Connection setup, HTTP,
+//! WebSocket and a call to an unregistered method isolate the costs of the transport.
+//! Reads cover the head, open and closed ranges, the oldest kept block and the first block
+//! of the slice, for System.Number and System.Account.
 use core::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -22,9 +14,11 @@ use hyper_util::rt::TokioIo;
 use jsonrpsee::core::client::{ClientT as _, SubscriptionClientT as _};
 use jsonrpsee::core::params::ArrayParams;
 use jsonrpsee::rpc_params;
+use sc_rpc_api::state::StateApiServer as _;
 use serde_json::{Value, json};
 use shukuzo_node::service;
 use shukuzo_store::chain::Request;
+use sp_core::storage::StorageKey;
 use tokio::net::TcpStream;
 
 use crate::slice;
@@ -49,6 +43,10 @@ pub(crate) fn run() {
     // reason: the chain spec's bootnodes would connect to Finney.
     config.network.boot_nodes = Vec::new();
     let partial = service::new_partial(&config, Arc::clone(&built.store), genesis).unwrap();
+    let (state, _) = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&partial.parts.client),
+        Arc::new(sp_core::testing::TaskExecutor::new()),
+    );
     let (service::Started { task_manager: tasks, network: _network, shutdown: _shutdown }, rpc) =
         crate::start_rpc(crate::rpc_listeners(&config), config, partial, &built.store);
     let authority = rpc.authority();
@@ -108,23 +106,22 @@ pub(crate) fn run() {
         runtime.block_on(post(&mut http, &authority, name.clone()))
     });
     for (key, entry) in [(&number, ""), (&account, " Account")] {
-        let key_hex = format!("0x{}", hex::encode(key));
+        let key = StorageKey(key.clone());
         for (place, block) in places {
             let at = hash(block);
-            let value = built.store.value(&at, key).unwrap().unwrap();
+            let sdk = || state.storage(key.clone(), Some(at)).unwrap();
             let at_hex = format!("{at:?}");
-            assert_eq!(
-                ws("state_getStorage", rpc_params![&key_hex, &at_hex]),
-                format!("0x{}", hex::encode(value)),
-            );
+            assert_eq!(ws("state_getStorage", rpc_params![&key, &at_hex]), json!(sdk().unwrap()));
             shukuzo_test_utils::bench::bench(
                 &format!("state_getStorage{entry}{place}"),
                 2_000,
-                || ws("state_getStorage", rpc_params![&key_hex, &at_hex]),
+                || ws("state_getStorage", rpc_params![&key, &at_hex]),
             );
-            shukuzo_test_utils::bench::bench(&format!("store value{entry}{place}"), 10_000, || {
-                built.store.value(&at, key).unwrap()
-            });
+            shukuzo_test_utils::bench::bench(
+                &format!("SDK state_getStorage{entry}{place}"),
+                10_000,
+                sdk,
+            );
         }
     }
     let storage = body(

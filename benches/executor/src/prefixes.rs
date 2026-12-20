@@ -8,11 +8,11 @@ use parity_scale_codec::Encode as _;
 use shukuzo_executor::Executor;
 use sp_core::storage::StateVersion;
 use sp_core::traits::WrappedRuntimeCode;
-use sp_externalities::{Externalities, MultiRemovalResults};
+use sp_externalities::{Externalities as _, MultiRemovalResults};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Ext, InMemoryBackend, OverlayedChanges};
 
-use crate::{host, runtime};
+use crate::{host, runtime, transactions};
 
 const WORK: usize = 256;
 
@@ -99,26 +99,6 @@ pub(crate) fn run() {
                     }
                 }
                 for limit in limits {
-                    let removed = if overlay {
-                        count
-                    } else {
-                        match limit {
-                            None => count,
-                            Some(limit) => count.min(limit as usize),
-                        }
-                    };
-                    let remaining = if !overlay && removed < count {
-                        Some(keys[removed].clone())
-                    } else {
-                        None
-                    };
-                    let result = MultiRemovalResults {
-                        maybe_cursor: remaining,
-                        backend: if overlay { 0 } else { removed as u32 },
-                        unique: removed as u32,
-                        loops: if overlay { 0 } else { removed as u32 },
-                    };
-                    let expected = encode(version, result);
                     let encoded_limit = limit.encode();
                     let cursor = Option::<Vec<u8>>::None.encode();
                     let mut input = (prefix.len() as u32).to_le_bytes().to_vec();
@@ -132,36 +112,36 @@ pub(crate) fn run() {
                         None => "unlimited".to_owned(),
                         Some(limit) => format!("limit {limit}"),
                     };
+                    let mut changes = initial();
+                    let mut ext = Ext::new(&mut changes, &backend, None);
+                    let expected = encode(version, ext.clear_prefix(&prefix, limit, None));
+                    let mut changes = initial();
+                    let mut ext = Ext::new(&mut changes, &backend, None);
+                    assert_eq!(
+                        runtime::call(&executor, &mut ext, &code, &method, &input),
+                        expected
+                    );
                     let name = format!(
                         "clear {count} {place} values of {bytes} bytes with a {width} byte prefix using version {version} and {limit_name}"
                     );
                     let iterations = WORK / count.max(1);
-                    let states = || (0..iterations + 2).map(|_| initial()).collect();
-                    measure(
+                    let states = || (0..iterations + 1).map(|_| initial()).collect();
+                    transactions::measure(
                         &format!("{name} in a runtime"),
                         &backend,
                         states(),
-                        &keys,
-                        removed,
-                        &expected,
                         |ext| runtime::call(&executor, ext, &code, &method, &input),
                     );
-                    measure(
+                    transactions::measure(
                         &format!("{name} through the SDK host"),
                         &backend,
                         states(),
-                        &keys,
-                        removed,
-                        &expected,
                         |ext| runtime::call(&sdk, ext, &code, &method, &input),
                     );
-                    measure(
+                    transactions::measure(
                         &format!("{name} in the externalities"),
                         &backend,
                         states(),
-                        &keys,
-                        removed,
-                        &expected,
                         |ext| encode(version, ext.clear_prefix(&prefix, limit, None)),
                     );
                 }
@@ -170,35 +150,11 @@ pub(crate) fn run() {
     }
 }
 
-pub(crate) fn encode(version: u32, result: MultiRemovalResults) -> Vec<u8> {
+fn encode(version: u32, result: MultiRemovalResults) -> Vec<u8> {
     match version {
         1 => Vec::new(),
         2 => sp_io::KillStorageResult::from(result).encode(),
         3 => result.encode(),
         _ => unreachable!("three storage clear-prefix versions"),
     }
-}
-
-fn measure<F: FnMut(&mut dyn Externalities) -> Vec<u8>>(
-    name: &str,
-    backend: &InMemoryBackend<BlakeTwo256>,
-    mut states: Vec<OverlayedChanges<BlakeTwo256>>,
-    keys: &[Vec<u8>],
-    removed: usize,
-    expected: &[u8],
-    mut operation: F,
-) {
-    let iterations = (states.len() - 2) as u32;
-    let mut changes = states.pop().unwrap();
-    let mut ext = Ext::new(&mut changes, backend, None);
-    assert_eq!(operation(&mut ext), expected);
-    for (index, key) in keys.iter().enumerate() {
-        assert_eq!(ext.storage(key).is_none(), index < removed);
-    }
-    assert_eq!(ext.storage(&[0xFE; 4]).as_deref(), Some([0x33].as_slice()));
-    shukuzo_test_utils::bench::bench(name, iterations, || {
-        let mut changes = states.pop().unwrap();
-        let output = operation(&mut Ext::new(&mut changes, backend, None));
-        (changes, output)
-    });
 }

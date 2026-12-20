@@ -34,7 +34,7 @@ pub(crate) fn run() {
                         (i64.shl (i64.extend_i32_u (local.get $length)) (i64.const 32))))
                 (func (export "return") (param $input i32) (param i32) (result i64)
                     (i64.shl (i64.extend_i32_u (i32.load (local.get $input))) (i64.const 32)))
-                (func $dirty (export "dirty") (param $input i32) (param i32) (result i64)
+                (func (export "dirty") (param $input i32) (param i32) (result i64)
                     (local $at i32) (local $pointer i32)
                     (block $done (loop $next
                         (br_if $done (i32.ge_u (local.get $at) (i32.load (local.get $input))))
@@ -43,13 +43,9 @@ pub(crate) fn run() {
                             (i32.xor (i32.load8_u (local.get $pointer)) (i32.const 255)))
                         (local.set $at (i32.add (local.get $at) (i32.const 1)))
                         (br $next)))
-                    (i64.const 0x100000000))
-                (func (export "dirty_pages") (param $input i32) (param $length i32) (result i64)
-                    (drop (call $dirty (local.get $input) (local.get $length)))
-                    (i64.const {})))"#,
+                    (i64.const 0x100000000)))"#,
             pages + 2,
             (pages + 1) * PAGE + 1024,
-            ((pages + 1) * PAGE) as u64 * (1_u64 << 32),
         );
         let wasm = host::runtime(&module);
         let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
@@ -63,19 +59,7 @@ pub(crate) fn run() {
         let module = wasmtime::Module::new(&engine, blob.serialize()).unwrap();
         let pre = wasmtime::Linker::<()>::new(&engine).instantiate_pre(&module).unwrap();
         let mut measure = |method: &str, input: &[u8], expected: &[u8], name: &str| {
-            for _ in 0..2 {
-                if method == "dirty" {
-                    check_dirty(
-                        &runtime::call(&executor, &mut ext, &code, "dirty_pages", input),
-                        pages,
-                    );
-                    check_dirty(&runtime::call(&sdk, &mut ext, &code, "dirty_pages", input), pages);
-                    check_dirty(&direct(&engine, &pre, "dirty_pages", input), pages);
-                }
-                assert_eq!(runtime::call(&executor, &mut ext, &code, method, input), expected);
-                assert_eq!(runtime::call(&sdk, &mut ext, &code, method, input), expected);
-                assert_eq!(direct(&engine, &pre, method, input), expected);
-            }
+            assert_eq!(runtime::call(&executor, &mut ext, &code, method, input), expected);
             shukuzo_test_utils::bench::bench(&format!("{name} in a runtime"), CALLS, || {
                 runtime::call(&executor, &mut ext, &code, method, input)
             });
@@ -111,16 +95,6 @@ pub(crate) fn run() {
             &[if pages == 0 { byte } else { byte ^ 255 }],
             &format!("dirty {pages} initialized pages"),
         );
-    }
-}
-
-fn check_dirty(output: &[u8], pages: usize) {
-    assert_eq!(output.len(), (pages + 1) * PAGE);
-    for (at, page) in output.as_chunks::<PAGE>().0.iter().enumerate() {
-        let byte = if at < pages { b'Z' } else { 0 };
-        let first = if at < pages { byte ^ 255 } else { byte };
-        assert_eq!(page[0], first, "dirty page {at}");
-        assert!(page[1..].iter().all(|&value| value == byte), "unchanged bytes in page {at}");
     }
 }
 

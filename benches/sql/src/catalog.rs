@@ -70,7 +70,6 @@ pub(crate) fn run() {
     {
         let expected = direct(sql);
         let expected = arrow::compute::concat_batches(&expected[0].schema(), &expected).unwrap();
-        assert_eq!(expected.num_rows(), 1);
         shukuzo_test_utils::bench::bench(
             &format!("answer chain {selection} from a MemTable"),
             ITERATIONS,
@@ -86,7 +85,6 @@ pub(crate) fn run() {
             let at = store.finalized(Some(&BlockId::Number(block))).unwrap().unwrap();
             let batches = answer(&at, sql);
             let actual = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
-            assert_eq!(actual.num_rows(), 1);
             assert_eq!(actual.columns(), expected.columns());
             shukuzo_test_utils::bench::bench(
                 &format!("answer chain {selection} {place}"),

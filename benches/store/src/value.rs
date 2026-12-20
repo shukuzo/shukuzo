@@ -10,7 +10,6 @@
 use redb::ReadableDatabase as _;
 use shukuzo_store::Store;
 
-use crate::generated;
 use crate::places::{self, Place};
 
 /// The keys a line reads one per call at its block.
@@ -62,7 +61,7 @@ pub(crate) fn run() {
     // The state database's share of the store's cache.
     let directory = shukuzo_test_utils::directory::scratch();
     let mut builder = redb::Database::builder();
-    let _ = builder.set_cache_size(generated::DATABASE_CACHE_BYTES);
+    let _ = builder.set_cache_size(crate::slice::DATABASE_CACHE_BYTES);
     let database = builder.create(directory.path().join("state.redb")).unwrap();
     let table = redb::TableDefinition::<&[u8], &[u8]>::new("state");
     let write = database.begin_write().unwrap();

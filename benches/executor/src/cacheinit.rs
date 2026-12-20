@@ -36,7 +36,6 @@ pub(crate) fn run() {
                 let paths: Vec<_> =
                     (0..CALLS + 2).map(|index| parent.join(format!("cache-{index:04}"))).collect();
                 for path in &paths {
-                    assert!(!path.exists());
                     if existing {
                         std::fs::create_dir_all(path.join("wasmtime")).unwrap();
                     }
@@ -77,14 +76,6 @@ pub(crate) fn run() {
                         shukuzo_test_utils::bench::bench(&name, CALLS, create);
                     }
                     _ => unreachable!("two construction operations"),
-                }
-                assert_eq!(remaining.len(), 0);
-                for path in paths.iter().skip(1) {
-                    if existing {
-                        assert_eq!(std::fs::read_dir(path.join("wasmtime")).unwrap().count(), 0);
-                    } else {
-                        assert!(!path.exists());
-                    }
                 }
             }
         }

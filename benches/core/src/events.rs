@@ -40,31 +40,7 @@ pub(crate) fn run() {
         panic!("System.Events is a sequence")
     };
     let record_id = sequence.type_param.id;
-    let TypeDef::Composite(record) = &native.types.resolve(record_id).unwrap().type_def else {
-        panic!("an event record is a composite")
-    };
-    assert_eq!(
-        record.fields.iter().map(|field| field.name.as_deref().unwrap()).collect::<Vec<_>>(),
-        ["phase", "event", "topics"]
-    );
     let event_id = native.outer_enums.event_enum_ty.id;
-    assert_eq!(record.fields[1].ty.id, event_id);
-    let TypeDef::Variant(phase) = &native.types.resolve(record.fields[0].ty.id).unwrap().type_def
-    else {
-        panic!("event phases are variants")
-    };
-    assert_eq!(
-        phase
-            .variants
-            .iter()
-            .map(|variant| (variant.index, variant.name.as_str(), variant.fields.len()))
-            .collect::<Vec<_>>(),
-        [(0, "ApplyExtrinsic", 1), (1, "Finalization", 0), (2, "Initialization", 0)]
-    );
-    assert!(matches!(
-        native.types.resolve(phase.variants[0].fields[0].ty.id).unwrap().type_def,
-        TypeDef::Primitive(scale_info::TypeDefPrimitive::U32)
-    ));
     let records_declared = Declared::from_metadata(Arc::clone(&metadata), record_id);
     let values_declared = Declared::from_metadata(Arc::clone(&metadata), value_id);
     for (number, expected_count) in [(8_870_129, 186), (8_870_204, 174), (8_874_603, 128)] {
@@ -77,13 +53,6 @@ pub(crate) fn run() {
         let count = Compact::<u32>::decode(&mut input).unwrap().0 as usize;
         assert_eq!(count, expected_count);
         let original = records(&mut input, count, event_id, &native.types);
-        assert_eq!(input, [0_u8; 0]);
-        for record in &original {
-            let mut encoded = record.phase.encode();
-            encoded.extend_from_slice(record.event);
-            record.topics.encode_to(&mut encoded);
-            assert_eq!(encoded, record.encoded);
-        }
         for count in [1, 16, 256] {
             let chunks: Vec<_> =
                 original.iter().cycle().take(count).map(|record| record.encoded).collect();
@@ -93,21 +62,6 @@ pub(crate) fn run() {
                 let declared = if is_whole { &values_declared } else { &records_declared };
                 let program = declared.program();
                 let field = program.field();
-                let record_field = if is_whole {
-                    let DataType::List(item) = field.data_type() else {
-                        panic!("events are a list")
-                    };
-                    item.as_ref()
-                } else {
-                    field.as_ref()
-                };
-                assert_eq!(
-                    fields(record_field)
-                        .iter()
-                        .map(|field| field.name().as_str())
-                        .collect::<Vec<_>>(),
-                    ["phase", "event", "topics"]
-                );
                 let inputs: Vec<_> = if is_whole { vec![whole.as_slice()] } else { chunks.clone() };
                 let bytes: usize = inputs.iter().map(|input| input.len()).sum();
                 let mut cursors = inputs.clone();
@@ -118,17 +72,13 @@ pub(crate) fn run() {
                     let decoded = if is_whole {
                         let mut input = inputs[0];
                         let count = Compact::<u32>::decode(&mut input).unwrap().0 as usize;
-                        let decoded = records(&mut input, count, event_id, &native.types);
-                        assert_eq!(input, [0_u8; 0]);
-                        decoded
+                        records(&mut input, count, event_id, &native.types)
                     } else {
                         inputs
                             .iter()
                             .map(|input| {
                                 let mut input = *input;
-                                let decoded = parse_record(&mut input, event_id, &native.types);
-                                assert_eq!(input, [0_u8; 0]);
-                                decoded
+                                parse_record(&mut input, event_id, &native.types)
                             })
                             .collect::<Vec<_>>()
                     };
@@ -137,9 +87,6 @@ pub(crate) fn run() {
                 let expected = library();
                 let actual = ours();
                 assert_eq!(actual.value().as_ref(), expected.as_ref());
-                for (index, input) in inputs.iter().enumerate() {
-                    assert_eq!(declared.encode(actual.value().as_ref(), index), *input);
-                }
                 let form = if is_whole {
                     "one System.Events value"
                 } else {

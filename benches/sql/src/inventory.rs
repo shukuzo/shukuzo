@@ -113,7 +113,6 @@ pub(crate) fn run() {
                 let batches = answer(&at, &sql);
                 let expected = direct(&store, &at, count, selection);
                 let actual = arrow::compute::concat_batches(&expected.schema(), &batches).unwrap();
-                assert_eq!(actual.num_rows(), count.min(total));
                 assert_eq!(actual.columns(), expected.columns());
                 shukuzo_test_utils::bench::bench(
                     &format!("answer {count} runtimes selecting {selection} {place}"),

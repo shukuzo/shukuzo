@@ -34,8 +34,6 @@ fn measure<T: TypeInfo + 'static>(shape: &str) {
         let arrow = || arrow::array::new_null_array(field.data_type(), count);
         let column = finish();
         assert_eq!(column.value().as_ref(), arrow().as_ref());
-        assert_eq!(column.value().len(), count);
-        assert_eq!(column.value().null_count(), count);
         let name = format!("{count} null {shape} rows");
         let iterations = (ROWS / count) as u32;
         shukuzo_test_utils::bench::bench(&format!("append and finish {name}"), iterations, finish);

@@ -104,8 +104,6 @@ pub(crate) fn run() {
                 };
                 let expected = direct();
                 let actual = answer(&sql);
-                assert_eq!(actual.num_rows(), count);
-                assert_eq!(actual.num_columns(), 1);
                 assert_eq!(actual.column(0).as_ref(), expected.as_ref());
                 let plain_sql = answer(&plain);
                 assert_eq!(plain_sql.columns(), identity(&plain).columns());

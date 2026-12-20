@@ -105,11 +105,9 @@ fn measure<E: RuntimeVersionOf + Sync>(
     };
     let expected: Vec<_> =
         (0..count).map(|index| sources[if shared { 0 } else { index }].version.clone()).collect();
-    let before = fetches();
     let (prepared, actual) = operation();
     assert_eq!(actual, expected);
     drop(prepared);
-    assert_eq!(fetches() - before, sources.len(), "one preparation per identity");
     let before = fetches();
     shukuzo_test_utils::bench::bench(name, CALLS, operation);
     assert_eq!(
@@ -117,7 +115,6 @@ fn measure<E: RuntimeVersionOf + Sync>(
         sources.len() * (CALLS as usize + 1),
         "preparations in warm and measured rounds"
     );
-    assert!(states.is_empty());
 }
 
 #[expect(

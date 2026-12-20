@@ -4,23 +4,18 @@ use std::sync::{Arc, Barrier};
 use arrow::array::{RecordBatchIterator, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use arrow_flight::FlightDescriptor;
 use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
-use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
+use arrow_flight::{FlightData, FlightDescriptor};
 use datafusion::common::DataFusionError;
-use futures::TryStreamExt as _;
+use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use prost::Message as _;
-use shukuzo_core::block::Block;
-use shukuzo_sql::boundary::ReadGate;
-use shukuzo_sql::flight::{self, Server};
+use shukuzo_sql::flight::Server;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
-use shukuzo_workers::pool::{self, Limits};
-use sp_runtime::generic::BlockId;
 use tokio::runtime::Runtime;
-use tonic::Request;
+use tonic::{Code, Request, Status};
 
 pub(crate) type Reader = Box<dyn RecordBatchReader + Send>;
 
@@ -59,73 +54,27 @@ pub(crate) fn runtime() -> Runtime {
 
 /// Worker-pool Flight SQL owner for SQL benchmarks.
 pub(crate) struct Head {
+    loopback: crate::loopback::Loopback,
     runtime: Arc<Runtime>,
-    server: Server,
-    #[expect(dead_code, reason = "keeps loopback Flight boundary tasks alive while serving")]
-    loopback: shukuzo_flight::flight::LocalFlight,
-    supervisor: tokio::task::JoinHandle<()>,
 }
 
 impl Head {
     pub(crate) fn new(store: Arc<Store>) -> Self {
         let runtime = Arc::new(runtime());
-        let cpus = core::num::NonZero::new(2).unwrap();
-        let limits = Limits {
-            query_memory: 2 << 30,
-            query_bytes: flight::QUERY_BYTES,
-            stack_bytes: flight::STACK_BYTES,
-            call_bytes: shukuzo_sql::boundary::CALL_BYTES,
-            cpus,
-            pre_fork: 2,
-        };
-        let gate = ReadGate::new(cpus);
-        let (pool, supervisor) =
-            pool::channel(&limits, flight::declaration_key(&store).unwrap()).unwrap();
-        let loader = flight::DeclarationLoader::new(
-            Arc::clone(&store),
-            gate.clone(),
-            runtime.handle().clone(),
-        );
-        let (_, running) = runtime.block_on(supervisor.start(|key| loader.load(key))).unwrap();
-        let supervisor = runtime.spawn(async move {
-            let mut stderr = std::io::stderr();
-            let _ = running.run(|key| loader.load(key), |_| {}, &mut stderr).await;
-        });
-        let (server, loopback) = shukuzo_flight::flight::loopback_server(
-            store,
-            pool,
-            gate,
-            runtime.handle().clone(),
-            4,
-            None,
-        );
-        Self { runtime, server, loopback, supervisor }
+        let loopback = crate::loopback::Loopback::new(store, &runtime, std::io::stderr());
+        Self { loopback, runtime }
     }
 
     pub(crate) fn server(&self) -> Server {
-        self.server.clone()
+        self.loopback.server()
     }
 
-    pub(crate) fn session(
-        &self,
-        at: Option<&BlockId<Block>>,
-        _bytes: usize,
-    ) -> Result<Option<Session>, DataFusionError> {
-        let at_header = at.map(|id| match id {
-            BlockId::Number(number) => format!("{number}"),
-            BlockId::Hash(hash) => format!("{hash:#x}"),
-        });
-        Ok(Some(Session {
+    pub(crate) fn session(&self, at: Option<u32>) -> Session {
+        Session {
             runtime: Arc::clone(&self.runtime),
-            server: self.server.clone(),
-            at_header,
-        }))
-    }
-}
-
-impl Drop for Head {
-    fn drop(&mut self) {
-        self.supervisor.abort();
+            server: self.server(),
+            at_header: at.map(|number| number.to_string()),
+        }
     }
 }
 
@@ -135,12 +84,21 @@ pub(crate) struct Session {
     at_header: Option<String>,
 }
 
+pub(crate) async fn data(
+    server: &Server,
+    request: Request<FlightDescriptor>,
+) -> Result<impl Stream<Item = Result<FlightData, Status>> + use<>, Status> {
+    let info = server.get_flight_info(request).await?.into_inner();
+    let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
+    let stream = server.do_get(Request::new(ticket)).await?.into_inner();
+    // Tonic consumes the final OK cost trailer on the wire.
+    Ok(stream.take_while(|item| {
+        core::future::ready(!matches!(item, Err(status) if status.code() == Code::Ok))
+    }))
+}
+
 impl Session {
-    pub(crate) fn execute(
-        &self,
-        sql: &str,
-        _parameters: Vec<datafusion::common::ScalarValue>,
-    ) -> Result<Reader, DataFusionError> {
+    pub(crate) fn execute(&self, sql: &str) -> Result<Reader, DataFusionError> {
         let descriptor = FlightDescriptor::new_cmd(
             CommandStatementQuery { query: sql.to_owned(), transaction_id: None }
                 .as_any()
@@ -151,22 +109,10 @@ impl Session {
             let _ = request.metadata_mut().insert("shukuzo-at", header.parse().unwrap());
         }
         let (schema, batches) = self.runtime.block_on(async {
-            let info = self
-                .server
-                .get_flight_info(request)
+            let stream = data(&self.server, request)
                 .await
-                .map_err(|status| DataFusionError::Execution(status.message().to_owned()))?
-                .into_inner();
-            let ticket = info.endpoint[0].ticket.clone().unwrap();
-            let stream = self
-                .server
-                .do_get(Request::new(ticket))
-                .await
-                .map_err(|status| DataFusionError::Execution(status.message().to_owned()))?
-                .into_inner();
-            let mut decoder = FlightDataDecoder::new(
-                stream.map_err(|status| FlightError::Tonic(Box::new(status))),
-            );
+                .map_err(|status| DataFusionError::Execution(status.message().to_owned()))?;
+            let mut decoder = FlightDataDecoder::new(stream.map_err(Into::into));
             let mut schema = None;
             let mut batches = Vec::new();
             while let Some(item) = decoder
@@ -186,13 +132,8 @@ impl Session {
     }
 }
 
-pub(crate) fn session(owner: &Head, head: Finalized) -> Result<Session, DataFusionError> {
-    let at = BlockId::Number(head.header().number);
-    Ok(owner.session(Some(&at), 0)?.expect("finalized head exists"))
-}
-
 pub(crate) fn plan(owner: &Head, head: &Finalized, sql: &str) -> Reader {
-    session(owner, head.clone()).unwrap().execute(sql, Vec::new()).unwrap()
+    owner.session(Some(head.header().number)).execute(sql).unwrap()
 }
 
 pub(crate) fn collect(reader: Reader) -> Vec<RecordBatch> {

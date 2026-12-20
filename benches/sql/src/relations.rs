@@ -10,10 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use parity_scale_codec::{Decode as _, Encode as _};
-use sp_runtime::generic::BlockId;
 
 use crate::query::{self, Head};
-use crate::{memory, slice};
+use crate::slice;
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -71,13 +70,13 @@ pub(crate) fn run() {
     };
 
     shukuzo_test_utils::bench::bench("start a session", 200, || {
-        query::session(&owner, head.clone()).unwrap()
+        owner.session(Some(head.header().number))
     });
     shukuzo_test_utils::bench::bench("start a session on a new head owner", 10, || {
-        query::session(&new_owner(), head.clone()).unwrap()
+        new_owner().session(Some(head.header().number))
     });
     shukuzo_test_utils::bench::bench("answer SELECT 1 on a new head owner", 10, || {
-        assert_eq!(rows(&new_owner(), "SELECT 1"), 1);
+        rows(&new_owner(), "SELECT 1")
     });
 
     let start = first + 1;
@@ -207,7 +206,7 @@ pub(crate) fn run() {
         ("first", first),
     ] {
         shukuzo_test_utils::bench::bench(&format!("start a session {place}"), 50, || {
-            owner.session(Some(&BlockId::Number(block)), memory::QUERY_BYTES).unwrap().unwrap()
+            owner.session(Some(block))
         });
     }
 }

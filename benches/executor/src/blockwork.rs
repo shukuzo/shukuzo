@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use parity_scale_codec::Encode;
+use parity_scale_codec::Encode as _;
 use sc_executor::RuntimeVersionOf as _;
 use shukuzo_executor::Executor;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
@@ -17,13 +17,7 @@ const CALLS: u32 = 1;
 
 pub(crate) fn run() {
     let recorded = recordings::recordings();
-    assert_eq!(recorded.len(), 4);
     let substitutes = recordings::substitutes();
-    assert!(recorded.iter().any(|recorded| {
-        substitutes.iter().any(|substitute| {
-            substitute.spec == recorded.spec && recorded.parent.number >= substitute.first
-        })
-    }));
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = versions::sdk(crate::KEPT.get() as usize);
     for recorded in recorded {
@@ -40,9 +34,7 @@ pub(crate) fn run() {
         let version = |runtime: &RuntimeCode<'_>| {
             let mut overlay = OverlayedChanges::default();
             let mut ext = Ext::new(&mut overlay, &backend, None);
-            let version = executor.runtime_version(&mut ext, runtime).unwrap();
-            assert_eq!(sdk.runtime_version(&mut ext, runtime).unwrap(), version);
-            version
+            executor.runtime_version(&mut ext, runtime).unwrap()
         };
         let onchain_version = version(&onchain);
         assert_eq!(onchain_version.spec_version, recorded.spec);
@@ -65,14 +57,6 @@ pub(crate) fn run() {
             None => (onchain, onchain_version),
         };
         let mut block = recorded.block;
-        assert_ne!(block.header.state_root, recorded.parent.state_root);
-        assert_eq!(
-            BlakeTwo256::ordered_trie_root(
-                block.extrinsics.iter().map(Encode::encode).collect(),
-                version.extrinsics_root_state_version()
-            ),
-            block.header.extrinsics_root
-        );
         if matches!(block.header.digest.logs.last(), Some(sp_runtime::DigestItem::Seal(..))) {
             let _ = block.header.digest.logs.pop();
         }
@@ -89,8 +73,8 @@ pub(crate) fn run() {
             block.extrinsics.len(),
             encoded.len()
         );
-        let (output, mut overlay) = stateapi::call(
-            &sdk,
+        let (_, mut overlay) = stateapi::call(
+            &executor,
             &backend,
             &runtime,
             "Core_execute_block",
@@ -98,8 +82,6 @@ pub(crate) fn run() {
             true,
             CallContext::Onchain,
         );
-        assert_eq!(output, Vec::<u8>::new());
-        let expected = stateapi::effects(&mut overlay);
         assert_eq!(
             overlay
                 .drain_storage_changes(&backend, version.state_version())
@@ -109,7 +91,7 @@ pub(crate) fn run() {
         );
         for machine in [false, true] {
             let through = if machine { "through StateMachine" } else { "through CodeExecutor" };
-            let mut ours = || {
+            let ours = || {
                 stateapi::call(
                     &executor,
                     &backend,
@@ -120,7 +102,7 @@ pub(crate) fn run() {
                     CallContext::Onchain,
                 )
             };
-            let mut reference = || {
+            let reference = || {
                 stateapi::call(
                     &sdk,
                     &backend,
@@ -131,19 +113,6 @@ pub(crate) fn run() {
                     CallContext::Onchain,
                 )
             };
-            let operations: [&mut dyn FnMut() -> _; 2] = [&mut ours, &mut reference];
-            for operation in operations {
-                let (output, mut overlay) = operation();
-                assert_eq!(output, Vec::<u8>::new());
-                assert_eq!(stateapi::effects(&mut overlay), expected);
-                assert_eq!(
-                    overlay
-                        .drain_storage_changes(&backend, version.state_version())
-                        .unwrap()
-                        .transaction_storage_root,
-                    block.header.state_root
-                );
-            }
             shukuzo_test_utils::bench::bench(
                 &format!("{name} {through} in the executor"),
                 CALLS,

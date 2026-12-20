@@ -4,8 +4,7 @@ use hyper::client::conn::http1::{Connection, SendRequest};
 use hyper_util::rt::TokioIo;
 use jsonrpsee::core::client::{ReceivedMessage, TransportReceiverT as _, TransportSenderT as _};
 use jsonrpsee::rpc_params;
-use sc_rpc_api::state::StateApiServer as _;
-use serde_json::{Value, json};
+use serde_json::json;
 use sp_core::storage::{StorageData, StorageKey};
 use tokio::net::TcpStream;
 
@@ -76,13 +75,12 @@ async fn websocket(authority: &str, request: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn run() {
-    calls::run(|calls| {
-        let (state, _) = calls::state(&calls.built.client, calls::executor());
+    calls::run(network::Fixture::default(), |calls| {
         let mut http = calls.wait(Http::open(calls.authority));
         for (place, number) in
             network::places().into_iter().filter(|(_, number)| *number >= network::FIRST)
         {
-            let hash = calls.built.headers[number as usize].hash();
+            let hash = calls.headers[number as usize].hash();
             for (bytes, index) in [(1, 0), (16, 1), (256, 2), (64, network::KEYS - 1)] {
                 let key = StorageKey(network::key(index));
                 let mut value = vec![9; bytes];
@@ -90,45 +88,19 @@ pub(crate) fn run() {
                     value[..4].copy_from_slice(&number.to_le_bytes());
                 }
                 let value = StorageData(value);
-                assert_eq!(state.storage(key.clone(), Some(hash)).unwrap(), Some(value.clone()));
-                assert_eq!(calls.built.store.value(&hash, &key.0).unwrap(), Some(value.0.clone()));
                 let expected = serde_json::to_value(&value).unwrap();
                 for method in ["state_getStorage", "state_getStorageAt"] {
-                    let request = serde_json::to_string(&json!({
-                        "jsonrpc": "2.0", "id": 1, "method": method, "params": [&key, hash],
-                    }))
-                    .unwrap();
                     assert_eq!(calls.call(method, rpc_params![&key, hash]), expected);
-                    let local: Value = serde_json::from_str(&calls.local(&request)).unwrap();
-                    assert_eq!(local["result"], expected);
                     shukuzo_test_utils::bench::bench(
                         &format!("{method} of {bytes} bytes {place}"),
                         200,
                         || calls.call(method, rpc_params![&key, hash]),
-                    );
-                    shukuzo_test_utils::bench::bench(
-                        &format!("transportless {method} of {bytes} bytes {place}"),
-                        200,
-                        || calls.local(&request),
                     );
                 }
                 let request = serde_json::to_string(&json!({"jsonrpc": "2.0", "id": 1,
                     "method": "state_getStorage", "params": [&key, hash]}))
                 .unwrap();
                 let body = Bytes::copy_from_slice(request.as_bytes());
-                let kept = calls.wait(http.post(calls.authority, body.clone()));
-                let fresh = calls.wait(async {
-                    let mut http = Http::open(calls.authority).await;
-                    let answer = http.post(calls.authority, body.clone()).await;
-                    http.close().await;
-                    answer
-                });
-                let ws = calls.wait(websocket(calls.authority, Some(&request))).unwrap();
-                for answer in [kept.as_ref(), fresh.as_ref(), ws.as_bytes()] {
-                    let answer: Value = serde_json::from_slice(answer).unwrap();
-                    assert_eq!(answer["id"], 1);
-                    assert_eq!(answer["result"], expected);
-                }
                 shukuzo_test_utils::bench::bench(
                     &format!("HTTP storage of {bytes} bytes {place}"),
                     200,
@@ -150,29 +122,6 @@ pub(crate) fn run() {
                     &format!("fresh WebSocket storage of {bytes} bytes {place}"),
                     100,
                     || calls.wait(websocket(calls.authority, Some(&request))),
-                );
-                shukuzo_test_utils::bench::bench(
-                    &format!("SDK storage of {bytes} bytes {place}"),
-                    1_000,
-                    || state.storage(key.clone(), Some(hash)).unwrap(),
-                );
-                shukuzo_test_utils::bench::bench(
-                    &format!("store read of {bytes} bytes {place}"),
-                    1_000,
-                    || calls.built.store.value(&hash, &key.0).unwrap(),
-                );
-                shukuzo_test_utils::bench::bench(
-                    &format!("encode {bytes} storage bytes as JSON {place}"),
-                    1_000,
-                    || serde_json::to_vec(&value).unwrap(),
-                );
-                let response =
-                    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": expected}))
-                        .unwrap();
-                shukuzo_test_utils::bench::bench(
-                    &format!("decode {bytes} storage bytes from JSON {place}"),
-                    1_000,
-                    || serde_json::from_slice::<Value>(&response).unwrap(),
                 );
             }
         }

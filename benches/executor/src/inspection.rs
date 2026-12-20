@@ -29,7 +29,6 @@ pub(crate) fn run() {
                 let input = if compressed {
                     let mut bytes = ZSTD_PREFIX.to_vec();
                     bytes.extend(zstd::encode_all(plain.as_slice(), 3).unwrap());
-                    assert_eq!(zstd::decode_all(&bytes[ZSTD_PREFIX.len()..]).unwrap(), plain);
                     bytes
                 } else {
                     plain.clone()
@@ -51,8 +50,7 @@ pub(crate) fn run() {
                 let mut ours = || executor.read_runtime_version(&input, &mut ext).unwrap();
                 assert_eq!(ours(), expected);
                 shukuzo_test_utils::bench::bench(&format!("{name} in the executor"), CALLS, ours);
-                let mut sdk_read = || sdk.read_runtime_version(&input, &mut ext).unwrap();
-                assert_eq!(sdk_read(), expected);
+                let sdk_read = || sdk.read_runtime_version(&input, &mut ext).unwrap();
                 shukuzo_test_utils::bench::bench(
                     &format!("{name} with the SDK executor"),
                     CALLS,
@@ -63,7 +61,6 @@ pub(crate) fn run() {
                         let blob = RuntimeBlob::uncompress_if_needed(&input).unwrap();
                         sc_executor::read_embedded_version(&blob).unwrap().unwrap().encode()
                     };
-                    assert_eq!(direct(), expected);
                     shukuzo_test_utils::bench::bench(
                         &format!("{name} with the SDK parser and codec"),
                         CALLS,

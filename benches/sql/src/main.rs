@@ -8,7 +8,8 @@ mod allocator;
 mod blocks;
 mod bodies;
 mod catalog;
-mod csv_output;
+#[path = "../../command.rs"]
+mod command;
 mod defaults;
 mod description;
 mod discovery;
@@ -19,13 +20,12 @@ mod functions;
 mod history;
 mod in_memory;
 mod inventory;
-mod json_output;
 mod lookup;
+#[path = "../../loopback.rs"]
+mod loopback;
 mod maps;
 mod memory;
 mod ordering;
-mod output;
-mod parquet_output;
 mod point;
 mod prefixes;
 mod prepared;
@@ -57,16 +57,6 @@ fn main() -> std::process::ExitCode {
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "main reads the arguments and opens the standard streams for the benchmark"
-    )]
-    let (arguments, program, output, errors) = (
-        std::env::args_os().skip(1).collect::<Vec<_>>(),
-        std::env::current_exe(),
-        std::io::stdout().lock(),
-        std::io::stderr().lock(),
-    );
     let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
         &[
             ("actions", actions::run),
@@ -79,9 +69,6 @@ fn main() -> std::process::ExitCode {
             ("relations", relations::run),
             ("in_memory", in_memory::run),
             ("exports", exports::run),
-            ("parquet", parquet_output::run),
-            ("json", json_output::run),
-            ("csv", csv_output::run),
             ("scalars", scalars::run),
             ("flight", flight::run),
             ("blocks", blocks::run),
@@ -101,5 +88,5 @@ fn main() -> std::process::ExitCode {
         ],
         &[],
     );
-    shukuzo_test_utils::bench::counts::main(&arguments, program, output, errors, &catalogue)
+    command::run(&catalogue)
 }

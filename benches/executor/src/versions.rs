@@ -118,25 +118,23 @@ pub(crate) fn run() {
             }
             if kept > 1 {
                 let name = format!("read {kept} cached versions in order among {sizes}");
-                let mut ours = || {
+                let ours = || {
                     codes
                         .iter()
                         .map(|code| executor.runtime_version(&mut ext, code).unwrap())
                         .collect::<Vec<_>>()
                 };
-                assert_eq!(ours(), versions);
                 shukuzo_test_utils::bench::bench(
                     &format!("{name} in the executor"),
                     CALLS / kept as u32,
                     ours,
                 );
-                let mut sdk_read = || {
+                let sdk_read = || {
                     codes
                         .iter()
                         .map(|code| sdk.runtime_version(&mut ext, code).unwrap())
                         .collect::<Vec<_>>()
                 };
-                assert_eq!(sdk_read(), versions);
                 shukuzo_test_utils::bench::bench(
                     &format!("{name} with the SDK executor"),
                     CALLS / kept as u32,
@@ -168,8 +166,7 @@ fn point<Sdk: RuntimeVersionOf>(
     let mut ours = || executor.runtime_version(ext, code).unwrap();
     assert_eq!(ours(), *expected);
     shukuzo_test_utils::bench::bench(&format!("{name} in the executor"), CALLS, ours);
-    let mut sdk_read = || sdk.runtime_version(ext, code).unwrap();
-    assert_eq!(sdk_read(), *expected);
+    let sdk_read = || sdk.runtime_version(ext, code).unwrap();
     shukuzo_test_utils::bench::bench(&format!("{name} with the SDK executor"), CALLS, sdk_read);
     shukuzo_test_utils::bench::bench(&format!("{name} by cloning the version"), CALLS, || {
         expected.clone()

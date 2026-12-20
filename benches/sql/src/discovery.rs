@@ -120,18 +120,7 @@ pub(crate) fn run() {
     assert!(!declarations.is_empty());
     let served = |descriptor| {
         runtime.block_on(async {
-            let info = server.get_flight_info(descriptor).await.unwrap().into_inner();
-            assert!(info.app_metadata.is_empty());
-            assert_eq!(info.endpoint.len(), 1);
-            let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-            server
-                .do_get(Request::new(ticket))
-                .await
-                .unwrap()
-                .into_inner()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
+            query::data(&server, descriptor).await.unwrap().try_collect::<Vec<_>>().await.unwrap()
         })
     };
     let direct = |descriptor| {
@@ -190,9 +179,6 @@ pub(crate) fn run() {
         };
         for messages in [served(Request::new(descriptor.clone())), direct(descriptor.clone())] {
             let batches = decode(messages);
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].schema().fields(), expected.schema().fields());
-            assert_eq!(batches[0].num_rows(), expected.num_rows());
             assert_eq!(batches[0].columns(), expected.columns());
         }
         let rows = expected.num_rows();

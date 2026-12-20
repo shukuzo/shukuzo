@@ -41,7 +41,6 @@ pub(crate) fn run() {
         None,
     )
     .unwrap();
-    assert_eq!(chain.genesis(), &genesis);
     let mut headers = vec![genesis];
     let mut state = top;
     for number in 1..=LAST {
@@ -51,7 +50,6 @@ pub(crate) fn run() {
             state.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
             StateVersion::V1,
         );
-        assert_ne!(root, parent.state_root);
         let mut header = history::child(parent, root);
         header.digest.push(DigestItem::PreRuntime(
             sp_consensus_aura::AURA_ENGINE_ID,

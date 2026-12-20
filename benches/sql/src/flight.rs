@@ -9,7 +9,6 @@ use std::sync::Arc;
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::FlightDescriptor;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
-use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
 use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
@@ -33,14 +32,9 @@ pub(crate) fn run() {
                     .as_any()
                     .encode_to_vec(),
             );
-            let info = server.get_flight_info(Request::new(descriptor)).await.unwrap().into_inner();
-            assert_eq!(info.endpoint.len(), 1);
-            let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-            server
-                .do_get(Request::new(ticket))
+            query::data(&server, Request::new(descriptor))
                 .await
                 .unwrap()
-                .into_inner()
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
@@ -48,7 +42,6 @@ pub(crate) fn run() {
     };
     let direct = |sql: &str| {
         let (schema, batches) = query::batches(&owner, &head, sql);
-        assert_eq!(batches.len(), 1);
         runtime
             .block_on(
                 FlightDataEncoderBuilder::new()

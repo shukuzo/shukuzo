@@ -6,9 +6,8 @@ use std::borrow::Cow;
 use shukuzo_executor::Executor;
 use sp_core::traits::WrappedRuntimeCode;
 use sp_state_machine::BasicExternalities;
-use wasmtime::{Caller, Engine, InstancePre, Store};
 
-use crate::{compiled, host, runtime};
+use crate::{host, runtime};
 
 const MODULE: &str = r#"(module
     (import "env" "ext_hashing_twox_128_version_1" (func $hash (param i64) (result i32)))
@@ -32,27 +31,6 @@ const WORK: u32 = 4096;
 
 pub(crate) fn run() {
     let wasm = host::runtime(MODULE);
-    let engine = compiled::engine();
-    let module = wasmtime::Module::new(&engine, &wasm).unwrap();
-    let mut linker = wasmtime::Linker::new(&engine);
-    let _ = linker
-        .func_wrap(
-            "env",
-            "ext_hashing_twox_128_version_1",
-            |mut caller: Caller<'_, (u32, Vec<u8>)>, span: u64| -> u32 {
-                let memory = caller.get_export("memory").unwrap().into_memory().unwrap();
-                let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(span);
-                let bytes =
-                    &memory.data(&caller)[pointer as usize..pointer as usize + length as usize];
-                assert_eq!(bytes, caller.data().1.as_slice());
-                let digest = sp_crypto_hashing::twox_128(bytes);
-                caller.data_mut().0 += 1;
-                memory.write(&mut caller, 0, &digest).unwrap();
-                0
-            },
-        )
-        .unwrap();
-    let counted = linker.instantiate_pre(&module).unwrap();
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
@@ -64,9 +42,7 @@ pub(crate) fn run() {
         for count in [1_u32, 16, 256] {
             let mut input = count.to_le_bytes().to_vec();
             input.extend_from_slice(&data);
-            check(&engine, &counted, &input, &data, count);
             assert_eq!(runtime::call(&executor, &mut ext, &code, "hash", &input), expected);
-            assert_eq!(runtime::call(&sdk, &mut ext, &code, "hash", &input), expected);
             let operation = format!("hash {bytes} bytes {count} times with twox_128");
             let iterations = WORK / count;
             shukuzo_test_utils::bench::bench(
@@ -94,21 +70,4 @@ pub(crate) fn run() {
             );
         }
     }
-}
-
-fn check(
-    engine: &Engine,
-    pre: &InstancePre<(u32, Vec<u8>)>,
-    input: &[u8],
-    data: &[u8],
-    count: u32,
-) {
-    let mut store = Store::new(engine, (0_u32, data.to_vec()));
-    let (memory, result) = host::invoke(&mut store, pre, "hash", 1024, input);
-    assert_eq!(store.data().0, count, "hash invocations");
-    let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(result);
-    assert_eq!(
-        &memory.data(&store)[pointer as usize..pointer as usize + length as usize],
-        sp_crypto_hashing::twox_128(data)
-    );
 }

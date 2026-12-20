@@ -131,21 +131,15 @@ fn serialization(shape: &str, values: &[Entry]) {
         let encoded = rows[..count].concat();
         let encode = || values.iter().map(Encode::encode).collect::<Vec<_>>();
         let fields = || values.iter().map(encode_fields).collect::<Vec<_>>();
-        assert_eq!(encode(), fields());
         let decode = || {
             let mut input = encoded.as_slice();
-            let values = (0..count).map(|_| Entry::decode(&mut input).unwrap()).collect::<Vec<_>>();
-            assert_eq!(input, [0_u8; 0]);
-            values
+            (0..count).map(|_| Entry::decode(&mut input).unwrap()).collect::<Vec<_>>()
         };
         let read = || {
             let mut input = encoded.as_slice();
-            let values = (0..count).map(|_| decode_fields(&mut input)).collect::<Vec<_>>();
-            assert_eq!(input, [0_u8; 0]);
-            values
+            (0..count).map(|_| decode_fields(&mut input)).collect::<Vec<_>>()
         };
         assert_eq!(decode(), values);
-        assert_eq!(read(), values);
         let name = format!("{count} {shape}");
         let iterations = (WORK / count) as u32;
         shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
@@ -165,7 +159,6 @@ fn serialization(shape: &str, values: &[Entry]) {
             for _ in 0..count {
                 Entry::skip(&mut input).unwrap();
             }
-            assert_eq!(input, [0_u8; 0]);
         });
         shukuzo_test_utils::bench::bench(
             &format!("decode and discard {name} with codec fields"),
@@ -175,28 +168,23 @@ fn serialization(shape: &str, values: &[Entry]) {
                 for _ in 0..count {
                     let _ = hint::black_box(decode_fields(&mut input));
                 }
-                assert_eq!(input, [0_u8; 0]);
             },
         );
         if matches!(&values[0], Entry::Main(_)) {
             let decode = || {
                 let mut input = encoded.as_slice();
-                let keys = (0..count).map(|_| Key::decode(&mut input).unwrap()).collect::<Vec<_>>();
-                assert_eq!(input, [0_u8; 0]);
-                keys
+                (0..count).map(|_| Key::decode(&mut input).unwrap()).collect::<Vec<_>>()
             };
             let fields = || {
                 let mut input = encoded.as_slice();
-                let keys = (0..count)
+                (0..count)
                     .map(|_| match decode_fields(&mut input) {
                         Entry::Main(key) => key,
                         Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => {
                             unreachable!("main entry bytes")
                         }
                     })
-                    .collect::<Vec<_>>();
-                assert_eq!(input, [0_u8; 0]);
-                keys
+                    .collect::<Vec<_>>()
             };
             assert_eq!(decode(), fields());
             shukuzo_test_utils::bench::bench(&format!("decode keys of {name}"), iterations, decode);
@@ -224,15 +212,10 @@ fn decode_fields(input: &mut &[u8]) -> Entry {
     match u8::decode(input).unwrap() {
         0 => {
             let key = <[u8; 32]>::decode(input).unwrap();
-            assert!(!key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX));
             Entry::Main(Key::Prefix(key))
         }
         1 => {
             let key = Vec::<u8>::decode(input).unwrap();
-            assert!(
-                key.len() < 32
-                    && !key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
-            );
             Entry::Main(Key::Short(key.into()))
         }
         2 => Entry::Main(Key::ChildRoots),

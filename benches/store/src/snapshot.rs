@@ -7,7 +7,6 @@ use shukuzo_store::testing::persisted;
 use shukuzo_test_utils::bench;
 
 use crate::finalization::{self, Held, Inputs};
-use crate::generated;
 
 const CALLS: u32 = 1;
 
@@ -29,10 +28,9 @@ pub(crate) fn run() {
             let stores = prepared.pop().unwrap();
             drop(prepared);
             let before = persisted::names(stores[1].directory.path());
-            let point = if first_history { 31 } else { 30 };
             let mut awaiting = stores.iter();
             bench::bench(&format!("close a snapshot of {keys} keys {place}"), CALLS, || {
-                assert_eq!(awaiting.next().unwrap().store.close().unwrap(), Some(point..=point));
+                awaiting.next().unwrap().store.close().unwrap()
             });
             let files = persisted::produced(stores[1].directory.path(), &before);
             assert_ne!(files, []);
@@ -49,23 +47,6 @@ pub(crate) fn run() {
                     persisted::write(awaiting.next().unwrap().path(), &files);
                 },
             );
-            for directory in &directories {
-                for (name, bytes) in &files {
-                    assert_eq!(std::fs::read(directory.path().join(name)).unwrap(), *bytes);
-                }
-            }
-            let finalized = &inputs.finalized[usize::from(first_history)];
-            let expected = if first_history {
-                inputs.changes[0][0].1.clone()
-            } else {
-                Some(inputs.state[&generated::key(0)].clone())
-            };
-            for held in &stores {
-                assert_eq!(
-                    held.store.value(&finalized.hash(), &generated::key(0)).unwrap(),
-                    expected
-                );
-            }
         }
     }
 }

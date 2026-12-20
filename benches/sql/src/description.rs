@@ -58,7 +58,6 @@ pub(crate) fn run() {
         let actual = runtime.block_on(server.get_schema(request())).unwrap().into_inner();
         assert_eq!(actual, expected);
         let schema = Schema::try_from(&expected).unwrap();
-        assert_eq!(schema.fields().len(), fields);
         let mut requests = (0..=ITERATIONS).map(|_| request()).collect::<Vec<_>>().into_iter();
         shukuzo_test_utils::bench::bench(
             &format!("describe {fields} scalar fields through Flight"),

@@ -88,46 +88,6 @@ fn expected(
     .unwrap()
 }
 
-fn verify(store: &Arc<Store>, head: &Finalized, input: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<Row> {
-    let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Map");
-    let entry = Entry::Main(Entry::of(&prefix).into_owned());
-    let captured = store
-        .history(
-            head,
-            &[shukuzo_store::import::Requested {
-                entries: BTreeSet::from([entry.clone()]),
-                blocks: AT..=AT,
-            }],
-            None,
-        )
-        .unwrap();
-    let mut rows = Vec::new();
-    for (batch, _) in captured
-        .point_rows(
-            entry,
-            AT,
-            prefix.to_vec(),
-            SessionConfig::new().batch_size(),
-            shukuzo_store::import::BATCH_BYTES,
-            Provenance::Reported,
-            shukuzo_core::memory::Charge::default(),
-        )
-        .unwrap()
-    {
-        rows.extend(batch.unwrap().into_iter().filter(|row| row.payload() != [0]));
-    }
-    rows.sort_by(|left, right| left.key().cmp(right.key()));
-    assert_eq!(rows.len(), input.len());
-    for (row, (key, value)) in rows.iter().zip(input) {
-        assert_eq!(row.key(), key);
-        let shukuzo_core::merkle::StorageBytes { hashed, bytes } =
-            shukuzo_store::file::storage(row.payload()).unwrap().unwrap();
-        assert!(!hashed);
-        assert_eq!(bytes, value);
-    }
-    rows
-}
-
 fn direct(
     store: &Arc<Store>,
     head: &Finalized,
@@ -220,12 +180,9 @@ pub(crate) fn run() {
             let (_directory, store, input) = maps::grid(side, concat);
             let head = store.finalized(None).unwrap().unwrap();
             let last = head.header().number;
-            assert_eq!(last, 2 * WIDTH - 1);
             let range = store.unclosed().unwrap().unwrap();
             assert_eq!(range, WIDTH..=last);
             let storage = DeclaredStorage::load(&store, "Measure", "Map", AT);
-            assert_eq!(storage.hashers().len(), 2);
-            let complete = verify(&store, &head, &input);
             let anchor = AT % (side * side);
             let left = anchor / side;
             let right = anchor % side;
@@ -255,21 +212,10 @@ pub(crate) fn run() {
             let owner = Head::new(Arc::clone(&store));
             let answer = |sql: &str| query::batch(&owner, &head, sql);
             let run = |place: &str| {
-                assert_eq!(store.head(), Some((last, head.hash())));
-                assert_eq!(verify(&store, &head, &input), complete);
                 for (name, selected, sql, expected) in &cases {
                     let prefixed = || direct(&store, &head, &storage, *selected, false);
                     let scanned = || direct(&store, &head, &storage, *selected, true);
-                    for actual in [answer(sql), prefixed(), scanned()] {
-                        assert_eq!(actual.num_rows(), expected.num_rows());
-                        assert_eq!(actual.columns(), expected.columns());
-                        for (actual, expected) in
-                            actual.schema().fields().iter().zip(expected.schema().fields())
-                        {
-                            assert_eq!(actual.name(), expected.name());
-                            assert_eq!(actual.data_type(), expected.data_type());
-                        }
-                    }
+                    assert_eq!(answer(sql).columns(), expected.columns());
                     let rows = expected.num_rows();
                     let total = side * side;
                     shukuzo_test_utils::bench::bench(

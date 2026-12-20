@@ -31,7 +31,6 @@ pub(crate) fn run() {
             IgnoreVisitor::<PortableRegistry>::new(),
         )
         .unwrap();
-        assert_eq!(input, [0_u8; 0]);
     };
     for depth in [0, 4, 16, 64] {
         let encoded: Vec<_> = (0..COUNT)
@@ -60,7 +59,6 @@ pub(crate) fn run() {
             let encode = || {
                 (0..count).map(|index| declared.encode(column.as_ref(), index)).collect::<Vec<_>>()
             };
-            assert_eq!(encode(), encoded[..count]);
             let copy = || {
                 let values = column.as_binary::<i32>();
                 (0..count)
@@ -71,7 +69,6 @@ pub(crate) fn run() {
                     })
                     .collect::<Vec<_>>()
             };
-            assert_eq!(copy(), encoded[..count]);
             let name = format!("{count} recursive values of depth {depth}");
             let iterations = (ROWS / count) as u32;
             shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);

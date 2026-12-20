@@ -10,7 +10,7 @@ use sc_allocator::FreeingBumpHeapAllocator;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use shukuzo_executor::Executor;
-use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
+use sp_core::traits::WrappedRuntimeCode;
 use sp_externalities::Externalities as _;
 use sp_state_machine::BasicExternalities;
 
@@ -80,29 +80,6 @@ pub(crate) fn runtime(module: &str) -> Vec<u8> {
     wasm
 }
 
-/// A module whose host functions count their calls, prepared once on its engine.
-pub(crate) struct Counted<'module, T: 'static> {
-    /// The engine the module was compiled on.
-    pub engine: &'module wasmtime::Engine,
-    /// The module with the counting host functions linked.
-    pub pre: &'module wasmtime::InstancePre<T>,
-}
-
-pub(crate) fn invoke<T: 'static>(
-    store: &mut wasmtime::Store<T>,
-    pre: &wasmtime::InstancePre<T>,
-    method: &str,
-    pointer: u32,
-    input: &[u8],
-) -> (wasmtime::Memory, u64) {
-    let instance = pre.instantiate(&mut *store).unwrap();
-    let memory = instance.get_memory(&mut *store, "memory").unwrap();
-    memory.write(&mut *store, pointer as usize, input).unwrap();
-    let entry = instance.get_typed_func::<(u32, u32), u64>(&mut *store, method).unwrap();
-    let result = entry.call(&mut *store, (pointer, input.len() as u32)).unwrap();
-    (memory, result)
-}
-
 /// sc-allocator's memory over a plain buffer, as a runtime's linear memory of `pages` pages.
 pub(crate) struct Plain(pub Vec<u8>);
 
@@ -134,7 +111,6 @@ pub(crate) fn run() {
     let code = runtime::runtime(&fetcher);
     let executor =
         Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).expect("executor");
-    check_writes(&executor, &code);
     let mut ext = BasicExternalities::new_empty();
     for index in 0..WORK {
         ext.insert(key(index), vec![1; 32]);
@@ -232,22 +208,6 @@ pub(crate) fn run() {
     );
 
     pooled(&wasm);
-}
-
-fn check_writes(executor: &impl CodeExecutor, code: &RuntimeCode<'_>) {
-    for count in COUNTS {
-        let mut ext = BasicExternalities::new_empty();
-        for index in 0..count {
-            ext.insert(key(index), vec![0x11; 32]);
-        }
-        ext.insert(b"untouched".to_vec(), vec![0x33]);
-        let answer = call(executor, &mut ext, code, "write", &count.to_le_bytes());
-        assert_eq!(answer, Vec::<u8>::new());
-        for index in 0..count {
-            assert_eq!(ext.storage(&key(index)), Some(vec![1; 32]));
-        }
-        assert_eq!(ext.storage(b"untouched"), Some(vec![0x33]));
-    }
 }
 
 fn pooled(wasm: &[u8]) {

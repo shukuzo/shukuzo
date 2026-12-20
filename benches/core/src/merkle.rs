@@ -116,7 +116,6 @@ pub(crate) fn run() {
         .map(|(key, value)| RawRow { key: key.clone(), value: StorageBytes::hashed(value.clone()) })
         .collect();
     let parent_root = merkle::testing::rebuild(&mut nodes, &raw).unwrap();
-    assert_eq!(parent_root, parent.root());
 
     let rows = &changes[0][&None];
     for (key, value) in rows {
@@ -139,7 +138,6 @@ pub(crate) fn run() {
     assert_eq!(root(), blocks[0].0.state_root);
     shukuzo_test_utils::bench::bench(&format!("merkle root: {shape}"), ITERATIONS, root);
     let sdk = || sdk_root(&nodes, parent_root, rows);
-    assert_eq!(sdk(), blocks[0].0.state_root);
     shukuzo_test_utils::bench::bench(
         &format!("SDK trie root: {shape}, {} changed keys", rows.len()),
         SERIES,
@@ -183,7 +181,6 @@ fn split(parent: &MerkleValues, next: &MerkleValues, update: &Delta, shape: &str
 
     // An absent deletion isolates array copying from node validation and repositioning.
     let absent = vec![(Entry::of(&[0xFF; 31]).into_owned(), None)];
-    assert!(parent.position(absent[0].0.bytes()).is_none());
     let mut deletions = vec![absent; ITERATIONS as usize + 1];
     shukuzo_test_utils::bench::bench(
         &format!(

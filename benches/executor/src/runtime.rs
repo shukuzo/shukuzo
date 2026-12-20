@@ -1,11 +1,9 @@
-//! The recorded Finney runtimes compiled, loaded from the compile cache and called, through the
-//! executor as the node builds it and beside the SDK's executor doing the same.
+//! Calls to the recorded Finney runtimes beside the SDK executor.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use sc_executor::{HeapAllocStrategy, RuntimeVersionOf as _, WasmExecutor};
-use sc_executor_common::runtime_blob::RuntimeBlob;
+use sc_executor::{HeapAllocStrategy, WasmExecutor};
 use shukuzo_executor::Executor;
 use sp_core::traits::{CallContext, CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -37,48 +35,13 @@ pub(crate) fn run() {
         let _ = codes.insert(recorded.spec, WrappedRuntimeCode(Cow::Owned(code)));
     }
     let mut ext = BasicExternalities::new_empty();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let cache = directory.path();
 
     shukuzo_test_utils::bench::bench("create an executor", 10, || {
         Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).expect("executor")
     });
     shukuzo_test_utils::bench::bench("create the SDK executor", 10, sdk);
-    let (smallest, largest) = (codes.first_key_value(), codes.last_key_value());
-    for (spec, code) in [smallest, largest].into_iter().flatten() {
-        shukuzo_test_utils::bench::bench(&format!("compile the spec {spec} runtime"), 1, || {
-            let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None);
-            let version = executor.expect("executor").runtime_version(&mut ext, &runtime(code));
-            assert_eq!(version.expect("version").spec_version, *spec);
-        });
-    }
-    if let Some((spec, code)) = smallest {
-        shukuzo_test_utils::bench::bench(
-            &format!("compile the spec {spec} runtime with the SDK executor"),
-            1,
-            || sdk().runtime_version(&mut ext, &runtime(code)).expect("version"),
-        );
-    }
-    if let Some((spec, code)) = largest {
-        let _ = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, Some(cache))
-            .expect("executor")
-            .runtime_version(&mut ext, &runtime(code))
-            .expect("version");
-        shukuzo_test_utils::bench::bench(
-            &format!("load the spec {spec} runtime from the compile cache"),
-            3,
-            || {
-                Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, Some(cache))
-                    .expect("executor")
-                    .runtime_version(&mut ext, &runtime(code))
-                    .expect("version")
-            },
-        );
-        preparation(*spec, &code.0);
-    }
-
-    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, Some(cache))
-        .expect("executor");
+    let executor =
+        Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).expect("executor");
     let sdk = sdk();
     for (newest, (spec, code)) in codes.iter().rev().take(2).enumerate() {
         let code = runtime(code);
@@ -95,37 +58,6 @@ pub(crate) fn run() {
             );
         }
     }
-}
-
-fn preparation(spec: u32, code: &[u8]) {
-    shukuzo_test_utils::bench::bench(&format!("hash the spec {spec} runtime code"), 3, || {
-        BlakeTwo256::hash(code)
-    });
-    // reason: parsing hands its trees to serialization, so their destruction is counted only
-    // when serialization consumes them, rather than in both operations.
-    let mut blobs = Vec::with_capacity(2);
-    shukuzo_test_utils::bench::bench(&format!("parse the spec {spec} runtime"), 1, || {
-        blobs.push(RuntimeBlob::uncompress_if_needed(code).expect("runtime blob"));
-    });
-    let mut blobs = blobs.into_iter();
-    shukuzo_test_utils::bench::bench(
-        &format!("prepare and serialize the spec {spec} runtime"),
-        1,
-        || {
-            let blob = blobs.next().expect("one tree for each call");
-            let version = sc_executor::read_embedded_version(&blob).expect("embedded version");
-            (version, serialize(blob))
-        },
-    );
-}
-
-fn serialize(mut blob: RuntimeBlob) -> Vec<u8> {
-    blob.convert_memory_import_into_export().expect("memory");
-    blob.setup_memory_according_to_heap_alloc_strategy(HeapAllocStrategy::Static {
-        extra_pages: crate::HEAP_PAGES,
-    })
-    .expect("static heap");
-    blob.serialize()
 }
 
 /// `code` as the state's `:code` with no `:heappages`.
