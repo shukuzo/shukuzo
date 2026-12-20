@@ -317,12 +317,16 @@ impl RemoteClient {
         system: Arc<RemoteSystem>,
         on_fatal: OnFatal,
     ) -> Result<WakeupThread, BoundaryError> {
+        let initial = self.shared_page.snapshot();
+        system.notify_sync_update(&initial);
+        self.executor.notify_forms_ready(initial.forms_seq);
+        let tracker = ChainTracker::from_snapshot(&initial);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()
             .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
-        let client = Arc::clone(self);
+        let wakeup = WakeupLoop { client: Arc::clone(self), pool, system, on_fatal, tracker };
         #[expect(
             clippy::disallowed_methods,
             reason = "WakeupThread owns and joins its dedicated OS thread on stop and drop"
@@ -330,9 +334,7 @@ impl RemoteClient {
         let handle = std::thread::Builder::new()
             .name(String::from("remote-wakeup"))
             .stack_size(crate::rpc::server::RPC_THREAD_STACK_BYTES)
-            .spawn(move || {
-                runtime.block_on(run_wakeup_loop(client, pool, system, on_fatal, shutdown_receiver))
-            })
+            .spawn(move || runtime.block_on(run_wakeup_loop(wakeup, shutdown_receiver)))
             .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         Ok(WakeupThread { shutdown: Some(shutdown_sender), handle: Some(handle) })
     }
@@ -628,17 +630,23 @@ enum WakeReason {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_wakeup_loop(
+struct WakeupLoop {
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
     system: Arc<RemoteSystem>,
     on_fatal: OnFatal,
+    tracker: ChainTracker,
+}
+
+#[cfg(target_os = "linux")]
+async fn run_wakeup_loop(
+    mut wakeup: WakeupLoop,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), BoundaryError> {
-    match run_wakeup_inner(&client, &pool, &system, &mut shutdown).await {
+    match run_wakeup_inner(&mut wakeup, &mut shutdown).await {
         Ok(()) => Ok(()),
         Err(error) => {
-            on_fatal(&error);
+            (wakeup.on_fatal)(&error);
             if matches!(error, BoundaryError::Frame(FrameError::Closed)) {
                 Ok(())
             } else {
@@ -650,9 +658,7 @@ async fn run_wakeup_loop(
 
 #[cfg(target_os = "linux")]
 async fn run_wakeup_inner(
-    client: &RemoteClient,
-    pool: &RemotePool,
-    system: &RemoteSystem,
+    wakeup: &mut WakeupLoop,
     shutdown: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), BoundaryError> {
     #[expect(
@@ -660,43 +666,40 @@ async fn run_wakeup_inner(
         reason = "tokio 1.53 deprecates AsyncFd::with_interest in favor of unsafe register_with_interest; shukuzo-node forbids unsafe_code and BorrowedFd keeps the wakeup fd open for the AsyncFd lifetime"
     )]
     let async_fd = tokio::io::unix::AsyncFd::with_interest(
-        client.shared_page.wakeup_fd(),
+        wakeup.client.shared_page.wakeup_fd(),
         tokio::io::Interest::READABLE,
     )
     .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
 
-    let initial = client.shared_page.snapshot();
-    system.notify_sync_update(&initial);
-    let mut tracker = ChainTracker::from_snapshot(&initial);
-    drain_wakeup_fd(&client.shared_page)?;
-    client.dispatch_snapshot(
-        &mut tracker,
-        &client.shared_page.snapshot(),
-        pool,
-        system,
+    drain_wakeup_fd(&wakeup.client.shared_page)?;
+    wakeup.client.dispatch_snapshot(
+        &mut wakeup.tracker,
+        &wakeup.client.shared_page.snapshot(),
+        &wakeup.pool,
+        &wakeup.system,
         WakeSource::SharedPage,
     )?;
 
     // Bound: exits when shutdown is signaled or a boundary error terminates the loop.
     loop {
-        match await_wakeup(&async_fd, pool, shutdown).await? {
+        match await_wakeup(&async_fd, &wakeup.pool, shutdown).await? {
             WakeReason::Shutdown => return Ok(()),
             WakeReason::EventFd => {
-                drain_wakeup_fd(&client.shared_page)?;
-                client.dispatch_snapshot(
-                    &mut tracker,
-                    &client.shared_page.snapshot(),
-                    pool,
-                    system,
+                drain_wakeup_fd(&wakeup.client.shared_page)?;
+                wakeup.client.dispatch_snapshot(
+                    &mut wakeup.tracker,
+                    &wakeup.client.shared_page.snapshot(),
+                    &wakeup.pool,
+                    &wakeup.system,
                     WakeSource::SharedPage,
                 )?;
             }
             WakeReason::Watcher => {
-                client.dispatch_snapshot(
-                    &mut tracker,
-                    &client.shared_page.snapshot(),
-                    pool,
-                    system,
+                wakeup.client.dispatch_snapshot(
+                    &mut wakeup.tracker,
+                    &wakeup.client.shared_page.snapshot(),
+                    &wakeup.pool,
+                    &wakeup.system,
                     WakeSource::Watcher,
                 )?;
             }

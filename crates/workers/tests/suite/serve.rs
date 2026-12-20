@@ -64,71 +64,74 @@ fn assert_serving_isolation() {
 fn run_burst_64_threads() -> (u64, u64, u64) {
     let floor = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
     let reserve_before = shukuzo_allocator::reserve_bytes();
-    // Pre-settle stack headroom for 64 concurrent threads before spawning them.
-    assert!(shukuzo_allocator::settle(BURST_THREADS * THREAD_STACK_BYTES));
     let peak_data = core::sync::atomic::AtomicUsize::new(0);
     let peak_soft = core::sync::atomic::AtomicUsize::new(0);
     let barrier = Barrier::new(BURST_THREADS);
 
     // Wave 1: synchronized 64-thread 320 MiB allocate / check / drop cycles.
     std::thread::scope(|scope| {
-        for thread_idx in 0..BURST_THREADS {
-            let barrier = &barrier;
-            let peak_data = &peak_data;
-            let peak_soft = &peak_soft;
-            let _ = std::thread::Builder::new()
-                .stack_size(THREAD_STACK_BYTES)
-                .spawn_scoped(scope, move || {
-                    for round in 0..BURST_ROUNDS {
-                        let _ = barrier.wait();
-                        let mut buffer = vec![0_u8; PER_THREAD_BYTES];
-                        // Touch pages across the allocation to commit mappings.
-                        let fill = u8::try_from((thread_idx + round) & 0xFF).unwrap();
-                        for offset in (0..buffer.len()).step_by(65_536) {
-                            buffer[offset] = fill;
-                        }
-                        let _ = hint::black_box(&buffer);
-                        let _ = barrier.wait();
-                        if thread_idx == 0 {
-                            let data = shukuzo_allocator::data_bytes().unwrap();
-                            let soft = usize::try_from(
-                                process::getrlimit(Resource::Data).current.unwrap(),
-                            )
-                            .unwrap();
-                            assert!(
-                                data <= soft,
-                                "data_bytes {data} exceeded soft RLIMIT_DATA {soft} during burst"
-                            );
-                            let _ =
-                                peak_data.fetch_max(data, core::sync::atomic::Ordering::Relaxed);
-                            let _ =
-                                peak_soft.fetch_max(soft, core::sync::atomic::Ordering::Relaxed);
-                        }
-                        let _ = barrier.wait();
-                        drop(buffer);
-                        let _ = barrier.wait();
-                    }
-                    // Wave 2: staggered concurrent allocate vs deallocate across all 64 threads.
-                    for round in 0..BURST_ROUNDS {
-                        let _ = barrier.wait();
-                        if (thread_idx + round) % 2 == 0 {
-                            let mut buffer = vec![0xA5_u8; PER_THREAD_BYTES];
-                            let _ = hint::black_box(&mut buffer);
+        shukuzo_allocator::try_granted(BURST_THREADS * THREAD_STACK_BYTES, || -> Result<(), ()> {
+            for thread_idx in 0..BURST_THREADS {
+                let barrier = &barrier;
+                let peak_data = &peak_data;
+                let peak_soft = &peak_soft;
+                let _ = std::thread::Builder::new()
+                    .stack_size(THREAD_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        for round in 0..BURST_ROUNDS {
+                            let _ = barrier.wait();
+                            let mut buffer = vec![0_u8; PER_THREAD_BYTES];
+                            // Touch pages across the allocation to commit mappings.
+                            let fill = u8::try_from((thread_idx + round) & 0xFF).unwrap();
+                            for offset in (0..buffer.len()).step_by(65_536) {
+                                buffer[offset] = fill;
+                            }
+                            let _ = hint::black_box(&buffer);
+                            let _ = barrier.wait();
+                            if thread_idx == 0 {
+                                let data = shukuzo_allocator::data_bytes().unwrap();
+                                let soft = usize::try_from(
+                                    process::getrlimit(Resource::Data).current.unwrap(),
+                                )
+                                .unwrap();
+                                assert!(
+                                    data <= soft,
+                                    "data_bytes {data} exceeded soft RLIMIT_DATA {soft} during burst"
+                                );
+                                let _ = peak_data
+                                    .fetch_max(data, core::sync::atomic::Ordering::Relaxed);
+                                let _ = peak_soft
+                                    .fetch_max(soft, core::sync::atomic::Ordering::Relaxed);
+                            }
+                            let _ = barrier.wait();
                             drop(buffer);
-                        } else {
-                            let mut first = vec![0x5A_u8; PER_THREAD_BYTES / 2];
-                            let mut second = vec![0x3C_u8; PER_THREAD_BYTES / 2];
-                            let _ = hint::black_box((&mut first, &mut second));
-                            drop(first);
-                            drop(second);
+                            let _ = barrier.wait();
                         }
-                    }
-                })
-                .unwrap();
-        }
+                        // Wave 2: staggered concurrent allocate vs deallocate across all 64 threads.
+                        for round in 0..BURST_ROUNDS {
+                            let _ = barrier.wait();
+                            if (thread_idx + round) % 2 == 0 {
+                                let mut buffer = vec![0xA5_u8; PER_THREAD_BYTES];
+                                let _ = hint::black_box(&mut buffer);
+                                drop(buffer);
+                            } else {
+                                let mut first = vec![0x5A_u8; PER_THREAD_BYTES / 2];
+                                let mut second = vec![0x3C_u8; PER_THREAD_BYTES / 2];
+                                let _ = hint::black_box((&mut first, &mut second));
+                                drop(first);
+                                drop(second);
+                            }
+                        }
+                    })
+                    .unwrap();
+            }
+            Ok(())
+        })
+        .expect("burst thread stack grant must succeed")
+        .unwrap();
     });
 
-    assert!(shukuzo_allocator::settle(0), "post-burst settle(0) must succeed");
+    assert!(shukuzo_allocator::settle(), "post-burst settle must succeed");
     let final_soft = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
     let final_data = shukuzo_allocator::data_bytes().unwrap();
     assert!(

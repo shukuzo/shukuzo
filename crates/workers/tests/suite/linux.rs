@@ -136,7 +136,7 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
         if first.addr() < second.addr() { (first, second) } else { (second, first) };
     drop(high);
     assert!(low.grow_in_place(96 << 20), "48 MiB to 96 MiB realloc must expand in place");
-    assert!(shukuzo_allocator::settle(0), "post-realloc settle must succeed");
+    assert!(shukuzo_allocator::settle(), "post-realloc settle must succeed");
     assert_eq!(
         shukuzo_allocator::reserve_bytes(),
         reserve_before,
@@ -151,18 +151,26 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
         initial,
         "dropping reallocated buffer must restore soft RLIMIT_DATA"
     );
-    // Exercise the public granted() primitive directly over a raw anonymous mapping.
+    // Exercise the public granted() and try_granted() primitives directly over raw anonymous mappings.
     let direct = 80 << 20;
-    assert!(!shukuzo_allocator::settle(crate::BUDGET.query_memory));
-    assert!(shukuzo_allocator::settle(direct));
-    let reserved = process::getrlimit(Resource::Data).current;
-    assert!(shukuzo_allocator::settle(1));
-    assert_eq!(process::getrlimit(Resource::Data).current, reserved);
-    assert!(!shukuzo_allocator::settle(crate::BUDGET.query_memory));
-    assert!(shukuzo_allocator::settle(0));
+    assert!(
+        shukuzo_allocator::try_granted(crate::BUDGET.query_memory, || Ok::<(), ()>(())).is_none()
+    );
+    let reserved = shukuzo_allocator::try_granted(direct, || {
+        let reserved = process::getrlimit(Resource::Data).current;
+        assert!(shukuzo_allocator::try_granted(1, || Ok::<(), ()>(())).is_some());
+        assert_eq!(process::getrlimit(Resource::Data).current, reserved);
+        assert!(
+            shukuzo_allocator::try_granted(crate::BUDGET.query_memory, || Ok::<(), ()>(()))
+                .is_none()
+        );
+        Ok::<_, ()>(reserved)
+    })
+    .expect("direct try_granted() probe must succeed")
+    .unwrap();
     assert_eq!(process::getrlimit(Resource::Data).current, Some(u64::try_from(initial).unwrap()));
     let mapped = shukuzo_allocator::granted(direct, || {
-        assert!(shukuzo_allocator::settle(0));
+        assert!(shukuzo_allocator::settle());
         assert_eq!(process::getrlimit(Resource::Data).current, reserved);
         let prot = ProtFlags::READ | ProtFlags::WRITE;
         // SAFETY: anonymous private mapping with kernel-chosen address.
@@ -175,7 +183,7 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
     );
     // SAFETY: unmaps the exact mapping just created above.
     unsafe { mm::munmap(mapped, direct) }.unwrap();
-    assert!(shukuzo_allocator::settle(0));
+    assert!(shukuzo_allocator::settle());
     assert_settle_bounds(initial, 0);
     assert_eq!(
         usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap(),
@@ -211,15 +219,15 @@ pub(crate) fn map_fixed_settle(mut socket: UnixStream) {
     .unwrap();
     assert_eq!(replaced, reserved);
     assert!(shukuzo_allocator::data_bytes().unwrap() >= before_res + size);
-    assert!(shukuzo_allocator::settle(0), "settle(0) after MAP_FIXED must take the difference");
+    assert!(shukuzo_allocator::settle(), "settle after MAP_FIXED must take the difference");
     assert_settle_bounds(initial, 0);
     let raised = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
-    assert!(raised > initial, "settle(0) after MAP_FIXED must raise soft limit");
+    assert!(raised > initial, "settle after MAP_FIXED must raise soft limit");
     socket.write_all(b"1").unwrap();
     socket.read_exact(&mut [0]).unwrap();
     // SAFETY: unmaps the exact 64 MiB mapping created above.
     unsafe { mm::munmap(replaced, size) }.unwrap();
-    assert!(shukuzo_allocator::settle(0));
+    assert!(shukuzo_allocator::settle());
     assert_eq!(
         usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap(),
         initial,

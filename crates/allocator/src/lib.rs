@@ -92,7 +92,7 @@ pub const REPLY_BYTES: usize = 8;
 
 #[cfg(not(target_os = "linux"))]
 /// No writable data limit applies.
-pub const fn settle(_want: usize) -> bool {
+pub const fn settle() -> bool {
     true
 }
 
@@ -730,10 +730,10 @@ fn observe_base_rise(count: usize, expected: usize) {
 }
 
 #[cfg(target_os = "linux")]
-/// Ask for the kernel count plus the next mapping, or release unused headroom.
-pub fn settle(want: usize) -> bool {
+/// Reconcile the kernel data limit with current mappings and release unused headroom.
+pub fn settle() -> bool {
     let mut lock = GRANT.lock();
-    lock.settle(want)
+    lock.settle(0)
 }
 
 #[cfg(target_os = "linux")]

@@ -90,7 +90,7 @@ impl Worker {
             ext,
             AssertUnwindSafe(|| crate::invoke(&form.0, method, input)),
         );
-        let _ = shukuzo_allocator::settle(0);
+        let _ = shukuzo_allocator::settle();
         match result {
             Ok(answer) => answer,
             Err(error) => Err(CallError::Unwind(Box::new(error))),

@@ -35,8 +35,8 @@
 use core::ptr::NonNull;
 
 use wasmtime::{
-    AsContextMut as _, Caller, Extern, Func, Global, Instance, InstancePre, Memory, Store,
-    StoreContextMut, TypedFunc, Val, WasmParams, WasmResults,
+    AsContextMut as _, Caller, Extern, ExternType, Func, Global, Instance, InstancePre, Memory,
+    Store, StoreContextMut, TypedFunc, Val, WasmParams, WasmResults,
 };
 
 /// Failure while creating a [`BoundStore`] and binding its linear memory.
@@ -85,8 +85,7 @@ impl<T: 'static, V: View> BoundStore<T, V> {
         data: T,
     ) -> Result<Self, InstantiateError> {
         let mut store = Store::new(pre.module().engine(), Bound { view: V::default(), data });
-        V::configure(&mut store);
-        let instance = pre.instantiate(&mut store).map_err(InstantiateError::Instantiate)?;
+        let instance = V::instantiate(pre, memory_export, &mut store)?;
         let Some(export) = instance.get_export(&mut store, memory_export) else {
             return Err(InstantiateError::MissingMemory);
         };
@@ -189,8 +188,12 @@ impl<'borrow, T: 'static, V: View> Access<'borrow, T, V> {
 
 /// The instance's linear memory policy.
 pub trait View: Default + Sized + 'static {
-    /// Installs any limits before instantiation.
-    fn configure<T: 'static>(store: &mut Store<Bound<T, Self>>);
+    /// Configures `store` and instantiates `pre` under this view's memory grant policy.
+    fn instantiate<T: 'static>(
+        pre: &InstancePre<Bound<T, Self>>,
+        memory_export: &str,
+        store: &mut Store<Bound<T, Self>>,
+    ) -> Result<Instance, InstantiateError>;
 
     /// Binds the exported memory once, after the start function.
     fn bind<T: 'static>(
@@ -211,7 +214,13 @@ pub trait View: Default + Sized + 'static {
 }
 
 impl View for FixedView {
-    fn configure<T: 'static>(_: &mut Store<Bound<T, Self>>) {}
+    fn instantiate<T: 'static>(
+        pre: &InstancePre<Bound<T, Self>>,
+        _: &str,
+        store: &mut Store<Bound<T, Self>>,
+    ) -> Result<Instance, InstantiateError> {
+        pre.instantiate(store).map_err(InstantiateError::Instantiate)
+    }
 
     fn bind<T: 'static>(
         store: &mut Store<Bound<T, Self>>,
@@ -276,12 +285,12 @@ pub struct Growing {
 impl wasmtime::ResourceLimiter for Growing {
     fn memory_growing(
         &mut self,
-        current: usize,
+        _: usize,
         desired: usize,
         _: Option<usize>,
     ) -> wasmtime::Result<bool> {
         let end = self.heap_end.get_or_insert(desired);
-        Ok(desired <= *end && shukuzo_allocator::settle(desired - current))
+        Ok(desired <= *end)
     }
 
     fn table_growing(&mut self, _: usize, _: usize, _: Option<usize>) -> wasmtime::Result<bool> {
@@ -290,8 +299,34 @@ impl wasmtime::ResourceLimiter for Growing {
 }
 
 impl View for Growing {
-    fn configure<T: 'static>(store: &mut Store<Bound<T, Self>>) {
+    fn instantiate<T: 'static>(
+        pre: &InstancePre<Bound<T, Self>>,
+        memory_export: &str,
+        store: &mut Store<Bound<T, Self>>,
+    ) -> Result<Instance, InstantiateError> {
         store.limiter(|bound| &mut bound.view);
+        let initial = match pre.module().get_export(memory_export) {
+            Some(ExternType::Memory(ty)) => {
+                let Some(bytes) = ty
+                    .minimum()
+                    .checked_mul(ty.page_size())
+                    .and_then(|value| usize::try_from(value).ok())
+                else {
+                    return Err(InstantiateError::Instantiate(wasmtime::Error::msg(
+                        "initial linear memory exceeds addressable space",
+                    )));
+                };
+                bytes
+            }
+            _ => 0,
+        };
+        let Some(result) = shukuzo_allocator::try_granted(initial, || pre.instantiate(store))
+        else {
+            return Err(InstantiateError::Instantiate(wasmtime::Error::msg(
+                "memory grant refused",
+            )));
+        };
+        result.map_err(InstantiateError::Instantiate)
     }
 
     fn bind<T: 'static>(
@@ -330,7 +365,10 @@ impl View for Growing {
         }
         let limit = usize::try_from(pages * page.get()).expect("wasm32 memory fits the host");
         access.0.data_mut().view.heap_end = Some(limit);
-        if memory.grow(&mut access.0, pages - bytes / page).is_err() {
+        let grown = shukuzo_allocator::try_granted(limit - current, || {
+            memory.grow(&mut access.0, pages - bytes / page)
+        });
+        if !matches!(grown, Some(Ok(_))) {
             // The allocator reports out of space from the unchanged slice.
             access.0.data_mut().view.heap_end = Some(current);
         }

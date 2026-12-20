@@ -2387,6 +2387,87 @@ async fn cancelling_queued_paged_reads_starts_no_worker() {
     queued_paged_read(true).await;
 }
 
+#[tokio::test]
+async fn storage_reads_answer_as_the_sdk() {
+    use serde_json::json;
+
+    let (_directory, store, client) = runtime_client();
+    let child = sp_storage::ChildInfo::new_default(b"listed");
+    let parent = store.chain().genesis();
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, parent.hash()).unwrap();
+    let (root, transaction) = operation.state().unwrap().unwrap().full_storage_root(
+        [(b"a".as_slice(), Some(b"main".as_slice()))].into_iter(),
+        core::iter::once((&child, [(b"a".as_slice(), Some(b"child".as_slice()))].into_iter())),
+        sp_storage::StateVersion::V1,
+    );
+    let header = shukuzo_test_support::history::child(parent, root);
+    let hash = header.hash();
+    operation.update_db_storage(transaction).unwrap();
+    operation
+        .update_storage(
+            vec![(b"a".to_vec(), Some(b"main".to_vec()))],
+            vec![(child.storage_key().to_vec(), vec![(b"a".to_vec(), Some(b"child".to_vec()))])],
+        )
+        .unwrap();
+    operation.set_block_data(header, Some(Vec::new()), None, None, NewBlockState::Best).unwrap();
+    store.commit_operation(operation).unwrap();
+
+    let remote = RemoteFixture::new(store, Arc::clone(&client));
+    let executor = Arc::new(sp_core::testing::TaskExecutor::new());
+    let (state, children) = sc_rpc::state::new_full::<
+        shukuzo_store::Store,
+        shukuzo_core::block::Block,
+        _,
+    >(client, executor.clone());
+    let mut sdk = state.into_rpc().remove_context();
+    sdk.merge(children.into_rpc()).unwrap();
+    let (state, children) = sc_rpc::state::new_full::<
+        crate::rpc::remote::backend::RemoteBackend,
+        shukuzo_core::block::Block,
+        _,
+    >(Arc::clone(&remote.client), executor);
+    let mut served = state.into_rpc().remove_context();
+    served.merge(children.into_rpc()).unwrap();
+    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+    let _ = served.extensions_mut().insert(DenyUnsafe::No);
+    let child = child.prefixed_storage_key();
+    for key in ["0x61", "0xff"] {
+        let keys = [key, "0xff", "0x61"];
+        for (method, named, positional) in [
+            ("state_getStorageHash", json!({"key":key,"hash":hash}), json!([key])),
+            ("state_getStorageSize", json!({"key":key,"hash":hash}), json!([key])),
+            (
+                "childstate_getStorage",
+                json!({"child_storage_key":child,"key":key,"hash":hash}),
+                json!([child, key]),
+            ),
+            (
+                "childstate_getStorageEntries",
+                json!({"child_storage_key":child,"keys":keys,"hash":hash}),
+                json!([child, keys]),
+            ),
+        ] {
+            for params in [named, positional] {
+                let request =
+                    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+                let expected =
+                    wait::completed("SDK storage read", sdk.raw_json_request(&request, 1))
+                        .await
+                        .unwrap()
+                        .0;
+                let actual =
+                    wait::completed("remote storage read", served.raw_json_request(&request, 1))
+                        .await
+                        .unwrap()
+                        .0;
+                assert!(expected.contains("\"result\":"), "{request}: {expected}");
+                assert_eq!(actual, expected, "{request}");
+            }
+        }
+    }
+}
+
 /// The key-enumeration methods answer as the SDK's handlers on every request a state can answer:
 /// the same keys and pairs in the same order, for each prefix, exclusive start key and page
 /// length, under each name and alias, and the same refusals of an unsafe call, a page over the

@@ -181,7 +181,7 @@ deny = [
     { crate = "shukuzo-store", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo-flight", "shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench", "shukuzo-store_bench", "shukuzo-replay"], reason = "the workspace's direction is core and executor, then store, then SQL and node, then Flight, then shukuzo" },
     { crate = "shukuzo-sql", wrappers = ["shukuzo-flight", "shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench"], reason = "the workspace's direction is core and executor, then store, then SQL and node, then Flight, then shukuzo" },
     { crate = "shukuzo-node", wrappers = ["shukuzo-flight", "shukuzo", "shukuzo-node_bench"], reason = "the workspace's direction is core and executor, then store, then SQL and node, then Flight, then shukuzo" },
-    { crate = "shukuzo-flight", wrappers = ["shukuzo", "shukuzo-node_bench"], reason = "the workspace's direction is core and executor, then store, then SQL and node, then Flight, then shukuzo" },
+    { crate = "shukuzo-flight", wrappers = ["shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench"], reason = "the workspace's direction is core and executor, then store, then SQL and node, then Flight, then shukuzo" },
     { crate = "shukuzo-test-support", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo-flight", "shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench", "shukuzo-store_bench", "shukuzo-replay"], reason = "test support serves the packages above core" },
     { crate = "datafusion", wrappers = ["shukuzo-sql", "shukuzo-sql_bench"], reason = "only SQL and its benchmarks run the query engine" },
     { crate = "parquet", wrappers = ["shukuzo-sql", "shukuzo-sql_bench"], reason = "only SQL and its benchmarks write Parquet" },
