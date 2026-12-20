@@ -5,13 +5,14 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef};
+use parity_scale_codec::Encode as _;
 use scale_bits::scale::format::Format;
 use scale_info::TypeDefPrimitive;
 use shukuzo_kernel::limits::Depth;
 
 use crate::decode::program::{
-    self, Compiler, Layout, Leaf, Node, Op, Program, Region, Sequence, Skip, Span, Tag, Variant,
-    Walk,
+    self, Compiler, Layout, Leaf, Node, NodeId, Op, OpId, Program, Region, Sequence, Skip, Span,
+    Tag, Variant, Walk, Width,
 };
 use crate::decode::{self, DecodeError, admission};
 use crate::memory::Charge;
@@ -155,7 +156,7 @@ pub(crate) struct Target<'tree, 'report> {
     outer_link: OuterLink,
     references: Vec<(u32, u32)>,
     outers: Vec<(u32, OuterEnum, LinkMode)>,
-    reserved: Vec<u32>,
+    reserved: Vec<NodeId>,
     allocation: Charge,
 }
 
@@ -209,12 +210,16 @@ pub(crate) enum Place {
 #[derive(Clone, Copy)]
 struct Part {
     pass: Skip,
-    write: Option<u32>,
+    write: Option<OpId>,
     /// Native columns in wire order, eligible for the stride writer.
     direct: bool,
 }
 
 impl<'tree> Target<'tree, '_> {
+    pub(crate) fn lowering(&self) -> bool {
+        self.outer_link == OuterLink::Lower
+    }
+
     fn new(source: &Binding<'tree>, allocation: Charge) -> Self {
         Self {
             report: None,
@@ -237,7 +242,6 @@ pub(crate) fn lower(wire: &Wire<Tree>, select: &mut Select<'_>) -> Result<Graph,
     target.report = Some(Report::Members(select));
     target.outer_link = OuterLink::Lower;
     let mut compiler = Compiler::new(target);
-    compiler.intern = Some(BTreeMap::new());
     let root = compiler.part(&wire.root, None, Place::Ordinary, decode::ARROW)?.pass;
     let bodies = compiler.resolve()?;
     let outers = compiler
@@ -306,13 +310,13 @@ fn member_error(error: AlignmentError, member: &str) -> AlignmentError {
     AlignmentError::Decode(DecodeError::MissingDeclaration { path })
 }
 
-impl Compiler<Target<'_, '_>> {
+impl Compiler<'_, '_> {
     fn reference(&mut self, local: u32) -> Result<Skip, AlignmentError> {
         let recursive = self.slot(local)?;
         // Each occurrence belongs to its own selected field. Only the body is shared.
         let walk = program::to_id(self.walks.len());
         self.schema.references.push((walk, recursive));
-        Ok(self.raw_walk(Walk::Fields(Span { start: 0, len: 0 })))
+        Ok(Skip::Walk(self.raw_walk(Walk::Fields(Span { start: 0, len: 0 }))))
     }
 
     fn slot(&mut self, local: u32) -> Result<u32, AlignmentError> {
@@ -399,8 +403,8 @@ impl Compiler<Target<'_, '_>> {
                 let target = if event { OuterEnum::Event } else { OuterEnum::Call };
                 linked.enqueue(target, mode, self.schema.source.outer)?;
                 let placeholder = self.raw_walk(Walk::Fields(Span { start: 0, len: 0 }));
-                linked.patches.push((placeholder.id(), target, mode));
-                placeholder
+                linked.patches.push((placeholder, target, mode));
+                Skip::Walk(placeholder)
             } else {
                 self.link_step(&graph, walk, &mapped, selected.as_deref(), &mut scratch)?
             };
@@ -422,7 +426,7 @@ impl Compiler<Target<'_, '_>> {
             && matches!(self.schema.report, Some(Report::Calls))
         {
             reserve_table(&mut self.schema.allocation, &mut self.walks, 1)?;
-            root = self.walk(Walk::Report { ty: 0, inner: root, compact: None });
+            root = Skip::Walk(self.walk(Walk::Report { ty: 0, inner: root, compact: None }));
         }
         linked.slot(kind, mode).as_mut().expect("enqueued outer has slot").1 = root;
         Ok(())
@@ -460,17 +464,17 @@ impl Compiler<Target<'_, '_>> {
         Ok(match walk {
             Walk::Leaf { size, codec: _ } => {
                 let Ok(_) = usize::try_from(*size) else { return Err(walk::bad()) };
-                self.walk(walk.clone())
+                Skip::Walk(self.walk(walk.clone()))
             }
             Walk::Bool
             | Walk::Char
             | Walk::Prefixed { text: _ }
             | Walk::Compact(_)
-            | Walk::Bits(_) => self.walk(walk.clone()),
+            | Walk::Bits(_) => Skip::Walk(self.walk(walk.clone())),
             Walk::Repeat { size, exact, length } => {
                 let Ok(_) = usize::try_from(*size) else { return Err(walk::bad()) };
                 let exact = map_skip(Skip::Walk(*exact), mapped)?.id();
-                self.walk(Walk::Repeat { size: *size, exact, length: *length })
+                Skip::Walk(self.walk(Walk::Repeat { size: *size, exact, length: *length }))
             }
             Walk::Fields(span) => self.link_fields(graph, *span, mapped, scratch)?,
             Walk::Sequence { item, length, fixed } => self.repeat(
@@ -494,15 +498,17 @@ impl Compiler<Target<'_, '_>> {
                 for &branch in branches {
                     self.arm_branches.push(self.branch(map_skip(branch.as_skip(), mapped)?));
                 }
-                self.walk(Walk::Variant(Span { start, len: program::to_id(tags.len()) }))
+                Skip::Walk(
+                    self.walk(Walk::Variant(Span { start, len: program::to_id(tags.len()) })),
+                )
             }
             Walk::Nested { recursive, inner: _ } => {
                 if program::to_usize(*recursive) >= graph.bodies.len() {
                     return Err(walk::bad());
                 }
                 let placeholder = self.raw_walk(Walk::Fields(Span { start: 0, len: 0 }));
-                scratch.local.push((placeholder.id(), *recursive));
-                placeholder
+                scratch.local.push((placeholder, *recursive));
+                Skip::Walk(placeholder)
             }
             Walk::Report { ty, inner, compact } => {
                 if program::to_usize(*ty) >= graph.classes.len() {
@@ -511,7 +517,7 @@ impl Compiler<Target<'_, '_>> {
                 let inner = map_skip(*inner, mapped)?;
                 match selected.and_then(|list| list.get(program::to_usize(*ty))) {
                     Some(&Some(slot)) => {
-                        self.walk(Walk::Report { ty: slot, inner, compact: *compact })
+                        Skip::Walk(self.walk(Walk::Report { ty: slot, inner, compact: *compact }))
                     }
                     Some(&None) | None => inner,
                 }
@@ -521,12 +527,12 @@ impl Compiler<Target<'_, '_>> {
 
     fn output(
         &mut self,
-        parent: Option<u32>,
+        parent: Option<NodeId>,
         field: &FieldRef,
         nulls: Option<&Nulls>,
         rows: Option<usize>,
         depth: Depth,
-    ) -> Result<u32, AlignmentError> {
+    ) -> Result<NodeId, AlignmentError> {
         let below = depth.descend().ok_or(AlignmentError::Nesting)?;
         admission::vector::<Node>(&mut self.schema.allocation, 4)?;
         let node = self.node(parent, field, rows);
@@ -562,22 +568,19 @@ impl Compiler<Target<'_, '_>> {
         Ok(node)
     }
 
-    fn child(&self, parent: u32, name: &str) -> Option<u32> {
-        let children = &program::entry(&self.nodes, parent).children;
-        children
-            .iter()
-            .copied()
-            .find(|&node| program::entry(&self.nodes, node).field.name() == name)
+    fn child(&self, parent: NodeId, name: &str) -> Option<NodeId> {
+        let children = &parent.resolve(&self.nodes).children;
+        children.iter().copied().find(|&node| node.resolve(&self.nodes).field.name() == name)
     }
 
-    fn data(&self, node: u32) -> &DataType {
-        program::entry(&self.nodes, node).field.data_type()
+    fn data(&self, node: NodeId) -> &DataType {
+        node.resolve(&self.nodes).field.data_type()
     }
 
     fn part(
         &mut self,
         tree: &Tree,
-        output: Option<u32>,
+        output: Option<NodeId>,
         place: Place,
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
@@ -613,17 +616,17 @@ impl Compiler<Target<'_, '_>> {
             } else {
                 None
             };
-            part.pass = self.walk(Walk::Report { ty, inner, compact });
+            part.pass = Skip::Walk(self.walk(Walk::Report { ty, inner, compact }));
         }
         if let Some(node) = output {
-            program::entry_mut(&mut self.nodes, node).walks =
+            program::entry_mut(&mut self.nodes, node.get()).walks =
                 first..program::to_id(self.walks.len());
         }
         Ok(part)
     }
 
     // Compact wrappers and their single member occupy the same bytes.
-    fn plain_width(&self, pass: Skip) -> Option<program::Width> {
+    fn plain_width(&self, pass: Skip) -> Option<Width> {
         let Skip::Walk(walk) = pass else { return None };
         match program::entry(&self.walks, walk) {
             Walk::Compact(width) => Some(*width),
@@ -644,7 +647,7 @@ impl Compiler<Target<'_, '_>> {
     fn lower(
         &mut self,
         tree: &Tree,
-        output: Option<u32>,
+        output: Option<NodeId>,
         place: Place,
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
@@ -673,7 +676,7 @@ impl Compiler<Target<'_, '_>> {
             Tree::Bytes(length) => {
                 let pass = match length {
                     Some(length) => self.fixed(program::to_usize(*length)),
-                    None => self.walk(Walk::Prefixed { text: false }),
+                    None => Skip::Walk(self.walk(Walk::Prefixed { text: false })),
                 };
                 if let Some(node) = output
                     && !byte_field(*length, self.data(node))
@@ -707,11 +710,9 @@ impl Compiler<Target<'_, '_>> {
         &mut self,
         tree: &Tree,
         kind: OuterEnum,
-        output: Option<u32>,
+        output: Option<NodeId>,
     ) -> Result<Part, AlignmentError> {
-        if self.schema.outer_link != OuterLink::Lower
-            && kind.slot(self.schema.source.outer).is_none()
-        {
+        if !self.schema.lowering() && kind.slot(self.schema.source.outer).is_none() {
             return Err(AlignmentError::UnknownDeclaration);
         }
         let pass = if self.schema.outer_link == OuterLink::Delimited && output.is_some() {
@@ -726,7 +727,7 @@ impl Compiler<Target<'_, '_>> {
             };
             let walk = program::to_id(self.walks.len());
             self.schema.outers.push((walk, kind, mode));
-            self.raw_walk(Walk::Fields(Span { start: 0, len: 0 }))
+            Skip::Walk(self.raw_walk(Walk::Fields(Span { start: 0, len: 0 })))
         };
         let write = if let Some(node) = output {
             let outer =
@@ -739,7 +740,7 @@ impl Compiler<Target<'_, '_>> {
         Ok(Part { pass, write, direct: false })
     }
 
-    fn account(&mut self, output: Option<u32>) -> Result<Part, AlignmentError> {
+    fn account(&mut self, output: Option<NodeId>) -> Result<Part, AlignmentError> {
         let pass = self.fixed(crate::ss58::ACCOUNT_BYTES);
         let leaf = match output {
             Some(node) if *self.data(node) == DataType::Utf8 => {
@@ -755,7 +756,7 @@ impl Compiler<Target<'_, '_>> {
         Ok(self.leaf_part(pass, output, leaf))
     }
 
-    fn module_error(&mut self, output: Option<u32>) -> Result<Part, AlignmentError> {
+    fn module_error(&mut self, output: Option<NodeId>) -> Result<Part, AlignmentError> {
         let pass = self.fixed(5);
         let Some(node) = output else {
             return Ok(self.leaf_part(pass, None, Leaf::Bytes(Some(5))));
@@ -779,14 +780,14 @@ impl Compiler<Target<'_, '_>> {
         Ok(Part { pass, write, direct: false })
     }
 
-    fn leaf_part(&mut self, pass: Skip, output: Option<u32>, leaf: Leaf) -> Part {
+    fn leaf_part(&mut self, pass: Skip, output: Option<NodeId>, leaf: Leaf) -> Part {
         let write = output.map(|node| self.push(Op::Leaf { node, leaf }));
         let direct = match (pass, output) {
             (Skip::Bytes { size: size @ 1.., exact: _ }, Some(node)) => {
                 let data = self.data(node);
                 data.primitive_width().map(program::to_u64) == Some(size)
                     || matches!(data, DataType::FixedSizeBinary(_))
-                    || matches!(leaf, Leaf::U128 | Leaf::I128)
+                    || matches!(leaf, Leaf::Unsigned(Width::U128) | Leaf::Signed(Width::U128))
             }
             _ => false,
         };
@@ -796,19 +797,29 @@ impl Compiler<Target<'_, '_>> {
     fn scalar(
         &mut self,
         primitive: &TypeDefPrimitive,
-        output: Option<u32>,
+        output: Option<NodeId>,
         place: Place,
     ) -> Result<Part, AlignmentError> {
+        let (leaf, datatype) = Leaf::primitive(primitive);
         if let Some(node) = output
-            && !fits(primitive, self.data(node))
+            && !fits(leaf, &datatype, self.data(node))
         {
             return Err(AlignmentError::Incompatible);
         }
-        let (pass, leaf) = if place == Place::Compact {
-            let width = program::width(primitive);
-            (self.walk(Walk::Compact(width)), Leaf::Compact(width))
+        let leaf = if place == Place::Compact {
+            let Leaf::Unsigned(width) = leaf else { return Err(AlignmentError::Incompatible) };
+            Leaf::Compact(width)
         } else {
-            (self.primitive(primitive), Leaf::primitive(primitive))
+            leaf
+        };
+        let pass = match leaf {
+            Leaf::Bool => Skip::Walk(self.walk(Walk::Bool)),
+            Leaf::Char => Skip::Walk(self.walk(Walk::Char)),
+            Leaf::Str => Skip::Walk(self.walk(Walk::Prefixed { text: true })),
+            Leaf::Wide => self.fixed(32),
+            Leaf::Compact(width) => Skip::Walk(self.walk(Walk::Compact(width))),
+            Leaf::Signed(width) | Leaf::Unsigned(width) => self.fixed_codec(width.bytes()),
+            Leaf::Account(_) | Leaf::Bytes(_) => return Err(AlignmentError::Incompatible),
         };
         Ok(self.leaf_part(pass, output, leaf))
     }
@@ -816,7 +827,7 @@ impl Compiler<Target<'_, '_>> {
     fn record(
         &mut self,
         fields: &Fields,
-        output: Option<u32>,
+        output: Option<NodeId>,
         place: Place,
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
@@ -834,8 +845,8 @@ impl Compiler<Target<'_, '_>> {
         {
             return Err(AlignmentError::Incompatible);
         }
-        let mut direct = output
-            .is_some_and(|node| program::entry(&self.nodes, node).children.len() == fields.len());
+        let mut direct =
+            output.is_some_and(|node| node.resolve(&self.nodes).children.len() == fields.len());
         let mut region = Region::default();
         let mut skips = Vec::new();
         let mut ops = Vec::new();
@@ -854,7 +865,7 @@ impl Compiler<Target<'_, '_>> {
             if let Some(node) = output {
                 direct = direct
                     && part.direct
-                    && program::entry(&self.nodes, node).children.get(index).copied() == child;
+                    && node.resolve(&self.nodes).children.get(index).copied() == child;
                 ops.push(self.operation(&part));
             }
         }
@@ -874,7 +885,7 @@ impl Compiler<Target<'_, '_>> {
         Ok(Part { pass, write, direct })
     }
 
-    fn operation(&mut self, part: &Part) -> u32 {
+    fn operation(&mut self, part: &Part) -> OpId {
         match part.write {
             Some(op) => op,
             None => self.push(Op::Skip(part.pass)),
@@ -885,14 +896,14 @@ impl Compiler<Target<'_, '_>> {
         &mut self,
         element: &Tree,
         length: Option<u32>,
-        output: Option<u32>,
+        output: Option<NodeId>,
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
         let target = if let Some(node) = output {
             if !list_field(length, self.data(node)) {
                 return Err(AlignmentError::Incompatible);
             }
-            Some(program::first_child(program::entry(&self.nodes, node)))
+            Some(program::first_child(node.resolve(&self.nodes)))
         } else {
             None
         };
@@ -901,7 +912,7 @@ impl Compiler<Target<'_, '_>> {
             .map_err(|error| member_error(error, "item"))?;
         let pass = self.repeat(part.pass, length);
         let Some(node) = output else { return Ok(Part { pass, write: None, direct: false }) };
-        let child = program::first_child(program::entry(&self.nodes, node));
+        let child = program::first_child(node.resolve(&self.nodes));
         let item = self.operation(&part);
         let growth = admission::coefficient(self.data(child), decode::ARROW);
         let fixed = if part.direct {
@@ -925,7 +936,7 @@ impl Compiler<Target<'_, '_>> {
     fn optional(
         &mut self,
         inner: &Tree,
-        output: Option<u32>,
+        output: Option<NodeId>,
         place: Place,
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
@@ -934,7 +945,7 @@ impl Compiler<Target<'_, '_>> {
         }) else {
             return self.choices(Variants::Option(inner).choices(), output, depth);
         };
-        if !program::entry(&self.nodes, node).field.is_nullable() {
+        if !node.resolve(&self.nodes).field.is_nullable() {
             return Err(AlignmentError::Incompatible);
         }
         let some = self.part(inner, output, Place::Reserved, depth)?;
@@ -942,7 +953,7 @@ impl Compiler<Target<'_, '_>> {
         let branches = [self.branch(empty), self.branch(some.pass)];
         reserve_table(&mut self.schema.allocation, &mut self.arm_tags, 2)?;
         reserve_table(&mut self.schema.allocation, &mut self.arm_branches, 2)?;
-        let pass = self.push_variant(&[0, 1], &branches);
+        let (pass, _) = self.push_variant(&[0, 1], &branches);
         let some = self.operation(&some);
         let scratch = self.scratch();
         let write = Some(self.push(Op::Option { some, scratch }));
@@ -952,18 +963,15 @@ impl Compiler<Target<'_, '_>> {
     fn choices(
         &mut self,
         choices: Choices<'_>,
-        output: Option<u32>,
+        output: Option<NodeId>,
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
         let tag = self.variant_tag(output)?;
         let (mut tags, mut branches) =
             (Vec::with_capacity(choices.len()), Vec::with_capacity(choices.len()));
-        let mut arms = if output.is_some() {
-            admission::vector::<Option<u32>>(&mut self.schema.allocation, choices.len())?;
-            Vec::with_capacity(choices.len())
-        } else {
-            Vec::new()
-        };
+        let selected = if output.is_some() { choices.len() } else { 0 };
+        admission::vector::<Option<OpId>>(&mut self.schema.allocation, selected)?;
+        let mut arms = Vec::with_capacity(selected);
         let mut sorted: Vec<_> = choices.collect();
         sorted.sort_unstable_by_key(crate::schema::declaration::Choice::index);
         let mut unit = None;
@@ -998,11 +1006,13 @@ impl Compiler<Target<'_, '_>> {
                 });
             }
         }
+        if let Some(hit) = self.interned(|| (2_u8, &tags, &branches).encode()) {
+            return Ok(Part { pass: Skip::Walk(hit), write: None, direct: false });
+        }
         reserve_table(&mut self.schema.allocation, &mut self.arm_tags, tags.len())?;
         reserve_table(&mut self.schema.allocation, &mut self.arm_branches, branches.len())?;
-        let pass = self.push_variant(&tags, &branches);
+        let (pass, tags) = self.push_variant(&tags, &branches);
         let Some(node) = output else { return Ok(Part { pass, write: None, direct: false }) };
-        let Skip::Walk(walk) = pass else { unreachable!("variant walk") };
         let tag = match tag {
             Some(target) => Some(Tag {
                 node: target,
@@ -1017,7 +1027,7 @@ impl Compiler<Target<'_, '_>> {
         let scratch = self.scratch();
         let write = self.push(Op::Variant(Box::new(Variant {
             node,
-            walk,
+            tags,
             arms: arms.into_boxed_slice(),
             scratch,
             tag,
@@ -1026,7 +1036,7 @@ impl Compiler<Target<'_, '_>> {
         Ok(Part { pass, write: Some(write), direct: false })
     }
 
-    fn variant_tag(&self, output: Option<u32>) -> Result<Option<u32>, AlignmentError> {
+    fn variant_tag(&self, output: Option<NodeId>) -> Result<Option<NodeId>, AlignmentError> {
         if let Some(node) = output
             && !matches!(self.data(node), DataType::Struct(_))
         {
@@ -1041,13 +1051,13 @@ impl Compiler<Target<'_, '_>> {
         Ok(tag)
     }
 
-    fn bits(&mut self, format: Format, output: Option<u32>) -> Result<Part, AlignmentError> {
+    fn bits(&mut self, format: Format, output: Option<NodeId>) -> Result<Part, AlignmentError> {
         if let Some(node) = output
             && !matches!(self.data(node), DataType::List(child) if child.data_type() == &DataType::Boolean)
         {
             return Err(AlignmentError::Incompatible);
         }
-        let pass = self.walk(Walk::Bits(Bits(format)));
+        let pass = Skip::Walk(self.walk(Walk::Bits(Bits(format))));
         let write = output.map(|node| self.push(Op::Bits { node, format }));
         Ok(Part { pass, write, direct: false })
     }
@@ -1055,14 +1065,7 @@ impl Compiler<Target<'_, '_>> {
 
 fn compact_target(tree: &Tree) -> bool {
     match tree {
-        Tree::Primitive(primitive) => matches!(
-            primitive,
-            TypeDefPrimitive::U8
-                | TypeDefPrimitive::U16
-                | TypeDefPrimitive::U32
-                | TypeDefPrimitive::U64
-                | TypeDefPrimitive::U128
-        ),
+        Tree::Primitive(primitive) => matches!(Leaf::primitive(primitive).0, Leaf::Unsigned(_)),
         Tree::Record(fields) => fields.len() <= 1,
         Tree::Named { path: _, inner: _ }
         | Tree::Wrapper { path: _, inner: _ }
@@ -1098,25 +1101,11 @@ fn list_field(length: Option<u32>, data: &DataType) -> bool {
     }
 }
 
-fn fits(primitive: &TypeDefPrimitive, data: &DataType) -> bool {
-    let (same_sign, bytes) = match primitive {
-        TypeDefPrimitive::Bool => return *data == DataType::Boolean,
-        TypeDefPrimitive::Char | TypeDefPrimitive::Str => return *data == DataType::Utf8,
-        TypeDefPrimitive::U8 => (data.is_unsigned_integer(), size_of::<u8>()),
-        TypeDefPrimitive::U16 => (data.is_unsigned_integer(), size_of::<u16>()),
-        TypeDefPrimitive::U32 => (data.is_unsigned_integer(), size_of::<u32>()),
-        TypeDefPrimitive::U64 => (data.is_unsigned_integer(), size_of::<u64>()),
-        TypeDefPrimitive::I8 => (data.is_signed_integer(), size_of::<i8>()),
-        TypeDefPrimitive::I16 => (data.is_signed_integer(), size_of::<i16>()),
-        TypeDefPrimitive::I32 => (data.is_signed_integer(), size_of::<i32>()),
-        TypeDefPrimitive::I64 => (data.is_signed_integer(), size_of::<i64>()),
-        TypeDefPrimitive::U128 | TypeDefPrimitive::I128 => {
-            return *data == DataType::Decimal256(39, 0);
-        }
-        TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => {
-            return *data == DataType::FixedSizeBinary(32);
-        }
+fn fits(leaf: Leaf, datatype: &DataType, data: &DataType) -> bool {
+    let Some(program::Integer { signed, bytes }) = leaf.integer() else {
+        return data == datatype;
     };
+    let same_sign = if signed { data.is_signed_integer() } else { data.is_unsigned_integer() };
     *data == DataType::Decimal256(39, 0)
         || same_sign && data.primitive_width().is_some_and(|width| width >= bytes)
 }

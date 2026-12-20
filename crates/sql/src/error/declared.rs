@@ -29,11 +29,11 @@ impl Rule {
         block: u32,
         written: &dyn core::fmt::Display,
     ) -> Result<Run> {
-        let Some(run) =
-            client.runtime_runs(block..=block).map_err(error::remote("declarations"))?.pop()
-        else {
-            return Err(self.missing(client, block));
+        let operation = match self {
+            Self::Events | Self::Account => "events",
+            Self::Call => "extrinsics",
         };
+        let run = run_at(client, block, operation)?;
         self.check(client, &run, written)?;
         Ok(run)
     }
@@ -123,13 +123,12 @@ impl Rule {
             Self::Call => outer(outcomes.outer.calls.len(), "calls", &later),
         }
     }
+}
 
-    fn missing(self, client: &Client, block: u32) -> DataFusionError {
-        let operation = match self {
-            Self::Events | Self::Account => "events",
-            Self::Call => "extrinsics",
-        };
-        missing_runtime(client, operation, block)
+pub(crate) fn run_at(client: &Client, block: u32, operation: &'static str) -> Result<Run> {
+    match client.runtime_runs(block..=block).map_err(error::remote(operation))?.pop() {
+        Some(run) => Ok(run),
+        None => Err(missing_runtime(client, operation, block)),
     }
 }
 
@@ -198,23 +197,6 @@ pub(crate) fn absent<Spans: Iterator<Item = RangeInclusive<u32>>>(
     ))
 }
 
-pub(crate) fn payload(
-    name: &TableReference,
-    member: &[String],
-    selected: RangeInclusive<u32>,
-    previous: u32,
-    earlier: (u32, String),
-    later: (u32, String),
-) -> DataFusionError {
-    let ((old, before), (new, after)) = (earlier, later);
-    let path: String = member.iter().flat_map(|segment| [".", segment.as_str()]).collect();
-    let first = selected.start();
-    let last = selected.end();
-    DataFusionError::Plan(format!(
-        "{name}{path}: the declaration at block {previous} is {before} (spec {old}), incompatible with {after} (spec {new}) over blocks {first} to {last}."
-    ))
-}
-
 pub(crate) fn column(
     written: &dyn core::fmt::Display,
     blocks: RangeInclusive<u32>,
@@ -238,10 +220,7 @@ pub(crate) fn envelope(
     written: &str,
     held: &Held,
 ) -> Result<DataFusionError> {
-    let Some(run) = client.runtime_runs(block..=block).map_err(error::remote("extrinsics"))?.pop()
-    else {
-        return Ok(Rule::Call.missing(client, block));
-    };
+    let run = run_at(client, block, "extrinsics")?;
     let reason = match (&run.resolution, held) {
         (Err(reason), _) => format!("metadata this node does not read ({reason})"),
         (Ok(_), Held::Unread(reason)) => format!("an envelope this node does not read ({reason})"),
@@ -283,11 +262,7 @@ pub(crate) fn failure(
     what: &str,
     reason: Option<&Unread>,
 ) -> Result<DataFusionError> {
-    let Some(run) =
-        client.runtime_runs(block..=block).map_err(error::remote("declarations"))?.pop()
-    else {
-        return Err(missing_runtime(client, "declarations", block));
-    };
+    let run = run_at(client, block, "declarations")?;
     Ok(failed_run(&run, written, what, reason))
 }
 

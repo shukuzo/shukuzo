@@ -4,6 +4,7 @@ use arrow::error::ArrowError;
 use datafusion::common::{self, DataFusionError, Diagnostic};
 use datafusion::sql::sqlparser::parser::ParserError;
 use shukuzo_core::schema::SchemaError;
+use shukuzo_kernel::limits::Depth;
 use shukuzo_store::{ErrorKind, StoreError};
 use tonic::{Code, Status};
 
@@ -255,79 +256,35 @@ const fn code(kind: ErrorKind) -> Code {
 /// transport's status code and is not repeated as text, and where the engine words a failure for
 /// its user, those words are the failure's.
 pub(crate) fn wording(failure: &DataFusionError) -> Refusal {
-    let Refusal { code, text } = words(failure);
+    let Refusal { code, text } = words(failure, ERROR_DEPTH);
     // reason: the engine words some refusals over several lines.
     let lines: Vec<_> = text.lines().map(str::trim_ascii).filter(|line| !line.is_empty()).collect();
     Refusal { code, text: lines.join(" ") }
 }
 
-enum WordsStep<'error> {
-    Eval(&'error DataFusionError),
-    Prefix(&'error str),
-    Diagnostic { diagnostic: &'error Diagnostic, ambiguous: bool },
-    Join(usize),
-}
+const ERROR_DEPTH: Depth = Depth(64);
 
-/// The words of `failure`.
-fn words(failure: &DataFusionError) -> Refusal {
-    let mut stack = vec![WordsStep::Eval(failure)];
-    let mut values: Vec<Refusal> = Vec::new();
-    // Bound: each pop evaluates one error node or combines already-popped results.
-    while let Some(step) = stack.pop() {
-        match step {
-            WordsStep::Eval(current) => eval_word(current, &mut stack, &mut values),
-            WordsStep::Prefix(operation) => {
-                let Refusal { code, text } =
-                    values.pop().expect("every Context pushes one cause before its Prefix");
-                values.push(Refusal { code, text: format!("{operation}: {text}") });
-            }
-            WordsStep::Diagnostic { diagnostic, ambiguous } => {
-                let refusal =
-                    values.pop().expect("every Diagnostic pushes one cause before its step");
-                if ambiguous {
-                    values.push(refusal);
-                } else {
-                    values.push(Refusal { code: refusal.code, text: advice(diagnostic) });
-                }
-            }
-            WordsStep::Join(count) => {
-                let joined = join_refusals(&mut values, count);
-                values.push(joined);
-            }
-        }
-    }
-    values.pop().expect("root error produces one refusal")
-}
-
-fn eval_word<'error>(
-    current: &'error DataFusionError,
-    stack: &mut Vec<WordsStep<'error>>,
-    values: &mut Vec<Refusal>,
-) {
-    match current {
-        DataFusionError::ArrowError(source, _) => values.push(arrow(source)),
-        DataFusionError::SQL(source, _) => {
-            values.push(Refusal::new(Code::InvalidArgument, parsed(source)));
-        }
+fn engine(failure: &DataFusionError, depth: Depth) -> Refusal {
+    match failure {
+        DataFusionError::ArrowError(source, _) => words(source.as_ref(), depth),
+        DataFusionError::SQL(source, _) => Refusal::new(Code::InvalidArgument, parsed(source)),
         DataFusionError::NotImplemented(text) => {
-            values.push(Refusal::new(Code::Unimplemented, String::from(text)));
+            Refusal::new(Code::Unimplemented, String::from(text))
         }
         DataFusionError::Plan(text) | DataFusionError::Configuration(text) => {
-            values.push(Refusal::new(Code::InvalidArgument, String::from(text)));
+            Refusal::new(Code::InvalidArgument, String::from(text))
         }
         DataFusionError::SchemaError(source, _) => {
-            values.push(Refusal::new(Code::InvalidArgument, schema(source)));
+            Refusal::new(Code::InvalidArgument, schema(source))
         }
-        DataFusionError::Execution(text) => {
-            values.push(Refusal::new(Code::Internal, String::from(text)));
-        }
+        DataFusionError::Execution(text) => Refusal::new(Code::Internal, String::from(text)),
         DataFusionError::ResourcesExhausted(text) => {
-            values.push(Refusal::new(Code::ResourceExhausted, String::from(text)));
+            Refusal::new(Code::ResourceExhausted, String::from(text))
         }
-        DataFusionError::External(source) => values.push(causes(source.as_ref())),
+        DataFusionError::External(source) => words(source.as_ref(), depth),
         DataFusionError::Context(operation, cause) => {
-            stack.push(WordsStep::Prefix(operation));
-            stack.push(WordsStep::Eval(cause));
+            let Refusal { code, text } = words(cause.as_ref(), depth);
+            Refusal::new(code, format!("{operation}: {text}"))
         }
         DataFusionError::Diagnostic(diagnostic, cause) => {
             let ambiguous = matches!(
@@ -335,58 +292,34 @@ fn eval_word<'error>(
                 DataFusionError::SchemaError(source, _)
                     if matches!(source.as_ref(), common::SchemaError::AmbiguousReference { field: _ })
             );
-            stack.push(WordsStep::Diagnostic { diagnostic, ambiguous });
-            stack.push(WordsStep::Eval(cause));
+            let refusal = words(cause.as_ref(), depth);
+            if ambiguous { refusal } else { Refusal::new(refusal.code, advice(diagnostic)) }
         }
-        DataFusionError::Collection(failures) => push_collection(failures, stack, values),
-        DataFusionError::Shared(cause) => stack.push(WordsStep::Eval(cause)),
+        DataFusionError::Collection(failures) => {
+            let Some((first, rest)) = failures.split_first() else {
+                return Refusal::defect("the engine reported an empty list of failures");
+            };
+            let mut refusal = words(first, depth);
+            for other in rest {
+                refusal.text.push_str("; ");
+                refusal.text.push_str(&words(other, depth).text);
+            }
+            refusal
+        }
+        DataFusionError::Shared(cause) => words(cause.as_ref(), depth),
         DataFusionError::Internal(reason)
         | DataFusionError::Substrait(reason)
-        | DataFusionError::Ffi(reason) => values.push(Refusal::defect(reason)),
-        DataFusionError::ExecutionJoin(source) => values.push(Refusal::defect(source)),
-        DataFusionError::ObjectStore(source) => values.push(Refusal::defect(source)),
-        DataFusionError::IoError(source) => values.push(Refusal::defect(source)),
+        | DataFusionError::Ffi(reason) => Refusal::defect(reason),
+        DataFusionError::ExecutionJoin(source) => Refusal::defect(source),
+        DataFusionError::ObjectStore(source) => Refusal::defect(source),
+        DataFusionError::IoError(source) => Refusal::defect(source),
     }
-}
-
-fn push_collection<'error>(
-    failures: &'error [DataFusionError],
-    stack: &mut Vec<WordsStep<'error>>,
-    values: &mut Vec<Refusal>,
-) {
-    if failures.is_empty() {
-        values.push(Refusal::defect("the engine reported an empty list of failures"));
-        return;
-    }
-    stack.push(WordsStep::Join(failures.len()));
-    for item in failures.iter().rev() {
-        stack.push(WordsStep::Eval(item));
-    }
-}
-
-fn join_refusals(values: &mut Vec<Refusal>, count: usize) -> Refusal {
-    let mut parts = Vec::with_capacity(count);
-    for _ in 0..count {
-        if let Some(part) = values.pop() {
-            parts.push(part);
-        }
-    }
-    parts.reverse();
-    let mut each = parts.into_iter();
-    let Some(Refusal { code, mut text }) = each.next() else {
-        return Refusal::defect("the engine reported an empty list of failures");
-    };
-    for one in each {
-        text.push_str("; ");
-        text.push_str(&one.text);
-    }
-    Refusal { code, text }
 }
 
 /// The words of an Arrow failure, without the class Arrow prefixes to its reason.
-fn arrow(failure: &ArrowError) -> Refusal {
+fn arrow(failure: &ArrowError, depth: Depth) -> Refusal {
     match failure {
-        ArrowError::ExternalError(source) => causes(source.as_ref()),
+        ArrowError::ExternalError(source) => words(source.as_ref(), depth),
         ArrowError::DivideByZero => {
             Refusal::new(Code::InvalidArgument, String::from("division by zero"))
         }
@@ -489,12 +422,18 @@ pub(crate) fn store_fact(error: &StoreError) -> String {
 /// A failure below the engine and its causes, each once, classed by its first layer: a layer of
 /// the engine or of Arrow in its words, a transport status as it is, any other as it displays
 /// itself, which for an upstream layer includes its cause.
-fn causes(failure: &(dyn error::Error + 'static)) -> Refusal {
-    if let Some(engine) = failure.downcast_ref::<DataFusionError>() {
-        return words(engine);
+fn words(failure: &(dyn error::Error + 'static), depth: Depth) -> Refusal {
+    let Some(below) = depth.descend() else {
+        return Refusal::new(
+            Code::Internal,
+            format!("the error chain exceeds {} levels", ERROR_DEPTH.0),
+        );
+    };
+    if let Some(source) = failure.downcast_ref::<DataFusionError>() {
+        return engine(source, below);
     }
     if let Some(source) = failure.downcast_ref::<ArrowError>() {
-        return arrow(source);
+        return arrow(source, below);
     }
     if let Some(status) = failure.downcast_ref::<Status>() {
         return Refusal::new(status.code(), String::from(status.message()));
@@ -506,15 +445,40 @@ fn causes(failure: &(dyn error::Error + 'static)) -> Refusal {
     } else {
         (Code::Internal, format!("{failure}"))
     };
-    let cause = failure.source().map(|cause| causes(cause).text);
+    let cause = failure.source().map(|cause| words(cause, below).text);
     Refusal::new(class, shukuzo_core::error::joined(core::iter::once(head).chain(cause)))
+}
+
+pub(crate) fn named(name: &str, failure: DataFusionError) -> DataFusionError {
+    // A Context names the place that raised it, never the declaration; Plan and Undeclared carry it.
+    if matches!(failure, DataFusionError::Context(_, _)) { failure.context(name) } else { failure }
 }
 
 /// Restores a statement failure with the operation that issued the request.
 pub(crate) fn remote(
     operation: &'static str,
 ) -> impl Fn(crate::boundary::Failure) -> DataFusionError + Copy {
-    move |failure| failure.into_error().context(operation)
+    move |failure| at(failure, operation)
+}
+
+pub(crate) fn at(failure: crate::boundary::Failure, operation: &str) -> DataFusionError {
+    if matches!(failure, crate::boundary::Failure::Limit | crate::boundary::Failure::Closed) {
+        failure.into_error()
+    } else {
+        failure.into_error().context(operation)
+    }
+}
+
+pub(crate) fn contextual(error: StoreError, context: String) -> DataFusionError {
+    match error.kind() {
+        ErrorKind::Ended | ErrorKind::Exhausted => converted(error),
+        ErrorKind::Backend
+        | ErrorKind::Damaged
+        | ErrorKind::Newer
+        | ErrorKind::Source
+        | ErrorKind::Request
+        | ErrorKind::Unavailable => converted(error).context(context),
+    }
 }
 
 /// Converts a typed upstream or store error once, naming the operation it ended.

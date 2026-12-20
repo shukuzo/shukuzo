@@ -17,8 +17,9 @@ use sp_core::crypto::SecretString;
 use tracing_subscriber::filter::Directive;
 
 use crate::cli::{
-    Chain, Cli, Command, Cors, Directory, Format, Interfaces, Keystore, Location, Log, Metrics,
-    NodeKey, Password, Peers, RateLimit, Run, Sealing, pruning, query, status,
+    Chain, Cli, Command, Cors, Directory, Discovery, Format, Grandpa, Interfaces, Keystore,
+    Location, Log, Metrics, NodeKey, Password, Peers, RateLimit, Run, Sealing, pruning, query,
+    status,
 };
 
 /// How many values a Substrate node option takes.
@@ -200,8 +201,9 @@ Options:
       --listen-addr <ADDR>...     Peer-to-peer listen addresses, in place of --port's
       --rpc-port <PORT>           The JSON-RPC port [default: 9944]
       --flight-port <PORT>        The Flight SQL port [default: 8815]
-      --query-memory <BYTES>      Memory budget for SQL query workers (bytes, or K/M/G/T,
-                                  KiB/MiB/GiB/TiB) [default: service memory minus node reserve]
+      --query-memory <BYTES>      Memory budget for the serving child and SQL query workers
+                                  (bytes, or K/M/G/T, KiB/MiB/GiB/TiB) [default: service memory
+                                  minus node reserve]
       --prometheus-port <PORT>    The metrics port [default: 9615]
       --no-prometheus             Serve no metrics
       --public-addr <ADDR>...     Addresses peers reach this node at
@@ -257,14 +259,15 @@ Run SQL against the running node; without SQL, read it at a prompt.
 Usage: shukuzo query [OPTIONS] [SQL]
 
 Options:
-      --connect <URI>    The running node's Flight SQL URI [default: http://127.0.0.1:8815]
-      --format <FORMAT>  table, json, csv or parquet [default: table]
-      --output <PATH>    The file the rows are written to (required for parquet); standard output
-                         otherwise
+      --connect <URI>      The running node's Flight SQL URI [default: http://127.0.0.1:8815]
+      --format <FORMAT>    table, json, csv or parquet [default: table]
+      --output <PATH>      The file the rows are written to (required for parquet); standard output
+                           otherwise
   -l, --log <DIRECTIVES>...
-                         Log filter directives, as RUST_LOG takes them
-  -h, --help             Print help
-  -V, --version          Print version";
+                           Log filter directives, as RUST_LOG takes them
+      --disable-log-color  Write log lines without terminal colour
+  -h, --help               Print help
+  -V, --version            Print version";
 
 const PROVE: &str = "\
 Write a state proof from a stopped store.
@@ -273,19 +276,20 @@ Usage: shukuzo prove --output <PATH> --at <BLOCK> --key <KEY> [--trie <KEY>] [OP
        shukuzo prove --output <PATH> --from <BLOCK> --to <BLOCK> --entry <ENTRY> [OPTIONS]
 
 Options:
-      --output <PATH>     The file the proof is written to
-      --at <BLOCK>        The finalized block whose state a point proof reads
-      --key <KEY>         A 0x-prefixed storage key; repeat for more keys
-      --trie <KEY>        The 0x-prefixed key of the child trie the keys are in
-      --from <BLOCK>      The first block whose changes an interval proof covers
-      --to <BLOCK>        The last block whose changes an interval proof covers
-      --entry <ENTRY>     A Pallet.Entry, 0x-prefixed child key or type path; repeat for more
-  -d, --base-path <PATH>  The stopped store's data directory
-      --chain <CHAIN>     finney, dev, local, or a chain spec file [default: finney]
+      --output <PATH>      The file the proof is written to
+      --at <BLOCK>         The finalized block whose state a point proof reads
+      --key <KEY>          A 0x-prefixed storage key; repeat for more keys
+      --trie <KEY>         The 0x-prefixed key of the child trie the keys are in
+      --from <BLOCK>       The first block whose changes an interval proof covers
+      --to <BLOCK>         The last block whose changes an interval proof covers
+      --entry <ENTRY>      A Pallet.Entry, 0x-prefixed child key or type path; repeat for more
+  -d, --base-path <PATH>   The stopped store's data directory
+      --chain <CHAIN>      finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
-                          Log filter directives, as RUST_LOG takes them
-  -h, --help              Print help
-  -V, --version           Print version";
+                           Log filter directives, as RUST_LOG takes them
+      --disable-log-color  Write log lines without terminal colour
+  -h, --help               Print help
+  -V, --version            Print version";
 
 const VERIFY: &str = "\
 Verify a state proof.
@@ -293,11 +297,12 @@ Verify a state proof.
 Usage: shukuzo verify [OPTIONS] <PROOF>
 
 Options:
-      --chain <CHAIN>  finney, dev, local, or a chain spec file [default: finney]
+      --chain <CHAIN>      finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
-                       Log filter directives, as RUST_LOG takes them
-  -h, --help           Print help
-  -V, --version        Print version";
+                           Log filter directives, as RUST_LOG takes them
+      --disable-log-color  Write log lines without terminal colour
+  -h, --help               Print help
+  -V, --version            Print version";
 
 const STATUS: &str = "\
 Print the running node's chain and store.
@@ -305,11 +310,12 @@ Print the running node's chain and store.
 Usage: shukuzo status [OPTIONS]
 
 Options:
-      --connect <URI>  The running node's HTTP JSON-RPC URI [default: http://127.0.0.1:9944]
+      --connect <URI>      The running node's HTTP JSON-RPC URI [default: http://127.0.0.1:9944]
   -l, --log <DIRECTIVES>...
-                       Log filter directives, as RUST_LOG takes them
-  -h, --help           Print help
-  -V, --version        Print version";
+                           Log filter directives, as RUST_LOG takes them
+      --disable-log-color  Write log lines without terminal colour
+  -h, --help               Print help
+  -V, --version            Print version";
 
 const CHECK_STORE: &str = "\
 Check a stopped store's databases; exit status 0 when intact, 3 when redb repaired them.
@@ -317,12 +323,13 @@ Check a stopped store's databases; exit status 0 when intact, 3 when redb repair
 Usage: shukuzo check-store [OPTIONS]
 
 Options:
-  -d, --base-path <PATH>  The stopped store's data directory
-      --chain <CHAIN>     finney, dev, local, or a chain spec file [default: finney]
+  -d, --base-path <PATH>   The stopped store's data directory
+      --chain <CHAIN>      finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
-                          Log filter directives, as RUST_LOG takes them
-  -h, --help              Print help
-  -V, --version           Print version";
+                           Log filter directives, as RUST_LOG takes them
+      --disable-log-color  Write log lines without terminal colour
+  -h, --help               Print help
+  -V, --version            Print version";
 
 /// A command line the node does not take, and the usage of the command it named.
 #[derive(Debug)]
@@ -503,12 +510,6 @@ impl<'arguments> Reader<'arguments> {
             return Ok(Some(Token::Positional(argument)));
         }
         let Some(text) = argument.to_str() else {
-            if argument.as_encoded_bytes().starts_with(b"--connect=") {
-                return Err(self.misuse(Misuse::Refused {
-                    option: String::from("--connect"),
-                    answer: "expected UTF-8 text",
-                }));
-            }
             return Err(self.misuse(Misuse::Unexpected(argument.clone())));
         };
         if let Some(long) = text.strip_prefix("--") {
@@ -1121,13 +1122,17 @@ impl Root {
             keystore: Keystore { path: self.keystore_path, password },
             sync: self.sync,
             private_ip,
-            validator: self.validator,
+            validator: self.validator.is_some(),
             dev_key,
-            no_grandpa: self.no_grandpa,
+            grandpa: if self.no_grandpa.is_some() { Grandpa::Disabled } else { Grandpa::Enabled },
             force_authoring: dev || self.force.is_some(),
             sealing: self.sealing,
             name: self.name,
-            discover_local: dev || self.discover.is_some(),
+            discovery: if dev || self.discover.is_some() {
+                Discovery::Local
+            } else {
+                Discovery::Global
+            },
             mdns: !dev && self.no_mdns.is_none(),
             offchain_worker: match self.worker {
                 Some(Worker::Always) => Some(true),

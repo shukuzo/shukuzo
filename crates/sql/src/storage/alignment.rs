@@ -78,10 +78,10 @@ impl Aligned {
                 &mut scratch,
             )?
         {
-            let _ = source.open(*span.start(), &mut scratch)?;
+            let _ = source.open(*span.start())?;
         }
-        let earlier = runtime(client, change.earlier, &mut scratch)?;
-        let later = runtime(client, change.later, &mut scratch)?;
+        let earlier = error::declared::run_at(client, change.earlier, "runtime")?;
+        let later = error::declared::run_at(client, change.later, "runtime")?;
         Err(changed(
             &change.column,
             &change.member,
@@ -269,7 +269,7 @@ fn extend<'tree>(
     for (position, (key, &hasher)) in keys.iter_mut().zip(hashers).enumerate() {
         let candidate = declared_hashers.next();
         let used = projection.uses(&key.name);
-        if key.definition.is_some() && !used {
+        if !key.runs.is_empty() && !used {
             continue;
         }
         if used && candidate != Some(hasher) {
@@ -277,15 +277,15 @@ fn extend<'tree>(
         }
         if hasher.ends_with_key() {
             let tree = declared.storage().keys.get(position).expect("each hasher has a key");
-            if let Some(failure) = key.include(index, declared, tree, charge)? {
+            if let Some(failure) = key.include(index, tree, charge)? {
                 return Ok(Some(failure));
             }
         }
     }
-    if value.definition.is_some() && !projection.uses("value") {
+    if !value.runs.is_empty() && !projection.uses("value") {
         return Ok(None);
     }
-    value.include(index, declared, &declared.storage().value, charge)
+    value.include(index, &declared.storage().value, charge)
 }
 
 /// A column is checked newest first, but its field order and enum tags are chronological.
@@ -293,14 +293,13 @@ pub(crate) struct Fold<'tree> {
     name: String,
     paths: Vec<Vec<String>>,
     reserved: bool,
-    definition: Option<&'tree Arc<Definition>>,
     runs: Vec<(usize, &'tree Tree)>,
     shape: Option<Shape>,
 }
 
 impl<'tree> Fold<'tree> {
     pub(crate) fn new(name: String, paths: Vec<Vec<String>>) -> Self {
-        Self { name, paths, reserved: false, definition: None, runs: Vec::new(), shape: None }
+        Self { name, paths, reserved: false, runs: Vec::new(), shape: None }
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -310,14 +309,13 @@ impl<'tree> Fold<'tree> {
     pub(crate) fn push(
         &mut self,
         index: usize,
-        definition: &'tree Arc<Definition>,
         tree: &'tree Tree,
         charge: &mut Charge,
     ) -> Result<Option<Disagreement>, AlignmentError> {
-        if self.definition.is_some_and(|previous| Arc::ptr_eq(previous, definition)) {
+        if self.runs.last().is_some_and(|(_, previous)| core::ptr::eq(*previous, tree)) {
             return Ok(None);
         }
-        self.definition = Some(definition);
+
         charge.reserve(&mut self.runs, 1)?;
         self.runs.push((index, tree));
         let next = self.projected(tree, charge)?;
@@ -361,13 +359,11 @@ impl<'tree> Fold<'tree> {
     fn include(
         &mut self,
         index: usize,
-        declared: &'tree storage::Declaration,
         tree: &'tree Tree,
         charge: &mut Charge,
     ) -> Result<Option<WindowFailure>> {
-        let change = self
-            .push(index, declared.definition(), tree, charge)
-            .map_err(error::external("storage declaration"))?;
+        let change =
+            self.push(index, tree, charge).map_err(error::external("storage declaration"))?;
         Ok(change.map(|difference| WindowFailure::Types {
             column: self.name.clone(),
             difference: Box::new(difference),
@@ -427,18 +423,6 @@ const _: () = assert!(
     "a disagreement holds two positions, a member path and two descriptions",
 );
 
-pub(crate) fn runtime(
-    client: &Client,
-    block: u32,
-    _charge: &mut Charge,
-) -> Result<shukuzo_store::code::declared::Run> {
-    let Some(run) = client.runtime_runs(block..=block).map_err(error::remote("runtime"))?.pop()
-    else {
-        return Err(error::external("runtime")(shukuzo_store::StoreError::RecordMismatch));
-    };
-    Ok(run)
-}
-
 #[derive(Clone)]
 pub(crate) struct BodySource {
     client: Arc<Client>,
@@ -455,7 +439,7 @@ impl BodySource {
         Self { client: Arc::clone(client), name: Arc::new(name.clone()), columns }
     }
 
-    pub(crate) fn open(&self, block: u32, _charge: &mut Charge) -> Result<Arc<BodyDeclaration>> {
+    pub(crate) fn open(&self, block: u32) -> Result<Arc<BodyDeclaration>> {
         let client = &self.client;
         let call = if self.columns.is_none() {
             Some(error::declared::Rule::Call.resolve(client, block, &self.name)?)
@@ -563,7 +547,6 @@ pub(crate) fn bodies(
 
 struct Envelope<'row> {
     first: u32,
-    definition: &'row Arc<Definition>,
     fields: Vec<(BodyField, Cow<'row, Tree>)>,
 }
 
@@ -589,11 +572,7 @@ fn envelopes<'row>(
                 fields.push((BodyField::Extension(*version), Cow::Owned(tree)));
             }
         }
-        members.push(Envelope {
-            first: storage::Rows::first_block(row.state()),
-            definition,
-            fields,
-        });
+        members.push(Envelope { first: storage::Rows::first_block(row.state()), fields });
     }
     members
 }
@@ -619,7 +598,7 @@ fn align_bodies(
                 btree_map::Entry::Occupied(_) => continue,
             };
             let change = fold
-                .push(index, envelope.definition, tree.as_ref(), charge)
+                .push(index, tree.as_ref(), charge)
                 .map_err(error::external("extrinsics alignment"))?;
             if let Some(difference) = change {
                 let name = name.expect("only scans align several declarations");
@@ -779,22 +758,12 @@ mod tests {
     fn repeated_definitions_preserve_field_order() {
         let declarations = ["amount", "flag", "index"].map(|name| {
             let field = Tree::Option(Box::new(Tree::Bytes(None)));
-            let root = Tree::Record(vec![(Some(String::from(name)), field)]);
-            Arc::new(Definition::Constant(Wire {
-                root: shukuzo_store::code::declared::Constant {
-                    ty: root,
-                    value: Vec::new(),
-                    docs: Vec::new(),
-                },
-                definitions: Vec::new(),
-            }))
+            Tree::Record(vec![(Some(String::from(name)), field)])
         });
         let mut charge = Charge::default();
         let mut fold = Fold::value(Vec::new());
         for (index, slot) in [0, 0, 1, 2, 2].into_iter().enumerate().rev() {
-            let definition = &declarations[slot];
-            let Definition::Constant(wire) = definition.as_ref() else { unreachable!() };
-            let change = fold.push(index, definition, &wire.root.ty, &mut charge).unwrap();
+            let change = fold.push(index, &declarations[slot], &mut charge).unwrap();
             assert!(change.is_none());
         }
         assert_eq!(fold.runs.len(), declarations.len());

@@ -6,7 +6,7 @@ use parity_scale_codec::Encode as _;
 use prost_sdk::encoding::{self, DecodeContext, WireType};
 use prost_sdk::{DecodeError, Message as _};
 use sc_network::request_responses::OutboundFailure;
-use sc_network::{IfDisconnected, PeerId, ProtocolName, ReputationChange, RequestFailure};
+use sc_network::{PeerId, ProtocolName, ReputationChange, RequestFailure};
 use sc_network_common::sync::message::{
     BlockAttributes, BlockData, BlockRequest, Direction, FromBlock,
 };
@@ -19,96 +19,16 @@ use sp_blockchain::HeaderBackend as _;
 
 pub(crate) mod rep;
 
-/// One request owns its wire message and the context that checks its answer. Preparing it
-/// consumes the request; only this module sends its message and invokes its checker.
-pub(crate) trait Request: Send + Sized + 'static {
-    type Context: Send + 'static;
-    type Value: Send;
-    type Fault: Send;
-    type Error: Send;
-
-    fn prepare(self) -> (Outgoing, Self::Context);
-
-    fn verify(
-        context: Self::Context,
-        bytes: Vec<u8>,
-    ) -> impl Future<Output = OutcomeOf<Self>> + Send;
+/// Sync's classification of a failed request: any reputation penalty, whether sync disconnects
+/// its peer on the block-announce protocol (cacb431 engine.rs:995-1036), and whether the peer may
+/// recover from the failure.
+pub(crate) struct Penalty {
+    pub change: Option<ReputationChange>,
+    pub disconnect: bool,
+    pub transient: bool,
 }
 
-/// A peer outcome contains a checked domain value, the request's failure, or a verification
-/// fault. A local failure is the outer result and never becomes a peer outcome.
-pub(crate) enum Answered<T, F> {
-    Verified(T),
-    Silent(RequestFailure),
-    Fault(F),
-}
-
-/// The sender stays with the checked value until the consuming operation settles it.
-pub(crate) struct Answer<T, F, E> {
-    peer: PeerId,
-    elapsed: Duration,
-    outcome: Outcome<T, F, E>,
-}
-
-type Outcome<T, F, E> = Result<Answered<T, F>, E>;
-pub(crate) type OutcomeOf<R> =
-    Outcome<<R as Request>::Value, <R as Request>::Fault, <R as Request>::Error>;
-pub(crate) type AnswerOf<R> =
-    Answer<<R as Request>::Value, <R as Request>::Fault, <R as Request>::Error>;
-
-impl<T, F, E> Answer<T, F, E> {
-    pub(crate) fn into_parts(self) -> (PeerId, Duration, Outcome<T, F, E>) {
-        (self.peer, self.elapsed, self.outcome)
-    }
-}
-
-/// A request's encoded `payload` for `peer` on the SDK request-response `protocol`.
-pub(crate) struct Outgoing {
-    peer: PeerId,
-    network: Arc<dyn sc_network::service::traits::NetworkService>,
-    protocol: ProtocolName,
-    payload: Vec<u8>,
-}
-
-impl Outgoing {
-    pub(crate) fn new(
-        peer: &PeerId,
-        network: Arc<dyn sc_network::service::traits::NetworkService>,
-        protocol: ProtocolName,
-        payload: Vec<u8>,
-    ) -> Self {
-        Self { peer: *peer, network, protocol, payload }
-    }
-
-    /// Sends the request, giving the peer's answer or the request's failure. A peer not connected
-    /// is dialled or failed at once as `dial` says: an asked request fails, as its peer is one
-    /// sync connected, and a history part dials its provider, which the DHT may have named.
-    pub(crate) async fn send(
-        self,
-        dial: IfDisconnected,
-    ) -> Result<(Vec<u8>, ProtocolName), RequestFailure> {
-        let Self { peer, network, protocol, payload } = self;
-        network.request(peer, protocol, payload, None, dial).await
-    }
-}
-
-pub(crate) async fn ask<R: Request>(request: R) -> AnswerOf<R> {
-    let (outgoing, context) = request.prepare();
-    let peer = outgoing.peer;
-    let started = tokio::time::Instant::now();
-    let response = outgoing.send(IfDisconnected::ImmediateError).await;
-    let elapsed = started.elapsed();
-    let outcome = match response {
-        Ok((bytes, _)) => R::verify(context, bytes).await,
-        Err(failure) => Ok(Answered::Silent(failure)),
-    };
-    Answer { peer, elapsed, outcome }
-}
-
-/// Sync's penalty for a failed request and whether sync disconnects its peer on the block-announce
-/// protocol (cacb431 engine.rs:995-1036). A penalty alone does not disconnect a transiently faulty
-/// peer.
-pub(crate) fn failed(failure: &RequestFailure) -> (Option<ReputationChange>, bool) {
+pub(crate) fn failed(failure: &RequestFailure) -> Penalty {
     let change = match failure {
         RequestFailure::Network(OutboundFailure::Timeout) => Some(rep::TIMEOUT),
         RequestFailure::Refused => Some(rep::REFUSED),
@@ -121,27 +41,52 @@ pub(crate) fn failed(failure: &RequestFailure) -> (Option<ReputationChange>, boo
         | RequestFailure::UnknownProtocol
         | RequestFailure::Obsolete => None,
     };
-    let disconnecting =
-        !matches!(failure, RequestFailure::UnknownProtocol | RequestFailure::Obsolete);
-    (change, disconnecting)
+    let disconnect = !matches!(failure, RequestFailure::UnknownProtocol | RequestFailure::Obsolete);
+    let transient = matches!(
+        failure,
+        RequestFailure::Refused
+            | RequestFailure::NotConnected
+            | RequestFailure::Network(
+                OutboundFailure::Timeout
+                    | OutboundFailure::DialFailure
+                    | OutboundFailure::ConnectionClosed
+                    | OutboundFailure::Io(_)
+            )
+    );
+    Penalty { change, disconnect, transient }
+}
+
+pub(crate) fn punish<R: FnOnce(PeerId, ReputationChange), D: FnOnce(PeerId)>(
+    report: R,
+    disconnect: D,
+    peer: &PeerId,
+    penalty: &Penalty,
+) {
+    if let Some(change) = penalty.change {
+        report(*peer, change);
+    }
+    if penalty.disconnect {
+        disconnect(*peer);
+    }
 }
 
 /// The fastest of the `candidates`, peers with their response times, that is idle and has not
 /// failed this request; unmeasured peers go first.
-pub(crate) fn select_peer<Candidates: Iterator<Item = (PeerId, Option<Duration>)>>(
-    candidates: Candidates,
+pub(crate) fn select_peer(
+    candidates: &crate::fetch::Latencies,
     busy: &BTreeSet<PeerId>,
     excluded: &BTreeSet<PeerId>,
 ) -> Option<PeerId> {
     candidates
-        .filter(|(peer, _)| !busy.contains(peer) && !excluded.contains(peer))
+        .iter()
+        .filter(|(peer, _)| !busy.contains(*peer) && !excluded.contains(*peer))
         .min_by_key(|(peer, elapsed)| (*elapsed, *peer))
-        .map(|(peer, _)| peer)
+        .map(|(peer, _)| *peer)
 }
 
 // The received bytes, protobuf fields and extracted blocks each have the SDK response budget:
 // at most three times 16 MiB, or 48 MiB, while converting one response.
-const RESPONSE_MEMORY: usize = 16 * 1024 * 1024;
+pub(crate) const RESPONSE_MEMORY: usize = 16 * 1024 * 1024;
 
 const _: () = assert!(
     sc_network::MAX_RESPONSE_SIZE == 16 * 1024 * 1024,
@@ -154,8 +99,7 @@ pub(crate) struct Backoff<K> {
 }
 
 impl<K> Backoff<K> {
-    /// No key held.
-    pub(crate) const DEFAULT: Self = Self { until: BTreeMap::new() };
+    const DEFAULT: Self = Self { until: BTreeMap::new() };
 }
 
 impl<K> Default for Backoff<K> {
@@ -207,20 +151,6 @@ impl<K: Ord + Clone> Backoff<K> {
     pub(crate) fn remove(&mut self, key: &K) {
         let _ = self.until.remove(key);
     }
-}
-
-pub(crate) fn transient(failure: &RequestFailure) -> bool {
-    matches!(
-        failure,
-        RequestFailure::Refused
-            | RequestFailure::NotConnected
-            | RequestFailure::Network(
-                OutboundFailure::Timeout
-                    | OutboundFailure::DialFailure
-                    | OutboundFailure::ConnectionClosed
-                    | OutboundFailure::Io(_)
-            )
-    )
 }
 
 /// One block decoded from a native block response under the response's shared memory budget.
@@ -639,7 +569,7 @@ impl Downloader {
         core::mem::take(&mut *self.denied.lock()).into_iter().collect()
     }
 
-    pub(crate) fn denied(&self, peer: &PeerId) -> bool {
+    pub(crate) fn take_denied_peer(&self, peer: &PeerId) -> bool {
         self.denied.lock().remove(peer)
     }
 
@@ -651,7 +581,7 @@ impl Downloader {
     pub(crate) fn retire_finalized(&self) -> Result<(), shukuzo_store::StoreError> {
         let Some((head, _)) = self.store.head() else { return Ok(()) };
         self.counts.retire_blocks(|encoded, recorded| {
-            let BlockKey { from, maximum, direction, fields, multiple }: BlockKey<
+            let BlockKey { from, maximum, direction, fields, multiple: _ }: BlockKey<
                 FromBlock<sp_core::H256, u32>,
             > = parity_scale_codec::DecodeAll::decode_all(&mut &*encoded)
                 .expect("a counted block key is the encoding `block_key` writes");
@@ -659,9 +589,7 @@ impl Downloader {
                 .expect("a counted block key encodes the attributes of a block request");
             let supported =
                 BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
-            let unsupported = !fields.difference(supported).is_empty();
-            let refused = maximum == 0 || maximum > crate::cli::MAX_BLOCKS_PER_REQUEST;
-            if !multiple || refused || unsupported {
+            if !fields.difference(supported).is_empty() {
                 return Ok(false);
             }
             let first = match from {

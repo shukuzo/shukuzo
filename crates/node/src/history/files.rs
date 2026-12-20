@@ -31,7 +31,6 @@ use sc_network::{
 
 use crate::cli::logging::event::Receiving;
 use crate::fetch::Latencies;
-use crate::request::Outgoing;
 use crate::warp::WarpError;
 
 /// The ranges with received files: the cursor's and the two above it.
@@ -125,7 +124,8 @@ impl Fetching {
             }));
         };
         let length = u32::from_le_bytes(*length);
-        let part = crate::history::count(length, self.offset);
+        let count = crate::history::count(length, self.offset);
+        let part = crate::cast::widen_u32_to_usize(count);
         if bytes.len() != part {
             let expected = size_of::<u32>() + part;
             return Ok(After::Refuse(WrongSize { bytes: answer.len(), expected }));
@@ -135,7 +135,7 @@ impl Fetching {
         }
         self.length = Some(length);
         self.file.write_all_at(bytes, u64::from(self.offset))?;
-        self.offset += u32::try_from(part).expect("a part fits in u32");
+        self.offset += count;
         self.resent = false;
         Ok(if self.offset < length { After::Send(self.offset) } else { After::Complete })
     }
@@ -397,12 +397,14 @@ impl Files {
     /// Asks `peer` for the part of `range`'s file from `offset`, dialling a peer not connected.
     fn send(&mut self, range: u32, peer: &PeerId, offset: u32) {
         let service = Arc::clone(&self.service);
+        let protocol = self.protocol.clone();
         let payload = (range, offset).encode();
-        let request = Outgoing::new(peer, service, self.protocol.clone(), payload);
         let _ = self.sending.insert(*peer);
         let from = *peer;
         self.requests.push(Box::pin(async move {
-            Part { range, peer: from, response: request.send(IfDisconnected::TryConnect).await }
+            let response =
+                service.request(from, protocol, payload, None, IfDisconnected::TryConnect).await;
+            Part { range, peer: from, response }
         }));
     }
 }

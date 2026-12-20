@@ -10,6 +10,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Int64Type, TimestampMillisecondType, UInt32Type};
 use datafusion::catalog::{MemTable, TableProvider as _};
 use datafusion::common::DataFusionError;
+use datafusion::common::tree_node::TreeNode as _;
 use datafusion::physical_plan::ExecutionPlanProperties as _;
 use datafusion::prelude::SessionContext;
 use frame_metadata::v15;
@@ -33,7 +34,7 @@ use sp_storage::{StateVersion, Storage, well_known_keys};
 
 use crate::block;
 use crate::history::tests::bodies::wire::{Call, Ledger};
-use crate::history::tests::{self, bodies, point_read, runtimes};
+use crate::history::tests::{self, bodies, runtimes};
 use crate::session::Session;
 use crate::session::tests::Head;
 
@@ -253,12 +254,12 @@ async fn block_columns_are_lazy() {
         let column = rows.column(0).as_fixed_size_binary();
         let found = (0..rows.num_rows()).map(|row| H256::from_slice(column.value(row)));
         assert_eq!(found.collect::<BTreeSet<_>>(), hashes, "{sql}");
-        assert_eq!(scanned(&context, sql).await, hashes.len() as f64, "{sql}");
+        assert_eq!(scanned(&context, sql).await, hashes.len(), "{sql}");
     }
     let sql = "SELECT block FROM blocks WHERE hash IS NOT NULL ORDER BY block";
     let rows = runtimes::collect(&context, sql).await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
-    assert_eq!(scanned(&context, sql).await, 2.0, "{sql}");
+    assert_eq!(scanned(&context, sql).await, 2, "{sql}");
     for sql in [
         "SELECT hash, parent_hash FROM blocks WHERE block=0",
         "SELECT hash FROM blocks WHERE block>=0 AND block<1",
@@ -280,30 +281,29 @@ async fn block_columns_are_lazy() {
             .map_err(|error| format!("{sql}: {error}"))
             .unwrap();
         if sql.starts_with("SELECT hash") {
-            assert!(scanned(&context, sql).await <= 1.0, "{sql}");
+            assert!(scanned(&context, sql).await <= 1, "{sql}");
         }
     }
 }
 
 /// The blocks the scan of `sql` produces: the most rows its answer holds, a node of its plan
 /// outputs or a filter receives, as the scan reports no rows of its own.
-async fn scanned(context: &SessionContext, sql: &str) -> f64 {
-    let explained = runtimes::collect(context, &format!("EXPLAIN ANALYZE {sql}")).await;
-    let plans = explained.column(1).as_string::<i32>();
-    let received = (0..plans.len()).flat_map(|row| {
-        plans.value(row).match_indices("selectivity=").filter_map(move |(at, _)| {
-            let text = &plans.value(row)[at..];
-            let (_, ratio) = text.split_once('(')?;
-            let (_, total) = ratio.split_once('/')?;
-            total.split_once(')')?.0.parse::<f64>().ok()
-        })
-    });
-    let answered =
-        f64::from(u32::try_from(runtimes::collect(context, sql).await.num_rows()).unwrap());
-    point_read::counters(&explained, "output_rows")
+async fn scanned(context: &SessionContext, sql: &str) -> usize {
+    let (plan, rows) = observed(context, sql).await;
+    tests::metric(&plan, "output_rows")
         .into_iter()
-        .chain(received)
-        .fold(answered, f64::max)
+        .chain(tests::metric(&plan, "selectivity"))
+        .fold(rows.num_rows(), usize::max)
+}
+
+async fn observed(
+    context: &SessionContext,
+    sql: &str,
+) -> (Arc<dyn datafusion::physical_plan::ExecutionPlan>, RecordBatch) {
+    let (plan, stream) = tests::execution(context.sql(sql).await.unwrap()).await;
+    let batches = datafusion::physical_plan::common::collect(stream).await.unwrap();
+    let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+    (plan, rows)
 }
 
 #[tokio::test]
@@ -756,30 +756,26 @@ async fn number_filter_reads_only_its_source() {
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);
         register(&context, &session, "blocks", first..=1025);
-        let sql = "EXPLAIN ANALYZE SELECT hash FROM blocks WHERE block = 1022";
-        let cold = runtimes::collect(&context, sql).await;
+        let sql = "SELECT hash FROM blocks WHERE block = 1022";
+        let (cold, _) = observed(&context, sql).await;
         assert_eq!(
-            point_read::counters(&cold, "header_payloads_read"),
-            vec![1.0],
+            tests::metric(&cold, "header_payloads_read"),
+            vec![1],
             "a cold block lookup decodes one located header unit for first={first}"
         );
-        assert_eq!(point_read::counters(&cold, "header_logical_decodes"), vec![1.0]);
+        assert_eq!(tests::metric(&cold, "header_logical_decodes"), vec![1]);
         assert!(
-            matches!(point_read::counters(&cold, "header_bytes_fetched").as_slice(), [bytes] if *bytes > 0.0)
+            matches!(tests::metric(&cold, "header_bytes_fetched").as_slice(), [bytes] if *bytes > 0)
         );
-        let warm = runtimes::collect(&context, sql).await;
+        let (warm, _) = observed(&context, sql).await;
         // reason: a warm read opens the region from its checked descriptor and takes the
         // located page from the store's cache, so it decodes and reads no page.
-        assert_eq!(point_read::counters(&warm, "header_payloads_read"), vec![0.0]);
-        assert_eq!(point_read::counters(&warm, "header_bytes_fetched"), vec![0.0]);
-        assert_eq!(point_read::counters(&warm, "header_logical_decodes"), vec![1.0]);
-        let open = runtimes::collect(
-            &context,
-            "EXPLAIN ANALYZE SELECT hash FROM blocks WHERE block = 1025",
-        )
-        .await;
-        assert_eq!(point_read::counters(&open, "header_payloads_read"), vec![0.0]);
-        assert_eq!(point_read::counters(&open, "header_logical_decodes"), vec![0.0]);
+        assert_eq!(tests::metric(&warm, "header_payloads_read"), vec![0]);
+        assert_eq!(tests::metric(&warm, "header_bytes_fetched"), vec![0]);
+        assert_eq!(tests::metric(&warm, "header_logical_decodes"), vec![1]);
+        let (open, _) = observed(&context, "SELECT hash FROM blocks WHERE block = 1025").await;
+        assert_eq!(tests::metric(&open, "header_payloads_read"), vec![0]);
+        assert_eq!(tests::metric(&open, "header_logical_decodes"), vec![0]);
         for number in [1025, 1022] {
             assert_eq!(
                 tests::count(
@@ -804,13 +800,9 @@ async fn number_filter_reads_only_its_source() {
         // reason: every number of the range has a held header, so the numbers alone read none,
         // the damaged page included.
         let numbers = format!("SELECT block FROM blocks WHERE block BETWEEN {first} AND 1025");
-        let explained = runtimes::collect(&context, &format!("EXPLAIN ANALYZE {numbers}")).await;
+        let (explained, _) = observed(&context, &numbers).await;
         for counter in ["header_logical_decodes", "header_payloads_read", "header_bytes_fetched"] {
-            assert_eq!(
-                point_read::counters(&explained, counter),
-                vec![0.0],
-                "{counter} for first={first}"
-            );
+            assert_eq!(tests::metric(&explained, counter), vec![0], "{counter} for first={first}");
         }
         assert_eq!(
             runtimes::collect(&context, &numbers)
@@ -825,26 +817,21 @@ async fn number_filter_reads_only_its_source() {
         assert_eq!(answer.column(0).as_primitive::<Int64Type>().value(0), i64::from(1026 - first));
         assert_eq!(answer.column(1).as_primitive::<UInt32Type>().value(0), first);
         assert_eq!(answer.column(2).as_primitive::<UInt32Type>().value(0), 1025);
-        let explained = runtimes::collect(&context, &format!("EXPLAIN ANALYZE {totals}")).await;
-        assert_eq!(point_read::counters(&explained, "header_logical_decodes"), vec![0.0]);
+        let (explained, _) = observed(&context, totals).await;
+        assert_eq!(tests::metric(&explained, "header_logical_decodes"), vec![0]);
         // reason: the count follows from the range, so no scan runs.
-        let explained =
-            runtimes::collect(&context, "EXPLAIN ANALYZE SELECT count(*) FROM blocks").await;
-        assert!(
-            point_read::counters(&explained, "header_logical_decodes").is_empty(),
-            "{explained:?}"
-        );
+        let (explained, _) = observed(&context, "SELECT count(*) FROM blocks").await;
+        assert!(tests::metric(&explained, "header_logical_decodes").is_empty(), "{explained:?}");
     }
 }
 
 /// The numbers `bound` selects from `table`, with the header decodes of each scan reading them.
-async fn bounded(context: &SessionContext, table: &str, bound: &str) -> (Vec<u32>, Vec<f64>) {
+async fn bounded(context: &SessionContext, table: &str, bound: &str) -> (Vec<u32>, Vec<usize>) {
     let sql = format!("SELECT block, hash FROM {table} WHERE {bound} ORDER BY block");
-    let rows = runtimes::collect(context, &sql).await;
-    let explained = runtimes::collect(context, &format!("EXPLAIN ANALYZE {sql}")).await;
+    let (explained, rows) = observed(context, &sql).await;
     (
         rows.column(0).as_primitive::<UInt32Type>().values().to_vec(),
-        point_read::counters(&explained, "header_logical_decodes"),
+        tests::metric(&explained, "header_logical_decodes"),
     )
 }
 
@@ -903,7 +890,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
         ] {
             let (numbers, decodes) = bounded(&context, "filed", bound).await;
             assert_eq!(numbers, expected.collect::<Vec<_>>(), "{bound}");
-            let read = f64::from(u32::try_from(numbers.len()).unwrap());
+            let read = numbers.len();
             assert_eq!(decodes, vec![read], "{bound}");
         }
         // reason: no block is at or after the bound, so no scan runs.
@@ -948,11 +935,11 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
                 expected,
                 "{sql}"
             );
-            let explained = runtimes::collect(&context, &format!("EXPLAIN ANALYZE {sql}")).await;
+            let (explained, _) = observed(&context, sql).await;
             for counter in
                 ["header_bytes_fetched", "header_payloads_read", "header_logical_decodes"]
             {
-                assert_eq!(point_read::counters(&explained, counter), vec![0.0], "{sql} {counter}");
+                assert_eq!(tests::metric(&explained, counter), vec![0], "{sql} {counter}");
             }
         }
         // reason: a proven time bound is a number bound, so the head at a time needs no time read
@@ -962,10 +949,10 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
             runtimes::collect(&context, sql).await.column(0).as_primitive::<UInt32Type>().value(0),
             30
         );
-        let explained = runtimes::collect(&context, &format!("EXPLAIN ANALYZE {sql}")).await;
-        assert!(!explained.column(1).as_string::<i32>().value(0).contains("FilterExec"));
-        assert_eq!(point_read::counters(&explained, "header_logical_decodes"), vec![0.0]);
-        drop((context, session));
+        let (explained, _) = observed(&context, sql).await;
+        assert!(!explained.exists(|node| Ok(node.name() == "FilterExec")).unwrap());
+        assert_eq!(tests::metric(&explained, "header_logical_decodes"), vec![0]);
+        drop((explained, context, session));
         assert_eq!(store.read_view().clock().unwrap().blocks(), 1..=79);
         for point in 80..states.len() {
             runtimes::append(
@@ -989,10 +976,9 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
                     .value(0),
                 81
             );
-            let explained =
-                runtimes::collect(&later_context, &format!("EXPLAIN ANALYZE {sql}")).await;
-            assert!(!explained.column(1).as_string::<i32>().value(0).contains("FilterExec"));
-            assert_eq!(point_read::counters(&explained, "header_logical_decodes"), vec![0.0]);
+            let (explained, _) = observed(&later_context, sql).await;
+            assert!(!explained.exists(|node| Ok(node.name() == "FilterExec")).unwrap());
+            assert_eq!(tests::metric(&explained, "header_logical_decodes"), vec![0]);
         }
         drop((later_context, later, store));
         let reopened = tests::reopen(directory.path(), &document);

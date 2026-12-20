@@ -849,8 +849,10 @@ fn a_compact_reports_no_more_types_than_a_walk_nests() {
                 let mut input = &[0, 4][..];
                 let mut found = Vec::new();
                 let _ = scanner
-                    .scan::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, values| {
-                        found.extend_from_slice(values);
+                    .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, values| {
+                        found.extend(
+                            values.iter().map(|member| (member.ty(), member.range().clone())),
+                        );
                         ControlFlow::Continue(())
                     })
                     .unwrap();

@@ -253,7 +253,6 @@ pub async fn backfill<
         fetching: None,
         queued: VecDeque::new(),
         body_through: None,
-        recording: false,
         settling: true,
         job: None,
         justifications,
@@ -270,7 +269,7 @@ pub async fn backfill<
         )
         .await;
     // reason: started store work ends before its error or completion is reported.
-    if let Some(job) = backfill.job.take() {
+    if let Some((_, job)) = backfill.job.take() {
         let _ = job.await?;
     }
     result
@@ -395,6 +394,11 @@ enum Done {
 
 type Job = core::pin::Pin<Box<dyn Future<Output = Result<Done, BackfillError>> + Send>>;
 
+enum Work {
+    Record,
+    Settle,
+}
+
 struct Backfill {
     store: Arc<Store>,
     downloader: Arc<Downloader>,
@@ -409,14 +413,42 @@ struct Backfill {
     queued: VecDeque<Ancestry>,
     /// The highest authenticated block still to check for a missing body.
     body_through: Option<u32>,
-    recording: bool,
     /// Whether recorded ranges may hold justifications settlement has not reached.
     settling: bool,
-    job: Option<Job>,
+    job: Option<(Work, Job)>,
     justifications: usize,
 }
 
 impl Backfill {
+    fn recording(&self) -> bool {
+        matches!(self.job, Some((Work::Record, _)))
+    }
+
+    fn publish_waiting(&self, waiting: &watch::Sender<Option<u32>>) {
+        let desired = if self.fetch.requests.is_empty()
+            && let Some(next) = self.unserved()
+        {
+            Some(next)
+        } else {
+            let current = *waiting.borrow();
+            match current {
+                Some(block)
+                    if self.required.as_ref().is_some_and(|required| required.number == block)
+                        || (self.fetching.is_some()
+                            && self.next_block().is_some_and(|next| block <= next)) =>
+                {
+                    Some(block)
+                }
+                Some(_) | None => None,
+            }
+        };
+        let _ = waiting.send_if_modified(|block| {
+            let changed = *block != desired;
+            *block = desired;
+            changed
+        });
+    }
+
     async fn run(
         &mut self,
         peers: &mut BoxStream<'static, SyncEvent>,
@@ -430,16 +462,6 @@ impl Backfill {
             let committed = self.store.changed()?;
             self.prune()?;
             self.authenticate(report).await?;
-            if self.fetching.is_some() {
-                let next = self.next_block();
-                let _ = waiting.send_if_modified(|block| match *block {
-                    Some(current) if next.is_none_or(|next| current > next) => {
-                        *block = None;
-                        true
-                    }
-                    Some(_) | None => false,
-                });
-            }
             if self.job.is_none() && !self.start()? {
                 let _ = waiting.send_if_modified(|block| block.take().is_some());
                 return Ok(());
@@ -448,19 +470,19 @@ impl Backfill {
             self.request(counts).await?;
             // Drain queued connection facts before publishing the missing block. A transient
             // request hold also supplies its own wake-up, without another connection event.
-            if self.fetch.requests.is_empty() {
-                if let Some(event) = peers.next().now_or_never() {
-                    self.connect(event)?;
-                    continue;
-                }
-                if let Some(next) = self.unserved() {
-                    let _ = waiting.send_if_modified(|block| block.replace(next) != Some(next));
-                }
+            if self.fetch.requests.is_empty()
+                && let Some(event) = peers.next().now_or_never()
+            {
+                self.connect(event)?;
+                continue;
             }
+            self.publish_waiting(waiting);
             let turn = tokio::select! {
                 Some(answer) = self.fetch.requests.next() => Turn::Answer(answer),
                 event = peers.next() => Turn::Event(event),
-                Some(done) = futures::future::OptionFuture::from(self.job.as_mut()) => {
+                Some(done) = futures::future::OptionFuture::from(
+                    self.job.as_mut().map(|(_, job)| job)
+                ) => {
                     Turn::Done(done)
                 },
                 changed = committed => Turn::Changed(changed),
@@ -471,7 +493,7 @@ impl Backfill {
                 Turn::Event(event) => self.connect(event)?,
                 Turn::Done(done) => {
                     self.job = None;
-                    self.done(done?, waiting, report);
+                    self.done(done?, report);
                 }
                 Turn::Changed(changed) => changed?,
                 Turn::Retry => {}
@@ -595,9 +617,7 @@ impl Backfill {
             if let Some(settled) = settled
                 && above > settled
             {
-                let floor = settled.max(
-                    (above - 1) / store.chain().blocks_per_file() * store.chain().blocks_per_file(),
-                );
+                let floor = floor(store, above - 1, settled);
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the floor is at most one below `above`, which settled is below"
@@ -617,17 +637,19 @@ impl Backfill {
                     })
                     .collect();
                 let settling = Arc::clone(store);
-                self.job = Some(Box::pin(settle(settling, floor, above, blocks)));
+                self.job = Some((Work::Settle, Box::pin(settle(settling, floor, above, blocks))));
                 return Ok(true);
             }
             self.settling = false;
         }
         if let Some(ancestry) = self.queued.pop_front() {
-            self.recording = true;
-            self.job = Some(Box::pin(async move {
-                let _ = crate::blocking::run(move || ancestry.record()).await??;
-                Ok(Done::Recorded)
-            }));
+            self.job = Some((
+                Work::Record,
+                Box::pin(async move {
+                    let _ = crate::blocking::run(move || ancestry.record()).await??;
+                    Ok(Done::Recorded)
+                }),
+            ));
             return Ok(true);
         }
         if self.fetching.is_some() {
@@ -678,15 +700,9 @@ impl Backfill {
     }
 
     /// Applies the record task's finished work.
-    fn done(
-        &mut self,
-        done: Done,
-        waiting: &watch::Sender<Option<u32>>,
-        report: &(dyn Fn(PeerId, ReputationChange) + Send + Sync),
-    ) {
+    fn done(&mut self, done: Done, report: &(dyn Fn(PeerId, ReputationChange) + Send + Sync)) {
         match done {
             Done::Recorded => {
-                self.recording = false;
                 self.settling = true;
             }
             Done::Settled { settlement: Settlement::Settled(_), floor, above } => {
@@ -708,12 +724,15 @@ impl Backfill {
             } => match self.held.remove(&number) {
                 Some((hash, proof, peer)) => {
                     let settling = Arc::clone(&self.store);
-                    self.job = Some(Box::pin(async move {
-                        let settlement =
-                            crate::blocking::run(move || settle_held(&settling, &hash, proof))
-                                .await??;
-                        Ok(Done::Held { number, peer, settlement })
-                    }));
+                    self.job = Some((
+                        Work::Settle,
+                        Box::pin(async move {
+                            let settlement =
+                                crate::blocking::run(move || settle_held(&settling, &hash, proof))
+                                    .await??;
+                            Ok(Done::Held { number, peer, settlement })
+                        }),
+                    ));
                 }
                 None => self.require(number),
             },
@@ -737,14 +756,6 @@ impl Backfill {
                     }
                     let _ = self.held.remove(&number);
                     self.required = None;
-                    let _ = waiting.send_if_modified(|block| {
-                        if *block == Some(number) {
-                            *block = None;
-                            true
-                        } else {
-                            false
-                        }
-                    });
                 }
                 Err(change) => {
                     report(peer, change);
@@ -765,7 +776,7 @@ impl Backfill {
     /// own beside those recorded and queued.
     fn plan(&mut self) {
         let Some(fetching) = &self.fetching else { return };
-        let ranges = FETCHED.min(RANGES - usize::from(self.recording) - self.queued.len());
+        let ranges = FETCHED.min(RANGES - usize::from(self.recording()) - self.queued.len());
         if ranges == 0 {
             return;
         }
@@ -803,11 +814,9 @@ impl Backfill {
         {
             // Bound: each pass adds the selected peer to `asked`, which the next selection
             // excludes, so the connected peers bound the passes.
-            while let Some(peer) = crate::request::select_peer(
-                crate::fetch::holders(&self.fetch.connected),
-                &busy,
-                &required.asked,
-            ) {
+            while let Some(peer) =
+                crate::request::select_peer(&self.fetch.connected, &busy, &required.asked)
+            {
                 let _ = required.asked.insert(peer);
                 let request = crate::fetch::block_request(
                     required.number,
@@ -893,33 +902,32 @@ impl Backfill {
         counts: &watch::Sender<Counts>,
         handlers: &Reporting<'_>,
     ) {
-        let Handlers { report, disconnect: _ } = *handlers;
-        let Some(mut window) = self.fetch.answered(top, &answer) else { return };
-        let Answer { target: _, peer, response, elapsed } = answer;
         let (waiting, waiting_bytes) = waiting_proofs(&self.fetch.windows);
         let holding = self.held.len() + waiting;
         let holding_bytes = justification_bytes(&self.held) + waiting_bytes;
-        received(&response, counts);
+        let limit = self.justifications;
+        received(&answer.response, counts);
         let fields =
             BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
-        match crate::fetch::served(response, &peer, window.blocks, fields, handlers) {
-            Served::Blocks(blocks) => match Response::try_new(
-                &peer,
-                blocks,
-                Occupancy { holding, limit: self.justifications },
-                elapsed,
-                Occupancy { holding: holding_bytes, limit: MAX_HELD_JUSTIFICATION_BYTES },
-            ) {
-                Ok(held) => {
-                    counts.send_modify(|counts| counts.held += 1);
-                    window.state = Delivery::Held(held);
-                }
-                Err(change) => report(peer, change),
+        let Ok(held) = self.fetch.accept::<core::convert::Infallible, _>(
+            top,
+            answer,
+            fields,
+            crate::fetch::Timing::Deferred,
+            handlers,
+            |peer, blocks, elapsed| {
+                Ok(Response::try_new(
+                    peer,
+                    blocks,
+                    Occupancy { holding, limit },
+                    elapsed,
+                    Occupancy { holding: holding_bytes, limit: MAX_HELD_JUSTIFICATION_BYTES },
+                ))
             },
-            Served::Empty | Served::Failed(None) => {}
-            Served::Failed(Some(change)) => report(peer, change),
+        );
+        if held {
+            counts.send_modify(|counts| counts.held += 1);
         }
-        let _ = self.fetch.windows.insert(top, window);
     }
 
     /// Applies the answer to the request for the required proof of block `number`: it is
@@ -945,8 +953,10 @@ impl Backfill {
             Served::Blocks(blocks) => {
                 counts.send_modify(|counts| counts.held += 1);
                 required.state = Proof::Verifying;
-                self.job =
-                    Some(Box::pin(verify(Arc::clone(&self.store), number, &peer, blocks, elapsed)));
+                self.job = Some((
+                    Work::Settle,
+                    Box::pin(verify(Arc::clone(&self.store), number, &peer, blocks, elapsed)),
+                ));
             }
             Served::Empty => {
                 required.state = Proof::Wanted;

@@ -5,7 +5,6 @@
 
 use core::num::NonZeroU32;
 use core::time::Duration;
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::{fs, io};
@@ -22,7 +21,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 
 use crate::backfill::{Handlers, Reporting};
-use crate::fetch::{Delivery, Fetch, Latencies, Window};
+use crate::fetch::{Fetch, Latencies};
 use crate::history::cursor::{Blocks, Committing, Done, End, Fetched, Job};
 use crate::history::files::Files;
 
@@ -184,9 +183,15 @@ fn job(work: Committing, file: Option<(PeerId, fs::File)>, blocks: Vec<Fetched>)
     let mut next = work.head + 1;
     let mut fetch = Fetch::new(Direction::Ascending, 64, Duration::from_secs(60), Latencies::new());
     let count = u32::try_from(blocks.len()).unwrap();
-    let state = Delivery::Held(Blocks { peer: PeerId::random(), blocks });
-    let _ = fetch.windows.insert(next, Window { blocks: count, state, asked: BTreeSet::new() });
-    crate::history::cursor::hand(&mut fetch, &mut next, work, file, TOP)
+    crate::history::cursor::hand(
+        &mut fetch,
+        &mut next,
+        count,
+        Blocks { peer: PeerId::random(), blocks },
+        work,
+        file,
+        TOP,
+    )
 }
 
 /// Hands `blocks` over `work` as the climb does, with the file `files` holds for their range, and
@@ -491,11 +496,11 @@ async fn head_preparation_reports_the_unavailable_parent_state() {
     let parent = H256::repeat_byte(3);
     let mut header = history::child(store.chain().genesis(), H256::zero());
     header.parent_hash = parent;
-    let result = work.calls.materialize(header, &[], &store.state().unwrap());
-    let Err(failure) = result else { panic!("prepared without a parent state") };
-    let error = crate::prepared::api_error(failure);
+    let Err(error) = work.calls.materialize(header, &[], &store.state().unwrap()) else {
+        panic!("prepared without a parent state")
+    };
     assert!(
-        matches!(&error,sp_api::ApiError::UnknownBlock(text) if text.contains(&format!("{parent:?}"))),
+        matches!(&*error, sp_api::ApiError::UnknownBlock(text) if text.contains(&format!("{parent:?}"))),
         "{error:?}"
     );
     assert_eq!(store.head(), head);

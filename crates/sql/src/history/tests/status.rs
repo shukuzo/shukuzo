@@ -26,24 +26,15 @@ fn status(batch: &RecordBatch) -> Value {
 /// The runtime declaring one `Ledger.Count` value, at `spec_version`.
 fn ledger(spec_version: u32) -> Vec<u8> {
     let metadata: RuntimeMetadataPrefixed =
-        shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
-            name: "Ledger",
-            storage: Some(v14::PalletStorageMetadata {
-                prefix: "Values",
-                entries: vec![v14::StorageEntryMetadata {
-                    name: "Count",
-                    modifier: v14::StorageEntryModifier::Default,
-                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
-                    default: 0_u32.encode(),
-                    docs: Vec::new(),
-                }],
-            }),
-            calls: None,
-            event: None,
-            constants: Vec::new(),
-            error: None,
-            index: 7,
-        }]);
+        shukuzo_test_support::runtime::pallets_metadata(vec![tests::pallet(
+            ("Ledger", 7),
+            "Values",
+            vec![tests::entry(
+                "Count",
+                v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+                Some(0_u32.encode()),
+            )],
+        )]);
     shukuzo_test_support::runtime::metadata_code(spec_version, 1, metadata)
 }
 

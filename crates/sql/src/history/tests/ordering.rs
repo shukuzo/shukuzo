@@ -22,14 +22,10 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
     let (_directory, store, _, _) = tests::store(8, None);
     let session = tests::session(&store, 64 << 20).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let captured = tests::captured(&tests::statement(&session), &entry);
+
     let input = |blocks| history::Input {
         typed: None,
-        read: history::Read::Range {
-            source: history::Source::Captured(Arc::clone(&captured)),
-            kind: Storage::Changes(entry.clone()),
-            blocks,
-        },
+        read: history::Read::Range { kind: Storage::Changes(entry.clone()), blocks },
     };
     let schema = shukuzo_store::schema::raw("key", "value");
     let block = schema.index_of("block").unwrap();
@@ -42,7 +38,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         schema: Arc::clone(&schema),
         selection: None,
         ss58: None,
-        client: None,
+        client: Arc::clone(session.client()),
     };
     let plan = ordered.scan(session.state(), None, &[], None).await.unwrap();
     assert!(plan.properties().eq_properties.output_ordering().is_some());
@@ -58,7 +54,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         schema,
         selection: None,
         ss58: None,
-        client: None,
+        client: Arc::clone(session.client()),
     };
     let plan = overlap.scan(session.state(), None, &[], None).await.unwrap();
     assert!(plan.properties().eq_properties.output_ordering().is_none());

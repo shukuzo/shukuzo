@@ -133,3 +133,9 @@ fn statement_control_deduplicates_blocks_and_sums_bytes_across_deliveries() {
     assert_eq!(control.blocks_read(), u64::try_from(reference.len()).unwrap());
     assert_eq!(control.bytes_fetched(), expected_bytes);
 }
+
+impl crate::session::control::StatementControl {
+    pub(crate) fn take_files(&self) -> BTreeSet<String> {
+        core::mem::take(&mut *self.point_files.lock())
+    }
+}

@@ -82,23 +82,18 @@ async fn generated_surface_has_no_stubs() {
 
 #[tokio::test]
 async fn generated_storage_names_preserve_metadata() {
-    let declaration = |name, prefix, index| v14::PalletMetadata {
-        name,
-        storage: Some(v14::PalletStorageMetadata {
+    let declaration = |name, prefix, index| {
+        tests::pallet(
+            (name, index),
             prefix,
-            entries: vec![v14::StorageEntryMetadata {
+            vec![v14::StorageEntryMetadata {
                 name: "value.dot",
                 modifier: v14::StorageEntryModifier::Optional,
                 ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
                 default: 0_u32.encode(),
                 docs: Vec::new(),
             }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index,
+        )
     };
     let code =
         code(vec![declaration("Visible", "Physical", 8), declaration("pallet.dot", "Dotted", 9)]);
@@ -224,24 +219,11 @@ async fn refuse_collisions_without_partial_registration() {
 }
 
 pub(crate) fn pallet(name: &'static str, ty: MetaType) -> v14::PalletMetadata {
-    v14::PalletMetadata {
-        name,
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Physical",
-            entries: vec![v14::StorageEntryMetadata {
-                name: "Value",
-                modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Plain(ty),
-                default: Vec::new(),
-                docs: Vec::new(),
-            }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 8,
-    }
+    tests::pallet(
+        (name, 8),
+        "Physical",
+        vec![tests::entry("Value", v14::StorageEntryType::Plain(ty), None)],
+    )
 }
 
 #[tokio::test]
@@ -1686,24 +1668,17 @@ async fn blocks_after_the_head_refuse_points_and_ranges() {
 
 #[tokio::test]
 async fn empty_declared_entry_is_absent() {
-    let code = code(vec![v14::PalletMetadata {
-        name: "Visible",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Physical",
-            entries: vec![v14::StorageEntryMetadata {
-                name: "Empty",
-                modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
-                default: 0_u32.encode(),
-                docs: Vec::new(),
-            }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 8,
-    }]);
+    let code = code(vec![tests::pallet(
+        ("Visible", 8),
+        "Physical",
+        vec![v14::StorageEntryMetadata {
+            name: "Empty",
+            modifier: v14::StorageEntryModifier::Optional,
+            ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+            default: 0_u32.encode(),
+            docs: Vec::new(),
+        }],
+    )]);
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Empty");
     let entry =
         shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&prefix).into_owned());
@@ -1997,33 +1972,26 @@ async fn saved_examples_execute() {
         default: Vec::new(),
         docs: Vec::new(),
     };
-    let code = code(vec![v14::PalletMetadata {
-        name: "Types",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Types",
-            entries: vec![
-                entry(
-                    "Nodes",
-                    v14::StorageEntryModifier::Optional,
-                    v14::StorageEntryType::Map {
-                        hashers: vec![v14::StorageHasher::Twox64Concat],
-                        key: scale_info::meta_type::<u32>(),
-                        value: scale_info::meta_type::<Node>(),
-                    },
-                ),
-                entry(
-                    "Options",
-                    v14::StorageEntryModifier::Optional,
-                    v14::StorageEntryType::Plain(scale_info::meta_type::<Option<Option<u64>>>()),
-                ),
-            ],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 8,
-    }]);
+    let code = code(vec![tests::pallet(
+        ("Types", 8),
+        "Types",
+        vec![
+            entry(
+                "Nodes",
+                v14::StorageEntryModifier::Optional,
+                v14::StorageEntryType::Map {
+                    hashers: vec![v14::StorageHasher::Twox64Concat],
+                    key: scale_info::meta_type::<u32>(),
+                    value: scale_info::meta_type::<Node>(),
+                },
+            ),
+            entry(
+                "Options",
+                v14::StorageEntryModifier::Optional,
+                v14::StorageEntryType::Plain(scale_info::meta_type::<Option<Option<u64>>>()),
+            ),
+        ],
+    )]);
     let nodes = frame_decode::storage::encode_storage_key_prefix("Types", "Nodes");
     let options = frame_decode::storage::encode_storage_key_prefix("Types", "Options");
     let key = |account: u32| {
@@ -2390,27 +2358,20 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
 
 #[tokio::test]
 async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
-    let map_pallet = |hasher| v14::PalletMetadata {
-        name: "Visible",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Physical",
-            entries: vec![v14::StorageEntryMetadata {
-                name: "Map",
-                modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Map {
+    let map_pallet = |hasher| {
+        tests::pallet(
+            ("Visible", 8),
+            "Physical",
+            vec![tests::entry(
+                "Map",
+                v14::StorageEntryType::Map {
                     hashers: vec![hasher],
                     key: scale_info::meta_type::<u32>(),
                     value: scale_info::meta_type::<u32>(),
                 },
-                default: Vec::new(),
-                docs: Vec::new(),
-            }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 8,
+                None,
+            )],
+        )
     };
     let before = shukuzo_test_support::runtime::metadata_code(
         1,

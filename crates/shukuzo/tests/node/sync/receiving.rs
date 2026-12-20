@@ -23,7 +23,7 @@ use sc_network::{
 use sc_service::Configuration;
 use serde_json::json;
 use shukuzo_core::block::{Block, Header};
-use shukuzo_node::execution::state::{Peers, Ran, Reception};
+use shukuzo_node::execution::state::{Peers, Reception};
 use shukuzo_node::service::{self, Client, Service};
 use shukuzo_store::execution::{Pool, Requests};
 use shukuzo_store::finality::WarpSyncFragment;
@@ -680,7 +680,7 @@ fn restart_never_sends_a_third_identical_state_request() {
             .await
             .unwrap();
             if attempt == 2 {
-                assert_eq!(result, Ran::Exhausted);
+                assert!(!result);
                 assert_eq!(
                     requests
                         .count(
@@ -692,7 +692,7 @@ fn restart_never_sends_a_third_identical_state_request() {
                     2
                 );
             } else {
-                assert_eq!(result, Ran::Complete);
+                assert!(result);
                 let state = reception.complete().unwrap();
                 assert_eq!(state.header(), store.chain().genesis());
                 assert_eq!(

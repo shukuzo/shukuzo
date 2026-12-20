@@ -565,3 +565,6 @@ impl AggregateUDFImpl for IntegerSum {
         self.engine.value_from_stats(args)
     }
 }
+
+#[cfg(test)]
+mod tests;

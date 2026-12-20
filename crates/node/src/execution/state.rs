@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use prost_sdk::Message as _;
 use sc_client_api::CompactProof;
 use sc_network::service::traits::{NetworkService, RequestResponseConfig as _};
-use sc_network::{PeerId, ProtocolName, ReputationChange, RequestFailure};
+use sc_network::{IfDisconnected, PeerId, ProtocolName, ReputationChange, RequestFailure};
 use sc_network_sync::{StateRequest, StateResponse};
 use shukuzo_core::block::Block;
 use shukuzo_store::execution::{Completed, Pool, Requests, Response};
@@ -22,7 +22,7 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::TrieBackendBuilder;
 use sp_trie::{LayoutV0, MemoryDB};
 
-use crate::request::{Answered, Outgoing, Request};
+use crate::fetch::Latencies;
 use crate::warp::WarpError;
 
 // reason: the pinned SDK owns this state-response reputation change.
@@ -138,59 +138,55 @@ impl core::error::Error for ResponseFault {
 }
 
 /// Checks one response from `cursor` against `root` as SDK `StateSync::import` and
-/// `Client::verify_range_proof` do, and returns the proof's nodes. An incomplete proof that
-/// leaves the cursor where it was is refused, so every accepted response advances its interval.
+/// `Client::verify_range_proof` do, and returns its reply. An incomplete proof that leaves the
+/// cursor where it was is refused, so every accepted response advances its interval. A local store
+/// failure is returned as an error and costs no peer.
 fn verify(
     root: &H256,
     response: &StateResponse,
     cursor: &Cursor,
-) -> Result<Result<(Reached, Response), shukuzo_store::StoreError>, ResponseFault> {
+    size: u64,
+) -> Result<Reply, WarpError> {
     if response.proof.is_empty() {
-        return Err(ResponseFault::Empty);
+        return Ok(Reply::Fault(ResponseFault::Empty));
     }
     let mut encoded = response.proof.as_slice();
-    let limit = usize::try_from(sc_network::MAX_RESPONSE_SIZE)
-        .expect("the response size limit fits the address space");
-    let mut input = parity_scale_codec::MemTrackingInput::new(&mut encoded, limit);
-    let proof = CompactProof::decode(&mut input).map_err(ResponseFault::Proof)?;
+    let mut input =
+        parity_scale_codec::MemTrackingInput::new(&mut encoded, crate::request::RESPONSE_MEMORY);
+    let proof = match CompactProof::decode(&mut input) {
+        Ok(proof) => proof,
+        Err(error) => return Ok(Reply::Fault(ResponseFault::Proof(error))),
+    };
     let mut nodes = MemoryDB::<BlakeTwo256>::new(&[]);
-    let _ = sp_trie::decode_compact::<LayoutV0<BlakeTwo256>, _, _>(
+    if let Err(error) = sp_trie::decode_compact::<LayoutV0<BlakeTwo256>, _, _>(
         &mut nodes,
         proof.iter_compact_encoded_nodes(),
         Some(root),
-    )
-    .map_err(Box::new)
-    .map_err(ResponseFault::Nodes)?;
+    ) {
+        return Ok(Reply::Fault(ResponseFault::Nodes(Box::new(error))));
+    }
     let backend = TrieBackendBuilder::new(nodes, *root).build();
     let (values, completed) =
-        sp_state_machine::read_range_proof_check_with_child_on_proving_backend(&backend, cursor)
-            .map_err(ResponseFault::Range)?;
+        match sp_state_machine::read_range_proof_check_with_child_on_proving_backend(
+            &backend, cursor,
+        ) {
+            Ok(checked) => checked,
+            Err(error) => return Ok(Reply::Fault(ResponseFault::Range(error))),
+        };
     let verified = if completed == 0 {
         Reached::End
     } else {
         let mut next = cursor.clone();
         let _ = values.update_last_key(completed, &mut next);
         if next == *cursor {
-            return Err(ResponseFault::Stalled);
+            return Ok(Reply::Fault(ResponseFault::Stalled));
         }
         Reached::At(next)
     };
     // reason: the SDK accepted the proof, so reading its rows fails only locally, never the peer.
-    Ok(Response::proved(backend.backend_storage(), root, &values, cursor)
-        .map(|rows| (verified, rows)))
-}
-
-/// The answer a checked response makes: a refusal costs the peer, a local failure is the
-/// reception's own error and costs no peer.
-fn reply(
-    checked: Result<Result<(Reached, Response), shukuzo_store::StoreError>, ResponseFault>,
-    size: u64,
-) -> Result<Reply, WarpError> {
-    match checked {
-        Ok(Ok((verified, rows))) => Ok(Reply::Verified((verified, rows, size))),
-        Ok(Err(error)) => Err(WarpError::Store(Box::new(error))),
-        Err(refusal) => Ok(Reply::Fault(refusal)),
-    }
+    let rows = Response::proved(backend.backend_storage(), root, &values, cursor)
+        .map_err(|error| WarpError::Store(Box::new(error)))?;
+    Ok(Reply::Verified(Box::new((verified, rows, size))))
 }
 
 /// A remaining part `(cursor, end]` of the key space; the empty cursor includes the empty key.
@@ -303,55 +299,23 @@ struct Answer {
     reply: Result<Reply, WarpError>,
 }
 
-type Reply = Answered<(Reached, Response, u64), ResponseFault>;
-
-/// The immutable state root and cursor travel with the wire request through verification.
-struct StateRequesting {
-    network: Arc<dyn NetworkService>,
-    protocol: ProtocolName,
-    peer: PeerId,
-    block: Vec<u8>,
-    root: H256,
-    start: Cursor,
+/// A peer outcome contains a checked domain value, the request's failure, or a verification
+/// fault. A local failure is the outer result and never becomes a peer outcome.
+enum Reply {
+    Verified(Box<(Reached, Response, u64)>),
+    Silent(RequestFailure),
+    Fault(ResponseFault),
 }
 
-impl Request for StateRequesting {
-    type Context = (H256, Cursor);
-    type Value = (Reached, Response, u64);
-    type Fault = ResponseFault;
-    type Error = WarpError;
-
-    fn prepare(self) -> (Outgoing, Self::Context) {
-        let payload = StateRequest {
-            block: self.block,
-            start: Vec::from(self.start.as_slice()),
-            no_proof: false,
-        }
-        .encode_to_vec();
-        (Outgoing::new(&self.peer, self.network, self.protocol, payload), (self.root, self.start))
-    }
-
-    async fn verify(context: Self::Context, bytes: Vec<u8>) -> Result<Reply, WarpError> {
-        let (root, cursor) = context;
-        let response = match crate::request::state_response(&bytes) {
-            Ok(response) => response,
-            Err(error) => return Ok(Reply::Fault(ResponseFault::Message(error))),
-        };
-        let size = u64::try_from(bytes.len()).expect("a length fits in 64 bits");
-        drop(bytes);
-        crate::blocking::run(move || reply(verify(&root, &response, &cursor), size)).await?
-    }
-}
-
-/// How a run ended with no request in flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ran {
-    /// Every interval is covered.
-    Complete,
-    /// No connected peer is eligible and no identical-request count is spent.
-    Unserved,
-    /// Every eligible peer's identical-request count for its interval's cursor is spent.
-    Exhausted,
+async fn verify_bytes(root: &H256, cursor: Cursor, bytes: Vec<u8>) -> Result<Reply, WarpError> {
+    let response = match crate::request::state_response(&bytes) {
+        Ok(response) => response,
+        Err(error) => return Ok(Reply::Fault(ResponseFault::Message(error))),
+    };
+    let size = crate::cast::widen_usize_to_u64(bytes.len());
+    drop(bytes);
+    let state_root = *root;
+    crate::blocking::run(move || verify(&state_root, &response, &cursor, size)).await?
 }
 
 /// The peers a reception may ask and what it has learned of them.
@@ -359,7 +323,7 @@ pub struct Peers<'peers> {
     pub network: &'peers Arc<dyn NetworkService>,
     /// The protocol name and its configured request timeout.
     pub protocol: (ProtocolName, Duration),
-    pub connected: &'peers Mutex<BTreeMap<PeerId, Option<Duration>>>,
+    pub connected: &'peers Mutex<Latencies>,
     pub served: &'peers mut BTreeSet<PeerId>,
     /// `NetworkConfiguration::max_parallel_downloads`: requests in flight or being written.
     pub parallel: usize,
@@ -398,42 +362,35 @@ impl Reception {
     }
 
     /// Requests every interval until the state is covered or no request can be sent with none in
-    /// flight; the reception keeps its nodes and cursors for the next run. `wake` changing
-    /// assigns newly eligible peers. A closed wake stops reception and dropping it cancels
-    /// its requests.
+    /// flight; returns whether every interval is covered. The reception keeps its nodes and
+    /// cursors for the next run. `wake` changing assigns newly eligible peers. A closed wake stops
+    /// reception and dropping it cancels its requests.
     pub async fn run(
         &mut self,
         requests: &Arc<Requests>,
         peers: &mut Peers<'_>,
         wake: &mut tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Ran, WarpError> {
+    ) -> Result<bool, WarpError> {
         let mut answers = FuturesUnordered::new();
         // Bound: each pass waits for an answer or wake, until complete, stopped or exhausted.
         loop {
             if self.intervals.is_empty() {
-                return Ok(Ran::Complete);
+                return Ok(true);
             }
             // Bound: each pass queues a request or marks that peer exhausted for the interval,
             // stopping at parallel capacity or when no assignment remains.
             while answers.len() < peers.parallel {
-                let assigned = self.assign(&peers.connected.lock());
-                let Some((interval, peer)) = assigned else { break };
+                let Some((interval, peer, cursor)) = self.assign(&peers.connected.lock()) else {
+                    break;
+                };
                 let counts = Arc::clone(requests);
                 let key = (self.pool.header().number, self.block.clone());
-                // reason: `assign` returned an interval it holds.
-                let chosen = self
-                    .intervals
-                    .get_mut(&interval)
-                    .expect("assign returned an interval the map holds");
-                chosen.settle();
-                let cursor = Vec::from(chosen.cursor.as_slice());
                 let sent = cursor.clone();
                 let reserved = crate::blocking::run(move || {
                     counts.reserve(&peer.to_bytes(), key.0, &key.1, &sent)
                 })
                 .await?
                 .map_err(Box::new)?;
-                // reason: `assign` returned an interval it holds.
                 let held = self
                     .intervals
                     .get_mut(&interval)
@@ -446,9 +403,7 @@ impl Reception {
                 }
             }
             if answers.is_empty() && !self.holds.pending() {
-                let unserved =
-                    self.intervals.values().all(|interval| interval.exhausted.is_empty());
-                return Ok(if unserved { Ran::Unserved } else { Ran::Exhausted });
+                return Ok(false);
             }
             let answer = tokio::select! {
                 answer = answers.next(), if !answers.is_empty() => answer,
@@ -473,7 +428,7 @@ impl Reception {
 
     /// An idle interval and its fastest free peer, else a free peer and the upper part of the
     /// widest running main interval: shortest common prefix, then largest gap, then lowest.
-    fn assign(&mut self, connected: &BTreeMap<PeerId, Option<Duration>>) -> Option<(u64, PeerId)> {
+    fn assign(&mut self, connected: &Latencies) -> Option<(u64, PeerId, Vec<Vec<u8>>)> {
         // Bad responses stay excluded for this reception. Transport failures expire separately;
         // their durable send counts remain even after a disconnect or restart.
         self.excluded.retain(|peer| connected.contains_key(peer));
@@ -483,41 +438,34 @@ impl Reception {
             self.intervals.values().filter_map(|interval| interval.peer).collect();
         busy.extend(&self.excluded);
         busy.extend(self.holds.held());
-        for (id, interval) in &self.intervals {
+        for (&id, interval) in &mut self.intervals {
             if interval.peer.is_none()
-                && let Some(peer) = crate::request::select_peer(
-                    connected.iter().map(|(peer, elapsed)| (*peer, *elapsed)),
-                    &busy,
-                    &interval.exhausted,
-                )
+                && let Some(peer) =
+                    crate::request::select_peer(connected, &busy, &interval.exhausted)
             {
-                return Some((*id, peer));
+                interval.settle();
+                return Some((id, peer, Vec::from(interval.cursor.as_slice())));
             }
         }
-        let peer = crate::request::select_peer(
-            connected.iter().map(|(peer, elapsed)| (*peer, *elapsed)),
-            &busy,
-            &BTreeSet::new(),
-        )?;
+        let peer = crate::request::select_peer(connected, &busy, &BTreeSet::new())?;
         let mut widest = None;
-        for (id, interval) in &self.intervals {
+        for interval in self.intervals.values_mut() {
             if interval.peer.is_none() {
                 continue;
             }
             let Some(((prefix, gap), key)) = interval.split() else { continue };
             let order = (prefix, Reverse(gap), interval.frontier().main().map(Vec::from));
             if widest.as_ref().is_none_or(|(best, _, _)| order < *best) {
-                widest = Some((order, *id, key));
+                widest = Some((order, interval, key));
             }
         }
-        let (_, id, key) = widest?;
-        // reason: the widest interval was chosen from those held.
-        let lower = self.intervals.get_mut(&id).expect("the widest interval is one the map holds");
+        let (_, lower, key) = widest?;
         let end = lower.end.replace(key.clone());
         let upper = self.next;
         self.next += 1;
-        let _ = self.intervals.insert(upper, Interval::new(Cursor::from_vec(vec![key]), end));
-        Some((upper, peer))
+        let cursor = vec![key];
+        let _ = self.intervals.insert(upper, Interval::new(Cursor::from_vec(cursor.clone()), end));
+        Some((upper, peer, cursor))
     }
 
     fn request(
@@ -528,17 +476,27 @@ impl Reception {
         peers: &Peers<'_>,
     ) -> futures::future::BoxFuture<'static, Answer> {
         let start = Cursor::from_vec(cursor);
-        let request = StateRequesting {
-            network: Arc::clone(peers.network),
-            protocol: peers.protocol.0.clone(),
-            peer: *peer,
+        let network = Arc::clone(peers.network);
+        let protocol = peers.protocol.0.clone();
+        let target = *peer;
+        let root = self.pool.header().state_root;
+        let payload = StateRequest {
             block: self.block.clone(),
-            root: self.pool.header().state_root,
-            start: start.clone(),
-        };
+            start: Vec::from(start.as_slice()),
+            no_proof: false,
+        }
+        .encode_to_vec();
         Box::pin(async move {
-            let (answering, elapsed, reply) = crate::request::ask(request).await.into_parts();
-            Answer { interval, start, peer: answering, elapsed, reply }
+            let started = tokio::time::Instant::now();
+            let response = network
+                .request(target, protocol, payload, None, IfDisconnected::ImmediateError)
+                .await;
+            let elapsed = started.elapsed();
+            let reply = match response {
+                Ok((bytes, _)) => verify_bytes(&root, start.clone(), bytes).await,
+                Err(failure) => Ok(Reply::Silent(failure)),
+            };
+            Answer { interval, start, peer: target, elapsed, reply }
         })
     }
 
@@ -597,7 +555,7 @@ impl Reception {
                     self.holds.hold(peer, peers.protocol.1.saturating_sub(elapsed));
                 }
             }
-            Reply::Silent(failure) if crate::request::transient(&failure) => {
+            Reply::Silent(failure) if crate::request::failed(&failure).transient => {
                 self.holds.hold(peer, peers.protocol.1.saturating_sub(elapsed));
             }
             Reply::Silent(_) => {
@@ -612,7 +570,8 @@ impl Reception {
                 peers.network.report_peer(peer, BAD_STATE);
                 let _ = self.excluded.insert(peer);
             }
-            Reply::Verified((verified, rows, size)) => {
+            Reply::Verified(verified) => {
+                let (verified, rows, size) = *verified;
                 if let Some(time) = peers.connected.lock().get_mut(&peer) {
                     *time = Some(elapsed);
                 }
@@ -627,7 +586,6 @@ impl Reception {
 
     /// Frees `interval` from its answered request and moves it to any place proven meanwhile.
     fn release(&mut self, interval: u64) {
-        // reason: an interval leaves the map only while no request holds it.
         let held =
             self.intervals.get_mut(&interval).expect("a requested interval stays in the map");
         held.peer = None;

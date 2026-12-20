@@ -31,12 +31,14 @@ event-listener.workspace = true
 shukuzo-kernel.workspace = true
 
 [features]
-# The trie rebuild that tests and benches build expected tries with.
+# Test and benchmark helpers.
 testing = []
 
 [dev-dependencies]
 scale-decode = { workspace = true }
 shukuzo-test-utils.workspace = true
+# Integration tests share the store tests' trie and allocation helpers.
+shukuzo-core = { path = ".", features = ["testing"] }
 scale-info = { workspace = true, features = ["derive"] }
 zstd.workspace = true
 flate2 = { workspace = true, features = ["rust_backend"] }

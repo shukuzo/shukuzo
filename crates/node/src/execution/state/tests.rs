@@ -28,7 +28,7 @@ use sp_storage::{ChildInfo, StateVersion, Storage};
 use sp_trie::StorageProof;
 
 use crate::execution::state::{
-    self, Answer, Cursor, Interval, Peers, Ran, Reached, Reception, Reply, ResponseFault,
+    self, Answer, Cursor, Interval, Peers, Reached, Reception, Reply, ResponseFault,
 };
 
 #[test]
@@ -45,8 +45,8 @@ fn compact_proof_memory_is_bounded_before_node_verification() {
     let response = StateResponse { entries: Vec::new(), proof };
     assert!(
         matches!(
-            state::verify(&H256::zero(), &response, &Cursor::new()),
-            Err(ResponseFault::Proof(_))
+            state::verify(&H256::zero(), &response, &Cursor::new(), 0),
+            Ok(Reply::Fault(ResponseFault::Proof(_)))
         ),
         "proof allocation reached trie-node verification"
     );
@@ -81,7 +81,7 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
     let timeout = peers.protocol.1;
     let mut reception =
         Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
-    let (interval, selected) = reception.assign(&connected.lock()).unwrap();
+    let (interval, selected, _) = reception.assign(&connected.lock()).unwrap();
     assert_eq!(selected, peer);
     for (failure, elapsed, retry) in [
         (RequestFailure::Network(OutboundFailure::Timeout), Duration::from_secs(20), true),
@@ -105,7 +105,7 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
         if retry {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(3600)).await;
-            assert_eq!(reception.assign(&connected.lock()), Some((interval, peer)));
+            assert_eq!(reception.assign(&connected.lock()), Some((interval, peer, Vec::new())));
             tokio::time::resume();
         }
     }
@@ -132,7 +132,7 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
             .expect("the hold itself wakes the run without a connection event")
             .unwrap()
     };
-    assert_eq!(result, Ran::Exhausted);
+    assert!(!result);
     assert_eq!(counts.count(&peer.to_bytes(), &block, &[]).unwrap(), 2);
     assert!(served.is_empty());
 }
@@ -173,7 +173,7 @@ async fn receive<const N: usize>(
     )
     .await
     .unwrap();
-    assert_eq!(result, Ran::Complete);
+    assert!(result);
     reception.complete().unwrap()
 }
 
@@ -400,7 +400,10 @@ fn streamed_state_matches_sdk() {
             let start = sync.next_request().start;
             assert_eq!(start, cursor.to_vec());
             let response = response(&source, &start, 1);
-            let (verified, rows) = state::verify(&root, &response, &cursor).unwrap().unwrap();
+            let Ok(Reply::Verified(verified)) = state::verify(&root, &response, &cursor, 0) else {
+                panic!("valid SDK proof refused")
+            };
+            let (verified, rows, _) = *verified;
             pool.insert(&rows).unwrap();
             requests += 1;
             assert!(requests < 1000);
@@ -483,22 +486,6 @@ fn streamed_state_matches_sdk() {
         assert_eq!(received.storage_root(core::iter::empty(), StateVersion::V1).0, root);
         assert_eq!(received.storage(b"old").unwrap(), Some(vec![1; 64]));
     }
-}
-
-/// Reading a checked proof's rows fails only locally: the reception's own error, never a
-/// refusal that costs the serving peer.
-#[test]
-fn local_row_failure_is_not_a_peer_refusal() {
-    let local = shukuzo_store::StoreError::Read(std::io::Error::other("injected"));
-    assert!(state::reply(Ok(Err(local)), 7).is_err());
-    assert!(matches!(
-        state::reply(Err(ResponseFault::Stalled), 7),
-        Ok(Reply::Fault(ResponseFault::Stalled))
-    ));
-    assert!(matches!(
-        state::reply(Ok(Ok((Reached::End, Response::default()))), 7),
-        Ok(Reply::Verified((Reached::End, _, 7)))
-    ));
 }
 
 /// The SDK traversal order: the empty start first; for one main key its unfinished child's
@@ -827,7 +814,7 @@ async fn streamed_state_splits_key_space_across_peers() {
             tokio::pin!(receiving);
             loop {
                 tokio::select! {
-                    result = &mut receiving => { assert_eq!(result.unwrap(), Ran::Complete); break; }
+                    result = &mut receiving => { assert!(result.unwrap()); break; }
                     request = lower_requests.recv() => {
                         let request = request.unwrap();
                         let start = StateRequest::decode(request.payload.as_slice()).unwrap().start;
@@ -928,12 +915,9 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
                     }
                 }
             }
-            assert_eq!(receiving.await.unwrap(), Ran::Exhausted);
+            assert!(!receiving.await.unwrap());
             // A later run keeps the cursor and sends no third identical request.
-            assert_eq!(
-                reception.run(&counts, &mut peers, &mut stopped).await.unwrap(),
-                Ran::Exhausted
-            );
+            assert!(!reception.run(&counts, &mut peers, &mut stopped).await.unwrap());
             assert_matches!(requests.try_recv(), Err(async_channel::TryRecvError::Empty));
             drop(stop);
             received
@@ -978,13 +962,13 @@ fn state_proof_refusals_match_sdk_without_advancing_the_cursor() {
         ("root", response(&other, &[], usize::MAX)),
     ] {
         let cursor = Cursor::from_vec(sync.next_request().start);
-        let refused = state::verify(&root, &invalid, &cursor);
+        let refused = state::verify(&root, &invalid, &cursor, 0);
         assert!(
             matches!(
                 (case, &refused),
-                ("empty", Err(ResponseFault::Empty))
-                    | ("encoding", Err(ResponseFault::Proof(_)))
-                    | ("root", Err(ResponseFault::Nodes(_)))
+                ("empty", Ok(Reply::Fault(ResponseFault::Empty)))
+                    | ("encoding", Ok(Reply::Fault(ResponseFault::Proof(_))))
+                    | ("root", Ok(Reply::Fault(ResponseFault::Nodes(_))))
             ),
             "{case}"
         );
@@ -1007,11 +991,17 @@ fn state_proof_refusals_match_sdk_without_advancing_the_cursor() {
         .into_compact_proof::<BlakeTwo256>(root)
         .unwrap();
     let invalid = StateResponse { proof: proof.encode(), entries: Vec::new() };
-    assert!(matches!(state::verify(&root, &invalid, &cursor), Err(ResponseFault::Range(_))));
+    assert!(matches!(
+        state::verify(&root, &invalid, &cursor, 0),
+        Ok(Reply::Fault(ResponseFault::Range(_)))
+    ));
     assert!(matches!(sync.import(invalid), ImportResult::BadResponse));
     assert_eq!(sync.next_request().start, cursor.to_vec());
     let valid = response(&source, &cursor, usize::MAX);
-    assert!(matches!(state::verify(&root, &valid, &cursor), Ok(Ok((Reached::End, _)))));
+    assert!(matches!(
+        state::verify(&root, &valid, &cursor, 0),
+        Ok(Reply::Verified(verified)) if matches!(&*verified, (Reached::End, _, 0))
+    ));
     assert!(matches!(sync.import(valid), ImportResult::Import(..)));
 }
 
@@ -1061,7 +1051,11 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
         };
         let pool = Pool::try_new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap();
         let mut reception = Reception::new(pool);
-        let (verified, rows) = state::verify(&root, &prefix, &Cursor::new()).unwrap().unwrap();
+        let Ok(Reply::Verified(verified)) = state::verify(&root, &prefix, &Cursor::new(), size)
+        else {
+            panic!("valid prefix proof refused")
+        };
+        let (verified, rows, _) = *verified;
         assert!(matches!(&verified, Reached::At(_)));
         reception.intervals.get_mut(&0).unwrap().peer = Some(honest);
         reception
@@ -1071,7 +1065,7 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
                     start: Cursor::new(),
                     peer: honest,
                     elapsed: measured,
-                    reply: Ok(Reply::Verified((verified, rows, size))),
+                    reply: Ok(Reply::Verified(Box::new((verified, rows, size)))),
                 },
                 &mut peers,
             )
@@ -1107,7 +1101,10 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
         assert_eq!(connected.lock()[&peer], Some(measured));
         assert_eq!(connected.lock()[&honest], Some(measured));
         assert_eq!(served, BTreeSet::from([honest]));
-        assert_eq!(reception.assign(&connected.lock()), Some((0, honest)));
+        assert_eq!(
+            reception.assign(&connected.lock()),
+            Some((0, honest, Vec::from(cursor.as_slice())))
+        );
         assert!(reception.assign(&BTreeMap::from([(peer, Some(measured))])).is_none());
     }
 }

@@ -144,7 +144,7 @@ impl Reader<'_> {
                     },
                 )));
             }
-            let Some(declared) = self.history.at(self.name, block, work)? else { continue };
+            let Some(declared) = self.history.at(self.name, block)? else { continue };
             self.columns.require(self.history.client(), block, None, work)?;
             requests.push(Request { index, block, declared });
         }
@@ -264,15 +264,13 @@ impl Reader<'_> {
         selection: &shukuzo_core::decode::program::declared::Selection,
         charge: &mut Charge,
     ) -> Result<Program> {
-        let storage = declared.wire();
-        let mut scratch = charge.split(0);
+        let storage = &declared.wire;
         let (_, loaded) = crate::storage::load_outers(
             self.history.client(),
             code::state(block).0,
             &[&storage.root.value],
             &storage.definitions,
             "declarations",
-            &mut scratch,
         )?;
         let binding = shukuzo_core::decode::program::declared::Binding {
             tree: &storage.root.value,

@@ -12,7 +12,7 @@ use datafusion::logical_expr::{
     ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
-use parity_scale_codec::{Compact, Decode, DecodeAll as _};
+use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::memory::Charge;
 use shukuzo_executor::Worker;
@@ -25,6 +25,13 @@ use crate::session::control::StatementControl;
 use crate::{block, error, storage};
 
 mod declared;
+#[expect(
+    clippy::as_conversions,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices and converts error messages"
+)]
+mod dispatch;
 
 #[cfg(test)]
 mod tests;
@@ -32,16 +39,40 @@ mod tests;
 #[derive(Clone, Copy)]
 pub(crate) enum Function {
     Entry,
+    Method(MethodKind),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MethodKind {
     Api,
     View,
+}
+
+impl MethodKind {
+    const fn declaration(self) -> Kind {
+        match self {
+            Self::Api => Kind::Api,
+            Self::View => Kind::View,
+        }
+    }
+
+    fn method(self, entry: &TableReference) -> String {
+        match self {
+            Self::Api => frame_decode::runtime_apis::encode_runtime_api_name(
+                entry.schema().expect("a method has an owner"),
+                entry.table(),
+            ),
+            Self::View => String::from("RuntimeViewFunction_execute_view_function"),
+        }
+    }
 }
 
 impl Function {
     pub(crate) const fn kind(self) -> &'static str {
         match self {
             Self::Entry => "entry",
-            Self::Api => "runtime API",
-            Self::View => "view function",
+            Self::Method(MethodKind::Api) => "runtime API",
+            Self::Method(MethodKind::View) => "view function",
         }
     }
 }
@@ -138,7 +169,7 @@ impl Listing {
     pub(crate) fn describe(&self, name: &str) -> Result<Arc<ScalarUDF>> {
         let descriptor = self.functions.0.get(name).expect("listed name came from this listing");
         let target = resolve_target(&self.scope, descriptor)
-            .map_err(|failure| name_error(descriptor.name.as_ref(), failure))?;
+            .map_err(|failure| error::named(descriptor.name.as_ref(), failure))?;
         let (signature, documentation, return_field) = describe_target(&descriptor.name, &target);
         drop(target);
         let body = ListedBody {
@@ -148,15 +179,6 @@ impl Listing {
             return_field,
         };
         Ok(Arc::new(ScalarUDF::from(Listed(PtrEq::from(Arc::new(body))))))
-    }
-}
-
-fn name_error(name: &str, failure: DataFusionError) -> DataFusionError {
-    // A Context names the place that raised it, never the declaration; Plan and Undeclared carry it.
-    if matches!(failure, DataFusionError::ResourcesExhausted(_) | DataFusionError::Context(_, _)) {
-        failure.context(name)
-    } else {
-        failure
     }
 }
 
@@ -224,11 +246,12 @@ impl Functions {
 
     pub(crate) fn methods(&mut self, client: &Client) -> Result<()> {
         let head = client.open().head.number;
-        for (kind, function) in [(Kind::Api, Function::Api), (Kind::View, Function::View)] {
+        for method in [MethodKind::Api, MethodKind::View] {
+            let kind = method.declaration();
             let at = storage::Rows::through(kind, head);
             let names = client.declared_names(kind, at..=at).map_err(error::remote("calls"))?;
             for (owner, members) in names {
-                self.declare(function, &owner, &members);
+                self.declare(Function::Method(method), &owner, &members);
             }
         }
         Ok(())
@@ -330,8 +353,8 @@ fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
             let columns = storage::chain_shape(name, head, &chain)?;
             Ok(Target::Entry { history, columns, current })
         }
-        Function::Api | Function::View => {
-            declared::Methods::read(Arc::clone(&scope.client), descriptor)
+        Function::Method(kind) => {
+            declared::Methods::read(Arc::clone(&scope.client), descriptor, kind)
                 .map(Box::new)
                 .map(Target::Method)
         }
@@ -362,19 +385,11 @@ impl Callable {
 }
 
 impl Scope {
-    fn clock(&self) -> Result<()> {
-        if let Err(error) = &self.client.open().clock {
-            return Err(timestamp_error(error.clone()));
-        }
-        Ok(())
-    }
-
     fn at(&self, time: &ScalarValue) -> Result<Option<u32>> {
-        self.clock()?;
         if time.is_null() {
             return Ok(None);
         }
-        let blocks = self.client.resolve(vec![instant(time)]).map_err(Failure::into_error)?;
+        let blocks = self.client.resolve(vec![instant(time)]).map_err(timestamp_error)?;
         let [block] = blocks.as_slice() else { return Err(Failure::Malformed.into_error()) };
         Ok(Some(*block))
     }
@@ -397,7 +412,6 @@ impl Scope {
     }
 
     fn timestamps(&self, times: &ArrayRef) -> Result<UInt32Array> {
-        self.clock()?;
         let mut blocks = UInt32Array::builder(times.len());
         for start in (0..times.len()).step_by(TIMES) {
             let end = (start + TIMES).min(times.len());
@@ -412,7 +426,7 @@ impl Scope {
                 blocks.append_nulls(end - start);
                 continue;
             }
-            let resolved = self.client.resolve(instants).map_err(Failure::into_error)?;
+            let resolved = self.client.resolve(instants).map_err(timestamp_error)?;
             if resolved.len() != count {
                 return Err(Failure::Malformed.into_error());
             }
@@ -437,7 +451,7 @@ impl Scope {
 const TIMES: usize = crate::boundary::MAX_REQUEST_BYTES / 64;
 
 fn timestamp_error(error: Failure) -> DataFusionError {
-    error.into_error().context("timestamp")
+    error::at(error, "timestamp")
 }
 
 fn instant(time: &ScalarValue) -> (i128, String) {
@@ -582,39 +596,6 @@ impl Target {
     }
 }
 
-/// The length of a `twox_128` hash, in bytes.
-const TWOX128_BYTES: usize = 16;
-
-/// `frame_support::view_functions::ViewFunctionId`, which the runtime returns inside its dispatch error.
-#[derive(Debug, Decode)]
-#[expect(dead_code, reason = "read only by the error's Debug form")]
-struct ViewFunctionId {
-    prefix: [u8; TWOX128_BYTES],
-    suffix: [u8; TWOX128_BYTES],
-}
-
-/// `frame_support::view_functions::ViewFunctionDispatchError`, the error a `RuntimeViewFunction`
-/// call returns.
-#[derive(Debug)]
-enum ViewFunctionDispatchError {
-    Codec,
-    NotFound(#[expect(dead_code, reason = "read only by the error's Debug form")] ViewFunctionId),
-    NotImplemented,
-}
-
-impl Decode for ViewFunctionDispatchError {
-    fn decode<I: parity_scale_codec::Input>(
-        input: &mut I,
-    ) -> Result<Self, parity_scale_codec::Error> {
-        match input.read_byte()? {
-            0 => Ok(Self::NotImplemented),
-            1 => Ok(Self::NotFound(ViewFunctionId::decode(input)?)),
-            2 => Ok(Self::Codec),
-            _ => Err(parity_scale_codec::Error::from("unknown view function dispatch error")),
-        }
-    }
-}
-
 fn unwrap_view<'output>(name: &str, mut output: &'output [u8]) -> Result<&'output [u8]> {
     let invalid = error::external("view function");
     match u8::decode(&mut output).map_err(invalid)? {
@@ -629,7 +610,8 @@ fn unwrap_view<'output>(name: &str, mut output: &'output [u8]) -> Result<&'outpu
             Ok(output)
         }
         1 => {
-            let error = ViewFunctionDispatchError::decode_all(&mut output).map_err(invalid)?;
+            let error =
+                dispatch::ViewFunctionDispatchError::decode_all(&mut output).map_err(invalid)?;
             Err(DataFusionError::Execution(format!("view function {name}: {error:?}")))
         }
         _ => Err(DataFusionError::Execution(format!("view function {name}: unknown result tag"))),
@@ -643,19 +625,6 @@ fn invalid_result(error: DecodeError) -> DataFusionError {
 impl fmt::Display for Descriptor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.function.kind(), self.name)
-    }
-}
-
-impl Descriptor {
-    fn method(&self) -> String {
-        match self.function {
-            Function::Api => frame_decode::runtime_apis::encode_runtime_api_name(
-                self.entry.schema().expect("a method has an owner"),
-                self.entry.table(),
-            ),
-            Function::View => String::from("RuntimeViewFunction_execute_view_function"),
-            Function::Entry => unreachable!("storage does not call the executor"),
-        }
     }
 }
 
@@ -680,7 +649,7 @@ impl Runtime {
         let mut worker = self.worker.lock();
         let have = worker.head().map(|(hash, _)| *hash);
         let mut remote = self.calls.begin(block, have.as_ref()).map_err(Failure::into_error)?;
-        if matches!(request.function, Function::View)
+        if matches!(request.function, Function::Method(MethodKind::View))
             && remote
                 .opened()
                 .version
@@ -723,7 +692,6 @@ fn values(
     inputs: &[ColumnarValue],
     points: &UInt32Array,
 ) -> Result<ArrayRef> {
-    let method = request.method();
     let mut charge = Charge::default();
     let mut workspace = charge.split(0);
     let mut outputs = Vec::with_capacity(points.len());
@@ -749,7 +717,7 @@ fn values(
         let output = scope
             .runtime
             .lock()
-            .invoke(&scope.client, request, block, &method, &input)
+            .invoke(&scope.client, request, block, methods.method(), &input)
             .map_err(|error| error.context(format!("{request} at block {block}")))?;
         drop(input);
         drop(input_charge);
@@ -791,7 +759,7 @@ fn decode(
             builder.append_null(&mut charge).map_err(invalid_result)?;
             continue;
         };
-        let value = if matches!(request.function, Function::View) {
+        let value = if matches!(request.function, Function::Method(MethodKind::View)) {
             unwrap_view(&request.name, output)?
         } else {
             output.as_slice()

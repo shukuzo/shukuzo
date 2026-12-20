@@ -4,13 +4,14 @@ use core::{error, fmt};
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, FixedSizeBinaryArray};
-use arrow::datatypes::{DataType, FieldRef};
+#[cfg(feature = "testing")]
+use arrow::datatypes::FieldRef;
 use frame_decode::storage::StorageHasher;
 
 use crate::decode::program::Program;
 use crate::decode::{Column, DecodeError, admission};
 use crate::error::ErrorKind;
-use crate::memory::{Charge, MemoryError};
+use crate::memory::Charge;
 
 /// Reasons storage keys are not decoded or encoded.
 #[derive(Debug)]
@@ -100,7 +101,6 @@ impl error::Error for StorageError {
 
 /// Typed key columns whose reconstruction matches every complete storage suffix.
 /// The schema's first roots and ordered hashers come from one portable `StorageInfo`.
-///
 #[derive(Debug)]
 pub struct KeyBatch<'programs> {
     parts: Vec<Option<Part<'programs>>>,
@@ -109,32 +109,23 @@ pub struct KeyBatch<'programs> {
 #[derive(Debug)]
 enum Part<'programs> {
     Value { column: Column<'programs> },
-    Hash { field: FieldRef, value: ArrayRef },
+    Hash { value: ArrayRef },
 }
 
 impl<'programs> KeyBatch<'programs> {
+    #[cfg(feature = "testing")]
     /// Keep the charge alive while the returned arrays are in use.
     pub fn try_new(
         keys: &'programs [Program],
         hashers: &[StorageHasher],
         suffixes: &[&[u8]],
         admit: &mut Charge,
-    ) -> Result<Self, StorageError> {
-        Self::selected(keys, hashers, suffixes, None, admit)
+    ) -> Result<KeyColumns<'programs>, StorageError> {
+        let batch = Self::selected_with(keys, hashers, suffixes, None, None, admit)?;
+        Ok(KeyColumns { keys, batch })
     }
 
-    /// Validates every suffix while building only the selected parts. No mask keeps every part.
-    pub fn selected(
-        keys: &'programs [Program],
-        hashers: &[StorageHasher],
-        suffixes: &[&[u8]],
-        keep: Option<&[bool]>,
-        admit: &mut Charge,
-    ) -> Result<Self, StorageError> {
-        Self::selected_with(keys, hashers, suffixes, keep, None, admit)
-    }
-
-    /// Like [`Self::selected`], supplying block-bound error resolution when a key selects `ModuleError`.
+    /// Validates every suffix and builds the selected parts, resolving block-bound errors.
     pub fn selected_with(
         keys: &'programs [Program],
         hashers: &[StorageHasher],
@@ -176,22 +167,20 @@ impl<'programs> KeyBatch<'programs> {
                 *cursor = rest;
             }
             let selected = keep.is_none_or(|mask| mask.get(index) == Some(&true));
-            let selection = if selected { KeySelection::Decode } else { KeySelection::Skip };
             let part = match reversible(hasher) {
                 Some(reversible) => {
-                    let decoded = decode_reversible_part(
-                        program,
-                        selection,
-                        cursors,
-                        errors.as_mut(),
-                        admit,
-                    )?;
+                    let decoded = if selected {
+                        Some(reversible_part(program, cursors, errors.as_mut(), admit)?)
+                    } else {
+                        skip_part(program, cursors, admit)?;
+                        None
+                    };
                     if width != 0 {
                         check_prefixes(reversible, width, index, starts, cursors)?;
                     }
                     decoded
                 }
-                None if selected => Some(hash_part(program, width, starts, admit)?),
+                None if selected => Some(hash_part(width, starts, admit)?),
                 None => None,
             };
             parts.push(part);
@@ -208,48 +197,80 @@ impl<'programs> KeyBatch<'programs> {
     pub fn column(&self, part: usize) -> Option<&ArrayRef> {
         match self.parts.get(part)?.as_ref()? {
             Part::Value { column } => Some(column.value()),
-            Part::Hash { field: _, value } => Some(value),
+            Part::Hash { value } => Some(value),
         }
     }
+}
 
-    /// Each selected key part's field and column: decoded values for reversible hashers, hashes otherwise.
-    pub fn columns(&self) -> Columns<'_, 'programs> {
-        Columns { parts: self.parts.iter() }
+#[cfg(feature = "testing")]
+/// Field and array comparisons for the complete declared key.
+#[derive(Debug)]
+pub struct KeyColumns<'programs> {
+    keys: &'programs [Program],
+    batch: KeyBatch<'programs>,
+}
+
+#[cfg(feature = "testing")]
+impl KeyColumns<'_> {
+    /// Each part in key order.
+    pub fn columns(&self) -> Columns<'_> {
+        Columns { keys: self.keys.iter(), parts: self.batch.parts.iter() }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeySelection {
-    Skip,
-    Decode,
+#[cfg(feature = "testing")]
+/// A complete key's fields and values.
+#[derive(Debug)]
+pub struct Columns<'batch> {
+    keys: core::slice::Iter<'batch, Program>,
+    parts: core::slice::Iter<'batch, Option<Part<'batch>>>,
 }
 
-fn decode_reversible_part<'program>(
-    program: &'program Program,
-    selection: KeySelection,
+#[cfg(feature = "testing")]
+impl<'batch> Iterator for Columns<'batch> {
+    type Item = (FieldRef, &'batch ArrayRef);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let part = self.parts.next()?.as_ref()?;
+        let program = self.keys.next()?;
+        Some(match part {
+            Part::Value { column } => (Arc::clone(column.field()), column.value()),
+            Part::Hash { value } => {
+                let field = program
+                    .field()
+                    .as_ref()
+                    .clone()
+                    .with_data_type(value.data_type().clone())
+                    .with_nullable(false);
+                (Arc::new(field), value)
+            }
+        })
+    }
+}
+
+fn skip_part(
+    program: &Program,
     cursors: &mut [&[u8]],
-    errors: Option<&mut (&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
     admit: &mut Charge,
-) -> Result<Option<Part<'program>>, StorageError> {
-    if selection == KeySelection::Skip {
-        skip_part(program, cursors, admit)?;
-        return Ok(None);
+) -> Result<(), StorageError> {
+    for cursor in cursors {
+        program.pass(cursor, &mut admit.split(0))?;
     }
-    let resolver = if program.uses_errors() {
-        errors.map(|(blocks, resolver)| (*blocks, &mut **resolver))
-    } else {
-        None
-    };
-    Ok(Some(reversible_part(program, cursors, resolver, admit)?))
+    Ok(())
 }
 
 fn reversible_part<'program>(
     program: &'program Program,
     cursors: &mut [&[u8]],
-    errors: Option<(&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
+    errors: Option<&mut (&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
     admit: &mut Charge,
 ) -> Result<Part<'program>, StorageError> {
-    let column = match errors {
+    let resolver = if program.uses_errors() {
+        errors.map(|(blocks, resolver)| (*blocks, &mut **resolver))
+    } else {
+        None
+    };
+    let column = match resolver {
         Some((blocks, resolver)) => {
             let mut decoder = program.decoder(cursors.len(), admit)?;
             // reason: `blocks` carries one execution block for each key cursor in the batch.
@@ -265,49 +286,15 @@ fn reversible_part<'program>(
     Ok(Part::Value { column })
 }
 
-fn skip_part(
-    program: &Program,
-    cursors: &mut [&[u8]],
-    admit: &mut Charge,
-) -> Result<(), StorageError> {
-    for cursor in cursors {
-        program.pass(cursor, &mut admit.split(0))?;
-    }
-    Ok(())
-}
-
-/// The key parts of a [`KeyBatch`], in key order.
-#[derive(Debug)]
-pub struct Columns<'batch, 'programs> {
-    parts: core::slice::Iter<'batch, Option<Part<'programs>>>,
-}
-
-impl<'batch> Iterator for Columns<'batch, '_> {
-    type Item = (&'batch FieldRef, &'batch ArrayRef);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let part = self.parts.by_ref().flatten().next()?;
-        Some(match part {
-            Part::Value { column } => (column.field(), column.value()),
-            Part::Hash { field, value } => (field, value),
-        })
-    }
-}
-
 /// The raw hash bytes of one key part as a fixed-size binary column.
 fn hash_part<'programs>(
-    program: &Program,
     width: usize,
     starts: &[&[u8]],
     admit: &mut Charge,
 ) -> Result<Part<'programs>, StorageError> {
-    let field = program.field();
     let bytes = admission::multiply(width, starts.len())?;
-    let allocation = admission::multiply(bytes, 3)?
-        .checked_add(field.size())
-        .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
     admission::builder_header(admit)?;
-    admission::reserve(admit, allocation)?;
+    admission::reserve(admit, admission::multiply(bytes, 3)?)?;
     let bits =
         i32::try_from(width).expect("a storage hash is at most 32 bytes, far below i32::MAX");
     let hashes = match width {
@@ -316,13 +303,6 @@ fn hash_part<'programs>(
         _ => unreachable!("an opaque storage key has a 128-bit or 256-bit hash"),
     };
     Ok(Part::Hash {
-        field: Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_data_type(DataType::FixedSizeBinary(bits))
-                .with_nullable(false),
-        ),
         value: Arc::new(FixedSizeBinaryArray::new(bits, arrow::buffer::Buffer::from(hashes), None)),
     })
 }

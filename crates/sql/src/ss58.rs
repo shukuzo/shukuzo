@@ -20,7 +20,9 @@ use sp_core::crypto::Ss58AddressFormat;
 use crate::session::arithmetic;
 
 /// The length of an account, in bytes.
-const ACCOUNT_LEN: i32 = 32;
+pub(crate) fn account_len() -> i32 {
+    i32::try_from(ss58::ACCOUNT_BYTES).expect("an account width fits in i32")
+}
 
 /// What an argument was given as.
 #[derive(Clone, Copy)]
@@ -55,8 +57,8 @@ pub(crate) fn format(format: Option<Ss58AddressFormat>) -> Option<Format> {
     format.map(|format| Format::bind(format.prefix()).expect("the chain validates its SS58 format"))
 }
 
-fn required(value: Option<Ss58AddressFormat>) -> Result<Format> {
-    let Some(format) = format(value) else {
+fn required(value: Option<Format>) -> Result<Format> {
+    let Some(format) = value else {
         return Err(DataFusionError::Plan(String::from(
             "ss58 requires properties.ss58Format in the chain specification",
         )));
@@ -64,7 +66,8 @@ fn required(value: Option<Ss58AddressFormat>) -> Result<Format> {
     Ok(format)
 }
 
-pub(crate) fn encode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
+pub(crate) fn encode(prefix: Option<Ss58AddressFormat>) -> ScalarUDF {
+    let format = format(prefix);
     ScalarUDF::from(SimpleScalarUDF::new_with_signature(
         "ss58",
         Signature::one_of(
@@ -72,7 +75,7 @@ pub(crate) fn encode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
                 DataType::Binary,
                 DataType::BinaryView,
                 DataType::LargeBinary,
-                DataType::FixedSizeBinary(ACCOUNT_LEN),
+                DataType::FixedSizeBinary(account_len()),
                 DataType::Null,
             ]
             .into_iter()
@@ -104,7 +107,8 @@ pub(crate) fn encode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
     ))
 }
 
-pub(crate) fn decode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
+pub(crate) fn decode(prefix: Option<Ss58AddressFormat>) -> ScalarUDF {
+    let format = format(prefix);
     ScalarUDF::from(SimpleScalarUDF::new_with_signature(
         "from_ss58",
         Signature::one_of(
@@ -114,7 +118,7 @@ pub(crate) fn decode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
                 .collect(),
             Volatility::Immutable,
         ),
-        DataType::FixedSizeBinary(ACCOUNT_LEN),
+        DataType::FixedSizeBinary(account_len()),
         Arc::new(move |arguments| {
             let (input, shape) = argument(arguments, &DataType::Utf8View)?;
             shaped(decode_text(input.as_ref(), format)?, shape)
@@ -122,55 +126,43 @@ pub(crate) fn decode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
     ))
 }
 
-fn decode_text(input: &dyn Array, format: Option<Ss58AddressFormat>) -> Result<ArrayRef> {
+fn decode_text(input: &dyn Array, format: Option<Format>) -> Result<ArrayRef> {
     let format = required(format)?;
     let input = input.as_string_view();
-    let mut output = FixedSizeBinaryBuilder::with_capacity(input.len(), ACCOUNT_LEN);
+    let mut output = FixedSizeBinaryBuilder::with_capacity(input.len(), account_len());
     for (row, text) in input.iter().enumerate() {
         let Some(text) = text else {
             output.append_null();
             continue;
         };
-        output.append_value(account(text, Some(row), format)?)?;
+        output.append_value(account(text, row, format)?)?;
     }
     Ok(Arc::new(output.finish()))
 }
 
-fn account(text: &str, row: Option<usize>, format: Format) -> Result<[u8; ss58::ACCOUNT_BYTES]> {
+fn account(text: &str, row: usize, format: Format) -> Result<[u8; ss58::ACCOUNT_BYTES]> {
     let error = match format.decode(text) {
         Ok(bytes) => return Ok(bytes),
         Err(error) => error,
     };
     if error == DecodeError::TextTooLong {
-        return Err(match row {
-            Some(row) => DataFusionError::Execution(format!(
-                "from_ss58 AccountId32 exceeds {} characters at batch row {row}",
-                ss58::MAX_TEXT
-            )),
-            None => DataFusionError::Plan(error.reason(format.number())),
-        });
+        return Err(DataFusionError::Execution(format!(
+            "from_ss58 AccountId32 exceeds {} characters at batch row {row}",
+            ss58::MAX_TEXT
+        )));
     }
     let reason = error.reason(format.number());
-    Err(DataFusionError::Plan(match row {
-        Some(row) => format!("from_ss58 at batch row {row}: '{text}': {reason}"),
-        None => format!("from_ss58: '{text}': {reason}"),
-    }))
+    Err(DataFusionError::Plan(format!("from_ss58 at batch row {row}: '{text}': {reason}")))
 }
 
 /// Parses exact `0x`-prefixed hexadecimal of `width` bytes.
 pub(crate) fn fixed_hex(text: &str, width: usize) -> Result<Vec<u8>> {
-    let Some(digits) = text.strip_prefix("0x") else {
+    let Some(digits) = text.strip_prefix("0x").filter(|digits| digits.len() == width * 2) else {
         return Err(DataFusionError::Plan(format!(
             "fixed binary of {width} bytes requires 0x followed by {} hex digits, got '{text}'",
             width * 2
         )));
     };
-    if digits.len() != width * 2 {
-        return Err(DataFusionError::Plan(format!(
-            "fixed binary of {width} bytes requires 0x followed by {} hex digits, got '{text}'",
-            width * 2
-        )));
-    }
     hex::decode(digits).map_err(|error| {
         DataFusionError::Plan(format!(
             "invalid hex literal '{text}' for {width}-byte fixed binary: {error}"
@@ -436,20 +428,20 @@ fn convertible(expr: &Expr, schema: &DFSchema) -> Result<bool> {
         || arithmetic::operand_type(expr, schema)?.is_string())
 }
 
-fn conversion(expr: &Expr, other: &Expr, schema: &DFSchema) -> Result<Option<i32>> {
+fn conversion(expr: &Expr, other: &Expr, schema: &DFSchema) -> Result<Option<(i32, usize)>> {
     if !convertible(expr, schema)? || matches!(other, Expr::Placeholder(_)) {
         return Ok(None);
     }
     if let DataType::FixedSizeBinary(width) = arithmetic::operand_type(other, schema)?
-        && width >= 0_i32
+        && let Ok(length) = usize::try_from(width)
     {
-        return Ok(Some(width));
+        return Ok(Some((width, length)));
     }
     Ok(None)
 }
 
-fn convert(expr: Expr, width: i32) -> Result<Expr> {
-    let byte_len = usize::try_from(width).expect("fixed binary width is non-negative");
+fn convert(expr: Expr, size: (i32, usize)) -> Result<Expr> {
+    let (width, byte_len) = size;
     if let Some(bytes) = binary_literal(&expr) {
         fixed_width(bytes, byte_len)?;
         return Ok(expr);
@@ -467,7 +459,7 @@ fn convert(expr: Expr, width: i32) -> Result<Expr> {
         "fixed_binary_hex_operand",
         Signature::any(1, Volatility::Immutable),
         DataType::FixedSizeBinary(width),
-        Arc::new(move |arguments| fixed_hex_operand(arguments, width)),
+        Arc::new(move |arguments| fixed_hex_operand(arguments, width, byte_len)),
     )));
     Ok(Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expr])))
 }
@@ -482,13 +474,16 @@ fn fixed_width(bytes: &[u8], byte_len: usize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn fixed_hex_operand(arguments: &[ColumnarValue], width: i32) -> Result<ColumnarValue> {
+pub(crate) fn fixed_hex_operand(
+    arguments: &[ColumnarValue],
+    width: i32,
+    byte_len: usize,
+) -> Result<ColumnarValue> {
     let [value] = arguments else {
         return Err(DataFusionError::Internal(String::from(
             "fixed binary comparison has one operand",
         )));
     };
-    let byte_len = usize::try_from(width).expect("fixed binary width is non-negative");
     if value.data_type().is_string() {
         let (input, shape) = argument(arguments, &DataType::Utf8View)?;
         let input = input.as_string_view();

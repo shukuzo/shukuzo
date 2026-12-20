@@ -21,11 +21,6 @@ pub enum OutputError {
     Io(io::Error),
     /// The blocking task that wrote the output did not complete.
     Join(JoinError),
-    /// The output path ends in no file name.
-    MissingFileName {
-        /// The output path.
-        path: PathBuf,
-    },
     /// The written file was not moved to its name.
     Persist {
         /// The output path.
@@ -43,7 +38,6 @@ impl fmt::Display for OutputError {
             }
             Self::Io(source) => fmt::Display::fmt(source, f),
             Self::Join(source) => fmt::Display::fmt(source, f),
-            Self::MissingFileName { path } => write!(f, "output {} names no file", path.display()),
             Self::Persist { path, source: _ } => {
                 write!(f, "cannot persist output {}", path.display())
             }
@@ -59,7 +53,6 @@ impl error::Error for OutputError {
             }
             Self::Io(source) => error::Error::source(source),
             Self::Join(source) => error::Error::source(source),
-            Self::MissingFileName { path: _ } => None,
         }
     }
 }
@@ -94,10 +87,10 @@ pub async fn persist<T, E: From<OutputError>, F: AsyncFnOnce(File) -> Result<T, 
     operation: F,
 ) -> Result<T, E> {
     let parent = match path.parent() {
-        // reason: `Path::parent` states a bare file name's directory, the current one, as empty.
-        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
-        Some(parent) => parent,
-        None => return Err(E::from(OutputError::MissingFileName { path })),
+        // reason: `Path::parent` states a bare file name's directory as empty, and a root or empty
+        // path as none; persist then reports the invalid path.
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) | None => Path::new("."),
     };
     let temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|source| OutputError::Create { directory: parent.to_path_buf(), source })?;

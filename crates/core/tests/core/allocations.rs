@@ -6,13 +6,12 @@ use std::sync::Arc;
 use arrow::array::AsArray as _;
 use arrow::datatypes::{DataType, Field, FieldRef, UInt32Type, UInt64Type};
 use frame_decode::storage::StorageHasher;
-use parity_scale_codec::{Compact, Decode as _, Encode};
-use scale_info::Path;
+use parity_scale_codec::{Compact, Encode};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
-use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, Row, StorageBytes};
+use shukuzo_core::merkle::{Element, Entry, MerkleError, MerkleValues, Row, StorageBytes};
 use shukuzo_core::schema::alignment::AlignmentError;
 use shukuzo_core::storage::{self, KeyBatch};
 use shukuzo_test_utils::allocations::{Calls, Counting};
@@ -59,11 +58,17 @@ fn storage_key_decoding_allocates_one_scratch_and_parts_vector() {
                         .unwrap()
                 });
                 let (batch, calls) = shukuzo_test_utils::allocations::counted(|| {
-                    KeyBatch::try_new(&programs, &[hasher], &suffixes, &mut Charge::default())
-                        .unwrap()
+                    KeyBatch::selected_with(
+                        &programs,
+                        &[hasher],
+                        &suffixes,
+                        None,
+                        None,
+                        &mut Charge::default(),
+                    )
+                    .unwrap()
                 });
-                let (field, values) = batch.columns().next().unwrap();
-                assert_eq!(field, column.field());
+                let values = batch.column(0).unwrap();
                 assert_eq!(values.as_ref(), column.value().as_ref());
                 assert_eq!(calls.allocations, direct.allocations + 2, "{hasher:?}");
             }
@@ -115,7 +120,7 @@ fn merkle_absent_deletion_shares_payloads_with_bounded_allocations() {
         let deletion = vec![(Entry::of(&[0xFF; 31]).into_owned(), None)];
         assert!(parent.position(deletion[0].0.bytes()).is_none());
         let (next, calls) = shukuzo_test_utils::allocations::counted(|| {
-            parent.apply(deletion, |_, _| panic!("no new row"))
+            parent.try_apply(deletion, |_, _| panic!("no new row"), |_| Ok::<_, MerkleError>(()))
         });
         let next = next.unwrap();
         assert!(calls.allocations <= 5, "{calls:?}");
@@ -128,47 +133,6 @@ fn merkle_absent_deletion_shares_payloads_with_bounded_allocations() {
             };
             assert!(Arc::ptr_eq(old, new));
         }
-    }
-}
-
-#[test]
-fn entry_skip_allocates_nothing_and_matches_owned_decode() {
-    let entries = [
-        Entry::Main(Key::Prefix([7; 32])),
-        Entry::Main(Key::Short(b":code".to_vec().into())),
-        Entry::Main(Key::ChildRoots),
-        Entry::Child(vec![3; 4096].into()),
-        Entry::Extrinsics,
-        Entry::Index(Path {
-            segments: vec!["pallet".into(), "\u{442}\u{438}\u{43f}".into(), "X".repeat(4096)],
-        }),
-    ];
-    for entry in entries {
-        let mut encoded = entry.encode();
-        encoded.push(0xA7);
-        let mut owned = encoded.as_slice();
-        let (decoded, calls) =
-            shukuzo_test_utils::allocations::counted(|| Entry::decode(&mut owned).unwrap());
-        let owned_allocations = calls.allocations;
-        assert_eq!(decoded, entry);
-        if matches!(entry, Entry::Main(Key::Short(_)) | Entry::Child(_) | Entry::Index(_)) {
-            assert!(owned_allocations > 0);
-        }
-        let mut skipped = encoded.as_slice();
-        let (result, calls) =
-            shukuzo_test_utils::allocations::counted(|| Entry::skip(&mut skipped));
-        result.unwrap();
-        assert_eq!(calls.allocations, 0);
-        assert_eq!(skipped, owned);
-        assert_eq!(skipped, [0xA7]);
-        for end in 0..encoded.len() - 1 {
-            let input = &encoded[..end];
-            assert_eq!(Entry::skip(&mut &*input).is_ok(), Entry::decode(&mut &*input).is_ok());
-        }
-    }
-    for invalid in [vec![6], vec![1, 1, 0], vec![1, 128], vec![5, 4, 4, 0xFF], vec![0; 31]] {
-        assert!(Entry::skip(&mut invalid.as_slice()).is_err());
-        let _ = Entry::decode(&mut invalid.as_slice()).unwrap_err();
     }
 }
 
@@ -436,21 +400,6 @@ fn fixed_array_width_adds_only_the_scalar_column_bytes() {
 }
 
 #[test]
-fn retained_bytes_include_the_field_and_compiled_tables() {
-    let declared = schema::<Fixed>();
-    for program in
-        [declared.selected(&[&[0]]), declared.selected(&[&[0], &[2]]), declared.program()]
-    {
-        let field = Arc::clone(program.field());
-        let retained = program.retained_bytes();
-        let memory = shukuzo_test_utils::allocations::peak(0);
-        drop(program);
-        let released = usize::try_from(-memory.live()).unwrap();
-        assert_eq!(retained, size_of::<Program>() + field.size() + released);
-    }
-}
-
-#[test]
 fn scale_refuses_a_vector_without_allocating_its_buffer() {
     let bytes = vec![7_u8; 8192].encode();
     let ((result, remaining), refused) = shukuzo_test_utils::allocations::counted(|| {
@@ -540,7 +489,6 @@ fn scanner_reserves_its_workspace_before_allocating() {
     let used = budget.limit() - budget.remaining();
     assert_eq!(sizes.lock().unwrap().iter().copied().max().unwrap(), peak);
     assert_eq!(used, expected_used);
-    assert_eq!(used + size_of::<Program>() + selection.field().size(), program.retained_bytes());
     assert!(compiled.allocations > 0);
     assert!(usize::try_from(compiled.bytes).unwrap() <= peak);
     drop(program);

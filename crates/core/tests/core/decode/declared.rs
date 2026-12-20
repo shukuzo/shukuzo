@@ -708,7 +708,7 @@ fn skipped_bits_and_nested_options_report_the_declared_column() {
 
 fn scan_refusal(program: &Program, mut input: &[u8]) -> Result<(), DecodeError> {
     program
-        .scan::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, _| {
+        .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, _| {
             panic!("a failed scan must not publish the value")
         })
         .map(|_| ())

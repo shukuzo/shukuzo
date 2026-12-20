@@ -1,6 +1,6 @@
 //! GRANDPA warp-proof generation from the store and verification with the SDK.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use sc_client_api::{AuxStore as _, HeaderBackend};
@@ -24,11 +24,6 @@ use crate::cli::logging::event;
 pub(crate) struct WarpProvider {
     grandpa: NetworkProvider<Block, Store>,
     store: Arc<Store>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "each cell memoizes the successor set of one checkpoint, found on first use"
-    )]
-    checkpoints: Vec<OnceLock<SetId>>,
     started: std::time::Instant,
 }
 
@@ -43,33 +38,23 @@ struct Checkpoint {
 /// The boxed error of a warp proof, as the SDK's warp-sync provider returns it.
 type BoxError = Box<dyn core::error::Error + Send + Sync>;
 
-/// The latest canonical configured checkpoint's SDK successor set, memoized by its immutable
-/// source block, independently of the moving finalized head.
-#[expect(
-    clippy::disallowed_types,
-    reason = "each cell memoizes the successor set of one checkpoint, found on first use"
-)]
+/// The latest canonical configured checkpoint's SDK successor set, independently of the moving
+/// finalized head.
 fn checkpoint(
     store: &Store,
     headers: &dyn HeaderBackend<Block>,
     forks: &[shukuzo_store::chain::AuthoritySetHardFork],
-    cached: &[OnceLock<SetId>],
     finalized: u32,
     begin: u32,
     // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<Option<Checkpoint>, Box<dyn core::error::Error + Send + Sync>> {
-    // reason: `cached` holds one cell for each hard fork of the chain input, as `WarpProvider::new` builds it.
-    for (fork, memo) in forks.iter().zip(cached).rev() {
+    for fork in forks.iter().rev() {
         let (hash, number) = fork.block;
         if number > finalized {
             continue;
         }
-        match memo.get() {
-            Some(set_id) => return Ok(Some(Checkpoint { hash, number, set_id: *set_id })),
-            None if number <= begin => {
-                return Ok(Some(Checkpoint { hash, number, set_id: fork.set_id }));
-            }
-            None => {}
+        if number <= begin {
+            return Ok(Some(Checkpoint { hash, number, set_id: fork.set_id }));
         }
         if store.hash(number)? == Some(hash) {
             let header = headers.header(hash)?.ok_or("Missing checkpoint header")?;
@@ -78,7 +63,7 @@ fn checkpoint(
             } else {
                 fork.set_id
             };
-            return Ok(Some(Checkpoint { hash, number, set_id: *memo.get_or_init(|| set_id) }));
+            return Ok(Some(Checkpoint { hash, number, set_id }));
         }
     }
     Ok(None)
@@ -102,11 +87,6 @@ impl WarpProvider {
         started: std::time::Instant,
     ) -> Self {
         let forks = store.chain().extension().hard_forks();
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the cells of the `checkpoints` field, one for each hard fork"
-        )]
-        let checkpoints = forks.iter().map(|_| OnceLock::new()).collect();
         let mut grandpa = NetworkProvider::new(
             Arc::clone(&store),
             set,
@@ -126,7 +106,7 @@ impl WarpProvider {
         if let (_, Some(checkpoint)) = store.chain().warp_start() {
             grandpa = grandpa.with_required_checkpoint(checkpoint.block);
         }
-        Self { grandpa, store, checkpoints, started }
+        Self { grandpa, store, started }
     }
 
     /// Hands the store the fragments of `proof`, whose verification by GRANDPA is `verified`.
@@ -165,14 +145,8 @@ impl WarpProvider {
         let recorded = store.set_changes()?;
         // reason: filtering the sorted records preserves set order without assuming block order.
         let changes = recorded.iter().filter(|(_, number)| *number <= finalized);
-        let checkpoint = checkpoint(
-            store,
-            headers,
-            store.chain().extension().hard_forks(),
-            &self.checkpoints,
-            finalized,
-            begin,
-        )?;
+        let checkpoint =
+            checkpoint(store, headers, store.chain().extension().hard_forks(), finalized, begin)?;
         let mut fragments = Fragments { list: Vec::new(), bytes: 0, bound, finished: true };
         let proving = Proving { store, headers, fold, begin, finalized };
         let (mut expected, after) =
@@ -452,13 +426,6 @@ impl WarpSyncProvider<Block> for WarpProvider {
         authorities: AuthorityList,
         // plainstyle-allow(erased-error): the SDK's `WarpSyncProvider::verify` returns a boxed error.
     ) -> Result<VerificationResult<Block>, Box<dyn core::error::Error + Send + Sync>> {
-        // reason: the SDK warp request-response configuration uses MAX_RESPONSE_SIZE
-        // (`network/sync/src/warp_request_handler.rs:56`); its decoder cannot take an Input budget.
-        let limit = usize::try_from(sc_network::MAX_RESPONSE_SIZE)
-            .expect("the response size limit fits in usize");
-        if proof.0.len() > limit {
-            return Err(BoxError::from("warp response exceeds its configured wire limit"));
-        }
         let verified = self
             .grandpa
             .verify(proof, set_id, authorities)

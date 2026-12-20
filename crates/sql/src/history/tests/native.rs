@@ -52,19 +52,12 @@ async fn reader_preserves_logical_lease() {
     let source = history::HistoryTable {
         inputs: vec![history::Input {
             typed: None,
-            read: history::Read::Range {
-                source: history::Source::Captured(tests::captured(
-                    &tests::statement(&session),
-                    &entry,
-                )),
-                kind: files.remove(0).0,
-                blocks: 4093..=4093,
-            },
+            read: history::Read::Range { kind: files.remove(0).0, blocks: 4093..=4093 },
         }],
         schema: Arc::clone(&schema),
         selection: None,
         ss58: None,
-        client: None,
+        client: Arc::clone(session.client()),
     };
     let native = source.scan(session.state(), Some(&[block]), &[], None).await.unwrap();
     let table = tests::snapshot(&session, entry, 4093, schema);

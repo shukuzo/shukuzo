@@ -20,56 +20,30 @@ use sp_storage::well_known_keys;
 use crate::history::tests::{self, Tree, runtimes};
 
 fn declaration() -> RuntimeMetadataPrefixed {
-    shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
-        name: "Measure",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Physical",
-            entries: vec![v14::StorageEntryMetadata {
-                name: "Map",
-                modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Map {
-                    hashers: vec![v14::StorageHasher::Blake2_128Concat],
-                    key: scale_info::meta_type::<u32>(),
-                    value: scale_info::meta_type::<u32>(),
-                },
-                default: Vec::new(),
-                docs: Vec::new(),
-            }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 7,
-    }])
+    shukuzo_test_support::runtime::pallets_metadata(vec![tests::pallet(
+        ("Measure", 7),
+        "Physical",
+        vec![tests::entry(
+            "Map",
+            v14::StorageEntryType::Map {
+                hashers: vec![v14::StorageHasher::Blake2_128Concat],
+                key: scale_info::meta_type::<u32>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            None,
+        )],
+    )])
 }
 
 fn key(id: u32) -> Vec<u8> {
-    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
-    [&prefix[..], &hashing::blake2_128(&id.encode()), &id.encode()].concat()
+    tests::map_key("Physical", id)
 }
 
 /// The distinct kept files the executed plan of `sql` read.
 async fn files(session: &mut crate::session::Session, sql: &str) -> BTreeSet<String> {
-    let explained = tests::rows(session, &format!("EXPLAIN ANALYZE {sql}")).await;
-    let plans = explained.column(1).as_string::<i32>();
-    let mut files = BTreeSet::new();
-    for row in 0..plans.len() {
-        let plan = plans.value(row);
-        for (at, _) in plan.match_indices("[[") {
-            let name: String = plan[at + 2..].chars().take(64).collect();
-            if name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                let _ = files.insert(name);
-            }
-        }
-        for (at, _) in plan.match_indices(", ") {
-            let name: String = plan[at + 2..].chars().take(64).collect();
-            if name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                let _ = files.insert(name);
-            }
-        }
-    }
-    files
+    let _ = session.control().take_files();
+    let _ = tests::rows(session, sql).await;
+    session.control().take_files()
 }
 
 /// A store whose snapshot at 4093 holds keys `0..count` and whose closed changes file changes
@@ -217,28 +191,19 @@ async fn a_nested_timestamp_is_a_value_field() {
 
 #[tokio::test]
 async fn version_read_deduplicates_authenticated_overlapping_changes() {
-    let declaration = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
-        name: "Measure",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Physical",
-            entries: vec![v14::StorageEntryMetadata {
-                name: "Map",
-                modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Map {
-                    hashers: vec![v14::StorageHasher::Blake2_128Concat],
-                    key: scale_info::meta_type::<u32>(),
-                    value: scale_info::meta_type::<Tree>(),
-                },
-                default: Vec::new(),
-                docs: Vec::new(),
-            }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 7,
-    }]);
+    let declaration = shukuzo_test_support::runtime::pallets_metadata(vec![tests::pallet(
+        ("Measure", 7),
+        "Physical",
+        vec![tests::entry(
+            "Map",
+            v14::StorageEntryType::Map {
+                hashers: vec![v14::StorageHasher::Blake2_128Concat],
+                key: scale_info::meta_type::<u32>(),
+                value: scale_info::meta_type::<Tree>(),
+            },
+            None,
+        )],
+    )]);
     let code = shukuzo_test_support::runtime::metadata_code(1, 1, declaration);
     let states: Vec<_> = [4093_u32, 4094, 4095]
         .into_iter()
@@ -328,12 +293,6 @@ async fn full_map_decodes_only_each_keys_latest_version() {
     assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 40960);
 }
 
-/// The bytes each file scan of the executed plan of `sql` read.
-async fn metric(session: &mut crate::session::Session, sql: &str, name: &str) -> Vec<f64> {
-    let explained = tests::rows(session, &format!("EXPLAIN ANALYZE {sql}")).await;
-    counters(&explained, name)
-}
-
 /// The operators in the plans of `sql`, outermost first.
 pub(crate) async fn operators(session: &mut crate::session::Session, sql: &str) -> Vec<String> {
     let explained = tests::rows(session, &format!("EXPLAIN {sql}")).await;
@@ -342,27 +301,6 @@ pub(crate) async fn operators(session: &mut crate::session::Session, sql: &str) 
         .flat_map(|row| plans.value(row).lines())
         .map(|line| line.trim_start().split(':').next().unwrap_or_default().to_owned())
         .collect()
-}
-
-pub(crate) fn counters(explained: &RecordBatch, name: &str) -> Vec<f64> {
-    let marker = format!("{name}=");
-    let plans = explained.column(1).as_string::<i32>();
-    let mut bytes = Vec::new();
-    for row in 0..plans.len() {
-        for (at, _) in plans.value(row).match_indices(&marker) {
-            let text = &plans.value(row)[at + marker.len()..];
-            let end = text.find([',', ']']).unwrap();
-            let (number, unit) = text[..end].split_once(' ').unwrap_or((&text[..end], "B"));
-            let scale = match unit {
-                "B" => 1.0,
-                "K" => 1e3,
-                "M" => 1e6,
-                other => panic!("unit {other}"),
-            };
-            bytes.push(number.parse::<f64>().unwrap() * scale);
-        }
-    }
-    bytes
 }
 
 fn file_bytes(directory: &Path, store: &Store, entry: Entry) -> u64 {
@@ -391,15 +329,9 @@ async fn reads_only_located_pages() {
     // reason: the flat row serves the head block 4095, reading no file page.
     let row = tests::rows(&mut session, &point(id)).await;
     assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), id);
-    assert!(
-        metric(&mut session, &point(id), "bytes_fetched").await.iter().all(|bytes| *bytes == 0.0)
-    );
-    assert!(
-        metric(&mut session, &point(id), "payloads_read")
-            .await
-            .iter()
-            .all(|payloads| *payloads == 0.0)
-    );
+    let head = tests::measured(&session, &point(id)).await;
+    assert!(tests::metric(&head, "bytes_fetched").iter().all(|bytes| *bytes == 0));
+    assert!(tests::metric(&head, "payloads_read").iter().all(|payloads| *payloads == 0));
     // reason: an unchanged key's flat row answers 4094 too; key 1, written at 4095, reads its
     // version at 4094 from the located page of its range's changes file.
     let historical = point_at(1, 4094);
@@ -407,13 +339,13 @@ async fn reads_only_located_pages() {
     assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 40_940);
     // reason: the version is inline in the located Keys page, which the store's cache holds by
     // then; the read visits that one page and decodes no other.
-    let counted = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {historical}")).await;
-    assert_eq!(counters(&counted, "payloads_read"), vec![0.0]);
-    assert_eq!(counters(&counted, "payloads_cached"), vec![1.0]);
-    let scans = counters(&counted, "bytes_fetched");
-    assert_ne!(scans, Vec::<f64>::new());
+    let counted = tests::measured(&session, &historical).await;
+    assert_eq!(tests::metric(&counted, "payloads_read"), vec![0]);
+    assert_eq!(tests::metric(&counted, "payloads_cached"), vec![1]);
+    let scans = tests::metric(&counted, "bytes_fetched");
+    assert_ne!(scans, Vec::<usize>::new());
     for bytes in scans {
-        assert!(bytes < bound as f64, "point read {bytes} bytes of {bound}");
+        assert!(bytes < bound as usize, "point read {bytes} bytes of {bound}");
     }
 }
 
@@ -496,15 +428,15 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
             )
             .unwrap();
             session = tests::session(&store, 1 << 20).await;
-            let explained = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
-            let scans = counters(&explained, "bytes_fetched");
+            let explained = tests::measured(&session, &sql).await;
+            let scans = tests::metric(&explained, "bytes_fetched");
             assert!(!present || !scans.is_empty(), "{sql}: no file scan metric");
-            let scanned = scans.iter().sum::<f64>();
-            assert!(scanned < bound as f64, "{sql}: {scanned} >= {bound}");
+            let scanned = scans.iter().sum::<usize>();
+            assert!(scanned < bound as usize, "{sql}: {scanned} >= {bound}");
             if block == 4094 && present {
-                assert!(scanned > 0.0, "{sql}: no cold file bytes");
-                let pages = counters(&explained, "payloads_read");
-                assert!(pages.iter().sum::<f64>() > 0.0, "{sql}: no cold pages");
+                assert!(scanned > 0, "{sql}: no cold file bytes");
+                let pages = tests::metric(&explained, "payloads_read");
+                assert!(pages.iter().sum::<usize>() > 0, "{sql}: no cold pages");
             }
         }
     }
@@ -637,10 +569,11 @@ async fn version_predicates_preserve_canonical_key_domains() {
                     vec![argument.clone().into()],
                 )
             };
-            let plan = session.prepare(sql, parameters.clone(), false).await.unwrap().0;
-            let fields = Arc::new(plan.schema().as_arrow().clone());
-            let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
-            let row = arrow::compute::concat_batches(&fields, &batches).unwrap();
+            let plan = session.prepare(sql, parameters, false).await.unwrap().0;
+            let frame = DataFrame::new(session.state().clone(), plan);
+            let (physical, stream) = tests::execution(frame).await;
+            let batches = datafusion::physical_plan::common::collect(stream).await.unwrap();
+            let row = arrow::compute::concat_batches(&physical.schema(), &batches).unwrap();
             let found = index < present.len();
             assert_eq!(row.num_rows(), usize::from(found), "{sql}");
             if found {
@@ -651,13 +584,10 @@ async fn version_predicates_preserve_canonical_key_domains() {
                 );
             }
             if let Some(bound) = bound {
-                let explain = format!("EXPLAIN ANALYZE {sql}");
-                let plan = session.prepare(&explain, parameters, false).await.unwrap().0;
-                let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
-                let scanned = counters(&rows[0], "bytes_fetched");
+                let scanned = tests::metric(&physical, "bytes_fetched");
                 assert!(!found || !scanned.is_empty(), "{sql}: no file scan metric");
                 for bytes in scanned {
-                    assert!(bytes <= bound as f64, "{sql}: {bytes} > {bound}");
+                    assert!(bytes <= bound as usize, "{sql}: {bytes} > {bound}");
                 }
             }
         }
@@ -708,26 +638,26 @@ async fn changes_key_lookup_decodes_only_located_pages() {
     let mut session = tests::session(&store, 64 << 20).await;
     let table = "(SELECT * FROM changes.Measure.Map WHERE block BETWEEN 0 AND 2)";
     let full_sql = format!("SELECT count(*) FROM {table}");
-    let full = metric(&mut session, &full_sql, "payloads_read").await;
+    let full = tests::metric(&tests::measured(&session, &full_sql).await, "payloads_read");
     assert!(!full.is_empty(), "history scan must expose native counters");
-    let full: f64 = full.iter().sum();
-    assert!(full > 2.0, "the test data must occupy several native payload units: {full}");
+    let full: usize = full.iter().sum();
+    assert!(full > 2, "the test data must occupy several native payload units: {full}");
     for (filter, expected, located) in [
-        ("key_0 = 42", u64::from(SIDE) + 1, 2.0),
-        ("key_0 = 42 AND key_1 = 17", 2, 1.0),
-        ("block = 2", 1, 1.0),
-        ("block = 2 AND key_0 = 42", 1, 1.0),
-        ("block = 2 AND key_0 = 41", 0, 1.0),
-        ("key_0 = 999", 0, 0.0),
+        ("key_0 = 42", u64::from(SIDE) + 1, 2),
+        ("key_0 = 42 AND key_1 = 17", 2, 1),
+        ("block = 2", 1, 1),
+        ("block = 2 AND key_0 = 42", 1, 1),
+        ("block = 2 AND key_0 = 41", 0, 1),
+        ("key_0 = 999", 0, 0),
     ] {
         let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
-        let explained = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
-        let decoded = counters(&explained, "payloads_read");
+        let explained = tests::measured(&session, &sql).await;
+        let decoded = tests::metric(&explained, "payloads_read");
         assert!(!decoded.is_empty(), "{sql}: no native payload counter");
         // reason: the full scan above left every page in the store's cache, so the selected
         // pages are taken from it, none decoded again.
-        assert_eq!(decoded.iter().sum::<f64>(), 0.0, "{sql}: decoded pages");
-        let cached = counters(&explained, "payloads_cached").iter().sum::<f64>();
+        assert_eq!(decoded.iter().sum::<usize>(), 0, "{sql}: decoded pages");
+        let cached = tests::metric(&explained, "payloads_cached").iter().sum::<usize>();
         if filter == "key_0 = 42 AND key_1 = 17" {
             assert_eq!(cached, located, "{sql}: key seek's native pages");
         } else {
@@ -835,8 +765,9 @@ async fn an_account_key_narrows_under_every_spelling() {
             let sql = format!("SELECT value FROM {source} WHERE {filter} ORDER BY value");
             let rows = tests::rows(&mut session, &sql).await;
             assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), values, "{sql}");
-            let explained = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
-            let read: f64 = measures.iter().flat_map(|name| counters(&explained, name)).sum();
+            let explained = tests::measured(&session, &sql).await;
+            let read: usize =
+                measures.iter().flat_map(|name| tests::metric(&explained, name)).sum();
             reads.push((files(&mut session, &sql).await, read));
         }
         let [scan, text, from_bytes, round_trip] = reads.try_into().unwrap();
@@ -1048,40 +979,19 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
         key: scale_info::meta_type::<u32>(),
         value: scale_info::meta_type::<u32>(),
     };
-    let metadata = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
-        name: "Measure",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Physical",
-            entries: vec![
-                v14::StorageEntryMetadata {
-                    name: "Map",
-                    modifier: v14::StorageEntryModifier::Default,
-                    ty: map.clone(),
-                    default: 7_u32.encode(),
-                    docs: Vec::new(),
-                },
-                v14::StorageEntryMetadata {
-                    name: "Optional",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: map,
-                    default: Vec::new(),
-                    docs: Vec::new(),
-                },
-                v14::StorageEntryMetadata {
-                    name: "Plain",
-                    modifier: v14::StorageEntryModifier::Default,
-                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
-                    default: 9_u32.encode(),
-                    docs: Vec::new(),
-                },
-            ],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 7,
-    }]);
+    let metadata = shukuzo_test_support::runtime::pallets_metadata(vec![tests::pallet(
+        ("Measure", 7),
+        "Physical",
+        vec![
+            tests::entry("Map", map.clone(), Some(7_u32.encode())),
+            tests::entry("Optional", map, None),
+            tests::entry(
+                "Plain",
+                v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+                Some(9_u32.encode()),
+            ),
+        ],
+    )]);
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Optional");
     let optional = [&prefix[..], &hashing::blake2_128(&5_u32.encode()), &5_u32.encode()].concat();
     let initial = BTreeMap::from([

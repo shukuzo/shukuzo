@@ -9,7 +9,7 @@ use arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
+use datafusion::physical_plan::metrics::Count;
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -38,7 +38,7 @@ pub(crate) struct Counters {
     pub reads: [Count; READ_COUNTERS],
     /// Stored rows read.
     pub rows: Count,
-    pub partition: usize,
+    pub decoded: Count,
 }
 
 pub(crate) type Reads = Vec<cursor::FileReads>;
@@ -69,9 +69,8 @@ pub(crate) struct FileRows {
 
 /// What a file's deliveries are checked against and counted in.
 struct Delivery {
-    counters: Option<Counters>,
+    counters: Counters,
     control: Option<Arc<StatementControl>>,
-    decoded: Option<Count>,
     removed: Option<Arc<str>>,
     admitting: Vec<Arc<dyn PhysicalExpr>>,
     /// Whether the cursor's own count answers a count of the input's rows. Such a scan reports
@@ -98,10 +97,8 @@ impl FileRows {
         let Ok(count) = count.map(usize::try_from).transpose() else {
             return Err(exhausted("row count"));
         };
-        if let Some(count) = count
-            && let Some(counters) = &self.delivery.counters
-        {
-            counters.rows.add(count);
+        if let Some(count) = count {
+            self.delivery.counters.rows.add(count);
         }
         Ok(count)
     }
@@ -135,9 +132,6 @@ impl FileRows {
     }
 
     fn count_reads(&mut self, reads: Reads) -> Result<()> {
-        if self.delivery.counters.is_none() && self.delivery.control.is_none() {
-            return Ok(());
-        }
         let mut totals = [0; READ_COUNTERS];
         for cursor::FileReads { file: _, bytes, payloads, metadata, cached } in reads {
             // reason: both sides hold four values.
@@ -154,10 +148,7 @@ impl FileRows {
         if let Some(control) = &self.delivery.control {
             control.add_bytes_fetched(deltas[0]);
         }
-        if let Some(counters) = &self.delivery.counters {
-            add_reads(&counters.reads, &deltas)?;
-        }
-        Ok(())
+        add_reads(&self.delivery.counters.reads, &deltas)
     }
 }
 
@@ -173,20 +164,17 @@ impl Delivery {
     ) -> Result<Option<T>> {
         let mut versions = held(rows);
         undeclared(&versions, self.removed.as_deref())?;
-        if let Some(counters) = &self.counters {
-            counters.rows.add(if self.countable { read } else { versions.len() });
-        }
+        self.counters.rows.add(if self.countable { read } else { versions.len() });
         history::admit(&mut versions, &self.admitting)?;
-        if let Some(decoded) = &self.decoded {
-            let mut distinct_blocks: usize = 0;
-            for row in &versions {
-                if *last_block != Some(row.block) {
-                    *last_block = Some(row.block);
-                    distinct_blocks += 1;
-                }
+
+        let mut distinct_blocks: usize = 0;
+        for row in &versions {
+            if *last_block != Some(row.block) {
+                *last_block = Some(row.block);
+                distinct_blocks += 1;
             }
-            decoded.add(distinct_blocks);
         }
+        self.counters.decoded.add(distinct_blocks);
         if let Some(control) = &self.control {
             control.record_blocks(versions.iter().map(|row| row.block));
         }
@@ -227,7 +215,7 @@ pub(crate) struct IndexedRows {
     blocks: RangeInclusive<u32>,
     bodies: Option<Capture>,
     cursor: lookup::GroupedCursor<u32>,
-    counters: Option<Counters>,
+    counters: Counters,
     control: Option<Arc<StatementControl>>,
 }
 
@@ -248,9 +236,7 @@ impl IndexedRows {
         if count == 0 {
             return Ok(None);
         }
-        if let Some(counters) = &self.counters {
-            counters.rows.add(count);
-        }
+        self.counters.rows.add(count);
         Ok(Some(count))
     }
 
@@ -300,9 +286,7 @@ impl IndexedRows {
             return Ok(None);
         }
         let rows = batch.ordinals.len();
-        if let Some(counters) = &self.counters {
-            counters.rows.add(rows);
-        }
+        self.counters.rows.add(rows);
         if let Some(control) = &self.control {
             control.record_blocks(batch.blocks.iter().copied());
             control.add_bytes_fetched(body_reads);
@@ -435,8 +419,7 @@ pub(crate) struct PointRows {
     rows: PointSource,
     blocks: Option<RangeInclusive<u32>>,
     first_write: Option<u32>,
-    metrics: Option<ExecutionPlanMetricsSet>,
-    counters: Option<Counters>,
+    counters: Counters,
     control: Option<Arc<StatementControl>>,
 }
 
@@ -461,9 +444,7 @@ impl PointRows {
                 .map_err(StoreError::from)
                 .map_err(error::external("point"))?;
             self.count_reads(reads)?;
-            if let Some(counters) = &self.counters {
-                counters.rows.add(rows.len());
-            }
+            self.counters.rows.add(rows.len());
             // Authenticated winners keep tombstones until all older versions lose.
             rows.retain(|row| row.payload() != [0]);
             if let Some(control) = &self.control
@@ -484,16 +465,13 @@ impl PointRows {
     }
 
     fn count_reads(&self, reads: Reads) -> Result<()> {
-        for cursor::FileReads { file, bytes, payloads, metadata, cached } in reads {
+        for read in reads {
+            let cursor::FileReads { file: _, bytes, payloads, metadata, cached } = read;
             if let Some(control) = &self.control {
+                control.record_point_file(&read.file);
                 control.add_bytes_fetched(bytes);
             }
-            if let Some(metrics) = &self.metrics {
-                MetricBuilder::new(metrics).counter(format!("file=[[{}]]", file.name()), 0).add(1);
-            }
-            if let Some(counters) = &self.counters {
-                add_reads(&counters.reads, &[bytes, payloads, metadata, cached])?;
-            }
+            add_reads(&self.counters.reads, &[bytes, payloads, metadata, cached])?;
         }
         Ok(())
     }
@@ -503,10 +481,10 @@ impl PointRows {
 pub(crate) struct Reading<'scan> {
     /// The task whose memory pool the reads charge.
     pub context: &'scan TaskContext,
-    /// The scan the reads serve, when a query plans one.
-    pub scan: Option<&'scan Scan>,
-    /// The read counters the scan reports, when it reports them.
-    pub counters: Option<Counters>,
+    /// The scan the reads serve.
+    pub scan: &'scan Scan,
+    /// The read counters the scan reports.
+    pub counters: Counters,
     /// The most rows in one read.
     pub batch_size: NonZeroUsize,
 }
@@ -520,16 +498,13 @@ pub(crate) fn rows(
     reading: Reading<'_>,
 ) -> Result<Option<Source>> {
     let typed = input.typed.as_deref();
-    let direction = reading.scan.map(|scan| scan.reverse).unwrap_or(Direction::Forward);
+    let direction = reading.scan.reverse;
+    let client = &reading.scan.source.client;
     match &input.read {
         Read::Missing { blocks } => Err(error::external("changes")(StoreError::MissingHistory {
             block: history::first(blocks, direction),
         })),
-        #[cfg(test)]
-        Read::Range { source: history::Source::Captured(view), kind, blocks } => {
-            file_rows(&FileInput { index, view, kind, typed }, blocks, admitting, reading).map(Some)
-        }
-        Read::Range { source: history::Source::Pinned(client), kind, blocks } => {
+        Read::Range { kind, blocks } => {
             let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
             let range = remaining.take();
             let range = range.as_ref().unwrap_or(blocks);
@@ -550,7 +525,7 @@ pub(crate) fn rows(
                 .map(Some)
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
-        Read::Point { client, entry, block, blocks, prefix, exact, provenance } => point_rows(
+        Read::Point { entry, block, blocks, prefix, exact, provenance } => point_rows(
             index,
             client,
             &PointKey {
@@ -608,22 +583,14 @@ fn file_rows(
     let Reading { context, scan, counters, batch_size: _ } = reading;
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
-    let direction = scan.map(|scan| scan.reverse).unwrap_or(Direction::Forward);
+    let direction = scan.reverse;
     let prefix = typed.map(|typed| history::slot(entry, &typed.prefix));
     let cursor = view.scan(kind.clone(), blocks.clone(), direction, prefix, relation)?;
-    // reason: the call to `Scan::execute` installs the scan and its counters together.
-    let decoded = match (scan, counters.as_ref()) {
-        (Some(scan), Some(counters)) => {
-            Some(MetricBuilder::new(&scan.metrics).counter("blocks_decoded", counters.partition))
-        }
-        (None, _) | (Some(_), None) => None,
-    };
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.is_some_and(|typed| {
             matches!(typed.declared, history::Declared::Storage(_)) && typed.removed.is_none()
         });
-    let countable =
-        storage_input && scan.is_none_or(|scan| scan.fetch.is_none()) && admitting.is_empty();
+    let countable = storage_input && scan.fetch.is_none() && admitting.is_empty();
     let control = context.session_config().get_extension::<StatementControl>();
     let reader = Box::new(FileRows {
         index,
@@ -631,7 +598,6 @@ fn file_rows(
         delivery: Delivery {
             counters,
             control,
-            decoded,
             removed: typed.and_then(|typed| typed.removed.clone()),
             admitting,
             countable,
@@ -673,7 +639,7 @@ fn point_rows(
     reading: Reading<'_>,
 ) -> Result<Box<PointRows>> {
     let PointKey { entry, block, blocks, prefix, exact, provenance, known_only: _ } = *key;
-    let Reading { context, scan, counters, batch_size } = reading;
+    let Reading { context, scan: _, counters, batch_size } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
     let charge = Charge::default();
     let first_write = if key.known_only
@@ -712,7 +678,6 @@ fn point_rows(
         rows,
         blocks: filter_blocks,
         first_write,
-        metrics: scan.map(|scan| scan.metrics.clone()),
         counters,
         control,
     }))

@@ -1335,36 +1335,32 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
         .unwrap();
         let _ = store.pin(&kind, 4096).unwrap();
         let mut session = tests::session(&store, 64 << 20).await;
-        let full = tests::rows(
-            &mut session,
-            "EXPLAIN ANALYZE SELECT count(*) FROM extrinsics WHERE block BETWEEN 4094 AND 4096",
+        let full = tests::measured(
+            &session,
+            "SELECT count(*) FROM extrinsics WHERE block BETWEEN 4094 AND 4096",
         )
         .await;
         // reason: pages are shared through the store's cache, so a page another read decoded
         // counts as cached.
-        let full = ["payloads_read", "payloads_cached"]
-            .map(|name| tests::point_read::counters(&full, name));
+        let full = ["payloads_read", "payloads_cached"].map(|name| tests::metric(&full, name));
         assert!(
             full.iter().all(|counts| !counts.is_empty()),
             "extrinsics must expose native read counters"
         );
-        let full = full.iter().flatten().sum::<f64>();
-        assert!(full > 1.0, "the test data must occupy several native payload units: {full}");
-        let selected = tests::rows(
-            &mut session,
-            "EXPLAIN ANALYZE SELECT count(*) FROM extrinsics WHERE block = 4095",
-        )
-        .await;
-        let selected = ["payloads_read", "payloads_cached"]
-            .map(|name| tests::point_read::counters(&selected, name));
+        let full = full.iter().flatten().sum::<usize>();
+        assert!(full > 1, "the test data must occupy several native payload units: {full}");
+        let selected =
+            tests::measured(&session, "SELECT count(*) FROM extrinsics WHERE block = 4095").await;
+        let selected =
+            ["payloads_read", "payloads_cached"].map(|name| tests::metric(&selected, name));
         assert!(
             selected.iter().all(|counts| !counts.is_empty()),
             "selected block must expose native read counters"
         );
-        let selected = selected.iter().flatten().sum::<f64>();
+        let selected = selected.iter().flatten().sum::<usize>();
         // reason: block 4095's one body is one entry on one Keys page, decoded or taken from the
         // store's cache, where the full scan reads every page of block 4094's 4096 bodies.
-        assert_eq!(selected, 1.0, "the located block reads only its own page");
+        assert_eq!(selected, 1, "the located block reads only its own page");
         assert!(selected < full);
         for (filter, expected) in [
             (" WHERE block BETWEEN 4094 AND 4096", 4098),

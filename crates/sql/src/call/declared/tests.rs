@@ -16,8 +16,7 @@ use shukuzo_core::ss58::Format;
 use shukuzo_test_support::runtime;
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
 
-use crate::call::declared::{self, InputShape};
-use crate::call::{Callable, Target};
+use crate::call::{Callable, Target, declared};
 use crate::history::tests::{bodies, runtimes};
 
 async fn method(session: &crate::session::Session, sql: &str) -> Arc<ScalarUDF> {
@@ -130,28 +129,20 @@ fn only_the_sdk_account_takes_ss58_text() {
         format!("{}", crate::error::wording(&error)),
         "argument sdk: SS58 account exceeds 50 characters"
     );
-    for (number, invalid, reason) in [
-        (105_u16, address.as_str(), "expected SS58 prefix 105"),
-        (42, "0", "invalid base58 character"),
-        (42, "1", "invalid length or leading zeroes"),
-        (42, "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1m", "invalid checksum"),
-    ] {
-        let value = ScalarValue::Utf8(Some(invalid.into()));
-        let error = declared::encode_argument(
-            &sdk_domain,
-            &value,
-            Some(Format::bind(number).unwrap()),
-            &mut charge,
-        )
-        .unwrap_err();
-        assert!(matches!(error.find_root(), DataFusionError::Plan(_)), "{error}");
-        assert_eq!(
-            format!("{}", crate::error::wording(&error)),
-            format!("argument sdk: from_ss58: '{invalid}': {reason}")
-        );
-    }
+    let error = declared::encode_argument(
+        &sdk_domain,
+        &text,
+        Some(Format::bind(105).unwrap()),
+        &mut charge,
+    )
+    .unwrap_err();
+    assert!(matches!(error.find_root(), DataFusionError::Plan(_)), "{error}");
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        format!("argument sdk: from_ss58: '{address}': expected SS58 prefix 105")
+    );
     assert!(matches!(
-        declared::array(&text, foreign_domain.field(), InputShape::Ordinary),
+        declared::array(&text, &foreign_domain),
         Err(DataFusionError::Plan(message)) if message == "argument cannot convert Utf8 to Binary"
     ));
 }

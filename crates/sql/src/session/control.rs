@@ -103,9 +103,15 @@ impl BlockSet {
     }
 }
 
+cfg_select! {
+    test => { type PointFiles = Mutex<std::collections::BTreeSet<String>>; }
+    _ => { type PointFiles = (); }
+}
+
 /// One statement's per-request scope: actual read counts.
 #[derive(Default)]
 pub(crate) struct StatementControl {
+    point_files: PointFiles,
     blocks: Mutex<BlockSet>,
     #[expect(
         clippy::disallowed_types,
@@ -124,6 +130,13 @@ impl fmt::Debug for StatementControl {
 }
 
 impl StatementControl {
+    pub(crate) fn record_point_file(&self, file: &shukuzo_store::File) {
+        cfg_select! {
+            test => { let _ = self.point_files.lock().insert(file.name()); }
+            _ => { let _ = (&self.point_files, file); }
+        }
+    }
+
     /// Records every block in `range` as read by an operator of this statement; duplicates count
     /// once.
     pub(crate) fn record_range(&self, range: RangeInclusive<u32>) {

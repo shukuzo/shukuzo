@@ -43,13 +43,14 @@ fn reencoded(
     row: usize,
 ) -> Vec<u8> {
     let mut output = Vec::new();
-    for (column, (_, value)) in key.columns().enumerate() {
-        match hashers[column] {
+    for (column, &hasher) in hashers.iter().enumerate() {
+        let value = key.column(column).expect("all parts selected");
+        match hasher {
             StorageHasher::Identity
             | StorageHasher::Twox64Concat
             | StorageHasher::Blake2_128Concat => {
                 let encoded = parts[column].encode(value.as_ref(), row).unwrap().unwrap();
-                storage::append_reversible_key(hashers[column], &encoded, &mut output).unwrap();
+                storage::append_reversible_key(hasher, &encoded, &mut output).unwrap();
             }
             StorageHasher::Twox128
             | StorageHasher::Twox256
@@ -252,10 +253,12 @@ fn recursive_keys_and_values_are_their_bytes() {
     let row = decode(&declared, &[&bytes]).unwrap();
     assert_eq!(row.value().as_binary::<i32>().value(0), bytes);
     let programs = [declared.program()];
-    let key = KeyBatch::try_new(
+    let key = KeyBatch::selected_with(
         &programs,
         &[StorageHasher::Identity],
         &[&value.encode()],
+        None,
+        None,
         &mut Charge::default(),
     )
     .unwrap();
@@ -295,11 +298,14 @@ fn values_decode_consecutive_records() {
     let mut records = Vec::new();
     let mut cursor = &input[..first.len() + second.len() + 1];
     let _ = scanner
-        .scan::<(), _>(&mut cursor, 2, &mut Charge::default(), |position, record, found| {
+        .scan_members::<(), _>(&mut cursor, 2, &mut Charge::default(), |position, record, found| {
             records.push((
                 position,
                 record,
-                found.iter().map(|(id, range)| (*id, &record[range.clone()])).collect::<Vec<_>>(),
+                found
+                    .iter()
+                    .map(|member| (member.ty(), &record[member.range().clone()]))
+                    .collect::<Vec<_>>(),
             ));
             ControlFlow::Continue(())
         })
@@ -327,17 +333,20 @@ fn values_decode_consecutive_records() {
 
     let mut cursor = input.as_slice();
     let _ = scanner
-        .scan::<(), _>(&mut cursor, 0, &mut Charge::default(), |_, _, _| panic!("no record"))
+        .scan_members::<(), _>(&mut cursor, 0, &mut Charge::default(), |_, _, _| {
+            panic!("no record")
+        })
         .unwrap();
     assert_eq!(at(cursor), (0, input.len()));
 
     let truncated = &input[..first.len() + second.len() - 1];
     let mut cursor = truncated;
     let mut positions = Vec::new();
-    let result = scanner.scan::<(), _>(&mut cursor, 2, &mut Charge::default(), |position, _, _| {
-        positions.push(position);
-        ControlFlow::Continue(())
-    });
+    let result =
+        scanner.scan_members::<(), _>(&mut cursor, 2, &mut Charge::default(), |position, _, _| {
+            positions.push(position);
+            ControlFlow::Continue(())
+        });
     assert!(matches!(
         decode::cause(&result.unwrap_err()),
         DecodeError::UnexpectedEnd | DecodeError::Decode(_)
@@ -346,31 +355,39 @@ fn values_decode_consecutive_records() {
 
     let mut cursor = input.as_slice();
     let mut positions = Vec::new();
-    let result = scanner.scan(&mut cursor, 3, &mut Charge::default(), |position, _, _| {
+    let stopped = scanner.scan_members(&mut cursor, 3, &mut Charge::default(), |position, _, _| {
         positions.push(position);
         if position == 1 {
             return ControlFlow::Break(position);
         }
         ControlFlow::Continue(())
     });
-    assert!(matches!(result, Ok(ControlFlow::Break(1))));
+    assert!(matches!(stopped, Ok(ControlFlow::Break(1))));
     assert_eq!(positions, [0, 1]);
     assert_eq!(at(cursor), (first.len() + second.len(), second.len() + 1));
     for _ in 0..2 {
         let page = first.clone();
         let mut cursor = page.as_slice();
-        let mut seen = 0;
+        let mut seen = 0_usize;
         let _ = scanner
-            .scan::<(), _>(&mut cursor, 1, &mut Charge::default(), |position, record, found| {
-                assert_eq!(position, 0);
-                assert_eq!(record, first);
-                assert_eq!(
-                    found,
-                    &[(id, 0..first.len()), (id, 3..3 + node(2, vec![]).encode().len())]
-                );
-                seen += 1;
-                ControlFlow::Continue(())
-            })
+            .scan_members::<(), _>(
+                &mut cursor,
+                1,
+                &mut Charge::default(),
+                |position, record, members| {
+                    assert_eq!(position, 0);
+                    assert_eq!(record, first);
+                    assert_eq!(
+                        members
+                            .iter()
+                            .map(|member| (member.ty(), member.range().clone()))
+                            .collect::<Vec<_>>(),
+                        &[(id, 0..first.len()), (id, 3..3 + node(2, vec![]).encode().len())]
+                    );
+                    seen += 1;
+                    ControlFlow::Continue(())
+                },
+            )
             .unwrap();
         assert_eq!(seen, 1);
         assert_eq!(cursor, [0_u8; 0]);
@@ -390,7 +407,7 @@ fn a_scan_refused_its_reports_leaves_the_program_reusable() {
     }
     .encode();
     // The first room for reports holds eight; a larger request is the reports growing.
-    let first = 3 * 8 * size_of::<(u32, core::ops::Range<usize>)>();
+    let first = 3 * 8 * size_of::<shukuzo_core::decode::program::ScannedMember>();
 
     let scanner = Program::reporting(
         &declared.binding(),
@@ -406,7 +423,9 @@ fn a_scan_refused_its_reports_leaves_the_program_reusable() {
     .unwrap();
     let (mut measured, sizes) = decode::reservations(1_000_000);
     let _ = scanner
-        .scan::<(), _>(&mut large.as_slice(), 1, &mut measured, |_, _, _| ControlFlow::Continue(()))
+        .scan_members::<(), _>(&mut large.as_slice(), 1, &mut measured, |_, _, _| {
+            ControlFlow::Continue(())
+        })
         .unwrap();
     let limit = sizes
         .lock()
@@ -416,7 +435,7 @@ fn a_scan_refused_its_reports_leaves_the_program_reusable() {
         .expect("the large scan grows its report buffer")[1]
         - 1;
     let error = scanner
-        .scan::<(), _>(&mut large.as_slice(), 1, &mut decode::limited(limit), |_, _, _| {
+        .scan_members::<(), _>(&mut large.as_slice(), 1, &mut decode::limited(limit), |_, _, _| {
             panic!("refused partial record")
         })
         .unwrap_err();
@@ -427,14 +446,15 @@ fn a_scan_refused_its_reports_leaves_the_program_reusable() {
     );
     let mut seen = 0;
     let _ = scanner
-        .scan::<(), _>(
+        .scan_members::<(), _>(
             &mut small.as_slice(),
             1,
             &mut decode::limited(limit),
             |position, record, found| {
                 assert_eq!(position, 0);
                 assert_eq!(record, small);
-                assert_eq!(found, &[(id, 0..small.len())]);
+                assert_eq!(found.len(), 1);
+                assert_eq!((found[0].ty(), found[0].range()), (id, &(0..small.len())));
                 seen += 1;
                 ControlFlow::Continue(())
             },
@@ -667,13 +687,21 @@ fn a_storage_key_part_must_decode_its_text() {
     let programs = [declared.program()];
     let hashers = [StorageHasher::Identity];
     let invalid = [4, 0xFF];
-    let typed = KeyBatch::try_new(&programs, &hashers, &[&invalid], &mut Charge::default());
+    let typed = KeyBatch::selected_with(
+        &programs,
+        &hashers,
+        &[&invalid],
+        None,
+        None,
+        &mut Charge::default(),
+    );
     assert!(matches!(typed, Err(StorageError::InvalidKey(_))));
-    let projected = KeyBatch::selected(
+    let projected = KeyBatch::selected_with(
         &programs,
         &hashers,
         &[&invalid],
         Some(&[false]),
+        None,
         &mut Charge::default(),
     );
     assert!(matches!(projected, Err(StorageError::InvalidKey(_))));
@@ -714,22 +742,30 @@ fn storage_key_reconstructs_hashers() {
     })
     .unwrap();
     assert_eq!(seen_parts, [(0, value.as_slice()), (1, &value), (2, &value)]);
-    let key = KeyBatch::try_new(&programs, &hashers, &[&suffix], &mut Charge::default()).unwrap();
+    let key = KeyBatch::selected_with(
+        &programs,
+        &hashers,
+        &[&suffix],
+        None,
+        None,
+        &mut Charge::default(),
+    )
+    .unwrap();
     assert_eq!(reencoded(&key, &parts, &hashers, 0), suffix);
-    for (index, (field, value)) in key.columns().enumerate() {
+    for (index, hasher) in hashers.iter().enumerate() {
+        let decoded = key.column(index).expect("all parts selected");
         let expected = if index < 3 {
             DataType::UInt32
         } else {
-            DataType::FixedSizeBinary(hashers[index].len_excluding_key() as i32)
+            DataType::FixedSizeBinary(i32::try_from(hasher.len_excluding_key()).unwrap())
         };
-        assert_eq!(field.data_type(), &expected);
-        assert_eq!(value.data_type(), &expected);
+        assert_eq!(decoded.data_type(), &expected);
     }
     for (part, offset) in [(1, 4), (2, 16)] {
         let mut bad = suffix.clone();
         bad[offset] ^= 1;
         assert!(matches!(
-            KeyBatch::try_new(&programs, &hashers, &[&bad], &mut Charge::default()),
+            KeyBatch::selected_with(&programs, &hashers, &[&bad], None, None, &mut Charge::default()),
             Err(StorageError::HashMismatch { part: found }) if found == part
         ));
         assert!(matches!(
@@ -737,25 +773,27 @@ fn storage_key_reconstructs_hashers() {
             Err(StorageError::HashMismatch { part: found }) if found == part
         ));
     }
-    let selected = KeyBatch::selected(
+    let selected = KeyBatch::selected_with(
         &programs,
         &hashers,
         &[&suffix],
         Some(&[false, false, true]),
+        None,
         &mut Charge::default(),
     )
     .unwrap();
-    assert_eq!(selected.columns().count(), 1);
+    assert_eq!((0..hashers.len()).filter(|&part| selected.column(part).is_some()).count(), 1);
     assert!(selected.column(0).is_none());
     assert_eq!(selected.column(2).unwrap().as_ref(), key.column(2).unwrap().as_ref());
     let mut tampered = suffix.clone();
     tampered[4] ^= 1;
     assert!(matches!(
-        KeyBatch::selected(
+        KeyBatch::selected_with(
             &programs,
             &hashers,
             &[&tampered],
             Some(&[false, false, true]),
+            None,
             &mut Charge::default()
         ),
         Err(StorageError::HashMismatch { part: 1 })
@@ -763,19 +801,33 @@ fn storage_key_reconstructs_hashers() {
     let mut extra = suffix.clone();
     extra.push(0);
     assert!(matches!(
-        KeyBatch::try_new(&programs, &hashers, &[&extra], &mut Charge::default()),
+        KeyBatch::selected_with(&programs, &hashers, &[&extra], None, None, &mut Charge::default()),
         Err(StorageError::UnexpectedBytes { count: 1 })
     ));
     assert!(matches!(
-        KeyBatch::try_new(&programs, &hashers, &[&suffix[..5]], &mut Charge::default()),
+        KeyBatch::selected_with(
+            &programs,
+            &hashers,
+            &[&suffix[..5]],
+            None,
+            None,
+            &mut Charge::default()
+        ),
         Err(StorageError::UnexpectedEnd { part: 1, available: 1 })
     ));
     assert!(matches!(
-        KeyBatch::try_new(&programs, &hashers, &[&suffix[..2]], &mut Charge::default()),
+        KeyBatch::selected_with(&programs, &hashers, &[&suffix[..2]], None, None, &mut Charge::default()),
         Err(error) if error.kind() == ErrorKind::Source
     ));
 
-    let refused = KeyBatch::try_new(&programs, &hashers, &[&suffix], &mut decode::limited(1));
+    let refused = KeyBatch::selected_with(
+        &programs,
+        &hashers,
+        &[&suffix],
+        None,
+        None,
+        &mut decode::limited(1),
+    );
     assert!(
         matches!(
             refused,
@@ -785,7 +837,7 @@ fn storage_key_reconstructs_hashers() {
     );
 
     assert!(matches!(
-        KeyBatch::try_new(&[], &hashers, &[&suffix], &mut Charge::default()),
+        KeyBatch::selected_with(&[], &hashers, &[&suffix], None, None, &mut Charge::default()),
         Err(StorageError::MissingProgram { part: 0 })
     ));
 
@@ -824,10 +876,17 @@ fn storage_key_reconstructs_hashers() {
             })
             .collect();
         let borrowed: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
-        let key = KeyBatch::try_new(&node_programs, &[hasher], &borrowed, &mut Charge::default())
-            .unwrap();
+        let batch = KeyBatch::selected_with(
+            &node_programs,
+            &[hasher],
+            &borrowed,
+            None,
+            None,
+            &mut Charge::default(),
+        )
+        .unwrap();
         for (row, value) in encoded.iter().enumerate() {
-            assert_eq!(reencoded(&key, core::slice::from_ref(&declared), &[hasher], row), *value);
+            assert_eq!(reencoded(&batch, core::slice::from_ref(&declared), &[hasher], row), *value);
         }
     }
 }
@@ -984,7 +1043,7 @@ fn values_admit_zero_sized_sequences_and_stop_nested_skips() {
             let mut charge = decode::limited(limit);
             charge.grow(limit - 999).unwrap();
             let error = scanner
-                .scan::<(), _>(&mut encoded.as_slice(), 1, &mut charge, |_, _, _| {
+                .scan_members::<(), _>(&mut encoded.as_slice(), 1, &mut charge, |_, _, _| {
                     panic!("refused value cannot escape")
                 })
                 .unwrap_err();
@@ -1066,9 +1125,10 @@ fn check_compacts<T: Encode + TypeInfo + 'static>(first: T, last: T) {
         )
         .unwrap();
         let mut cut = &encoded[..encoded.len() - 1];
-        let result = scanner.scan::<(), _>(&mut cut, 1, &mut Charge::default(), |_, _, _| {
-            panic!("a truncated record cannot be emitted")
-        });
+        let result =
+            scanner.scan_members::<(), _>(&mut cut, 1, &mut Charge::default(), |_, _, _| {
+                ControlFlow::Break(())
+            });
         assert!(matches!(
             decode::cause(&result.unwrap_err()),
             DecodeError::UnexpectedEnd | DecodeError::Decode(_)
@@ -1077,20 +1137,28 @@ fn check_compacts<T: Encode + TypeInfo + 'static>(first: T, last: T) {
         let mut cursor = input.as_slice();
         let mut seen = 0;
         let _ = scanner
-            .scan::<(), _>(&mut cursor, 2, &mut Charge::default(), |position, record, found| {
-                assert_eq!(position as usize, seen);
-                assert_eq!(record, encoded);
-                assert_eq!(
-                    found,
-                    expected
-                        .iter()
-                        .filter(|(slot, _)| wanted.contains(slot))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                );
-                seen += 1;
-                ControlFlow::Continue(())
-            })
+            .scan_members::<(), _>(
+                &mut cursor,
+                2,
+                &mut Charge::default(),
+                |position, record, found| {
+                    assert_eq!(position, seen);
+                    assert_eq!(record, encoded);
+                    assert_eq!(
+                        found
+                            .iter()
+                            .map(|member| (member.ty(), member.range().clone()))
+                            .collect::<Vec<_>>(),
+                        expected
+                            .iter()
+                            .filter(|(slot, _)| wanted.contains(slot))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    );
+                    seen += 1;
+                    ControlFlow::Continue(())
+                },
+            )
             .unwrap();
         assert_eq!(seen, 2);
         assert_eq!(cursor, [0xAA]);
@@ -1121,9 +1189,9 @@ fn scans_report_compacts_and_their_inner_values_independently() {
     .unwrap();
     let mut found = Vec::new();
     let _ = scanner
-        .scan::<(), _>(&mut &[][..], 1, &mut Charge::default(), |_, record, reported| {
+        .scan_members::<(), _>(&mut &[][..], 1, &mut Charge::default(), |_, record, reported| {
             assert_eq!(record, [0_u8; 0]);
-            found.extend_from_slice(reported);
+            found.extend(reported.iter().map(|member| (member.ty(), member.range().clone())));
             ControlFlow::Continue(())
         })
         .unwrap();

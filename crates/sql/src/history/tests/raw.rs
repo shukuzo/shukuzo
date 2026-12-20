@@ -2,19 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
-use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion::catalog::TableProvider as _;
 use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::{Transformed, TreeNode as _};
 use datafusion::dataframe::DataFrame;
-use datafusion::execution::TaskContext;
-use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use frame_metadata::v14;
 use futures::StreamExt as _;
 use parity_scale_codec::Encode as _;
-use parking_lot::Mutex;
 use scale_info::TypeInfo as _;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{self, Kind};
@@ -28,80 +21,30 @@ use crate::history::tests::{self, Tree};
 use crate::session::Session;
 use crate::session::tests::Head;
 
-#[derive(Debug)]
-struct Count {
-    source: Arc<dyn PartitionStream>,
-    executions: Arc<Mutex<Vec<usize>>>,
-}
-
-impl PartitionStream for Count {
-    fn schema(&self) -> &SchemaRef {
-        self.source.schema()
-    }
-
-    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        self.executions.lock().push(Arc::as_ptr(&self.source).cast::<()>() as usize);
-        self.source.execute(ctx)
-    }
-}
-
-/// The batches of `frame`; `executions` gains each execution of its history scans.
-async fn collect(frame: DataFrame, executions: &Arc<Mutex<Vec<usize>>>) -> Vec<RecordBatch> {
-    let context = Arc::new(frame.task_ctx());
-    let plan = frame.create_physical_plan().await.unwrap();
-    let plan = plan
-        .transform_up(|plan| {
-            let Some(source) = plan.downcast_ref::<history::Scan>() else {
-                return Ok(Transformed::no(plan));
-            };
-            let raw = Arc::new(source.source.as_ref().clone());
-            let counted = StreamingTableExec::try_new(
-                Arc::clone(&source.source.schema),
-                vec![Arc::new(Count { source: raw, executions: Arc::clone(executions) })],
-                None,
-                Vec::new(),
-                false,
-                None,
-            )?;
-            let counted: Arc<dyn ExecutionPlan> = Arc::new(counted);
-            Ok(Transformed::yes(counted))
-        })
-        .unwrap()
-        .data;
-    datafusion::physical_plan::collect(plan, context).await.unwrap()
-}
-
 fn key(name: &str) -> Vec<u8> {
     frame_decode::storage::encode_storage_key_prefix("Storage", name).to_vec()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_index_batches_refuse_and_release_query_memory() {
-    let runtime = tests::code(vec![v14::PalletMetadata {
-        name: "Ledger",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Storage",
-            entries: ["Map", "Other"]
-                .into_iter()
-                .map(|name| v14::StorageEntryMetadata {
+    let runtime = tests::code(vec![tests::pallet(
+        ("Ledger", 7),
+        "Storage",
+        ["Map", "Other"]
+            .into_iter()
+            .map(|name| {
+                tests::entry(
                     name,
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Map {
+                    v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity; 2],
                         key: scale_info::meta_type::<(AccountId32, u32)>(),
                         value: scale_info::meta_type::<u32>(),
                     },
-                    default: Vec::new(),
-                    docs: Vec::new(),
-                })
-                .collect(),
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 7,
-    }]);
+                    None,
+                )
+            })
+            .collect(),
+    )]);
     let before = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]);
     let mut after = before.clone();
     let prefix = key("Map");
@@ -145,31 +88,24 @@ async fn open_index_batches_refuse_and_release_query_memory() {
 
 #[tokio::test]
 async fn bounded_open_history_survives_append_and_closing() {
-    let runtime = tests::code(vec![v14::PalletMetadata {
-        name: "Ledger",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Storage",
-            entries: ["Map", "Other"]
-                .into_iter()
-                .map(|name| v14::StorageEntryMetadata {
+    let runtime = tests::code(vec![tests::pallet(
+        ("Ledger", 7),
+        "Storage",
+        ["Map", "Other"]
+            .into_iter()
+            .map(|name| {
+                tests::entry(
                     name,
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Map {
+                    v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity],
                         key: scale_info::meta_type::<AccountId32>(),
                         value: scale_info::meta_type::<u32>(),
                     },
-                    default: Vec::new(),
-                    docs: Vec::new(),
-                })
-                .collect(),
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 7,
-    }]);
+                    None,
+                )
+            })
+            .collect(),
+    )]);
     let prefix = key("Map");
     let first = [prefix.clone(), vec![7; 32]].concat();
     let second = [prefix.clone(), vec![8; 32]].concat();
@@ -246,21 +182,13 @@ async fn bounded_open_history_survives_append_and_closing() {
     assert_eq!(index_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let mut scan =
         captured.scan(&Kind::Storage(file::Storage::Changes(entry.clone())), 4094..=4094).unwrap();
-    let mut scanned = Vec::new();
+    let mut scanned = 0;
     while let Some(batch) =
         scan.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None).unwrap()
     {
-        scanned.push(
-            shukuzo_store::import::batch(
-                &entry,
-                &tests::versions(&entry, &batch),
-                shukuzo_store::import::Keys::Complete,
-                shukuzo_store::import::Empty::Include,
-            )
-            .unwrap(),
-        );
+        scanned += batch.len();
     }
-    assert_eq!(scanned.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    assert_eq!(scanned, 2);
     drop(scan);
     let latest = tests::session(&store, 64 << 20).await;
     let plan = latest
@@ -340,37 +268,26 @@ async fn run_after<F: FnOnce()>(
 /// A runtime declaring `Ledger.Map`, a map of u32 to an optional u32, and `Ledger.Items`, a plain
 /// vector of optional u32.
 fn ledger() -> Vec<u8> {
-    tests::code(vec![v14::PalletMetadata {
-        name: "Ledger",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Storage",
-            entries: vec![
-                v14::StorageEntryMetadata {
-                    name: "Map",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Map {
-                        hashers: vec![v14::StorageHasher::Identity],
-                        key: scale_info::meta_type::<u32>(),
-                        value: scale_info::meta_type::<Option<u32>>(),
-                    },
-                    default: Vec::new(),
-                    docs: Vec::new(),
+    tests::code(vec![tests::pallet(
+        ("Ledger", 0),
+        "Storage",
+        vec![
+            tests::entry(
+                "Map",
+                v14::StorageEntryType::Map {
+                    hashers: vec![v14::StorageHasher::Identity],
+                    key: scale_info::meta_type::<u32>(),
+                    value: scale_info::meta_type::<Option<u32>>(),
                 },
-                v14::StorageEntryMetadata {
-                    name: "Items",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Option<u32>>>()),
-                    default: Vec::new(),
-                    docs: Vec::new(),
-                },
-            ],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 0,
-    }])
+                None,
+            ),
+            tests::entry(
+                "Items",
+                v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Option<u32>>>()),
+                None,
+            ),
+        ],
+    )])
 }
 
 /// A changes plan reads the changes of its first block. Because statements hold no store view
@@ -428,260 +345,21 @@ async fn table_changes_below_the_kept_floor_refuses() {
     assert_eq!(run_after(&session, &changes(4098), || {}).await.unwrap(), kept);
 }
 
-/// Point reads at each end of a window give the state at that block, a read from the first
-/// history point holds no row and reads one file, and native reads partition and order rows per
-/// entry kind.
-#[tokio::test]
-async fn native_reads_partition_and_order() {
-    let executions = Arc::new(Mutex::new(Vec::new()));
-    let runtime = ledger();
-    let map = |number: u32| [key("Map"), number.encode()].concat();
-    let before = BTreeMap::from([
-        (well_known_keys::CODE.to_vec(), runtime),
-        (map(1), Some(7_u32).encode()),
-        (map(2), None::<u32>.encode()),
-        (map(3), Some(3_u32).encode()),
-        (key("Items"), vec![Some(1_u32), None].encode()),
-        (b"delete".to_vec(), vec![0, 255]),
-        (b"empty".to_vec(), vec![]),
-        (b"revert".to_vec(), vec![1]),
-        (b"equal".to_vec(), vec![3]),
-    ]);
-    let mut middle = before.clone();
-    let _ = middle.insert(map(1), None::<u32>.encode());
-    let _ = middle.insert(map(2), Some(11_u32).encode());
-    let _ = middle.insert(map(4), Some(4_u32).encode());
-    let _ = middle.insert(key("Items"), Vec::<Option<u32>>::new().encode());
-    let _ = middle.remove(b"delete".as_slice());
-    let _ = middle.insert(b"empty".to_vec(), vec![1]);
-    let _ = middle.insert(b"revert".to_vec(), vec![2]);
-    let _ = middle.insert(b"created".to_vec(), vec![]);
-    let mut after = middle.clone();
-    let _ = after.remove(&map(2));
-    let _ = after.insert(key("Items"), vec![None, Some(5_u32)].encode());
-    let _ = after.insert(b"empty".to_vec(), vec![]);
-    let _ = after.insert(b"revert".to_vec(), vec![1]);
-    let (_directory, store, proven, _document) =
-        tests::closed(vec![before.clone(), middle, after.clone()], Default::default(), None, &[]);
-    let session = tests::session(&store, 64 << 20).await;
-    let context = tests::context(&session);
-    // reason: the oracle's entries over the window; a point read answers the keyed ones.
-    let entries: BTreeSet<Entry> = store
-        .availability(4093..=4095, store.head().unwrap().0)
-        .unwrap()
-        .iter()
-        .flat_map(|row| row.available.iter())
-        .filter(|entry| matches!(entry, Entry::Main(_) | Entry::Child(_)))
-        .cloned()
-        .collect();
-    for (block, expected) in [(4093, before), (4095, after)] {
-        let mut actual = BTreeMap::new();
-        for entry in &entries {
-            let rows =
-                history::point(&tests::statement(&session), entry.clone(), block, None, None, None)
-                    .unwrap();
-            let rows = collect(DataFrame::new(session.state().clone(), rows), &executions).await;
-            for batch in rows {
-                for row in 0..batch.num_rows() {
-                    let key = batch.column(0).as_binary::<i32>().value(row).to_vec();
-                    let value = batch.column(3).as_binary::<i32>().value(row).to_vec();
-                    assert!(actual.insert(key, value).is_none());
-                }
-            }
-        }
-        assert_eq!(actual, expected);
-    }
-    // reason: each endpoint visits an entry's inputs in one producer.
-    assert_eq!(executions.lock().len(), 2 * entries.len());
-
-    let initial =
-        Session::try_new(&Head::new(Arc::clone(&store)), proven.blocks()[1].clone(), 64 << 20)
-            .unwrap();
-    let (_, plan) = tests::raw_read(
-        &tests::statement(&initial),
-        &Entry::Main(Entry::of(b"created").into_owned()),
-        4093..=4093,
-        0,
-    )
-    .unwrap();
-    executions.lock().clear();
-    let initial_rows = collect(DataFrame::new(initial.state().clone(), plan), &executions).await;
-    assert_eq!(initial_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
-    // reason: the first file range's changes files begin at the first history point, so the
-    // entry's one file is read there and holds no row.
-    assert_eq!(executions.lock().len(), 1);
-
-    for (name, entry, ordered) in [
-        ("native_raw", Entry::Main(Entry::of(b"delete").into_owned()), true),
-        ("native_typed", Entry::Main(Entry::of(&key("Map")).into_owned()), false),
-        ("native_body", Entry::Extrinsics, false),
-    ] {
-        let blocks = if matches!(entry, Entry::Extrinsics) { 4094..=4095 } else { 4093..=4095 };
-        let head = store.authority_set().head().unwrap().clone();
-        let captured = store
-            .history(
-                &head,
-                &[shukuzo_store::import::Requested {
-                    entries: BTreeSet::from([entry.clone()]),
-                    blocks: blocks.clone(),
-                }],
-                None,
-            )
-            .unwrap();
-        let mut files = Vec::new();
-        let _ = captured
-            .files(&entry, blocks, |kind, blocks| {
-                files.push((kind.clone(), blocks));
-                Ok(())
-            })
-            .unwrap();
-        assert_ne!(files.len(), 0);
-        if ordered {
-            assert!(files.len() > 1);
-        }
-        let schema = if matches!(entry, Entry::Extrinsics) {
-            shukuzo_store::schema::extrinsics(&arrow::datatypes::Field::new(
-                "value",
-                arrow::datatypes::DataType::Binary,
-                true,
-            ))
-        } else {
-            shukuzo_store::schema::raw("key", "value")
-        };
-        let read: Vec<Vec<RecordBatch>> = files
-            .iter()
-            .map(|(kind, blocks)| {
-                let file = store.changes(&Kind::Storage(kind.clone()), *blocks.start()).unwrap();
-                let mut scan = file.scan_keys(0..=4095, None, file::READ_BYTES).unwrap();
-                let mut batches = Vec::new();
-                while let Some(required) = scan.required().unwrap() {
-                    if let Some(rows) = scan.read(required).unwrap() {
-                        batches.push(
-                            shukuzo_store::import::batch(
-                                &entry,
-                                &tests::versions(&entry, &rows),
-                                shukuzo_store::import::Keys::Complete,
-                                shukuzo_store::import::Empty::Include,
-                            )
-                            .unwrap(),
-                        );
-                    }
-                }
-                batches
-            })
-            .collect();
-        let rows = |batches: Vec<RecordBatch>| {
-            let mut rows: Vec<Vec<String>> = batches
-                .iter()
-                .flat_map(|batch| {
-                    (0..batch.num_rows()).map(|row| {
-                        batch
-                            .columns()
-                            .iter()
-                            .map(|column| {
-                                format!("{:?}", ScalarValue::try_from_array(column, row).unwrap())
-                            })
-                            .collect()
-                    })
-                })
-                .collect();
-            rows.sort();
-            rows
-        };
-        let expected = rows(read.concat());
-        let count = files.len();
-        let partition_rows: Vec<usize> =
-            read.iter().map(|batches| batches.iter().map(RecordBatch::num_rows).sum()).collect();
-        let captured = tests::captured(&tests::statement(&session), &entry);
-        let partitions = files
-            .into_iter()
-            .map(|(kind, blocks)| -> Arc<dyn PartitionStream> {
-                Arc::new(history::HistoryTable {
-                    inputs: vec![history::Input {
-                        typed: None,
-                        read: history::Read::Range {
-                            source: history::Source::Captured(Arc::clone(&captured)),
-                            kind,
-                            blocks,
-                        },
-                    }],
-                    schema: Arc::clone(&schema),
-                    selection: None,
-                    ss58: None,
-                    client: None,
-                })
-            })
-            .collect();
-        let source = Arc::new(
-            datafusion::catalog::streaming::StreamingTable::try_new(
-                Arc::clone(&schema),
-                partitions,
-            )
-            .unwrap(),
-        );
-        let physical = source.scan(session.state(), None, &[], None).await.unwrap();
-        assert_eq!(physical.properties().output_partitioning().partition_count(), count);
-        for (partition, expected_rows) in partition_rows.iter().enumerate() {
-            let batches = datafusion::physical_plan::common::collect(
-                physical.execute(partition, context.task_ctx()).unwrap(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), *expected_rows);
-        }
-        let _ = context.register_table(name, source).unwrap();
-        let sql = if ordered {
-            format!("SELECT * FROM {name} ORDER BY key, block")
-        } else {
-            format!("SELECT * FROM {name}")
-        };
-        let frame = context.sql(&sql).await.unwrap();
-        let batches = frame.collect().await.unwrap();
-        if ordered {
-            let keys: Vec<_> = batches
-                .iter()
-                .flat_map(|batch| {
-                    (0..batch.num_rows()).map(|row| {
-                        (
-                            batch.column(0).as_binary::<i32>().value(row).to_vec(),
-                            batch
-                                .column(1)
-                                .as_primitive::<arrow::datatypes::UInt32Type>()
-                                .value(row),
-                        )
-                    })
-                })
-                .collect();
-            assert!(keys.windows(2).all(|rows| rows[0] <= rows[1]));
-        }
-        assert_eq!(rows(batches), expected);
-    }
-}
-
 #[tokio::test]
 async fn history_preserves_authenticated_absence() {
-    let runtime = tests::code(vec![v14::PalletMetadata {
-        name: "Ledger",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Storage",
-            entries: vec![v14::StorageEntryMetadata {
-                name: "Trees",
-                modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Map {
-                    hashers: vec![v14::StorageHasher::Identity],
-                    key: scale_info::meta_type::<Tree>(),
-                    value: scale_info::meta_type::<Vec<Option<Tree>>>(),
-                },
-                default: Vec::new(),
-                docs: Vec::new(),
-            }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 0,
-    }]);
+    let runtime = tests::code(vec![tests::pallet(
+        ("Ledger", 0),
+        "Storage",
+        vec![tests::entry(
+            "Trees",
+            v14::StorageEntryType::Map {
+                hashers: vec![v14::StorageHasher::Identity],
+                key: scale_info::meta_type::<Tree>(),
+                value: scale_info::meta_type::<Vec<Option<Tree>>>(),
+            },
+            None,
+        )],
+    )]);
     let first = [key("Trees"), Tree::Next(Box::new(Tree::Leaf(1))).encode()].concat();
     let second = [key("Trees"), Tree::Next(Box::new(Tree::Leaf(2))).encode()].concat();
     let before = BTreeMap::from([

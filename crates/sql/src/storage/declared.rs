@@ -18,26 +18,12 @@ pub(crate) struct Declaration {
     pub name: TableReference,
     pub first: u32,
     pub entry: Entry,
-    pub row: code::declared::Row,
+    pub wire: Wire<Storage>,
 }
 
 impl Declaration {
-    pub(crate) fn definition(&self) -> &Arc<Definition> {
-        let Ok(Some(definition)) = self.row.definition() else {
-            unreachable!("a storage declaration holds a definition")
-        };
-        definition
-    }
-
-    pub(crate) fn wire(&self) -> &Wire<Storage> {
-        let Definition::Storage { entry, prefix: _ } = self.definition().as_ref() else {
-            unreachable!("a storage name holds an entry")
-        };
-        entry
-    }
-
     pub(crate) fn storage(&self) -> &Storage {
-        &self.wire().root
+        &self.wire.root
     }
 
     pub(crate) fn hasher_count(&self) -> usize {
@@ -186,11 +172,14 @@ impl Row {
             row.retained().iter().map(|prefix| Entry::Main(Key::Prefix(*prefix))).collect();
         let declared = match row.definition() {
             Ok(Some(definition)) => {
-                let Definition::Storage { prefix, entry: _ } = definition.as_ref() else {
+                let definition = Arc::clone(definition);
+                drop(row);
+                let Definition::Storage { prefix, entry: wire } = Arc::unwrap_or_clone(definition)
+                else {
                     unreachable!("a storage name holds a storage declaration")
                 };
-                let entry = Entry::Main(Key::Prefix(*prefix));
-                Some(Arc::new(Declaration { name: name.clone(), first, entry, row }))
+                let entry = Entry::Main(Key::Prefix(prefix));
+                Some(Arc::new(Declaration { name: name.clone(), first, entry, wire }))
             }
             Ok(None) => None,
             Err(reason) => return Self::Unread(Some((**reason).clone())),
@@ -240,7 +229,7 @@ impl Declared {
         block: u32,
         charge: &mut Charge,
     ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
-        let Some(own) = self.at(name, block, charge)? else {
+        let Some(own) = self.at(name, block)? else {
             let Some(pallet) = name.schema() else {
                 return Err(error::declared::absent(name, block, None, core::iter::empty()));
             };
@@ -264,12 +253,7 @@ impl Declared {
     }
 
     /// The declaration typing `name` at `block`; none where its runtime declares no such name.
-    pub(crate) fn at(
-        &self,
-        name: &TableReference,
-        block: u32,
-        _charge: &mut Charge,
-    ) -> Result<Option<Arc<Declaration>>> {
+    pub(crate) fn at(&self, name: &TableReference, block: u32) -> Result<Option<Arc<Declaration>>> {
         let _ = selection(&self.client, name, block)?;
         match self.rows.typed(&(block..=block)).next() {
             Some((_, _, Row::Typed { declared, retained: _ })) => Ok(declared.clone()),
@@ -381,7 +365,6 @@ pub(crate) fn load_outers(
     trees: &[&Tree],
     definitions: &[Tree],
     operation: &'static str,
-    _charge: &mut Charge,
 ) -> Result<(RangeInclusive<u32>, [Outer; 2])> {
     let needed = References::required(trees, definitions);
     client.outers_at(state, needed).map_err(error::remote(operation))

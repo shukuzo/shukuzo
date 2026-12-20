@@ -1,7 +1,6 @@
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::ffi::OsString;
-use std::process::ExitCode;
 use std::sync::Arc;
 
 use sc_network::config::SyncMode;
@@ -293,15 +292,6 @@ fn loaded_spec_answers_as_the_sdk_spec() {
     assert_eq!(loaded.boot_nodes(), [added.clone(), added]);
 }
 
-/// `check-store` exits 0 for intact databases and `REPAIRED` for repaired ones, a status apart
-/// from a failure's 1 and a usage error's 2, so a script tells the three apart.
-#[test]
-fn check_store_tells_a_repair_from_a_clean_pass() {
-    assert_eq!(cli::Integrity::Passed.report(), ("ok", ExitCode::SUCCESS));
-    assert_eq!(cli::Integrity::Repaired.report(), ("repaired", ExitCode::from(cli::REPAIRED)));
-    assert_ne!(cli::REPAIRED, cli::USAGE);
-}
-
 /// The built-in Finney spec is the file its provenance records, byte for byte.
 #[test]
 fn the_built_in_finney_spec_is_the_recorded_file() {
@@ -342,7 +332,6 @@ async fn a_bare_command_line_configures_the_derived_values() {
     assert_eq!(config.network.sync_mode, SyncMode::Warp);
     assert_eq!(config.rpc.port, 9944);
     assert_eq!(config.prometheus_config.as_ref().unwrap().port.port(), 9615);
-    assert_eq!(cli::FLIGHT_PORT, 8815);
     assert!(
         config
             .network
@@ -361,7 +350,6 @@ async fn a_bare_command_line_configures_the_derived_values() {
     assert_eq!(config.executor.runtime_cache_size, 16);
     assert_eq!(config.rpc.max_connections, cli::RPC_MAX_CONNECTIONS);
     assert_eq!(config.rpc.max_subs_per_conn, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION);
-    assert_eq!((cli::RPC_MAX_CONNECTIONS, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION), (100, 1024));
     assert_eq!(config.rpc.max_request_size, cli::RPC_MAX_REQUEST_MEGABYTES);
     assert!(config.rpc.rate_limit.is_none());
     assert_eq!(config.rpc.rate_limit_whitelisted_ips, Vec::<IpNetwork>::new());

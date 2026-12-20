@@ -27,7 +27,7 @@ use crate::scale::ScaleError;
 const PREFIX_BYTES: usize = 32;
 
 /// Children of a branch node, one for each nibble.
-const BRANCH_CHILDREN: usize = 16;
+const BRANCH_CHILDREN: usize = trie_db::nibble_ops::NIBBLE_LENGTH;
 
 /// The root of the empty trie.
 pub const EMPTY_TRIE_ROOT: H256 = H256([
@@ -190,23 +190,6 @@ impl<S: Encode> Encode for Key<S> {
     }
 }
 
-fn take<'input>(
-    input: &mut &'input [u8],
-    length: usize,
-) -> Result<&'input [u8], parity_scale_codec::Error> {
-    let (value, rest) = input.split_at_checked(length).ok_or("not enough Entry input")?;
-    *input = rest;
-    Ok(value)
-}
-
-fn bytes<'input>(input: &mut &'input [u8]) -> Result<&'input [u8], parity_scale_codec::Error> {
-    let declared = Compact::<u32>::decode(input)?.0;
-    let Ok(length) = usize::try_from(declared) else {
-        return Err(parity_scale_codec::Error::from("Entry too long"));
-    };
-    take(input, length)
-}
-
 /// One kind of history the store keeps per block.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Entry {
@@ -221,45 +204,6 @@ pub enum Entry {
 }
 
 impl Entry {
-    /// Advances over one Entry without allocating, with the same accept or reject result as
-    /// decoding it. `MerkleError` messages may differ. Trailing bytes remain available to the caller.
-    #[expect(
-        clippy::same_name_method,
-        reason = "the skip of `Decode` advances over a decoded value, and callers name this one on `Entry`"
-    )]
-    pub fn skip(input: &mut &[u8]) -> Result<(), parity_scale_codec::Error> {
-        match u8::decode(input)? {
-            0 => {
-                let prefix = take(input, PREFIX_BYTES)?;
-                if prefix.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
-                    return Err(parity_scale_codec::Error::from("noncanonical main-trie entry"));
-                }
-            }
-            1 => {
-                let key = bytes(input)?;
-                if key.len() >= PREFIX_BYTES
-                    || key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
-                {
-                    return Err(parity_scale_codec::Error::from("noncanonical main-trie entry"));
-                }
-            }
-            2 | 4 => {}
-            3 => {
-                let _ = bytes(input)?;
-            }
-            5 => {
-                let count = Compact::<u32>::decode(input)?.0;
-                for _ in 0..count {
-                    let Ok(_) = core::str::from_utf8(bytes(input)?) else {
-                        return Err(parity_scale_codec::Error::from("invalid Entry path UTF-8"));
-                    };
-                }
-            }
-            _ => return Err(parity_scale_codec::Error::from("invalid Entry variant")),
-        }
-        Ok(())
-    }
-
     /// The main-trie key region that holds `key`.
     pub fn of(key: &[u8]) -> Key<&[u8]> {
         if key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
@@ -710,11 +654,6 @@ impl MerkleValues {
         })
     }
 
-    /// Verifies and decodes rows that `encode` wrote.
-    pub fn decode(bytes: &[u8]) -> Result<Self, MerkleError> {
-        Self::try_new(crate::scale::decode_all(bytes)?)
-    }
-
     /// Derives a successor from strictly byte-key-ordered, unique changes. `source_depth`
     /// names the changed boundary node's encoding before it is moved to its successor depth:
     /// already positioned rows use `|_, depth| depth`; standalone suffix roots use
@@ -819,11 +758,6 @@ impl MerkleValues {
         })
     }
 
-    /// The descendant depth derived from this version's ordered entry keys.
-    pub fn depth(&self, index: usize) -> usize {
-        self.derived_at(index).0
-    }
-
     /// The root if an earlier fold or materialization computed it.
     pub fn computed_root(&self) -> Option<H256> {
         self.root.get().copied()
@@ -832,12 +766,6 @@ impl MerkleValues {
     /// The block's state root, folded on first use.
     pub fn root(&self) -> H256 {
         *self.root.get_or_init(|| self.visit_nodes(None, |_| true))
-    }
-
-    /// Writes the main trie's nodes into `db` and returns the root, which later `root` calls reuse.
-    pub fn materialize(&self, db: &mut dyn HashDB<BlakeTwo256, Vec<u8>>) -> H256 {
-        let root = self.visit_nodes(Some(db), |_| true);
-        *self.root.get_or_init(|| root)
     }
 
     /// Folds the commitment, stopping before a refused element. A partial fold never
@@ -909,10 +837,10 @@ impl MerkleValues {
                 continue;
             }
             let (index, new) = after.next().expect("the peeked element is next");
-            let depth = next.depth(index);
+            let depth = next.derived_at(index).0;
             if order.is_eq() {
                 let (old_index, old) = before.next().expect("the peeked element is next");
-                if old.value() == new.value() && self.depth(old_index) == depth {
+                if old.value() == new.value() && self.derived_at(old_index).0 == depth {
                     continue;
                 }
             }

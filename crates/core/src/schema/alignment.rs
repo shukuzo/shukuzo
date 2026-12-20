@@ -1,7 +1,6 @@
 //! Aligns logical values and derives deterministic keys from portable declarations.
 
 use core::num::NonZeroUsize;
-use core::ops::ControlFlow;
 use core::{error, fmt};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -354,11 +353,6 @@ impl<S> Column<S> {
         &self.shape
     }
 
-    /// The reservation for the recipe and its public field.
-    pub fn retained_bytes(&self) -> usize {
-        self.shape.allocation.bytes() + self.field_owner.allocation.bytes()
-    }
-
     /// The selection for compiling a bound declaration directly into this domain's column.
     pub fn selection(&self) -> Selection {
         self.shape.root.selection(Arc::clone(&self.field))
@@ -393,11 +387,6 @@ impl<S> Column<S> {
 }
 
 impl Domain {
-    /// Aligns the complete declarations in their supplied order.
-    pub fn try_new(declarations: &[Declaration]) -> Result<Self, AlignmentError> {
-        Self::new_charged(declarations, &mut Charge::default())
-    }
-
     /// The comparison domain across a change of local key encoding.
     pub fn across(
         older: &[Declaration],
@@ -420,26 +409,6 @@ impl Domain {
         }
     }
 
-    /// Aligns only the named members requested relative to the root. One empty path reads the
-    /// entire root. A missing member stays absent in its declaration until a run supplies it.
-    pub fn new_projected_charged(
-        declarations: &[Declaration],
-        paths: &[Vec<String>],
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        Self::build(declarations.iter(), paths, FieldMode::Public, charge)
-    }
-
-    /// Tests which local declaration causes a reported projected disagreement.
-    pub fn compare_projected(
-        earlier: &Declaration,
-        later: &Declaration,
-        paths: &[Vec<String>],
-        charge: &mut Charge,
-    ) -> Result<(), AlignmentError> {
-        Self::build([earlier, later].into_iter(), paths, FieldMode::Public, charge).map(drop)
-    }
-
     /// Decodes exactly one value of a local declaration and writes its aligned key.
     pub fn occurrence<'value>(
         &self,
@@ -451,10 +420,7 @@ impl Domain {
         let mut workspace = charge.split(0);
         if source.native {
             let mut input = bytes;
-            let scanned = source
-                .program
-                .scan(&mut input, 1, &mut workspace, |_, _, _| ControlFlow::<()>::Continue(()))?;
-            assert_eq!(scanned, ControlFlow::Continue(()));
+            source.program.pass(&mut input, &mut workspace)?;
             if !input.is_empty() {
                 return Err(AlignmentError::UnexpectedTrailingBytes);
             }
@@ -572,12 +538,6 @@ enum Leaf {
     Bits(Bits),
     Outer(OuterEnum),
     Recursive,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Integer {
-    signed: bool,
-    bytes: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1186,7 +1146,13 @@ impl Node {
             Kind::Unit => Ok(array
                 .as_boolean_opt()
                 .is_some_and(|array| array.is_valid(row) && array.value(row))),
-            Kind::Wide { signed: _ } => write_wide(array, row, sink.charge, sink.output),
+            Kind::Wide { signed: _ } => {
+                if array.data_type() != &DataType::FixedSizeBinary(32) || array.is_null(row) {
+                    return Ok(false);
+                }
+                sink.charge.reserve(sink.output, WIDE_BYTES)?;
+                Ok(encode::write_leaf(program::Leaf::Wide, array, row, sink.output))
+            }
             Kind::Record { members, names: _ } => {
                 let Some(array) = array.as_struct_opt() else { return Ok(false) };
                 if array.is_null(row) {
@@ -1271,9 +1237,9 @@ fn write_members(
 }
 
 impl Leaf {
-    fn number(&self) -> Option<Integer> {
+    fn number(&self) -> Option<program::Integer> {
         match self {
-            Self::Primitive(primitive) => integer(primitive),
+            Self::Primitive(primitive) => program::Leaf::primitive(primitive).0.integer(),
             Self::Account
             | Self::ModuleError
             | Self::Bytes(_)
@@ -1306,7 +1272,7 @@ impl Leaf {
         owner: &mut FieldOwner,
     ) -> Result<DataType, AlignmentError> {
         Ok(match self {
-            Self::Primitive(primitive) => primitive_datatype(primitive),
+            Self::Primitive(primitive) => program::Leaf::primitive(primitive).1,
             Self::Account => match mode {
                 FieldMode::Public | FieldMode::Call => DataType::Utf8,
                 FieldMode::Wire => DataType::FixedSizeBinary(32),
@@ -1429,9 +1395,9 @@ fn write_primitive(
     row: usize,
     output: &mut Vec<u8>,
 ) -> Result<bool, AlignmentError> {
-    let datatype = primitive_datatype(primitive);
+    let (leaf, datatype) = program::Leaf::primitive(primitive);
     let cast;
-    let (array, row) = if integer(primitive).is_some() && array.data_type() != &datatype {
+    let (array, row) = if leaf.integer().is_some() && array.data_type() != &datatype {
         if !array.data_type().is_integer()
             && !matches!(
                 array.data_type(),
@@ -1452,27 +1418,12 @@ fn write_primitive(
     } else {
         (array, row)
     };
-    if !matches_leaf_type(primitive, array.data_type()) {
+    if array.data_type() != &datatype
+        && !(datatype == DataType::Utf8 && array.data_type() == &DataType::Utf8View)
+    {
         return Ok(false);
     }
-    Ok(encode::write_leaf(program::Leaf::primitive(primitive), array, row, output))
-}
-
-fn primitive_datatype(primitive: &TypeDefPrimitive) -> DataType {
-    match primitive {
-        TypeDefPrimitive::Bool => DataType::Boolean,
-        TypeDefPrimitive::Char | TypeDefPrimitive::Str => DataType::Utf8,
-        TypeDefPrimitive::U8 => DataType::UInt8,
-        TypeDefPrimitive::U16 => DataType::UInt16,
-        TypeDefPrimitive::U32 => DataType::UInt32,
-        TypeDefPrimitive::U64 => DataType::UInt64,
-        TypeDefPrimitive::I8 => DataType::Int8,
-        TypeDefPrimitive::I16 => DataType::Int16,
-        TypeDefPrimitive::I32 => DataType::Int32,
-        TypeDefPrimitive::I64 => DataType::Int64,
-        TypeDefPrimitive::U128 | TypeDefPrimitive::I128 => DataType::Decimal256(39, 0),
-        TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => DataType::FixedSizeBinary(32),
-    }
+    Ok(encode::write_leaf(leaf, array, row, output))
 }
 
 fn write_fixed_bytes(length: u32, array: &dyn Array, row: usize, output: &mut Vec<u8>) -> bool {
@@ -1491,29 +1442,6 @@ fn write_fixed_bytes(length: u32, array: &dyn Array, row: usize, output: &mut Ve
     }
     output.extend_from_slice(slice);
     true
-}
-
-fn matches_leaf_type(primitive: &TypeDefPrimitive, datatype: &DataType) -> bool {
-    match primitive {
-        TypeDefPrimitive::Bool => datatype == &DataType::Boolean,
-        TypeDefPrimitive::Char | TypeDefPrimitive::Str => {
-            matches!(datatype, DataType::Utf8 | DataType::Utf8View)
-        }
-        TypeDefPrimitive::U8 => datatype == &DataType::UInt8,
-        TypeDefPrimitive::U16 => datatype == &DataType::UInt16,
-        TypeDefPrimitive::U32 => datatype == &DataType::UInt32,
-        TypeDefPrimitive::U64 => datatype == &DataType::UInt64,
-        TypeDefPrimitive::I8 => datatype == &DataType::Int8,
-        TypeDefPrimitive::I16 => datatype == &DataType::Int16,
-        TypeDefPrimitive::I32 => datatype == &DataType::Int32,
-        TypeDefPrimitive::I64 => datatype == &DataType::Int64,
-        TypeDefPrimitive::U128 | TypeDefPrimitive::I128 => {
-            matches!(datatype, DataType::Decimal256(_, 0))
-        }
-        TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => {
-            datatype == &DataType::FixedSizeBinary(32)
-        }
-    }
 }
 
 fn bound_enum(
@@ -1904,45 +1832,6 @@ fn append(bytes: &[u8], charge: &mut Charge, output: &mut Vec<u8>) -> Result<(),
     charge.reserve(output, bytes.len())?;
     output.extend_from_slice(bytes);
     Ok(())
-}
-
-fn write_wide(
-    array: &dyn Array,
-    row: usize,
-    charge: &mut Charge,
-    output: &mut Vec<u8>,
-) -> Result<bool, AlignmentError> {
-    let Some(binary) = array.as_fixed_size_binary_opt() else { return Ok(false) };
-    if binary.is_null(row) {
-        return Ok(false);
-    }
-    let Ok(mut bytes) = <[u8; WIDE_BYTES]>::try_from(binary.value(row)) else {
-        return Ok(false);
-    };
-    bytes.reverse();
-    append(&bytes, charge, output)?;
-    Ok(true)
-}
-
-fn integer(primitive: &TypeDefPrimitive) -> Option<Integer> {
-    let (signed, bytes) = match primitive {
-        TypeDefPrimitive::U8 => (false, 1),
-        TypeDefPrimitive::U16 => (false, 2),
-        TypeDefPrimitive::U32 => (false, 4),
-        TypeDefPrimitive::U64 => (false, 8),
-        TypeDefPrimitive::U128 => (false, 16),
-        TypeDefPrimitive::I8 => (true, 1),
-        TypeDefPrimitive::I16 => (true, 2),
-        TypeDefPrimitive::I32 => (true, 4),
-        TypeDefPrimitive::I64 => (true, 8),
-        TypeDefPrimitive::I128 => (true, 16),
-        TypeDefPrimitive::Bool
-        | TypeDefPrimitive::Char
-        | TypeDefPrimitive::Str
-        | TypeDefPrimitive::U256
-        | TypeDefPrimitive::I256 => return None,
-    };
-    Some(Integer { signed, bytes })
 }
 
 #[cfg(test)]

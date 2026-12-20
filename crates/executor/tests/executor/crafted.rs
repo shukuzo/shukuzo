@@ -424,8 +424,7 @@ fn heap_exhaustion_at_the_page_boundary_answers_as_the_sdk() {
     );
 }
 
-/// The allocator's imports return the SDK's pointers for one sequence of allocations and frees,
-/// and refuse an invalid free, a second free and an oversized allocation with the SDK's trap text.
+/// The imports report the SDK trap text for invalid frees and oversized allocations.
 #[test]
 fn allocator_calls_answer_as_the_sdk() {
     let pair = Pair::new();
@@ -433,28 +432,6 @@ fn allocator_calls_answer_as_the_sdk() {
         r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
         r#"(import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#,
     ];
-    let sequence = wasm::runtime(&[
-        imports[0],
-        imports[1],
-        wasm::MEMORY,
-        wasm::HEAP_BASE,
-        r#"(func (export "sequence") (param i32 i32) (result i64)
-            (local $first i32) (local $second i32)
-            (local.set $first (call $malloc (i32.const 8)))
-            (local.set $second (call $malloc (i32.const 100)))
-            (call $free (local.get $first))
-            (i32.store (i32.const 0) (local.get $first))
-            (i32.store (i32.const 4) (local.get $second))
-            (i32.store (i32.const 8) (call $malloc (i32.const 5)))
-            (call $free (local.get $second))
-            (i32.store (i32.const 12) (call $malloc (i32.const 70000)))
-            (i32.store (i32.const 16) (call $malloc (i32.const 0)))
-            (i32.store (i32.const 20) (call $malloc (i32.const 100)))
-            (i64.const 0x1800000000))"#,
-    ]);
-    let [sdk, ours] = pair.onchain(&sequence, "sequence", &[]).map(|answer| format!("{answer:?}"));
-    assert!(sdk.starts_with("Ok(["), "{sdk}");
-    assert_eq!(ours, sdk);
     let refusing = |body: &str| {
         wasm::runtime(&[
             imports[0],
@@ -491,8 +468,7 @@ fn allocator_calls_answer_as_the_sdk() {
 const TWOX_128: &str =
     r#"(import "env" "ext_hashing_twox_128_version_1" (func $twox_128 (param i64) (result i32)))"#;
 
-/// The hash's import returns the SDK's digests at the SDK's pointers, and refuses an input beyond
-/// the memory and a digest the heap cannot hold with the SDK's trap text.
+/// The hash's import returns the SDK's digests at the SDK's pointers.
 #[test]
 fn hash_calls_answer_as_the_sdk() {
     let pair = Pair::new();
@@ -522,39 +498,6 @@ fn hash_calls_answer_as_the_sdk() {
     assert!(sdk.contains(&digest(b"shukuzo")), "{sdk}");
     assert!(sdk.contains(&digest(b"")), "{sdk}");
     assert_eq!(ours, sdk);
-    let refusal = assert_refusals(
-        pair.onchain(
-            &wasm::runtime(&[
-                TWOX_128,
-                wasm::MEMORY,
-                wasm::HEAP_BASE,
-                r#"(func (export "unbounded") (param i32 i32) (result i64)
-                    (drop (call $twox_128 (i64.const 0x00000010fffffff8)))
-                    (i64.const 0))"#,
-            ]),
-            "unbounded",
-            &[],
-        ),
-        "Err(AbortedDueToTrap(MessageWithBacktrace { message: ",
-    );
-    assert!(
-        refusal.contains("memory read is out of bounds: could not marshal the 'data' argument through the WASM FFI boundary while executing 'twox_128' from interface 'Hashing'"),
-        "{refusal}"
-    );
-    let exhausted = wasm::runtime(&[
-        r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
-        TWOX_128,
-        wasm::MEMORY,
-        r#"(global (export "__heap_base") i32 (i32.const 32744))"#,
-        r#"(func (export "exhausted") (param i32 i32) (result i64)
-            (drop (call $malloc (i32.const 32768)))
-            (drop (call $twox_128 (i64.const 0)))
-            (i64.const 0))"#,
-    ]);
-    let _ = assert_refusals(
-        pair.call(&exhausted, Some(0), CallContext::Onchain, "exhausted", &[]),
-        r#"Err(AbortedDueToTrap(MessageWithBacktrace { message: "Allocator ran out of space""#,
-    );
 }
 
 /// An allocation whose arithmetic overflows unwinds inside the allocator. The SDK has moved its

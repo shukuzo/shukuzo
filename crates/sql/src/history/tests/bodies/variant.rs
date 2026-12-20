@@ -300,7 +300,7 @@ async fn newest_calls_stop_at_the_declaration_change() {
         crate::error::wording(&earlier).to_string()
     );
     assert!(
-        crate::error::wording(&error).to_string().contains("declaration at block 4094"),
+        crate::error::wording(&error).to_string().contains("at block 4095 the declaration changes"),
         "{error}"
     );
 }
@@ -308,28 +308,32 @@ async fn newest_calls_stop_at_the_declaration_change() {
 #[tokio::test]
 async fn refuses_a_change_of_positional_arity() {
     let (_directory, store) = upgraded_ledger();
-    for (sql, relation) in [
+    for (sql, relation, blocks) in [
         (
             "SELECT value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095",
             "calls.Ledger.Store",
+            "4094 to 4095",
         ),
         (
             "WITH both AS (SELECT block, value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095) \
          SELECT earlier.value, later.value FROM both earlier CROSS JOIN both later \
          WHERE earlier.block = 4094 AND later.block = 4095",
             "calls.Ledger.Store",
+            "4094 to 4094",
         ),
         (
             "SELECT value FROM events.Ledger.Stored WHERE block BETWEEN 4094 AND 4095",
             "events.Ledger.Stored",
+            "4094 to 4095",
         ),
     ] {
         let session = tests::session(&store, 64 << 20).await;
         let mut stream = session.stream(sql, Vec::new()).await.unwrap();
         let error = stream.try_next().await.unwrap_err();
         let report = shukuzo_core::error::report(&error);
-        let expected = format!("{relation}: the declaration at block 4094 is");
-        for expected in [expected.as_str(), "4095", "spec 1", "spec 2"] {
+        let expected =
+            format!("{relation} over blocks {blocks}: at block 4095 the declaration changes");
+        for expected in [expected.as_str(), "up to 4094", "spec 1", "spec 2"] {
             assert!(report.contains(expected), "{report}");
         }
     }

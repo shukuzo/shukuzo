@@ -36,15 +36,15 @@ pub(crate) fn write_leaf(
 ) -> bool {
     match leaf {
         Leaf::Bool => cast::<BooleanArray>(array).value(index).encode_to(output),
-        Leaf::U8 => cast::<UInt8Array>(array).value(index).encode_to(output),
-        Leaf::U16 => cast::<UInt16Array>(array).value(index).encode_to(output),
-        Leaf::U32 => cast::<UInt32Array>(array).value(index).encode_to(output),
-        Leaf::U64 => cast::<UInt64Array>(array).value(index).encode_to(output),
-        Leaf::I8 => cast::<Int8Array>(array).value(index).encode_to(output),
-        Leaf::I16 => cast::<Int16Array>(array).value(index).encode_to(output),
-        Leaf::I32 => cast::<Int32Array>(array).value(index).encode_to(output),
-        Leaf::I64 => cast::<Int64Array>(array).value(index).encode_to(output),
-        Leaf::U128 | Leaf::Compact(Width::U128) => {
+        Leaf::Unsigned(Width::U8) => cast::<UInt8Array>(array).value(index).encode_to(output),
+        Leaf::Unsigned(Width::U16) => cast::<UInt16Array>(array).value(index).encode_to(output),
+        Leaf::Unsigned(Width::U32) => cast::<UInt32Array>(array).value(index).encode_to(output),
+        Leaf::Unsigned(Width::U64) => cast::<UInt64Array>(array).value(index).encode_to(output),
+        Leaf::Signed(Width::U8) => cast::<Int8Array>(array).value(index).encode_to(output),
+        Leaf::Signed(Width::U16) => cast::<Int16Array>(array).value(index).encode_to(output),
+        Leaf::Signed(Width::U32) => cast::<Int32Array>(array).value(index).encode_to(output),
+        Leaf::Signed(Width::U64) => cast::<Int64Array>(array).value(index).encode_to(output),
+        Leaf::Unsigned(Width::U128) | Leaf::Compact(Width::U128) => {
             let (value, high) = cast::<Decimal256Array>(array).value(index).to_parts();
             if high != 0 {
                 return false;
@@ -55,7 +55,7 @@ pub(crate) fn write_leaf(
                 value.encode_to(output);
             }
         }
-        Leaf::I128 => {
+        Leaf::Signed(Width::U128) => {
             let Some(value) = cast::<Decimal256Array>(array).value(index).to_i128() else {
                 return false;
             };

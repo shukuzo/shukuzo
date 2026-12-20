@@ -1,3 +1,4 @@
+use core::num::NonZeroUsize;
 use core::pin::Pin;
 use std::sync::Arc;
 
@@ -16,6 +17,37 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use crate::boundary::Open;
 
 pub(crate) const BATCH_BYTES: usize = shukuzo_store::import::BATCH_BYTES;
+
+pub(crate) fn batch_size(context: &TaskContext) -> NonZeroUsize {
+    NonZeroUsize::new(context.session_config().batch_size())
+        .expect("DataFusion requires a positive batch size")
+}
+
+pub(crate) fn delivered(
+    limit: &mut Option<usize>,
+    batch: Result<Option<RecordBatch>>,
+) -> Option<Result<RecordBatch>> {
+    if let Ok(Some(rows)) = &batch {
+        if let Some(left) = limit {
+            *left -= rows.num_rows();
+        }
+    } else {
+        *limit = Some(0);
+    }
+    batch.transpose()
+}
+
+pub(crate) fn push<T>(
+    items: &mut Vec<T>,
+    item: T,
+    charge: &mut shukuzo_core::memory::Charge,
+) -> Result<(), shukuzo_core::memory::MemoryError> {
+    if items.len() == items.capacity() {
+        charge.reserve(items, items.capacity().max(1))?;
+    }
+    items.push(item);
+    Ok(())
+}
 
 enum Source<F, I> {
     New(F),
@@ -203,7 +235,8 @@ pub(crate) fn body_fields(schema: &SchemaRef) -> SchemaRef {
     {
         fields.extend(members.iter().filter(|member| member.name() != "call").cloned());
     }
-    fields.push(Arc::new(crate::block::BlocksColumn::Hash.field()));
+    fields
+        .push(Arc::new(crate::block::BlocksColumn::Hash(crate::block::HashColumn::Block).field()));
     fields.push(Arc::new(Field::new("size", DataType::UInt32, false)));
     fields.push(Arc::new(Field::new("encoded", DataType::Binary, false)));
     Arc::new(Schema::new(fields))

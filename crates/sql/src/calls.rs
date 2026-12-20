@@ -80,18 +80,14 @@ impl Payload {
         owner: Arc<FieldOwner>,
         charge: &mut Charge,
     ) -> Result<Self> {
-        let (Definition::Call(arm) | Definition::Event(arm)) = definition else {
-            return Err(DataFusionError::Internal(String::from("expected a call or event")));
-        };
+        let arm = payload_arm(definition);
         let tree = Tree::Record(arm.root.fields.clone());
-        let mut outer_charge = charge.split(0);
         let (_, loaded) = storage::load_outers(
             client,
             code::state(block).0,
             &[&tree],
             &arm.definitions,
             "payload",
-            &mut outer_charge,
         )?;
         let binding = Binding {
             tree: &tree,
@@ -397,13 +393,13 @@ impl Runs {
                 };
                 let _ = rule.resolve(&self.client, *gap.start(), &self.arm.name)?;
             }
-            let earlier = storage::runtime(&self.client, change.earlier, &mut scratch)?;
-            let selected = storage::runtime(&self.client, self.arm.at, &mut scratch)?;
-            return Err(error::declared::payload(
-                &self.arm.name,
+            let earlier = error::declared::run_at(&self.client, change.earlier, "runtime")?;
+            let selected = error::declared::run_at(&self.client, self.arm.at, "runtime")?;
+            return Err(storage::changed(
+                &format!("{}", self.arm.name),
                 &change.member,
-                *selected.blocks.start()..=self.arm.at,
-                change.last,
+                Some(&change.blocks),
+                change.last + 1,
                 (earlier.spec, change.before.clone()),
                 (selected.spec, change.after.clone()),
             ));
@@ -492,12 +488,8 @@ impl Runs {
         blocks: RangeInclusive<u32>,
         indices: Result<[u8; 2], Arc<Unread>>,
     ) -> Result<()> {
-        if self.spans.len() == self.spans.capacity() {
-            let extra = self.spans.capacity().max(1);
-            self.charge.reserve(&mut self.spans, extra).map_err(error::external("payload"))?;
-        }
-        self.spans.push(Span { blocks, indices });
-        Ok(())
+        crate::table::push(&mut self.spans, Span { blocks, indices }, &mut self.charge)
+            .map_err(error::external("payload"))
     }
 }
 
@@ -868,11 +860,7 @@ impl Expanded {
         if let Some((payload, errors)) = payload {
             let selected = positions.map(|position| self.member(input, position));
             let part = payload.values(selected, Some(&input.reports), errors, charge)?;
-            if self.parts.len() == self.parts.capacity() {
-                let additional = self.parts.len().max(1);
-                charge.reserve(&mut self.parts, additional).map_err(error::external("calls"))?;
-            }
-            self.parts.push(part);
+            crate::table::push(&mut self.parts, part, charge).map_err(error::external("calls"))?;
         } else {
             if self.encoded.is_some() {
                 charge.grow(count * 3 * size_of::<i32>()).map_err(error::external("calls"))?;

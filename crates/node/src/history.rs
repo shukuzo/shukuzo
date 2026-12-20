@@ -48,23 +48,31 @@ mod files;
 mod hashes;
 
 /// The most file bytes one answer carries.
-const FILE_BYTES: u64 = 2 * 1024 * 1024;
+const FILE_BYTES: u32 = 2 * 1024 * 1024;
 /// The longest answer: the file's `u32` length, then the most file bytes.
-const ANSWER_BYTES: u64 = 4 + FILE_BYTES;
+const ANSWER_BYTES: u64 =
+    4 + crate::cast::widen_usize_to_u64(crate::cast::widen_u32_to_usize(FILE_BYTES));
 /// A request's two `u32`s.
 const REQUEST_BYTES: u64 = 8;
 /// How long a requester waits for one answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Which history a warping start receives before handing off to SDK full sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceivedHistory {
+    /// Warp to the finalized block W, then history from genesis, whose state the client commits.
+    Archive,
+    /// Warp to W, then the history of the newest blocks the state count keeps.
+    Window(NonZeroU32),
+}
 
 /// How the node receives the chain, decided once before its client exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
     /// SDK sync from the store's head, or from genesis, whose state the client commits.
     Full,
-    /// Warp to the finalized block W, then history from genesis, whose state the client commits.
-    Archive,
-    /// Warp to W, then the history of the newest blocks the state count keeps.
-    Window(NonZeroU32),
+    /// Warp to the finalized block W, then receive history below it.
+    History(ReceivedHistory),
     /// Warp to W, then backfill.
     Warp,
 }
@@ -72,7 +80,7 @@ pub enum Start {
 impl Start {
     /// Whether the client commits the genesis state.
     pub(crate) fn genesis(self) -> bool {
-        matches!(self, Self::Full | Self::Archive)
+        matches!(self, Self::Full | Self::History(ReceivedHistory::Archive))
     }
 
     /// Whether the node warps to the finalized block before it follows the chain.
@@ -161,22 +169,22 @@ struct Peers<'run> {
 pub(crate) async fn receive(
     store: &Arc<Store>,
     top: &Header,
-    history: &(Start, PathBuf),
+    history: ReceivedHistory,
+    data: &Path,
     calls: Arc<RuntimeCalls>,
     network: &Network,
     status: &watch::Sender<Option<Warping>>,
 ) -> Result<(u32, prepare::Target, WarpSyncResult<Block>), WarpError> {
-    let (start, data) = history;
     let complete = store.first_complete_block();
-    let from = match (complete, *start) {
+    let from = match (complete, history) {
         (Some(from), _) => from,
-        (None, Start::Window(blocks)) => {
+        (None, ReceivedHistory::Window(blocks)) => {
             let from = window(blocks, top.number, store.chain())?;
             record(data)?;
             from
         }
-        // reason: the client commits genesis before an archive or a full start warps.
-        (None, Start::Full | Start::Archive | Start::Warp) => {
+        // reason: the client commits genesis before an archive start warps.
+        (None, ReceivedHistory::Archive) => {
             return Err(WarpError::Store(Box::new(StoreError::MissingHead)));
         }
     };
@@ -312,10 +320,10 @@ pub(crate) fn start(sync: SyncMode, store: &Store, data: &Path) -> Result<Start,
     let start = if chain.first_hard_fork().1 != 0 {
         if stated { Start::Full } else { Start::Warp }
     } else if pending {
-        match states {
-            None => Start::Archive,
-            Some(blocks) => Start::Window(blocks),
-        }
+        Start::History(match states {
+            None => ReceivedHistory::Archive,
+            Some(blocks) => ReceivedHistory::Window(blocks),
+        })
     } else if stated {
         if sync.is_warp() && states.is_none() {
             let first = store.first_history_point().map_err(Box::new)?;
@@ -328,12 +336,14 @@ pub(crate) fn start(sync: SyncMode, store: &Store, data: &Path) -> Result<Start,
         Start::Full
     } else {
         match states {
-            None => Start::Archive,
-            Some(blocks) if blocks.get() > chain.blocks_per_file() => Start::Window(blocks),
+            None => Start::History(ReceivedHistory::Archive),
+            Some(blocks) if blocks.get() > chain.blocks_per_file() => {
+                Start::History(ReceivedHistory::Window(blocks))
+            }
             Some(_) => Start::Warp,
         }
     };
-    if !pending && start == Start::Archive {
+    if !pending && start == Start::History(ReceivedHistory::Archive) {
         record(data)?;
     }
     Ok(start)
@@ -454,18 +464,19 @@ fn answer(
     let Some((file, length)) = held(store, range, warned) else {
         return Ok(Vec::from(0_u32.to_le_bytes()));
     };
-    let mut answer = vec![0; size_of::<u32>() + count(length, offset)];
-    // reason: the answer was sized to the length and the bytes after it.
-    let (head, bytes) = answer.split_first_chunk_mut().expect("an answer holds its length");
+    let part = crate::cast::widen_u32_to_usize(count(length, offset));
+    let mut answer = vec![0_u8; size_of::<u32>() + part];
+    let Some((head, body)) = answer.split_first_chunk_mut::<{ size_of::<u32>() }>() else {
+        unreachable!("answer was allocated with at least four length bytes");
+    };
     *head = length.to_le_bytes();
-    file.read_at(u64::from(offset), bytes)?;
+    file.read_at(u64::from(offset), body)?;
     Ok(answer)
 }
 
 /// The file bytes an answer from `offset` carries of a file of `length` bytes.
-fn count(length: u32, offset: u32) -> usize {
-    let count = u64::from(length.saturating_sub(offset)).min(FILE_BYTES);
-    usize::try_from(count).expect("2 MiB fits in usize")
+fn count(length: u32, offset: u32) -> u32 {
+    length.saturating_sub(offset).min(FILE_BYTES)
 }
 
 /// The range's changes file and its length, when this store holds it whole and the length fits

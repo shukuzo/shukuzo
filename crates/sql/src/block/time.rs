@@ -17,6 +17,7 @@ use datafusion::logical_expr::{self, ColumnarValue, Expr, LogicalPlanBuilder, Vo
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::PlanProperties;
+use shukuzo_core::memory::Charge;
 use shukuzo_store::{Clock, StoreError};
 
 use crate::boundary::{Client, Failure};
@@ -32,11 +33,7 @@ pub(crate) fn literal(expr: &Expr) -> Option<i128> {
     value_nanos(value)
 }
 
-pub(crate) fn value(value: &ScalarValue) -> Option<i128> {
-    value_nanos(value)
-}
-
-fn value_nanos(value: &ScalarValue) -> Option<i128> {
+pub(crate) fn value_nanos(value: &ScalarValue) -> Option<i128> {
     if let ScalarValue::Utf8(Some(text))
     | ScalarValue::LargeUtf8(Some(text))
     | ScalarValue::Utf8View(Some(text)) = value
@@ -145,24 +142,14 @@ pub(crate) struct Filter {
 /// Extracts the combined `timestamp` span and a human-readable written predicate from pushed-down
 /// `filters`.
 pub(crate) fn filter(filters: &[Expr]) -> Option<Filter> {
-    let mut combined: Option<Span<i128>> = None;
-    let mut written: Option<String> = None;
-    for expr in filters {
-        if let Some((span, _)) = crate::relation::span(expr, "timestamp", literal) {
-            combined = Some(match combined {
-                Some(current) => current.intersect(span),
-                None => span,
-            });
-            if written.is_none() {
-                written = Some(format_filter(expr));
-            }
-        }
+    let mut spans = filters.iter().filter_map(|expr| {
+        crate::relation::span(expr, "timestamp", literal).map(|(span, _)| (span, expr))
+    });
+    let (mut span, first) = spans.next()?;
+    for (other, _) in spans {
+        span = span.intersect(other);
     }
-    let written = match written {
-        Some(text) => text,
-        None => String::from("timestamp"),
-    };
-    Some(Filter { span: combined?, written })
+    Some(Filter { span, written: format_filter(first) })
 }
 
 fn format_nanos(nanos: i128) -> String {
@@ -276,7 +263,12 @@ pub(crate) fn gather<I: Iterator<Item = Option<u32>>>(
     client: &Client,
     count: usize,
     mut blocks: I,
+    charge: &mut Charge,
 ) -> Result<ArrayRef> {
+    charge
+        .grow(count * (size_of::<i64>() + 1))
+        .map_err(StoreError::from)
+        .map_err(error::external("timestamp"))?;
     let mut times = TimestampMillisecondBuilder::with_capacity(count);
     // Bound: consumes a finite block iterator in fixed-size chunks.
     loop {
@@ -319,7 +311,7 @@ pub(crate) fn projected(
                 return Err(DataFusionError::Internal(String::from("slot_start takes one block")));
             };
             let numbers = blocks.as_primitive::<UInt32Type>();
-            let times = gather(&client, numbers.len(), numbers.iter())?;
+            let times = gather(&client, numbers.len(), numbers.iter(), &mut Charge::default())?;
             Ok(ColumnarValue::Array(times))
         }),
     );

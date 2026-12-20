@@ -94,32 +94,8 @@ pub(crate) fn builder_node(admit: &mut Charge, data: &DataType) -> Result<(), De
     Ok(())
 }
 
-/// Variable lists admit their own children when their lengths become known. Structs and
-/// fixed arrays have a declared multiplicity, including positions padded with nulls.
-pub(crate) fn growth(
-    admit: &mut Charge,
-    data: &DataType,
-    count: usize,
-    depth: Depth,
-) -> Result<(), DecodeError> {
-    let below = depth.descend().expect("a schema's column nests within the walk budget");
-    rows(admit, data, count)?;
-    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-    match data {
-        DataType::Struct(fields) => {
-            for field in fields {
-                growth(admit, field.data_type(), count, below)?;
-            }
-            Ok(())
-        }
-        DataType::FixedSizeList(field, length) => {
-            growth(admit, field.data_type(), multiply(count, units(*length))?, below)
-        }
-        _ => Ok(()),
-    }
-}
-
-/// The bytes [`growth`] admits per row of `data`, or `None` where they exceed `usize`.
+/// Bytes per row, including struct members and fixed arrays. Variable lists admit
+/// their children when their lengths become known.
 pub(crate) fn coefficient(data: &DataType, depth: Depth) -> Option<usize> {
     let below = depth.descend().expect("a schema's column nests within the walk budget");
     let own = 3_usize.checked_mul(width(data))?;
@@ -139,7 +115,7 @@ pub(crate) fn coefficient(data: &DataType, depth: Depth) -> Option<usize> {
     }
 }
 
-/// Admits [`growth`] of `count` rows through a compiled [`coefficient`].
+/// Admits growth of `count` rows through a compiled [`coefficient`].
 pub(crate) fn grow(
     admit: &mut Charge,
     coefficient: Option<usize>,

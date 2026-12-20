@@ -355,7 +355,7 @@ fn logger_initialization_uses_directives() {
             tracing::info!(target: "sc_network", "logging_sdk_info");
             tracing::warn!(target: "sc_network", "logging_sdk_warn");
             tracing::error!(target: "sc_network", "logging_sdk_error");
-            tracing::error!(target: "ws", "logging_disabled");
+            tracing::error!(target: "yamux", "logging_disabled");
             return;
         }
 

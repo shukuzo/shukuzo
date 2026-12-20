@@ -92,18 +92,29 @@ fn finney_event_scans_report_every_value_of_their_types() {
         let (mut records_seen, mut reports) = (0, 0);
         let mut cursor = input;
         let _ = program
-            .scan::<(), _>(&mut cursor, count, &mut Charge::default(), |position, record, found| {
-                assert_eq!(position, records_seen);
-                assert!(found.iter().all(|(_, range)| range.end <= record.len()));
-                let found: Vec<(u32, u32, u32)> = found
-                    .iter()
-                    .map(|(ty, range)| (*ty, range.start as u32, range.end as u32))
-                    .collect();
-                (position, &found).encode_to(&mut encoded);
-                records_seen += 1;
-                reports += found.len();
-                ControlFlow::Continue(())
-            })
+            .scan_members::<(), _>(
+                &mut cursor,
+                count,
+                &mut Charge::default(),
+                |position, record, found| {
+                    assert_eq!(position, records_seen);
+                    assert!(found.iter().all(|member| member.range().end <= record.len()));
+                    let found: Vec<(u32, u32, u32)> = found
+                        .iter()
+                        .map(|member| {
+                            (
+                                member.ty(),
+                                u32::try_from(member.range().start).unwrap(),
+                                u32::try_from(member.range().end).unwrap(),
+                            )
+                        })
+                        .collect();
+                    (position, &found).encode_to(&mut encoded);
+                    records_seen += 1;
+                    reports += found.len();
+                    ControlFlow::Continue(())
+                },
+            )
             .unwrap();
         assert_eq!(cursor, [0_u8; 0]);
         assert_eq!(

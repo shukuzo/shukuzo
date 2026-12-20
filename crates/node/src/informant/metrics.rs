@@ -89,10 +89,6 @@ impl Metrics {
         })
     }
 
-    fn capture(&self) -> Option<Arc<Status>> {
-        self.status.borrow().clone()
-    }
-
     fn families(&self, status: Option<Arc<Status>>) -> Vec<MetricFamily> {
         let mut families = vec![
             family(&self.build, vec![gauge(&self.build, 1.0)]),
@@ -166,8 +162,7 @@ impl Collector for Metrics {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let status = self.capture();
-        self.families(status)
+        self.families(self.status.borrow().clone())
     }
 }
 
@@ -188,7 +183,7 @@ pub(crate) fn register(
 }
 
 fn float_len(count: usize) -> f64 {
-    crate::cast::round_u64_to_f64(u64::try_from(count).expect("a usize count fits in 64 bits"))
+    crate::cast::round_u64_to_f64(crate::cast::widen_usize_to_u64(count))
 }
 
 fn gauge(desc: &Desc, value: f64) -> Metric {
@@ -341,7 +336,7 @@ mod tests {
         assert!(released.upgrade().is_none());
         let (published, source) = watch::channel(Some(first));
         let metrics = Metrics::try_new(source, Role::Full, "status", "1").unwrap();
-        let captured = metrics.capture();
+        let captured = metrics.status.borrow().clone();
         let _ = published.send_replace(Some(second));
         let first = metrics.families(captured);
         assert_eq!(values(&first, "shukuzo_block_height", Some("validated")), Vec::<f64>::new());

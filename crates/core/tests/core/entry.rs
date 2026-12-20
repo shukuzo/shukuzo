@@ -33,7 +33,7 @@ fn merkle_values_refuse_other_commitment_routes() {
     ] {
         let encoded = vec![(entry, true, vec![0_u8; 32])].encode();
         assert!(
-            matches!(MerkleValues::decode(&encoded), Err(MerkleError::InvalidRows(ScaleError::Decode(source))) if source.to_string() == "invalid Key variant")
+            matches!(shukuzo_core::scale::decode_all::<Vec<Row>>(&encoded), Err(ScaleError::Decode(source)) if format!("{source}") == "invalid Key variant")
         );
     }
     assert!(
@@ -58,7 +58,7 @@ fn merkle_values_refuse_other_commitment_routes() {
         ));
         let encoded = vec![(key.clone(), false, vec![1_u8])].encode();
         assert!(
-            matches!(MerkleValues::decode(&encoded), Err(MerkleError::InvalidRows(ScaleError::Decode(source))) if source.to_string() == "noncanonical main-trie entry")
+            matches!(shukuzo_core::scale::decode_all::<Vec<Row>>(&encoded), Err(ScaleError::Decode(source)) if format!("{source}") == "noncanonical main-trie entry")
         );
         assert!(
             Entry::decode_all(&mut Entry::Main(key).encode().as_slice())

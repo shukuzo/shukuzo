@@ -171,7 +171,7 @@ async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
             let mut error = String::new();
             let _ = request.socket().read_to_string(&mut error).unwrap();
             let expected = match command {
-                b'l' => "mmap failed",
+                b'l' => "cannot create module: Cannot allocate memory",
                 b'i' => "failed to instantiate",
                 b'g' => "Allocator ran out of space",
                 _ => unreachable!(),

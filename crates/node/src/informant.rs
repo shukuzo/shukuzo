@@ -28,8 +28,12 @@ use crate::cli::logging::{self, event};
 use crate::service::Client;
 use crate::warp::{Climb, Warping};
 
+/// How often the informant reads the sync status, in seconds.
+const TICK_SECS: u32 = 1;
 /// How often the informant reads the sync status.
-const TICK: Duration = Duration::from_secs(1);
+const TICK: Duration = Duration::from_secs(crate::cast::widen_usize_to_u64(
+    crate::cast::widen_u32_to_usize(TICK_SECS),
+));
 
 /// How often the status line is written outside live operation, as sc-informant writes its own
 /// (`informant/src/lib.rs:55`).
@@ -38,10 +42,14 @@ pub(crate) const STATUS: Duration = Duration::from_secs(5);
 /// The peer progress deadline during sync and while waiting for announcements.
 const STALL: Duration = Duration::from_secs(60);
 
+/// The interval between live and backfill reports and the history kept for sync rates, in seconds.
+const PROGRESS_SECS: u32 = 60;
 /// The interval between live and backfill reports and the history kept for sync rates.
-const PROGRESS: Duration = Duration::from_secs(60);
+const PROGRESS: Duration = Duration::from_secs(crate::cast::widen_usize_to_u64(
+    crate::cast::widen_u32_to_usize(PROGRESS_SECS),
+));
 
-const RATE_SAMPLES: u64 = PROGRESS.as_secs() / TICK.as_secs() + 1;
+const RATE_SAMPLES: usize = crate::cast::widen_u32_to_usize(PROGRESS_SECS / TICK_SECS + 1);
 
 /// A sync's sampled progress, with a separate summary for imports during major sync.
 struct Catchup {
@@ -178,24 +186,6 @@ impl Status {
     }
 }
 
-/// Reasons the informant ends with a failure.
-#[derive(Debug)]
-pub(crate) enum InformantError {
-    /// The network backend terminated.
-    NetworkClosed,
-}
-
-/// The node ends with an informant failure as an I/O error.
-impl From<InformantError> for Box<dyn core::error::Error + Send + Sync> {
-    fn from(failure: InformantError) -> Self {
-        match failure {
-            InformantError::NetworkClosed => {
-                Box::new(std::io::Error::other("network backend terminated"))
-            }
-        }
-    }
-}
-
 /// Whether a head needs peers, a clock tick or an explicit request.
 #[derive(Clone, Copy)]
 pub(crate) enum Trigger {
@@ -250,7 +240,7 @@ pub(crate) struct Params {
 /// Emits the node's events until the client's import notifications or the sync engine end, with
 /// `waiting` naming the block backfill waits for a peer to serve. A terminated network backend
 /// ends it with that error and closes the status publication.
-pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
+pub(crate) async fn run(params: Params) -> Result<(), std::io::Error> {
     let Params {
         trigger,
         started,
@@ -287,7 +277,7 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
             }
             _ = tick.tick() => {
                 if network.status().await.is_err() {
-                    return Err(InformantError::NetworkClosed);
+                    return Err(std::io::Error::other("network backend terminated"));
                 }
                 let Ok(sync_status) = sync.status().await else {
                     return Ok(());
@@ -411,8 +401,7 @@ impl Informant {
         let phase = stage.phase();
         let best = status.store.info.best_number;
         let finalized = status.store.info.finalized_number;
-        let peers =
-            usize::try_from(status.sync.num_peers).expect("a peer count fits in the address space");
+        let peers = crate::cast::widen_u32_to_usize(status.sync.num_peers);
         self.connection(at, wall, peers);
         self.waited_for_warp(status.warp.as_ref());
         self.downloading(at, status.warp.as_ref(), &stage);
@@ -536,9 +525,7 @@ impl Informant {
     fn sampled(&mut self, at: Instant, best: u32) -> Option<f64> {
         let catchup = self.catchup.get_or_insert_with(|| Catchup {
             summary: (at, best),
-            samples: VecDeque::with_capacity(
-                usize::try_from(RATE_SAMPLES).expect("one minute of samples fits in usize"),
-            ),
+            samples: VecDeque::with_capacity(RATE_SAMPLES),
         });
         // Bound: each pass pops the oldest sample while a second sample is at least PROGRESS
         // old, bounded by the samples already queued.
@@ -751,8 +738,7 @@ impl Informant {
     fn status(&self, status: &Status, stage: Stage) -> String {
         let best = status.store.info.best_number;
         let finalized = status.store.info.finalized_number;
-        let peers =
-            usize::try_from(status.sync.num_peers).expect("a peer count fits in the address space");
+        let peers = crate::cast::widen_u32_to_usize(status.sync.num_peers);
         let at = status.at.instant;
         match stage {
             Stage::Warp(step) => match status.warp {

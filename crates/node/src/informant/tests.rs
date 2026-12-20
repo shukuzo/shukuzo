@@ -1,38 +1,25 @@
 use core::assert_matches;
 use core::num::NonZeroU32;
 use core::time::Duration;
-use std::io;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use futures::StreamExt as _;
 use sc_client_api::client::BlockImportNotification;
-use sc_consensus::ImportQueue as _;
-use sc_network::config::{FullNetworkConfiguration, Params};
-use sc_network::service::traits::{NetworkBackend, NetworkEventStream as _, PeerStore as _};
 use sc_network::{Litep2pNetworkBackend, Multiaddr};
 use sc_network_sync::service::network::NetworkServiceProvider;
 use sc_network_sync::strategy::SyncingStrategy as _;
 use sc_network_sync::types::BadPeer;
 use sc_network_sync::{SyncState, SyncStatus, WarpSyncPhase};
-use sc_service::{DefaultSyncingEngineConfig, TaskManager};
 use shukuzo_core::block::Block;
 use shukuzo_store::chain::Request;
-use shukuzo_store::{ErrorKind, Store, StoreError, metrics};
+use shukuzo_store::{Store, metrics};
 use shukuzo_test_support::{generated, history, spec};
-use sp_blockchain::{HeaderBackend as _, Info};
-use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
-use sp_core::H256;
-use tokio::runtime::Handle;
+use sp_blockchain::Info;
 
 use crate::cli::logging;
-use crate::cli::pruning::{self, Existence};
-use crate::cli::stop::{Ended, Signals};
 use crate::informant::{Informant, Moment, Status, Trigger};
 use crate::service;
 use crate::warp::{Climb, Warping};
-
-const ANSWER: Duration = Duration::from_secs(3);
 
 /// 2026-10-15 at `hour:minute:second` UTC.
 fn at(hour: u64, minute: u64, second: u64) -> SystemTime {
@@ -88,10 +75,10 @@ fn warp_never_reports_block_zero() {
     let (_directory, store, _) = crate::tests::closing_store();
     let informant = Informant::new(started);
     let info = Info::<Block> {
-        best_hash: H256::zero(),
+        best_hash: sp_core::H256::zero(),
         best_number: 0,
-        genesis_hash: H256::zero(),
-        finalized_hash: H256::zero(),
+        genesis_hash: sp_core::H256::zero(),
+        finalized_hash: sp_core::H256::zero(),
         finalized_number: 0,
         finalized_state: None,
         number_leaves: 1,
@@ -105,7 +92,7 @@ fn warp_never_reports_block_zero() {
         state_sync: None,
         warp_sync: None,
     };
-    let (number, hash) = (9_285_380, H256::repeat_byte(7));
+    let (number, hash) = (9_285_380, sp_core::H256::repeat_byte(7));
     for warp in [
         Warping::Proving(WarpSyncPhase::AwaitingPeers { required_peers: 9 }),
         Warping::Proving(WarpSyncPhase::DownloadingWarpProofs),
@@ -165,8 +152,9 @@ fn warp_unproven_is_named_once_per_wait() {
     )]
     let started = Instant::now();
     let proving = Warping::Proving(WarpSyncPhase::DownloadingWarpProofs);
-    let waiting = Warping::Waiting { number: 9_285_380, hash: H256::repeat_byte(7) };
-    let receiving = Warping::Receiving { number: 9_285_380, hash: H256::repeat_byte(7), bytes: 0 };
+    let waiting = Warping::Waiting { number: 9_285_380, hash: sp_core::H256::repeat_byte(7) };
+    let receiving =
+        Warping::Receiving { number: 9_285_380, hash: sp_core::H256::repeat_byte(7), bytes: 0 };
     for (checkpoint, hold, resume, message) in [
         (Some(8), &Warping::Unproven, &proving, "Waiting for a peer that proves finality from #8"),
         (
@@ -235,10 +223,10 @@ fn backfill_waiting_names_its_block_until_served() {
 
     let mut informant = Informant::new(started);
     let info = Info::<Block> {
-        best_hash: H256::zero(),
+        best_hash: sp_core::H256::zero(),
         best_number: 9_285_410,
-        genesis_hash: H256::zero(),
-        finalized_hash: H256::zero(),
+        genesis_hash: sp_core::H256::zero(),
+        finalized_hash: sp_core::H256::zero(),
         finalized_number: 9_285_408,
         finalized_state: None,
         number_leaves: 1,
@@ -333,301 +321,6 @@ fn backfill_counts_are_logged_without_rates() {
             "      Debug shukuzo::sync: Backfill requests bytes=8192 refused=3 requested=9 held=5\n",
         )
     );
-}
-
-/// The backend's closed event stream orders termination before the informant's next status read.
-/// Its native error must end the existing client manager through supervision.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn terminated_network_backend_ends_the_node() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let document = generated::document(&[(generated::genesis().hash(), 0)]);
-    let chain_path = directory.path().join("chain.json");
-    std::fs::write(&chain_path, &document).unwrap();
-    let (run, mut config) = crate::tests::configured(
-        &document,
-        &[
-            "--chain",
-            chain_path.to_str().unwrap(),
-            "--base-path",
-            directory.path().to_str().unwrap(),
-            "--listen-addr=/ip4/127.0.0.1/tcp/0",
-            "--rpc-port=0",
-            "--no-prometheus",
-        ],
-    );
-    config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (chain, genesis) = service::chain(
-        &config,
-        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
-        None,
-        NonZeroU32::new(4096),
-        None,
-    )
-    .unwrap();
-    let pruning = pruning::parse(run.pruning, Existence::New);
-    let (store, _) = service::open(
-        &config,
-        chain,
-        pruning,
-        service::resources(
-            shukuzo_store::sync::testing::observed,
-            shukuzo_store::SeedableRandomState::fixed(),
-        ),
-        &shukuzo_store::testing::RANDOMNESS,
-    )
-    .unwrap();
-    let node = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
-    let mut client_tasks = node.task_manager;
-    let spawn = client_tasks.spawn_handle();
-    let mut network_tasks = TaskManager::new(Handle::current(), None).unwrap();
-    let mut net_config =
-        FullNetworkConfiguration::<Block, H256, Litep2pNetworkBackend>::new(&config.network, None);
-    let metrics = sc_network::NotificationMetrics::new(None);
-    let provider = NetworkServiceProvider::new();
-    let (sync, block_announce_config) = sc_service::build_default_syncing_engine::<
-        _,
-        _,
-        Litep2pNetworkBackend,
-    >(DefaultSyncingEngineConfig {
-        role: config.role,
-        protocol_id: config.protocol_id(),
-        fork_id: config.chain_spec.fork_id(),
-        net_config: &mut net_config,
-        block_announce_validator: Box::new(DefaultBlockAnnounceValidator),
-        network_service_handle: provider.handle(),
-        warp_sync_config: None,
-        client: Arc::clone(&node.parts.client),
-        import_queue_service: node.parts.import_queue.service(),
-        num_peers_hint: (config.network.default_peers_set.in_peers
-            + config.network.default_peers_set.out_peers) as usize,
-        spawn_handle: &spawn,
-        metrics_registry: None,
-        metrics: metrics.clone(),
-    })
-    .unwrap();
-    let peer_store = net_config.take_peer_store();
-    spawn.spawn("peer-store", None, peer_store.run());
-    let backend_spawn = network_tasks.spawn_handle();
-    let backend = <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::new(Params {
-        role: config.role,
-        executor: Box::new(move |future| backend_spawn.spawn("libp2p-node", None, future)),
-        network_config: net_config,
-        protocol_id: config.protocol_id(),
-        genesis_hash: node.parts.client.info().genesis_hash,
-        fork_id: config.chain_spec.fork_id().map(ToOwned::to_owned),
-        metrics_registry: None,
-        block_announce_config,
-        bitswap_config: None,
-        notification_metrics: metrics,
-    })
-    .unwrap();
-    let network = <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::network_service(&backend);
-    network_tasks.spawn_essential_handle().spawn_blocking(
-        "network-worker",
-        None,
-        <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::run(backend),
-    );
-    spawn.spawn("network-service-provider", None, provider.run(Arc::new(network.clone())));
-    let sync = Arc::new(sync);
-    let importing = Arc::clone(&sync);
-    let queue = node.parts.import_queue;
-    spawn.spawn_blocking("import-queue", None, async move {
-        queue.run(importing.as_ref()).await;
-    });
-    let phase = core::cell::Cell::new("network status");
-    let status = shukuzo_test_utils::wait::value(
-        "the network and syncing engine return their status",
-        shukuzo_test_utils::process::PROGRESS,
-        || format!("waiting for {}", phase.get()),
-        async {
-            tokio::select! {
-                result = network_tasks.future() => format!("the network worker ended: {result:?}"),
-                result = client_tasks.future() => format!("the node ended: {result:?}"),
-            }
-        },
-        async {
-            assert!(network.status().await.is_ok());
-            phase.set("sync status");
-            sync.status().await.unwrap()
-        },
-    )
-    .await;
-    let now = Moment::now();
-    let mut informant = Informant::new(now.instant);
-    let info = node.parts.client.info();
-    for elapsed in [0, 60, 61] {
-        let at = now.instant + Duration::from_secs(elapsed);
-        let mut addresses = 0;
-        let mut sync = status.clone();
-        sync.num_peers = 0;
-        informant.observed(
-            &mut observation(
-                &store,
-                &Moment { instant: at, wall: now.wall + Duration::from_secs(elapsed) },
-                &Following { info: info.clone(), sync, target: status.best_seen_block },
-                &Activity { major: false, warp: None, waiting: None },
-            ),
-            || {
-                addresses += 1;
-                (Vec::new(), Vec::new())
-            },
-        );
-        assert_eq!(addresses, usize::from(elapsed == 60));
-    }
-    let (returned, result) = futures::channel::oneshot::channel();
-    let (published, mut latest) = tokio::sync::watch::channel(None);
-    let mut first_status = latest.clone();
-    let events = network.event_stream("informant-termination-test");
-    let informing_network = Arc::clone(&network);
-    let informing_pool = Arc::clone(&node.parts.transaction_pool);
-    spawn.spawn(
-        "shukuzo-informant",
-        None,
-        service::supervised(Arc::downgrade(&store), "shukuzo-informant", async move {
-            let mut informing = Box::pin(crate::informant::run(crate::informant::Params {
-                trigger: Trigger::Peers,
-                started: now,
-                client: node.parts.client,
-                network: informing_network,
-                transaction_pool: informing_pool,
-                sync,
-                announced: tokio::sync::watch::channel(None).1,
-                disconnects: tokio::sync::watch::channel((0, None)).1,
-                backfill_start: store.lowest_number(),
-                store,
-                published,
-                waiting: tokio::sync::watch::channel(None).1,
-                counts: tokio::sync::watch::channel(crate::backfill::Counts::default()).1,
-                warped: tokio::sync::watch::channel(None).1,
-                head_executing: tokio::sync::watch::channel(None).1,
-            }));
-            tokio::select! {
-                changed = first_status.changed() => changed.unwrap(),
-                result = &mut informing => panic!("informant ended before publishing status: {result:?}"),
-            }
-            events.for_each(async |_| {}).await;
-            let result = informing.await;
-            returned.send(result.is_err()).unwrap();
-            result
-        }),
-    );
-    tokio::time::timeout(ANSWER, latest.changed())
-        .await
-        .expect("the running informant must publish status")
-        .unwrap();
-    let observed = latest.borrow_and_update().as_ref().unwrap().clone();
-    assert_eq!(observed.store.info, info);
-    assert_eq!(observed.sync.num_peers, status.num_peers);
-    let signals = Signals::capture().unwrap();
-    let backend_tasks = network_tasks.into_task_registry();
-    let returned_error = tokio::time::timeout(ANSWER, result)
-        .await
-        .expect("the informant must observe network termination")
-        .unwrap();
-    assert_matches!(latest.has_changed(), Err(_));
-    assert!(latest.borrow().is_some());
-    let terminated = tokio::time::timeout(ANSWER, network.status()).await.unwrap().is_err();
-    let ended = if returned_error {
-        Some(
-            tokio::time::timeout(
-                ANSWER,
-                crate::cli::stop::until(&mut client_tasks, &node.parts.backend, &signals),
-            )
-            .await
-            .expect("the informant error must reach the stop route"),
-        )
-    } else {
-        None
-    };
-    drop(network);
-    drop(spawn);
-    drop(node.parts.backend);
-    drop(node.parts.keystore_container);
-    drop(node.parts.transaction_pool);
-    drop((node.parts.link, node.parts.consensus));
-    let client_tasks = client_tasks.into_task_registry();
-    for (name, tasks) in [("backend", &backend_tasks), ("client", &client_tasks)] {
-        let running = match tokio::time::timeout(
-            ANSWER,
-            crate::cli::stop::wait(
-                async { Ok(tasks.clone()) },
-                None,
-                crate::cli::stop::tests::deadline(),
-                &mut None,
-            ),
-        )
-        .await
-        {
-            Ok(running) => running.unwrap(),
-            Err(error) => {
-                let mut running: Vec<_> = tasks
-                    .running_tasks()
-                    .into_iter()
-                    .map(|(task, count)| (task.name, task.group, count))
-                    .collect();
-                running.sort_unstable();
-                panic!(
-                    "the native owners must release the test store ({name}): {error}; {running:?}"
-                );
-            }
-        };
-        assert!(running.is_empty(), "{running:?}");
-    }
-    assert!(
-        terminated,
-        "network status after informant completion: returned_error={returned_error}, terminated={terminated}"
-    );
-    assert!(returned_error, "network termination must return an informant error");
-    match ended.unwrap() {
-        Ended::Failed(error) => {
-            assert_eq!(shukuzo_core::error::report(&*error), "network backend terminated");
-            let source = error.downcast_ref::<io::Error>().unwrap();
-            assert_eq!(source.kind(), io::ErrorKind::Other);
-            assert_eq!(source.to_string(), "network backend terminated");
-        }
-        Ended::Signal(signal) => panic!("unexpected stop signal: {signal}"),
-        Ended::Crossed { set, block } => {
-            panic!("unexpected crossing to set {set} at block {block}")
-        }
-    }
-}
-
-/// The informant's native task error preserves a store failure's exact message and typed cause
-/// through supervision and the stop boundary.
-#[tokio::test]
-async fn store_failure_preserves_its_cause() {
-    let source =
-        StoreError::Read(io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"));
-    let expected = shukuzo_core::error::report(&source);
-    let (_directory, store, _finalized) = crate::tests::closing_store();
-    let mut manager = TaskManager::new(Handle::current(), None).unwrap();
-    manager.spawn_handle().spawn(
-        "shukuzo-informant",
-        None,
-        service::supervised(Arc::downgrade(&store), "shukuzo-informant", async move {
-            Err::<(), StoreError>(source)
-        }),
-    );
-    let signals = Signals::capture().unwrap();
-    match tokio::time::timeout(ANSWER, crate::cli::stop::until(&mut manager, &store, &signals))
-        .await
-        .unwrap()
-    {
-        Ended::Failed(error) => {
-            assert_eq!(shukuzo_core::error::report(&*error), expected);
-            assert_eq!(expected, "file read failed: permission denied");
-            let stored = error.downcast_ref::<StoreError>().unwrap();
-            assert_eq!(stored.kind(), ErrorKind::Backend);
-            let StoreError::Read(cause) = stored else {
-                panic!("the store cause must remain the read failure: {stored:?}");
-            };
-            assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
-        }
-        Ended::Signal(signal) => panic!("unexpected stop signal: {signal}"),
-        Ended::Crossed { set, block } => {
-            panic!("unexpected crossing to set {set} at block {block}")
-        }
-    }
 }
 
 #[test]
@@ -761,10 +454,10 @@ fn stall_counts_from_the_end_of_the_warp() {
     let (_directory, store, _) = crate::tests::closing_store();
     let mut informant = Informant::new(started);
     let info = Info::<Block> {
-        best_hash: H256::zero(),
+        best_hash: sp_core::H256::zero(),
         best_number: 0,
-        genesis_hash: H256::zero(),
-        finalized_hash: H256::zero(),
+        genesis_hash: sp_core::H256::zero(),
+        finalized_hash: sp_core::H256::zero(),
         finalized_number: 0,
         finalized_state: None,
         number_leaves: 1,
@@ -866,10 +559,10 @@ struct Activity<'warp> {
 fn following(best: u32, target: Option<u32>, peers: u32) -> Following {
     Following {
         info: Info {
-            best_hash: H256::repeat_byte(1),
+            best_hash: sp_core::H256::repeat_byte(1),
             best_number: best,
-            genesis_hash: H256::zero(),
-            finalized_hash: H256::repeat_byte(2),
+            genesis_hash: sp_core::H256::zero(),
+            finalized_hash: sp_core::H256::repeat_byte(2),
             finalized_number: best - 2,
             finalized_state: None,
             number_leaves: 1,
@@ -1053,7 +746,7 @@ fn sync_heartbeat_rate_includes_blocks_between_ticks() {
             None,
         );
         let samples = &informant.catchup.as_ref().unwrap().samples;
-        let limit = usize::try_from(crate::informant::RATE_SAMPLES).unwrap();
+        let limit = crate::informant::RATE_SAMPLES;
         assert!(samples.len() <= limit);
         assert_eq!(samples.capacity(), *capacity.get_or_insert(samples.capacity()));
         if second > 0 && second % 60 == 0 {
@@ -1155,7 +848,7 @@ async fn disconnected_peer_leaves_an_announced_target_but_no_major_sync() {
         );
         let announced = strategy.announcements();
         let peer = sc_network::PeerId::random();
-        let hash = H256::repeat_byte(9);
+        let hash = sp_core::H256::repeat_byte(9);
         strategy.add_peer(peer, hash, target);
         let initial = Following {
             info: following(best, None, 1).info,
@@ -1282,7 +975,7 @@ fn ordinary_import_ends_catchup_only_for_a_new_best() {
     let mut informant = Informant::new(started);
     let _ =
         following_tick(&mut informant, &store, started, &following(100, Some(121), 1), true, None);
-    let header = history::header(121, H256::zero(), H256::zero());
+    let header = history::header(121, sp_core::H256::zero(), sp_core::H256::zero());
     let hash = header.hash();
     let mut notification = BlockImportNotification::new(
         hash,

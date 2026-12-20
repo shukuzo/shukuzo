@@ -265,7 +265,7 @@ pub fn null_column(
     charge: &mut crate::memory::Charge,
 ) -> Result<ArrayRef, DecodeError> {
     admission::builder(charge, data, ARROW)?;
-    admission::growth(charge, data, rows, ARROW)?;
+    admission::grow(charge, admission::coefficient(data, ARROW), rows)?;
     Ok(arrow::array::new_null_array(data, rows))
 }
 

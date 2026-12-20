@@ -13,32 +13,9 @@ type Case = (logical_expr::Expr, fn(u32) -> bool);
 
 #[test]
 fn exact_block_integer_filters() {
-    for (filter, expected) in [
-        (logical_expr::col("block").gt(logical_expr::lit(0_u32)), 1..=u32::MAX),
-        (logical_expr::col("block").lt(logical_expr::lit(u32::MAX)), 0..=u32::MAX - 1),
-        (
-            logical_expr::col("block").lt(logical_expr::lit(0_u32)),
-            core::ops::RangeInclusive::new(1, 0),
-        ),
-        (
-            logical_expr::col("block").gt(logical_expr::lit(u32::MAX)),
-            core::ops::RangeInclusive::new(1, 0),
-        ),
-        (logical_expr::lit(7_u32).lt(logical_expr::col("block")), 8..=u32::MAX),
-        (
-            logical_expr::col("block").between(logical_expr::lit(4_u32), logical_expr::lit(9_u32)),
-            4..=9,
-        ),
-        (
-            logical_expr::col("block")
-                .gt_eq(logical_expr::lit(4_u32))
-                .and(logical_expr::col("block").lt_eq(logical_expr::lit(9_u32))),
-            4..=9,
-        ),
-    ] {
-        assert_eq!(crate::block::exact_bounds(&filter, "block", 0..=u32::MAX), Some(expected));
-    }
     let cases: &[Case] = &[
+        (logical_expr::col("block").lt(logical_expr::lit(0_u32)), |_| false),
+        (logical_expr::col("block").gt(logical_expr::lit(u32::MAX)), |_| false),
         (logical_expr::col("block").gt(logical_expr::lit(0_u32)), |block| block > 0),
         (logical_expr::col("block").lt(logical_expr::lit(u32::MAX)), |block| block < u32::MAX),
         (logical_expr::col("block").gt_eq(logical_expr::lit(4_u32)), |block| block >= 4),
@@ -69,7 +46,8 @@ fn exact_block_integer_filters() {
     ];
     for blocks in [0..=0, 0..=3, 4..=9, 5..=8, 7..=7, 8..=12, u32::MAX - 2..=u32::MAX] {
         for (filter, predicate) in cases {
-            let selected = crate::block::exact_bounds(filter, "block", blocks.clone()).unwrap();
+            assert!(crate::block::exact_number_filter(filter, "block"));
+            let selected = crate::block::narrowed_bounds(filter, "block", blocks.clone()).unwrap();
             assert!(
                 selected.is_empty()
                     || (blocks.contains(selected.start()) && blocks.contains(selected.end())),
@@ -184,15 +162,6 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
     let or_hull = logical_expr::col("block")
         .eq(logical_expr::lit(5_u32))
         .or(logical_expr::col("block").eq(logical_expr::lit(9_u32)));
-    for filter in [&in_hull, &or_hull] {
-        assert!(!crate::block::exact_number_filter(filter, "block"), "{filter}");
-        assert_eq!(crate::block::exact_bounds(filter, "block", 0..=u32::MAX), None, "{filter}");
-        assert_eq!(
-            crate::block::narrowed_bounds(filter, "block", 0..=u32::MAX),
-            Some(5..=9),
-            "{filter}"
-        );
-    }
     for filter in [
         logical_expr::col("block").between(logical_expr::lit(1_u32), logical_expr::lit(3_u32)),
         logical_expr::col("block").not_eq(logical_expr::lit(2_u32)),
@@ -200,6 +169,7 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
             .eq(logical_expr::lit(1_u32))
             .or(logical_expr::col("block").eq(logical_expr::lit(3_u32))),
         in_hull,
+        or_hull,
         logical_expr::col("block").gt(logical_expr::lit(0.5_f64)),
         logical_expr::col("timestamp"),
         logical_expr::col("timestamp")
@@ -270,7 +240,8 @@ fn widening_casts_and_single_side_and_narrow_block_spans() {
         ),
         (cast_u64.between(logical_expr::lit(2_u64), logical_expr::lit(6_u64)), 2..=6),
     ] {
-        assert_eq!(crate::block::exact_bounds(&filter, "block", 0..=u32::MAX), Some(expected));
+        assert!(crate::block::exact_number_filter(&filter, "block"));
+        assert_eq!(crate::block::narrowed_bounds(&filter, "block", 0..=u32::MAX), Some(expected));
     }
     let mixed = logical_expr::col("block")
         .between(logical_expr::lit(4_u32), logical_expr::lit(9_u32))

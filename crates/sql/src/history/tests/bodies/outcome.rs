@@ -1087,7 +1087,8 @@ async fn an_earlier_event_cannot_add_a_removed_field_to_the_selected_type() {
         let (directory, store, _, _) =
             tests::imported(states, [Vec::new(), vec![body()], Vec::new()], None, &[], false);
         let session = tests::session(&store, 64 << 20).await;
-        refusal(&session, sql, &["blocks 4095 to 4095", "declaration at block 4094"]).await;
+        refusal(&session, sql, &["blocks 4094 to 4094", "at block 4095 the declaration changes"])
+            .await;
         let _ = session.prepare(&format!("EXPLAIN {selected}"), Vec::new(), false).await.unwrap();
         let error = tests::first_error(&session, selected).await;
         assert_eq!(

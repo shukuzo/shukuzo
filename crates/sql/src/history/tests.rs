@@ -1,6 +1,5 @@
 mod kept_order;
 mod ordering;
-mod session;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +9,7 @@ use arrow::datatypes::{Decimal256Type, Int64Type, UInt32Type, i256};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{
     CatalogProvider as _, CatalogProviderList as _, MemoryCatalogProvider,
-    MemoryCatalogProviderList, MemorySchemaProvider,
+    MemoryCatalogProviderList, MemorySchemaProvider, TableProvider as _,
 };
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, ScalarValue};
@@ -19,7 +18,6 @@ use datafusion::execution::FunctionRegistry as _;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::ExprSchemable as _;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::SessionContext;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -59,7 +57,7 @@ pub(crate) mod bodies;
 mod captures;
 mod chains;
 mod defaults;
-mod demand;
+pub(crate) mod demand;
 mod documented;
 mod head;
 mod point_read;
@@ -69,7 +67,7 @@ pub(crate) mod runtimes;
 #[path = "../../tests/sql/slice.rs"]
 pub(crate) mod slice;
 mod status;
-mod tables;
+pub(crate) mod tables;
 #[expect(trivial_numeric_casts, reason = "the derived Encode casts each variant index to usize")]
 mod tree;
 #[expect(trivial_numeric_casts, reason = "the derived Encode casts each variant index to usize")]
@@ -164,7 +162,7 @@ async fn sessions_from_one_template_keep_their_registrations() {
     finish().await;
 }
 
-async fn session(store: &Arc<Store>, bytes: usize) -> Session {
+pub(crate) async fn session(store: &Arc<Store>, bytes: usize) -> Session {
     Session::try_new(
         &Head::new(Arc::clone(store)),
         store.authority_set().head().unwrap().clone(),
@@ -212,7 +210,7 @@ async fn first_error(session: &Session, sql: &str) -> DataFusionError {
 }
 
 /// Plans `sql` without parameters and collects its rows in the plan's schema.
-async fn rows(session: &mut Session, sql: &str) -> RecordBatch {
+pub(crate) async fn rows(session: &mut Session, sql: &str) -> RecordBatch {
     let plan = session
         .prepare(sql, Vec::new(), false)
         .await
@@ -407,7 +405,42 @@ fn fields(
     }
 }
 
-fn code(pallets: Vec<v14::PalletMetadata>) -> Vec<u8> {
+pub(crate) fn entry(
+    name: &'static str,
+    ty: v14::StorageEntryType,
+    default: Option<Vec<u8>>,
+) -> v14::StorageEntryMetadata {
+    let (modifier, default) = match default {
+        Some(bytes) => (v14::StorageEntryModifier::Default, bytes),
+        None => (v14::StorageEntryModifier::Optional, Vec::new()),
+    };
+    v14::StorageEntryMetadata { name, modifier, ty, default, docs: Vec::new() }
+}
+
+pub(crate) fn pallet(
+    identity: (&'static str, u8),
+    prefix: &'static str,
+    entries: Vec<v14::StorageEntryMetadata>,
+) -> v14::PalletMetadata {
+    let (name, index) = identity;
+    v14::PalletMetadata {
+        name,
+        storage: Some(v14::PalletStorageMetadata { prefix, entries }),
+        calls: None,
+        event: None,
+        constants: Vec::new(),
+        error: None,
+        index,
+    }
+}
+
+fn map_key(pallet: &str, id: u32) -> Vec<u8> {
+    let prefix = frame_decode::storage::encode_storage_key_prefix(pallet, "Map");
+    let id = id.to_le_bytes();
+    [&prefix[..], &sp_core::hashing::blake2_128(&id), &id].concat()
+}
+
+pub(crate) fn code(pallets: Vec<v14::PalletMetadata>) -> Vec<u8> {
     let metadata: RuntimeMetadataPrefixed = runtime::pallets_metadata(pallets);
     runtime::metadata_code(1, 1, metadata)
 }
@@ -450,32 +483,25 @@ fn raw_states(
 /// A runtime declaring `Ledger.Map`, a map of u32 to u32, and `Ledger.Blobs`, a map of u32 to
 /// bytes.
 fn ledger_map() -> Vec<u8> {
-    let map = |name, value| v14::StorageEntryMetadata {
-        name,
-        modifier: v14::StorageEntryModifier::Optional,
-        ty: v14::StorageEntryType::Map {
-            hashers: vec![v14::StorageHasher::Identity],
-            key: scale_info::meta_type::<u32>(),
-            value,
-        },
-        default: Vec::new(),
-        docs: Vec::new(),
+    let map = |name, value| {
+        entry(
+            name,
+            v14::StorageEntryType::Map {
+                hashers: vec![v14::StorageHasher::Identity],
+                key: scale_info::meta_type::<u32>(),
+                value,
+            },
+            None,
+        )
     };
-    code(vec![v14::PalletMetadata {
-        name: "Ledger",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Ledger",
-            entries: vec![
-                map("Map", scale_info::meta_type::<u32>()),
-                map("Blobs", scale_info::meta_type::<Vec<u8>>()),
-            ],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 0,
-    }])
+    code(vec![pallet(
+        ("Ledger", 0),
+        "Ledger",
+        vec![
+            map("Map", scale_info::meta_type::<u32>()),
+            map("Blobs", scale_info::meta_type::<Vec<u8>>()),
+        ],
+    )])
 }
 
 /// `Ledger.Map` holding `count` keys from genesis through block 2.
@@ -706,18 +732,21 @@ pub(crate) fn peer<F: FnOnce(&shukuzo_store::chain::extension::Extension) -> Pru
     (directory, store)
 }
 
-/// The values of the metric `name` in the nodes of `plan`, one for each partition a node executed.
+/// Counts (the denominator for ratios) of the metric `name` in the nodes of `plan`, one for each partition a node executed.
 fn metric(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Vec<usize> {
     let mut values = Vec::new();
     let _ = plan
         .apply(|node| {
             if let Some(metrics) = node.metrics() {
-                values.extend(
-                    metrics
-                        .iter()
-                        .filter(|metric| metric.value().name() == name)
-                        .map(|metric| metric.value().as_usize()),
-                );
+                values.extend(metrics.iter().filter(|metric| metric.value().name() == name).map(
+                    |metric| match metric.value() {
+                        datafusion::physical_plan::metrics::MetricValue::Ratio {
+                            name: _,
+                            ratio_metrics,
+                        } => ratio_metrics.total(),
+                        value => value.as_usize(),
+                    },
+                ));
             }
             Ok(TreeNodeRecursion::Continue)
         })
@@ -725,20 +754,32 @@ fn metric(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Vec<usize> {
     values
 }
 
+async fn measured(session: &Session, sql: &str) -> Arc<dyn ExecutionPlan> {
+    let (plan, stream) = executed(session, sql).await;
+    let _ = datafusion::physical_plan::common::collect(stream).await.unwrap();
+    plan
+}
+
 /// The physical plan of `sql` in `session`, and the stream that executes it.
-async fn executed(
+pub(crate) async fn executed(
     session: &Session,
     sql: &str,
 ) -> (Arc<dyn ExecutionPlan>, datafusion::physical_plan::SendableRecordBatchStream) {
     let (plan, _statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
     let frame = DataFrame::new(session.state().clone(), plan);
+    execution(frame).await
+}
+
+async fn execution(
+    frame: DataFrame,
+) -> (Arc<dyn ExecutionPlan>, datafusion::physical_plan::SendableRecordBatchStream) {
     let context = Arc::new(frame.task_ctx());
     let physical = frame.create_physical_plan().await.unwrap();
     let stream = datafusion::physical_plan::execute_stream(Arc::clone(&physical), context).unwrap();
     (physical, stream)
 }
 
-async fn count(context: &SessionContext, sql: &str) -> i64 {
+pub(crate) async fn count(context: &SessionContext, sql: &str) -> i64 {
     let batches = context.sql(sql).await.unwrap().collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let column = batches[0].column(0).as_primitive::<Int64Type>();
@@ -825,35 +866,30 @@ async fn dropped_stream_stops_producer() {
     let requests = crate::probe::tests::Watch::requests(&socket);
     let client = Arc::new(crate::boundary::Client::connect(socket).unwrap().unwrap());
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let history =
-        Arc::new(history::Capture::history(&client, &entry, 4093..=4095, "tables").unwrap());
-    let owner = Arc::downgrade(&history);
+    let owner = Arc::downgrade(&client);
     let schema = shukuzo_store::schema::raw("key", "value");
     let source = history::HistoryTable {
         inputs: vec![history::Input {
             typed: None,
-            read: history::Read::Range {
-                source: history::Source::Captured(history),
-                kind: file::Storage::Changes(entry),
-                blocks: 4093..=4095,
-            },
+            read: history::Read::Range { kind: file::Storage::Changes(entry), blocks: 4093..=4095 },
         }],
         schema,
         selection: None,
         ss58: None,
-        client: None,
+        client,
     };
-    let mut stream = PartitionStream::execute(&source, context.task_ctx());
+    let plan = source.scan(session.state(), None, &[], None).await.unwrap();
+    let mut stream = plan.execute(0, context.task_ctx()).unwrap();
+    drop(plan);
     drop(source);
     let first = stream.next().await.unwrap().unwrap();
     assert!(first.num_rows() > 0 && first.num_rows() * 3 < 2 * count as usize);
     drop(first);
-    assert!(owner.upgrade().is_some());
+    let client = owner.upgrade().unwrap();
     let before = requests.passes();
     drop(stream);
-    assert!(owner.upgrade().is_none());
-    // The abandoned scan and its history close while the statement is still open.
-    assert_eq!(requests.passes(), before + 2);
+    // The file history was released when its cursor opened.
+    assert_eq!(requests.passes(), before + 1);
     drop(client);
     server.join().unwrap().unwrap();
 }
@@ -930,24 +966,15 @@ async fn history_reads_hold_bounded_native_batches() {
 
 #[tokio::test]
 async fn open_typed_reads_hold_bounded_batches() {
-    let code = code(vec![v14::PalletMetadata {
-        name: "Wide",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Wide",
-            entries: vec![v14::StorageEntryMetadata {
-                name: "Items",
-                modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Wide>>()),
-                default: Vec::new(),
-                docs: Vec::new(),
-            }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 8,
-    }]);
+    let code = code(vec![pallet(
+        ("Wide", 8),
+        "Wide",
+        vec![entry(
+            "Items",
+            v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Wide>>()),
+            None,
+        )],
+    )]);
     let key = frame_decode::storage::encode_storage_key_prefix("Wide", "Items").to_vec();
     // reason: one block's decoded rows exceed the pool, so only bounded batches fit it.
     let states: Vec<_> = (0..5_u64)
@@ -1107,7 +1134,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
 #[test]
 fn timestamp_literals_accept_string_views() {
     let text = ScalarValue::new_utf8view("1970-01-01T00:00:01Z");
-    assert_eq!(crate::block::time::value(&text), Some(1_000_000_000));
+    assert_eq!(crate::block::time::value_nanos(&text), Some(1_000_000_000));
 }
 
 #[tokio::test]
@@ -1281,93 +1308,84 @@ async fn history_keeps_writes_at_snapshot_point() {
 
 #[tokio::test]
 async fn typed_points_preserve_values() {
-    let code = code(vec![v14::PalletMetadata {
-        name: "Shapes",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Shapes",
-            entries: vec![
-                v14::StorageEntryMetadata {
-                    name: "Optional",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Option<u32>>()),
-                    default: None::<u32>.encode(),
-                    docs: Vec::new(),
+    let code = code(vec![pallet(
+        ("Shapes", 0),
+        "Shapes",
+        vec![
+            v14::StorageEntryMetadata {
+                name: "Optional",
+                modifier: v14::StorageEntryModifier::Optional,
+                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Option<u32>>()),
+                default: None::<u32>.encode(),
+                docs: Vec::new(),
+            },
+            v14::StorageEntryMetadata {
+                name: "Recursive",
+                modifier: v14::StorageEntryModifier::Optional,
+                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Tree>()),
+                default: Tree::Leaf(0).encode(),
+                docs: Vec::new(),
+            },
+            v14::StorageEntryMetadata {
+                name: "Map",
+                modifier: v14::StorageEntryModifier::Optional,
+                ty: v14::StorageEntryType::Map {
+                    hashers: vec![v14::StorageHasher::Identity],
+                    key: scale_info::meta_type::<u32>(),
+                    value: scale_info::meta_type::<Option<u32>>(),
                 },
-                v14::StorageEntryMetadata {
-                    name: "Recursive",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Tree>()),
-                    default: Tree::Leaf(0).encode(),
-                    docs: Vec::new(),
+                default: None::<u32>.encode(),
+                docs: Vec::new(),
+            },
+            v14::StorageEntryMetadata {
+                name: "Vectors",
+                modifier: v14::StorageEntryModifier::Optional,
+                ty: v14::StorageEntryType::Map {
+                    hashers: vec![v14::StorageHasher::Identity],
+                    key: scale_info::meta_type::<u32>(),
+                    value: scale_info::meta_type::<Vec<Option<u32>>>(),
                 },
-                v14::StorageEntryMetadata {
-                    name: "Map",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Map {
-                        hashers: vec![v14::StorageHasher::Identity],
-                        key: scale_info::meta_type::<u32>(),
-                        value: scale_info::meta_type::<Option<u32>>(),
-                    },
-                    default: None::<u32>.encode(),
-                    docs: Vec::new(),
+                default: Vec::<Option<u32>>::new().encode(),
+                docs: Vec::new(),
+            },
+            v14::StorageEntryMetadata {
+                name: "NullableVectors",
+                modifier: v14::StorageEntryModifier::Optional,
+                ty: v14::StorageEntryType::Map {
+                    hashers: vec![v14::StorageHasher::Identity],
+                    key: scale_info::meta_type::<Option<u32>>(),
+                    value: scale_info::meta_type::<Vec<Option<u32>>>(),
                 },
-                v14::StorageEntryMetadata {
-                    name: "Vectors",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Map {
-                        hashers: vec![v14::StorageHasher::Identity],
-                        key: scale_info::meta_type::<u32>(),
-                        value: scale_info::meta_type::<Vec<Option<u32>>>(),
-                    },
-                    default: Vec::<Option<u32>>::new().encode(),
-                    docs: Vec::new(),
+                default: Vec::<Option<u32>>::new().encode(),
+                docs: Vec::new(),
+            },
+            v14::StorageEntryMetadata {
+                name: "Nested",
+                modifier: v14::StorageEntryModifier::Optional,
+                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Vec<Option<u32>>>>()),
+                default: Vec::<Vec<Option<u32>>>::new().encode(),
+                docs: Vec::new(),
+            },
+            v14::StorageEntryMetadata {
+                name: "Trees",
+                modifier: v14::StorageEntryModifier::Optional,
+                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Tree>>()),
+                default: Vec::<Tree>::new().encode(),
+                docs: Vec::new(),
+            },
+            v14::StorageEntryMetadata {
+                name: "RecursiveKeys",
+                modifier: v14::StorageEntryModifier::Optional,
+                ty: v14::StorageEntryType::Map {
+                    hashers: vec![v14::StorageHasher::Identity],
+                    key: scale_info::meta_type::<Tree>(),
+                    value: scale_info::meta_type::<Tree>(),
                 },
-                v14::StorageEntryMetadata {
-                    name: "NullableVectors",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Map {
-                        hashers: vec![v14::StorageHasher::Identity],
-                        key: scale_info::meta_type::<Option<u32>>(),
-                        value: scale_info::meta_type::<Vec<Option<u32>>>(),
-                    },
-                    default: Vec::<Option<u32>>::new().encode(),
-                    docs: Vec::new(),
-                },
-                v14::StorageEntryMetadata {
-                    name: "Nested",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(
-                        scale_info::meta_type::<Vec<Vec<Option<u32>>>>(),
-                    ),
-                    default: Vec::<Vec<Option<u32>>>::new().encode(),
-                    docs: Vec::new(),
-                },
-                v14::StorageEntryMetadata {
-                    name: "Trees",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Tree>>()),
-                    default: Vec::<Tree>::new().encode(),
-                    docs: Vec::new(),
-                },
-                v14::StorageEntryMetadata {
-                    name: "RecursiveKeys",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Map {
-                        hashers: vec![v14::StorageHasher::Identity],
-                        key: scale_info::meta_type::<Tree>(),
-                        value: scale_info::meta_type::<Tree>(),
-                    },
-                    default: Tree::Leaf(0).encode(),
-                    docs: Vec::new(),
-                },
-            ],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 0,
-    }]);
+                default: Tree::Leaf(0).encode(),
+                docs: Vec::new(),
+            },
+        ],
+    )]);
     let prefix =
         |name: &str| frame_decode::storage::encode_storage_key_prefix("Shapes", name).to_vec();
     let optional = prefix("Optional");
@@ -1647,41 +1665,34 @@ async fn typed_extremes_survive_native_sql() {
     let choices = prefix("Choices");
     for variants in [128_u32, 129, 256] {
         let mut metadata = v14::RuntimeMetadataV14::new(
-            vec![v14::PalletMetadata {
-                name: "Exact",
-                storage: Some(v14::PalletStorageMetadata {
-                    prefix: "Exact",
-                    entries: vec![
-                        v14::StorageEntryMetadata {
-                            name: "Amounts",
-                            modifier: v14::StorageEntryModifier::Optional,
-                            ty: v14::StorageEntryType::Map {
-                                hashers: vec![v14::StorageHasher::Identity],
-                                key: scale_info::meta_type::<u32>(),
-                                value: scale_info::meta_type::<(i128, u128)>(),
-                            },
-                            default: (0_i128, 0_u128).encode(),
-                            docs: Vec::new(),
+            vec![pallet(
+                ("Exact", 0),
+                "Exact",
+                vec![
+                    v14::StorageEntryMetadata {
+                        name: "Amounts",
+                        modifier: v14::StorageEntryModifier::Optional,
+                        ty: v14::StorageEntryType::Map {
+                            hashers: vec![v14::StorageHasher::Identity],
+                            key: scale_info::meta_type::<u32>(),
+                            value: scale_info::meta_type::<(i128, u128)>(),
                         },
-                        v14::StorageEntryMetadata {
-                            name: "Choices",
-                            modifier: v14::StorageEntryModifier::Optional,
-                            ty: v14::StorageEntryType::Map {
-                                hashers: vec![v14::StorageHasher::Identity],
-                                key: scale_info::meta_type::<u32>(),
-                                value: scale_info::meta_type::<Option<Option<Variant>>>(),
-                            },
-                            default: vec![0],
-                            docs: Vec::new(),
+                        default: (0_i128, 0_u128).encode(),
+                        docs: Vec::new(),
+                    },
+                    v14::StorageEntryMetadata {
+                        name: "Choices",
+                        modifier: v14::StorageEntryModifier::Optional,
+                        ty: v14::StorageEntryType::Map {
+                            hashers: vec![v14::StorageHasher::Identity],
+                            key: scale_info::meta_type::<u32>(),
+                            value: scale_info::meta_type::<Option<Option<Variant>>>(),
                         },
-                    ],
-                }),
-                calls: None,
-                event: None,
-                constants: Vec::new(),
-                error: None,
-                index: 0,
-            }],
+                        default: vec![0],
+                        docs: Vec::new(),
+                    },
+                ],
+            )],
             v14::ExtrinsicMetadata {
                 ty: scale_info::meta_type::<UncheckedExtrinsic<(), (), (), ()>>(),
                 version: 4,
@@ -1971,12 +1982,6 @@ async fn bounded_changes(
     result
 }
 
-/// The versions of `entry` that `rows` hold.
-pub(crate) fn versions<'row>(entry: &Entry, rows: &'row [file::Row]) -> Vec<file::Version<'row>> {
-    let body = matches!(entry, Entry::Extrinsics);
-    rows.iter().map(|row| if body { row.body_version() } else { row.version() }.unwrap()).collect()
-}
-
 fn write_states() -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
     let runtime = code(Vec::new());
     [
@@ -2078,11 +2083,7 @@ fn fixture_read(
         .into_iter()
         .map(|(kind, blocks)| history::Input {
             typed: typed.clone(),
-            read: history::Read::Range {
-                source: history::Source::Captured(Arc::clone(&captured)),
-                kind,
-                blocks,
-            },
+            read: history::Read::Range { kind, blocks },
         })
         .collect();
     Ok((blocks, history::scan(statement, &schema, inputs)?))
@@ -2096,16 +2097,12 @@ fn recipe(
     let source = &scan.source;
     let typed = source.inputs.first().unwrap().typed.as_ref().unwrap();
     let mut decoding = history::decode::Decoding {
-        scan: Some(scan),
+        scan,
         active,
-        paths: source.selection.as_ref().and_then(|(paths, _)| paths.as_deref()),
-        fields: &source.schema,
         decoded: shukuzo_core::memory::Charge::default(),
         batch_size: core::num::NonZeroUsize::MIN,
-        ss58: source.ss58,
         errors: None,
         point_block: None,
-        client: source.client.as_deref(),
     };
     decoding.recipe(typed, block).unwrap()
 }
@@ -2213,219 +2210,6 @@ pub(crate) fn table(
     let table =
         crate::status::table(statement, plan, Some(BTreeSet::from([entry])), blocks.clone())?;
     Ok((blocks, table))
-}
-
-#[test]
-fn integer_arithmetic_reports_overflow_before_returning_values() {
-    let (_directory, store, _, _document) = store(1, None);
-    for sql in [
-        "SELECT CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED)",
-        "SELECT CAST(18446744073709551615 AS BIGINT UNSIGNED) * CAST(2 AS BIGINT UNSIGNED)",
-        "SELECT v.x + CAST(1 AS BIGINT UNSIGNED) FROM (VALUES (CAST(18446744073709551615 AS BIGINT UNSIGNED))) v(x)",
-        "SELECT key FROM keys(CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED)) WHERE block = 4094",
-    ] {
-        let session = futures::executor::block_on(session(&store, 64 << 20));
-        let error = match session.execute(sql, Vec::new()) {
-            Err(error) => format!("{error}"),
-            Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
-        };
-        assert!(error.to_ascii_lowercase().contains("overflow"), "{sql}: {error}");
-    }
-    let query = "SELECT CAST(0 AS BIGINT UNSIGNED) - CAST(1 AS BIGINT UNSIGNED), \
-                 CAST(0 AS INT UNSIGNED) - CAST(4294967295 AS INT UNSIGNED), \
-                 x - y, y - x, sum(x - y) OVER () \
-                 FROM (VALUES (CAST(0 AS BIGINT UNSIGNED), \
-                 CAST(18446744073709551615 AS BIGINT UNSIGNED))) AS t(x, y)";
-    let session = futures::executor::block_on(session(&store, 64 << 20));
-    let mut reader = session.execute(query, Vec::new()).unwrap();
-    let batch = reader.next().unwrap().unwrap();
-    let max = i128::from(u64::MAX);
-    assert_eq!(batch.num_rows(), 1);
-    assert_eq!(
-        ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
-        ScalarValue::Decimal128(Some(-1), 20, 0)
-    );
-    assert_eq!(
-        ScalarValue::try_from_array(batch.column(1), 0).unwrap(),
-        ScalarValue::Int64(Some(-i64::from(u32::MAX)))
-    );
-    for (column, expected) in [(2, -max), (3, max)] {
-        assert_eq!(
-            ScalarValue::try_from_array(batch.column(column), 0).unwrap(),
-            ScalarValue::Decimal128(Some(expected), 20, 0)
-        );
-    }
-    assert_eq!(batch.column(4).as_primitive::<arrow::datatypes::Decimal128Type>().value(0), -max);
-    assert!(reader.next().is_none());
-}
-
-#[tokio::test]
-async fn using_columns_keep_their_common_type() {
-    let (_directory, store, _, _) = store(1, Some(42));
-    let mut session = session(&store, 64 << 20).await;
-    let joined = "FROM (VALUES (8870605, 1, 0)) AS c(block, extrinsic, call)
-                  JOIN (VALUES (8870605, 1)) AS e(block, extrinsic) USING (block, extrinsic)";
-    let address = AccountId32::new([7; 32]).to_ss58check_with_version(42_u16.into());
-    for (sql, expected) in [
-        (
-            String::from(
-                "SELECT CAST(block AS VARCHAR) AS block FROM (VALUES (1)) AS t(block)
-                 ORDER BY block = '1'",
-            ),
-            ScalarValue::Utf8(Some(String::from("1"))),
-        ),
-        (
-            format!("SELECT block = 8870605 {joined} WHERE c.block = 8870605 AND call = 0"),
-            ScalarValue::Boolean(Some(true)),
-        ),
-        (
-            format!("SELECT block / 1e9 {joined}"),
-            ScalarValue::Decimal128(Some(88_706_050_000_000), 36, 16),
-        ),
-        (
-            format!("SELECT (block + 1) / 1e9 {joined}"),
-            ScalarValue::Decimal128(Some(88_706_060_000_000), 36, 16),
-        ),
-        (
-            String::from(
-                "WITH t AS (SELECT CAST(0 AS BIGINT UNSIGNED) AS block)
-                 SELECT block - CAST(1 AS BIGINT UNSIGNED) FROM t a JOIN t b USING (block)",
-            ),
-            ScalarValue::Decimal128(Some(-1), 20, 0),
-        ),
-        (
-            format!(
-                "WITH accounts AS (SELECT from_ss58('{address}') AS account)
-                 SELECT account = '0x{}' AND account = from_ss58('{address}')
-                 FROM accounts a JOIN accounts b USING (account)",
-                "07".repeat(32)
-            ),
-            ScalarValue::Boolean(Some(true)),
-        ),
-    ] {
-        let batch = rows(&mut session, &sql).await;
-        assert_eq!(batch.num_rows(), 1, "{sql}");
-        assert_eq!(ScalarValue::try_from_array(batch.column(0), 0).unwrap(), expected, "{sql}");
-    }
-    let mixed = "FROM (SELECT 1 AS block) a JOIN (SELECT CAST(1 AS INT) AS block) b USING (block)";
-    for sql in [
-        format!("SELECT c.block {joined} WHERE block = 8870605 AND call = 0"),
-        format!("SELECT block = 1 {mixed}"),
-        format!("SELECT block / 1e9 {mixed}"),
-        String::from(
-            "SELECT block FROM (VALUES (1)) AS c(block)
-             JOIN (VALUES (1)) AS e(block) ON c.block = e.block",
-        ),
-    ] {
-        let error = session.prepare(&sql, Vec::new(), false).await.unwrap_err();
-        assert_eq!(
-            crate::error::wording(&error).to_string(),
-            "column block is in more than one relation",
-            "{sql}"
-        );
-    }
-}
-
-#[test]
-fn unsigned_differences_use_the_bound_parameter_type() {
-    let (_directory, store) = genesis_store(1);
-    let mut results = Vec::new();
-    for (sql, value) in [
-        ("SELECT CAST(0 AS BIGINT UNSIGNED) - $1", ScalarValue::UInt64(Some(1))),
-        ("SELECT block - $1 FROM blocks WHERE block = 0", ScalarValue::UInt32(Some(1))),
-        ("SELECT CAST(0 AS BIGINT UNSIGNED) - $1", ScalarValue::UInt64(Some(0))),
-        ("SELECT CAST(0 AS BIGINT) - $1", ScalarValue::Int64(Some(-1))),
-    ] {
-        let session = futures::executor::block_on(session(&store, 64 << 20));
-        let result = session.execute(sql, vec![value.into()]);
-        results.push(
-            result
-                .and_then(|mut rows| {
-                    ScalarValue::try_from_array(rows.next().unwrap()?.column(0), 0)
-                })
-                .map_err(|error| error.to_string()),
-        );
-    }
-    assert_eq!(
-        results,
-        [
-            Ok(ScalarValue::Decimal128(Some(-1), 20, 0)),
-            Ok(ScalarValue::Int64(Some(-1))),
-            Ok(ScalarValue::Decimal128(Some(0), 20, 0)),
-            Ok(ScalarValue::Int64(Some(1))),
-        ]
-    );
-}
-
-#[test]
-fn integer_sums_use_exact_decimals() {
-    let (_directory, store, _, _document) = store(1, None);
-    for (selection, suffix, expected) in [
-        ("sum(x)", "", 36_893_488_147_419_103_230_i128),
-        ("sum(distinct x)", " GROUP BY g", 18_446_744_073_709_551_615_i128),
-        ("sum(x) OVER (PARTITION BY g)", " LIMIT 1", 36_893_488_147_419_103_230_i128),
-        (
-            "sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)",
-            " LIMIT 1",
-            36_893_488_147_419_103_230_i128,
-        ),
-    ] {
-        let sql = format!(
-            "SELECT {selection} FROM (VALUES (1, CAST(18446744073709551615 AS BIGINT UNSIGNED)), (1, CAST(18446744073709551615 AS BIGINT UNSIGNED))) AS v(g, x){suffix}"
-        );
-        let session = futures::executor::block_on(session(&store, 64 << 20));
-        let mut reader = session.execute(&sql, Vec::new()).unwrap();
-        let batch = reader.next().unwrap().unwrap();
-        assert_eq!(batch.num_rows(), 1, "{sql}");
-        assert_eq!(
-            ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
-            ScalarValue::Decimal128(Some(expected), 38, 0),
-            "{sql}"
-        );
-        assert!(reader.next().is_none(), "{sql}");
-    }
-}
-
-#[test]
-fn sql_rejects_ambiguous_struct_member_names() {
-    let (_directory, store, _, _document) = store(1, None);
-    for sql in [
-        "SELECT named_struct('name', 1, 'name', 2)",
-        "SELECT {'name': 1, 'name': 2}",
-        "SELECT get_field(named_struct('name', 1, 'name', 2), 'name')",
-    ] {
-        let session = futures::executor::block_on(session(&store, 64 << 20));
-        let error = match session.execute(sql, Vec::new()) {
-            Err(error) => format!("{error}"),
-            Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
-        };
-        assert!(error.contains("duplicate struct member \"name\""), "{sql}: {error}");
-    }
-}
-
-#[test]
-fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
-    let (_directory, store, _, _document) = store(1, None);
-    let statement = futures::executor::block_on(session(&store, 64 << 20));
-    let sql = "SELECT sum(x) FROM (VALUES (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0))), (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0)))) v(x)";
-    let mut reader = statement.execute(sql, Vec::new()).unwrap();
-    let batch = reader.next().unwrap().unwrap();
-    assert_eq!(batch.num_rows(), 1);
-    let expected = "680564733841876926926749214863536422910".parse::<i256>().unwrap();
-    assert_eq!(
-        ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
-        ScalarValue::Decimal256(Some(expected), 49, 0)
-    );
-    assert!(reader.next().is_none());
-    drop(reader);
-
-    let statement = futures::executor::block_on(session(&store, 64 << 20));
-    let sql = "SELECT sum(DISTINCT x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2), (3)) v(x)";
-    let error = match statement.execute(sql, Vec::new()) {
-        Err(error) => format!("{error}"),
-        Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
-    };
-    assert!(error.contains("SUM(DISTINCT) over sliding window frames"), "{error}");
 }
 
 async fn ordered_rows(session: &Session, sql: &str) -> RecordBatch {

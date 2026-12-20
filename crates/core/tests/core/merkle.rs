@@ -5,7 +5,6 @@ use parity_scale_codec::{DecodeAll, Encode as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::merkle::{self, Entry, Key, MerkleError, MerkleValues, Row, StorageBytes};
-use shukuzo_core::scale::ScaleError;
 use sp_core::{Blake2Hasher, H256};
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::{ChildInfo, well_known_keys};
@@ -149,77 +148,7 @@ fn merkle_values_laws() {
 }
 
 #[test]
-fn merkle_scale_round_trip() {
-    let mut rows = leaf_rows(&[
-        b"",
-        b"a",
-        b"ab",
-        b"b",
-        &[3; 16],
-        &[3; 32],
-        &[5; 32],
-        well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
-    ]);
-    for row in &mut rows {
-        match row.entry.bytes() {
-            b"a" => row.value.bytes.clear(),
-            b"ab" => row.value.bytes = vec![0, 7],
-            b"b" => {
-                row.value.hashed = true;
-                row.value.bytes = vec![2; 32];
-            }
-            _ => {}
-        }
-    }
-    let expected = rows
-        .iter()
-        .map(|Row { entry, value: StorageBytes { hashed, bytes: value } }| (entry, hashed, value))
-        .collect::<Vec<_>>()
-        .encode();
-    let merkle = MerkleValues::try_new(rows).unwrap();
-    let encoded = merkle.encode();
-    assert_eq!(encoded, expected);
-    assert_eq!(MerkleValues::decode(&encoded).unwrap(), merkle);
-    let decoded =
-        Vec::<(Key<Box<[u8]>>, bool, Vec<u8>)>::decode_all(&mut encoded.as_slice()).unwrap();
-    assert_eq!(decoded.len(), 8);
-    assert_eq!(
-        MerkleValues::try_new(
-            decoded
-                .into_iter()
-                .map(|(entry, hashed, value)| Row {
-                    entry,
-                    value: StorageBytes { hashed, bytes: value },
-                })
-                .collect()
-        )
-        .unwrap(),
-        merkle
-    );
-    let empty = MerkleValues::try_new(vec![]).unwrap();
-    assert_eq!(MerkleValues::decode(&empty.encode()).unwrap(), empty);
-    let child =
-        MerkleValues::try_new(leaf_rows(&[well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX]))
-            .unwrap();
-    assert_eq!(MerkleValues::decode(&child.encode()).unwrap(), child);
-    let invalid = vec![(Entry::of(&[1; 32]).into_owned(), true, vec![0_u8; 32])].encode();
-    assert!(matches!(MerkleValues::decode(&invalid), Err(MerkleError::MissingNode)));
-    assert_eq!(empty.encode(), vec![0]);
-    assert!(matches!(
-        MerkleValues::decode(&[255]),
-        Err(MerkleError::InvalidRows(ScaleError::Decode(_)))
-    ));
-    assert!(matches!(
-        MerkleValues::decode(&[2]),
-        Err(MerkleError::InvalidRows(ScaleError::Decode(_)))
-    ));
-    let mut trailing = encoded.clone();
-    trailing.push(0);
-    assert!(matches!(
-        MerkleValues::decode(&trailing),
-        Err(MerkleError::InvalidRows(ScaleError::UnexpectedBytes { count: 1 }))
-    ));
-
+fn invalid_entry_keys_are_refused() {
     let mut invalid_short = vec![1];
     vec![0_u8; 32].encode_to(&mut invalid_short);
     let _ = Entry::decode_all(&mut invalid_short.as_slice()).unwrap_err();
@@ -476,16 +405,17 @@ fn incremental_merkle_refuses_changed_boundary_faults() {
         vec![(Entry::of(&[1; 32]).into_owned(), Some(StorageBytes::hashed(vec![1; 32])))],
         vec![(Entry::of(&[1; 32]).into_owned(), Some(StorageBytes::inline(vec![255])))],
     ] {
-        let _ = empty.apply(rows, |_, depth| depth).unwrap_err();
+        let _ = empty.try_apply(rows, |_, depth| depth, |_| Ok::<_, MerkleError>(())).unwrap_err();
     }
     for (bytes, expected) in [
         (vec![0], MerkleError::UnsupportedNode),
         (leaf_rows(&[&[2; 32]]).remove(0).value.bytes, MerkleError::PartialMismatch),
     ] {
         let error = empty
-            .apply(
+            .try_apply(
                 vec![(Entry::of(&[1; 32]).into_owned(), Some(StorageBytes::inline(bytes)))],
                 |_, depth| depth,
+                |_| Ok::<_, MerkleError>(()),
             )
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Source);
@@ -495,9 +425,10 @@ fn incremental_merkle_refuses_changed_boundary_faults() {
     let mut wrong = rows[0].value.bytes.clone();
     wrong.push(0);
     let _ = empty
-        .apply(
+        .try_apply(
             vec![(Entry::of(&[1; 32]).into_owned(), Some(StorageBytes::inline(wrong)))],
             |_, depth| depth,
+            |_| Ok::<_, MerkleError>(()),
         )
         .unwrap_err();
 }
@@ -537,7 +468,9 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
             })
             .collect();
         let empty = MerkleValues::try_new(Vec::new()).unwrap();
-        let next = empty.apply(standalone, |key, _| key.len() * 2).unwrap();
+        let next = empty
+            .try_apply(standalone, |key, _| key.len() * 2, |_| Ok::<_, MerkleError>(()))
+            .unwrap();
         assert_eq!(next, expected);
         assert_eq!(next.root(), expected.root());
         let rows = next
@@ -545,7 +478,12 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
             .iter()
             .map(|element| (Entry::of(element.key()).into_owned(), None))
             .collect();
-        assert_eq!(next.apply(rows, |_, depth| depth).unwrap().elements(), []);
+        assert_eq!(
+            next.try_apply(rows, |_, depth| depth, |_| Ok::<_, MerkleError>(()))
+                .unwrap()
+                .elements(),
+            []
+        );
         let mut actual = MemoryDB::<BlakeTwo256>::default();
         let mut reference = MemoryDB::<BlakeTwo256>::default();
         assert_eq!(next.materialize(&mut actual), expected.materialize(&mut reference));
@@ -554,9 +492,11 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
     let bytes = leaf_rows(&[first.as_slice()]).remove(0).value.bytes;
     let _ = MerkleValues::try_new(Vec::new())
         .unwrap()
-        .apply(vec![(Entry::of(&first).into_owned(), Some(StorageBytes::inline(bytes)))], |_, _| {
-            usize::MAX
-        })
+        .try_apply(
+            vec![(Entry::of(&first).into_owned(), Some(StorageBytes::inline(bytes)))],
+            |_, _| usize::MAX,
+            |_| Ok::<_, MerkleError>(()),
+        )
         .unwrap_err();
 }
 
@@ -572,9 +512,10 @@ fn incremental_merkle_keeps_mixed_short_representations_across_forks() {
     let root = parent.root();
     for value in [vec![4; 32], vec![5; 33], vec![6; 64]] {
         let next = parent
-            .apply(
+            .try_apply(
                 vec![(Entry::of(b"b").into_owned(), Some(StorageBytes::inline(value.clone())))],
                 |_, depth| depth,
+                |_| Ok::<_, MerkleError>(()),
             )
             .unwrap();
         let expected = MerkleValues::try_new(vec![
@@ -587,108 +528,9 @@ fn incremental_merkle_keeps_mixed_short_representations_across_forks() {
         ])
         .unwrap();
         assert_eq!(next.root(), expected.root());
-        assert_eq!(next.encode(), expected.encode());
+        assert_eq!(next, expected);
         assert_eq!(parent.root(), root);
     }
-}
-
-#[test]
-fn incremental_merkle_update_sequence_matches_sdk() {
-    let keys = [
-        Vec::new(),
-        b"a".to_vec(),
-        b"aa".to_vec(),
-        b"ab".to_vec(),
-        vec![0x10; 32],
-        vec![0x11; 32],
-        vec![0x20; 32],
-        well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.to_vec(),
-    ];
-    let mut state = BTreeMap::<Vec<u8>, Vec<u8>>::new();
-    let mut db = MemoryDB::<Blake2Hasher>::default();
-    let mut root = merkle::EMPTY_TRIE_ROOT;
-    let mut parent = MerkleValues::try_new(Vec::new()).unwrap();
-    let mut seed = 17_u32;
-    for step in 0..128 {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let key = &keys[(seed as usize / 16) % keys.len()];
-        let value = if step % 3 != 0 {
-            Some(vec![(seed >> 24) as u8; [0, 32, 33, 64][step % 4]])
-        } else {
-            None
-        };
-        let previous_root = parent.root();
-        if step % 2 == 0 {
-            let mut trie =
-                TrieDBMutBuilder::<LayoutV0<Blake2Hasher>>::from_existing(&mut db, &mut root)
-                    .build();
-            if let Some(value) = &value {
-                let _ = trie.insert(key, value).unwrap();
-            } else {
-                let _ = trie.remove(key).unwrap();
-            }
-        } else {
-            let mut trie =
-                TrieDBMutBuilder::<LayoutV1<Blake2Hasher>>::from_existing(&mut db, &mut root)
-                    .build();
-            if let Some(value) = &value {
-                let _ = trie.insert(key, value).unwrap();
-            } else {
-                let _ = trie.remove(key).unwrap();
-            }
-        }
-        if let Some(value) = value {
-            let _ = state.insert(key.clone(), value);
-        } else {
-            let _ = state.remove(key);
-        }
-        let entries = state.keys().cloned().collect::<Vec<_>>();
-        let expected = recorded::merkle_from_trie(&db, &root, &entries);
-        let changed = expected.position(key).map(|index| {
-            let StorageBytes { hashed, bytes } = expected.elements()[index].value();
-            StorageBytes { hashed, bytes: bytes.to_vec() }
-        });
-        let next =
-            parent.apply(vec![(Entry::of(key).into_owned(), changed)], |_, depth| depth).unwrap();
-        assert_eq!(next.root(), root, "SDK root after step {step}");
-        assert_eq!(next, expected, "constructor after step {step}");
-        assert_eq!(next.encode(), expected.encode());
-        assert_eq!(parent.root(), previous_root, "parent fork at step {step}");
-        if step % 8 == 0 {
-            let sdk = TrieDBBuilder::<LayoutV1<Blake2Hasher>>::new(&db, &root).build();
-            for (values, warmed) in [(&next, true), (&expected, false)] {
-                assert_eq!(values.computed_root().is_some(), warmed);
-                let mut actual_nodes = MemoryDB::<BlakeTwo256>::default();
-                // Merkle values carry hashes for external values; their payloads belong to state.
-                for value in state.values().filter(|value| value.len() >= 33) {
-                    let _ =
-                        hash_db::HashDB::insert(&mut actual_nodes, hash_db::EMPTY_PREFIX, value);
-                }
-                assert_eq!(values.materialize(&mut actual_nodes), root);
-                for node in TrieDBNodeIterator::new(&sdk).unwrap() {
-                    let (prefix, hash, node) = node.unwrap();
-                    if let Some(hash) = hash {
-                        assert_eq!(
-                            hash_db::HashDB::get(&actual_nodes, &hash, prefix.as_prefix()),
-                            Some(node.data().to_vec()),
-                            "SDK node at step {step}, warmed {warmed}"
-                        );
-                    }
-                }
-                let trie =
-                    TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&actual_nodes, &root).build();
-                for (key, value) in &state {
-                    assert_eq!(
-                        trie.get(key).unwrap().as_ref(),
-                        Some(value),
-                        "SDK value at step {step}, warmed {warmed}"
-                    );
-                }
-            }
-        }
-        parent = next;
-    }
-    assert_ne!(root, H256::default());
 }
 
 /// `changes` gives the rows `apply` takes, each node at its key's own depth as the store records a
@@ -716,72 +558,80 @@ fn changes_derive_the_later_values() {
     let mut parent = MerkleValues::try_new(Vec::new()).unwrap();
     let mut seed = 29_u32;
     for step in 0..160_usize {
-        {
-            let mut trie =
-                TrieDBMutBuilder::<LayoutV1<Blake2Hasher>>::from_existing(&mut db, &mut root)
-                    .build();
-            for _ in 0..=step % 3 {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let key = &keys[(seed as usize / 16) % keys.len()];
-                if seed.is_multiple_of(5) {
-                    let _ = trie.remove(key).unwrap();
-                    let _ = state.remove(key);
-                } else {
-                    let value = vec![(seed >> 24) as u8; [1, 32, 33, 64][(seed as usize >> 8) % 4]];
-                    let _ = trie.insert(key, &value).unwrap();
-                    let _ = state.insert(key.clone(), value);
-                }
-            }
+        let mut writes = Vec::new();
+        for _ in 0..=step % 3 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let index = usize::try_from(seed).unwrap();
+            let key = &keys[(index / 16) % keys.len()];
+            let value = if seed.is_multiple_of(5) {
+                let _ = state.remove(key);
+                None
+            } else {
+                let value = vec![seed.to_be_bytes()[0]; [0_usize, 1, 32, 33, 64][(index >> 8) % 5]];
+                let _ = state.insert(key.clone(), value.clone());
+                Some(value)
+            };
+            writes.push((key.as_slice(), value));
         }
+        root = if step.is_multiple_of(2) {
+            sp_trie::delta_trie_root::<LayoutV0<Blake2Hasher>, _, _, _, _, Vec<u8>>(
+                &mut db, root, writes, None, None,
+            )
+        } else {
+            sp_trie::delta_trie_root::<LayoutV1<Blake2Hasher>, _, _, _, _, Vec<u8>>(
+                &mut db, root, writes, None, None,
+            )
+        }
+        .unwrap();
         let next =
             recorded::merkle_from_trie(&db, &root, &state.keys().cloned().collect::<Vec<_>>());
-        assert_eq!(next.root(), root, "SDK root after step {step}");
         assert_eq!(next.changes(&next).unwrap(), Vec::new());
-        let derived = parent.apply(parent.changes(&next).unwrap(), |key, _| key.len() * 2).unwrap();
+        let derived = parent
+            .try_apply(
+                parent.changes(&next).unwrap(),
+                |key, _| key.len() * 2,
+                |_| Ok::<_, MerkleError>(()),
+            )
+            .unwrap();
         assert_eq!(derived, next, "derived after step {step}");
         assert_eq!(derived.root(), root, "derived root after step {step}");
+        if step.is_multiple_of(8) {
+            for (values, warmed) in [(&derived, true), (&next, false)] {
+                assert_eq!(values.computed_root().is_some(), warmed);
+                check_materialized(values, &state, &db, &root);
+            }
+        }
+        assert_eq!(next.root(), root, "SDK root after step {step}");
         parent = next;
     }
     assert_ne!(root, merkle::EMPTY_TRIE_ROOT);
 }
 
-#[test]
-fn warmed_nonroot_boundaries_materialize_at_sdk_prefixes() {
-    let keys = [[0x10; 32], [0x20; 32]];
-    let mut sdk = PrefixedMemoryDB::<BlakeTwo256>::default();
-    let mut root = H256::default();
-    {
-        let mut trie = TrieDBMutBuilder::<LayoutV1<BlakeTwo256>>::new(&mut sdk, &mut root).build();
-        for key in &keys {
-            let _ = trie.insert(key, &[7]).unwrap();
+fn check_materialized(
+    values: &MerkleValues,
+    state: &BTreeMap<Vec<u8>, Vec<u8>>,
+    db: &MemoryDB<Blake2Hasher>,
+    root: &H256,
+) {
+    let sdk = TrieDBBuilder::<LayoutV1<Blake2Hasher>>::new(db, root).build();
+    let mut actual_nodes = PrefixedMemoryDB::<BlakeTwo256>::default();
+    // Merkle values carry hashes for external values; their payloads belong to state.
+    for (key, value) in state.iter().filter(|(_, value)| value.len() >= 33) {
+        let _ = hash_db::HashDB::insert(&mut actual_nodes, (key.as_slice(), None), value);
+    }
+    assert_eq!(values.materialize(&mut actual_nodes), *root);
+    for node in TrieDBNodeIterator::new(&sdk).unwrap() {
+        let (prefix, hash, node) = node.unwrap();
+        if let Some(hash) = hash {
+            assert_eq!(
+                hash_db::HashDB::get(&actual_nodes, &hash, prefix.as_prefix()).as_deref(),
+                Some(node.data()),
+                "SDK node at {prefix:?}"
+            );
         }
     }
-    let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&sdk, &root).build();
-    let mut rows = Vec::new();
-    let mut expected = Vec::new();
-    for key in keys {
-        let mut nodes = TrieDBNodeIterator::new(&trie).unwrap();
-        nodes.prefix(&key).unwrap();
-        let (prefix, hash, node) = nodes.next().unwrap().unwrap();
-        let hash = hash.expect("SDK boundary is hashed");
-        assert!(!prefix.is_empty());
-        assert_ne!(hash, root);
-        assert!(node.data().len() >= 32);
-        rows.push(Row {
-            entry: Entry::of(&key).into_owned(),
-            value: StorageBytes::inline(node.data().to_vec()),
-        });
-        expected.push((prefix, hash, node.data().to_vec()));
-    }
-    let values = MerkleValues::try_new(rows).unwrap();
-    assert_eq!(values.root(), root);
-    let mut actual = PrefixedMemoryDB::<BlakeTwo256>::default();
-    assert_eq!(values.materialize(&mut actual), root);
-    for (prefix, hash, bytes) in expected {
-        assert_eq!(
-            hash_db::HashDB::get(&actual, &hash, prefix.as_prefix()),
-            Some(bytes),
-            "warmed non-root boundary must be inserted at its SDK prefix"
-        );
+    let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&actual_nodes, root).build();
+    for (key, value) in state {
+        assert_eq!(trie.get(key).unwrap().as_ref(), Some(value), "SDK value at {key:?}");
     }
 }

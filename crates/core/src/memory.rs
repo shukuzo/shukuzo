@@ -52,38 +52,39 @@ impl error::Error for MemoryError {
 type Resize = dyn Fn(usize) -> Result<(), MemoryError> + Send + Sync;
 type Record = dyn Fn(usize) + Send + Sync;
 
-enum Backing {
-    Admit(Box<Resize>),
-    Account { admit: Box<Resize>, record: Box<Record> },
+struct Backing {
+    admit: Box<Resize>,
+    record: Option<Box<Record>>,
 }
 
 impl Backing {
-    fn admit(&self, bytes: usize) -> Result<(), MemoryError> {
-        match self {
-            Self::Admit(callback) | Self::Account { admit: callback, record: _ } => callback(bytes),
-        }
-    }
-
     fn record(&self, bytes: usize) {
-        match self {
-            Self::Admit(callback) => {
-                assert!(callback(bytes).is_ok(), "a reservation accepts shrink");
-            }
-            Self::Account { admit: _, record: callback } => callback(bytes),
+        match &self.record {
+            Some(resize) => resize(bytes),
+            None => assert!((self.admit)(bytes).is_ok(), "a reservation accepts shrink"),
         }
     }
 }
+
+#[cfg(feature = "testing")]
+#[derive(Default)]
+struct Hooks {
+    backing: Option<Backing>,
+    waiting: Mutex<usize>,
+}
+
+#[cfg(not(feature = "testing"))]
+#[derive(Default)]
+struct Hooks {}
 
 /// The byte limit of one operation and the memory its results retain.
 #[clippy::has_significant_drop]
 pub struct Budget {
     limit: usize,
     used: Mutex<usize>,
-    backing: Option<Backing>,
+    hooks: Hooks,
     active: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     released: Event,
-    /// Charges parked until released bytes admit them.
-    waiting: Mutex<usize>,
 }
 
 impl Budget {
@@ -95,13 +96,13 @@ impl Budget {
         Ok(Self {
             limit,
             used: Mutex::new(0),
-            backing: None,
+            hooks: Hooks::default(),
             active: None,
             released: Event::new(),
-            waiting: Mutex::new(0),
         })
     }
 
+    #[cfg(feature = "testing")]
     /// An independent budget whose external reservation also limits growth.
     ///
     /// The budget owns the callback and runs it under its account lock. It takes the new
@@ -111,10 +112,11 @@ impl Budget {
         resize: F,
     ) -> Result<Self, MemoryError> {
         let mut budget = Self::try_new(limit)?;
-        budget.backing = Some(Backing::Admit(Box::new(resize)));
+        budget.hooks.backing = Some(Backing { admit: Box::new(resize), record: None });
         Ok(budget)
     }
 
+    #[cfg(feature = "testing")]
     /// An independent budget backed by an external reservation that separates fallible admission
     /// from infallible post-allocation recording.
     ///
@@ -130,8 +132,8 @@ impl Budget {
         record: R,
     ) -> Result<Self, MemoryError> {
         let mut budget = Self::try_new(limit)?;
-        budget.backing =
-            Some(Backing::Account { admit: Box::new(admit), record: Box::new(record) });
+        budget.hooks.backing =
+            Some(Backing { admit: Box::new(admit), record: Some(Box::new(record)) });
         Ok(budget)
     }
 
@@ -151,9 +153,10 @@ impl Budget {
         self.limit.saturating_sub(*self.used.lock())
     }
 
+    #[cfg(feature = "testing")]
     /// The charges parked on this account until released bytes admit them.
     pub fn waiting(&self) -> usize {
-        *self.waiting.lock()
+        *self.hooks.waiting.lock()
     }
 
     /// Admits bytes before allocating. The charge releases them when it drops.
@@ -172,8 +175,8 @@ impl Budget {
     /// Spends bytes for the lifetime of this budget. A plain owned budget needs no lock
     /// or allocation.
     pub fn spend(&mut self, bytes: usize) -> Result<(), MemoryError> {
-        let used = self.used.get_mut();
-        *used = Self::next(self.limit, self.backing.as_ref(), *used, bytes)?;
+        let used = *self.used.get_mut();
+        *self.used.get_mut() = self.next(used, bytes)?;
         Ok(())
     }
 
@@ -183,34 +186,38 @@ impl Budget {
         self
     }
 
-    fn watch_wait(&self) -> Waiting<'_> {
-        *self.waiting.lock() += 1;
-        Waiting(&self.waiting)
-    }
-
     fn reserve(&self, bytes: usize) -> Result<(), MemoryError> {
         let mut used = self.used.lock();
-        *used = Self::next(self.limit, self.backing.as_ref(), *used, bytes)?;
+        *used = self.next(*used, bytes)?;
         Ok(())
     }
 
-    fn next(
-        limit: usize,
-        backing: Option<&Backing>,
-        used: usize,
-        bytes: usize,
-    ) -> Result<usize, MemoryError> {
+    fn next(&self, used: usize, bytes: usize) -> Result<usize, MemoryError> {
         let next = used.checked_add(bytes).ok_or(MemoryError::Overflow)?;
-        if let Some(backing) = backing {
-            backing.admit(next)?;
+        if let Some(backing) = self.backing() {
+            (backing.admit)(next)?;
         }
-        if next > limit {
-            if let Some(backing) = backing {
-                backing.record(used);
-            }
+        if next > self.limit {
+            self.restore(used);
             return Err(MemoryError::Exhausted);
         }
         Ok(next)
+    }
+
+    fn backing(&self) -> Option<&Backing> {
+        cfg_select! {
+            feature = "testing" => self.hooks.backing.as_ref(),
+            _ => {
+                let _ = &self.hooks;
+                None
+            }
+        }
+    }
+
+    fn restore(&self, bytes: usize) {
+        if let Some(backing) = self.backing() {
+            backing.record(bytes);
+        }
     }
 
     fn record(&self, old: usize, new: usize) {
@@ -224,9 +231,7 @@ impl Budget {
             used.checked_sub(old - new).expect("the charge owns the released bytes")
         };
         *used = next;
-        if let Some(backing) = &self.backing {
-            backing.record(next);
-        }
+        self.restore(next);
         drop(used);
         if new < old {
             self.released.notify_relaxed(usize::MAX);
@@ -237,9 +242,7 @@ impl Budget {
         if bytes > 0 {
             let mut used = self.used.lock();
             *used = used.checked_sub(bytes).expect("the charge owns the released bytes");
-            if let Some(backing) = &self.backing {
-                backing.record(*used);
-            }
+            self.restore(*used);
             drop(used);
             // The waiter's second lock check follows registration; waking after unlock lets
             // the waker inspect this account synchronously.
@@ -247,8 +250,18 @@ impl Budget {
         }
     }
 
+    fn start_wait(&self) -> impl Sized {
+        cfg_select! {
+            feature = "testing" => {
+                *self.hooks.waiting.lock() += 1;
+                Waiting(&self.hooks.waiting)
+            }
+            _ => { let _ = &self.hooks; }
+        }
+    }
+
     async fn reserve_wait(&self, bytes: usize) -> Result<(), MemoryError> {
-        if self.backing.is_some() {
+        if self.backing().is_some() {
             return Err(MemoryError::CannotWait);
         }
         if bytes > self.limit {
@@ -257,7 +270,7 @@ impl Budget {
         if self.reserve(bytes).is_ok() {
             return Ok(());
         }
-        let _waiting_guard = self.watch_wait();
+        let _waiting_guard = self.start_wait();
         // Bound: stop when the reservation fits, otherwise consume one release notification.
         loop {
             // Register before retrying so a concurrent release cannot be missed.
@@ -270,10 +283,11 @@ impl Budget {
     }
 }
 
-/// One charge parked on an account, counted until it is admitted or dropped.
+#[cfg(feature = "testing")]
 #[clippy::has_significant_drop]
 struct Waiting<'counter>(&'counter Mutex<usize>);
 
+#[cfg(feature = "testing")]
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         *self.0.lock() -= 1;
@@ -286,11 +300,12 @@ impl fmt::Debug for Budget {
     }
 }
 
+#[cfg(feature = "testing")]
 impl Drop for Budget {
     fn drop(&mut self) {
         let spent = *self.used.get_mut();
         if spent > 0
-            && let Some(backing) = &self.backing
+            && let Some(backing) = &self.hooks.backing
         {
             backing.record(0);
         }

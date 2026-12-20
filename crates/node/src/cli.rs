@@ -96,7 +96,7 @@ pub const MAX_BLOCKS_PER_REQUEST: u32 = 128;
 
 /// The default ports: the SDK's peer-to-peer, JSON-RPC and Prometheus ports, and Flight SQL's.
 const P2P_PORT: u16 = 30333;
-const RPC_PORT: u16 = 9944;
+pub(crate) const RPC_PORT: u16 = 9944;
 const PROMETHEUS_PORT: u16 = 9615;
 pub const FLIGHT_PORT: u16 = 8815;
 
@@ -300,6 +300,20 @@ pub struct Ports {
     pub prometheus: Option<u16>,
 }
 
+/// Whether the node runs the GRANDPA finality voter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grandpa {
+    Enabled,
+    Disabled,
+}
+
+/// Which addresses Kademlia DHT discovery admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Discovery {
+    Global,
+    Local,
+}
+
 /// The service command: what the node cannot know about where and how it follows the chain.
 #[derive(Debug)]
 pub struct Run {
@@ -327,13 +341,13 @@ pub struct Run {
     pub keystore: Keystore,
     pub sync: Option<SyncMode>,
     pub private_ip: Option<bool>,
-    pub validator: Option<()>,
+    pub validator: bool,
     pub dev_key: Option<&'static str>,
-    pub no_grandpa: Option<()>,
+    pub grandpa: Grandpa,
     pub force_authoring: bool,
     pub sealing: Option<(Sealing, String)>,
     pub name: Option<String>,
-    pub discover_local: bool,
+    pub discovery: Discovery,
     pub mdns: bool,
     pub offchain_worker: Option<bool>,
     pub query_memory: Option<usize>,
@@ -367,13 +381,13 @@ impl Run {
         keystore: Keystore { path: None, password: Password::None },
         sync: None,
         private_ip: None,
-        validator: None,
+        validator: false,
         dev_key: None,
-        no_grandpa: None,
+        grandpa: Grandpa::Enabled,
         force_authoring: false,
         sealing: None,
         name: None,
-        discover_local: false,
+        discovery: Discovery::Global,
         mdns: true,
         offchain_worker: None,
         query_memory: None,
@@ -381,7 +395,7 @@ impl Run {
 
     /// Sealing and development keys both imply authoring.
     pub const fn role(&self) -> Role {
-        if self.validator.is_some() || self.dev_key.is_some() || self.sealing.is_some() {
+        if self.validator || self.dev_key.is_some() || self.sealing.is_some() {
             Role::Authority
         } else {
             Role::Full
@@ -399,12 +413,6 @@ impl Run {
             document.client().map_err(|error| ConfigurationError::Input(Box::new(error)))?;
         let config = configuration(self, chain_spec(&client)?, handle)?;
         Ok((config, document))
-    }
-}
-
-impl Default for Run {
-    fn default() -> Self {
-        Self::DEFAULT
     }
 }
 
@@ -432,7 +440,7 @@ impl Location {
                 None => Directory::Default,
             },
             metrics: Metrics::Off,
-            ..Run::default()
+            ..Run::DEFAULT
         }
     }
 }
@@ -721,7 +729,8 @@ pub fn configuration(
     };
     let data_path = base_path.config_dir(spec.id());
     let network = network(run, &*spec, &data_path)?;
-    let keystore = keystore(&run.keystore, || Ok(data_path.join(KEYSTORE_DIRECTORY)))?;
+    let (path, password) = keystore(&run.keystore, || Ok(data_path.join(KEYSTORE_DIRECTORY)))?;
+    let keystore = KeystoreConfig::Path { path, password };
     let rpc = rpc(run);
     let prometheus_config = match run.metrics {
         Metrics::Off => None,
@@ -771,7 +780,7 @@ pub fn configuration(
             indexing_enabled: false,
         },
         force_authoring: run.force_authoring,
-        disable_grandpa: run.no_grandpa.is_some() || run.sealing.is_some(),
+        disable_grandpa: matches!(run.grandpa, Grandpa::Disabled) || run.sealing.is_some(),
         dev_key_seed: run.dev_key.map(|key| format!("//{key}")),
         tracing_targets: None,
         tracing_receiver: TracingReceiver::Log,
@@ -781,11 +790,11 @@ pub fn configuration(
     })
 }
 
-/// The keystore configuration of `keystore`, reading `--password-filename` whole when given.
+/// The keystore path and password of `keystore`, reading `--password-filename` whole when given.
 fn keystore<F: FnOnce() -> Result<PathBuf, ConfigurationError>>(
     keystore: &Keystore,
     default: F,
-) -> Result<KeystoreConfig, ConfigurationError> {
+) -> Result<(PathBuf, Option<SecretString>), ConfigurationError> {
     let path = match &keystore.path {
         Some(path) => path.clone(),
         None => default()?,
@@ -795,7 +804,7 @@ fn keystore<F: FnOnce() -> Result<PathBuf, ConfigurationError>>(
         Password::Given(secret) => Some(secret.clone()),
         Password::File(file) => Some(read_password(file)?),
     };
-    Ok(KeystoreConfig::Path { path, password })
+    Ok((path, password))
 }
 
 /// Reads a keystore password file whole, untrimmed, within `MAX_PASSWORD_BYTES`.
@@ -883,7 +892,7 @@ fn network(
         max_blocks_per_request: MAX_BLOCKS_PER_REQUEST,
         min_peers_to_start_warp_sync: None,
         enable_dht_random_walk: run.peers == Peers::Any,
-        allow_non_globals_in_dht: local || run.discover_local,
+        allow_non_globals_in_dht: local || matches!(run.discovery, Discovery::Local),
         kademlia_disjoint_query_paths: false,
         kademlia_replication_factor: KADEMLIA_REPLICATION,
         ipfs_server: false,

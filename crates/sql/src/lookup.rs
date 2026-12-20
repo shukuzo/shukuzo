@@ -349,11 +349,7 @@ impl<T> GroupedCursor<T> {
             }
             let Some((matched, continues)) = self.pending.next() else { break };
             let row = locate(&matched, self.cursor.prefix())?;
-            if self.rows.len() == self.rows.capacity() {
-                let additional = self.rows.capacity().max(1);
-                self.charge.reserve(&mut self.rows, additional).map_err(memory)?;
-            }
-            self.rows.push(row);
+            crate::table::push(&mut self.rows, row, &mut self.charge).map_err(memory)?;
             if !continues {
                 break;
             }

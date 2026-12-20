@@ -2,34 +2,33 @@
 
 use arrow::datatypes::DataType;
 
-use crate::decode::program::declared::Target;
 use crate::decode::program::walk::Stored;
-use crate::decode::program::{At, Compiler, Run, Skip, Values};
+use crate::decode::program::{At, Compiler, NodeId, Run, Skip, Values};
 use crate::decode::{DecodeError, admission};
 use crate::schema::alignment::AlignmentError;
 
 pub(crate) struct Encoded {
-    node: u32,
+    node: NodeId,
     pass: Skip,
     columns: Option<Box<Columns>>,
 }
 
 struct Columns {
     outer: Stored,
-    pallet: Option<u32>,
-    name: Option<u32>,
-    encoded: Option<u32>,
-    call: Option<u32>,
+    pallet: Option<NodeId>,
+    name: Option<NodeId>,
+    encoded: Option<NodeId>,
+    call: Option<NodeId>,
 }
 
 impl Encoded {
-    pub(crate) const fn recursive(node: u32, pass: Skip) -> Self {
+    pub(crate) const fn recursive(node: NodeId, pass: Skip) -> Self {
         Self { node, pass, columns: None }
     }
 
     pub(crate) fn outer(
-        compiler: &mut Compiler<Target<'_, '_>>,
-        node: u32,
+        compiler: &mut Compiler<'_, '_>,
+        node: NodeId,
         pass: Skip,
         outer: Stored,
     ) -> Result<Self, AlignmentError> {
@@ -53,7 +52,7 @@ impl Encoded {
         Ok(Self { node, pass, columns })
     }
 
-    pub(crate) const fn node(&self) -> u32 {
+    pub(crate) const fn node(&self) -> NodeId {
         self.node
     }
 

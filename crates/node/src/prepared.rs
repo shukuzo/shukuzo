@@ -62,7 +62,7 @@ impl RuntimeCalls {
         header: Header,
         body: &[OpaqueExtrinsic],
         state: &BlockTrie,
-    ) -> Result<Materialized, PrepareError> {
+    ) -> Result<Materialized, Box<sp_api::ApiError>> {
         let mut built = header.clone();
         if matches!(built.digest.logs().last(), Some(DigestItem::Seal(..))) {
             let _ = built.digest.pop();
@@ -73,7 +73,8 @@ impl RuntimeCalls {
                 Ok(changes.storage_root(parent, version))
             })?;
         let hash = header.hash();
-        Materialized::prepared(state, header, &hash, prepared).map_err(PrepareError::Finish)
+        Materialized::prepared(state, header, &hash, prepared)
+            .map_err(|source| Box::new(sp_api::ApiError::from(sp_blockchain::Error::from(source))))
     }
 }
 impl sp_api::ProvideRuntimeApi<Block> for RuntimeCalls {
@@ -204,17 +205,18 @@ impl Import {
             .executing
             .send_replace(Some((header.number, crate::informant::Moment::now().instant)));
         let executed = execute(
-            &*self.context,
+            &self.context,
             header,
             body,
             self.context.backend.scope(),
             |changes, state, version| {
-                changes.drain_storage_changes(state, version).map_err(PrepareError::ReadChanges)
+                changes.drain_storage_changes(state, version).map_err(|message| {
+                    Box::new(sp_api::ApiError::from(sp_blockchain::Error::Storage(message)))
+                })
             },
         );
         let _ = self.executing.send_replace(None);
-        executed
-            .map_err(|failure| sp_consensus::Error::ClientImport(format!("{}", api_error(failure))))
+        executed.map_err(|failure| sp_consensus::Error::ClientImport(format!("{failure}")))
     }
 
     fn proposed(
@@ -244,53 +246,23 @@ impl Import {
         )))
     }
 }
-/// Reasons a block's preparation fails.
-#[derive(Debug)]
-pub(crate) enum PrepareError {
-    /// A runtime API call failed.
-    CallRuntimeApi(Box<sp_api::ApiError>),
-    /// The store refused the prepared state.
-    Finish(shukuzo_store::StoreError),
-    /// The executed block's storage changes were not collected; the backend's message is
-    /// attached, the only form it gives it in.
-    ReadChanges(String),
-}
-
-impl From<Box<sp_api::ApiError>> for PrepareError {
-    fn from(source: Box<sp_api::ApiError>) -> Self {
-        Self::CallRuntimeApi(source)
-    }
-}
-
-/// The runtime API error the SDK's own preparation answers `failure` with.
-pub(crate) fn api_error(failure: PrepareError) -> sp_api::ApiError {
-    match failure {
-        PrepareError::CallRuntimeApi(source) => *source,
-        PrepareError::Finish(source) => sp_api::ApiError::from(sp_blockchain::Error::from(source)),
-        PrepareError::ReadChanges(message) => {
-            sp_api::ApiError::from(sp_blockchain::Error::Storage(message))
-        }
-    }
-}
-
 /// `Core_execute_block` at the parent as sp-api calls it, less its version lookup; `collect` reads
 /// the changes over the parent state while `scope` is live, so `scope` keeps the root it requests.
 #[expect(clippy::disallowed_types, reason = "the SDK's `CallApiAtParams` takes `RefCell`s")]
 pub(crate) fn execute<
-    C: CallApiAt<Block>,
     T,
     F: FnOnce(
         &mut OverlayedChanges<BlakeTwo256>,
-        &C::StateBackend,
+        &BlockTrie,
         StateVersion,
-    ) -> Result<T, PrepareError>,
+    ) -> Result<T, Box<sp_api::ApiError>>,
 >(
-    call: &C,
+    call: &RuntimeCalls,
     header: &Header,
     body: &[OpaqueExtrinsic],
     scope: prepare::Scope<'_>,
     collect: F,
-) -> Result<(T, prepare::Prepared), PrepareError> {
+) -> Result<(T, prepare::Prepared), Box<sp_api::ApiError>> {
     let parent = header.parent_hash;
     let mut extensions = sp_externalities::Extensions::new();
     call.initialize_extensions(parent, &mut extensions).map_err(Box::new)?;
@@ -309,18 +281,12 @@ pub(crate) fn execute<
     let state = call.state_at(parent).map_err(Box::new)?;
     let version = call.runtime_version_at(parent).map_err(Box::new)?.state_version();
     let collected = collect(changes.get_mut(), &state, version)?;
-    Ok((collected, scope.finish().map_err(PrepareError::Finish)?))
-}
-
-/// Refuses a reception that completed another block than `hash`.
-fn check_received(target: &prepare::Target, hash: &H256) -> Result<(), sp_consensus::Error> {
-    let found = target.header().hash();
-    if found != *hash {
-        return Err(sp_consensus::Error::ClientImport(format!(
-            "the state of {found:?} cannot import block {hash:?}"
-        )));
-    }
-    Ok(())
+    Ok((
+        collected,
+        scope.finish().map_err(|source| {
+            Box::new(sp_api::ApiError::from(sp_blockchain::Error::from(source)))
+        })?,
+    ))
 }
 
 #[jsonrpsee::core::async_trait]
@@ -358,7 +324,12 @@ impl BlockImport<Block> for Import {
         ) = (&block.state_action, &self.source)
         {
             let hash = block.post_hash();
-            check_received(target, &hash)?;
+            let found = target.header().hash();
+            if found != hash {
+                return Err(sp_consensus::Error::ClientImport(format!(
+                    "the state of {found:?} cannot import block {hash:?}"
+                )));
+            }
             let _handed_guard = self.context.backend.hand_target(&hash, target.clone());
             return self.inner.import_block(block).await;
         }

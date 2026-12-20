@@ -25,12 +25,10 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
-use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     SortOrderPushdownResult,
 };
-use futures::TryStreamExt as _;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::import::{Direction, Occurrence};
@@ -59,9 +57,8 @@ pub(crate) fn changes(
     aligned: &Arc<crate::storage::Aligned>,
     selected: &Arc<crate::storage::Declaration>,
 ) -> Result<ViewTable> {
-    let source = Source::Pinned(Arc::clone(&statement.client));
     let mut entries = BTreeSet::new();
-    let mut reads = change_boundaries(&source, kept, &blocks, aligned, selected);
+    let mut reads = change_boundaries(kept, &blocks, aligned, selected);
     let mut leading = Vec::with_capacity(keys.len());
     for part in 0..keys.len() {
         let Some((_, value)) = keys.iter().find(|(index, _)| *index == part) else { break };
@@ -94,22 +91,14 @@ pub(crate) fn changes(
         if interval.contains(&0) {
             reads.push(Input {
                 typed: Some(Arc::clone(&typed)),
-                read: Read::Range {
-                    source: source.clone(),
-                    kind: file::Storage::Snapshot(entry.clone()),
-                    blocks: 0..=0,
-                },
+                read: Read::Range { kind: file::Storage::Snapshot(entry.clone()), blocks: 0..=0 },
             });
             interval = 1..=*interval.end();
         }
         if !interval.is_empty() {
             reads.push(Input {
                 typed: Some(typed),
-                read: Read::Range {
-                    source: source.clone(),
-                    kind: file::Storage::Changes(entry.clone()),
-                    blocks: interval,
-                },
+                read: Read::Range { kind: file::Storage::Changes(entry.clone()), blocks: interval },
             });
         }
     }
@@ -120,7 +109,6 @@ pub(crate) fn changes(
 }
 
 fn change_boundaries(
-    source: &Source,
     kept: Vec<RangeInclusive<u32>>,
     blocks: &RangeInclusive<u32>,
     aligned: &Arc<crate::storage::Aligned>,
@@ -128,9 +116,8 @@ fn change_boundaries(
 ) -> Vec<Input> {
     let mut reads = Vec::new();
     let first = aligned.first().unwrap_or(0);
-    let mut rest = Some(blocks.clone());
+    let mut start = *blocks.start();
     for part in kept {
-        let start = *rest.as_ref().expect("write ranges are disjoint").start();
         if start < *part.start() {
             reads.push(Input {
                 typed: None,
@@ -141,17 +128,17 @@ fn change_boundaries(
             reads.push(Input {
                 typed: Some(point_typed(Arc::clone(selected), Some(Arc::clone(aligned)))),
                 read: Read::Range {
-                    source: source.clone(),
                     kind: file::Storage::Changes(selected.entry.clone()),
                     blocks: *part.start()..=(*part.end()).min(first - 1),
                 },
             });
         }
-        rest = after(&(*part.start()..=*blocks.end()), &part, Direction::Forward);
+        if part.end() == blocks.end() {
+            return reads;
+        }
+        start = *part.end() + 1;
     }
-    if let Some(gap) = rest {
-        reads.push(Input { typed: None, read: Read::Missing { blocks: gap } });
-    }
+    reads.push(Input { typed: None, read: Read::Missing { blocks: start..=*blocks.end() } });
     reads
 }
 
@@ -246,7 +233,7 @@ impl Capture {
     ) -> Result<(Self, RangeInclusive<u32>)> {
         let span = file_span(client.open().blocks_per_file, blocks, direction);
         let block = first(&span, direction);
-        let captured = Self::history(client, entry, span.clone(), "tables")?;
+        let captured = Self::history(client, entry, span.clone(), relation)?;
         let kept = client
             .kept(captured.id, entry.clone(), span)
             .map_err(|error| error.into_error().context(relation))?;
@@ -330,7 +317,7 @@ pub(crate) fn point(
     let exact = prefix.is_some() || keyless;
     let key = match prefix {
         Some(prefix) => prefix,
-        None => entry_prefix(&entry),
+        None => Vec::from(entry_prefix(&entry)),
     };
     let ss58 = crate::tables::format(&statement.client);
     let _ = statement
@@ -338,7 +325,6 @@ pub(crate) fn point(
         .require_point(entry.clone(), block)
         .map_err(|error| error.into_error().context("storage"))?;
     let read = Read::Point {
-        client: Arc::clone(&statement.client),
         entry,
         block,
         blocks: 0..=block,
@@ -351,7 +337,7 @@ pub(crate) fn point(
         schema,
         selection: None,
         ss58,
-        client: Some(Arc::clone(&statement.client)),
+        client: Arc::clone(&statement.client),
     };
     LogicalPlanBuilder::scan(
         "point",
@@ -363,7 +349,7 @@ pub(crate) fn point(
 
 /// The key of `entry` that `suffix` completes.
 pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
-    [entry_prefix(entry).as_slice(), suffix].concat()
+    [entry_prefix(entry), suffix].concat()
 }
 
 /// The schema of a point read and the typing of its values: `declared` decodes them, and the
@@ -403,10 +389,10 @@ fn point_typed(
 }
 
 /// The key prefix of `entry`'s items: a main entry's key, and none for the others.
-fn entry_prefix(entry: &Entry) -> Vec<u8> {
+fn entry_prefix(entry: &Entry) -> &[u8] {
     match entry {
-        Entry::Main(key) => Vec::from(key.bytes()),
-        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => Vec::new(),
+        Entry::Main(key) => key.bytes(),
+        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
     }
 }
 
@@ -435,11 +421,7 @@ pub(crate) fn read(
     for (span, request) in postings {
         let read = match request {
             Some(request) => Read::Indexed { postings: Arc::new(request), blocks: span },
-            None => Read::Range {
-                source: Source::Pinned(Arc::clone(&statement.client)),
-                kind: file::Storage::Changes(Entry::Extrinsics),
-                blocks: span,
-            },
+            None => Read::Range { kind: file::Storage::Changes(Entry::Extrinsics), blocks: span },
         };
         inputs.push(Input { typed: typed.clone(), read });
     }
@@ -467,17 +449,10 @@ fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result
         schema: Arc::clone(schema),
         selection: None,
         ss58: crate::tables::format(&statement.client),
-        client: Some(Arc::clone(&statement.client)),
+        client: Arc::clone(&statement.client),
     });
     LogicalPlanBuilder::scan("history", datafusion::datasource::provider_as_source(source), None)?
         .build()
-}
-
-#[derive(Clone)]
-enum Source {
-    Pinned(Arc<Client>),
-    #[cfg(test)]
-    Captured(Arc<Capture>),
 }
 
 type Paths = Arc<[Vec<usize>]>;
@@ -489,7 +464,7 @@ struct HistoryTable {
     /// The value paths and schema of a narrowed output projection.
     selection: Option<(Option<Paths>, SchemaRef)>,
     ss58: Option<shukuzo_core::ss58::Format>,
-    client: Option<Arc<Client>>,
+    client: Arc<Client>,
 }
 
 /// One read of a scan, and the metadata that types its values where they are typed.
@@ -503,7 +478,6 @@ struct Input {
 #[derive(Clone)]
 enum Read {
     Range {
-        source: Source,
         kind: file::Storage,
         blocks: RangeInclusive<u32>,
     },
@@ -511,8 +485,6 @@ enum Read {
         blocks: RangeInclusive<u32>,
     },
     Point {
-        /// The pinned publication used on poll for bounded `AsOf` scans and exact lookups.
-        client: Arc<Client>,
         entry: Entry,
         block: u32,
         blocks: RangeInclusive<u32>,
@@ -626,19 +598,17 @@ impl HistoryTable {
         }
         for input in &mut inputs {
             if hash.is_some() {
-                input.seek(Occurrence::Hashes);
+                input.seek(&self.client, Occurrence::Hashes);
             } else if name.is_some() || input.calls().is_some() {
-                input.seek(Occurrence::Calls);
+                input.seek(&self.client, Occurrence::Calls);
             }
         }
-        let typed = inputs.iter().any(|input| input.typed.is_some());
-        let client = if time || typed { self.client.clone() } else { None };
         let source = Arc::new(Self {
             inputs,
             schema,
             selection: self.selection.clone(),
             ss58: self.ss58,
-            client,
+            client: Arc::clone(&self.client),
         });
         let properties = source.properties()?;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
@@ -692,7 +662,7 @@ impl HistoryTable {
         let mut inputs = Vec::with_capacity(self.inputs.len());
         for original in &self.inputs {
             let mut input = original.clone();
-            if Self::narrow_input(&mut input, filters, self.client.as_deref(), provenance)? {
+            if Self::narrow_input(&mut input, filters, &self.client, provenance)? {
                 continue;
             }
             if let Some(runs) = input.calls() {
@@ -713,16 +683,15 @@ impl HistoryTable {
     fn narrow_input(
         input: &mut Input,
         filters: &[Expr],
-        client: Option<&Client>,
+        client: &Client,
         provenance: shukuzo_store::availability::Provenance,
     ) -> Result<bool> {
         let blocks = match &mut input.read {
             Read::Missing { blocks }
-            | Read::Range { blocks, source: _, kind: _ }
+            | Read::Range { blocks, kind: _ }
             | Read::Indexed { blocks, postings: _ } => blocks,
             Read::Point {
                 blocks,
-                client: _,
                 entry: _,
                 block: _,
                 prefix: _,
@@ -736,13 +705,7 @@ impl HistoryTable {
         if blocks.is_empty() {
             return Ok(false);
         }
-        let mut selected = narrowed(blocks.clone(), filters);
-        if let Some(client) = client
-            && !selected.is_empty()
-        {
-            selected = narrow_by_time(client, selected, filters)?;
-        }
-        *blocks = selected;
+        *blocks = block::narrow(client, blocks.clone(), filters)?;
         Ok(blocks.is_empty())
     }
 
@@ -800,7 +763,6 @@ impl HistoryTable {
                 Read::Range {
                     kind: file::Storage::Changes(Entry::Extrinsics)
                         | file::Storage::Snapshot(Entry::Extrinsics),
-                    source: _,
                     blocks: _,
                 } | Read::Indexed { postings: _, blocks: _ }
             )
@@ -840,60 +802,10 @@ impl HistoryTable {
             &["block"]
         };
         let mut properties = crate::order::properties(&self.schema, order);
-        if let Some(blocks) = blocks
-            && let Some(view) = &self.client
-        {
-            properties = block::time::order(properties, view, &blocks)?;
+        if let Some(blocks) = blocks {
+            properties = block::time::order(properties, &self.client, &blocks)?;
         }
         Ok(Arc::new(properties))
-    }
-
-    fn stream(
-        self: &Arc<Self>,
-        context: Arc<TaskContext>,
-        scan: Option<&Scan>,
-        counters: Option<native::Counters>,
-    ) -> SendableRecordBatchStream {
-        let fields = Arc::clone(&self.schema);
-        let source = Arc::clone(self);
-        let scan = scan.cloned();
-        table::stream(fields, Arc::clone(&context), move || {
-            batches::batches(source, context, scan, counters, Charge::default())
-        })
-    }
-}
-
-fn narrow_by_time(
-    client: &Client,
-    mut selected: RangeInclusive<u32>,
-    filters: &[Expr],
-) -> Result<RangeInclusive<u32>> {
-    for filter in filters {
-        if let Some((times, _)) = relation::span(filter, "timestamp", block::time::literal)
-            && !selected.is_empty()
-        {
-            selected = block::time::select(client, selected, &times, filter)?;
-        }
-    }
-    Ok(selected)
-}
-
-fn narrowed(mut blocks: RangeInclusive<u32>, filters: &[Expr]) -> RangeInclusive<u32> {
-    for filter in filters {
-        if let Some(selected) = block::narrowed_bounds(filter, "block", blocks.clone()) {
-            blocks = selected;
-        }
-    }
-    blocks
-}
-
-impl PartitionStream for HistoryTable {
-    fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        Arc::new(self.clone()).stream(ctx, None, None)
     }
 }
 
@@ -1088,7 +1000,6 @@ impl DisplayAs for Scan {
                     typed: _,
                     read:
                         Read::Point {
-                            client: _,
                             entry: _,
                             block: _,
                             blocks: _,
@@ -1194,19 +1105,10 @@ impl ExecutionPlan for Scan {
     // plainstyle-allow(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
         // A reset TopK owns a fresh filter; an old bound must not prune its next execution.
-        Ok(Arc::new(Self {
-            source: Arc::clone(&self.source),
-            value_literal: self.value_literal.clone(),
-            hash: self.hash,
-            name: self.name.clone(),
-            properties: Arc::clone(&self.properties),
-            metrics: ExecutionPlanMetricsSet::new(),
-            fetch: self.fetch,
-            predicate: self.predicate.clone(),
-            exclude_empty: self.exclude_empty,
-            reverse: self.reverse,
-            pruning: Vec::new(),
-        }))
+        let mut scan = self.as_ref().clone();
+        scan.metrics = ExecutionPlanMetricsSet::new();
+        scan.pruning = Vec::new();
+        Ok(Arc::new(scan))
     }
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
@@ -1226,19 +1128,15 @@ impl ExecutionPlan for Scan {
             reads: ["bytes_fetched", "payloads_read", "metadata_frames_read", "payloads_cached"]
                 .map(|name| MetricBuilder::new(&self.metrics).counter(name, partition)),
             rows: MetricBuilder::new(&self.metrics).counter("rows_read", partition),
-            partition,
+            decoded: MetricBuilder::new(&self.metrics).counter("blocks_decoded", partition),
         };
         let fields = Arc::clone(self.properties.eq_properties.schema());
         // reason: the producer reads a join's dynamic filter when it starts; the join polls its
         // probe side only once its build side has resolved the filter.
         let scan = self.clone();
-        let stream = futures::StreamExt::flatten(futures::stream::once(async move {
-            scan.source.stream(context, Some(&scan), Some(counters))
-        }));
-        Ok(Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
-            fields,
-            stream.map_ok(|batch| batch),
-        )))
+        Ok(table::stream(fields, Arc::clone(&context), move || {
+            Ok(batches::batches(context, scan, counters))
+        }))
     }
 }
 
@@ -1481,12 +1379,8 @@ fn is_value_column(expr: &Expr) -> bool {
 }
 
 impl Input {
-    fn seek(&mut self, occurrence: Occurrence) {
-        if let Read::Range {
-            source: Source::Pinned(client),
-            kind: file::Storage::Changes(Entry::Extrinsics),
-            blocks,
-        } = &self.read
+    fn seek(&mut self, client: &Arc<Client>, occurrence: Occurrence) {
+        if let Read::Range { kind: file::Storage::Changes(Entry::Extrinsics), blocks } = &self.read
         {
             self.read = Read::Indexed {
                 postings: crate::lookup::Request::member(client, occurrence),
@@ -1530,7 +1424,7 @@ impl Input {
 
     fn restrict(&mut self, part: RangeInclusive<u32>) {
         let (Read::Missing { blocks }
-        | Read::Range { blocks, source: _, kind: _ }
+        | Read::Range { blocks, kind: _ }
         | Read::Indexed { blocks, postings: _ }) = &mut self.read
         else {
             unreachable!("a body input spans a block range")
@@ -1539,15 +1433,8 @@ impl Input {
     }
 
     fn point_read(&self) -> Option<(u32, bool)> {
-        if let Read::Point {
-            block,
-            exact,
-            client: _,
-            entry: _,
-            blocks: _,
-            prefix: _,
-            provenance: _,
-        } = &self.read
+        if let Read::Point { block, exact, entry: _, blocks: _, prefix: _, provenance: _ } =
+            &self.read
         {
             Some((*block, *exact))
         } else {
@@ -1563,17 +1450,11 @@ impl Input {
     fn blocks(&self) -> Option<&RangeInclusive<u32>> {
         match &self.read {
             Read::Missing { blocks }
-            | Read::Range { blocks, source: _, kind: _ }
+            | Read::Range { blocks, kind: _ }
             | Read::Indexed { blocks, postings: _ } => Some(blocks),
-            Read::Point {
-                client: _,
-                entry: _,
-                block: _,
-                blocks: _,
-                prefix: _,
-                exact: _,
-                provenance: _,
-            } => None,
+            Read::Point { entry: _, block: _, blocks: _, prefix: _, exact: _, provenance: _ } => {
+                None
+            }
         }
     }
 }

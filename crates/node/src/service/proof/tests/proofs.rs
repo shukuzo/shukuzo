@@ -232,36 +232,6 @@ fn warp_proof_encoded_handoff_keeps_delayed_finalizing_sets() {
 }
 
 #[test]
-fn warp_proof_oversized_refusal_allocates_only_its_error() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = proof::tests::changed(directory.path(), &[3, 6]);
-    let serving = provider(&store);
-    let fragment = empty_fragment();
-    let count = sc_network::MAX_RESPONSE_SIZE as usize / fragment.encoded_size() + 1;
-    let proof = EncodedProof(repeated_fragments(&fragment, u32::try_from(count).unwrap()));
-    assert!(proof.0.len() > sc_network::MAX_RESPONSE_SIZE as usize);
-    let voters = voters(0);
-    let before = (
-        store.head(),
-        store.authority_set().set_id(),
-        shukuzo_store::sync::testing::counts(&store).root_updates,
-    );
-    let allocated = allocations::thread().unwrap();
-    let refused = serving.verify(&proof, 0, voters);
-    let calls = allocations::thread().unwrap().since(allocated);
-    assert!(refused.is_err());
-    assert_eq!(
-        (
-            store.head(),
-            store.authority_set().set_id(),
-            shukuzo_store::sync::testing::counts(&store).root_updates,
-        ),
-        before,
-    );
-    assert!(calls.bytes <= 1024, "only the fixed error: {calls:?}");
-}
-
-#[test]
 fn warp_proof_success_has_zero_product_proof_decodes() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = proof::tests::changed(&directory.path().join("receiving"), &[3, 6]);

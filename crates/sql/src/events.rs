@@ -31,15 +31,15 @@ use shukuzo_core::schema::{OuterEnum, SchemaError};
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::code::declared::{EventRecord, Kind, Outcomes, Resolved, StorageName};
 use shukuzo_store::import::{Direction, Occurrence};
-use shukuzo_store::{ErrorKind, StoreError, schema};
+use shukuzo_store::{StoreError, schema};
 
-use crate::boundary::{Client, Failure};
+use crate::boundary::Client;
 use crate::calls::{self, Selected};
 use crate::lookup::{self, Request};
 use crate::predicate::{self, Predicate};
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{block, error, history, relation, session, status, storage, table};
+use crate::{block, error, history, session, status, storage, table};
 
 /// Maximum same-run block groups resolved in one batched `AsOf` pair lookup.
 const INDEXED_PAIR_BATCH_LEN: usize = 64;
@@ -166,12 +166,8 @@ pub(crate) fn records_from_row<R, F: FnOnce(Records<'_>, &mut Charge) -> Result<
     charge: &mut Charge,
     body: F,
 ) -> Result<R> {
-    let stored = match row
-        .map(|row| shukuzo_store::file::storage(row.payload()))
-        .transpose()
-        .map_err(at_block(block))?
-    {
-        Some(value) => value,
+    let stored = match row {
+        Some(row) => shukuzo_store::file::storage(row.payload()).map_err(at_block(block))?,
         None => None,
     };
     let bytes = stored.map(|value| value.bytes);
@@ -262,7 +258,7 @@ fn run_error(first: u32, last: u32, failure: StoreError) -> DataFusionError {
     if first == last {
         at_block(first)(failure)
     } else {
-        contextual(failure, format!("events over blocks {first} to {last}"))
+        error::contextual(failure, format!("events over blocks {first} to {last}"))
     }
 }
 
@@ -347,13 +343,9 @@ impl Run {
 
     fn storage(&self, client: &Client) -> Result<Resolved> {
         let first = *self.blocks.start();
-        match client.storage_at(self.name.clone(), first) {
-            Ok(storage) => Ok(storage),
-            Err(failure @ (Failure::Limit | Failure::Closed)) => {
-                Err(error::remote("events")(failure))
-            }
-            Err(failure) => Err(failure.into_error().context(format!("events at block {first}"))),
-        }
+        client
+            .storage_at(self.name.clone(), first)
+            .map_err(|failure| error::at(failure, &format!("events at block {first}")))
     }
 }
 
@@ -585,8 +577,13 @@ impl Input {
             )?;
             for (_, span, row) in rows.typed(&blocks) {
                 if let Ok(Some(definition)) = row.definition() {
-                    keep(&mut records, (*span.start(), Arc::clone(definition)), &mut scratch)
-                        .map_err(at_block(*span.start()))?;
+                    table::push(
+                        &mut records,
+                        (*span.start(), Arc::clone(definition)),
+                        &mut scratch,
+                    )
+                    .map_err(StoreError::from)
+                    .map_err(at_block(*span.start()))?;
                 }
             }
         }
@@ -597,7 +594,7 @@ impl Input {
             let Ok(record) = EventRecord::of(definition) else { continue };
             let _ = direct.get_or_insert(record.position);
             if fold
-                .push(index, definition, record.record.tree, &mut scratch)
+                .push(index, record.record.tree, &mut scratch)
                 .map_err(error::external("events"))?
                 .is_some()
             {
@@ -865,8 +862,7 @@ impl TableProvider for EventsTable {
                 Arc::clone(selection.field());
             projected_schema = Arc::new(Schema::new(fields));
         }
-        let selected =
-            narrow_event_blocks(&self.input.reader.client, self.blocks.clone(), filters)?;
+        let selected = block::narrow(&self.input.reader.client, self.blocks.clone(), filters)?;
         if selected.is_empty() {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
@@ -901,26 +897,6 @@ impl TableProvider for EventsTable {
             properties,
         }))
     }
-}
-
-fn narrow_event_blocks(
-    client: &Client,
-    mut selected: RangeInclusive<u32>,
-    filters: &[Expr],
-) -> Result<RangeInclusive<u32>> {
-    for filter in filters {
-        if let Some(bounded) = block::narrowed_bounds(filter, "block", selected.clone()) {
-            selected = bounded;
-        }
-    }
-    for filter in filters {
-        if let Some((times, _)) = relation::span(filter, "timestamp", block::time::literal)
-            && !selected.is_empty()
-        {
-            selected = block::time::select(client, selected, &times, filter)?;
-        }
-    }
-    Ok(selected)
 }
 
 #[derive(Clone)]
@@ -1052,8 +1028,7 @@ impl EventsScan {
         control: Option<Arc<StatementControl>>,
     ) -> SendableRecordBatchStream {
         let scan = self.clone();
-        let batch_size =
-            NonZeroUsize::new(context.session_config().batch_size()).unwrap_or(NonZeroUsize::MIN);
+        let batch_size = table::batch_size(&context);
         table::stream(Arc::clone(&self.output.schema), context, move || {
             let mut stream = EventsStream::open(scan, control, batch_size);
             Ok(core::iter::from_fn(move || stream.next_result()))
@@ -1083,7 +1058,6 @@ impl EventsScan {
                 admit,
                 active,
                 compiled: None,
-                done: false,
             };
             Ok(core::iter::from_fn(move || {
                 poll_indexed_batch(&mut state, &mut scan, control.as_ref())
@@ -1225,24 +1199,11 @@ fn poll_indexed_batch(
     scan: &mut EventsScan,
     control: Option<&Arc<StatementControl>>,
 ) -> Option<Result<RecordBatch>> {
-    if state.done || scan.limit == Some(0) {
+    if scan.limit == Some(0) {
         return None;
     }
-    let batch = match next_indexed_batch(state, scan, control) {
-        Ok(Some(batch)) => batch,
-        Ok(None) => {
-            state.done = true;
-            return None;
-        }
-        Err(failure) => {
-            state.done = true;
-            return Some(Err(failure));
-        }
-    };
-    if let Some(left) = &mut scan.limit {
-        *left -= batch.num_rows();
-    }
-    Some(Ok(batch))
+    let batch = next_indexed_batch(state, scan, control);
+    table::delivered(&mut scan.limit, batch)
 }
 
 /// One run of consecutive blocks sharing the same stored `System.Events` value.
@@ -1286,7 +1247,6 @@ struct EventsStream {
     singles_bytes: usize,
     singles_events: usize,
     repeat: Option<PendingRepeat>,
-    done: bool,
 }
 
 impl EventsStream {
@@ -1314,31 +1274,15 @@ impl EventsStream {
             singles_bytes: 0,
             singles_events: 0,
             repeat: None,
-            done: false,
         }
     }
 
     fn next_result(&mut self) -> Option<Result<RecordBatch>> {
-        if self.done || self.scan.limit == Some(0) {
-            self.done = true;
+        if self.scan.limit == Some(0) {
             return None;
         }
-        match self.next_batch() {
-            Ok(Some(batch)) => {
-                if let Some(left) = &mut self.scan.limit {
-                    *left -= batch.num_rows();
-                }
-                Some(Ok(batch))
-            }
-            Ok(None) => {
-                self.done = true;
-                None
-            }
-            Err(failure) => {
-                self.done = true;
-                Some(Err(failure))
-            }
-        }
+        let batch = self.next_batch();
+        table::delivered(&mut self.scan.limit, batch)
     }
 
     fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
@@ -1445,8 +1389,9 @@ impl EventsStream {
             drop(hold);
             self.singles_charge.grow(size_of::<(u32, Vec<u8>)>() + bytes.len()).map_err(memory)?;
             self.singles_bytes = self.singles_bytes.saturating_add(bytes.len());
-            self.singles_events =
-                self.singles_events.saturating_add(usize::try_from(count).unwrap_or(0));
+            self.singles_events = self.singles_events.saturating_add(
+                usize::try_from(count).expect("a u32 event count fits the address space"),
+            );
             self.singles.push((first, bytes));
             return Ok(None);
         }
@@ -1704,7 +1649,9 @@ impl<'input> Candidates<'input> {
         let start = self.rows.len();
         let block = records.block;
         records.walk(|record| {
-            keep(&mut self.rows, (block, record), &mut self.charge).map_err(at_block(block))
+            table::push(&mut self.rows, (block, record), &mut self.charge)
+                .map_err(StoreError::from)
+                .map_err(at_block(block))
         })?;
         if direction == Direction::Reverse {
             self.rows.get_mut(start..).expect("the appended block is the suffix").reverse();
@@ -1718,9 +1665,7 @@ fn timestamps<I: ExactSizeIterator<Item = Option<u32>>>(
     blocks: I,
     charge: &mut Charge,
 ) -> Result<ArrayRef> {
-    let count = blocks.len();
-    charge.grow(count * (size_of::<i64>() + 1)).map_err(error::external("timestamp"))?;
-    block::time::gather(client, count, blocks)
+    block::time::gather(client, blocks.len(), blocks, charge)
 }
 
 impl Decoding {
@@ -1888,7 +1833,6 @@ struct IndexedCursor {
     admit: Charge,
     active: Run,
     compiled: Option<Compiled>,
-    done: bool,
 }
 
 impl Compiled {
@@ -2044,14 +1988,6 @@ fn alignment_error(error: AlignmentError) -> StoreError {
     }
 }
 
-fn keep<T>(items: &mut Vec<T>, item: T, charge: &mut Charge) -> Result<(), StoreError> {
-    if items.len() == items.capacity() {
-        charge.reserve(items, items.capacity().max(1))?;
-    }
-    items.push(item);
-    Ok(())
-}
-
 /// The refusal of an index posting for event `index` of `block` that the block's events do not
 /// hold: the index disagrees with the history it derives from.
 fn mismatch(block: u32, index: u32) -> DataFusionError {
@@ -2059,23 +1995,11 @@ fn mismatch(block: u32, index: u32) -> DataFusionError {
 }
 
 pub(crate) fn at_block(block: u32) -> impl FnOnce(StoreError) -> DataFusionError {
-    move |error| contextual(error, format!("events at block {block}"))
+    move |error| error::contextual(error, format!("events at block {block}"))
 }
 
 pub(crate) fn at_record(block: u32, index: u32) -> impl FnOnce(StoreError) -> DataFusionError {
-    move |error| contextual(error, format!("event {index} at block {block}"))
-}
-
-fn contextual(error: StoreError, context: String) -> DataFusionError {
-    match error.kind() {
-        ErrorKind::Ended | ErrorKind::Exhausted => error::external("events")(error),
-        ErrorKind::Backend
-        | ErrorKind::Damaged
-        | ErrorKind::Newer
-        | ErrorKind::Source
-        | ErrorKind::Request
-        | ErrorKind::Unavailable => error::converted(error).context(context),
-    }
+    move |error| error::contextual(error, format!("event {index} at block {block}"))
 }
 
 fn memory(error: shukuzo_core::memory::MemoryError) -> DataFusionError {

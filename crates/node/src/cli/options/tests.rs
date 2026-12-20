@@ -39,7 +39,7 @@ fn a_bare_command_follows_finney_with_the_node_defaults() {
     assert_eq!(cli.log.directives, Vec::<tracing_subscriber::filter::Directive>::new());
     assert!(cli.log.colored);
     let Command::Run(run) = cli.command else { panic!("the service command") };
-    let defaults = Run::default();
+    let defaults = Run::DEFAULT;
     assert_eq!(run.chain, Chain::Finney);
     assert_eq!(run.base, Directory::Default);
     assert_eq!(run.pruning, Retention::default());
@@ -463,17 +463,23 @@ fn connect_refusals_never_repeat_the_value() {
 
 #[cfg(unix)]
 #[test]
-fn connect_refusals_keep_non_text_values_out_of_the_error() {
-    let raw = b"http://name72:secret83@host94:48261/\xFF";
-    assert_connect_value_absent(OsString::from_vec(raw.to_vec()));
-}
-
-#[cfg(unix)]
-#[test]
-fn other_non_text_options_remain_unexpected() {
-    let format = OsString::from_vec(b"--format=\xFF".to_vec());
-    let error = options::parse(&["shukuzo".into(), "query".into(), format.clone()]).unwrap_err();
-    assert_eq!(*error.misuse, Misuse::Unexpected(format));
+fn non_text_options_are_unexpected_and_connect_values_stay_out_of_errors() {
+    let raw = OsString::from_vec(b"http://name72:secret83@host94:48261/\xFF".to_vec());
+    for command in ["query", "status"] {
+        let separate =
+            options::parse(&["shukuzo".into(), command.into(), "--connect".into(), raw.clone()])
+                .unwrap_err();
+        let refusal = format!("{separate}\n{:?}", separate.misuse);
+        for part in ["name72", "secret83", "host94", "48261", "\u{FFFD}", r"\xFF"] {
+            assert!(!refusal.contains(part), "{refusal}");
+        }
+    }
+    for bytes in [&b"--connect=\xFF"[..], &b"--format=\xFF"[..]] {
+        let argument = OsString::from_vec(bytes.to_vec());
+        let error =
+            options::parse(&["shukuzo".into(), "query".into(), argument.clone()]).unwrap_err();
+        assert_eq!(*error.misuse, Misuse::Unexpected(argument));
+    }
 }
 
 #[test]

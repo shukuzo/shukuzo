@@ -15,7 +15,7 @@ use shukuzo_test_support::{generated, history, justification};
 use sp_core::{H256, Pair as _};
 use sp_storage::StateVersion;
 
-use crate::history::Start;
+use crate::history::{ReceivedHistory, Start};
 
 /// The block the fixture warps to, inside range 0.
 const WARPED: u32 = 29;
@@ -250,8 +250,13 @@ fn a_new_store_starts_by_its_mode_and_state_count() {
     let count = |states| NonZeroU32::new(states).unwrap();
     for (forks, sync, states, start) in [
         (genesis, SyncMode::Full, None, Start::Full),
-        (genesis, SyncMode::Warp, None, Start::Archive),
-        (genesis, SyncMode::Warp, Some(count(33)), Start::Window(count(33))),
+        (genesis, SyncMode::Warp, None, Start::History(ReceivedHistory::Archive)),
+        (
+            genesis,
+            SyncMode::Warp,
+            Some(count(33)),
+            Start::History(ReceivedHistory::Window(count(33))),
+        ),
         (genesis, SyncMode::Warp, Some(count(32)), Start::Warp),
         (later, SyncMode::Full, None, Start::Warp),
         (later, SyncMode::Warp, None, Start::Warp),
@@ -264,7 +269,11 @@ fn a_new_store_starts_by_its_mode_and_state_count() {
             start,
             "{sync:?} {states:?}"
         );
-        assert_eq!(crate::history::directory(&data).exists(), start == Start::Archive, "{start:?}");
+        assert_eq!(
+            crate::history::directory(&data).exists(),
+            start == Start::History(ReceivedHistory::Archive),
+            "{start:?}"
+        );
     }
 }
 
@@ -278,7 +287,8 @@ fn a_pending_start_resumes_under_either_mode() {
         let data = directory.path().join("node");
         let (store, _) = empty(directory.path(), &[(generated::genesis().hash(), 0)], states);
         std::fs::create_dir_all(crate::history::directory(&data)).unwrap();
-        let start = states.map_or(Start::Archive, Start::Window);
+        let start =
+            Start::History(states.map(ReceivedHistory::Window).unwrap_or(ReceivedHistory::Archive));
         for sync in [SyncMode::Full, SyncMode::Warp] {
             assert_eq!(crate::history::start(sync, &store, &data).unwrap(), start, "{sync:?}");
         }

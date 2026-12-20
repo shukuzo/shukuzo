@@ -67,10 +67,7 @@ impl core::error::Error for ScaleError {
 /// beyond [`MAX_DECODE_BYTES`] and nesting beyond [`MAX_DEPTH`].
 pub fn decode_prefix<T: Decode>(bytes: &mut &[u8]) -> Result<T, ScaleError> {
     // The codec limit is exclusive.
-    Ok(T::decode_with_depth_limit(
-        depth(),
-        &mut MemTrackingInput::new(bytes, MAX_DECODE_BYTES + 1),
-    )?)
+    decode_prefix_counted(bytes, MAX_DECODE_BYTES + 1).map(|(value, _)| value)
 }
 
 /// Decodes exactly one `T`, refusing trailing bytes, allocation beyond [`MAX_DECODE_BYTES`]
@@ -177,47 +174,8 @@ pub fn decode_all_with_depth<
     admit: Admit,
     invalid: Invalid,
 ) -> Result<T, E> {
-    let mut slice = Slice(&mut bytes);
-    let value = admitted(&mut slice, limit, admit, &invalid)?;
+    let value = admitted(&mut bytes, limit, admit, &invalid)?;
     complete(value, bytes).map_err(invalid)
-}
-
-pub(crate) struct Slice<'call, 'bytes>(&'call mut &'bytes [u8]);
-
-impl<'call, 'bytes> Slice<'call, 'bytes> {
-    pub(crate) const fn new(bytes: &'call mut &'bytes [u8]) -> Self {
-        Self(bytes)
-    }
-}
-
-impl Input for Slice<'_, '_> {
-    #[inline]
-    fn remaining_len(&mut self) -> Result<Option<usize>, parity_scale_codec::Error> {
-        Ok(Some(self.0.len()))
-    }
-
-    #[inline]
-    fn read(&mut self, into: &mut [u8]) -> Result<(), parity_scale_codec::Error> {
-        let Some((head, tail)) = self.0.split_at_checked(into.len()) else {
-            return Err(parity_scale_codec::Error::from("Not enough data to fill buffer"));
-        };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "head has into.len() elements: it was cut by split_at_checked above"
-        )]
-        into.copy_from_slice(head);
-        *self.0 = tail;
-        Ok(())
-    }
-
-    #[inline]
-    fn read_byte(&mut self) -> Result<u8, parity_scale_codec::Error> {
-        let Some((&first, tail)) = self.0.split_first() else {
-            return Err(parity_scale_codec::Error::from("Not enough data to fill buffer"));
-        };
-        *self.0 = tail;
-        Ok(first)
-    }
 }
 
 fn complete<T>(value: T, bytes: &[u8]) -> Result<T, ScaleError> {

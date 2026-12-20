@@ -22,7 +22,7 @@ use sp_runtime::OpaqueExtrinsic;
 
 use crate::backfill::Reporting;
 use crate::cli::logging::event::Receiving;
-use crate::fetch::{Answer, Delivery, Fetch, Served, Target, Window};
+use crate::fetch::{Answer, Fetch, Target, Window};
 use crate::history::Peers;
 use crate::history::files::Files;
 use crate::history::hashes::Hashes;
@@ -66,11 +66,16 @@ struct Committing {
 }
 
 /// How a job's window ended, with the provider of a file refused on the way and why, and the
-/// range and provider of the file whose rows committed its range's last block.
+/// provider whose file's rows committed a range's last block.
 struct Done {
     end: End,
     refused: Option<(u32, PeerId, WarpError)>,
     replayed: Option<(u32, PeerId)>,
+}
+
+enum Opened {
+    Ready(Received),
+    Refused(StoreError),
 }
 
 enum End {
@@ -98,6 +103,9 @@ type Job = BoxFuture<'static, Result<(Committing, Result<Done, WarpError>), Warp
 /// One job commits one window at a time while the next windows are fetched. A block whose
 /// justification the store refuses refuses its peer and is fetched again from another; a file
 /// whose rows fail a block is deleted and its provider refused, and the block is executed.
+const CLIMB_FIELDS: BlockAttributes =
+    BlockAttributes::HEADER.union(BlockAttributes::BODY).union(BlockAttributes::JUSTIFICATION);
+
 pub(crate) async fn climb(
     store: &Arc<Store>,
     calls: Arc<RuntimeCalls>,
@@ -107,8 +115,7 @@ pub(crate) async fn climb(
     files: &mut Files,
     top: &Header,
 ) -> Result<Top, WarpError> {
-    let chain = store.chain();
-    let per_file = chain.blocks_per_file();
+    let per_file = store.chain().blocks_per_file();
     let Some((head, _)) = store.head() else {
         return Err(WarpError::Store(Box::new(StoreError::MissingHead)));
     };
@@ -127,41 +134,35 @@ pub(crate) async fn climb(
         executed: 0,
     });
     let mut job = None::<Job>;
-    // The committed head as the last job left it.
     let mut committed = head;
-    // The first block not yet handed to a job.
     let mut next = head + 1;
     // Bound: each pass takes one answer, sync event, lapsed hold, file step or job end, and the
     // job that materializes the warp target ends the climb.
     loop {
         files.follow((committed + 1) / per_file, top.number / per_file, &fetch.connected)?;
-        // Stated before the next hand, which takes the work at once while peers stay ahead.
-        if let Some(work) = &mut committing {
-            let (received, executed, sending) = (work.received, work.executed, files.sending());
-            let to = top.number;
-            let climbing =
-                Warping::History(Climb { from, block: committed, to, received, executed, sending });
-            let _ = peers.status.send_replace(Some(climbing));
-            let range = next / per_file;
-            work.release(range, files.complete(range));
-        }
-        if fetch.windows.get(&next).is_some_and(|window| matches!(window.state, Delivery::Held(_)))
-            && let Some(work) = committing.take()
-        {
-            let file = work.handed(files.complete(next / per_file))?;
-            job = Some(hand(&mut fetch, &mut next, work, file, top.number));
-        }
-        fetch.release_expired(|_, _| {});
+        advance_work(
+            &mut committing,
+            &mut job,
+            &mut fetch,
+            files,
+            peers,
+            &mut next,
+            ClimbSpan { from, committed, top: top.number, per_file },
+        )?;
         let horizon = (next + peers.ahead).min(top.number);
-        fetch.plan(Some(next), horizon, |key| {
-            (key / per_file * per_file + per_file - 1).min(top.number)
-        });
-        let mut busy = fetch.busy();
-        let fields =
-            BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
-        let _ = fetch.request(peers.downloader, &mut busy, fields).await?;
+        fetch
+            .step(
+                Some(next),
+                horizon,
+                |key| (key / per_file * per_file + per_file - 1).min(top.number),
+                peers.downloader,
+                CLIMB_FIELDS,
+            )
+            .await?;
         tokio::select! {
-            Some(answer) = fetch.requests.next() => answered(&mut fetch, answer, fields, peers, hashes)?,
+            Some(answer) = fetch.requests.next() => {
+                answered(&mut fetch, answer, CLIMB_FIELDS, peers, hashes)?;
+            }
             event = peers.events.next() => {
                 let _ = fetch.connect(event)?;
             }
@@ -172,13 +173,51 @@ pub(crate) async fn climb(
                 let (work, done) = finished?;
                 committed = work.head;
                 committing = Some(work);
-                let handlers = &peers.handlers;
-                if let Some(reached) = ended(done?, &mut fetch, files, handlers, &mut next, per_file)? {
+                if let Some(reached) = ended(done?, &mut fetch, files, &peers.handlers, &mut next, per_file)? {
                     return Ok(reached);
                 }
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct ClimbSpan {
+    from: u32,
+    committed: u32,
+    top: u32,
+    per_file: u32,
+}
+
+/// Publishes climb progress and hands the next held window to a committing job when idle.
+fn advance_work(
+    committing: &mut Option<Committing>,
+    job: &mut Option<Job>,
+    fetch: &mut Fetch<Blocks>,
+    files: &Files,
+    peers: &Peers<'_>,
+    next: &mut u32,
+    span: ClimbSpan,
+) -> Result<(), WarpError> {
+    let ClimbSpan { from, committed, top, per_file } = span;
+    let Some(work) = committing.as_mut() else { return Ok(()) };
+    let climbing = Warping::History(Climb {
+        from,
+        block: committed,
+        to: top,
+        received: work.received,
+        executed: work.executed,
+        sending: files.sending(),
+    });
+    let _ = peers.status.send_replace(Some(climbing));
+    let range = *next / per_file;
+    work.release(range, files.complete(range));
+    if let Some((window_blocks, _, held)) = fetch.take_held(*next) {
+        let active = committing.take().expect("checked committing is present");
+        let file = active.handed(files.complete(range))?;
+        *job = Some(hand(fetch, next, window_blocks, held, active, file, top));
+    }
+    Ok(())
 }
 
 /// Fetches block `number`, the one `hashes` records, from `peers` with its body.
@@ -193,24 +232,13 @@ pub(crate) async fn block(
     // Bound: each pass takes one answer, sync event or lapsed hold, and the held block ends the
     // fetch.
     loop {
-        if fetch
-            .windows
-            .get(&number)
-            .is_some_and(|window| matches!(window.state, Delivery::Held(_)))
-        {
-            let window = fetch.windows.remove(&number).expect("the window is held");
-            let Delivery::Held(Blocks { peer: _, blocks }) = window.state else {
-                unreachable!("the window is held")
-            };
+        if let Some((_, _, Blocks { peer: _, blocks })) = fetch.take_held(number) {
             peers.connected = fetch.connected;
             let held = blocks.into_iter().next().expect("a held window holds a block");
             return Ok((held.header, held.body));
         }
-        fetch.release_expired(|_, _| {});
-        fetch.plan(Some(number), number, |_| number);
-        let mut busy = fetch.busy();
         let fields = BlockAttributes::HEADER | BlockAttributes::BODY;
-        let _ = fetch.request(peers.downloader, &mut busy, fields).await?;
+        fetch.step(Some(number), number, |_| number, peers.downloader, fields).await?;
         tokio::select! {
             Some(answer) = fetch.requests.next() => answered(&mut fetch, answer, fields, peers, hashes)?,
             event = peers.events.next() => {
@@ -227,17 +255,16 @@ pub(crate) async fn block(
 fn hand(
     fetch: &mut Fetch<Blocks>,
     next: &mut u32,
+    window_blocks: u32,
+    fetched: Blocks,
     mut work: Committing,
     file: Option<(PeerId, fs::File)>,
     top: u32,
 ) -> Job {
-    let window = fetch.windows.remove(next).expect("the window is held");
-    let Delivery::Held(Blocks { peer, blocks }) = window.state else {
-        unreachable!("the window is held")
-    };
+    let Blocks { peer, blocks } = fetched;
     let count = u32::try_from(blocks.len()).expect("one response's blocks fit in u32");
-    if count < window.blocks {
-        let _ = fetch.windows.insert(*next + count, Window::wanted(window.blocks - count));
+    if count < window_blocks {
+        let _ = fetch.windows.insert(*next + count, Window::wanted(window_blocks - count));
     }
     *next += count;
     Box::pin(async move {
@@ -249,10 +276,9 @@ fn hand(
     })
 }
 
-/// Applies a job's end: a file it refused refuses its provider, a file whose rows committed its
-/// range's last block gives its provider standing, and a block the store refused refuses its peer
-/// through `handlers` and is wanted again from `next` back to it. Gives the warp target where the
-/// job materialized it. A file range holds `per_file` blocks.
+/// Applies a job's end: a file it refused refuses its provider, and a block the store refused
+/// refuses its peer through `handlers` and is wanted again from `next` back to it. Gives the warp
+/// target where the job materialized it. A file range holds `per_file` blocks.
 fn ended(
     done: Done,
     fetch: &mut Fetch<Blocks>,
@@ -293,28 +319,20 @@ fn answered(
     hashes: &Hashes,
 ) -> Result<(), WarpError> {
     let Target::Window(key) = answer.target else { return Ok(()) };
-    let Some(mut window) = fetch.answered(key, &answer) else { return Ok(()) };
-    let Answer { target: _, peer, response, elapsed } = answer;
-    match crate::fetch::served(response, &peer, window.blocks, fields, &peers.handlers) {
-        Served::Blocks(blocks) => {
+    let _ = fetch.accept(
+        key,
+        answer,
+        fields,
+        crate::fetch::Timing::Record,
+        &peers.handlers,
+        |peer, blocks, _| {
             let records: Result<Vec<H256>, WarpError> =
                 (key..).take(blocks.len()).map(|number| hashes.record(number)).collect();
-            match checked(blocks, &records?) {
-                Ok(blocks) => {
-                    if window.asked.contains(&peer)
-                        && let Some(latency) = fetch.connected.get_mut(&peer)
-                    {
-                        *latency = Some(elapsed);
-                    }
-                    window.state = Delivery::Held(Blocks { peer, blocks });
-                }
-                Err(change) => (peers.handlers.report)(peer, change),
-            }
-        }
-        Served::Empty | Served::Failed(None) => {}
-        Served::Failed(Some(change)) => (peers.handlers.report)(peer, change),
-    }
-    let _ = fetch.windows.insert(key, window);
+            Ok::<_, WarpError>(
+                checked(blocks, &records?).map(|blocks| Blocks { peer: *peer, blocks }),
+            )
+        },
+    )?;
     Ok(())
 }
 
@@ -380,10 +398,9 @@ impl Committing {
             let number = self.head + 1;
             let range = number / chain.blocks_per_file();
             match self.open(range, number, file)? {
-                Ok(read) => self.reader = Some((range, provider, read)),
-                Err(error) => {
-                    let reason = WarpError::Store(Box::new(refusal(error)?));
-                    refused = Some((range, provider, reason));
+                Opened::Ready(read) => self.reader = Some((range, provider, read)),
+                Opened::Refused(reason) => {
+                    refused = Some((range, provider, WarpError::Store(Box::new(reason))));
                 }
             }
         }
@@ -443,34 +460,30 @@ impl Committing {
             *refused = Some((*range, *provider, WarpError::Store(Box::new(reason))));
             self.reader = None;
         }
-        let block = self.calls.materialize(header, body, state).map_err(|failure| {
-            WarpError::Execution { number, source: Box::new(crate::prepared::api_error(failure)) }
-        })?;
+        let block = self
+            .calls
+            .materialize(header, body, state)
+            .map_err(|source| WarpError::Execution { number, source })?;
         Ok((block, false))
     }
 
     /// The reader of the received `file` of range `range`, at block `number`: the rows of the
     /// blocks before it are read and dropped, as a reader reads blocks in order. Reading the file
-    /// from disk fails the call; reading it as the range's changes fails the reader.
-    fn open(
-        &self,
-        range: u32,
-        number: u32,
-        mut file: fs::File,
-    ) -> Result<Result<Received, StoreError>, WarpError> {
+    /// from disk fails the call; reading it as the range's changes refuses the reader.
+    fn open(&self, range: u32, number: u32, mut file: fs::File) -> Result<Opened, WarpError> {
         let chain = self.store.chain();
         let blocks = chain.changes_range(range).expect("a block's file range ends below u32::MAX");
         let identity = shukuzo_store::File::import(&mut file)?;
         let mut read = match Received::open(file, &identity, blocks.clone(), chain) {
             Ok(read) => read,
-            Err(error) => return Ok(Err(error)),
+            Err(error) => return Ok(Opened::Refused(refusal(error)?)),
         };
         for passed in *blocks.start()..number {
             if let Err(error) = read.rows(passed) {
-                return Ok(Err(error));
+                return Ok(Opened::Refused(refusal(error)?));
             }
         }
-        Ok(Ok(read))
+        Ok(Opened::Ready(read))
     }
 }
 

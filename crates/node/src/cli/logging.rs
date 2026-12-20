@@ -27,16 +27,11 @@ pub(crate) mod tests;
 /// pinned revision), with information narrowed to Shukuzo's own events, whose lines replace
 /// sc-informant's and sc-cli's banner; SDK warnings and errors stay, and `--log` or `RUST_LOG` widen
 /// any target as on an SDK node.
-const DIRECTIVES: [&str; 13] = [
+const DIRECTIVES: [&str; 8] = [
     "warn",
     "shukuzo=info",
-    "ws=off",
     "yamux=off",
-    "regalloc=off",
     "cranelift_codegen=off",
-    "cranelift_wasm=warn",
-    "hyper=warn",
-    "trust_dns_proto=off",
     "hickory_proto=off",
     "libp2p_mdns::behaviour::iface=off",
     "rustls::common_state=off",

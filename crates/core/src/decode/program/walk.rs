@@ -146,7 +146,7 @@ impl Stored {
     pub fn read(bytes: &[u8], charge: &mut Charge) -> Result<Self, DecodeError> {
         let (mut rest, mut scratch) = (bytes, charge.split(0));
         let header: Header = crate::scale::decode_prefix_with(
-            &mut crate::scale::Slice::new(&mut rest),
+            &mut rest,
             |count| scratch.grow(count).map_err(DecodeError::Memory),
             |_error| invalid(),
         )?;

@@ -36,12 +36,18 @@ pub enum Action {
     Purge { yes: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyCommand {
+    Insert,
+    GenerateNodeKey,
+}
+
 #[derive(Default)]
 pub(crate) struct Arguments {
     raw: Option<()>,
     disable: Option<()>,
     yes: Option<()>,
-    command: Option<&'static str>,
+    command: Option<KeyCommand>,
     file: Option<PathBuf>,
     default_base: Option<()>,
     binary: Option<()>,
@@ -52,7 +58,7 @@ pub(crate) struct Arguments {
 
 impl Arguments {
     pub(crate) fn insert(&self) -> bool {
-        self.command == Some("insert")
+        self.command == Some(KeyCommand::Insert)
     }
 
     pub(crate) fn read<'arguments>(
@@ -64,8 +70,8 @@ impl Arguments {
         let (name, inline) = match *token {
             Token::Positional(word) if kind == Kind::Key && self.command.is_none() => {
                 self.command = match word.to_str() {
-                    Some("insert") => Some("insert"),
-                    Some("generate-node-key") => Some("generate-node-key"),
+                    Some("insert") => Some(KeyCommand::Insert),
+                    Some("generate-node-key") => Some(KeyCommand::GenerateNodeKey),
                     _ => return Ok(false),
                 };
                 return Ok(true);
@@ -82,14 +88,18 @@ impl Arguments {
         let flag = match (kind, self.command, name) {
             (Kind::Build, _, "raw") => &mut self.raw,
             (Kind::Build, _, "disable-default-bootnode") => &mut self.disable,
-            (Kind::Key, Some("generate-node-key"), "bin") => &mut self.binary,
-            (Kind::Key, Some("generate-node-key"), "default-base-path") => &mut self.default_base,
-            (Kind::Key, Some("generate-node-key"), "file") => {
+            (Kind::Key, Some(KeyCommand::GenerateNodeKey), "bin") => &mut self.binary,
+            (Kind::Key, Some(KeyCommand::GenerateNodeKey), "default-base-path") => {
+                &mut self.default_base
+            }
+            (Kind::Key, Some(KeyCommand::GenerateNodeKey), "file") => {
                 let path = PathBuf::from(reader.value(&option, inline)?);
                 reader.once(&mut self.file, &option, path)?;
                 return Ok(true);
             }
-            (Kind::Key, Some("insert"), _) => return self.authority(reader, &option, inline),
+            (Kind::Key, Some(KeyCommand::Insert), _) => {
+                return self.authority(reader, &option, inline);
+            }
             _ => return Ok(false),
         };
         reader.flag(&option, inline)?;
@@ -260,14 +270,11 @@ fn insert(
     uri: &SecretString,
     scheme: &Scheme,
 ) -> Result<(), Box<Error>> {
-    let config = crate::cli::keystore(keystore, || {
+    let (path, password) = crate::cli::keystore(keystore, || {
         Ok(location.data_path()?.join(crate::cli::KEYSTORE_DIRECTORY))
     })
     .map_err(application)?;
-    let KeystoreConfig::Path { path: _, password } = &config else {
-        return Err(Box::new(Error::from("key insert requires a keystore path")));
-    };
-    let password = password.as_ref().map(|value| value.expose_secret().as_str());
+    let secret_password = password.as_ref().map(|value| value.expose_secret().as_str());
     let file = Path::new(uri.expose_secret());
     let source;
     let secret = if file.is_file() {
@@ -277,11 +284,11 @@ fn insert(
         uri.expose_secret().as_str()
     };
     let public = match scheme {
-        Scheme::Sr25519 => public::<sp_core::sr25519::Pair>(secret, password)?,
-        Scheme::Ed25519 => public::<sp_core::ed25519::Pair>(secret, password)?,
-        Scheme::Ecdsa => public::<sp_core::ecdsa::Pair>(secret, password)?,
+        Scheme::Sr25519 => public::<sp_core::sr25519::Pair>(secret, secret_password)?,
+        Scheme::Ed25519 => public::<sp_core::ed25519::Pair>(secret, secret_password)?,
+        Scheme::Ecdsa => public::<sp_core::ecdsa::Pair>(secret, secret_password)?,
     };
-    KeystoreContainer::new(&config)?
+    KeystoreContainer::new(&KeystoreConfig::Path { path, password })?
         .keystore()
         .insert(key, secret, &public)
         .map_err(|()| Error::from("keystore refused the key"))?;

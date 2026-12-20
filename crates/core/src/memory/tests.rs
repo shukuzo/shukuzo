@@ -201,7 +201,7 @@ fn async_byte_admission_preserves_a_wakeup_before_the_next_poll() {
 }
 
 #[test]
-fn async_byte_admission_rejects_impossible_and_reserved_requests() {
+fn async_byte_admission_rejects_impossible_requests() {
     let budget = Arc::new(Budget::try_new(32).unwrap());
     let mut context = Context::from_waker(Waker::noop());
     let mut too_large = Box::pin(budget.charge_wait(33));
@@ -209,14 +209,7 @@ fn async_byte_admission_rejects_impossible_and_reserved_requests() {
         too_large.as_mut().poll(&mut context),
         Poll::Ready(Err(MemoryError::Exhausted))
     ));
-    let reserved = Arc::new(Budget::with_reservation(32, |_| Ok(())).unwrap());
-    let mut wrong_account = Box::pin(reserved.charge_wait(1));
-    assert!(matches!(
-        wrong_account.as_mut().poll(&mut context),
-        Poll::Ready(Err(MemoryError::CannotWait))
-    ));
     assert_eq!(remaining(&budget), 32);
-    assert_eq!(remaining(&reserved), 32);
 
     let mut owner = budget.charge(24).unwrap();
     let mut growing = Box::pin(owner.grow_wait(16));
@@ -242,40 +235,6 @@ fn admission_refuses_before_ownership_changes() {
     assert_eq!(remaining(&budget), 12);
     drop(charge);
     assert_eq!(remaining(&budget), 32);
-}
-
-#[test]
-fn query_admission_rolls_back_reservation_and_releases_with_the_last_owner() {
-    let observed = Arc::new(Mutex::new(0));
-    let value = Arc::clone(&observed);
-    let budget = Arc::new(
-        Budget::with_reservation(12, move |bytes| {
-            if bytes > 16 {
-                return Err(MemoryError::Reservation(Box::new(std::io::Error::other(
-                    "pool limit",
-                ))));
-            }
-            *value.lock() = bytes;
-            Ok(())
-        })
-        .unwrap(),
-    );
-    let mut charge = budget.charge(8).unwrap();
-    assert_eq!(*observed.lock(), 8);
-    assert_eq!(remaining(&budget), 4);
-    let error = charge.grow(9).unwrap_err();
-    let MemoryError::Reservation(source) = error else { panic!("the pool refused first") };
-    assert_eq!(format!("{source}"), "pool limit");
-    assert_eq!(*observed.lock(), 8);
-    assert_eq!(remaining(&budget), 4);
-    assert!(matches!(charge.grow(5), Err(MemoryError::Exhausted)));
-    assert_eq!(*observed.lock(), 8);
-    assert_eq!(remaining(&budget), 4);
-    drop(budget);
-    charge.shrink(4);
-    assert_eq!(*observed.lock(), 4);
-    drop(charge);
-    assert_eq!(*observed.lock(), 0);
 }
 
 /// A reservation the allocator refuses after its admission succeeded leaves the charge and
@@ -332,90 +291,6 @@ fn stack_budget_admits_the_limit_and_distinguishes_overflow() {
     let charge = account.charge(0).unwrap();
     drop(charge);
     assert_eq!(remaining(&account), 0);
-}
-
-#[test]
-fn owned_budget_spends_through_its_reservation_pool() {
-    for (limit, pool_limit) in [(16, 8), (8, 16)] {
-        let mirrored = Arc::new(Mutex::new(0));
-        let pool = Arc::clone(&mirrored);
-        let mut budget = Budget::with_reservation(limit, move |bytes| {
-            if bytes > pool_limit {
-                return Err(MemoryError::Exhausted);
-            }
-            *pool.lock() = bytes;
-            Ok(())
-        })
-        .unwrap();
-        budget.spend(7).unwrap();
-        assert_eq!(*mirrored.lock(), 7);
-        assert_eq!(budget.remaining(), limit - 7);
-        assert!(matches!(budget.spend(2), Err(MemoryError::Exhausted)));
-        assert_eq!(budget.remaining(), limit - 7);
-        assert_eq!(*mirrored.lock(), 7);
-        drop(budget);
-        assert_eq!(*mirrored.lock(), 0);
-    }
-}
-
-#[test]
-fn recorded_over_limit_growth_tracks_backing_account_across_partial_shrink_and_release() {
-    let mirrored = Arc::new(Mutex::new(0));
-    let admit_pool = Arc::clone(&mirrored);
-    let record_pool = Arc::clone(&mirrored);
-    let budget = Arc::new(
-        Budget::with_account(
-            16,
-            move |bytes| {
-                if bytes > 12 {
-                    return Err(MemoryError::Reservation(Box::new(std::io::Error::other(
-                        "pool limit",
-                    ))));
-                }
-                *admit_pool.lock() = bytes;
-                Ok(())
-            },
-            move |bytes| {
-                *record_pool.lock() = bytes;
-            },
-        )
-        .unwrap(),
-    );
-    let mut charge = budget.charge(10).unwrap();
-    assert_eq!(*mirrored.lock(), 10);
-    assert_eq!(budget.remaining(), 6);
-
-    // Post-allocation growth past both the backing pool limit (12) and the budget limit (16).
-    charge.record(20);
-    assert_eq!(charge.bytes(), 20);
-    assert_eq!(*mirrored.lock(), 20);
-    assert_eq!(budget.remaining(), 0);
-
-    // Next fallible admission refuses in the backing pool without altering recorded bytes.
-    let error = charge.grow(1).unwrap_err();
-    let MemoryError::Reservation(source) = error else { panic!("expected pool refusal") };
-    assert_eq!(format!("{source}"), "pool limit");
-    assert_eq!(*mirrored.lock(), 20);
-    assert_eq!(budget.remaining(), 0);
-
-    // Partial shrink that remains above the backing pool limit still succeeds and updates both.
-    charge.record(15);
-    assert_eq!(charge.bytes(), 15);
-    assert_eq!(*mirrored.lock(), 15);
-    assert_eq!(budget.remaining(), 1);
-    charge.shrink(2);
-    assert_eq!(charge.bytes(), 13);
-    assert_eq!(*mirrored.lock(), 13);
-    assert!(matches!(charge.grow(1), Err(MemoryError::Reservation(_))));
-
-    // Full release returns both accounts to zero and restores admission.
-    drop(charge);
-    assert_eq!(*mirrored.lock(), 0);
-    assert_eq!(budget.remaining(), 16);
-    let admitted = budget.charge(12).unwrap();
-    assert_eq!(*mirrored.lock(), 12);
-    drop(admitted);
-    assert_eq!(*mirrored.lock(), 0);
 }
 
 #[test]

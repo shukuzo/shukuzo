@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use either::Either;
 use futures::stream::FuturesUnordered;
-use sc_network::{PeerId, ProtocolName, RequestFailure};
+use sc_network::{PeerId, ProtocolName, ReputationChange, RequestFailure};
 use sc_network_common::sync::message::{BlockAttributes, BlockRequest, Direction, FromBlock};
 use sc_network_sync::SyncEvent;
 use shukuzo_core::block::Block;
@@ -23,10 +23,6 @@ use crate::request::{Decoded, Downloader, Reserved};
 /// Each connected peer's response time to its last accepted response, kept while it stays
 /// connected.
 pub(crate) type Latencies = BTreeMap<PeerId, Option<Duration>>;
-
-pub(crate) fn holders(connected: &Latencies) -> impl Iterator<Item = (PeerId, Option<Duration>)> {
-    connected.iter().map(|(&peer, &elapsed)| (peer, elapsed))
-}
 
 /// The run of `blocks` blocks a request names from the window's key, its first block in the
 /// fetch's direction.
@@ -66,13 +62,6 @@ pub(crate) struct Hold {
     pub blocks: u32,
 }
 
-/// Whether a request's failure is one the peer may recover from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Failure {
-    Transient,
-    Lasting,
-}
-
 pub(crate) type Reply =
     Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, futures::channel::oneshot::Canceled>;
 
@@ -82,16 +71,6 @@ pub(crate) struct Answer {
     pub peer: PeerId,
     pub response: Reply,
     pub elapsed: Duration,
-}
-
-impl Answer {
-    pub(crate) fn failure(&self) -> Failure {
-        match &self.response {
-            Ok(Err(failure)) if crate::request::transient(failure) => Failure::Transient,
-            Err(_) => Failure::Transient,
-            Ok(Err(_) | Ok(_)) => Failure::Lasting,
-        }
-    }
 }
 
 /// One consumer's planned windows, the connected peers it asks, its requests in flight and the
@@ -105,6 +84,14 @@ pub(crate) struct Fetch<T> {
     pub windows: BTreeMap<u32, Window<T>>,
     pub requests: FuturesUnordered<futures::future::BoxFuture<'static, Answer>>,
     pub holds: crate::request::Backoff<Hold>,
+}
+
+/// Whether [`Fetch::accept`] records peer latency on a checked answer or leaves it for a later
+/// authentication pass.
+#[derive(Clone, Copy)]
+pub(crate) enum Timing {
+    Record,
+    Deferred,
 }
 
 impl<T> Fetch<T> {
@@ -211,8 +198,7 @@ impl<T> Fetch<T> {
             }
             // Bound: each pass adds the selected peer to `asked`, which the next selection
             // excludes, so the connected peers bound the passes.
-            while let Some(peer) =
-                crate::request::select_peer(holders(&self.connected), busy, &window.asked)
+            while let Some(peer) = crate::request::select_peer(&self.connected, busy, &window.asked)
             {
                 let _ = window.asked.insert(peer);
                 let request = block_request(key, window.blocks, fields, direction);
@@ -254,6 +240,73 @@ impl<T> Fetch<T> {
         Ok(Some(peer))
     }
 
+    /// Removes and returns the window at `key` as `(blocks, asked, held)` when its state is held.
+    pub(crate) fn take_held(&mut self, key: u32) -> Option<(u32, BTreeSet<PeerId>, T)> {
+        match self.windows.entry(key) {
+            Entry::Occupied(entry) if matches!(entry.get().state, Delivery::Held(_)) => {
+                let Window { blocks, state, asked } = entry.remove();
+                let Delivery::Held(value) = state else { unreachable!("matched a held window") };
+                Some((blocks, asked, value))
+            }
+            Entry::Occupied(_) | Entry::Vacant(_) => None,
+        }
+    }
+
+    /// Releases expired holds, plans windows through `horizon`, and requests `fields` from idle
+    /// connected peers.
+    pub(crate) async fn step<E: Fn(u32) -> u32>(
+        &mut self,
+        next: Option<u32>,
+        horizon: u32,
+        end: E,
+        downloader: &Downloader,
+        fields: BlockAttributes,
+    ) -> Result<(), BackfillError> {
+        self.release_expired(|_, _| {});
+        self.plan(next, horizon, end);
+        let mut busy = self.busy();
+        let _ = self.request(downloader, &mut busy, fields).await?;
+        Ok(())
+    }
+
+    /// Applies a window's answer: decodes `fields`, checks the blocks with `check`, holds an
+    /// accepted value and reports a rejected peer. Returns whether a value was held.
+    pub(crate) fn accept<
+        E,
+        F: FnOnce(&PeerId, Vec<Decoded>, Duration) -> Result<Result<T, ReputationChange>, E>,
+    >(
+        &mut self,
+        key: u32,
+        answer: Answer,
+        fields: BlockAttributes,
+        timing: Timing,
+        handlers: &Reporting<'_>,
+        check: F,
+    ) -> Result<bool, E> {
+        let Some(mut window) = self.answered(key, &answer) else { return Ok(false) };
+        let Answer { target: _, peer, response, elapsed } = answer;
+        let mut held = false;
+        match served(response, &peer, window.blocks, fields, handlers) {
+            Served::Blocks(blocks) => match check(&peer, blocks, elapsed)? {
+                Ok(value) => {
+                    if matches!(timing, Timing::Record)
+                        && window.asked.contains(&peer)
+                        && let Some(latency) = self.connected.get_mut(&peer)
+                    {
+                        *latency = Some(elapsed);
+                    }
+                    window.state = Delivery::Held(value);
+                    held = true;
+                }
+                Err(change) => (handlers.report)(peer, change),
+            },
+            Served::Empty | Served::Failed(None) => {}
+            Served::Failed(Some(change)) => (handlers.report)(peer, change),
+        }
+        let _ = self.windows.insert(key, window);
+        Ok(held)
+    }
+
     /// Takes the window at `key` out of the plan, wanted again, when it waits for `answer`, and
     /// holds its request after a transient failure.
     pub(crate) fn answered(&mut self, key: u32, answer: &Answer) -> Option<Window<T>> {
@@ -274,7 +327,12 @@ impl<T> Fetch<T> {
     /// Replaces the hold of the request `hold` names with one after `answer`'s transient failure.
     pub(crate) fn hold(&mut self, hold: &Hold, answer: &Answer) {
         self.holds.remove(hold);
-        if answer.failure() == Failure::Transient {
+        let transient = match &answer.response {
+            Ok(Err(failure)) => crate::request::failed(failure).transient,
+            Err(_) => true,
+            Ok(Ok(_)) => false,
+        };
+        if transient {
             self.holds.hold(*hold, self.timeout.saturating_sub(answer.elapsed));
         }
     }
@@ -302,7 +360,7 @@ pub(crate) enum Served {
     /// requested body of (`block_request_handler.rs:368-407`).
     Empty,
     /// Nothing to keep, and the reputation change of the peer that answered, if it was at fault.
-    Failed(Option<sc_network::ReputationChange>),
+    Failed(Option<ReputationChange>),
 }
 
 /// What a response to a request for at most `blocks` blocks with `fields` gave: request failures
@@ -322,13 +380,7 @@ pub(crate) fn served(
             Err(change) => Served::Failed(Some(change)),
         },
         Ok(Err(failure)) => {
-            let (change, disconnecting) = crate::request::failed(&failure);
-            if let Some(change) = change {
-                report(*peer, change);
-            }
-            if disconnecting {
-                disconnect(*peer);
-            }
+            crate::request::punish(report, disconnect, peer, &crate::request::failed(&failure));
             Served::Failed(None)
         }
         Err(_) => Served::Failed(None),

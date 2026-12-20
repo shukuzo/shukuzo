@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::channel::oneshot;
-use parity_scale_codec::Decode as _;
 use parking_lot::Mutex;
 use sc_network::{PeerId, ProtocolName, RequestFailure};
 use sc_network_common::sync::message::{
@@ -17,7 +16,6 @@ use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError}
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::Store;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
-use sp_runtime::OpaqueExtrinsic;
 use tokio::sync::watch;
 
 use crate::backfill::tests::{Asked, Driver};
@@ -64,28 +62,10 @@ impl BlockDownloader<Block> for Controlled {
 
     fn block_response_into_blocks(
         &self,
-        request: &BlockRequest<Block>,
-        response: Vec<u8>,
+        _: &BlockRequest<Block>,
+        _: Vec<u8>,
     ) -> Result<Vec<BlockData<Block>>, BlockResponseError> {
-        let blocks = <Vec<(Header, Vec<OpaqueExtrinsic>)>>::decode(&mut response.as_slice())
-            .map_err(|error| BlockResponseError::DecodeFailed(error.to_string()))?;
-        Ok(blocks
-            .into_iter()
-            .map(|(header, body)| BlockData::<Block> {
-                hash: header.hash(),
-                header: Some(header),
-                body: if request.fields.contains(BlockAttributes::BODY) {
-                    Some(body)
-                } else {
-                    None
-                },
-                indexed_body: None,
-                receipt: None,
-                message_queue: None,
-                justification: None,
-                justifications: None,
-            })
-            .collect())
+        Ok(Vec::new())
     }
 }
 

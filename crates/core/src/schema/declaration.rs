@@ -22,7 +22,7 @@ use scale_info::{
 };
 use shukuzo_kernel::limits::Depth;
 
-use crate::schema::{self, SchemaError};
+use crate::schema::{self, Portable, SchemaError};
 
 /// Matches of the outer rules in one registry. Only a singleton selects a type for decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
@@ -44,9 +44,8 @@ impl Outer {
                 return Err(SchemaError::MisplacedType { ty: ty.id, position });
             }
         }
-        #[expect(clippy::wildcard_enum_match_arm, reason = "only V14 to V16 have a registry")]
-        match metadata {
-            RuntimeMetadata::V14(native) => {
+        match Portable::read(metadata).ok_or(SchemaError::MissingRegistry)? {
+            Portable::V14(native) => {
                 let mut calls = Vec::new();
                 if let Some(extrinsic) = registry.resolve(native.extrinsic.ty.id) {
                     calls.extend(
@@ -71,9 +70,8 @@ impl Outer {
                 }
                 Ok(Self { calls, events })
             }
-            RuntimeMetadata::V15(native) => Ok(Self::declared(&native.outer_enums)),
-            RuntimeMetadata::V16(native) => Ok(Self::declared(&native.outer_enums)),
-            _ => Err(SchemaError::MissingRegistry),
+            Portable::V15(native) => Ok(Self::declared(&native.outer_enums)),
+            Portable::V16(native) => Ok(Self::declared(&native.outer_enums)),
         }
     }
 
@@ -277,8 +275,7 @@ impl Address {
 /// One runtime's portable metadata, outer-enum selection, and recursive type set.
 #[derive(Debug)]
 pub struct Runtime<'meta> {
-    metadata: &'meta RuntimeMetadata,
-    registry: &'meta PortableRegistry,
+    metadata: Portable<'meta>,
     outer: [Option<u32>; 2],
     recursive: Box<[bool]>,
 }
@@ -289,7 +286,8 @@ impl<'meta> Runtime<'meta> {
         metadata: &'meta RuntimeMetadata,
         selected: &Outer,
     ) -> Result<Self, SchemaError> {
-        let registry = schema::registry(metadata).ok_or(SchemaError::MissingRegistry)?;
+        let metadata = Portable::read(metadata).ok_or(SchemaError::MissingRegistry)?;
+        let registry = metadata.registry();
         let outer = selected.types();
         let mut graph = DiGraph::<(), (), usize>::with_capacity(registry.types.len(), 0);
         for _ in &registry.types {
@@ -322,7 +320,7 @@ impl<'meta> Runtime<'meta> {
                 *slot = true;
             }
         }
-        Ok(Self { metadata, registry, outer, recursive: recursive.into_boxed_slice() })
+        Ok(Self { metadata, outer, recursive: recursive.into_boxed_slice() })
     }
 
     /// Resolves outer enums and prepares the runtime from its metadata.
@@ -333,13 +331,13 @@ impl<'meta> Runtime<'meta> {
     }
 
     /// The runtime's metadata.
-    pub const fn metadata(&self) -> &'meta RuntimeMetadata {
+    pub(crate) const fn metadata(&self) -> Portable<'meta> {
         self.metadata
     }
 
     /// The portable type registry.
     pub const fn registry(&self) -> &'meta PortableRegistry {
-        self.registry
+        self.metadata.registry()
     }
 
     /// The resolved outer call and outer event type ids.
@@ -349,10 +347,10 @@ impl<'meta> Runtime<'meta> {
 
     /// The SDK account types in this registry.
     pub fn accounts(&self) -> Vec<u32> {
-        self.registry
+        self.registry()
             .types
             .iter()
-            .filter(|ty| account(self.registry, ty.id))
+            .filter(|ty| account(self.registry(), ty.id))
             .map(|ty| ty.id)
             .collect()
     }

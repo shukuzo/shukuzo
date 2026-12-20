@@ -165,7 +165,7 @@ impl Body {
         encoded: &[Option<&[u8]>],
         admit: &mut Charge,
     ) -> Result<ArrayRef, ExtrinsicError> {
-        self.body.decode(encoded, admit)
+        self.body.decode_with(encoded, None, admit)
     }
 
     pub fn signed_account<'a>(

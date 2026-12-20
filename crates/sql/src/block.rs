@@ -34,7 +34,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_store::{StoreError, import};
 use sp_core::H256;
 
-use crate::boundary::{Client, Handle};
+use crate::boundary::Client;
 use crate::predicate::{self, Predicate};
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
@@ -50,11 +50,16 @@ mod tests;
 pub(crate) enum BlocksColumn {
     Block,
     Timestamp,
-    Hash,
-    ParentHash,
+    Hash(HashColumn),
+    Header,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HashColumn {
+    Block,
+    Parent,
     StateRoot,
     ExtrinsicsRoot,
-    Header,
 }
 
 const _: () = assert!(
@@ -72,20 +77,20 @@ impl BlocksColumn {
     const ALL: [Self; 7] = [
         Self::Block,
         Self::Timestamp,
-        Self::Hash,
-        Self::ParentHash,
-        Self::StateRoot,
-        Self::ExtrinsicsRoot,
+        Self::Hash(HashColumn::Block),
+        Self::Hash(HashColumn::Parent),
+        Self::Hash(HashColumn::StateRoot),
+        Self::Hash(HashColumn::ExtrinsicsRoot),
         Self::Header,
     ];
 
     pub(crate) fn field(self) -> Field {
         match self {
             Self::Block => Field::new("block", DataType::UInt32, false),
-            Self::Hash => hash_field("hash"),
-            Self::ParentHash => hash_field("parent_hash"),
-            Self::StateRoot => hash_field("state_root"),
-            Self::ExtrinsicsRoot => hash_field("extrinsics_root"),
+            Self::Hash(HashColumn::Block) => hash_field("hash"),
+            Self::Hash(HashColumn::Parent) => hash_field("parent_hash"),
+            Self::Hash(HashColumn::StateRoot) => hash_field("state_root"),
+            Self::Hash(HashColumn::ExtrinsicsRoot) => hash_field("extrinsics_root"),
             Self::Header => Field::new("header", DataType::Binary, false),
             Self::Timestamp => Field::new(
                 "timestamp",
@@ -110,9 +115,7 @@ impl BlocksColumn {
             Self::Block => size_of::<u32>(),
             Self::Header => size_of::<i32>(),
             Self::Timestamp => size_of::<i64>() + 1,
-            Self::Hash | Self::ParentHash | Self::StateRoot | Self::ExtrinsicsRoot => {
-                size_of::<H256>()
-            }
+            Self::Hash(_) => size_of::<H256>(),
         }
     }
 }
@@ -355,22 +358,9 @@ impl ExecutionPlan for Scan {
         }
         Ok(datafusion::physical_plan::coop::make_cooperative(self.source.execute(
             context,
-            Some(&self.metrics),
+            &self.metrics,
             self.predicate.clone(),
         )))
-    }
-}
-
-#[clippy::has_significant_drop]
-struct Capture {
-    client: Arc<Client>,
-    id: Handle,
-    file: RangeInclusive<u32>,
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        let (Ok(()) | Err(_)) = self.client.release(self.id);
     }
 }
 
@@ -386,8 +376,8 @@ struct Header {
 struct Headers<'batch> {
     context: &'batch TaskContext,
     file: &'batch RangeInclusive<u32>,
-    source: &'batch mut Option<Capture>,
-    counters: Option<&'batch [Count; COUNTERS]>,
+    source: &'batch mut Option<(history::Capture, RangeInclusive<u32>)>,
+    counters: &'batch [Count; COUNTERS],
     control: Option<&'batch StatementControl>,
     held: Vec<Vec<u8>>,
 }
@@ -398,23 +388,51 @@ impl Headers<'_> {
             let &[bytes, _, _] = reads;
             control.add_bytes_fetched(bytes);
         }
-        if let Some(counters) = self.counters {
-            // reason: both arrays carry the three header counters in the same order.
-            for (counter, &amount) in counters.iter().zip(reads) {
-                counter.add(usize::try_from(amount).expect("a byte count fits the address space"));
-            }
+
+        // reason: both arrays carry the three header counters in the same order.
+        for (counter, &amount) in self.counters.iter().zip(reads) {
+            counter.add(usize::try_from(amount).expect("a byte count fits the address space"));
         }
     }
+}
+
+pub(crate) fn bounded(mut blocks: RangeInclusive<u32>, filters: &[Expr]) -> RangeInclusive<u32> {
+    for filter in filters {
+        if let Some(selected) = narrowed_bounds(filter, "block", blocks.clone()) {
+            blocks = selected;
+        }
+    }
+    blocks
+}
+
+pub(crate) fn narrow(
+    client: &Client,
+    blocks: RangeInclusive<u32>,
+    filters: &[Expr],
+) -> Result<RangeInclusive<u32>> {
+    timed(client, bounded(blocks, filters), filters)
+}
+
+fn timed(
+    client: &Client,
+    mut range: RangeInclusive<u32>,
+    filters: &[Expr],
+) -> Result<RangeInclusive<u32>> {
+    for filter in filters {
+        if !range.is_empty()
+            && let Some((times, _)) = relation::span(filter, "timestamp", time::literal)
+        {
+            range = time::select(client, range, &times, filter)?;
+        }
+    }
+    Ok(range)
 }
 
 impl BlocksTable {
     /// `range` narrowed by pushed block, hash, and timestamp filters.
     fn narrow_range(&self, filters: &[Expr]) -> Result<RangeInclusive<u32>> {
-        let mut range = self.range.clone();
+        let mut range = bounded(self.range.clone(), filters);
         for filter in filters {
-            if let Some(selected) = narrowed_bounds(filter, "block", range.clone()) {
-                range = selected;
-            }
             if !range.is_empty()
                 && let Some((hash, _)) = relation::hash_equality(filter, "hash")
             {
@@ -430,35 +448,17 @@ impl BlocksTable {
                 };
             }
         }
-        self.timed(filters, range)
-    }
-
-    /// `range` cut to the blocks whose time each timestamp bound of `filters` admits.
-    fn timed(
-        &self,
-        filters: &[Expr],
-        mut range: RangeInclusive<u32>,
-    ) -> Result<RangeInclusive<u32>> {
-        for filter in filters {
-            if let Some((times, _)) = relation::span(filter, "timestamp", time::literal)
-                && !range.is_empty()
-            {
-                range = time::select(&self.client, range, &times, filter)?;
-            }
-        }
-        Ok(range)
+        timed(&self.client, range, filters)
     }
 
     fn execute(
         &self,
         context: Arc<TaskContext>,
-        metrics: Option<&ExecutionPlanMetricsSet>,
+        metrics: &ExecutionPlanMetricsSet,
         predicate: Option<Arc<Predicate>>,
     ) -> SendableRecordBatchStream {
-        let counters = metrics.map(|metrics| {
-            ["header_bytes_fetched", "header_payloads_read", "header_logical_decodes"]
-                .map(|name| MetricBuilder::new(metrics).counter(name, 0))
-        });
+        let counters = ["header_bytes_fetched", "header_payloads_read", "header_logical_decodes"]
+            .map(|name| MetricBuilder::new(metrics).counter(name, 0));
         let source = self.clone();
         let batch_size = context.session_config().batch_size();
         let control = context.session_config().get_extension::<StatementControl>();
@@ -478,10 +478,11 @@ impl BlocksTable {
                 from = from.max(time::from(&source.client)?);
             }
             let mut remaining = source.selected(None);
-            let mut left = source.limit.unwrap_or(usize::MAX);
+            let mut limit = source.limit;
             let mut condition = predicate.map(|predicate| (predicate, Charge::default()));
             let mut captured = None;
             Ok(core::iter::from_fn(move || {
+                let left = limit.unwrap_or(usize::MAX);
                 if left == 0 {
                     return None;
                 }
@@ -490,15 +491,12 @@ impl BlocksTable {
                     context: &context,
                     file: &file,
                     source: &mut captured,
-                    counters: counters.as_ref(),
+                    counters: &counters,
                     control: control.as_deref(),
                     held: Vec::new(),
                 };
                 let batch = source.filtered(&range, &filter_columns, &mut condition, &mut input);
-                if let Ok(batch) = &batch {
-                    left -= batch.num_rows();
-                }
-                Some(batch)
+                table::delivered(&mut limit, batch.map(Some))
             }))
         })
     }
@@ -630,8 +628,8 @@ impl BlocksTable {
         for &column in fields {
             if column == BlocksColumn::Header {
                 headers = Some((BinaryBuilder::with_capacity(rows, 0), Charge::default()));
-            } else if column.needs_header() {
-                hashes.push((column, FixedSizeBinaryBuilder::with_capacity(rows, HASH_WIDTH)));
+            } else if let BlocksColumn::Hash(hash) = column {
+                hashes.push((hash, FixedSizeBinaryBuilder::with_capacity(rows, HASH_WIDTH)));
             }
         }
         if !hashes.is_empty() || headers.is_some() {
@@ -646,13 +644,13 @@ impl BlocksTable {
                     Arc::new(builder.finish())
                 }
                 BlocksColumn::Block => Arc::new(UInt32Array::from_iter_values(numbers.clone())),
-                BlocksColumn::Timestamp => {
-                    time::gather(&self.client, rows, numbers.clone().map(Some))?
-                }
-                BlocksColumn::Hash
-                | BlocksColumn::ParentHash
-                | BlocksColumn::StateRoot
-                | BlocksColumn::ExtrinsicsRoot => {
+                BlocksColumn::Timestamp => time::gather(
+                    &self.client,
+                    rows,
+                    numbers.clone().map(Some),
+                    &mut Charge::default(),
+                )?,
+                BlocksColumn::Hash(_) => {
                     let (_, mut builder) =
                         hashes.next().expect("one builder for each projected hash");
                     Arc::new(builder.finish())
@@ -672,7 +670,7 @@ impl BlocksTable {
         range: &RangeInclusive<u32>,
         selected: Option<&[u32]>,
         input: &mut Headers<'_>,
-        hashes: &mut [(BlocksColumn, FixedSizeBinaryBuilder)],
+        hashes: &mut [(HashColumn, FixedSizeBinaryBuilder)],
         mut headers: Option<&mut (BinaryBuilder, Charge)>,
     ) -> Result<()> {
         let ranges = match selected {
@@ -717,8 +715,8 @@ impl BlocksTable {
     }
 
     fn fetch(&self, input: &mut Headers<'_>, ranges: Vec<RangeInclusive<u32>>) -> Result<()> {
-        if input.source.as_ref().is_none_or(|capture| {
-            !capture.file.contains(input.file.start()) || !capture.file.contains(input.file.end())
+        if input.source.as_ref().is_none_or(|(_, file)| {
+            !file.contains(input.file.start()) || !file.contains(input.file.end())
         }) {
             *input.source = None;
             let request = import::Requested {
@@ -732,10 +730,12 @@ impl BlocksTable {
                 .client
                 .history(vec![request])
                 .map_err(|failure| failure.into_error().context("tables"))?;
-            *input.source =
-                Some(Capture { client: Arc::clone(&self.client), id, file: input.file.clone() });
+            *input.source = Some((
+                history::Capture { client: Arc::clone(&self.client), id },
+                input.file.clone(),
+            ));
         }
-        let capture = input.source.as_ref().expect("the file has captured its headers");
+        let (capture, _) = input.source.as_ref().expect("the file has captured its headers");
         if let Some(control) = input.control {
             for range in &ranges {
                 control.record_range(range.clone());
@@ -752,7 +752,7 @@ impl BlocksTable {
 
     fn append_hash(
         &self,
-        column: BlocksColumn,
+        column: HashColumn,
         builder: &mut FixedSizeBinaryBuilder,
         row: &Header,
         encoded: &[u8],
@@ -761,7 +761,7 @@ impl BlocksTable {
     ) -> Result<()> {
         let required = row.number.0;
         match column {
-            BlocksColumn::Hash => {
+            HashColumn::Block => {
                 // Each child supplies its parent's hash. Only the newest row needs hashing.
                 if !self.reverse && required != *range.start() {
                     builder.append_value(row.parent_hash.as_bytes())?;
@@ -772,12 +772,9 @@ impl BlocksTable {
                     builder.append_value(previous.expect("the child was read first").as_bytes())?;
                 }
             }
-            BlocksColumn::ParentHash => builder.append_value(row.parent_hash.as_bytes())?,
-            BlocksColumn::StateRoot => builder.append_value(row.state_root.as_bytes())?,
-            BlocksColumn::ExtrinsicsRoot => builder.append_value(row.extrinsics_root.as_bytes())?,
-            BlocksColumn::Timestamp | BlocksColumn::Block | BlocksColumn::Header => {
-                unreachable!("only hash columns have hash builders")
-            }
+            HashColumn::Parent => builder.append_value(row.parent_hash.as_bytes())?,
+            HashColumn::StateRoot => builder.append_value(row.state_root.as_bytes())?,
+            HashColumn::ExtrinsicsRoot => builder.append_value(row.extrinsics_root.as_bytes())?,
         }
 
         Ok(())
@@ -820,17 +817,7 @@ pub(crate) fn physical_bounds(
 }
 
 pub(crate) fn exact_number_filter(filter: &Expr, name: &str) -> bool {
-    exact_bounds(filter, name, 0..=u32::MAX).is_some()
-}
-
-/// The exact integer selection, or none when the expression needs `DataFusion` evaluation.
-pub(crate) fn exact_bounds(
-    filter: &Expr,
-    name: &str,
-    blocks: RangeInclusive<u32>,
-) -> Option<RangeInclusive<u32>> {
-    let (span, Exact::Yes) = relation::block_span(filter, name)? else { return None };
-    Some(relation::clamp_blocks(&span, blocks))
+    matches!(relation::block_span(filter, name), Some((_, Exact::Yes)))
 }
 
 /// The integer range covering every block `filter` can admit, including inexact hulls.

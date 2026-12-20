@@ -10,45 +10,32 @@ use shukuzo_store::Store;
 use crate::history::tests;
 
 fn key(id: u32) -> Vec<u8> {
-    let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
-    [&prefix[..], &sp_core::hashing::blake2_128(&id.encode()), &id.encode()].concat()
+    tests::map_key("Ledger", id)
 }
 
 fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
     let entries = [
-        v14::StorageEntryMetadata {
-            name: "Number",
-            modifier: v14::StorageEntryModifier::Default,
-            ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
-            default: 0_u32.encode(),
-            docs: Vec::new(),
-        },
-        v14::StorageEntryMetadata {
-            name: "Map",
-            modifier: v14::StorageEntryModifier::Optional,
-            ty: v14::StorageEntryType::Map {
+        tests::entry(
+            "Number",
+            v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+            Some(0_u32.encode()),
+        ),
+        tests::entry(
+            "Map",
+            v14::StorageEntryType::Map {
                 hashers: vec![v14::StorageHasher::Blake2_128Concat],
                 key: scale_info::meta_type::<u32>(),
                 value: scale_info::meta_type::<u64>(),
             },
-            default: Vec::new(),
-            docs: Vec::new(),
-        },
+            None,
+        ),
     ];
     let metadata = shukuzo_test_support::runtime::pallets_metadata(
         ["Clock", "Ledger"]
             .into_iter()
             .zip(entries)
             .enumerate()
-            .map(|(index, (name, entry))| v14::PalletMetadata {
-                name,
-                storage: Some(v14::PalletStorageMetadata { prefix: name, entries: vec![entry] }),
-                calls: None,
-                event: None,
-                constants: Vec::new(),
-                error: None,
-                index: index as u8,
-            })
+            .map(|(index, (name, entry))| tests::pallet((name, index as u8), name, vec![entry]))
             .collect(),
     );
     let number = frame_decode::storage::encode_storage_key_prefix("Clock", "Number").to_vec();
@@ -152,12 +139,10 @@ async fn and_entry_at_read_as_a_closed_block() {
             };
             let mut costs = Vec::new();
             for sql in [&head, &closed] {
-                let explained = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
+                let explained = tests::measured(&session, sql).await;
                 costs.push(
                     ["bytes_fetched", "payloads_read", "metadata_frames_read", "payloads_cached"]
-                        .map(|name| {
-                            tests::point_read::counters(&explained, name).into_iter().sum::<f64>()
-                        }),
+                        .map(|name| tests::metric(&explained, name).into_iter().sum::<usize>()),
                 );
             }
             observations.push((
@@ -173,7 +158,7 @@ async fn and_entry_at_read_as_a_closed_block() {
         observations.iter().all(|(_, _, equal, _, cost)| {
             *equal
                 && cost[0].iter().zip(cost[1]).all(|(head, closed)| *head <= closed)
-                && cost[1][1] + cost[1][3] > 0.0
+                && cost[1][1] + cost[1][3] > 0
         }),
         "(input keys, query, head equals closed, output rows, [head, closed] [bytes, payloads, metadata, cached]): {observations:?}"
     );

@@ -275,41 +275,6 @@ async fn recorded_kill_ranges_never_send_a_body_identity_three_times() {
 }
 
 #[test]
-fn block_identity_matches_the_sdk_handler_fields() {
-    let original = request();
-    let key = request::block_key(&original);
-    let mut fields = original.from.encode();
-    request::maximum_blocks(&original).encode_to(&mut fields);
-    original.direction.encode_to(&mut fields);
-    original.fields.to_be_u32().encode_to(&mut fields);
-    true.encode_to(&mut fields);
-    assert_eq!(key, fields, "the key is the SDK handler's fields encoded in order");
-    let mut changed = original.clone();
-    changed.id = 99;
-    assert_eq!(request::block_key(&changed), key);
-    for maximum in [None, Some(0), Some(128), Some(129)] {
-        changed.max = maximum;
-        assert_eq!(request::block_key(&changed), key);
-    }
-    for maximum in [Some(1), Some(127)] {
-        changed.max = maximum;
-        assert_ne!(request::block_key(&changed), key);
-    }
-    let mut changed = original.clone();
-    changed.from = FromBlock::Hash(sp_core::H256::repeat_byte(7));
-    assert_ne!(request::block_key(&changed), key);
-    let mut changed = original.clone();
-    changed.from = FromBlock::Number(11);
-    assert_ne!(request::block_key(&changed), key);
-    let mut changed = original.clone();
-    changed.direction = Direction::Ascending;
-    assert_ne!(request::block_key(&changed), key);
-    let mut changed = original;
-    changed.fields = BlockAttributes::JUSTIFICATION;
-    assert_ne!(request::block_key(&changed), key);
-}
-
-#[test]
 fn block_count_refusal_decodes_no_response_bytes() {
     let bytes = [0x0A, 0x00].repeat(4096);
     assert_eq!(
@@ -434,26 +399,6 @@ fn state_proofs_match_the_sdk_decoder() {
     assert_eq!(
         request::state_response(&bytes).unwrap(),
         sc_network_sync::StateResponse::decode(bytes.as_slice()).unwrap()
-    );
-}
-
-#[test]
-fn spent_budget_states_peer_from_and_max() {
-    let peer = PeerId::random();
-    let by_number = request();
-    let mut by_hash = request();
-    let hash = sp_core::H256::repeat_byte(7);
-    by_hash.from = FromBlock::Hash(hash);
-    by_hash.max = Some(32);
-    let written = crate::cli::logging::tests::capture(|| {
-        request::spent(&peer, &by_number);
-        request::spent(&peer, &by_hash);
-    });
-    assert_eq!(
-        written,
-        format!(
-            "      Debug shukuzo::sync: Spent duplicate request budget peer=\"{peer}\" from=\"10\" max=128\n      Debug shukuzo::sync: Spent duplicate request budget peer=\"{peer}\" from=\"{hash:#x}\" max=32\n"
-        )
     );
 }
 

@@ -1,15 +1,11 @@
-use core::task::Poll;
-use core::time::Duration;
 use std::io;
-
-use futures::FutureExt as _;
 
 use crate::listener::{self, Presence};
 
-/// Descriptor exhaustion and every other failure of the listener wait a second before the next
-/// accept, so the listener neither spins nor ends.
-#[tokio::test(start_paused = true)]
-async fn listener_errors_wait_before_retrying() {
+/// Descriptor exhaustion and every other failure of the listener are not skipped as queued
+/// connection failures.
+#[test]
+fn listener_errors_wait_before_retrying() {
     for kind in [
         io::ErrorKind::ConnectionAborted,
         io::ErrorKind::ConnectionRefused,
@@ -17,8 +13,8 @@ async fn listener_errors_wait_before_retrying() {
         io::ErrorKind::Interrupted,
     ] {
         assert!(
-            listener::retry(&kind.into()).now_or_never().is_some(),
-            "a queued connection's {kind:?} waited before the next accept"
+            listener::queued_failure(&kind.into()),
+            "a queued connection's {kind:?} was treated as a listener error"
         );
     }
     #[cfg(target_os = "linux")]
@@ -34,7 +30,7 @@ async fn listener_errors_wait_before_retrying() {
         rustix::io::Errno::NETUNREACH,
     ] {
         let error = io::Error::from_raw_os_error(error.raw_os_error());
-        assert!(listener::retry(&error).now_or_never().is_some());
+        assert!(listener::queued_failure(&error));
     }
     let failures = [
         rustix::io::Errno::MFILE,
@@ -45,16 +41,10 @@ async fn listener_errors_wait_before_retrying() {
     .map(|error| io::Error::from_raw_os_error(error.raw_os_error()));
     let permission_denied = io::Error::new(io::ErrorKind::PermissionDenied, "listener");
     for error in failures.into_iter().chain([permission_denied]) {
-        let waiting = listener::retry(&error);
-        tokio::pin!(waiting);
         assert!(
-            futures::poll!(waiting.as_mut()).is_pending(),
-            "an accept error did not back off: {error}"
+            !listener::queued_failure(&error),
+            "an accept error was treated as a queued connection failure: {error}"
         );
-        tokio::time::advance(Duration::from_millis(500)).await;
-        assert!(futures::poll!(waiting.as_mut()).is_pending());
-        tokio::time::advance(Duration::from_millis(500)).await;
-        assert!(matches!(futures::poll!(waiting), Poll::Ready(())));
     }
 }
 

@@ -237,3 +237,16 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
         assert_eq!(tonic::Status::from(refused).code(), tonic::Code::InvalidArgument);
     }
 }
+
+#[test]
+fn external_errors_share_the_nesting_limit() {
+    let mut failure = DataFusionError::Plan(String::from("reason"));
+    for _ in 1..64 {
+        failure = DataFusionError::External(Box::new(failure));
+    }
+    assert_eq!(error::wording(&failure).to_string(), "reason");
+    let nested = DataFusionError::External(Box::new(failure));
+    let refused = tonic::Status::from(error::wording(&nested));
+    assert_eq!(refused.code(), tonic::Code::Internal);
+    assert_eq!(refused.message(), "the error chain exceeds 64 levels");
+}

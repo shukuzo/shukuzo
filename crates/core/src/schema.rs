@@ -119,15 +119,36 @@ impl fmt::Display for SchemaError {
 
 impl error::Error for SchemaError {}
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Portable<'meta> {
+    V14(&'meta frame_metadata::v14::RuntimeMetadataV14),
+    V15(&'meta frame_metadata::v15::RuntimeMetadataV15),
+    V16(&'meta frame_metadata::v16::RuntimeMetadataV16),
+}
+
+impl<'meta> Portable<'meta> {
+    fn read(metadata: &'meta RuntimeMetadata) -> Option<Self> {
+        #[expect(clippy::wildcard_enum_match_arm, reason = "only V14 to V16 have a registry")]
+        match metadata {
+            RuntimeMetadata::V14(native) => Some(Self::V14(native)),
+            RuntimeMetadata::V15(native) => Some(Self::V15(native)),
+            RuntimeMetadata::V16(native) => Some(Self::V16(native)),
+            _ => None,
+        }
+    }
+
+    const fn registry(self) -> &'meta PortableRegistry {
+        match self {
+            Self::V14(native) => &native.types,
+            Self::V15(native) => &native.types,
+            Self::V16(native) => &native.types,
+        }
+    }
+}
+
 /// The portable registry of V14 to V16 metadata.
 pub fn registry(metadata: &RuntimeMetadata) -> Option<&PortableRegistry> {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-    match metadata {
-        RuntimeMetadata::V14(metadata) => Some(&metadata.types),
-        RuntimeMetadata::V15(metadata) => Some(&metadata.types),
-        RuntimeMetadata::V16(metadata) => Some(&metadata.types),
-        _ => None,
-    }
+    Some(Portable::read(metadata)?.registry())
 }
 
 /// Which of the two outer enums of the metadata a lookup reads.

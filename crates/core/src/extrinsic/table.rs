@@ -7,7 +7,6 @@ use arrow::array::{ArrayRef, NullArray, StringBuilder, StructArray, UInt8Array};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use frame_decode::extrinsics::ExtrinsicTypeInfo as _;
-use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::Decode as _;
 use sp_runtime::generic::Preamble;
 
@@ -17,6 +16,7 @@ use crate::decode::program::{Decoder, Program, ScannedMember};
 use crate::decode::{Column, DecodeError, admission};
 use crate::extrinsic::{Envelope, ExtrinsicError};
 use crate::memory::Charge;
+use crate::schema::Portable;
 use crate::schema::declaration::{Runtime, Tree};
 
 /// The selected address and the versions under which its preamble is valid.
@@ -86,13 +86,6 @@ impl Signer {
             }
         }
     }
-
-    /// Retained bytes of this signer program.
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.versions.capacity()
-            + self.address.as_ref().map(Program::retained_bytes).unwrap_or(0)
-    }
 }
 
 /// The decoded preamble and the remaining bytes after the body's length prefix.
@@ -103,6 +96,7 @@ pub struct Payload<'input> {
 }
 
 impl<'input> Payload<'input> {
+    #[cfg(feature = "testing")]
     /// Reads the preamble of a length-prefixed extrinsic.
     pub fn encoded(encoded: &'input [u8]) -> Result<Self, ExtrinsicError> {
         Self::read(crate::extrinsic::payload(encoded)?)
@@ -358,6 +352,7 @@ impl DeclaredBody {
         &self.field
     }
 
+    #[cfg(feature = "testing")]
     /// Decodes `encoded` directly into the aligned target `Struct` array.
     pub fn decode(
         &self,
@@ -367,7 +362,7 @@ impl DeclaredBody {
         self.decode_with(encoded, None, admit)
     }
 
-    /// Like [`Self::decode`], supplying a block-bound resolver for any selected `ModuleError`.
+    /// Decodes the aligned struct with a block-bound resolver for any selected `ModuleError`.
     pub fn decode_with(
         &self,
         encoded: &[Option<&[u8]>],
@@ -694,9 +689,8 @@ pub fn envelope(runtime: &Runtime<'_>) -> Result<Envelope<u32>, ExtrinsicError> 
     // parameter and V15 and V16 as both `call_ty` and `call_enum_ty`.
     let [call, _] = runtime.outer();
     let Some(call) = call else { return Err(ExtrinsicError::MissingCall) };
-    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
     match metadata {
-        RuntimeMetadata::V14(metadata) => {
+        Portable::V14(metadata) => {
             let extrinsic = &metadata.extrinsic;
             let signature = metadata
                 .extrinsic_signature_info()
@@ -710,7 +704,7 @@ pub fn envelope(runtime: &Runtime<'_>) -> Result<Envelope<u32>, ExtrinsicError> 
                 versions: vec![(0, declared.collect::<Vec<_>>())],
             })
         }
-        RuntimeMetadata::V15(metadata) => {
+        Portable::V15(metadata) => {
             let extrinsic = &metadata.extrinsic;
             let extensions = extrinsic.signed_extensions.iter();
             let declared =
@@ -721,7 +715,7 @@ pub fn envelope(runtime: &Runtime<'_>) -> Result<Envelope<u32>, ExtrinsicError> 
                 versions: vec![(0, declared.collect::<Vec<_>>())],
             })
         }
-        RuntimeMetadata::V16(metadata) => {
+        Portable::V16(metadata) => {
             let extrinsic = &metadata.extrinsic;
             let mut versions = Vec::new();
             for (&version, indices) in &extrinsic.transaction_extensions_by_version {
@@ -742,8 +736,6 @@ pub fn envelope(runtime: &Runtime<'_>) -> Result<Envelope<u32>, ExtrinsicError> 
                 versions,
             })
         }
-        // reason: the schema requires a portable registry, present in V14 to V16.
-        _ => unreachable!("Schema metadata version"),
     }
 }
 

@@ -10,7 +10,7 @@ use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt as _;
 
-use crate::history::tests::slice;
+use crate::history::tests::{self, slice};
 use crate::session::Session;
 use crate::session::tests::Head;
 
@@ -155,19 +155,7 @@ async fn observed(session: &Session, sql: &str) -> (Vec<String>, Arc<dyn Executi
 /// The answer's rows in output order, and the blocks its history scans decoded.
 async fn answer(session: &Session, sql: &str) -> (Vec<String>, usize) {
     let (rows, plan) = observed(session, sql).await;
-    let mut decoded = 0;
-    let _ = plan
-        .apply(|node| {
-            // reason: a scan the plan never polled started no producer and counted nothing.
-            if node.name() == "History"
-                && let Some(count) =
-                    node.metrics().and_then(|metrics| metrics.sum_by_name("blocks_decoded"))
-            {
-                decoded += count.as_usize();
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .unwrap();
+    let decoded = tests::metric(&plan, "blocks_decoded").into_iter().sum();
     (rows, decoded)
 }
 
@@ -250,22 +238,15 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             let name = datafusion::common::TableReference::partial(pallet, member);
             let number = head.header().number;
             let mut charge = shukuzo_core::memory::Charge::default();
-            let declaration = crate::storage::Declared::load(
-                crate::history::tests::statement(&planning).client,
-                &name,
-                number,
-            )
-            .unwrap()
-            .at(&name, number, &mut charge)
-            .unwrap()
-            .unwrap();
+            let declaration =
+                crate::storage::Declared::load(tests::statement(&planning).client, &name, number)
+                    .unwrap()
+                    .at(&name, number)
+                    .unwrap()
+                    .unwrap();
             let shukuzo_core::merkle::Entry::Main(prefix) = &declaration.entry else { panic!() };
             let view = built.store.read_view();
-            let shukuzo_store::code::declared::Definition::Storage { entry: storage, prefix: _ } =
-                declaration.definition().as_ref()
-            else {
-                panic!("storage entry")
-            };
+            let storage = &declaration.wire;
             let state = shukuzo_store::code::state(number).0;
             let (_, key_outers) = view
                 .outers_at(state, &[&storage.root.keys[0]], &storage.definitions, &mut charge)
@@ -654,7 +635,7 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
         ),
         ("SELECT count(*) FROM events WHERE block = 8870575", missing("events", 8_870_575)),
     ] {
-        let error = crate::history::tests::first_error(&session, sql).await;
+        let error = tests::first_error(&session, sql).await;
         assert_eq!(crate::error::wording(&error).to_string(), expected, "{sql}");
     }
 }

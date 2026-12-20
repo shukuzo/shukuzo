@@ -724,7 +724,7 @@ fn recursive_addresses_keep_each_rows_bytes_and_metadata() {
     let (_, addr_field) = table.selected.find("address").unwrap();
     let selected_body = table.compile_selected(Fields::from(vec![Arc::clone(addr_field)]));
     let complete = table.decode(&input, &mut Charge::default()).unwrap();
-    let selected = selected_body.decode(&input, &mut Charge::default()).unwrap();
+    let selected = selected_body.decode_with(&input, None, &mut Charge::default()).unwrap();
     assert_eq!(selected.as_struct().num_columns(), 1);
     for rows in [complete, selected] {
         assert_eq!(rows.len(), 5);
@@ -789,7 +789,11 @@ fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
     let selected_body = table.compile_selected(Fields::from(vec![Arc::clone(addr_field)]));
     for selected in [false, true] {
         let run = |input: &[Option<&[u8]>], admit: &mut Charge| {
-            if selected { selected_body.decode(input, admit) } else { table.decode(input, admit) }
+            if selected {
+                selected_body.decode_with(input, None, admit)
+            } else {
+                table.decode(input, admit)
+            }
         };
         let (mut charge, sizes) = crate::support::decode::reservations(1_000_000);
         let error = run(&[input[0], Some(&[1])], &mut charge).unwrap_err();
@@ -873,8 +877,9 @@ fn declared_body_decodes_account_address_as_ss58_and_refuses_missing_format() {
         inner.encode()
     };
     let bare = vec![4_u8].encode();
-    let rows =
-        body.decode(&[Some(signed.as_slice()), Some(bare.as_slice()), None], &mut charge).unwrap();
+    let rows = body
+        .decode_with(&[Some(signed.as_slice()), Some(bare.as_slice()), None], None, &mut charge)
+        .unwrap();
     let addresses = rows.as_struct().column_by_name("address").unwrap().as_string::<i32>();
     assert_eq!(addresses.value(0), "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n");
     assert!(addresses.is_null(1) && addresses.is_null(2));

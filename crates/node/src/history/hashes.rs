@@ -15,27 +15,22 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use futures::StreamExt as _;
-use parity_scale_codec::{Decode as _, Encode as _};
+use parity_scale_codec::Encode as _;
 use sc_network_common::sync::message::{BlockAttributes, Direction};
 use shukuzo_core::block::Header;
 use shukuzo_store::sync;
 use sp_core::H256;
 
-use crate::fetch::{Answer, Delivery, Fetch, Served, Target, Window};
+use crate::fetch::{Answer, Delivery, Fetch, Target, Window};
 use crate::history::Peers;
 use crate::request::{Linked, rep};
 use crate::warp::{WarpError, Warping};
 
 /// The bytes of one record.
 const RECORD: u64 = 32;
-/// The byte length of [`TRAILER`].
-const TRAILER_BYTES: usize = 8;
 /// The 8-byte trailer magic written at the end of every complete hash run file.
-const TRAILER: &[u8; TRAILER_BYTES] = b"SZHSH001";
-const FORCED: &[u8; TRAILER_BYTES] = b"SZFRC001";
-/// The byte length of [`TRAILER`] as a file offset.
-const TRAILER_LEN: u64 = 8;
-const _: () = assert!(TRAILER.len() == TRAILER_BYTES, "hash file trailer is eight bytes");
+const TRAILER: &[u8; 8] = b"SZHSH001";
+const FORCED: &[u8; 8] = b"SZFRC001";
 /// The name every hash file starts with.
 const PREFIX: &str = "hashes-";
 /// The name a partial file ends with.
@@ -52,11 +47,11 @@ fn trailer_word(
     file: &fs::File,
     path: &Path,
     end: &mut u64,
-) -> Result<[u8; TRAILER_BYTES], WarpError> {
-    let Some(offset) = end.checked_sub(TRAILER_LEN) else {
+) -> Result<[u8; TRAILER.len()], WarpError> {
+    let Some(offset) = end.checked_sub(crate::cast::widen_usize_to_u64(TRAILER.len())) else {
         return Err(WarpError::Foreign { path: PathBuf::from(path) });
     };
-    let mut word = [0_u8; TRAILER_BYTES];
+    let mut word = [0_u8; TRAILER.len()];
     file.read_exact_at(&mut word, offset)?;
     *end = offset;
     Ok(word)
@@ -88,10 +83,10 @@ impl Hashes {
             // Bound: each interval consumes two trailer words.
             while &word == FORCED {
                 let pair = trailer_word(&file, &path, &mut payload)?;
-                forced.push(
-                    <(u32, u32)>::decode(&mut pair.as_slice())
-                        .expect("a word holds two SCALE block numbers"),
-                );
+                let ([first, second], []) = pair.as_chunks::<{ size_of::<u32>() }>() else {
+                    unreachable!("an eight-byte trailer word holds two four-byte words");
+                };
+                forced.push((u32::from_le_bytes(*first), u32::from_le_bytes(*second)));
                 word = trailer_word(&file, &path, &mut payload)?;
             }
             if &word != TRAILER || payload == 0 || !payload.is_multiple_of(RECORD) {
@@ -211,16 +206,13 @@ async fn fetch(
     // reaches `first` ends the descent.
     loop {
         // Bound: each pass removes the held window at `next` and moves `next` below it.
-        while let Some(window) = fetch.windows.get_mut(&next)
-            && matches!(window.state, Delivery::Held(_))
-        {
-            let Delivery::Held(linked) = core::mem::replace(&mut window.state, Delivery::Wanted)
-            else {
-                unreachable!("matched a held window")
-            };
+        while let Some((window_blocks, asked, linked)) = fetch.take_held(next) {
             let (peer, blocks) = linked.into_blocks();
             let (top, _) = blocks.first().expect("a served response holds a block");
             if top.number != next || top.hash() != expected {
+                let _ = fetch
+                    .windows
+                    .insert(next, Window { blocks: window_blocks, state: Delivery::Wanted, asked });
                 (peers.handlers.report)(peer, rep::VERIFICATION_FAIL);
                 break;
             }
@@ -232,23 +224,27 @@ async fn fetch(
             }
             records.write(next, &hashes)?;
             let (lowest, _) = blocks.into_iter().last().expect("a served response holds a block");
-            let held = fetch.windows.remove(&next).expect("the window was held");
             if lowest.number == first {
                 peers.connected = fetch.connected;
                 return Ok(lowest);
             }
             let received = next - lowest.number + 1;
-            if received < held.blocks {
-                let rest = Window::wanted(held.blocks - received);
+            if received < window_blocks {
+                let rest = Window::wanted(window_blocks - received);
                 let _ = fetch.windows.insert(lowest.number - 1, rest);
             }
             next = lowest.number - 1;
         }
         let _ = peers.status.send_replace(Some(Warping::Headers { to: first, next }));
-        fetch.release_expired(|_, _| {});
-        fetch.plan(Some(next), next.saturating_sub(peers.ahead).max(first), |_| first);
-        let mut busy = fetch.busy();
-        let _ = fetch.request(peers.downloader, &mut busy, BlockAttributes::HEADER).await?;
+        fetch
+            .step(
+                Some(next),
+                next.saturating_sub(peers.ahead).max(first),
+                |_| first,
+                peers.downloader,
+                BlockAttributes::HEADER,
+            )
+            .await?;
         tokio::select! {
             Some(answer) = fetch.requests.next() => answered(&mut fetch, answer, peers),
             event = peers.events.next() => {
@@ -262,30 +258,14 @@ async fn fetch(
 /// Holds the linked headers an answer gave for the window it requested.
 fn answered(fetch: &mut Fetch<Linked>, answer: Answer, peers: &Peers<'_>) {
     let Target::Window(key) = answer.target else { return };
-    let Some(mut window) = fetch.answered(key, &answer) else { return };
-    let Answer { target: _, peer, response, elapsed } = answer;
-    match crate::fetch::served(
-        response,
-        &peer,
-        window.blocks,
+    let Ok(_) = fetch.accept::<core::convert::Infallible, _>(
+        key,
+        answer,
         BlockAttributes::HEADER,
+        crate::fetch::Timing::Record,
         &peers.handlers,
-    ) {
-        Served::Blocks(blocks) => match Linked::try_new(&peer, blocks) {
-            Ok(linked) => {
-                if window.asked.contains(&peer)
-                    && let Some(latency) = fetch.connected.get_mut(&peer)
-                {
-                    *latency = Some(elapsed);
-                }
-                window.state = Delivery::Held(linked);
-            }
-            Err(change) => (peers.handlers.report)(peer, change),
-        },
-        Served::Empty | Served::Failed(None) => {}
-        Served::Failed(Some(change)) => (peers.handlers.report)(peer, change),
-    }
-    let _ = fetch.windows.insert(key, window);
+        |peer, blocks, _| Ok(Linked::try_new(peer, blocks)),
+    );
 }
 
 #[cfg(test)]

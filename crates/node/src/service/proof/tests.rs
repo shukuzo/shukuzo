@@ -1,5 +1,5 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -630,13 +630,6 @@ fn provider(store: &Arc<shukuzo_store::Store>) -> WarpProvider {
             HardForks::new_hard_forked_authorities(Vec::new()),
         ),
         store: Arc::clone(store),
-        checkpoints: store
-            .chain()
-            .extension()
-            .hard_forks()
-            .iter()
-            .map(|_| OnceLock::new())
-            .collect(),
         #[expect(
             clippy::disallowed_methods,
             reason = "the test constructs the node-owned warp clock"
@@ -976,71 +969,31 @@ fn warp_checkpoint_context_follows_its_source() {
     let (_directory, store, finalized) = crate::tests::closing_store();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let forks = store.chain().extension().hard_forks();
-    let cached = [OnceLock::new(), OnceLock::new()];
-    assert!(cached.iter().all(|cell| cell.get().is_none()));
-    let next = parts(proof::checkpoint(&store, store.as_ref(), forks, &cached, 1, 0).unwrap());
+    let next = parts(proof::checkpoint(&store, store.as_ref(), forks, 1, 0).unwrap());
     assert_eq!(next, Some((forks[1].block.0, 1, 1)));
-    let first = parts(proof::checkpoint(&store, store.as_ref(), forks, &cached, 0, 0).unwrap());
+    let first = parts(proof::checkpoint(&store, store.as_ref(), forks, 0, 0).unwrap());
     assert_eq!(first, Some((forks[0].block.0, 0, 0)));
-    assert_eq!(
-        parts(proof::checkpoint(&store, store.as_ref(), forks, &cached, 1, 0).unwrap()),
-        next
-    );
+    assert_eq!(parts(proof::checkpoint(&store, store.as_ref(), forks, 1, 0).unwrap()), next);
     let noncanonical = [spec::small_genesis(), spec::fork(1, (H256::repeat_byte(9), 1))];
     assert_eq!(
         parts(
-            proof::checkpoint(
-                &store,
-                store.as_ref(),
-                &store_forks(&noncanonical),
-                &[OnceLock::new(), OnceLock::new()],
-                1,
-                0
-            )
-            .unwrap()
+            proof::checkpoint(&store, store.as_ref(), &store_forks(&noncanonical), 1, 0).unwrap()
         ),
         first
     );
     let absent = store_forks(&[spec::fork(3, (H256::repeat_byte(7), 20))]);
-    assert_eq!(
-        parts(
-            proof::checkpoint(&store, store.as_ref(), &absent, &[OnceLock::new()], 1, 0).unwrap()
-        ),
-        None
-    );
+    assert_eq!(parts(proof::checkpoint(&store, store.as_ref(), &absent, 1, 0).unwrap()), None);
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = changed(directory.path(), &[3, 6]);
     let height = headers[10].number;
-    assert_eq!(
-        parts(
-            proof::checkpoint(&store, store.as_ref(), &absent, &[OnceLock::new()], height, 0)
-                .unwrap()
-        ),
-        None
-    );
+    assert_eq!(parts(proof::checkpoint(&store, store.as_ref(), &absent, height, 0).unwrap()), None);
     let fork = spec::fork(0, (headers[3].hash(), 3));
-    let cached = [OnceLock::new()];
     assert_eq!(
         parts(
             proof::checkpoint(
                 &store,
                 store.as_ref(),
                 &store_forks(core::slice::from_ref(&fork)),
-                &cached,
-                10,
-                0
-            )
-            .unwrap()
-        ),
-        Some((headers[3].hash(), 3, 1))
-    );
-    assert_eq!(
-        parts(
-            proof::checkpoint(
-                &store,
-                store.as_ref(),
-                &store_forks(core::slice::from_ref(&fork)),
-                &cached,
                 10,
                 0
             )
@@ -1050,14 +1003,11 @@ fn warp_checkpoint_context_follows_its_source() {
     );
     let mut overflow = fork;
     overflow.set_id = u64::MAX;
-    let cached = [OnceLock::new()];
-    let Err(error) =
-        proof::checkpoint(&store, store.as_ref(), &store_forks(&[overflow]), &cached, 10, 0)
+    let Err(error) = proof::checkpoint(&store, store.as_ref(), &store_forks(&[overflow]), 10, 0)
     else {
         panic!("an overflowing set id is an error")
     };
     assert!(missing(&*error));
-    assert!(cached[0].get().is_none());
 }
 
 #[test]

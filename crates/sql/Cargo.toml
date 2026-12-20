@@ -28,7 +28,6 @@ arrow-flight.workspace = true
 flatbuffers.workspace = true
 tonic.workspace = true
 prost.workspace = true
-prost-types = { workspace = true, features = ["std"] }
 arrow-json.workspace = true
 parquet = { workspace = true, features = ["arrow", "zstd"] }
 futures = { workspace = true, features = ["std", "executor"] }
@@ -50,7 +49,6 @@ sp-panic-handler.workspace = true
 hex = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-sc-service.workspace = true
 sp-consensus-grandpa.workspace = true
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true

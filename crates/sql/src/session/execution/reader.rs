@@ -127,12 +127,7 @@ impl TableProvider for Reader {
         let Source::Keys { input, direction: _ } = &self.source else {
             unreachable!("only keys is bound through the reader as a provider")
         };
-        let mut blocks = self.blocks.clone();
-        for filter in filters {
-            if let Some(selected) = crate::block::narrowed_bounds(filter, "block", blocks.clone()) {
-                blocks = selected;
-            }
-        }
+        let blocks = crate::block::bounded(self.blocks.clone(), filters);
         let input = input.project(state, projection, filters)?;
         if blocks.is_empty() {
             return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::clone(

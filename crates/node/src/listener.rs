@@ -141,27 +141,20 @@ pub(crate) fn socket(address: &Multiaddr) -> Option<SocketAddr> {
 pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     // Bound: waits on incoming TCP connections until one is accepted or the caller cancels the future.
     loop {
-        let waiting = match listener.accept().await {
+        match listener.accept().await {
             Ok(accepted) => return accepted,
-            Err(error) => retry(&error),
-        };
-        waiting.await;
+            Err(error) if queued_failure(&error) => {}
+            Err(error) => {
+                log_accept_error(&error);
+                tokio::time::sleep(ACCEPT_RETRY).await;
+            }
+        }
     }
 }
 
-/// Returns at once for the failure of one queued connection. A listener failure is logged and
-/// released before its retry waits.
-fn retry(error: &io::Error) -> impl Future<Output = ()> + use<> {
-    let wait = !queued_failure(error);
-    if wait {
-        let cause: &dyn core::error::Error = error;
-        tracing::debug!(error = cause, "accept failed");
-    }
-    async move {
-        if wait {
-            tokio::time::sleep(ACCEPT_RETRY).await;
-        }
-    }
+fn log_accept_error(error: &io::Error) {
+    let cause: &dyn core::error::Error = error;
+    tracing::debug!(error = cause, "accept failed");
 }
 
 /// Whether `error` is the failure of one queued connection rather than of the listener.

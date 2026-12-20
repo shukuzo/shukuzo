@@ -16,27 +16,16 @@ use crate::session::Session;
 use crate::session::tests::Head;
 
 fn declaration<T: scale_info::TypeInfo + 'static>() -> RuntimeMetadataPrefixed {
-    shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
-        name: "Measure",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Physical",
-            entries: ["Left", "Right"]
-                .into_iter()
-                .map(|name| v14::StorageEntryMetadata {
-                    name,
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<T>()),
-                    default: Vec::new(),
-                    docs: Vec::new(),
-                })
-                .collect(),
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 7,
-    }])
+    shukuzo_test_support::runtime::pallets_metadata(vec![tests::pallet(
+        ("Measure", 7),
+        "Physical",
+        ["Left", "Right"]
+            .into_iter()
+            .map(|name| {
+                tests::entry(name, v14::StorageEntryType::Plain(scale_info::meta_type::<T>()), None)
+            })
+            .collect(),
+    )])
 }
 
 #[tokio::test]
@@ -113,28 +102,19 @@ async fn prepared_tables_end_with_statement() {
         shukuzo_test_support::runtime::metadata_code(
             value,
             1,
-            shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
-                name: "Measure",
-                storage: Some(v14::PalletStorageMetadata {
-                    prefix: "Physical",
-                    entries: vec![v14::StorageEntryMetadata {
-                        name: "Left",
-                        modifier: v14::StorageEntryModifier::Optional,
-                        ty: v14::StorageEntryType::Map {
-                            hashers: vec![v14::StorageHasher::Identity],
-                            key: scale_info::meta_type::<u32>(),
-                            value: scale_info::meta_type::<u32>(),
-                        },
-                        default: Vec::new(),
-                        docs: Vec::new(),
-                    }],
-                }),
-                calls: None,
-                event: None,
-                constants: Vec::new(),
-                error: None,
-                index: 7,
-            }]),
+            shukuzo_test_support::runtime::pallets_metadata(vec![tests::pallet(
+                ("Measure", 7),
+                "Physical",
+                vec![tests::entry(
+                    "Left",
+                    v14::StorageEntryType::Map {
+                        hashers: vec![v14::StorageHasher::Identity],
+                        key: scale_info::meta_type::<u32>(),
+                        value: scale_info::meta_type::<u32>(),
+                    },
+                    None,
+                )],
+            )]),
         )
     };
     let states: Vec<_> = (7_u32..=8)

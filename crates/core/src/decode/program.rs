@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayBuilder as _, ArrayRef, BinaryBuilder, BooleanBuilder, Decimal256Builder,
+    Array as _, ArrayBuilder, ArrayRef, BinaryBuilder, BooleanBuilder, Decimal256Builder,
     FixedSizeBinaryBuilder, FixedSizeListArray, Int8Builder, Int16Builder, Int32Builder,
     Int64Builder, ListArray, NullBufferBuilder, PrimitiveBuilder, StringArray, StringBuilder,
     StructArray, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
@@ -47,16 +47,8 @@ pub(crate) use lowered::{Branch, Skip, Span, Walk, Width};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Leaf {
     Bool,
-    U8,
-    U16,
-    U32,
-    U64,
-    U128,
-    I8,
-    I16,
-    I32,
-    I64,
-    I128,
+    Unsigned(Width),
+    Signed(Width),
     Char,
     Str,
     /// A 256-bit integer's 32 bytes.
@@ -69,24 +61,47 @@ pub(crate) enum Leaf {
 }
 
 impl Leaf {
-    pub(crate) fn primitive(primitive: &TypeDefPrimitive) -> Self {
+    pub(crate) fn primitive(primitive: &TypeDefPrimitive) -> (Self, DataType) {
         match primitive {
-            TypeDefPrimitive::Bool => Self::Bool,
-            TypeDefPrimitive::Char => Self::Char,
-            TypeDefPrimitive::Str => Self::Str,
-            TypeDefPrimitive::U8 => Self::U8,
-            TypeDefPrimitive::U16 => Self::U16,
-            TypeDefPrimitive::U32 => Self::U32,
-            TypeDefPrimitive::U64 => Self::U64,
-            TypeDefPrimitive::U128 => Self::U128,
-            TypeDefPrimitive::I8 => Self::I8,
-            TypeDefPrimitive::I16 => Self::I16,
-            TypeDefPrimitive::I32 => Self::I32,
-            TypeDefPrimitive::I64 => Self::I64,
-            TypeDefPrimitive::I128 => Self::I128,
-            TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => Self::Wide,
+            TypeDefPrimitive::Bool => (Self::Bool, DataType::Boolean),
+            TypeDefPrimitive::Char => (Self::Char, DataType::Utf8),
+            TypeDefPrimitive::Str => (Self::Str, DataType::Utf8),
+            TypeDefPrimitive::U8 => (Self::Unsigned(Width::U8), DataType::UInt8),
+            TypeDefPrimitive::U16 => (Self::Unsigned(Width::U16), DataType::UInt16),
+            TypeDefPrimitive::U32 => (Self::Unsigned(Width::U32), DataType::UInt32),
+            TypeDefPrimitive::U64 => (Self::Unsigned(Width::U64), DataType::UInt64),
+            TypeDefPrimitive::I8 => (Self::Signed(Width::U8), DataType::Int8),
+            TypeDefPrimitive::I16 => (Self::Signed(Width::U16), DataType::Int16),
+            TypeDefPrimitive::I32 => (Self::Signed(Width::U32), DataType::Int32),
+            TypeDefPrimitive::I64 => (Self::Signed(Width::U64), DataType::Int64),
+            TypeDefPrimitive::U128 => (Self::Unsigned(Width::U128), DataType::Decimal256(39, 0)),
+            TypeDefPrimitive::I128 => (Self::Signed(Width::U128), DataType::Decimal256(39, 0)),
+            TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => {
+                (Self::Wide, DataType::FixedSizeBinary(32))
+            }
         }
     }
+
+    pub(crate) const fn integer(self) -> Option<Integer> {
+        let (signed, width) = match self {
+            Self::Unsigned(width) => (false, width),
+            Self::Signed(width) => (true, width),
+            Self::Bool
+            | Self::Char
+            | Self::Str
+            | Self::Wide
+            | Self::Account(_)
+            | Self::Bytes(_)
+            | Self::Compact(_) => return None,
+        };
+        Some(Integer { signed, bytes: width.bytes() })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Integer {
+    pub signed: bool,
+    pub bytes: usize,
 }
 
 impl Skip {
@@ -150,49 +165,108 @@ pub trait ErrorResolver: 'static {
     ) -> Result<ResolvedError, DecodeError>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NodeId(u32);
+
+impl NodeId {
+    pub(crate) fn resolve(self, nodes: &[Node]) -> &Node {
+        entry(nodes, self.get())
+    }
+
+    const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OpId(u32);
+
+impl OpId {
+    pub(crate) fn resolve(self, ops: &[Op]) -> &Op {
+        entry(ops, self.get())
+    }
+
+    const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScratchId(u32);
+
+impl ScratchId {
+    const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    const fn get(self) -> u32 {
+        self.0
+    }
+
+    fn slot<'scratch, 'input>(
+        self,
+        scratch: &'scratch mut [Scratch<'input>],
+    ) -> &'scratch mut Scratch<'input> {
+        entry_mut(scratch, self.get())
+    }
+}
+
+const _: () = assert!(
+    size_of::<NodeId>() == size_of::<u32>() && size_of::<OpId>() == size_of::<u32>(),
+    "child and operation tables store one word per index",
+);
+
 pub(crate) enum Op {
     Skip(Skip),
     /// A value that is validated and written as null: an uninhabited type or a root selected away.
     Null {
-        node: u32,
+        node: NodeId,
         skip: Skip,
     },
     Leaf {
-        node: u32,
+        node: NodeId,
         leaf: Leaf,
     },
     Unit {
-        node: u32,
+        node: NodeId,
     },
     Struct {
-        node: u32,
-        members: Box<[u32]>,
+        node: NodeId,
+        members: Box<[OpId]>,
     },
     List(Sequence),
     Bits {
-        node: u32,
+        node: NodeId,
         format: Format,
     },
     /// A root `Option`: `None` leaves the row null.
     Option {
-        some: u32,
-        scratch: u32,
+        some: OpId,
+        scratch: ScratchId,
     },
     Variant(Box<Variant>),
     /// The exact bytes of a recursive or outer value, with its selected names.
     Encoded(declared::outer::Encoded),
     /// An SDK `ModuleError` resolved against the error declarations at the row's execution block.
     ModuleError {
-        node: u32,
-        pallet: Option<u32>,
-        name: Option<u32>,
-        value: Option<u32>,
+        node: NodeId,
+        pallet: Option<NodeId>,
+        name: Option<NodeId>,
+        value: Option<NodeId>,
     },
 }
 
 impl Op {
     /// A nullable option shares the destination of its payload.
-    fn destination(&self) -> Option<u32> {
+    fn destination(&self) -> Option<NodeId> {
         match self {
             Self::Encoded(value) => Some(value.node()),
             Self::ModuleError { node, pallet: _, name: _, value: _ }
@@ -235,28 +309,28 @@ impl Op {
 }
 
 pub(crate) struct Sequence {
-    pub node: u32,
-    pub item: u32,
+    pub node: NodeId,
+    pub item: OpId,
     pub length: Option<u32>,
     /// How an item is passed over: the items of a batch are cut by it, at once where their
     /// layout is fixed, and decoded together.
     pub cut: Skip,
     /// The bytes admitted per item of a sequence, compiled from its item's columns.
     pub growth: Option<usize>,
-    pub scratch: u32,
+    pub scratch: ScratchId,
     pub fixed: Option<Box<decode::fixed::Fixed>>,
 }
 
 struct Tag {
-    node: u32,
+    node: NodeId,
     names: StringArray,
 }
 
 pub(crate) struct Variant {
-    node: u32,
-    walk: u32,
-    arms: Box<[Option<u32>]>,
-    scratch: u32,
+    node: NodeId,
+    tags: Span,
+    arms: Box<[Option<OpId>]>,
+    scratch: ScratchId,
     tag: Option<Tag>,
     /// Whether every arm's fields write at most one leaf or validity per input: each arm then
     /// writes the inputs that chose it in place, rather than gathered copies of them.
@@ -265,7 +339,7 @@ pub(crate) struct Variant {
 
 pub(crate) struct Node {
     field: FieldRef,
-    children: Vec<u32>,
+    children: Vec<NodeId>,
     /// Values per root row where the parent fixes it; `None` below a sequence.
     rows: Option<usize>,
     /// The position among its parent's children of the sibling just before it, where that sibling
@@ -276,24 +350,17 @@ pub(crate) struct Node {
 }
 
 impl Variant {
-    fn tags<'layout>(&self, layout: &'layout Layout) -> &'layout [u8] {
-        let Walk::Variant(span) = entry(&layout.walks, self.walk) else {
-            unreachable!("a variant refers to its own walk")
-        };
-        span_slice(&layout.arm_tags, *span)
-    }
-
     fn count(&self) -> usize {
         self.arms.len()
     }
 
-    fn arm(&self, position: usize) -> Option<u32> {
+    fn arm(&self, position: usize) -> Option<OpId> {
         *self.arms.get(position).expect("a position names an arm")
     }
 }
 
 impl Node {
-    pub(crate) const fn children(&self) -> &[u32] {
+    pub(crate) const fn children(&self) -> &[NodeId] {
         self.children.as_slice()
     }
 }
@@ -324,7 +391,7 @@ struct Layout {
     /// The columns of the root and its members.
     nodes: Vec<Node>,
     /// The root's op.
-    root: u32,
+    root: OpId,
     /// The bytes admitted per row beyond the batch's capacity.
     growth: Option<usize>,
     /// The ops that split or expand their inputs, each with its own scratch lists.
@@ -343,7 +410,7 @@ fn span_slice<T>(table: &[T], span: Span) -> &[T] {
 }
 
 impl Layout {
-    fn refusal(&self, node: Option<u32>, position: usize, source: DecodeError) -> DecodeError {
+    fn refusal(&self, node: Option<NodeId>, position: usize, source: DecodeError) -> DecodeError {
         if matches!(
             source,
             DecodeError::InsufficientMemory { requested: _ } | DecodeError::Memory(_)
@@ -354,13 +421,13 @@ impl Layout {
             return source.remap(|_| position);
         }
         let field = match node {
-            Some(node) => &entry(&self.nodes, node).field,
+            Some(node) => &node.resolve(&self.nodes).field,
             None => &self.field,
         };
         DecodeError::Column { field: Arc::clone(field), position, source: Box::new(source) }
     }
 
-    fn count_refusal(&self, node: u32, counts: &[usize], error: DecodeError) -> DecodeError {
+    fn count_refusal(&self, node: NodeId, counts: &[usize], error: DecodeError) -> DecodeError {
         // A shared workspace has no single input owner.
         let mut owners = counts.iter().enumerate().filter(|&(_, count)| *count != 0);
         match (owners.next(), owners.next()) {
@@ -384,7 +451,7 @@ impl Layout {
         let Some(node) = self.nodes.iter().rposition(|node| node.walks.contains(&walk)) else {
             return source;
         };
-        self.refusal(Some(to_id(node)), 0, source)
+        self.refusal(Some(NodeId::new(to_id(node))), 0, source)
     }
 }
 
@@ -428,7 +495,7 @@ fn last_offset(offsets: &[i32]) -> usize {
 }
 
 /// The item column of a list node, its first child.
-fn first_child(node: &Node) -> u32 {
+fn first_child(node: &Node) -> NodeId {
     *node.children.first().expect("a list node has its item column")
 }
 
@@ -479,6 +546,7 @@ impl Program {
         declared::compile(source, selection, Some(report), OuterLink::Link, charge)
     }
 
+    #[cfg(feature = "testing")]
     /// About the bytes this program holds: itself, its field and its op, walk and column tables.
     /// A holder of the program charges them for as long as it keeps it.
     pub fn retained_bytes(&self) -> usize {
@@ -487,9 +555,24 @@ impl Program {
 
     /// Passes over one value of the root type, validated as an unselected value is.
     pub fn pass(&self, input: &mut &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
-        self.pass_value(input, admit)
+        admission::vector::<usize>(admit, self.layout.recursive)?;
+        Run {
+            program: &self.layout,
+            admit,
+            capacity: 0,
+            columns: &mut [],
+            depths: &mut vec![0; self.layout.recursive],
+            scratch: &mut [],
+            frames: &mut [],
+            calls: (&[], &[]),
+            found: None,
+            errors: None,
+        }
+        .skip(self.layout.pass, input, decode::NESTED_TYPES)
+        .map_err(|error| self.layout.refusal(None, 0, error))
     }
 
+    #[cfg(feature = "testing")]
     /// Passes over `count` values of the root, each validated as an unselected value is, and
     /// lends each value's position, its bytes and the values of the types this program reports
     /// to `each`: each as its type and its range in those bytes, in encoding order, a value before
@@ -506,9 +589,11 @@ impl Program {
         admit: &mut Charge,
         mut each: Each,
     ) -> Result<ControlFlow<Stop>, DecodeError> {
-        self.scan_values(input, count, admit, Reports::Ranges(Vec::new()), |at, value, reports| {
-            let Reports::Ranges(ranges) = reports else { unreachable!("range scan") };
-            each(at, value, ranges)
+        let mut ranges = Vec::new();
+        self.scan_members(input, count, admit, |at, value, members| {
+            ranges.clear();
+            ranges.extend(members.iter().map(|member| (member.ty, member.range.clone())));
+            each(at, value, &ranges)
         })
     }
 
@@ -524,10 +609,36 @@ impl Program {
         admit: &mut Charge,
         mut each: Each,
     ) -> Result<ControlFlow<Stop>, DecodeError> {
-        self.scan_values(input, count, admit, Reports::Members(Vec::new()), |at, value, reports| {
-            let Reports::Members(members) = reports else { unreachable!("member scan") };
-            each(at, value, members)
-        })
+        let mut reports = Vec::new();
+        // reason: zero-sized values consume no input, so their count bounds the work.
+        admission::reserve(admit, to_usize(count))?;
+        admission::vector::<usize>(admit, self.layout.recursive)?;
+        let mut depths = vec![0; self.layout.recursive];
+        for position in 0..count {
+            let start = *input;
+            reports.clear();
+            Run {
+                program: &self.layout,
+                admit,
+                capacity: 0,
+                columns: &mut [],
+                depths: &mut depths,
+                scratch: &mut [],
+                frames: &mut [],
+                calls: (&[], &[]),
+                found: Some(Found { reports: &mut reports, length: start.len() }),
+                errors: None,
+            }
+            .skip(self.layout.pass, input, decode::NESTED_TYPES)
+            .map_err(|error| self.layout.refusal(None, to_usize(position), error))?;
+            let (value, _) = start
+                .split_at_checked(start.len() - input.len())
+                .expect("a walk consumes a prefix of its input");
+            if let ControlFlow::Break(stop) = each(position, value, &reports) {
+                return Ok(ControlFlow::Break(stop));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     /// The decoded root field, after selection.
@@ -586,67 +697,10 @@ impl Program {
         }
         self
     }
-
-    fn pass_value(&self, input: &mut &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
-        admission::vector::<usize>(admit, self.layout.recursive)?;
-        Run {
-            program: &self.layout,
-            admit,
-            capacity: 0,
-            columns: &mut [],
-            depths: &mut vec![0; self.layout.recursive],
-            scratch: &mut [],
-            frames: &mut [],
-            calls: (&[], &[]),
-            found: None,
-            errors: None,
-        }
-        .skip(self.layout.pass, input, decode::NESTED_TYPES)
-        .map_err(|error| self.layout.refusal(None, 0, error))
-    }
-
-    fn scan_values<'input, Stop, F: FnMut(u32, &'input [u8], &Reports) -> ControlFlow<Stop>>(
-        &self,
-        input: &mut &'input [u8],
-        count: u32,
-        admit: &mut Charge,
-        mut reports: Reports,
-        mut each: F,
-    ) -> Result<ControlFlow<Stop>, DecodeError> {
-        // reason: zero-sized values consume no input, so their count bounds the work.
-        admission::reserve(admit, to_usize(count))?;
-        admission::vector::<usize>(admit, self.layout.recursive)?;
-        let mut depths = vec![0; self.layout.recursive];
-        for position in 0..count {
-            let start = *input;
-            reports.clear();
-            Run {
-                program: &self.layout,
-                admit,
-                capacity: 0,
-                columns: &mut [],
-                depths: &mut depths,
-                scratch: &mut [],
-                frames: &mut [],
-                calls: (&[], &[]),
-                found: Some(Found { reports: &mut reports, length: start.len() }),
-                errors: None,
-            }
-            .skip(self.layout.pass, input, decode::NESTED_TYPES)
-            .map_err(|error| self.layout.refusal(None, to_usize(position), error))?;
-            let (value, _) = start
-                .split_at_checked(start.len() - input.len())
-                .expect("a walk consumes a prefix of its input");
-            if let ControlFlow::Break(stop) = each(position, value, &reports) {
-                return Ok(ControlFlow::Break(stop));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
 }
 
-pub(crate) struct Compiler<Source> {
-    schema: Source,
+pub(crate) struct Compiler<'tree, 'report> {
+    schema: declared::Target<'tree, 'report>,
     ops: Vec<Op>,
     walks: Vec<Walk>,
     fields: Vec<Skip>,
@@ -654,7 +708,7 @@ pub(crate) struct Compiler<Source> {
     arm_branches: Vec<Branch>,
     nodes: Vec<Node>,
     scratches: u32,
-    intern: Option<BTreeMap<Vec<u8>, u32>>,
+    intern: BTreeMap<Vec<u8>, u32>,
 }
 
 /// The members of a Struct field.
@@ -668,14 +722,14 @@ fn members(field: &FieldRef) -> &arrow::datatypes::Fields {
 
 /// The position among `parent`'s children of its last child, where that child has the type of
 /// `field`.
-fn sibling_like(nodes: &[Node], parent: u32, field: &FieldRef) -> Option<u32> {
-    let siblings = &entry(nodes, parent).children;
-    let last = entry(nodes, *siblings.last()?);
+fn sibling_like(nodes: &[Node], parent: NodeId, field: &FieldRef) -> Option<u32> {
+    let siblings = &parent.resolve(nodes).children;
+    let last = siblings.last()?.resolve(nodes);
     if last.field.data_type() == field.data_type() { Some(to_id(siblings.len() - 1)) } else { None }
 }
 
-impl<Source> Compiler<Source> {
-    fn new(schema: Source) -> Self {
+impl<'tree, 'report> Compiler<'tree, 'report> {
+    fn new(schema: declared::Target<'tree, 'report>) -> Self {
         Self {
             schema,
             ops: Vec::new(),
@@ -685,11 +739,11 @@ impl<Source> Compiler<Source> {
             arm_branches: Vec::new(),
             nodes: Vec::new(),
             scratches: 0,
-            intern: None,
+            intern: BTreeMap::new(),
         }
     }
 
-    fn finish(self, field: FieldRef, root: u32, pass: Skip, recursive: usize) -> Program {
+    fn finish(self, field: FieldRef, root: OpId, pass: Skip, recursive: usize) -> Program {
         let frames = continuations(&self.walks, &self.fields, &self.arm_branches, &self.ops);
         let growth = admission::coefficient(field.data_type(), decode::ARROW);
         let uses_errors = self
@@ -709,7 +763,7 @@ impl<Source> Compiler<Source> {
             + self
                 .nodes
                 .iter()
-                .map(|node| node.children.capacity() * size_of::<u32>())
+                .map(|node| node.children.capacity() * size_of::<NodeId>())
                 .sum::<usize>();
         let program = Layout {
             field,
@@ -733,17 +787,17 @@ impl<Source> Compiler<Source> {
     }
 
     /// A new op's own scratch lists: no op runs inside itself, so each holds them alone.
-    fn scratch(&mut self) -> u32 {
+    fn scratch(&mut self) -> ScratchId {
         self.scratches += 1;
-        self.scratches - 1
+        ScratchId::new(self.scratches - 1)
     }
 
-    fn push(&mut self, op: Op) -> u32 {
+    fn push(&mut self, op: Op) -> OpId {
         self.ops.push(op);
-        to_id(self.ops.len() - 1)
+        OpId::new(to_id(self.ops.len() - 1))
     }
 
-    fn node(&mut self, parent: Option<u32>, field: &FieldRef, rows: Option<usize>) -> u32 {
+    fn node(&mut self, parent: Option<NodeId>, field: &FieldRef, rows: Option<usize>) -> NodeId {
         let nodes = &mut self.nodes;
         let like = parent.and_then(|parent| sibling_like(nodes, parent, field));
         nodes.push(Node {
@@ -753,17 +807,17 @@ impl<Source> Compiler<Source> {
             like,
             walks: 0..0,
         });
-        let node = to_id(nodes.len() - 1);
+        let node = NodeId::new(to_id(nodes.len() - 1));
         if let Some(parent) = parent {
-            entry_mut(nodes, parent).children.push(node);
+            entry_mut(nodes, parent.get()).children.push(node);
         }
         node
     }
 
     /// Whether `op` writes at most one leaf or validity per input: a variant arm of such fields
     /// writes the inputs that chose it in place.
-    fn flat(&self, op: u32) -> bool {
-        match entry(&self.ops, op) {
+    fn flat(&self, op: OpId) -> bool {
+        match op.resolve(&self.ops) {
             Op::Skip(_)
             | Op::Null { node: _, skip: _ }
             | Op::Leaf { node: _, leaf: _ }
@@ -779,12 +833,12 @@ impl<Source> Compiler<Source> {
     }
 
     /// Adjacent fixed-size skips become one.
-    fn folded(&mut self, ops: Vec<u32>) -> Box<[u32]> {
-        let mut folded: Vec<u32> = Vec::new();
+    fn folded(&mut self, ops: Vec<OpId>) -> Box<[OpId]> {
+        let mut folded: Vec<OpId> = Vec::new();
         let mut region = Region::default();
-        let mut last = 0;
+        let mut last = OpId::new(0);
         for op in ops {
-            if let Op::Skip(Skip::Bytes { size, exact }) = *entry(&self.ops, op) {
+            if let Op::Skip(Skip::Bytes { size, exact }) = *op.resolve(&self.ops) {
                 if !region.extend(size, exact) {
                     self.close(&mut region, last, &mut folded);
                     let _ = region.extend(size, exact);
@@ -800,7 +854,7 @@ impl<Source> Compiler<Source> {
     }
 
     /// Ends a region of skip ops: its one op as it is, or the skip of all of them.
-    fn close(&mut self, region: &mut Region, last: u32, folded: &mut Vec<u32>) {
+    fn close(&mut self, region: &mut Region, last: OpId, folded: &mut Vec<OpId>) {
         match region.exacts.len() {
             0 => {}
             1 => folded.push(last),
@@ -815,18 +869,14 @@ impl<Source> Compiler<Source> {
     /// A fixed-size leaf whose short input is missing input.
     fn fixed(&mut self, size: usize) -> Skip {
         let size = to_u64(size);
-        let Skip::Walk(exact) = self.walk(Walk::Leaf { size, codec: false }) else {
-            unreachable!("walk slot")
-        };
+        let exact = self.walk(Walk::Leaf { size, codec: false });
         Skip::Bytes { size, exact }
     }
 
     /// A fixed-size leaf whose short input fails as the codec does.
     fn fixed_codec(&mut self, size: usize) -> Skip {
         let size = to_u64(size);
-        let Skip::Walk(exact) = self.walk(Walk::Leaf { size, codec: true }) else {
-            unreachable!("walk slot")
-        };
+        let exact = self.walk(Walk::Leaf { size, codec: true });
         Skip::Bytes { size, exact }
     }
 
@@ -842,11 +892,14 @@ impl<Source> Compiler<Source> {
         }
     }
 
-    fn interned<F: FnOnce() -> Vec<u8>>(&mut self, key: F) -> Option<Skip> {
-        let map = self.intern.as_mut()?;
+    fn interned<F: FnOnce() -> Vec<u8>>(&mut self, key: F) -> Option<u32> {
+        if !self.schema.lowering() {
+            return None;
+        }
+        let map = &mut self.intern;
         let key = key();
         if let Some(&id) = map.get(&key) {
-            return Some(Skip::Walk(id));
+            return Some(id);
         }
         let _ = map.insert(key, to_id(self.walks.len()));
         None
@@ -854,47 +907,30 @@ impl<Source> Compiler<Source> {
 
     fn push_fields(&mut self, skips: &[Skip]) -> Skip {
         if let Some(hit) = self.interned(|| (1_u8, skips).encode()) {
-            return hit;
+            return Skip::Walk(hit);
         }
         let start = to_id(self.fields.len());
         self.fields.extend_from_slice(skips);
-        self.raw_walk(Walk::Fields(Span { start, len: to_id(skips.len()) }))
+        Skip::Walk(self.raw_walk(Walk::Fields(Span { start, len: to_id(skips.len()) })))
     }
 
-    fn push_variant(&mut self, tags: &[u8], branches: &[Branch]) -> Skip {
-        if let Some(hit) = self.interned(|| (2_u8, tags, branches).encode()) {
-            return hit;
-        }
-        let start = to_id(self.arm_tags.len());
+    fn push_variant(&mut self, tags: &[u8], branches: &[Branch]) -> (Skip, Span) {
+        let span = Span { start: to_id(self.arm_tags.len()), len: to_id(tags.len()) };
         self.arm_tags.extend_from_slice(tags);
         self.arm_branches.extend_from_slice(branches);
-        self.raw_walk(Walk::Variant(Span { start, len: to_id(tags.len()) }))
+        (Skip::Walk(self.raw_walk(Walk::Variant(span))), span)
     }
 
-    fn raw_walk(&mut self, walk: Walk) -> Skip {
+    fn raw_walk(&mut self, walk: Walk) -> u32 {
         self.walks.push(walk);
-        Skip::Walk(to_id(self.walks.len() - 1))
+        to_id(self.walks.len() - 1)
     }
 
-    fn walk(&mut self, walk: Walk) -> Skip {
+    fn walk(&mut self, walk: Walk) -> u32 {
         if let Some(hit) = self.interned(|| (0_u8, &walk).encode()) {
             return hit;
         }
         self.raw_walk(walk)
-    }
-
-    fn primitive(&mut self, primitive: &TypeDefPrimitive) -> Skip {
-        match primitive {
-            TypeDefPrimitive::Bool => self.walk(Walk::Bool),
-            TypeDefPrimitive::Char => self.walk(Walk::Char),
-            TypeDefPrimitive::Str => self.walk(Walk::Prefixed { text: true }),
-            TypeDefPrimitive::U8 | TypeDefPrimitive::I8 => self.fixed_codec(1),
-            TypeDefPrimitive::U16 | TypeDefPrimitive::I16 => self.fixed_codec(2),
-            TypeDefPrimitive::U32 | TypeDefPrimitive::I32 => self.fixed_codec(4),
-            TypeDefPrimitive::U64 | TypeDefPrimitive::I64 => self.fixed_codec(8),
-            TypeDefPrimitive::U128 | TypeDefPrimitive::I128 => self.fixed_codec(16),
-            TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => self.fixed(32),
-        }
     }
 
     fn repeat(&mut self, skip: Skip, length: Option<u32>) -> Skip {
@@ -902,9 +938,7 @@ impl<Source> Compiler<Source> {
             && let Some(total) = size.checked_mul(u64::from(length))
             && usize::try_from(total).is_ok()
         {
-            let Skip::Walk(repeated) = self.walk(Walk::Repeat { size, exact, length }) else {
-                unreachable!("walk slot")
-            };
+            let repeated = self.walk(Walk::Repeat { size, exact, length });
             return Skip::Bytes { size: total, exact: repeated };
         }
         let item = self.branch(skip);
@@ -912,7 +946,7 @@ impl<Source> Compiler<Source> {
             Some(length) => (length, true),
             None => (0, false),
         };
-        self.walk(Walk::Sequence { item, length, fixed })
+        Skip::Walk(self.walk(Walk::Sequence { item, length, fixed }))
     }
 
     fn branch(&self, skip: Skip) -> Branch {
@@ -1111,24 +1145,15 @@ fn fixed_len(size: u64) -> usize {
     usize::try_from(size).expect("admitted fixed size fits usize")
 }
 
-fn width(primitive: &TypeDefPrimitive) -> Width {
-    match primitive {
-        TypeDefPrimitive::U8 => Width::U8,
-        TypeDefPrimitive::U16 => Width::U16,
-        TypeDefPrimitive::U32 => Width::U32,
-        TypeDefPrimitive::U64 => Width::U64,
-        TypeDefPrimitive::U128 => Width::U128,
-        // reason: a compact only wraps an unsigned integer or unit.
-        TypeDefPrimitive::Bool
-        | TypeDefPrimitive::Char
-        | TypeDefPrimitive::Str
-        | TypeDefPrimitive::U256
-        | TypeDefPrimitive::I8
-        | TypeDefPrimitive::I16
-        | TypeDefPrimitive::I32
-        | TypeDefPrimitive::I64
-        | TypeDefPrimitive::I128
-        | TypeDefPrimitive::I256 => unreachable!("accepted compact integer"),
+impl Width {
+    pub(crate) const fn bytes(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 4,
+            Self::U64 => 8,
+            Self::U128 => 16,
+        }
     }
 }
 
@@ -1188,79 +1213,38 @@ impl Values {
         }
     }
 
-    fn len(&self) -> usize {
-        match self {
-            Self::Boolean(values) => values.len(),
-            Self::UInt8(values) => values.len(),
-            Self::UInt16(values) => values.len(),
-            Self::UInt32(values) => values.len(),
-            Self::UInt64(values) => values.len(),
-            Self::Int8(values) => values.len(),
-            Self::Int16(values) => values.len(),
-            Self::Int32(values) => values.len(),
-            Self::Int64(values) => values.len(),
-            Self::Decimal(values) => values.len(),
-            Self::Fixed(values) => values.len(),
-            Self::Text(values) => values.len(),
-            Self::Binary(values) => values.len(),
-            Self::Struct(nulls) | Self::List { offsets: _, nulls } | Self::FixedList(nulls) => {
-                nulls.len()
-            }
-        }
-    }
-
-    /// The validity of a struct or list column.
-    fn nulls(&mut self) -> &mut NullBufferBuilder {
-        match self {
-            Self::Struct(nulls) | Self::List { offsets: _, nulls } | Self::FixedList(nulls) => {
-                nulls
-            }
-            // reason: only struct and list columns are written as valid without a value.
-            Self::Boolean(_)
-            | Self::UInt8(_)
-            | Self::UInt16(_)
-            | Self::UInt32(_)
-            | Self::UInt64(_)
-            | Self::Int8(_)
-            | Self::Int16(_)
-            | Self::Int32(_)
-            | Self::Int64(_)
-            | Self::Decimal(_)
-            | Self::Fixed(_)
-            | Self::Text(_)
-            | Self::Binary(_) => unreachable!("struct or list column"),
-        }
-    }
-
     /// Extends the column with nulls up to `rows`, in one fill.
     fn pad(&mut self, rows: usize) {
-        let count = rows.saturating_sub(self.len());
-        if count == 0 {
-            return;
-        }
         match self {
-            Self::Boolean(values) => values.append_nulls(count),
-            Self::UInt8(values) => values.append_nulls(count),
-            Self::UInt16(values) => values.append_nulls(count),
-            Self::UInt32(values) => values.append_nulls(count),
-            Self::UInt64(values) => values.append_nulls(count),
-            Self::Int8(values) => values.append_nulls(count),
-            Self::Int16(values) => values.append_nulls(count),
-            Self::Int32(values) => values.append_nulls(count),
-            Self::Int64(values) => values.append_nulls(count),
-            Self::Decimal(values) => values.append_nulls(count),
-            Self::Fixed(values) => values.append_nulls(count),
-            Self::Text(values) => values.append_nulls(count),
-            Self::Binary(values) => values.append_nulls(count),
-            Self::Struct(nulls) | Self::FixedList(nulls) => nulls.append_n_nulls(count),
+            Self::Boolean(values) => values.pad_to(rows),
+            Self::UInt8(values) => values.pad_to(rows),
+            Self::UInt16(values) => values.pad_to(rows),
+            Self::UInt32(values) => values.pad_to(rows),
+            Self::UInt64(values) => values.pad_to(rows),
+            Self::Int8(values) => values.pad_to(rows),
+            Self::Int16(values) => values.pad_to(rows),
+            Self::Int32(values) => values.pad_to(rows),
+            Self::Int64(values) => values.pad_to(rows),
+            Self::Decimal(values) => values.pad_to(rows),
+            Self::Fixed(values) => values.pad_to(rows),
+            Self::Text(values) => values.pad_to(rows),
+            Self::Binary(values) => values.pad_to(rows),
+            Self::Struct(nulls) | Self::FixedList(nulls) => {
+                nulls.append_n_nulls(rows.saturating_sub(nulls.len()));
+            }
             Self::List { offsets, nulls } => {
-                // reason: a List column starts with its zero offset.
-                let last = *offsets.last().expect("a list column starts with its zero offset");
-                offsets.resize(offsets.len() + count, last);
-                nulls.append_n_nulls(count);
+                if rows > nulls.len() {
+                    pad_list(offsets, nulls, rows - nulls.len());
+                }
             }
         }
     }
+}
+
+fn pad_list(offsets: &mut Vec<i32>, nulls: &mut NullBufferBuilder, count: usize) {
+    let last = *offsets.last().expect("a list column starts with its zero offset");
+    offsets.resize(offsets.len() + count, last);
+    nulls.append_n_nulls(count);
 }
 
 /// Whether the items of every list lie whole within its input, `size` bytes each: `counts` holds
@@ -1399,7 +1383,7 @@ fn integers<T: ArrowPrimitiveType, const WIDTH: usize, F: FnMut([u8; WIDTH]) -> 
 }
 
 /// Appends the 128-bit field of each grouped item to a decimal column, read as unsigned for
-/// `Leaf::U128` and as signed otherwise.
+/// `Leaf::Unsigned(Width::U128)` and as signed otherwise.
 fn decimals(
     values: &mut Decimal256Builder,
     grouped: &Grouped<'_>,
@@ -1415,7 +1399,7 @@ fn decimals(
                 column.byte_len(),
             ))
             .expect("a fixed decimal has its width");
-            builder.append_value(if matches!(leaf, Leaf::U128) {
+            builder.append_value(if matches!(leaf, Leaf::Unsigned(Width::U128)) {
                 i256::from_parts(u128::from_le_bytes(bytes), 0)
             } else {
                 i256::from_i128(i128::from_le_bytes(bytes))
@@ -1773,7 +1757,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
         let program = self.program;
         let at = self.rows;
         self.grow_rows(1, admit)?;
-        match entry(&program.ops, program.root) {
+        match program.root.resolve(&program.ops) {
             Op::Encoded(encoded) => encoded
                 .delimited(&mut self.run(admit), value, at)
                 .map_err(|error| program.refusal(Some(encoded.node()), at, error))?,
@@ -1796,7 +1780,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
     pub fn finish(self, admit: &mut Charge) -> Result<Column<'program>, DecodeError> {
         let program = self.program;
         let mut columns = self.columns;
-        let value = build(program, &mut columns, 0, self.rows, admit, decode::ARROW)?;
+        let value = build(program, &mut columns, NodeId::new(0), self.rows, admit, decode::ARROW)?;
         Ok(Column { program: core::marker::PhantomData, field: Arc::clone(&program.field), value })
     }
 
@@ -1844,17 +1828,17 @@ impl<'program, 'input> Decoder<'program, 'input> {
 fn build(
     program: &Layout,
     columns: &mut [Option<Values>],
-    node: u32,
+    node: NodeId,
     rows: usize,
     admit: &mut Charge,
     depth: Depth,
 ) -> Result<ArrayRef, DecodeError> {
     let below = depth.descend().expect("a schema's column nests within the walk budget");
-    let node_entry = entry(&program.nodes, node);
+    let node_entry = node.resolve(&program.nodes);
     let data = node_entry.field.data_type();
-    let Some(mut values) = entry_mut(columns, node).take() else {
+    let Some(mut values) = entry_mut(columns, node.get()).take() else {
         admission::builder(admit, data, depth)?;
-        admission::growth(admit, data, rows, depth)?;
+        admission::grow(admit, admission::coefficient(data, depth), rows)?;
         return Ok(arrow::array::new_null_array(data, rows));
     };
     values.pad(rows);
@@ -1878,8 +1862,8 @@ fn build(
             for &child in &node_entry.children {
                 // An unwritten column whose previous sibling of its type is all nulls shares that
                 // sibling's array, as an enum's unchosen arms of one type do.
-                let like = match entry(&program.nodes, child).like {
-                    Some(like) if entry(columns, child).is_none() => {
+                let like = match child.resolve(&program.nodes).like {
+                    Some(like) if entry(columns, child.get()).is_none() => {
                         Some(entry(&arrays, like)).filter(|like| like.logical_null_count() == rows)
                     }
                     Some(_) | None => None,
@@ -1933,49 +1917,32 @@ fn build(
 }
 
 /// A typed column builder the decoder writes values into, its skipped rows left null.
-trait Padded {
-    /// The rows the column holds.
-    fn written(&self) -> usize;
+trait Padded: ArrayBuilder {
+    fn pad_to(&mut self, row: usize) {
+        if row > self.len() {
+            self.pad(row - self.len());
+        }
+    }
 
     /// Leaves the next `count` rows null.
     fn pad(&mut self, count: usize);
 }
 
 impl Padded for BooleanBuilder {
-    fn written(&self) -> usize {
-        self.len()
-    }
-
     fn pad(&mut self, count: usize) {
         self.append_nulls(count);
     }
 }
 
 impl<T: ArrowPrimitiveType> Padded for PrimitiveBuilder<T> {
-    fn written(&self) -> usize {
-        self.len()
-    }
-
     fn pad(&mut self, count: usize) {
         self.append_nulls(count);
     }
 }
 
 impl Padded for FixedSizeBinaryBuilder {
-    fn written(&self) -> usize {
-        self.len()
-    }
-
     fn pad(&mut self, count: usize) {
         self.append_nulls(count);
-    }
-}
-
-/// Leaves the rows of `values` before `row` not yet written null.
-fn pad_before<P: Padded>(values: &mut P, row: usize) {
-    let gap = row - values.written();
-    if gap > 0 {
-        values.pad(gap);
     }
 }
 
@@ -1996,7 +1963,7 @@ fn each<
         let rows = match at {
             At::From(first) => {
                 if run.start != 0 {
-                    pad_before(values, first + run.start);
+                    values.pad_to(first + run.start);
                 }
                 &[][..]
             }
@@ -2008,7 +1975,7 @@ fn each<
         let group = inputs.get_mut(run).expect("a run lies within the inputs");
         for (index, input) in group.iter_mut().enumerate() {
             if let Some(&row) = sparse.next() {
-                pad_before(values, row);
+                values.pad_to(row);
             }
             write(values, input).map_err(|source| (start + index, source))?;
         }
@@ -2048,10 +2015,7 @@ fn groups<Builder: Padded, F: FnMut(&mut Builder, &[u8], usize)>(
             } else {
                 *rows.get(position).expect("a row is listed for each item")
             };
-            let gap = row.saturating_sub(values.written());
-            if gap != 0 {
-                values.pad(gap);
-            }
+            values.pad_to(row);
             let encoded = input.get(..count * size).expect("a counted group lies within its input");
             write(values, encoded, count);
         }
@@ -2136,7 +2100,7 @@ pub(crate) struct Run<'run, 'program, 'input> {
 /// The values a scan has reported in one value so far, each with its range, and the length of the
 /// input at the value's start.
 struct Found<'run> {
-    reports: &'run mut Reports,
+    reports: &'run mut Vec<ScannedMember>,
     length: usize,
 }
 
@@ -2175,58 +2139,20 @@ impl ScannedMember {
         let mut input = record.get(self.range.clone()).ok_or(DecodeError::UnexpectedEnd)?;
         let Some(width) = self.compact else { return Ok(input) };
         *integer = small(width, &mut input)?.to_le_bytes();
-        let len = match width {
-            Width::U8 => 1,
-            Width::U16 => 2,
-            Width::U32 => 4,
-            Width::U64 => 8,
-            Width::U128 => 16,
-        };
+        let len = width.bytes();
         Ok(integer.get(..len).expect("each compact width fits in the integer buffer"))
     }
 }
 
-enum Reports {
-    Ranges(Vec<(u32, Range<usize>)>),
-    Members(Vec<ScannedMember>),
-}
-
-impl Reports {
-    fn clear(&mut self) {
-        match self {
-            Self::Ranges(values) => values.clear(),
-            Self::Members(values) => values.clear(),
-        }
-    }
-
-    fn push(&mut self, member: ScannedMember, admit: &mut Charge) -> Result<usize, DecodeError> {
-        match self {
-            Self::Ranges(values) => report(values, (member.ty, member.range), admit),
-            Self::Members(values) => report(values, member, admit),
-        }
-    }
-
-    fn finish(&mut self, position: usize, end: usize) {
-        let range = match self {
-            Self::Ranges(values) => {
-                &mut values.get_mut(position).expect("the report was inserted above").1
-            }
-            Self::Members(values) => {
-                let count = values.len();
-                let member = values.get_mut(position).expect("the report was inserted above");
-                member.descendants = count - position - 1;
-                &mut member.range
-            }
-        };
-        range.end = end;
-    }
-}
-
-fn report<T>(values: &mut Vec<T>, value: T, admit: &mut Charge) -> Result<usize, DecodeError> {
+fn report(
+    values: &mut Vec<ScannedMember>,
+    value: ScannedMember,
+    admit: &mut Charge,
+) -> Result<usize, DecodeError> {
     let position = values.len();
     if position == values.capacity() {
         let additional = position.max(8);
-        admission::vector::<T>(admit, additional)?;
+        admission::vector::<ScannedMember>(admit, additional)?;
         values.reserve_exact(additional);
     }
     values.push(value);
@@ -2235,18 +2161,20 @@ fn report<T>(values: &mut Vec<T>, value: T, admit: &mut Charge) -> Result<usize,
 
 impl<'input> Run<'_, '_, 'input> {
     /// The column of `node`, created on first use and extended with nulls to row `at`.
-    fn column(&mut self, node: u32, at: usize) -> Result<&mut Values, DecodeError> {
+    fn column(&mut self, node: NodeId, at: usize) -> Result<&mut Values, DecodeError> {
         self.charged_column(node, at).map(|(column, _)| column)
     }
 
     fn charged_column(
         &mut self,
-        node: u32,
+        node: NodeId,
         at: usize,
     ) -> Result<(&mut Values, &mut Charge), DecodeError> {
-        let slot = entry_mut(self.columns, node);
-        if slot.is_none() {
-            let described = entry(&self.program.nodes, node);
+        let slot = entry_mut(self.columns, node.get());
+        let values = if let Some(values) = slot {
+            values
+        } else {
+            let described = node.resolve(&self.program.nodes);
             let data = described.field.data_type();
             let rows = match described.rows {
                 Some(rows) => admission::multiply(rows, self.capacity)?,
@@ -2254,20 +2182,18 @@ impl<'input> Run<'_, '_, 'input> {
             };
             admission::builder_node(self.admit, data)?;
             admission::reserve(self.admit, admission::multiply(rows, admission::width(data))?)?;
-            *slot = Some(Values::new(data, rows));
-        }
-        // reason: the slot was filled above.
-        let values = slot.as_mut().expect("the slot was filled above");
+            slot.insert(Values::new(data, rows))
+        };
         values.pad(at);
         Ok((values, self.admit))
     }
 
     fn module_error(
         &mut self,
-        node: u32,
-        pallet: Option<u32>,
-        name: Option<u32>,
-        value: Option<u32>,
+        node: NodeId,
+        pallet: Option<NodeId>,
+        name: Option<NodeId>,
+        value: Option<NodeId>,
         inputs: &mut [&'input [u8]],
         at: At<'_>,
     ) -> Result<(), DecodeError> {
@@ -2304,14 +2230,35 @@ impl<'input> Run<'_, '_, 'input> {
         Ok(())
     }
 
-    fn write_text(&mut self, node: u32, row: usize, text: &str) -> Result<(), DecodeError> {
-        let (column, charge) = self.charged_column(node, row)?;
-        let Values::Text(values) = column else { unreachable!("a label is text") };
+    fn list_column(
+        &mut self,
+        node: NodeId,
+        row: usize,
+    ) -> Result<(&mut Vec<i32>, &mut NullBufferBuilder), DecodeError> {
+        let Values::List { offsets, nulls } = self.column(node, row)? else {
+            unreachable!("list column")
+        };
+        Ok((offsets, nulls))
+    }
+
+    fn text_column(
+        &mut self,
+        node: NodeId,
+        row: usize,
+    ) -> Result<(&mut StringBuilder, &mut Charge), DecodeError> {
+        let (Values::Text(values), charge) = self.charged_column(node, row)? else {
+            unreachable!("a label is text")
+        };
+        Ok((values, charge))
+    }
+
+    fn write_text(&mut self, node: NodeId, row: usize, text: &str) -> Result<(), DecodeError> {
+        let (values, charge) = self.text_column(node, row)?;
         bytes::append(values, text, charge)
     }
 
     /// Writes `count` rows valid from `at`.
-    fn valid(&mut self, node: u32, at: At<'_>, count: usize) -> Result<(), DecodeError> {
+    fn valid(&mut self, node: NodeId, at: At<'_>, count: usize) -> Result<(), DecodeError> {
         let values = self.column(node, at.row(0))?;
         match (values, at) {
             (Values::Boolean(values), At::From(_)) => values.append_n(count, true),
@@ -2321,13 +2268,17 @@ impl<'input> Run<'_, '_, 'input> {
                     values.append_value(true);
                 }
             }
-            (values, At::From(_)) => values.nulls().append_n_non_nulls(count),
-            (values, At::Each(rows)) => {
+            (Values::Struct(nulls) | Values::FixedList(nulls), At::From(_)) => {
+                nulls.append_n_non_nulls(count)
+            }
+            (Values::Struct(nulls) | Values::FixedList(nulls), At::Each(rows)) => {
                 for &row in rows {
-                    values.pad(row);
-                    values.nulls().append_non_null();
+                    nulls.append_n_nulls(row.saturating_sub(nulls.len()));
+                    nulls.append_non_null();
                 }
             }
+            // reason: only units, structs and fixed lists write validity without payloads.
+            _ => unreachable!("validity column"),
         }
         Ok(())
     }
@@ -2339,14 +2290,14 @@ impl<'input> Run<'_, '_, 'input> {
     )]
     fn op(
         &mut self,
-        op: u32,
+        op: OpId,
         inputs: &mut [&'input [u8]],
         at: At<'_>,
         depth: Depth,
     ) -> Result<(), DecodeError> {
         let below = depth.descend().expect("a schema's column nests within the walk budget");
         let program = self.program;
-        match entry(&program.ops, op) {
+        match op.resolve(&program.ops) {
             operation @ (Op::Skip(skip) | Op::Null { node: _, skip }) => {
                 self.skip_kept(*skip, operation, Every, inputs)
             }
@@ -2379,11 +2330,11 @@ impl<'input> Run<'_, '_, 'input> {
                 Ok(())
             }
             Op::Option { some, scratch } => {
-                let mut lists = core::mem::take(entry_mut(self.scratch, *scratch));
+                let mut lists = core::mem::take(scratch.slot(self.scratch));
                 room(self.admit, &mut lists.choices, inputs.len())?;
                 for (position, input) in inputs.iter_mut().enumerate() {
                     let choice = option_index(input).map_err(|error| {
-                        program.refusal(entry(&program.ops, *some).destination(), position, error)
+                        program.refusal(some.resolve(&program.ops).destination(), position, error)
                     })?;
                     lists.choices.push(choice);
                 }
@@ -2392,22 +2343,17 @@ impl<'input> Run<'_, '_, 'input> {
                     0 => Ok(()),
                     _ => run.op(inner, inputs, at, below),
                 })?;
-                *entry_mut(self.scratch, *scratch) = lists;
+                *scratch.slot(self.scratch) = lists;
                 Ok(())
             }
             Op::Variant(variant) => {
-                let tags = variant.tags(program);
-                let mut lists = core::mem::take(entry_mut(self.scratch, variant.scratch));
+                let tags = span_slice(&program.arm_tags, variant.tags);
+                let mut lists = core::mem::take(variant.scratch.slot(self.scratch));
                 room(self.admit, &mut lists.choices, inputs.len())?;
                 let choices = &mut lists.choices;
                 match &variant.tag {
                     Some(Tag { node, names }) => {
-                        let (Values::Text(values), admit) =
-                            self.charged_column(*node, at.row(0))?
-                        else {
-                            unreachable!("declared enum tags are text")
-                        };
-
+                        let (values, admit) = self.text_column(*node, at.row(0))?;
                         each(inputs, at, Every, values, |column, input| {
                             let position = index(input, tags)?;
                             bytes::append(column, names.value(position), admit)?;
@@ -2434,7 +2380,7 @@ impl<'input> Run<'_, '_, 'input> {
                         run.arm(variant.arm(arm), inputs, at, below)
                     })?;
                 }
-                *entry_mut(self.scratch, variant.scratch) = lists;
+                *variant.scratch.slot(self.scratch) = lists;
                 Ok(())
             }
         }
@@ -2563,7 +2509,7 @@ impl<'input> Run<'_, '_, 'input> {
                 continue;
             }
             if let Some(field) = variant.arm(position) {
-                match entry(&program.ops, field) {
+                match field.resolve(&program.ops) {
                     Op::Leaf { node, leaf } => {
                         self.leaf(*node, *leaf, inputs, at, keep)?;
                     }
@@ -2610,7 +2556,7 @@ impl<'input> Run<'_, '_, 'input> {
     /// Writes the rows of the inputs `keep` names, of `count`, valid: each run at once.
     fn chosen_valid<K: Keep>(
         &mut self,
-        node: u32,
+        node: NodeId,
         at: At<'_>,
         keep: K,
         count: usize,
@@ -2624,7 +2570,7 @@ impl<'input> Run<'_, '_, 'input> {
     /// Writes an arm's op for inputs that all chose it.
     fn arm(
         &mut self,
-        field: Option<u32>,
+        field: Option<OpId>,
         inputs: &mut [&'input [u8]],
         at: At<'_>,
         depth: Depth,
@@ -2638,7 +2584,7 @@ impl<'input> Run<'_, '_, 'input> {
     fn fixed(
         &mut self,
         fixed: &decode::fixed::Fixed,
-        validity: &[u32],
+        validity: &[NodeId],
         inputs: &[&[u8]],
         counts: &[usize],
         first: usize,
@@ -2652,35 +2598,38 @@ impl<'input> Run<'_, '_, 'input> {
         let program = self.program;
         let grouped = Grouped { inputs, counts, first, rows, size: fixed.byte_len() };
         for column in fixed.columns() {
-            match entry(&program.ops, column.op()) {
+            match column.op().resolve(&program.ops) {
                 Op::Leaf { node, leaf } => {
                     let values = self.column(*node, at.row(0))?;
                     match (leaf, values) {
-                        (Leaf::U8, Values::UInt8(values)) => {
+                        (Leaf::Unsigned(Width::U8), Values::UInt8(values)) => {
                             integers(values, &grouped, column, u8::from_le_bytes)
                         }
-                        (Leaf::U16, Values::UInt16(values)) => {
+                        (Leaf::Unsigned(Width::U16), Values::UInt16(values)) => {
                             integers(values, &grouped, column, u16::from_le_bytes)
                         }
-                        (Leaf::U32, Values::UInt32(values)) => {
+                        (Leaf::Unsigned(Width::U32), Values::UInt32(values)) => {
                             integers(values, &grouped, column, u32::from_le_bytes)
                         }
-                        (Leaf::U64, Values::UInt64(values)) => {
+                        (Leaf::Unsigned(Width::U64), Values::UInt64(values)) => {
                             integers(values, &grouped, column, u64::from_le_bytes)
                         }
-                        (Leaf::I8, Values::Int8(values)) => {
+                        (Leaf::Signed(Width::U8), Values::Int8(values)) => {
                             integers(values, &grouped, column, i8::from_le_bytes)
                         }
-                        (Leaf::I16, Values::Int16(values)) => {
+                        (Leaf::Signed(Width::U16), Values::Int16(values)) => {
                             integers(values, &grouped, column, i16::from_le_bytes)
                         }
-                        (Leaf::I32, Values::Int32(values)) => {
+                        (Leaf::Signed(Width::U32), Values::Int32(values)) => {
                             integers(values, &grouped, column, i32::from_le_bytes)
                         }
-                        (Leaf::I64, Values::Int64(values)) => {
+                        (Leaf::Signed(Width::U64), Values::Int64(values)) => {
                             integers(values, &grouped, column, i64::from_le_bytes)
                         }
-                        (Leaf::U128 | Leaf::I128, Values::Decimal(values)) => {
+                        (
+                            Leaf::Unsigned(Width::U128) | Leaf::Signed(Width::U128),
+                            Values::Decimal(values),
+                        ) => {
                             decimals(values, &grouped, column, *leaf);
                         }
                         (Leaf::Wide, Values::Fixed(values)) => {
@@ -2724,7 +2673,7 @@ impl<'input> Run<'_, '_, 'input> {
     ) -> Result<(), DecodeError> {
         let &Sequence { node, item, length, cut, growth, scratch, fixed: _ } = list;
         let fixed = list.fixed.as_deref();
-        let mut lists = core::mem::take(entry_mut(self.scratch, scratch));
+        let mut lists = core::mem::take(scratch.slot(self.scratch));
         room(self.admit, &mut lists.choices, inputs.len())?;
         let mut items: usize = 0;
         for (position, input) in inputs.iter_mut().enumerate() {
@@ -2773,7 +2722,7 @@ impl<'input> Run<'_, '_, 'input> {
         };
         // Lists that are all empty, as most are, have no items to cut or decode.
         if items == 0 {
-            *entry_mut(self.scratch, scratch) = lists;
+            *scratch.slot(self.scratch) = lists;
             return Ok(());
         }
         let size = match cut {
@@ -2792,7 +2741,7 @@ impl<'input> Run<'_, '_, 'input> {
                     .get(count * fixed.byte_len()..)
                     .expect("a counted group lies within its input");
             }
-            *entry_mut(self.scratch, scratch) = lists;
+            *scratch.slot(self.scratch) = lists;
             return Ok(());
         }
         room(self.admit, &mut lists.cursors, items)
@@ -2817,7 +2766,7 @@ impl<'input> Run<'_, '_, 'input> {
         }
         self.op(item, &mut lists.cursors, list_at, depth)
             .map_err(|error| error.remap(|position| list_owner(&lists.choices, position)))?;
-        *entry_mut(self.scratch, scratch) = lists;
+        *scratch.slot(self.scratch) = lists;
         Ok(())
     }
 
@@ -2842,17 +2791,18 @@ impl<'input> Run<'_, '_, 'input> {
 
     /// Appends the offsets of the lists of a sequence column, `counts` of items each, at the
     /// rows `at` names, and returns where its items begin.
-    fn offsets(&mut self, node: u32, at: At<'_>, counts: &[usize]) -> Result<usize, DecodeError> {
+    fn offsets(
+        &mut self,
+        node: NodeId,
+        at: At<'_>,
+        counts: &[usize],
+    ) -> Result<usize, DecodeError> {
         let program = self.program;
-        let values = self.column(node, at.row(0))?;
-        let Values::List { offsets: written, nulls: _ } = &*values else {
-            unreachable!("list column")
-        };
-        let first = last_offset(written);
+        let (offsets, nulls) = self.list_column(node, at.row(0))?;
+        let first = last_offset(offsets);
         match at {
             // Consecutive rows follow the column's last at once.
             At::From(_) => {
-                let Values::List { offsets, nulls } = values else { unreachable!("list column") };
                 let mut start = first;
                 for (position, &count) in counts.iter().enumerate() {
                     extent(start, to_u64(count))
@@ -2865,10 +2815,10 @@ impl<'input> Run<'_, '_, 'input> {
             At::Each(rows) => {
                 // reason: the rows list one row for each input.
                 for (position, (&row, &count)) in rows.iter().zip(counts).enumerate() {
-                    values.pad(row);
-                    let Values::List { offsets, nulls } = &mut *values else {
-                        unreachable!("list column")
-                    };
+                    let gap = row.saturating_sub(nulls.len());
+                    if gap != 0 {
+                        pad_list(offsets, nulls, gap);
+                    }
                     let start = last_offset(offsets);
                     extent(start, to_u64(count))
                         .map_err(|error| program.refusal(Some(node), position, error))?;
@@ -2903,7 +2853,7 @@ impl<'input> Run<'_, '_, 'input> {
     )]
     fn leaf<K: Keep>(
         &mut self,
-        node: u32,
+        node: NodeId,
         leaf: Leaf,
         inputs: &mut [&'input [u8]],
         at: At<'_>,
@@ -2918,77 +2868,121 @@ impl<'input> Run<'_, '_, 'input> {
                     Ok(())
                 })
             }
-            (Leaf::U8, Values::UInt8(values)) => each(inputs, at, keep, values, |column, input| {
-                column.append_value(array::<1>(input)?[0]);
-                Ok(())
-            }),
-            (Leaf::U16, Values::UInt16(values)) => {
+            (Leaf::Unsigned(Width::U8), Values::UInt8(values)) => {
+                each(inputs, at, keep, values, |column, input| {
+                    column.append_value(array::<1>(input)?[0]);
+                    Ok(())
+                })
+            }
+            (Leaf::Unsigned(Width::U16), Values::UInt16(values)) => {
                 each(inputs, at, keep, values, |column, input| {
                     column.append_value(u16::from_le_bytes(array(input)?));
                     Ok(())
                 })
             }
-            (Leaf::U32, Values::UInt32(values)) => {
+            (Leaf::Unsigned(Width::U32), Values::UInt32(values)) => {
                 each(inputs, at, keep, values, |column, input| {
                     column.append_value(u32::from_le_bytes(array(input)?));
                     Ok(())
                 })
             }
-            (Leaf::U64, Values::UInt64(values)) => {
+            (Leaf::Unsigned(Width::U64), Values::UInt64(values)) => {
                 each(inputs, at, keep, values, |column, input| {
                     column.append_value(u64::from_le_bytes(array(input)?));
                     Ok(())
                 })
             }
-            (Leaf::I8, Values::Int8(values)) => each(inputs, at, keep, values, |column, input| {
-                column.append_value(i8::from_le_bytes(array(input)?));
-                Ok(())
-            }),
-            (Leaf::I16, Values::Int16(values)) => {
+            (Leaf::Signed(Width::U8), Values::Int8(values)) => {
+                each(inputs, at, keep, values, |column, input| {
+                    column.append_value(i8::from_le_bytes(array(input)?));
+                    Ok(())
+                })
+            }
+            (Leaf::Signed(Width::U16), Values::Int16(values)) => {
                 each(inputs, at, keep, values, |column, input| {
                     column.append_value(i16::from_le_bytes(array(input)?));
                     Ok(())
                 })
             }
-            (Leaf::I32, Values::Int32(values)) => {
+            (Leaf::Signed(Width::U32), Values::Int32(values)) => {
                 each(inputs, at, keep, values, |column, input| {
                     column.append_value(i32::from_le_bytes(array(input)?));
                     Ok(())
                 })
             }
-            (Leaf::I64, Values::Int64(values)) => {
+            (Leaf::Signed(Width::U64), Values::Int64(values)) => {
                 each(inputs, at, keep, values, |column, input| {
                     column.append_value(i64::from_le_bytes(array(input)?));
                     Ok(())
                 })
             }
-            (Leaf::U8, Values::UInt16(values)) => each(inputs, at, keep, values, widen::<u8, _>),
-            (Leaf::U8, Values::UInt32(values)) => each(inputs, at, keep, values, widen::<u8, _>),
-            (Leaf::U8, Values::UInt64(values)) => each(inputs, at, keep, values, widen::<u8, _>),
-            (Leaf::U8, Values::Decimal(values)) => each(inputs, at, keep, values, decimal::<u8>),
-            (Leaf::U16, Values::UInt32(values)) => each(inputs, at, keep, values, widen::<u16, _>),
-            (Leaf::U16, Values::UInt64(values)) => each(inputs, at, keep, values, widen::<u16, _>),
-            (Leaf::U16, Values::Decimal(values)) => each(inputs, at, keep, values, decimal::<u16>),
-            (Leaf::U32, Values::UInt64(values)) => each(inputs, at, keep, values, widen::<u32, _>),
-            (Leaf::U32, Values::Decimal(values)) => each(inputs, at, keep, values, decimal::<u32>),
-            (Leaf::U64, Values::Decimal(values)) => each(inputs, at, keep, values, decimal::<u64>),
-            (Leaf::I8, Values::Int16(values)) => each(inputs, at, keep, values, widen::<i8, _>),
-            (Leaf::I8, Values::Int32(values)) => each(inputs, at, keep, values, widen::<i8, _>),
-            (Leaf::I8, Values::Int64(values)) => each(inputs, at, keep, values, widen::<i8, _>),
-            (Leaf::I8, Values::Decimal(values)) => each(inputs, at, keep, values, widen::<i8, _>),
-            (Leaf::I16, Values::Int32(values)) => each(inputs, at, keep, values, widen::<i16, _>),
-            (Leaf::I16, Values::Int64(values)) => each(inputs, at, keep, values, widen::<i16, _>),
-            (Leaf::I16, Values::Decimal(values)) => each(inputs, at, keep, values, widen::<i16, _>),
-            (Leaf::I32, Values::Int64(values)) => each(inputs, at, keep, values, widen::<i32, _>),
-            (Leaf::I32, Values::Decimal(values)) => each(inputs, at, keep, values, widen::<i32, _>),
-            (Leaf::I64, Values::Decimal(values)) => each(inputs, at, keep, values, widen::<i64, _>),
-            (Leaf::U128, Values::Decimal(values)) => {
+            (Leaf::Unsigned(Width::U8), Values::UInt16(values)) => {
+                each(inputs, at, keep, values, widen::<u8, _>)
+            }
+            (Leaf::Unsigned(Width::U8), Values::UInt32(values)) => {
+                each(inputs, at, keep, values, widen::<u8, _>)
+            }
+            (Leaf::Unsigned(Width::U8), Values::UInt64(values)) => {
+                each(inputs, at, keep, values, widen::<u8, _>)
+            }
+            (Leaf::Unsigned(Width::U8), Values::Decimal(values)) => {
+                each(inputs, at, keep, values, decimal::<u8>)
+            }
+            (Leaf::Unsigned(Width::U16), Values::UInt32(values)) => {
+                each(inputs, at, keep, values, widen::<u16, _>)
+            }
+            (Leaf::Unsigned(Width::U16), Values::UInt64(values)) => {
+                each(inputs, at, keep, values, widen::<u16, _>)
+            }
+            (Leaf::Unsigned(Width::U16), Values::Decimal(values)) => {
+                each(inputs, at, keep, values, decimal::<u16>)
+            }
+            (Leaf::Unsigned(Width::U32), Values::UInt64(values)) => {
+                each(inputs, at, keep, values, widen::<u32, _>)
+            }
+            (Leaf::Unsigned(Width::U32), Values::Decimal(values)) => {
+                each(inputs, at, keep, values, decimal::<u32>)
+            }
+            (Leaf::Unsigned(Width::U64), Values::Decimal(values)) => {
+                each(inputs, at, keep, values, decimal::<u64>)
+            }
+            (Leaf::Signed(Width::U8), Values::Int16(values)) => {
+                each(inputs, at, keep, values, widen::<i8, _>)
+            }
+            (Leaf::Signed(Width::U8), Values::Int32(values)) => {
+                each(inputs, at, keep, values, widen::<i8, _>)
+            }
+            (Leaf::Signed(Width::U8), Values::Int64(values)) => {
+                each(inputs, at, keep, values, widen::<i8, _>)
+            }
+            (Leaf::Signed(Width::U8), Values::Decimal(values)) => {
+                each(inputs, at, keep, values, widen::<i8, _>)
+            }
+            (Leaf::Signed(Width::U16), Values::Int32(values)) => {
+                each(inputs, at, keep, values, widen::<i16, _>)
+            }
+            (Leaf::Signed(Width::U16), Values::Int64(values)) => {
+                each(inputs, at, keep, values, widen::<i16, _>)
+            }
+            (Leaf::Signed(Width::U16), Values::Decimal(values)) => {
+                each(inputs, at, keep, values, widen::<i16, _>)
+            }
+            (Leaf::Signed(Width::U32), Values::Int64(values)) => {
+                each(inputs, at, keep, values, widen::<i32, _>)
+            }
+            (Leaf::Signed(Width::U32), Values::Decimal(values)) => {
+                each(inputs, at, keep, values, widen::<i32, _>)
+            }
+            (Leaf::Signed(Width::U64), Values::Decimal(values)) => {
+                each(inputs, at, keep, values, widen::<i64, _>)
+            }
+            (Leaf::Unsigned(Width::U128), Values::Decimal(values)) => {
                 each(inputs, at, keep, values, |column, input| {
                     column.append_value(i256::from_parts(u128::from_le_bytes(array(input)?), 0));
                     Ok(())
                 })
             }
-            (Leaf::I128, Values::Decimal(values)) => {
+            (Leaf::Signed(Width::U128), Values::Decimal(values)) => {
                 each(inputs, at, keep, values, |column, input| {
                     column.append_value(i256::from_i128(i128::from_le_bytes(array(input)?)));
                     Ok(())
@@ -3081,7 +3075,7 @@ impl<'input> Run<'_, '_, 'input> {
 
     fn bits(
         &mut self,
-        node: u32,
+        node: NodeId,
         format: Format,
         at: usize,
         input: &mut &[u8],
@@ -3090,11 +3084,8 @@ impl<'input> Run<'_, '_, 'input> {
         let end = bits.encoded_size();
         let encoded = input.get(..end).ok_or(DecodeError::UnexpectedEnd)?;
         padding(encoded, bits.len(), format)?;
-        let child = first_child(entry(&self.program.nodes, node));
-        let Values::List { offsets: written, nulls: _ } = self.column(node, at)? else {
-            unreachable!("bit list column")
-        };
-        let start = last_offset(written);
+        let child = first_child(node.resolve(&self.program.nodes));
+        let start = last_offset(self.list_column(node, at)?.0);
         extent(start, to_u64(bits.len()))?;
         admission::rows(self.admit, &DataType::Boolean, bits.len())?;
         let count = bits.len();
@@ -3104,9 +3095,7 @@ impl<'input> Run<'_, '_, 'input> {
         for bit in bits {
             values.append_value(bit?);
         }
-        let Values::List { offsets, nulls } = self.column(node, at)? else {
-            unreachable!("bit list column")
-        };
+        let (offsets, nulls) = self.list_column(node, at)?;
         offsets.push(to_offset(start + count));
         nulls.append_non_null();
         *input = input.get(end..).expect("the encoding lies within its input");
@@ -3348,14 +3337,19 @@ impl<'input> Run<'_, '_, 'input> {
     ) -> Result<Option<Skip>, DecodeError> {
         let Some(found) = &mut self.found else { return Ok(Some(inner)) };
         let start = found.length - input.len();
-        let position = found
-            .reports
-            .push(ScannedMember { ty, descendants: 0, range: start..start, compact }, self.admit)?;
+        let position = report(
+            found.reports,
+            ScannedMember { ty, descendants: 0, range: start..start, compact },
+            self.admit,
+        )?;
         self.skip(inner, input, depth)?;
         // reason: a scan retains its reports throughout the value's walk.
         let retained = self.found.as_mut().expect("a scan retains its reports");
         let end = retained.length - input.len();
-        retained.reports.finish(position, end);
+        let count = retained.reports.len();
+        let member = retained.reports.get_mut(position).expect("the report was inserted above");
+        member.descendants = count - position - 1;
+        member.range.end = end;
         Ok(None)
     }
 
@@ -3445,7 +3439,8 @@ impl<'input> Run<'_, '_, 'input> {
                     };
                     let start = found.length - input.len();
                     let end = found.length - rest.len();
-                    let _ = found.reports.push(
+                    let _ = report(
+                        found.reports,
                         ScannedMember { ty, descendants: 0, range: start..end, compact: encoding },
                         self.admit,
                     )?;
@@ -3702,9 +3697,14 @@ mod tests {
         let mut input = bytes.as_slice();
         let mut calls = 0;
         let _ = program
-            .scan::<(), _>(&mut input, 1, &mut Charge::default(), |_, value, reports| {
-                assert_eq!(value, encoded);
-                assert_eq!(reports, expected);
+            .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, record, reports| {
+                assert_eq!(record, encoded);
+                assert!(
+                    reports
+                        .iter()
+                        .map(|member| (member.ty(), member.range().clone()))
+                        .eq(expected.iter().cloned())
+                );
                 calls += 1;
                 ControlFlow::Continue(())
             })
@@ -3727,7 +3727,7 @@ mod tests {
         let encoded = [0, 2, 0];
         let mut input = encoded.as_slice();
         let error = program
-            .scan::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, _| {
+            .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, _| {
                 panic!("invalid boolean was reported")
             })
             .unwrap_err();
@@ -3745,7 +3745,7 @@ mod tests {
         for end in 0..encoded.len() {
             let mut input = &encoded[..end];
             let error = program
-                .scan::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, _| {
+                .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, _| {
                     panic!("short array was reported")
                 })
                 .unwrap_err();

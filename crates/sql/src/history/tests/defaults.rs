@@ -13,24 +13,17 @@ use crate::history::tests::{self, Tree, runtimes, tables};
 #[tokio::test]
 async fn value_metadata_comes_from_the_version_read() {
     let runtime = |ty, default: Vec<u8>, modifier| {
-        tests::code(vec![v14::PalletMetadata {
-            name: "Visible",
-            storage: Some(v14::PalletStorageMetadata {
-                prefix: "Physical",
-                entries: vec![v14::StorageEntryMetadata {
-                    name: "Value",
-                    modifier,
-                    ty: v14::StorageEntryType::Plain(ty),
-                    default,
-                    docs: Vec::new(),
-                }],
-            }),
-            calls: None,
-            event: None,
-            constants: Vec::new(),
-            error: None,
-            index: 8,
-        }])
+        tests::code(vec![tests::pallet(
+            ("Visible", 8),
+            "Physical",
+            vec![v14::StorageEntryMetadata {
+                name: "Value",
+                modifier,
+                ty: v14::StorageEntryType::Plain(ty),
+                default,
+                docs: Vec::new(),
+            }],
+        )])
     };
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     // reason: each `:code` is written one block before the block it executes.
@@ -123,52 +116,45 @@ async fn value_metadata_comes_from_the_version_read() {
 }
 
 fn maps() -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {
-    let runtime = tests::code(vec![v14::PalletMetadata {
-        name: "Visible",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Physical",
-            entries: vec![
-                (
-                    "Map",
-                    vec![v14::StorageHasher::Twox64Concat, v14::StorageHasher::Blake2_128Concat],
-                    scale_info::meta_type::<(u32, u16)>(),
-                    scale_info::meta_type::<Option<u32>>(),
-                ),
-                (
-                    "Recursive",
-                    vec![v14::StorageHasher::Identity],
-                    scale_info::meta_type::<Tree>(),
-                    scale_info::meta_type::<Option<u32>>(),
-                ),
-                (
-                    "Vector",
-                    vec![v14::StorageHasher::Identity],
-                    scale_info::meta_type::<u32>(),
-                    scale_info::meta_type::<Vec<Option<u32>>>(),
-                ),
-                (
-                    "Hash",
-                    vec![v14::StorageHasher::Blake2_256],
-                    scale_info::meta_type::<u32>(),
-                    scale_info::meta_type::<Option<u32>>(),
-                ),
-            ]
-            .into_iter()
-            .map(|(name, hashers, key, value)| v14::StorageEntryMetadata {
-                name,
-                modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Map { hashers, key, value },
-                default: vec![0xFD, 7],
-                docs: Vec::new(),
-            })
-            .collect(),
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 8,
-    }]);
+    let runtime = tests::code(vec![tests::pallet(
+        ("Visible", 8),
+        "Physical",
+        vec![
+            (
+                "Map",
+                vec![v14::StorageHasher::Twox64Concat, v14::StorageHasher::Blake2_128Concat],
+                scale_info::meta_type::<(u32, u16)>(),
+                scale_info::meta_type::<Option<u32>>(),
+            ),
+            (
+                "Recursive",
+                vec![v14::StorageHasher::Identity],
+                scale_info::meta_type::<Tree>(),
+                scale_info::meta_type::<Option<u32>>(),
+            ),
+            (
+                "Vector",
+                vec![v14::StorageHasher::Identity],
+                scale_info::meta_type::<u32>(),
+                scale_info::meta_type::<Vec<Option<u32>>>(),
+            ),
+            (
+                "Hash",
+                vec![v14::StorageHasher::Blake2_256],
+                scale_info::meta_type::<u32>(),
+                scale_info::meta_type::<Option<u32>>(),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, hashers, key, value)| v14::StorageEntryMetadata {
+            name,
+            modifier: v14::StorageEntryModifier::Optional,
+            ty: v14::StorageEntryType::Map { hashers, key, value },
+            default: vec![0xFD, 7],
+            docs: Vec::new(),
+        })
+        .collect(),
+    )]);
     let prefix =
         |entry| frame_decode::storage::encode_storage_key_prefix("Physical", entry).to_vec();
     let map = |left: u32, right: u16| {

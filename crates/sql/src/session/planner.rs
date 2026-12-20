@@ -590,7 +590,9 @@ fn at_time(
     let options = Arc::new(context.context_provider().options().clone());
     let values = relation::simplified(&options, vec![expr])?;
     let [value] = values.as_slice() else { return Err(invalid_time_version(expression)) };
-    let Some(instant) = time::value(value) else { return Err(invalid_time_version(expression)) };
+    let Some(instant) = time::value_nanos(value) else {
+        return Err(invalid_time_version(expression));
+    };
     let blocks = statement
         .client
         .resolve(vec![(instant, format!("{written} {expression}"))])

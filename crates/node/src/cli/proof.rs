@@ -56,7 +56,7 @@ impl fmt::Display for ProofError {
             Self::Unverified { budget } => write!(
                 f,
                 "the proof needs more than the {} a verifier allows, so prove fewer blocks or keys",
-                cli::logging::size(u64::try_from(*budget).expect("a budget fits in u64"))
+                cli::logging::size(crate::cast::widen_usize_to_u64(*budget))
             ),
             Self::Write(source) => fmt::Display::fmt(source, f),
         }

@@ -20,7 +20,7 @@ mod declared;
 mod entry;
 pub(crate) use alignment::{
     Aligned, BodyDeclaration, BodySource, Disagreement, Fold, Projection, bodies, changed,
-    envelope_fields, member_path, runtime,
+    envelope_fields, member_path,
 };
 pub(crate) use declared::{Declaration, Declared, Rows, Run, load_outers, selection, unknown};
 pub(crate) use entry::Reader;
@@ -202,7 +202,21 @@ impl KeyPart {
             )));
         }
         let bytes = if let DataType::FixedSizeBinary(width) = target {
-            rows * usize::try_from(*width).expect("a binary width is nonnegative")
+            let byte_len = usize::try_from(*width).expect("a binary width is nonnegative");
+            if hex {
+                charge.grow(rows * byte_len + rows.div_ceil(8)).map_err(lookup::memory)?;
+                let mut scratch = charge.split(0);
+                if source != DataType::Utf8View {
+                    scratch.grow(rows * size_of::<u128>()).map_err(lookup::memory)?;
+                }
+                return crate::ss58::fixed_hex_operand(
+                    core::slice::from_ref(value),
+                    *width,
+                    byte_len,
+                )?
+                .to_array(1);
+            }
+            rows * byte_len
         } else if integer {
             rows * target.primitive_width().expect("an integer has a fixed width")
         } else {
@@ -232,14 +246,6 @@ impl KeyPart {
             0
         };
         charge.grow(bytes + rows.div_ceil(8) + copied).map_err(lookup::memory)?;
-        if hex && let DataType::FixedSizeBinary(width) = target {
-            let mut scratch = charge.split(0);
-            if source != DataType::Utf8View {
-                scratch.grow(rows * size_of::<u128>()).map_err(lookup::memory)?;
-            }
-            return crate::ss58::fixed_hex_operand(core::slice::from_ref(value), *width)?
-                .to_array(1);
-        }
         value.cast_to(target, None)?.to_array(1)
     }
 }

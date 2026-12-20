@@ -1,4 +1,4 @@
-use crate::decode::program::{Leaf, Node, Op};
+use crate::decode::program::{Leaf, Node, NodeId, Op, OpId};
 
 /// A complete list item's SCALE stride and the positions of its fixed-width Arrow columns.
 pub(crate) struct Fixed {
@@ -6,17 +6,17 @@ pub(crate) struct Fixed {
     validate: bool,
     columns: Box<[Column]>,
     /// Validity destinations of a flat item; nested lists keep their own row expansion.
-    validity: Option<Box<[u32]>>,
+    validity: Option<Box<[NodeId]>>,
 }
 
 pub(crate) struct Column {
-    op: u32,
+    op: OpId,
     offset: usize,
     size: usize,
 }
 
 impl Column {
-    pub(crate) const fn op(&self) -> u32 {
+    pub(crate) const fn op(&self) -> OpId {
         self.op
     }
 
@@ -48,12 +48,12 @@ impl Fixed {
         &self.columns
     }
 
-    pub(crate) fn validity(&self) -> Option<&[u32]> {
+    pub(crate) fn validity(&self) -> Option<&[NodeId]> {
         self.validity.as_deref()
     }
 }
 
-pub(crate) fn fixed(ops: &[Op], nodes: &[Node], at: u32, node: u32) -> Option<Box<Fixed>> {
+pub(crate) fn fixed(ops: &[Op], nodes: &[Node], at: OpId, node: NodeId) -> Option<Box<Fixed>> {
     let mut columns = Vec::new();
     let mut validity = Vec::new();
     let (size, validate, flat) = columns_of(ops, nodes, at, node, &mut columns, &mut validity)?;
@@ -68,13 +68,13 @@ pub(crate) fn fixed(ops: &[Op], nodes: &[Node], at: u32, node: u32) -> Option<Bo
 fn columns_of(
     ops: &[Op],
     nodes: &[Node],
-    at: u32,
-    node: u32,
+    at: OpId,
+    node: NodeId,
     columns: &mut Vec<Column>,
-    validity: &mut Vec<u32>,
+    validity: &mut Vec<NodeId>,
 ) -> Option<(usize, bool, bool)> {
     let mut flat = true;
-    let (size, validate) = match item(ops, at) {
+    let (size, validate) = match at.resolve(ops) {
         Op::Leaf { leaf, node: _ } => leaf_width(*leaf)?,
         Op::Unit { node: _ } => {
             validity.push(node);
@@ -108,11 +108,10 @@ fn columns_of(
 /// Fixed SCALE width of a leaf and whether its encoding needs value validation.
 pub(crate) fn leaf_width(leaf: Leaf) -> Option<(usize, bool)> {
     Some(match leaf {
-        Leaf::Bool | Leaf::U8 | Leaf::I8 => (1, false),
-        Leaf::U16 | Leaf::I16 => (2, false),
-        Leaf::U32 | Leaf::I32 => (4, false),
-        Leaf::U64 | Leaf::I64 => (8, false),
-        Leaf::U128 | Leaf::I128 => (16, true),
+        Leaf::Bool => (1, false),
+        Leaf::Unsigned(width) | Leaf::Signed(width) => {
+            (width.bytes(), width.bytes() == size_of::<u128>())
+        }
         Leaf::Wide => (32, false),
         Leaf::Char => (4, true),
         Leaf::Bytes(Some(size)) => (usize::try_from(size).ok()?, size == 0),
@@ -123,13 +122,13 @@ pub(crate) fn leaf_width(leaf: Leaf) -> Option<(usize, bool)> {
 fn members_of(
     ops: &[Op],
     nodes: &[Node],
-    members: &[u32],
-    node: u32,
+    members: &[OpId],
+    node: NodeId,
     columns: &mut Vec<Column>,
-    validity: &mut Vec<u32>,
+    validity: &mut Vec<NodeId>,
 ) -> Option<(usize, bool, bool)> {
     // Skipped wire fields have operations but no selected Arrow children.
-    if members.len() != item(nodes, node).children().len() {
+    if members.len() != node.resolve(nodes).children().len() {
         return None;
     }
     validity.push(node);
@@ -137,7 +136,7 @@ fn members_of(
     let mut size: usize = 0;
     let mut validate = false;
     // reason: the guard above returns unless members and children have one length.
-    for (&op, &child) in members.iter().zip(item(nodes, node).children()) {
+    for (&op, &child) in members.iter().zip(node.resolve(nodes).children()) {
         let first = columns.len();
         let (width, checks, child_flat) = columns_of(ops, nodes, op, child, columns, validity)?;
         for column in columns.iter_mut().skip(first) {
@@ -148,12 +147,4 @@ fn members_of(
         flat &= child_flat;
     }
     Some((size, validate, flat))
-}
-
-fn item<T>(items: &[T], index: u32) -> &T {
-    // reason: a compiled program refers only to operations and nodes it holds.
-    usize::try_from(index)
-        .ok()
-        .and_then(|index| items.get(index))
-        .expect("program index is in range")
 }

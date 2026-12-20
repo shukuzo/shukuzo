@@ -73,10 +73,16 @@ fn entries() {
 
             let hashers: Vec<_> = info.keys.iter().map(|key| key.hasher).collect();
             let programs: Vec<_> = keys.iter().map(Declared::program).collect();
-            let key_row =
-                KeyBatch::try_new(&programs, &hashers, &[&key[32..]], &mut Charge::default())
-                    .map_err(|error| format!("{}.{} key: {error}", pallet.name, entry.name))
-                    .unwrap();
+            let key_row = KeyBatch::selected_with(
+                &programs,
+                &hashers,
+                &[&key[32..]],
+                None,
+                None,
+                &mut Charge::default(),
+            )
+            .map_err(|error| format!("{}.{} key: {error}", pallet.name, entry.name))
+            .unwrap();
             assert_eq!(
                 crate::decode::reencoded(&key_row, &keys, &hashers, 0),
                 key[32..],
@@ -183,8 +189,8 @@ fn finney_event_scans_report_compact_u64_values() {
     )
     .unwrap();
     let mut records = 0;
-    let mut account_matches = 0;
-    let mut integer_matches = 0;
+    let mut account_matches = 0_usize;
+    let mut integer_matches = 0_usize;
     for number in [8_870_129, 8_870_204, 8_874_603] {
         let vector: serde_json::Value =
             serde_json::from_slice(&vectors::protected(format!("shapes/finney/{number}.json")))
@@ -195,25 +201,31 @@ fn finney_event_scans_report_compact_u64_values() {
         let mut reconstructed = Compact(count).encode();
         let mut seen = 0;
         let _ = scanner
-            .scan::<(), _>(&mut input, count, &mut Charge::default(), |position, record, found| {
-                assert_eq!(position, seen);
-                seen += 1;
-                let mut cursor = record;
-                let _ = decode::column(&record_declared, &mut cursor).unwrap();
-                assert_eq!(cursor, [0_u8; 0]);
-                reconstructed.extend_from_slice(record);
-                for (slot, range) in found {
-                    assert!(range.start <= range.end && range.end <= record.len());
-                    if *slot == 0 {
-                        assert_eq!(range.len(), 32);
-                        account_matches += 1;
-                    } else {
-                        assert_eq!(*slot, 1);
-                        integer_matches += 1;
+            .scan_members::<(), _>(
+                &mut input,
+                count,
+                &mut Charge::default(),
+                |position, record, found| {
+                    assert_eq!(position, seen);
+                    seen += 1;
+                    let mut cursor = record;
+                    let _ = decode::column(&record_declared, &mut cursor).unwrap();
+                    assert_eq!(cursor, [0_u8; 0]);
+                    reconstructed.extend_from_slice(record);
+                    for member in found {
+                        let range = member.range();
+                        assert!(range.start <= range.end && range.end <= record.len());
+                        if member.ty() == 0 {
+                            assert_eq!(range.len(), 32);
+                            account_matches += 1;
+                        } else {
+                            assert_eq!(member.ty(), 1);
+                            integer_matches += 1;
+                        }
                     }
-                }
-                ControlFlow::Continue(())
-            })
+                    ControlFlow::Continue(())
+                },
+            )
             .unwrap();
         assert_eq!(seen, count);
         assert_eq!(input, [0_u8; 0]);

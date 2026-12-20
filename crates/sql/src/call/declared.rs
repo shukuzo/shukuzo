@@ -12,10 +12,10 @@ use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::schema::alignment::{AlignmentError, Column, Shape};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::StoreError;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Method};
+use shukuzo_store::code::declared::{Definition, Held, Method};
 
 use crate::boundary::Client;
-use crate::call::{Descriptor, Function};
+use crate::call::{Descriptor, Function, MethodKind};
 use crate::error::{self, SqlError};
 use crate::relation;
 use crate::storage::{self, Disagreement, Fold};
@@ -25,61 +25,47 @@ const VIEW_ID_BYTES: usize = 32;
 
 struct Signature {
     blocks: RangeInclusive<u32>,
-    definition: Arc<Definition>,
+    method: Method,
+    definitions: Vec<Tree>,
     view: Option<[u8; VIEW_ID_BYTES]>,
+    arguments: Vec<(usize, Column<()>)>,
 }
 
 impl Signature {
-    fn new(blocks: RangeInclusive<u32>, definition: Arc<Definition>) -> Self {
-        let view = match definition.as_ref() {
-            Definition::Api(_) => None,
-            Definition::View(wire) => Some(wire.root.1),
+    fn new(run: (RangeInclusive<u32>, Arc<Definition>)) -> Self {
+        let (blocks, definition) = run;
+        let (method, definitions, view) = match Arc::unwrap_or_clone(definition) {
+            Definition::Api(wire) => (wire.root, wire.definitions, None),
+            Definition::View(wire) => (wire.root.0, wire.definitions, Some(wire.root.1)),
             Definition::Storage { prefix: _, entry: _ }
             | Definition::Call(_)
             | Definition::Event(_)
+            | Definition::Extension(_)
             | Definition::Error(_)
-            | Definition::Outer(_)
             | Definition::Constant(_)
-            | Definition::Index(_)
-            | Definition::Sources { event: _, signer: _ }
-            | Definition::Extension(_) => unreachable!("only a view or API declares a method"),
-        };
-        Self { blocks, definition, view }
-    }
-
-    fn parts(&self) -> (&Method, &[Tree]) {
-        match self.definition.as_ref() {
-            Definition::Api(wire) => (&wire.root, &wire.definitions),
-            Definition::View(wire) => (&wire.root.0, &wire.definitions),
-            Definition::Storage { prefix: _, entry: _ }
-            | Definition::Call(_)
-            | Definition::Event(_)
-            | Definition::Error(_)
             | Definition::Outer(_)
-            | Definition::Constant(_)
             | Definition::Index(_)
-            | Definition::Sources { event: _, signer: _ }
-            | Definition::Extension(_) => {
-                unreachable!("call declaration holds an api or view method")
+            | Definition::Sources { event: _, signer: _ } => {
+                unreachable!("only a view or API declares a method")
             }
-        }
-    }
-
-    fn method(&self) -> &Method {
-        self.parts().0
-    }
-
-    fn definitions(&self) -> &[Tree] {
-        self.parts().1
-    }
-
-    fn parameter(&self, name: &str) -> Result<&Tree> {
-        let Some((_, tree)) = self.method().inputs.iter().find(|(found, _)| found == name) else {
-            return Err(DataFusionError::Internal(format!(
-                "call parameter {name} was not matched"
-            )));
         };
-        Ok(tree)
+        Self { blocks, method, definitions, view, arguments: Vec::new() }
+    }
+
+    fn bind(&mut self, inputs: &[FieldRef], charge: &mut Charge) -> Result<()> {
+        let parameters = core::mem::take(&mut self.method.inputs);
+        self.arguments.reserve(parameters.len());
+        for (name, tree) in parameters {
+            let position = inputs
+                .iter()
+                .position(|field| field.name() == &name)
+                .expect("aligned signatures have the same parameter names");
+            let domain = Shape::bound(&name, &tree, charge)
+                .and_then(Shape::column)
+                .map_err(declaration_error)?;
+            self.arguments.push((position, domain));
+        }
+        Ok(())
     }
 }
 
@@ -91,22 +77,20 @@ pub(crate) struct Methods {
     signatures: Vec<Signature>,
     inputs: Vec<FieldRef>,
     domain: Column<()>,
-    name: (Function, Arc<str>),
+    name: (MethodKind, Arc<str>),
+    method: String,
+    format: Option<shukuzo_core::ss58::Format>,
     unread: Option<(u32, Arc<DataFusionError>)>,
     incompatible: Option<(u32, Arc<DataFusionError>)>,
 }
 
-fn method_kind(function: Function) -> Kind {
-    match function {
-        Function::Api => Kind::Api,
-        Function::View => Kind::View,
-        Function::Entry => unreachable!("only methods have runtime signatures"),
-    }
-}
-
 impl Methods {
-    pub(crate) fn read(client: Arc<Client>, request: &Descriptor) -> Result<Self> {
-        let kind = method_kind(request.function);
+    pub(crate) fn read(
+        client: Arc<Client>,
+        request: &Descriptor,
+        method: MethodKind,
+    ) -> Result<Self> {
+        let kind = method.declaration();
         let mut workspace = Charge::default();
         let head = client.open().head.number;
         let raw = storage::Rows::declarations(
@@ -131,12 +115,13 @@ impl Methods {
                 unread = Some((*blocks.end(), Arc::new(error)));
                 break;
             };
-            signatures.push(Signature::new(blocks, Arc::clone(definition)));
+            signatures.push((blocks, Arc::clone(definition)));
         }
-        signatures.reverse();
+        drop(raw);
+        let mut signatures: Vec<_> = signatures.into_iter().rev().map(Signature::new).collect();
         let last = signatures.last().expect("the method is declared at the session block");
-        let mut folds = Vec::with_capacity(last.method().inputs.len());
-        for (name, _) in &last.method().inputs {
+        let mut folds = Vec::with_capacity(last.method.inputs.len());
+        for (name, _) in &last.method.inputs {
             folds.push(Fold::new(name.clone(), Vec::new()));
         }
         let mut output = Fold::new(String::from("value"), Vec::new());
@@ -165,8 +150,13 @@ impl Methods {
             .finish(start, &mut workspace)
             .and_then(Shape::column)
             .map_err(declaration_error)?;
-        let name = (request.function, Arc::clone(&request.name));
-        Ok(Self { client, signatures, inputs, domain, name, unread, incompatible })
+        for run in signatures.iter_mut().skip(start) {
+            run.bind(&inputs, &mut workspace)?;
+        }
+        let name = (method, Arc::clone(&request.name));
+        let method = method.method(&request.entry);
+        let format = crate::tables::format(&client);
+        Ok(Self { client, signatures, inputs, domain, name, method, format, unread, incompatible })
     }
 
     pub(crate) fn programs(
@@ -174,24 +164,21 @@ impl Methods {
         outputs: &[Option<(u32, usize, Vec<u8>)>],
         charge: &mut Charge,
     ) -> Result<Vec<(RangeInclusive<u32>, usize, Program)>> {
-        let format = crate::tables::format(&self.client);
-        let selection = self.domain.selection().with_ss58(format);
+        let selection = self.domain.selection().with_ss58(self.format);
         let mut programs: Vec<(RangeInclusive<u32>, usize, Program)> = Vec::new();
         for (block, index, _) in outputs.iter().flatten() {
             if programs.iter().any(|(span, sig, _)| *sig == *index && span.contains(block)) {
                 continue;
             }
             let run = self.signatures.get(*index).expect("the input named its signature");
-            let tree = &run.method().output;
-            let definitions = run.definitions();
-            let mut scratch = charge.split(0);
+            let tree = &run.method.output;
+            let definitions = &run.definitions;
             let (outer_span, loaded) = storage::load_outers(
                 &self.client,
                 *block,
                 &[tree],
                 definitions,
                 "call declarations",
-                &mut scratch,
             )?;
             let binding =
                 Binding { tree, definitions, outer: loaded.each_ref().map(Option::as_ref) };
@@ -209,8 +196,12 @@ impl Methods {
         self.domain.uses_errors()
     }
 
+    pub(crate) fn method(&self) -> &str {
+        &self.method
+    }
+
     pub(crate) fn docs(&self) -> &[String] {
-        &self.last().method().docs
+        &self.last().method.docs
     }
     pub(crate) fn inputs(&self) -> &[FieldRef] {
         &self.inputs
@@ -241,8 +232,8 @@ impl Methods {
             return Ok(None);
         }
         let signature = self.signatures.get(index).expect("the block has a signature");
-        let format = crate::tables::format(&self.client);
-        match encode(signature, self.last(), values, row, format, charge) {
+
+        match encode(signature, values, row, self.format, charge) {
             Ok(input) => Ok(Some((index, input))),
             Err(failure) => {
                 let spec = spec_at(&self.client, block)?;
@@ -269,7 +260,8 @@ impl Methods {
             return Err(DataFusionError::Shared(Arc::clone(error)));
         }
         let (function, name) = &self.name;
-        let kind = method_kind(*function);
+        let kind = function.declaration();
+        let function = Function::Method(*function);
         let at = storage::Rows::through(kind, block);
         let names = self.client.declared_names(kind, at..=at).map_err(error::remote("calls"))?;
         let empty = if names.is_empty() { Some(function.kind()) } else { None };
@@ -321,9 +313,15 @@ fn align_method<'tree>(
     let first = declarations.first().expect("the method is declared at the session block");
     names(target, first, declarations)?;
     for input in inputs {
-        align(target, declarations, index, input, first.parameter(input.name())?, charge)?;
+        let (_, tree) = first
+            .method
+            .inputs
+            .iter()
+            .find(|(name, _)| name == input.name())
+            .expect("aligned signatures have the same parameter names");
+        align(target, declarations, index, input, tree, charge)?;
     }
-    align(target, declarations, index, output, &first.method().output, charge)
+    align(target, declarations, index, output, &first.method.output, charge)
 }
 
 fn names(
@@ -332,9 +330,9 @@ fn names(
     declarations: &[Signature],
 ) -> Result<()> {
     let (client, request) = target;
-    let first_inputs = &first.method().inputs;
+    let first_inputs = &first.method.inputs;
     for run in declarations.iter().take(2) {
-        let run_inputs = &run.method().inputs;
+        let run_inputs = &run.method.inputs;
         let repeated = run_inputs.iter().enumerate().any(|(position, (name, _))| {
             run_inputs.iter().take(position).any(|(prior, _)| prior == name)
         });
@@ -370,7 +368,7 @@ fn align<'tree>(
     let (client, request) = target;
     let old = signatures.first().expect("the method has a declaration");
     let Some(Disagreement { before, after, member, left, right }) =
-        column.push(index, &old.definition, tree, charge).map_err(declaration_error)?
+        column.push(index, tree, charge).map_err(declaration_error)?
     else {
         return Ok(());
     };
@@ -390,7 +388,6 @@ fn align<'tree>(
 
 fn encode(
     run: &Signature,
-    last: &Signature,
     values: &[ColumnarValue],
     row: usize,
     format: Option<shukuzo_core::ss58::Format>,
@@ -398,20 +395,9 @@ fn encode(
 ) -> Result<Vec<u8>> {
     let mut input = Vec::new();
     let mut allocation = charge.split(0);
-    let last_inputs = &last.method().inputs;
-    for (name, tree) in &run.method().inputs {
-        let Some(position) = last_inputs.iter().position(|(prior, _)| prior == name) else {
-            return Err(DataFusionError::Internal(format!("unmatched call parameter {name}")));
-        };
-        let Some(input_value) = values.get(position) else {
-            return Err(DataFusionError::Internal(format!(
-                "no call argument at position {position}"
-            )));
-        };
+    for (position, domain) in &run.arguments {
+        let input_value = values.get(*position).expect("the signature checks every argument");
         let mut workspace = charge.split(0);
-        let domain = Shape::bound(name, tree, &mut workspace)
-            .and_then(Shape::column)
-            .map_err(declaration_error)?;
         let scalar;
         let value = match input_value {
             ColumnarValue::Scalar(value) => value,
@@ -420,7 +406,7 @@ fn encode(
                 &scalar
             }
         };
-        let bytes = encode_argument(&domain, value, format, &mut workspace)?;
+        let bytes = encode_argument(domain, value, format, &mut workspace)?;
         allocation.reserve(&mut input, bytes.len()).map_err(memory_error)?;
         input.extend_from_slice(&bytes);
     }
@@ -453,11 +439,7 @@ fn encode_argument(
 ) -> Result<Vec<u8>> {
     let field = domain.field();
     let name = field.name();
-    let value = array(
-        value,
-        field,
-        if domain.is_account() { InputShape::Account } else { InputShape::Ordinary },
-    )?;
+    let value = array(value, domain)?;
     let Some(bytes) = domain
         .shape()
         .native_literal(value.as_ref(), 0, format, charge)
@@ -468,16 +450,14 @@ fn encode_argument(
     Ok(bytes)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InputShape {
-    Ordinary,
-    Account,
-}
-
-fn array(value: &ScalarValue, field: &Field, shape: InputShape) -> Result<ArrayRef> {
-    if shape == InputShape::Account && relation::is_binary(&value.data_type()) {
-        let fixed =
-            Field::new(field.name(), arrow::datatypes::DataType::FixedSizeBinary(32), false);
+fn array(value: &ScalarValue, domain: &Column<()>) -> Result<ArrayRef> {
+    let field = domain.field();
+    if domain.is_account() && relation::is_binary(&value.data_type()) {
+        let fixed = Field::new(
+            field.name(),
+            arrow::datatypes::DataType::FixedSizeBinary(crate::ss58::account_len()),
+            false,
+        );
         return relation::array(value, &fixed);
     }
     if let Some(text) = value.try_as_str()

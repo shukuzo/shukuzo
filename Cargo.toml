@@ -164,7 +164,6 @@ arrow-buffer = { version = "=60.2.0", default-features = false }
 arrow-flight = { version = "=60.2.0", default-features = false, features = ["flight-sql"] }
 flatbuffers = { version = "=25.12.19", default-features = false }
 tonic = { version = "=0.14.9", default-features = false, features = ["transport", "codegen", "router"] }
-prost-types = { version = "=0.14.4", default-features = false }
 prost = { version = "=0.14.4", default-features = false }
 # The node decodes SDK network responses with the SDK's prost 0.12.
 prost-sdk = { package = "prost", version = "=0.12.6", default-features = false }

@@ -110,8 +110,7 @@ impl Relation {
         let schema = Arc::clone(&self.schema);
         let request = Arc::clone(&self.request);
         let predicate = self.predicate.clone();
-        let batch_rows =
-            NonZeroUsize::new(context.session_config().batch_size()).unwrap_or(NonZeroUsize::MIN);
+        let batch_rows = crate::table::batch_size(&context);
         let control = context.session_config().get_extension::<StatementControl>();
         crate::table::stream(Arc::clone(&schema), context, move || {
             let prepared = request.prepare(blocks, direction);

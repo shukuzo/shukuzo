@@ -10,7 +10,7 @@ use sp_trie::{LayoutV1, MemoryDB, PrefixedMemoryDB, TrieDBBuilder, TrieDBMutBuil
 use trie_db::node::{Node, Value};
 use trie_db::{NibbleSlice, NodeCodec as _, TrieDBNodeIterator, TrieMut as _};
 
-use crate::merkle::{self, Element, Entry, Key, MerkleValues, Row, StorageBytes};
+use crate::merkle::{self, Element, Entry, Key, MerkleError, MerkleValues, Row, StorageBytes};
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
@@ -95,8 +95,13 @@ fn a_cancelled_fold_never_publishes_a_partial_root() {
 fn empty_apply_preserves_backing_and_cached_root() {
     let first = values(7);
     let root = first.root();
-    let second =
-        first.apply(Vec::new(), |_, _| panic!("empty changes have no depth work")).unwrap();
+    let second = first
+        .try_apply(
+            Vec::new(),
+            |_, _| panic!("empty changes have no depth work"),
+            |_| Ok::<_, MerkleError>(()),
+        )
+        .unwrap();
     assert!(Arc::ptr_eq(&first.elements, &second.elements));
     assert!(Arc::ptr_eq(&first.derived, &second.derived));
     assert!(Arc::ptr_eq(&first.root, &second.root));
@@ -114,9 +119,10 @@ fn apply_shares_short_payloads_and_refreshes_descendant_branches() {
     .unwrap();
     let _ = parent.root();
     let next = parent
-        .apply(
+        .try_apply(
             vec![(Entry::of(b"aa").into_owned(), Some(StorageBytes::inline(vec![4; 32])))],
             |_, depth| depth,
+            |_| Ok::<_, MerkleError>(()),
         )
         .unwrap();
     let Element::Short { key: first_key, value: first_value, hashed: _ } = &parent.elements[0]
@@ -145,7 +151,6 @@ fn apply_shares_short_payloads_and_refreshes_descendant_branches() {
     ])
     .unwrap();
     assert_eq!(next, expected);
-    assert_eq!(next.encode(), expected.encode());
 }
 
 #[test]
@@ -168,9 +173,10 @@ fn memoized_boundary_nodes_still_materialize_and_follow_root_role() {
     assert_eq!(parent.materialize(&mut db), old_root);
     assert!(hash_db::HashDB::contains(&db, &old_root, hash_db::EMPTY_PREFIX));
     let next = parent
-        .apply(
+        .try_apply(
             vec![(Entry::of(b"z").into_owned(), Some(StorageBytes::inline(vec![8])))],
             |_, depth| depth,
+            |_| Ok::<_, MerkleError>(()),
         )
         .unwrap();
     assert!(next.depth(0) > 0);
@@ -194,7 +200,13 @@ fn memoized_boundary_nodes_still_materialize_and_follow_root_role() {
         hash_db::HashDB::get(&actual, &hash.unwrap(), prefix.as_prefix()),
         Some(node.data().to_vec())
     );
-    let back = next.apply(vec![(Entry::of(b"z").into_owned(), None)], |_, depth| depth).unwrap();
+    let back = next
+        .try_apply(
+            vec![(Entry::of(b"z").into_owned(), None)],
+            |_, depth| depth,
+            |_| Ok::<_, MerkleError>(()),
+        )
+        .unwrap();
     assert_eq!(back.depth(0), 0);
     assert_eq!(back.root(), old_root);
     let Element::Prefix { node, id: _ } = &back.elements[0] else { panic!("prefix") };
@@ -321,13 +333,13 @@ fn apply_matches_sdk_rebuild_and_shares_unchanged_elements() {
             })
             .collect::<Vec<_>>();
         let empty = changes.is_empty();
-        let next = parent.apply(changes, |_, depth| depth).unwrap();
+        let next =
+            parent.try_apply(changes, |_, depth| depth, |_| Ok::<_, MerkleError>(())).unwrap();
         assert_eq!(next, expected, "{case}");
         for index in 0..next.elements().len() {
             assert_eq!(next.depth(index), expected.depth(index), "{case}: depth at {index}");
         }
         assert_eq!(next.root(), root, "{case}");
-        assert_eq!(next.encode(), expected.encode(), "{case}");
         if empty {
             assert!(Arc::ptr_eq(&parent.elements, &next.elements), "{case}");
         }

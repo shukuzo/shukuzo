@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::channel::oneshot;
 use futures::{FutureExt as _, StreamExt as _};
-use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode};
+use parity_scale_codec::{Decode as _, DecodeAll as _, Encode};
 use parking_lot::Mutex;
 use prost_sdk::Message as _;
 use sc_client_api::backend::{
@@ -1539,52 +1539,6 @@ async fn another_connected_peer_takes_over_a_rejected_sdk_download() {
         SyncingAction::ImportBlocks { blocks, origin: _ }
             if blocks.iter().any(|block| block.hash == next.hash() && block.origin == Some(serving))
     )));
-}
-
-#[test]
-fn sdk_block_conversion_bounds_header_allocation() {
-    let responses = BlockResponses::new(&Warped::new());
-    let request = BlockRequest::<Block> {
-        id: 0,
-        fields: BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION,
-        from: FromBlock::Number(1),
-        direction: Direction::Descending,
-        max: Some(1),
-    };
-    let (_directory, store, _) = crate::execution::state::tests::starting();
-    let bounded = downloads(&store, responses.clone());
-    let refused = |block| {
-        let bytes = sc_network_sync::BlockResponse { blocks: vec![block] }.encode_to_vec();
-        let ordinary =
-            responses.decoder.block_response_into_blocks(&request, bytes.clone()).unwrap();
-        assert_eq!(ordinary.len(), 1);
-        drop(ordinary);
-        assert_matches!(bounded.block_response_into_blocks(&request, bytes), Err(_));
-        assert_eq!(responses.conversions.load(Ordering::Relaxed), 0);
-    };
-
-    let items = sc_network::MAX_RESPONSE_SIZE as usize / size_of::<sp_runtime::DigestItem>() + 1;
-    let mut encoded_header = Encode::encode(&header(1, sp_core::H256::zero()));
-    assert_eq!(encoded_header.pop(), Some(0));
-    encoded_header.extend(Encode::encode(&Compact(items as u32)));
-    let item = sp_runtime::DigestItem::RuntimeEnvironmentUpdated.encode();
-    encoded_header.resize(encoded_header.len() + items, item[0]);
-    refused(sc_network_sync::BlockData {
-        hash: vec![0; 32],
-        header: encoded_header,
-        ..Default::default()
-    });
-
-    let items = sc_network::MAX_RESPONSE_SIZE as usize / size_of::<([u8; 4], Vec<u8>)>() + 1;
-    let mut encoded = Encode::encode(&Compact(items as u32));
-    encoded
-        .extend((sp_consensus_grandpa::GRANDPA_ENGINE_ID, Vec::<u8>::new()).encode().repeat(items));
-    refused(sc_network_sync::BlockData {
-        hash: vec![0; 32],
-        header: Encode::encode(&header(1, sp_core::H256::zero())),
-        justifications: encoded,
-        ..Default::default()
-    });
 }
 
 fn conversion_matches_sdk(

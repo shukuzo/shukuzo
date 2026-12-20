@@ -65,19 +65,22 @@ impl Errors {
             ResolutionPoint::Execution => code::state(block).0,
             ResolutionPoint::Post => block,
         };
-        let reload = self.cached.as_ref().is_none_or(|cached| !cached.states.contains(&state));
-        if reload {
+        if self.cached.as_ref().is_some_and(|cached| !cached.states.contains(&state)) {
             self.cached = None;
-            let mut charge = self.charge.split(0);
-            let ErrorsAt { states, state: declarations } = match self.client.errors_at(state) {
-                Ok(errors) => errors,
-                Err(Failure::Limit) => return Err(DecodeError::Memory(MemoryError::Exhausted)),
-                Err(failure) => return Err(invalid_module(block, &failure.into_error())),
-            };
-            charge.grow(declarations.encoded_size()).map_err(DecodeError::Memory)?;
-            self.cached = Some(Cached { states, declarations, compiled: Vec::new(), charge });
         }
-        Ok(self.cached.as_mut().expect("cached error table was loaded"))
+        match &mut self.cached {
+            Some(cached) => Ok(cached),
+            slot @ None => {
+                let mut charge = self.charge.split(0);
+                let ErrorsAt { states, state: declarations } = match self.client.errors_at(state) {
+                    Ok(errors) => errors,
+                    Err(Failure::Limit) => return Err(DecodeError::Memory(MemoryError::Exhausted)),
+                    Err(failure) => return Err(invalid_module(block, &failure.into_error())),
+                };
+                charge.grow(declarations.encoded_size()).map_err(DecodeError::Memory)?;
+                Ok(slot.insert(Cached { states, declarations, compiled: Vec::new(), charge }))
+            }
+        }
     }
 }
 
@@ -172,27 +175,23 @@ fn decode_payload(
     mode: ValueMode,
     admit: &mut Charge,
 ) -> Result<Option<String>, DecodeError> {
-    let Some(program) = program else {
-        if !tail.iter().all(|&byte| byte == 0) {
-            return Err(DecodeError::InvalidModule {
-                block,
-                reason: format!("{pallet}.{name} has nonzero padding bytes {tail:02x?}")
-                    .into_boxed_str(),
-            });
-        }
-        return Ok(None);
+    let (decoder, remaining, kind) = if let Some(program) = program {
+        let (decoder, rest) = program
+            .decoder(1, admit)
+            .and_then(|decoder| decoder.append_with(tail, None, admit))
+            .map_err(|error| payload_refusal(block, pallet, name, error))?;
+        (Some(decoder), rest, "trailing")
+    } else {
+        (None, tail, "padding")
     };
-    let (decoder, remaining) = program
-        .decoder(1, admit)
-        .and_then(|decoder| decoder.append_with(tail, None, admit))
-        .map_err(|error| payload_refusal(block, pallet, name, error))?;
     if !remaining.iter().all(|&byte| byte == 0) {
         return Err(DecodeError::InvalidModule {
             block,
-            reason: format!("{pallet}.{name} has nonzero trailing bytes {remaining:02x?}")
+            reason: format!("{pallet}.{name} has nonzero {kind} bytes {remaining:02x?}")
                 .into_boxed_str(),
         });
     }
+    let Some(decoder) = decoder else { return Ok(None) };
     match mode {
         ValueMode::Omit => Ok(None),
         ValueMode::Include => {

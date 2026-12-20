@@ -253,7 +253,7 @@ fn selected_extrinsic_fields_match_complete_output() {
         let (_, expected_field) = table.selected.find(member).unwrap();
         let selected = table
             .compile_selected(Fields::from(vec![Arc::clone(expected_field)]))
-            .decode(&encoded, &mut Charge::default())
+            .decode_with(&encoded, None, &mut Charge::default())
             .unwrap();
         assert_eq!(selected.as_struct().column(0).to_data(), field(&complete, member).to_data());
         assert_eq!(selected.nulls(), complete.nulls());
@@ -262,7 +262,7 @@ fn selected_extrinsic_fields_match_complete_output() {
     let (_, call) = table.selected.find("call").unwrap();
     let selected = table
         .compile_selected(Fields::from(vec![Arc::clone(addr), Arc::clone(call)]))
-        .decode(&encoded, &mut Charge::default())
+        .decode_with(&encoded, None, &mut Charge::default())
         .unwrap();
     assert_eq!(selected.as_struct().num_columns(), 2);
     assert_eq!(selected.as_struct().column(0).to_data(), field(&complete, "address").to_data());
@@ -271,7 +271,7 @@ fn selected_extrinsic_fields_match_complete_output() {
     bad.push(9);
     let _ = table
         .compile_selected(Fields::from(vec![Arc::clone(addr)]))
-        .decode(&[Some(&bad)], &mut Charge::default())
+        .decode_with(&[Some(&bad)], None, &mut Charge::default())
         .unwrap_err();
 }
 
@@ -320,7 +320,7 @@ fn a_body_ends_at_its_last_active_selected_root() {
     let rows = [Some(signed.as_slice()), Some(&bare), Some(&general), Some(&empty), None];
     let selected = table
         .compile_selected(Fields::from(vec![Arc::clone(addr_field), Arc::clone(&only_mode)]))
-        .decode(&rows, &mut Charge::default())
+        .decode_with(&rows, None, &mut Charge::default())
         .unwrap();
     let address = field(&selected, "address").as_primitive::<arrow::datatypes::UInt64Type>();
     assert_eq!(address.iter().collect::<Vec<_>>(), [Some(7), None, None, None, None]);
@@ -339,7 +339,11 @@ fn a_body_ends_at_its_last_active_selected_root() {
         (&general, Fields::from(vec![Arc::clone(call_field)])),
     ] {
         assert!(matches!(
-            table.compile_selected(selected_fields).decode(&[Some(bytes)], &mut Charge::default()),
+            table.compile_selected(selected_fields).decode_with(
+                &[Some(bytes)],
+                None,
+                &mut Charge::default()
+            ),
             Err(ExtrinsicError::InvalidComponent(_))
         ));
         assert!(matches!(
@@ -349,9 +353,11 @@ fn a_body_ends_at_its_last_active_selected_root() {
     }
     let unknown = Preamble::<(), (), ()>::General(9, ()).encode().encode();
     assert!(matches!(
-        table
-            .compile_selected(Fields::from(vec![Arc::clone(addr_field)]))
-            .decode(&[Some(&unknown)], &mut Charge::default()),
+        table.compile_selected(Fields::from(vec![Arc::clone(addr_field)])).decode_with(
+            &[Some(&unknown)],
+            None,
+            &mut Charge::default()
+        ),
         Err(ExtrinsicError::UnknownVersion { version: 9 })
     ));
 }

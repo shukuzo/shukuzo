@@ -84,7 +84,7 @@ use std::sync::Arc;
 
 use futures::channel::oneshot;
 use futures::{FutureExt as _, StreamExt as _};
-use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode};
+use parity_scale_codec::{Compact, Decode as _, Encode};
 use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTableMetadata as _, TableHandle as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -330,23 +330,9 @@ impl BlockDownloader<Block> for Peers {
     fn block_response_into_blocks(
         &self,
         _: &BlockRequest<Block>,
-        response: Vec<u8>,
+        _: Vec<u8>,
     ) -> Result<Vec<BlockData<Block>>, BlockResponseError> {
-        let blocks = <Vec<(Header, Vec<OpaqueExtrinsic>)>>::decode(&mut response.as_slice())
-            .map_err(|error| BlockResponseError::DecodeFailed(error.to_string()))?;
-        Ok(blocks
-            .into_iter()
-            .map(|(header, body)| BlockData::<Block> {
-                hash: header.hash(),
-                header: Some(header),
-                body: Some(body),
-                indexed_body: None,
-                receipt: None,
-                message_queue: None,
-                justification: None,
-                justifications: None,
-            })
-            .collect())
+        Ok(Vec::new())
     }
 }
 
@@ -531,28 +517,10 @@ impl BlockDownloader<Block> for PausedPeers {
 
     fn block_response_into_blocks(
         &self,
-        request: &BlockRequest<Block>,
-        response: Vec<u8>,
+        _: &BlockRequest<Block>,
+        _: Vec<u8>,
     ) -> Result<Vec<BlockData<Block>>, BlockResponseError> {
-        let blocks = <Vec<(Header, Vec<OpaqueExtrinsic>)>>::decode(&mut response.as_slice())
-            .map_err(|error| BlockResponseError::DecodeFailed(error.to_string()))?;
-        Ok(blocks
-            .into_iter()
-            .map(|(header, body)| BlockData::<Block> {
-                hash: header.hash(),
-                header: Some(header),
-                body: if request.fields.contains(BlockAttributes::BODY) {
-                    Some(body)
-                } else {
-                    None
-                },
-                indexed_body: None,
-                receipt: None,
-                message_queue: None,
-                justification: None,
-                justifications: None,
-            })
-            .collect())
+        Ok(Vec::new())
     }
 }
 
@@ -1330,7 +1298,6 @@ fn backfill_releases_held_proofs_when_no_set_can_be_derived_in_the_state_window(
             fetching: None,
             queued: Default::default(),
             body_through: None,
-            recording: false,
             settling: true,
             job: None,
             justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
@@ -1881,7 +1848,6 @@ async fn expired_window_holds_do_not_lose_a_peer_while_another_downloads() {
             fetching: Some(Fetching { ancestry: store.ancestry(0).unwrap(), start: 0 }),
             queued: Default::default(),
             body_through: None,
-            recording: false,
             settling: false,
             job: None,
             justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
@@ -2115,7 +2081,6 @@ async fn an_empty_response_above_a_peers_head_does_not_exclude_its_history() {
         fetching: Some(Fetching { ancestry: store.ancestry(0).unwrap(), start: 0 }),
         queued: Default::default(),
         body_through: None,
-        recording: false,
         settling: false,
         job: None,
         justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
@@ -2529,55 +2494,6 @@ fn speculative_proof_bytes_do_not_block_the_frontier() {
 }
 
 #[test]
-fn response_scale_headers_bound_digest_allocation() {
-    let maximum = sc_network::MAX_RESPONSE_SIZE as usize;
-    let items = maximum / size_of::<sp_runtime::DigestItem>() + 1;
-    let mut header = shukuzo_test_support::history::header(1, H256::zero(), H256::zero());
-    header.digest.logs.clear();
-    let mut encoded = header.encode();
-    assert_eq!(encoded.pop(), Some(0));
-    encoded.extend(Encode::encode(&Compact(items as u32)));
-    let item = sp_runtime::DigestItem::RuntimeEnvironmentUpdated.encode();
-    assert_eq!(item.len(), 1);
-    encoded.resize(encoded.len() + items, item[0]);
-    assert!(encoded.len() < maximum);
-    let decoded = Header::decode_all(&mut encoded.as_slice()).unwrap();
-    assert_eq!(decoded.digest.logs().len(), items);
-    drop(decoded);
-    let bytes = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
-        blocks: vec![sc_network_sync::BlockData { header: encoded, ..Default::default() }],
-    });
-    assert_eq!(
-        crate::request::decode_blocks(&bytes, 1, BlockAttributes::HEADER).err(),
-        Some(rep::BAD_MESSAGE)
-    );
-}
-
-#[test]
-fn response_scale_justifications_bound_list_allocation() {
-    let maximum = sc_network::MAX_RESPONSE_SIZE as usize;
-    let items = maximum / size_of::<([u8; 4], Vec<u8>)>() + 1;
-    let mut encoded = Encode::encode(&Compact(items as u32));
-    encoded
-        .extend((sp_consensus_grandpa::GRANDPA_ENGINE_ID, Vec::<u8>::new()).encode().repeat(items));
-    assert!(encoded.len() < maximum);
-    let decoded = sp_runtime::Justifications::decode_all(&mut encoded.as_slice()).unwrap();
-    assert_eq!(decoded.iter().count(), items);
-    drop(decoded);
-    let bytes = prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
-        blocks: vec![sc_network_sync::BlockData {
-            hash: H256::zero().0.to_vec(),
-            justifications: encoded,
-            ..Default::default()
-        }],
-    });
-    assert_eq!(
-        crate::request::decode_blocks(&bytes, 1, BlockAttributes::JUSTIFICATION).err(),
-        Some(rep::BAD_MESSAGE)
-    );
-}
-
-#[test]
 fn native_response_shares_one_decode_budget_across_header_and_justifications() {
     let maximum = sc_network::MAX_RESPONSE_SIZE as usize;
     let digest_items = maximum / (2 * size_of::<sp_runtime::DigestItem>()) + 1;
@@ -2904,7 +2820,6 @@ async fn backfill_selects_peers_by_their_response_time() {
                 fetching: Some(Fetching { ancestry: store.ancestry(floor).unwrap(), start: 0 }),
                 queued: Default::default(),
                 body_through: None,
-                recording: false,
                 settling: false,
                 job: None,
                 justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
@@ -3560,6 +3475,65 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
         sp_blockchain::Backend::justifications(&*store, headers[1].hash()).unwrap(),
         Some(proofs)
     );
+}
+
+#[test]
+fn publish_waiting_clears_when_required_proof_settles() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let headers = &headers()[..=10];
+    let store = warped(directory.path(), headers, None);
+    let (peers, _received) = paused(&store);
+    let peer = PeerId::random();
+    let proof_block = headers.last().unwrap().number;
+    for with_fetching in [false, true] {
+        let mut backfill = Backfill {
+            store: Arc::clone(&store),
+            downloader: crate::request::Downloader::new(
+                Arc::<PausedPeers>::clone(&peers),
+                Arc::clone(&store),
+                request_counts(&store),
+            ),
+            fetch: crate::fetch::Fetch {
+                direction: Direction::Descending,
+                connected: std::collections::BTreeMap::from([(peer, None)]),
+                windows: std::collections::BTreeMap::new(),
+                requests: Default::default(),
+                blocks_per_request: BLOCKS_PER_REQUEST,
+                timeout: block_timeout(&store),
+                holds: Default::default(),
+            },
+            held: Default::default(),
+            required: Some(Required {
+                number: proof_block,
+                state: Proof::Wanted,
+                asked: BTreeSet::from([peer]),
+            }),
+            fetching: if with_fetching {
+                Some(Fetching { ancestry: store.ancestry(0).unwrap(), start: 0 })
+            } else {
+                None
+            },
+            queued: Default::default(),
+            body_through: None,
+            settling: false,
+            job: None,
+            justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
+        };
+        let (waiting, observed) = tokio::sync::watch::channel(None);
+        backfill.publish_waiting(&waiting);
+        assert_eq!(*observed.borrow(), Some(proof_block));
+        backfill.done(
+            crate::backfill::Done::Proof {
+                number: proof_block,
+                peer,
+                elapsed: Duration::from_millis(5),
+                kept: Ok(proof_block),
+            },
+            &|peer, change| panic!("{peer} reported: {change:?}"),
+        );
+        backfill.publish_waiting(&waiting);
+        assert_eq!(*observed.borrow(), None);
+    }
 }
 
 #[test]

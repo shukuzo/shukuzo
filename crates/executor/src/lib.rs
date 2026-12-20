@@ -856,7 +856,6 @@ impl Runtime {
         let blob = RuntimeBlob::uncompress_if_needed(&code)?;
         let version = sc_executor::read_embedded_version(&blob)?;
         let binary = sized(blob, Heap::Fixed(heap_pages))?;
-        count(&Site::Created(&binary), 1);
         let module = match &form {
             Some((form, hash)) => {
                 if shared.forms.lock().announce(&hash.0) {
@@ -926,7 +925,6 @@ impl Instances {
         let mut taken = self.taken.lock();
         // Bound: consume one slot release notification per pass until a slot is free.
         while *taken >= limit {
-            count(&Site::Waiting, 1);
             released.wait(&mut taken);
         }
         *taken += 1;
@@ -1365,53 +1363,50 @@ fn dynamic_host_call<V: View>(
     Ok(())
 }
 
-/// Preserves sp-io's panic hook and trap text when [`malloc`] fails.
-// reason: the poison check in `malloc`'s `array_call_trampoline` falls through to the size load.
-// Without this hint it falls through to 4 instructions that prepare the refusal.
+// reason: keeps refusal off the untraced allocation path (2,015,975 vs 2,025,978 instructions for 10,000 pairs).
 #[cold]
-fn refused_malloc(result: Result<Pointer<u8>, HostError>) -> wasmtime::Result<u32> {
-    catch_host_call(|| {
-        // reason: sp-io's `malloc` panics on a refusal with this message (`io/src/lib.rs:1775`).
-        Ok(u32::from(
-            result.map_err(|error| format!("{error}")).expect("Failed to allocate memory"),
-        ))
-    })
+fn refused<R, F: FnOnce(Result<R, HostError>) -> R>(
+    error: HostError,
+    expect: F,
+) -> wasmtime::Result<R> {
+    catch_host_panic(|| expect(Err(error)))
 }
 
-/// Preserves sp-io's panic hook and trap text when [`free`] fails.
-// reason: the poison check in `free`'s `array_call_trampoline` falls through to the pointer load.
-// Without this hint it falls through to 3 instructions that prepare the refusal.
-#[cold]
-fn refused_free(result: Result<(), HostError>) -> wasmtime::Result<()> {
-    catch_host_call(|| {
-        // reason: sp-io's `free` panics on a refusal with this message (`io/src/lib.rs:1780`).
-        result.map_err(|error| format!("{error}")).expect("Failed to deallocate memory");
-        Ok(())
-    })
+/// On the untraced path only a refusal needs the SDK's panic hook.
+fn allocator_call<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> wasmtime::Result<R>>(
+    span: S,
+    call: F,
+) -> wasmtime::Result<R> {
+    if tracing_enabled() { traced_allocator(span, call) } else { call() }
 }
 
-/// sp-io's `Allocator::malloc` as its generated host function runs it, within the same span: a
-/// refused allocation panics with sp-io's message, which the panic hook reports, and the panic's
-/// message is the trap's.
+fn traced_allocator<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> wasmtime::Result<R>>(
+    span: S,
+    call: F,
+) -> wasmtime::Result<R> {
+    catch_host_panic(|| span().in_scope(call))?
+}
+
 fn malloc<V: View>(mut caller: Caller<'_, Bound<Guest, V>>, size: u32) -> wasmtime::Result<u32> {
-    count(&Site::HostCall, 1);
-    within_host_call(
+    allocator_call(
         || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
         || match HostCall(Access::new(&mut caller)).allocate(size) {
             Ok(pointer) => Ok(u32::from(pointer)),
-            Err(error) => refused_malloc(Err(error)),
+            Err(error) => refused(error, |result| {
+                result.map_err(|cause| format!("{cause}")).expect("Failed to allocate memory")
+            }),
         },
     )
 }
 
-/// sp-io's `Allocator::free`, as [`malloc`] is its `malloc`.
 fn free<V: View>(mut caller: Caller<'_, Bound<Guest, V>>, pointer: u32) -> wasmtime::Result<()> {
-    count(&Site::HostCall, 1);
-    within_host_call(
+    allocator_call(
         || tracing::trace_span!(target: "sp_io::allocator", "free_version_1"),
         || match HostCall(Access::new(&mut caller)).deallocate(Pointer::new(pointer)) {
             Ok(()) => Ok(()),
-            Err(error) => refused_free(Err(error)),
+            Err(error) => refused(error, |result| {
+                result.map_err(|cause| format!("{cause}")).expect("Failed to deallocate memory")
+            }),
         },
     )
 }
@@ -1630,61 +1625,21 @@ fn storage_set<V: View>(
     })
 }
 
-/// `call` within the span sp-runtime-interface's generated host function enters, which exists only
-/// where some target enables the trace level: below it the SDK's disabled span reaches no
-/// subscriber, and `tracing` hands it to `log` only while no subscriber has been set, which the node
-/// always sets.
+/// Avoid constructing and entering disabled spans on every host call.
+fn tracing_enabled() -> bool {
+    tracing::Level::TRACE <= tracing::level_filters::STATIC_MAX_LEVEL
+        && tracing::Level::TRACE <= tracing::level_filters::LevelFilter::current()
+}
+
 fn within<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> R>(span: S, call: F) -> R {
-    if tracing::Level::TRACE <= tracing::level_filters::STATIC_MAX_LEVEL
-        && tracing::Level::TRACE <= tracing::level_filters::LevelFilter::current()
-    {
-        traced(span, call)
-    } else {
-        call()
-    }
-}
-
-fn traced<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> R>(span: S, call: F) -> R {
-    span().in_scope(call)
-}
-
-/// `call` within the span sp-runtime-interface's generated host function enters, catching panics
-/// on the cold traced path so allocator calls without an outer `catch_unwind` still turn tracing
-/// subscriber panics into the SDK's host-panic trap.
-fn within_host_call<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> wasmtime::Result<R>>(
-    span: S,
-    call: F,
-) -> wasmtime::Result<R> {
-    if tracing::Level::TRACE <= tracing::level_filters::STATIC_MAX_LEVEL
-        && tracing::Level::TRACE <= tracing::level_filters::LevelFilter::current()
-    {
-        traced_host_call(span, call)
-    } else {
-        call()
-    }
-}
-
-fn traced_host_call<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> wasmtime::Result<R>>(
-    span: S,
-    call: F,
-) -> wasmtime::Result<R> {
-    catch_wasmtime_call(|| span().in_scope(call))
+    if tracing_enabled() { span().in_scope(call) } else { call() }
 }
 
 /// The generated host function's wrapper (`host_function_interface.rs:403-432` of
 /// sp-runtime-interface's macros): an error's text is the trap's, and so is a panic's message after
 /// the SDK's prefix.
 fn host_call<R, F: FnOnce() -> Result<R, HostError>>(call: F) -> wasmtime::Result<R> {
-    count(&Site::HostCall, 1);
-    catch_host_call(call)
-}
-
-fn catch_host_call<R, F: FnOnce() -> Result<R, HostError>>(call: F) -> wasmtime::Result<R> {
     catch_host_panic(call)?.map_err(wasmtime::Error::msg)
-}
-
-fn catch_wasmtime_call<R, F: FnOnce() -> wasmtime::Result<R>>(call: F) -> wasmtime::Result<R> {
-    catch_host_panic(call)?
 }
 
 #[expect(
@@ -1732,9 +1687,7 @@ impl<V: View> HostCall<'_, V> {
     }
 
     fn read_array<const N: usize>(&self, address: Pointer<u8>) -> Result<&[u8; N], HostError> {
-        let bytes = self.read(address, N)?;
-        // reason: read returns exactly the requested N bytes after checking the memory bounds.
-        Ok(<&[u8; N]>::try_from(bytes).expect("a fixed-size read has N bytes"))
+        self.read(address, N)?.first_chunk().ok_or(HostError::InvalidReadRange)
     }
 
     #[inline]
@@ -1889,7 +1842,6 @@ fn reuse_restores_memory(config: &wasmtime::Config) -> Result<bool, WasmError> {
     let _ = probe.memory_init_cow(true);
     let _ = probe.allocation_strategy(pooling(1));
     let engine = engine(&probe)?;
-    count(&Site::Created(&PROBE), 1);
     let module = Module::new(&engine, PROBE).map_err(|error| format_module_error(&error))?;
     {
         let mut store = Store::new(&engine, ());
@@ -1924,28 +1876,6 @@ fn instantiate(module: &Module, store: &mut Store<()>) -> Result<wasmtime::Memor
         // reason: `PROBE` exports its one memory as `memory`.
         .expect("the probe exports its memory");
     Ok(memory)
-}
-
-/// A point of the executor that its tests observe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Site<'at> {
-    /// A module prepared for compilation.
-    Created(&'at [u8]),
-    /// A specialized host function entered.
-    HostCall,
-    /// A call waiting for a pooling slot.
-    Waiting,
-}
-
-/// Adds `amount` to the count of `site` on this thread, for the tests that count the executor's
-/// work.
-fn count(site: &Site<'_>, amount: usize) {
-    cfg_select! {
-        test => tests::count(site, amount),
-        _ => {
-            let _ = (site, amount);
-        }
-    }
 }
 
 #[cfg(test)]

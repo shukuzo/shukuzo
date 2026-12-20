@@ -1,16 +1,9 @@
-use crate::{CallError, Executor, Site};
-#[expect(
-    clippy::disallowed_types,
-    reason = "the per-thread counts and records of the tests of one thread"
-)]
-use core::cell::Cell;
 use core::num::NonZeroU32;
 use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::alloc::System;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Instant;
@@ -25,41 +18,10 @@ use sp_core::{Pair as _, ecdsa, ed25519, sr25519};
 use sp_state_machine::BasicExternalities;
 use sp_wasm_interface::{FunctionContext as _, HostFunctions as _};
 
+use crate::{CallError, Executor};
+
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
-
-std::thread_local! {
-    /// The modules created on this test thread, by the BLAKE2-256 hash of their binary.
-    #[expect(clippy::disallowed_types, reason = "a per-thread count read by this thread's tests")]
-    static MODULES: Cell<BTreeMap<[u8; 32], usize>> = const { Cell::new(BTreeMap::new()) };
-    /// Specialized host wrappers entered by runtime calls on this test thread.
-    #[expect(clippy::disallowed_types, reason = "a per-thread count read by its own hot-path test")]
-    static HOST_CALLS: Cell<usize> = const { Cell::new(0) };
-    #[expect(clippy::disallowed_types, reason = "the first slot wait on this test thread")]
-    static WAITING: Cell<Option<SyncSender<()>>> = const { Cell::new(None) };
-}
-
-/// Adds `amount` to the count of `site` on this thread.
-pub(crate) fn count(site: &Site<'_>, amount: usize) {
-    match *site {
-        Site::Created(binary) => MODULES.with(|counts| {
-            let mut held = counts.take();
-            *held.entry(sp_crypto_hashing::blake2_256(binary)).or_default() += amount;
-            counts.set(held);
-        }),
-        Site::HostCall => HOST_CALLS.set(HOST_CALLS.get() + amount),
-        Site::Waiting => {
-            if let Some(waiting) = WAITING.take() {
-                waiting.send(()).unwrap();
-            }
-        }
-    }
-}
-
-/// The specialized host wrappers entered on this thread so far.
-fn host_calls() -> usize {
-    HOST_CALLS.get()
-}
 
 const MODULE: &str = r#"(module
     (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
@@ -188,20 +150,6 @@ fn tagged(tag: u32) -> Vec<u8> {
     wat::parse_str(module).expect("module")
 }
 
-/// The modules created on this thread so far from `wasm` for the test executor's heap.
-fn made(wasm: &[u8]) -> usize {
-    let blob = sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(wasm)
-        .expect("a runtime the executor prepares is a blob");
-    let binary = crate::sized(blob, crate::Heap::Fixed(2))
-        .expect("a runtime the executor prepares is sized");
-    MODULES.with(|counts| {
-        let held = counts.take();
-        let count = held.get(&sp_crypto_hashing::blake2_256(&binary)).copied().unwrap_or(0);
-        counts.set(held);
-        count
-    })
-}
-
 #[test]
 fn storage_reads_allocate_only_the_returned_value() {
     storage_allocations("read", |ext| drop(ext.storage(b"key")));
@@ -316,15 +264,6 @@ fn hashing_host_calls_allocate_no_input_buffers() {
             drop(call(0));
             let (_, empty) = shukuzo_test_utils::allocations::counted(|| call(0));
             for count in [1, 16] {
-                {
-                    let before = host_calls();
-                    drop(call(count));
-                    assert_eq!(
-                        host_calls() - before,
-                        usize::try_from(count).unwrap(),
-                        "{name}: host invocations"
-                    );
-                }
                 let (answer, host) = shukuzo_test_utils::allocations::counted(|| call(count));
                 assert_eq!(
                     host, empty,
@@ -497,15 +436,6 @@ fn signature_host_calls_allocate_no_input_buffers() {
                 drop(call(0));
                 let (_, empty) = shukuzo_test_utils::allocations::counted(|| call(0));
                 for count in [1_u32, 16] {
-                    {
-                        let before = host_calls();
-                        drop(call(count));
-                        assert_eq!(
-                            host_calls() - before,
-                            usize::try_from(count).unwrap(),
-                            "{name}: host invocations"
-                        );
-                    }
                     let (answer, host) = shukuzo_test_utils::allocations::counted(|| call(count));
                     assert_eq!(answer, (if valid { count } else { 0 }).to_le_bytes());
                     let mut sdk_input = count.to_le_bytes().to_vec();
@@ -730,15 +660,6 @@ fn recovery_allocations<const N: usize>(name: &str, recover: Recover<N>) {
         drop(call(0));
         let (_, empty) = shukuzo_test_utils::allocations::counted(|| call(0));
         for count in [1_u32, 16] {
-            {
-                let before = host_calls();
-                drop(call(count));
-                assert_eq!(
-                    host_calls() - before,
-                    usize::try_from(count).unwrap(),
-                    "{name}: host invocations"
-                );
-            }
             let (answer, host) = shukuzo_test_utils::allocations::counted(|| call(count));
             assert_eq!(answer, expected, "{name}, {count} calls");
             let mut sdk_input = count.to_le_bytes().to_vec();
@@ -820,6 +741,7 @@ fn recovery_host_errors_answer_as_the_sdk() {
 const DEADLINE: Duration = Duration::from_secs(10);
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "deadline for observing the offchain waiter")]
 fn offchain_calls_leave_the_last_instance_for_onchain_calls() {
     let two = NonZeroU32::new(2).unwrap();
     let executor = Executor::try_new(2, two, two, None).unwrap();
@@ -832,14 +754,16 @@ fn offchain_calls_leave_the_last_instance_for_onchain_calls() {
     for wasm in [&warm, &cold] {
         std::thread::scope(|scope| {
             let held = executor.occupy_offchain();
-            let (waiting, queued) = mpsc::sync_channel(1);
             let next = std::thread::Builder::new()
                 .spawn_scoped(scope, || {
-                    WAITING.set(Some(waiting));
                     call(wasm, BasicExternalities::default(), CallContext::Offchain)
                 })
                 .unwrap();
-            queued.recv_timeout(DEADLINE).expect("the second off-chain call waits");
+            let deadline = Instant::now() + DEADLINE;
+            while !executor.shared.instances.offchain.notify_one() {
+                assert!(Instant::now() < deadline, "the second off-chain call waits");
+                std::thread::yield_now();
+            }
             assert_eq!(call(wasm, BasicExternalities::default(), CallContext::Onchain), b"");
             assert!(!next.is_finished());
             drop(held);
@@ -1033,27 +957,36 @@ fn reopened_forms_skip_compilation() {
     let directory = shukuzo_test_utils::directory::scratch();
     let old = tagged(11);
     let new = tagged(12);
-    for _ in 0..2 {
+    for reopened in [false, true] {
         let reader = opened(directory.path());
         run(&reader, &old);
         run(&reader, &new);
         run(&reader, &old);
-        assert_eq!([made(&old), made(&new)], [1, 1]);
+        for wasm in [&old, &new] {
+            assert_eq!(
+                reader.shared.forms.lock().announce(&sp_core::hashing::blake2_256(wasm)),
+                reopened
+            );
+        }
     }
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&old));
     let substitute = RuntimeCode { hash: vec![1; 8], ..code(&fetcher) };
     let mut ext = BasicExternalities::new_empty();
     let reader = opened(directory.path());
     let _ = reader.call(&mut ext, &substitute, "empty", &[], CallContext::Onchain).0.unwrap();
-    assert_eq!(made(&old), 1);
+    assert!(reader.shared.forms.lock().announce(&sp_core::hashing::blake2_256(&old)));
 }
 
 #[test]
 fn an_incomplete_form_is_rebuilt() {
     let directory = shukuzo_test_utils::directory::scratch();
     let wasm = tagged(13);
-    let reload = || run(&opened(directory.path()), &wasm);
-    reload();
+    let reload = || {
+        let reader = opened(directory.path());
+        run(&reader, &wasm);
+        reader.shared.forms.lock().announce(&sp_core::hashing::blake2_256(&wasm))
+    };
+    assert!(!reload());
     let engine = std::fs::read_dir(directory.path()).unwrap().next().unwrap().unwrap().path();
     let marker = std::fs::read_dir(engine)
         .unwrap()
@@ -1061,11 +994,9 @@ fn an_incomplete_form_is_rebuilt() {
         .find(|path| path.extension().is_some_and(|ext| ext == "version"))
         .unwrap();
     std::fs::remove_file(&marker).unwrap();
-    reload();
+    assert!(!reload());
     assert!(marker.exists());
-    assert_eq!(made(&wasm), 2);
-    reload();
-    assert_eq!(made(&wasm), 2);
+    assert!(reload());
 }
 
 #[test]

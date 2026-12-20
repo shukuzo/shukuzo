@@ -53,8 +53,7 @@ fn statement(account: u8) -> String {
     )
 }
 
-/// The answer's `(block, index, events)` rows and the blocks the events scan decoded; none
-/// when the plan never polled the events scan.
+/// The answer's `(block, index, events)` rows and the blocks the events scan decoded.
 async fn answer(session: &Session, sql: &str) -> (Vec<(u32, u32, i64)>, Option<usize>) {
     let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
     let plan = session.state().create_physical_plan(&plan).await.unwrap();
@@ -229,7 +228,7 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
             let case = format!("account {account}, pushdown {pushdown}, {distinct} distinct");
             assert_eq!(rows, expected, "{case}");
             let admitted = match (blocks.first().zip(blocks.last()), pushdown, distinct) {
-                (None, _, _) => None,
+                (None, _, _) => Some(0),
                 (Some(_), false, _) => Some(BLOCKS as usize),
                 (Some((first, last)), true, 0) => Some((last - first + 1) as usize),
                 (Some(_), true, _) => Some(blocks.len()),
