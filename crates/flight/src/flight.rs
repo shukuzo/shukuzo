@@ -45,6 +45,8 @@ const STREAMS: usize = 64;
 const WINDOW: usize = 65_535;
 // h2 0.4.20 codec/framed_read.rs:193 limits each decoded header list.
 const HEADER_LIST: usize = 8 << 10;
+/// Maximum lifetime of one Flight SQL HTTP/2 connection before graceful GOAWAY.
+const CONNECTION_AGE: Duration = Duration::from_secs(3600);
 
 /// Guard shutting down the node-side statement bridge socket if cancelled before normal completion.
 #[clippy::has_significant_drop]
@@ -103,7 +105,11 @@ pub fn admitter(
         let reads = reads.clone();
         let blocking = blocking.clone();
         Box::pin(async move {
-            let Some(call) = pool.acquire().await else { return Err(WireError::EmptyPublication) };
+            let Some(call) = pool.acquire().await else {
+                return Err(WireError::Blockchain(WireBlockchainError::Backend(String::from(
+                    "query worker pool is closed",
+                ))));
+            };
             let forms =
                 shukuzo_sql::boundary::forms_for(&store, &call.request, pool::Request::socket);
             let publication = blocking
@@ -951,6 +957,15 @@ pub async fn serve_serving(
     server: Server,
     first_request: Duration,
 ) -> Result<(), tonic::transport::Error> {
+    serve_with_age(listeners, server, first_request, CONNECTION_AGE).await
+}
+
+async fn serve_with_age(
+    listeners: Vec<TcpListener>,
+    server: Server,
+    first_request: Duration,
+    connection_age: Duration,
+) -> Result<(), tonic::transport::Error> {
     let incoming = stream::unfold((listeners, first_request), next_socket);
     let streams = u32::try_from(STREAMS).expect("the HTTP/2 stream limit fits in u32");
     let window = u32::try_from(WINDOW).expect("the HTTP/2 window fits in u32");
@@ -959,7 +974,8 @@ pub async fn serve_serving(
         .max_concurrent_streams(streams)
         .initial_connection_window_size(window)
         .initial_stream_window_size(window)
-        .http2_max_header_list_size(headers);
+        .http2_max_header_list_size(headers)
+        .max_connection_age(connection_age);
     builder
         .http2_keepalive_interval(Some(sockets::KEEPALIVE))
         .http2_keepalive_timeout(Some(sockets::KEEPALIVE_TIMEOUT))
@@ -1159,6 +1175,7 @@ mod tests {
     use shukuzo_sql::flight::{self, BlockTarget, H256, Metrics, Server};
     use shukuzo_store::frame::{self, Frames};
     use substrate_prometheus_endpoint::Registry;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tonic::body::Body;
     use tonic::codegen::Service as _;
     use tonic::{Code, Request};
@@ -1882,5 +1899,212 @@ mod tests {
 
         let follow_up = server.get_schema(sql_descriptor("SELECT 2")).await.unwrap_err();
         assert_eq!(follow_up.code(), Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn admitter_reports_closed_pool_as_unavailable() {
+        let (chain, _) = shukuzo_store::chain::Request::try_new(
+            &shukuzo_test_support::spec::small(&[shukuzo_test_support::spec::small_genesis()]),
+            &shukuzo_test_support::runtime::executor(),
+            core::num::NonZeroU32::new(32),
+            None,
+        )
+        .unwrap();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = shukuzo_store::testing::open(
+            directory.path(),
+            chain,
+            None,
+            shukuzo_store::sync::testing::observed,
+        );
+        let cpus = core::num::NonZeroUsize::new(1).unwrap();
+        let limits = shukuzo_workers::pool::Limits {
+            query_memory: 2 << 30,
+            query_bytes: flight::QUERY_BYTES,
+            stack_bytes: flight::STACK_BYTES,
+            call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+            cpus,
+            pre_fork: 1,
+        };
+        let (pool, supervisor) = shukuzo_workers::pool::channel(&limits, None).unwrap();
+        drop(supervisor);
+        let admit = crate::flight::admitter(
+            store,
+            pool,
+            shukuzo_sql::boundary::ReadGate::new(cpus),
+            tokio::runtime::Handle::current(),
+        );
+        let error = match admit(None).await {
+            Ok(_) => panic!("closed pool must not admit a statement"),
+            Err(error) => error,
+        };
+        let status = crate::flight::boundary_error_status(BoundaryError::Remote(error));
+        assert_eq!(status.code(), Code::Unavailable, "{status}");
+        assert!(status.message().contains("closed"), "{status}");
+    }
+
+    async fn write_http2_frame(
+        socket: &mut tokio::net::TcpStream,
+        kind: u8,
+        flags: u8,
+        stream: u32,
+        bytes: &[u8],
+    ) {
+        let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+        let mut header = [0_u8; 9];
+        header[..3].copy_from_slice(&length[1..]);
+        header[3] = kind;
+        header[4] = flags;
+        header[5..9].copy_from_slice(&stream.to_be_bytes());
+        socket.write_all(&header).await.unwrap();
+        socket.write_all(bytes).await.unwrap();
+    }
+
+    async fn read_http2_frame(
+        socket: &mut tokio::net::TcpStream,
+    ) -> std::io::Result<(u8, u8, Vec<u8>)> {
+        let mut header = [0_u8; 9];
+        let _ = socket.read_exact(&mut header).await?;
+        let length =
+            (usize::from(header[0]) << 16) | (usize::from(header[1]) << 8) | usize::from(header[2]);
+        let mut bytes = vec![0; length];
+        let _ = socket.read_exact(&mut bytes).await?;
+        Ok((header[3], header[4], bytes))
+    }
+
+    #[tokio::test]
+    async fn connection_age_sends_goaway_and_drains_in_flight_stream() {
+        assert_eq!(crate::flight::CONNECTION_AGE, Duration::from_secs(3600));
+        let (boundary, _fast, _control, flight_servers) = boundary_with_flight_slots(1);
+        let flight_socket = flight_servers.into_iter().next().unwrap();
+        let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let node_thread = thread::spawn(move || {
+            let socket = Arc::new(flight_socket);
+            let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
+            let Some(wire::Request::FlightExec(_)) =
+                boundary::read_request(&socket, &mut Default::default()).unwrap()
+            else {
+                panic!("expected DoGet FlightExec");
+            };
+            let (worker_node, worker_serving) = UnixStream::pair().unwrap();
+            boundary::reply_flight_open(
+                &mut frames,
+                Ok((
+                    &FlightExecReply { head: (1, H256::repeat_byte(0x01)) },
+                    worker_serving.as_fd(),
+                )),
+            )
+            .unwrap();
+            drop(worker_serving);
+            let worker_node = Arc::new(worker_node);
+            assert!(matches!(read_task(&worker_node), Some(Task::Execute { .. })));
+            let mut worker_frames = Frames::new(Arc::clone(&worker_node), |sock| sock);
+            send_answer(
+                &mut worker_frames,
+                &AnswerFrame::FlightData(FlightFrame::from_flight_data(&FlightData {
+                    data_header: Bytes::from_static(b"hdr"),
+                    data_body: Bytes::from_static(b"body"),
+                    ..Default::default()
+                })),
+            );
+            let mut ack = [0_u8; 1];
+            (&*worker_node).read_exact(&mut ack).unwrap();
+            finish_rx.recv().unwrap();
+            send_answer(&mut worker_frames, &AnswerFrame::End(Terminal::Done));
+            drop(worker_frames);
+            drop(worker_node);
+            boundary::reply_flight_ending(
+                &mut frames,
+                &FlightEnding { exit: FlightExit::Exited(0), refusal: None },
+            )
+            .unwrap();
+        });
+
+        let server = remote_server(
+            boundary,
+            1,
+            Some(flight::STACK_BYTES),
+            None,
+            tokio::runtime::Handle::current(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            crate::flight::serve_with_age(
+                vec![listener],
+                server,
+                sockets::FIRST_REQUEST,
+                Duration::from_millis(300),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        write_http2_frame(&mut socket, 4, 0, 0, &[]).await;
+
+        let ticket = sql_ticket("SELECT 1");
+        let path = "/arrow.flight.protocol.FlightService/DoGet";
+        let mut headers = vec![0x83, 0x86, 0x04, u8::try_from(path.len()).unwrap()];
+        headers.extend_from_slice(path.as_bytes());
+        headers.extend_from_slice(
+            b"\x01\x09localhost\x0f\x10\x10application/grpc\x00\x02te\x08trailers",
+        );
+        write_http2_frame(&mut socket, 1, 4, 1, &headers).await;
+        let mut payload = vec![0];
+        payload.extend_from_slice(&u32::try_from(ticket.encoded_len()).unwrap().to_be_bytes());
+        ticket.encode(&mut payload).unwrap();
+        write_http2_frame(&mut socket, 0, 0x01, 1, &payload).await;
+
+        // Read until the first DATA frame arrives so the stream is actively in flight.
+        loop {
+            let (kind, flags, _) = read_http2_frame(&mut socket).await.unwrap();
+            if kind == 4 && flags & 1 == 0 {
+                write_http2_frame(&mut socket, 4, 1, 0, &[]).await;
+            }
+            if kind == 0 {
+                assert_eq!(flags & 1, 0, "DoGet ended before connection aged");
+                break;
+            }
+        }
+
+        // Wait for the aging connection to send a clean HTTP/2 GOAWAY frame.
+        let goaway = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (kind, flags, bytes) = read_http2_frame(&mut socket).await.unwrap();
+                if kind == 4 && flags & 1 == 0 {
+                    write_http2_frame(&mut socket, 4, 1, 0, &[]).await;
+                } else if kind == 6 && flags & 1 == 0 {
+                    write_http2_frame(&mut socket, 6, 1, 0, &bytes).await;
+                } else if kind == 7 {
+                    return bytes;
+                }
+            }
+        })
+        .await
+        .expect("aging Flight connection must send GOAWAY");
+        assert_eq!(goaway.get(4..8).unwrap(), &[0; 4], "GOAWAY error code must be NO_ERROR");
+
+        // Release the in-flight DoGet and verify it still finishes cleanly after GOAWAY.
+        finish_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (kind, flags, bytes) = read_http2_frame(&mut socket).await.unwrap();
+                if kind == 6 && flags & 1 == 0 {
+                    write_http2_frame(&mut socket, 6, 1, 0, &bytes).await;
+                }
+                if matches!(kind, 0 | 1) && flags & 1 != 0 {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("in-flight DoGet must drain cleanly after GOAWAY");
+
+        drop(socket);
+        serving.abort();
+        let _ = serving.await;
+        node_thread.join().unwrap();
     }
 }

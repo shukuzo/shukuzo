@@ -387,7 +387,8 @@ fn fields(
                         .unwrap();
                         let chain: Vec<_> = declared.declarations().cloned().collect();
                         let aligned =
-                            crate::storage::point_shape(&name, &chain, *blocks.end()).unwrap();
+                            crate::storage::shape(&name, *blocks.end()..=*blocks.end(), &chain)
+                                .unwrap();
                         return aligned.fields();
                     }
                 }

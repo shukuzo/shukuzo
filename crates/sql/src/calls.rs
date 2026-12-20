@@ -21,13 +21,12 @@ use shukuzo_store::import::Direction;
 use crate::boundary::Client;
 use crate::errors::{Errors, ResolutionPoint};
 use crate::predicate::Predicate;
-use crate::tables::Statement;
 use crate::{error, storage};
 
 /// One run of an arm. Its indices can change at the next declaration of the same name.
 pub(crate) struct Payload {
     indices: [u8; 2],
-    program: (Program, Arc<FieldOwner>),
+    program: (Program, Arc<FieldOwner>, Charge),
 }
 
 impl Payload {
@@ -40,7 +39,7 @@ impl Payload {
         charge: &mut Charge,
     ) -> Result<ArrayRef> {
         let rows = rows.into_iter();
-        let (program, _owner) = &self.program;
+        let (program, _owner, _charge) = &self.program;
         let mut decoder =
             program.decoder(rows.size_hint().0, charge).map_err(error::external("payload"))?;
         for (block, input) in rows {
@@ -78,7 +77,7 @@ impl Payload {
         definition: &Definition,
         selection: &Selection,
         owner: Arc<FieldOwner>,
-        charge: &mut Charge,
+        mut charge: Charge,
     ) -> Result<Self> {
         let arm = payload_arm(definition);
         let tree = Tree::Record(arm.root.fields.clone());
@@ -88,15 +87,16 @@ impl Payload {
             &[&tree],
             &arm.definitions,
             "payload",
+            &mut charge,
         )?;
         let binding = Binding {
             tree: &tree,
             definitions: &arm.definitions,
             outer: loaded.each_ref().map(Option::as_ref),
         };
-        let program =
-            Program::declared(&binding, selection, charge).map_err(error::external("payload"))?;
-        Ok(Self { indices: arm.root.indices, program: (program, owner) })
+        let program = Program::declared(&binding, selection, &mut charge)
+            .map_err(error::external("payload"))?;
+        Ok(Self { indices: arm.root.indices, program: (program, owner, charge) })
     }
 }
 
@@ -184,7 +184,7 @@ impl Arm {
                 &self.name,
                 self.at,
                 None,
-                self.rows(client, kind, charge)?
+                self.rows(client, kind)?
                     .typed(&(0..=self.at))
                     .filter(|(_, _, held)| {
                         matches!(held, Held::Typed { declared: Some(_), retained: _ })
@@ -210,19 +210,13 @@ impl Arm {
         Ok(rows.pop().expect("a point has a declaration outcome").1)
     }
 
-    fn rows(
-        &self,
-        client: &Client,
-        kind: Kind,
-        charge: &mut Charge,
-    ) -> Result<storage::Rows<Held>> {
+    fn rows(&self, client: &Client, kind: Kind) -> Result<storage::Rows<Held>> {
         storage::Rows::declarations(
             client,
             kind,
             self.name.schema().expect("an arm has a pallet"),
             self.name.table(),
             self.at,
-            charge,
         )
     }
 }
@@ -296,7 +290,7 @@ impl Runs {
         let Ok(Some(target)) = latest.definition() else {
             unreachable!("the selected arm supplied the field")
         };
-        let format = crate::tables::format(client);
+        let format = client.format();
         let (aligned, owner) = payload_type(target, &mut scratch)?
             .finish(mode(kind))
             .map_err(error::external("payload"))?;
@@ -421,7 +415,6 @@ impl Runs {
         selection: &Selection,
         charge: &mut Charge,
     ) -> Result<Option<Payload>> {
-        let mut scratch = charge.split(0);
         let held = self.arm.read(&self.client, self.kind, block)?;
         match held {
             Held::Typed { declared: Some((definition, _)), retained: _ } => Payload::compile(
@@ -430,7 +423,7 @@ impl Runs {
                 &definition,
                 selection,
                 Arc::clone(&self.owner),
-                &mut scratch,
+                charge.split(0),
             )
             .map(Some),
             Held::Typed { declared: None, retained: _ } => Ok(None),
@@ -539,30 +532,19 @@ fn schema(address: FieldRef, payload: Option<FieldRef>) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
-#[derive(Default)]
-pub(crate) struct Read {
-    typed: Option<Runs>,
+#[derive(Clone)]
+pub(crate) enum Read {
+    All,
+    Arm(Arc<Runs>),
 }
 
 impl Read {
-    pub(crate) fn try_new(
-        statement: &Statement,
-        arm: Option<&Arm>,
-        blocks: &RangeInclusive<u32>,
-    ) -> Result<Self> {
-        let mut charge = Charge::default();
-        let typed = arm
-            .map(|name| Runs::open(&statement.client, Kind::Call, name, blocks, &mut charge))
-            .transpose()?;
-        Ok(Self { typed })
-    }
-
-    pub(crate) fn runs(&self) -> Option<&Runs> {
-        self.typed.as_ref()
-    }
-
     pub(crate) fn fields(&self, address: FieldRef) -> SchemaRef {
-        schema(address, self.typed.as_ref().map(|runs| Arc::clone(runs.aligned.field())))
+        let payload = match self {
+            Self::All => None,
+            Self::Arm(runs) => Some(Arc::clone(runs.aligned.field())),
+        };
+        schema(address, payload)
     }
 }
 
@@ -593,7 +575,7 @@ impl Source {
         let mut condition = None;
         let mut selected = Selected::All;
         let mut payload = None;
-        if let Some(runs) = &read.typed {
+        if let Read::Arm(runs) = read {
             selected =
                 Selected::Arm(runs.indices(block).expect("each input selects a declared call"));
             if let Some(predicate) = predicate

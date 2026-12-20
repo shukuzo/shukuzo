@@ -55,7 +55,7 @@ impl Head {
             return Ok(None);
         };
         let declared = Arc::new(Declared::load(&client)?);
-        declared.source.bind(Arc::clone(&client));
+        declared.bind_catalog(&client);
         let session = Session::try_new_session(
             &self.template,
             &self.runtime,

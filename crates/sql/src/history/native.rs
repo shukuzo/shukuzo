@@ -63,7 +63,6 @@ pub(crate) struct FileRows {
     index: usize,
     cursor: Capture,
     delivery: Delivery,
-    counted: [u64; READ_COUNTERS],
     last_block: Option<u32>,
 }
 
@@ -87,7 +86,7 @@ impl FileRows {
         self.delivery.countable
     }
 
-    pub(crate) fn count_versions(&mut self, bound: NonZeroUsize) -> Result<Option<usize>> {
+    pub(crate) fn count_versions(&self, bound: NonZeroUsize) -> Result<Option<usize>> {
         let (count, reads) = self
             .cursor
             .client
@@ -131,24 +130,14 @@ impl FileRows {
         }
     }
 
-    fn count_reads(&mut self, reads: Reads) -> Result<()> {
-        let mut totals = [0; READ_COUNTERS];
+    fn count_reads(&self, reads: Reads) -> Result<()> {
         for cursor::FileReads { file: _, bytes, payloads, metadata, cached } in reads {
-            // reason: both sides hold four values.
-            for (total, value) in totals.iter_mut().zip([bytes, payloads, metadata, cached]) {
-                *total += value;
+            if let Some(control) = &self.delivery.control {
+                control.add_bytes_fetched(bytes);
             }
+            add_reads(&self.delivery.counters.reads, &[bytes, payloads, metadata, cached])?;
         }
-        let mut deltas = [0; READ_COUNTERS];
-        // reason: every side holds four values.
-        for ((delta, total), previous) in deltas.iter_mut().zip(totals).zip(&mut self.counted) {
-            *delta = total - *previous;
-            *previous = total;
-        }
-        if let Some(control) = &self.delivery.control {
-            control.add_bytes_fetched(deltas[0]);
-        }
-        add_reads(&self.delivery.counters.reads, &deltas)
+        Ok(())
     }
 }
 
@@ -157,7 +146,7 @@ impl Delivery {
     /// is left. `read` is the rows the cursor's passes read for it.
     fn deliver<'row, T, Receive: FnMut(&[Version<'row>]) -> Result<Option<T>>>(
         &self,
-        rows: &'row [boundary::scan::Version<Vec<u8>>],
+        rows: &'row [boundary::scan::Version],
         read: usize,
         last_block: &mut Option<u32>,
         receive: &mut Receive,
@@ -182,7 +171,7 @@ impl Delivery {
     }
 }
 
-fn held(rows: &[boundary::scan::Version<Vec<u8>>]) -> Vec<Version<'_>> {
+fn held(rows: &[boundary::scan::Version]) -> Vec<Version<'_>> {
     let mut versions = Vec::with_capacity(rows.len());
     for row in rows {
         let value = row
@@ -602,7 +591,6 @@ fn file_rows(
             admitting,
             countable,
         },
-        counted: [0; READ_COUNTERS],
         last_block: None,
     });
     Ok(Source::File(reader))
@@ -641,7 +629,7 @@ fn point_rows(
     let PointKey { entry, block, blocks, prefix, exact, provenance, known_only: _ } = *key;
     let Reading { context, scan: _, counters, batch_size } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
-    let charge = Charge::default();
+    let mut charge = Charge::default();
     let first_write = if key.known_only
         && matches!(provenance, shukuzo_store::availability::Provenance::Reported)
     {
@@ -650,9 +638,12 @@ fn point_rows(
         None
     };
     let rows = if exact {
-        let (mut found, reads) = client
-            .point_pairs(entry.clone(), vec![(Some(prefix.clone()), block)], provenance)
-            .map_err(|error| error.into_error().context("point"))?;
+        let (mut found, reads) = client.point_pairs(
+            entry,
+            history::point_keys(&[(Some(prefix), block)]),
+            provenance,
+            &mut charge,
+        )?;
         let row = found.pop().expect("one answer for the requested key");
         PointSource::Exact(Some((Vec::from_iter(row), reads)))
     } else {
@@ -693,7 +684,6 @@ pub(crate) struct KeyWrites {
     spans: Vec<RangeInclusive<u32>>,
     cursor: Option<Capture>,
     control: Option<Arc<StatementControl>>,
-    counted_bytes: u64,
 }
 
 /// Target key, entry, block range and direction for a `KeyWrites` scan.
@@ -729,7 +719,6 @@ pub(crate) fn key_writes(
         spans,
         cursor: None,
         control,
-        counted_bytes: 0,
     })
 }
 
@@ -758,7 +747,6 @@ impl KeyWrites {
                     Some(self.key.clone()),
                     "events",
                 )?;
-                self.counted_bytes = 0;
                 self.cursor = Some(cursor);
             }
             let Some(cursor) = self.cursor.as_mut() else { return Ok(None) };
@@ -766,7 +754,11 @@ impl KeyWrites {
                 .client
                 .visit(cursor.id, history::row_limit(bound))
                 .map_err(|error| error.into_error().context("events"))?;
-            self.count_bytes(progress.reads);
+            if let Some(control) = &self.control {
+                for read in progress.reads {
+                    control.add_bytes_fetched(read.bytes);
+                }
+            }
             let mut batch = Vec::new();
             for row in rows.0 {
                 if row.key != self.key {
@@ -790,17 +782,6 @@ impl KeyWrites {
                 return Ok(Some(batch));
             }
         }
-    }
-
-    fn count_bytes(&mut self, reads: Reads) {
-        let Some(control) = &self.control else { return };
-        let mut total: u64 = 0;
-        for cursor::FileReads { file: _, bytes, payloads: _, metadata: _, cached: _ } in reads {
-            total = total.saturating_add(bytes);
-        }
-        let delta = total.saturating_sub(self.counted_bytes);
-        self.counted_bytes = total;
-        control.add_bytes_fetched(delta);
     }
 }
 

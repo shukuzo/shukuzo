@@ -84,7 +84,6 @@ impl Rows<Held> {
         pallet: &str,
         member: &str,
         head: u32,
-        _charge: &mut Charge,
     ) -> Result<Self> {
         let mut rows = client
             .declarations(
@@ -365,9 +364,10 @@ pub(crate) fn load_outers(
     trees: &[&Tree],
     definitions: &[Tree],
     operation: &'static str,
+    charge: &mut Charge,
 ) -> Result<(RangeInclusive<u32>, [Outer; 2])> {
     let needed = References::required(trees, definitions);
-    client.outers_at(state, needed).map_err(error::remote(operation))
+    client.outers_at(state, needed, charge).map_err(error::remote(operation))
 }
 
 pub(crate) fn selection(

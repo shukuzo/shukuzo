@@ -350,7 +350,7 @@ fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
             let name = &descriptor.entry;
             let history = storage::Declared::load(Arc::clone(&scope.client), name, head)?;
             let (chain, current) = history.point(name, head, &mut Charge::default())?;
-            let columns = storage::chain_shape(name, head, &chain)?;
+            let columns = storage::shape(name, 0..=head, &chain)?;
             Ok(Target::Entry { history, columns, current })
         }
         Function::Method(kind) => {
@@ -389,7 +389,8 @@ impl Scope {
         if time.is_null() {
             return Ok(None);
         }
-        let blocks = self.client.resolve(vec![instant(time)]).map_err(timestamp_error)?;
+        let blocks =
+            self.client.resolve(core::iter::once(Ok(instant(time))), error::remote("timestamp"))?;
         let [block] = blocks.as_slice() else { return Err(Failure::Malformed.into_error()) };
         Ok(Some(*block))
     }
@@ -412,46 +413,21 @@ impl Scope {
     }
 
     fn timestamps(&self, times: &ArrayRef) -> Result<UInt32Array> {
-        let mut blocks = UInt32Array::builder(times.len());
-        for start in (0..times.len()).step_by(TIMES) {
-            let end = (start + TIMES).min(times.len());
-            let mut instants = Vec::with_capacity(end - start);
-            for row in start..end {
-                if times.is_valid(row) {
-                    instants.push(instant(&ScalarValue::try_from_array(times, row)?));
-                }
-            }
-            let count = instants.len();
-            if count == 0 {
-                blocks.append_nulls(end - start);
-                continue;
-            }
-            let resolved = self.client.resolve(instants).map_err(timestamp_error)?;
-            if resolved.len() != count {
-                return Err(Failure::Malformed.into_error());
-            }
-            if count == end - start {
-                blocks.append_slice(&resolved);
-                continue;
-            }
-            let mut values = resolved.into_iter();
-            for row in start..end {
-                if times.is_valid(row) {
-                    blocks.append_option(values.next());
-                } else {
-                    blocks.append_null();
-                }
-            }
+        let instants = (0..times.len())
+            .filter(|&row| times.is_valid(row))
+            .map(|row| ScalarValue::try_from_array(times, row).map(|time| instant(&time)));
+        let resolved = self.client.resolve(instants, error::remote("timestamp"))?;
+        if resolved.len() != times.len() - times.null_count() {
+            return Err(Failure::Malformed.into_error());
         }
-        Ok(blocks.finish())
+        if times.null_count() == 0 {
+            return Ok(UInt32Array::from(resolved));
+        }
+        let mut values = resolved.into_iter();
+        Ok(UInt32Array::from_iter(
+            (0..times.len()).map(|row| if times.is_valid(row) { values.next() } else { None }),
+        ))
     }
-}
-
-/// Each instant carries an i128 and a length-prefixed decimal i64. Leave room for the envelope.
-const TIMES: usize = crate::boundary::MAX_REQUEST_BYTES / 64;
-
-fn timestamp_error(error: Failure) -> DataFusionError {
-    error::at(error, "timestamp")
 }
 
 fn instant(time: &ScalarValue) -> (i128, String) {

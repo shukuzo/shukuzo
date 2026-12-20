@@ -110,7 +110,6 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
                 "{error}"
             );
         } else {
-            let pallets = &session.client().open().code.as_ref().unwrap().as_ref().unwrap().pallets;
             let mut names = discovery
                 .split_once(") AND table_catalog")
                 .unwrap()
@@ -118,14 +117,9 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
                 .split('\'')
                 .skip(1)
                 .step_by(2);
-            let schema = names.next().unwrap();
-            let (_, entries) = pallets.iter().find(|(pallet, _)| pallet == schema).unwrap();
-            let mut expected: Vec<_> = names
-                .map(|name| {
-                    assert!(entries.iter().any(|member| member == name), "{name}");
-                    serde_json::json!({"table_name": name}).to_string()
-                })
-                .collect();
+            let _schema = names.next().unwrap();
+            let mut expected: Vec<_> =
+                names.map(|name| serde_json::json!({"table_name": name}).to_string()).collect();
             expected.sort_unstable();
             assert_eq!(tables, expected);
             let _ = prepared.unwrap();

@@ -8,22 +8,17 @@ use arrow::array::{
     StringBuilder, StructBuilder, UInt8Builder, UInt32Builder,
 };
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
-use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
+use datafusion::physical_plan::SendableRecordBatchStream;
 use shukuzo_core::decode::program::bytes;
 use shukuzo_core::memory::Charge;
 use shukuzo_store::code::declared::Execution;
 
 use crate::boundary::Client;
-use crate::relation::{self, UpperBound};
-use crate::session::execution::reader::Reader;
+use crate::metadata::column;
 use crate::{block, error, table};
 
-const HASH_WIDTH: i32 = 32;
 const API_WIDTH: i32 = 8;
 const API_BYTES: usize = 8;
 
@@ -37,7 +32,7 @@ pub(crate) fn fields() -> SchemaRef {
         Field::new("last_block", DataType::UInt32, false),
         Field::new("spec_name", DataType::Utf8, false),
         Field::new("spec_version", DataType::UInt32, false),
-        Field::new("code_hash", DataType::FixedSizeBinary(HASH_WIDTH), false),
+        Field::new("code_hash", DataType::FixedSizeBinary(block::HASH_WIDTH), false),
         Field::new("impl_name", DataType::Utf8, false),
         Field::new("authoring_version", DataType::UInt32, false),
         Field::new("impl_version", DataType::UInt32, false),
@@ -48,90 +43,13 @@ pub(crate) fn fields() -> SchemaRef {
     ]))
 }
 
-#[derive(Debug)]
-pub(crate) struct Runtimes {
-    client: Arc<Client>,
-    blocks: RangeInclusive<u32>,
-}
-
-pub(crate) fn table(client: Arc<Client>) -> Result<Runtimes> {
-    let state = client.open().starting_state.clone().map_err(error::remote("runtimes"))?;
-    let start = if state == 0 { 0 } else { state.saturating_add(1) };
-    let blocks = start..=client.open().head.number;
-    Ok(Runtimes { client, blocks })
-}
-
-#[tonic::async_trait]
-impl TableProvider for Runtimes {
-    fn schema(&self) -> SchemaRef {
-        fields()
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::View
-    }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&Expr],
-    ) -> Result<Vec<TableProviderFilterPushDown>> {
-        let mut support = Vec::with_capacity(filters.len());
-        for filter in filters {
-            support.push(
-                if block::exact_number_filter(filter, "first_block")
-                    || block::exact_number_filter(filter, "last_block")
-                {
-                    TableProviderFilterPushDown::Exact
-                } else {
-                    TableProviderFilterPushDown::Unsupported
-                },
-            );
-        }
-        Ok(support)
-    }
-
-    async fn scan(
-        &self,
-        _state: &dyn Session,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = match projection {
-            Some(indices) => Arc::new(fields().project(indices)?),
-            None => fields(),
-        };
-        let scan = Scan {
-            client: Arc::clone(&self.client),
-            blocks: self.blocks.clone(),
-            first: relation::block_bounds(
-                filters,
-                "first_block",
-                self.blocks.clone(),
-                UpperBound::Clamp,
-            ),
-            last: relation::block_bounds(
-                filters,
-                "last_block",
-                self.blocks.clone(),
-                UpperBound::Clamp,
-            ),
-            schema,
-        };
-        if scan.first.is_empty() || scan.last.is_empty() {
-            return Ok(Arc::new(EmptyExec::new(scan.schema)));
-        }
-        Ok(Arc::new(Reader::runtimes(scan, self.blocks.clone(), limit)))
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct Scan {
-    client: Arc<Client>,
-    blocks: RangeInclusive<u32>,
-    first: RangeInclusive<u32>,
-    last: RangeInclusive<u32>,
-    schema: SchemaRef,
+    pub client: Arc<Client>,
+    pub blocks: RangeInclusive<u32>,
+    pub first: RangeInclusive<u32>,
+    pub last: RangeInclusive<u32>,
+    pub schema: SchemaRef,
 }
 
 impl Scan {
@@ -281,10 +199,6 @@ fn builder(fields: &Fields, limit: usize, charge: &mut Charge) -> Result<StructB
         });
     }
     Ok(StructBuilder::new(fields.clone(), builders))
-}
-
-fn column<T: ArrayBuilder>(batch: &mut StructBuilder, index: usize) -> &mut T {
-    batch.field_builder(index).expect("the builder has the projected field's type")
 }
 
 fn apis(

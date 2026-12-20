@@ -1366,8 +1366,7 @@ async fn discovery_uses_the_same_body_schema_as_the_session_block() {
     assert_eq!(batches[0].num_rows(), 1);
     let schema = batches[0].column(4).as_binary::<i32>().value(0);
     let discovered =
-        Schema::try_from(SchemaResult { schema: prost::bytes::Bytes::copy_from_slice(schema) })
-            .unwrap();
+        Schema::try_from(SchemaResult { schema: bytes::Bytes::copy_from_slice(schema) }).unwrap();
     assert_eq!(discovered.fields(), described.fields());
     assert_eq!(described.fields().len(), BODY_COLUMNS.len());
     assert_eq!(names.num_rows(), BODY_COLUMNS.len());

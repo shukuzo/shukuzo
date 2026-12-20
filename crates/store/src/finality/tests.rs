@@ -2476,7 +2476,7 @@ fn import_target(
         body: shukuzo_test_support::history::empty_body(),
     };
     let preparation = crate::prepare::Backend::new(Arc::clone(store));
-    let _handed = preparation.hand_target(&header.hash(), target);
+    let _handed_guard = preparation.lock().hand_target(&header.hash(), target);
     let mut operation = store.begin_operation().unwrap();
     let _ = operation.reset_storage(storage, StateVersion::V1).map_err(Box::new)?;
     let final_block = NewBlockState::Final;

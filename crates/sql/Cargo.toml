@@ -28,6 +28,7 @@ arrow-flight.workspace = true
 flatbuffers.workspace = true
 tonic.workspace = true
 prost.workspace = true
+bytes.workspace = true
 arrow-json.workspace = true
 parquet = { workspace = true, features = ["arrow", "zstd"] }
 futures = { workspace = true, features = ["std", "executor"] }

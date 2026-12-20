@@ -152,11 +152,36 @@ impl Drop for Results {
     clippy::large_enum_variant,
     reason = "one handoff slot moves each block's prepared result; boxing adds an allocation per block"
 )]
-pub(crate) enum Handoff {
+enum Handoff {
     /// A checked execution result for the block's changes.
     Prepared(Prepared),
     /// The state of a sync target, imported in place of its pairs.
     Target(Target),
+}
+
+/// Only the import permit can fill the store's handoff slot.
+#[derive(Default)]
+pub(crate) struct Slot(Mutex<Option<(H256, Handoff)>>);
+
+impl Slot {
+    pub(crate) fn take(&self, hash: &H256) -> Option<Prepared> {
+        let mut slot = self.0.lock();
+        match slot.take()? {
+            (key, Handoff::Prepared(result)) if key == *hash => Some(result),
+            other => {
+                *slot = Some(other);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn target(&self) -> Option<(H256, Target)> {
+        let slot = self.0.lock();
+        match slot.as_ref()? {
+            (hash, Handoff::Target(target)) => Some((*hash, target.clone())),
+            (_, Handoff::Prepared(_)) => None,
+        }
+    }
 }
 
 /// A declared source of a sync target's state, which its import takes in place of the SDK
@@ -219,48 +244,53 @@ impl Backend {
         Arc::new(Self { store, active: Mutex::new(None) })
     }
     /// Waits for the preceding block's preparation and GRANDPA/Client import, including backpressure.
-    /// The caller holds this guard through publication and the inner import's return.
-    pub fn lock(&self) -> MutexGuard<'_, ()> {
-        self.store.core().preparing.lock()
+    pub fn lock(&self) -> Permit<'_> {
+        Permit { store: &self.store, guard: self.store.core().preparing.lock() }
     }
     /// The caller serializes this private importer's runtime calls through its preparation lock.
     pub fn scope(&self) -> Scope<'_> {
         Scope::new(&self.active, self.store.core())
     }
+}
+
+/// Serializes one import through the inner client's return, with or without a handoff.
+#[clippy::has_significant_drop]
+#[derive(Debug)]
+pub struct Permit<'store> {
+    store: &'store Store,
+    #[expect(dead_code, reason = "holds the import lock until the permit or handoff drops")]
+    guard: MutexGuard<'store, ()>,
+}
+
+impl<'store> Permit<'store> {
     /// Hands the checked result to the state import of the block `hash` names.
-    pub fn publish(&self, hash: &H256, result: Prepared) -> Handed<'_> {
+    pub fn publish(self, hash: &H256, result: Prepared) -> Handed<'store> {
         self.hand(hash, Handoff::Prepared(result))
     }
     /// Hands the target's state to the state import of the block `hash` names.
-    pub fn hand_target(&self, hash: &H256, target: Target) -> Handed<'_> {
+    pub fn hand_target(self, hash: &H256, target: Target) -> Handed<'store> {
         self.hand(hash, Handoff::Target(target))
     }
-    fn hand(&self, hash: &H256, handoff: Handoff) -> Handed<'_> {
-        let mut handed = self.store.core().prepared.lock();
-        // reason: the handoff ends before the Store's preparation lock is released.
-        assert!(handed.is_none(), "one handoff per prepared import");
-        *handed = Some((*hash, handoff));
-        drop(handed);
-        self.store.core().report(&crate::sync::Event::ResultHeld);
-        Handed { store: &self.store }
+    fn hand(self, hash: &H256, handoff: Handoff) -> Handed<'store> {
+        let core = self.store.core();
+        *core.prepared.0.lock() = Some((*hash, handoff));
+        let handed = Handed(self);
+        core.report(&crate::sync::Event::ResultHeld);
+        handed
     }
 }
 
-/// Takes back the handed result when dropped.
+/// Takes back any unclaimed result before releasing the import permit.
 #[clippy::has_significant_drop]
-pub struct Handed<'store> {
-    store: &'store Store,
-}
-impl fmt::Debug for Handed<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Handed").finish_non_exhaustive()
-    }
-}
+#[derive(Debug)]
+pub struct Handed<'store>(Permit<'store>);
+
 impl Drop for Handed<'_> {
     fn drop(&mut self) {
-        let taken = self.store.core().prepared.lock().take();
+        let core = self.0.store.core();
+        let taken = core.prepared.0.lock().take();
         if taken.is_some() {
-            self.store.core().report(&crate::sync::Event::ResultReleased);
+            core.report(&crate::sync::Event::ResultReleased);
         }
     }
 }
@@ -457,7 +487,7 @@ mod tests {
         assert_ne!(expected_v1, expected_child_parent);
 
         let backend = crate::prepare::Backend::new(Arc::clone(&store));
-        let _lock = backend.lock();
+        let _preparing_guard = backend.lock();
         let scope = backend.scope();
         let state = backend.state_at(genesis.hash(), TrieCacheContext::Untrusted).unwrap();
         let before = crate::sync::testing::counts(&store).root_updates;
@@ -520,7 +550,7 @@ mod tests {
     fn preparation_scope_drops_results_on_finish_and_unwind() {
         let (_directory, store) = crate::store::tests::history::starting();
         let backend = crate::prepare::Backend::new(Arc::clone(&store));
-        let _lock = backend.lock();
+        let _preparing_guard = backend.lock();
         for ending in [End::Drop, End::Finished, End::Unwind] {
             let scope = backend.scope();
             let state = backend
@@ -557,7 +587,7 @@ mod tests {
     fn unclaimed_prepared_result_drops_before_import_unlocks() {
         let (_directory, store) = crate::store::tests::history::starting();
         let backend = crate::prepare::Backend::new(Arc::clone(&store));
-        let _lock = backend.lock();
+        let permit = backend.lock();
         let scope = backend.scope();
         let state =
             backend.state_at(store.chain().genesis_hash(), TrieCacheContext::Untrusted).unwrap();
@@ -568,11 +598,14 @@ mod tests {
         );
         let prepared = scope.finish().unwrap();
         assert_eq!(crate::sync::testing::counts(&store).active_preparations, 0);
-        let publication = backend.publish(&H256::repeat_byte(9), prepared);
+        let publication = permit.publish(&H256::repeat_byte(9), prepared);
         assert_eq!(crate::sync::testing::counts(&store).root_results_held, 1);
+        assert!(store.core().prepared.take(&H256::zero()).is_none());
+        assert!(store.core().preparing.is_locked());
         drop(publication);
         assert_eq!(crate::sync::testing::counts(&store).root_results_held, 0);
-        assert!(store.core().preparing.is_locked());
+        assert!(store.core().prepared.0.lock().is_none());
+        assert!(!store.core().preparing.is_locked());
     }
 
     /// A streamed warp target imports only the completed state its preparation handed over for its
@@ -619,7 +652,9 @@ mod tests {
         // differed.
         let received = || crate::prepare::Target::Received(Arc::clone(&completed));
         {
-            let _handed = preparation.hand_target(&H256::repeat_byte(9), received());
+            let hash = H256::repeat_byte(9);
+            let _handed_guard = preparation.lock().hand_target(&hash, received());
+            assert!(store.core().prepared.take(&hash).is_none());
             let mut operation = store.begin_operation().unwrap();
             assert!(matches!(
                 operation.reset_storage(only(code.clone()), StateVersion::V1),
@@ -632,14 +667,14 @@ mod tests {
             (only(vec![0; 8]), crate::StoreError::ImportedCode { block }),
             (keyed, crate::StoreError::ImportedKeys { block }),
         ] {
-            let _handed = preparation.hand_target(&target.hash(), received());
+            let _handed_guard = preparation.lock().hand_target(&target.hash(), received());
             let mut operation = store.begin_operation().unwrap();
             let refused = operation.reset_storage(storage, StateVersion::V1).unwrap_err();
             assert_eq!(refused.to_string(), sp_blockchain::Error::from(refusal).to_string());
         }
         // A best header has no proof yet, even if its hash and every state row agree.
         {
-            let _handed = preparation.hand_target(&target.hash(), received());
+            let _handed_guard = preparation.lock().hand_target(&target.hash(), received());
             let mut operation = store.begin_operation().unwrap();
             let _ = operation.reset_storage(only(code.clone()), StateVersion::V1).unwrap();
             operation
@@ -660,7 +695,7 @@ mod tests {
         let mut wrong = target.clone();
         wrong.state_root = H256::zero();
         for other in [headers[3].clone(), fork, wrong] {
-            let _handed = preparation.hand_target(&target.hash(), received());
+            let _handed_guard = preparation.lock().hand_target(&target.hash(), received());
             let mut operation = store.begin_operation().unwrap();
             assert_eq!(
                 operation.reset_storage(only(code.clone()), StateVersion::V1).unwrap(),
@@ -672,7 +707,7 @@ mod tests {
             assert!(store.commit_operation(operation).is_err());
         }
         assert_eq!(store.info().finalized_state, None);
-        let _handed = preparation.hand_target(&target.hash(), received());
+        let _handed_guard = preparation.lock().hand_target(&target.hash(), received());
         let mut operation = store.begin_operation().unwrap();
         let _ = operation.reset_storage(only(code.clone()), StateVersion::V1).unwrap();
         operation

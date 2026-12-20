@@ -224,8 +224,7 @@ pub(crate) fn hold(held: &Held, inputs: &Inputs, blocks: RangeInclusive<usize>) 
 pub(crate) fn hold_block(store: &Arc<Store>, header: &Header, changes: &StorageCollection) {
     let preparing = prepare::Backend::new(Arc::clone(store));
     let (changes, prepared) = ingestion::prepare(&preparing, header, changes);
-    let _preparing = preparing.lock();
-    let _published = preparing.publish(&header.hash(), prepared);
+    let _published_guard = preparing.lock().publish(&header.hash(), prepared);
     let _import = store.import_lock().write();
     ingestion::import(&**store, header.clone(), changes, NewBlockState::Best);
 }

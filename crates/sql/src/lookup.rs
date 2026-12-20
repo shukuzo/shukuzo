@@ -134,7 +134,6 @@ impl Prepared {
             index,
             blocks,
             prefix,
-            counted: 0,
             names: None,
             previous: None,
             scan,
@@ -232,7 +231,6 @@ pub(crate) struct PostingCursor {
     index: Capture,
     blocks: RangeInclusive<u32>,
     prefix: Vec<u8>,
-    counted: u64,
     names: Option<(RangeInclusive<u32>, Arc<Definition>, Charge)>,
     previous: Option<(Arc<Definition>, Charge)>,
     scan: Charge,
@@ -246,6 +244,23 @@ impl PostingCursor {
 
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.prefix
+    }
+
+    pub(crate) fn rows(
+        &self,
+        limit: NonZeroU32,
+        charge: &mut Charge,
+    ) -> Result<Vec<(file::Row, bool)>> {
+        let (batch, read) = self.index.client.postings(self.index.id, limit).map_err(failure)?;
+        if let Some(control) = &self.control {
+            control.add_bytes_fetched(read);
+        }
+        let mut bytes = batch.0.capacity() * size_of::<(file::Row, bool)>();
+        for (row, _) in &batch.0 {
+            bytes += row.capacity();
+        }
+        charge.resize(bytes).map_err(memory)?;
+        Ok(batch.0)
     }
 
     pub(crate) fn source_name(
@@ -284,24 +299,6 @@ impl PostingCursor {
             .iter()
             .find(|(name, _)| name.prefix.as_slice() == prefix)
             .map(|(name, _)| (name.pallet.as_str(), name.name.as_str())))
-    }
-
-    pub(crate) fn rows(
-        &mut self,
-        limit: NonZeroU32,
-        charge: &mut Charge,
-    ) -> Result<Vec<(file::Row, bool)>> {
-        let (batch, total) = self.index.client.postings(self.index.id, limit).map_err(failure)?;
-        if let Some(control) = &self.control {
-            control.add_bytes_fetched(total.saturating_sub(self.counted));
-        }
-        self.counted = total;
-        let mut bytes = batch.0.capacity() * size_of::<(file::Row, bool)>();
-        for (row, _) in &batch.0 {
-            bytes += row.capacity();
-        }
-        charge.resize(bytes).map_err(memory)?;
-        Ok(batch.0)
     }
 
     pub(crate) fn grouped<T>(mut self) -> GroupedCursor<T> {
@@ -386,7 +383,7 @@ fn encode(
     let encoding = declarations.encoding(&mut scratch).map_err(error::external("lookup"))?;
     let typed = literal(value, encoding.field(), &mut scratch)
         .map_err(|error| error.context(format!("invalid lookup value at block {block}")))?;
-    let ss58 = crate::tables::format(&index.client);
+    let ss58 = index.client.format();
     let [_, Some(prefix)] =
         encoding.prefixes(typed.as_ref(), 0, ss58, charge).map_err(error::external("lookup"))?
     else {

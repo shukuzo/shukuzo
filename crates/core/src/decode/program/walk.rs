@@ -135,13 +135,22 @@ impl Decode for Stored {
     fn decode<I: parity_scale_codec::Input>(
         input: &mut I,
     ) -> Result<Self, parity_scale_codec::Error> {
-        let bytes = Vec::<u8>::decode(input)?;
-        Self::read(&bytes, &mut Charge::default())
+        let length = parity_scale_codec::Compact::<u32>::decode(input)?;
+        let header = Header::decode(input)?;
+        let bytes = program::to_usize(length.0)
+            .checked_sub(header.encoded_size())
+            .ok_or("invalid outer length")?;
+        input.on_before_alloc_mem(Self::FIXED_BYTES)?;
+        let graph = parity_scale_codec::decode_vec_with_len(input, bytes)?;
+        Self::checked(header, graph.into_boxed_slice(), length)
             .map_err(|_error| parity_scale_codec::Error::from("invalid stored outer"))
     }
 }
 
 impl Stored {
+    const FIXED_BYTES: usize =
+        size_of::<StoredWalks>() + 2 * size_of::<usize>() + size_of::<[Option<u8>; TAGS]>();
+
     /// Decodes a stored outer declaration's header and builds its UTF-8-checked label table once.
     pub fn read(bytes: &[u8], charge: &mut Charge) -> Result<Self, DecodeError> {
         let (mut rest, mut scratch) = (bytes, charge.split(0));
@@ -150,33 +159,7 @@ impl Stored {
             |count| scratch.grow(count).map_err(DecodeError::Memory),
             |_error| invalid(),
         )?;
-        if rest.is_empty() {
-            return Err(invalid());
-        }
-        let mut by_tag = Box::new([None; TAGS]);
-        for (index, &(tag, _, arms)) in header.pallets.iter().enumerate() {
-            let slot = by_tag.get_mut(usize::from(tag)).expect("tag byte fits in table");
-            if slot.replace(u8::try_from(index).map_err(|_error| invalid())?).is_some() {
-                return Err(invalid());
-            }
-            if let Some(span) = arms {
-                let Some(slice) = span.range().and_then(|range| header.arms.get(range)) else {
-                    return Err(invalid());
-                };
-                if slice.array_windows::<2>().any(|[previous, next]| next.0 <= previous.0) {
-                    return Err(invalid());
-                }
-            }
-        }
-        let names = header.pallets.iter().map(|(_, name, _)| name);
-        for span in names.chain(header.arms.iter().map(|(_, name)| name)) {
-            if span.range().and_then(|range| header.text.get(range)).is_none() {
-                return Err(invalid());
-            }
-        }
-        let held = size_of::<StoredWalks>()
-            + 2 * size_of::<usize>()
-            + size_of::<[Option<u8>; TAGS]>()
+        let held = Self::FIXED_BYTES
             + rest.len()
             + header.text.capacity()
             + header.pallets.capacity() * size_of::<(u8, Span, Option<Span>)>()
@@ -185,7 +168,7 @@ impl Stored {
         admission::reserve(charge, held)?;
         let length =
             parity_scale_codec::Compact(u32::try_from(bytes.len()).map_err(|_error| invalid())?);
-        Ok(Self(Arc::new(StoredWalks { header, graph: Box::from(rest), by_tag, length })))
+        Self::checked(header, Box::from(rest), length)
     }
 
     /// The other declaration needed to link this walk.
@@ -256,6 +239,38 @@ impl Stored {
             }
         };
         self.text(span)
+    }
+
+    fn checked(
+        header: Header,
+        graph: Box<[u8]>,
+        length: parity_scale_codec::Compact<u32>,
+    ) -> Result<Self, DecodeError> {
+        if graph.is_empty() {
+            return Err(invalid());
+        }
+        let mut by_tag = Box::new([None; TAGS]);
+        for (index, &(tag, _, arms)) in header.pallets.iter().enumerate() {
+            let slot = by_tag.get_mut(usize::from(tag)).expect("tag byte fits in table");
+            if slot.replace(u8::try_from(index).map_err(|_error| invalid())?).is_some() {
+                return Err(invalid());
+            }
+            if let Some(span) = arms {
+                let Some(slice) = span.range().and_then(|range| header.arms.get(range)) else {
+                    return Err(invalid());
+                };
+                if slice.array_windows::<2>().any(|[previous, next]| next.0 <= previous.0) {
+                    return Err(invalid());
+                }
+            }
+        }
+        let names = header.pallets.iter().map(|(_, name, _)| name);
+        for span in names.chain(header.arms.iter().map(|(_, name)| name)) {
+            if span.range().and_then(|range| header.text.get(range)).is_none() {
+                return Err(invalid());
+            }
+        }
+        Ok(Self(Arc::new(StoredWalks { header, graph, by_tag, length })))
     }
 
     fn pallet(&self, tag: u8) -> Option<(u32, Option<Span>)> {

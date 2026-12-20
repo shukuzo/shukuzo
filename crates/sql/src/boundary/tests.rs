@@ -28,6 +28,23 @@ pub(crate) fn drain() {
     }
 }
 
+impl Client {
+    pub(crate) fn connect(socket: UnixStream) -> Result<Option<Self>, Failure> {
+        Ok(Self::connect_declaration(socket)?.client)
+    }
+}
+
+fn serve(socket: Arc<UnixStream>, publication: Option<Publication>) -> Result<(), Failure> {
+    let mut frames = Frames::new(Arc::clone(&socket), |socket| socket);
+    let open = publication.as_ref().map(|publication| &*publication.open);
+    send_reply(&mut frames, &Ok(Init { ss58_format: None, open, head_form_hash: None }))?;
+    let Some(publication) = publication else { return Ok(()) };
+    let reader = Arc::clone(&socket);
+    let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));
+    let mut node = Node::try_new(publication, budget, frames.pass())?;
+    serve_requests(&mut node, &reader, &mut frames, None)
+}
+
 fn loopback_view(
     view: ReadView,
     at: Option<&BlockId<Block>>,
@@ -40,7 +57,7 @@ fn loopback_view(
     let handle = std::thread::Builder::new()
         .name(String::from("shukuzo-boundary-test"))
         .spawn(move || {
-            let _ = serve(server, |socket| socket, publication);
+            let _ = serve(server, publication);
         })
         .map_err(|error| Failure::from(error).into_error())?;
     let connected =
@@ -102,10 +119,7 @@ fn socket_pair(
     publication: Publication,
 ) -> (UnixStream, std::thread::JoinHandle<Result<(), Failure>>) {
     let (client, server) = UnixStream::pair().unwrap();
-    (
-        client,
-        std::thread::spawn(move || serve(Arc::new(server), |socket| socket, Some(publication))),
-    )
+    (client, std::thread::spawn(move || serve(Arc::new(server), Some(publication))))
 }
 
 pub(crate) fn extrinsic() -> Vec<u8> {
@@ -217,8 +231,15 @@ fn a_short_prefix_and_a_broken_pipe_both_end_the_call() {
 fn the_decoded_request_fits_the_same_account_as_its_frame() {
     let (_directory, store, _, _) = crate::history::tests::store(8, None);
     let baseline = Arc::strong_count(&store);
-    let (socket, server) = pair(store.read_view());
-    let client = Client::connect(socket).unwrap().unwrap();
+    let captured = publication(store.read_view());
+    let (socket, worker) = UnixStream::pair().unwrap();
+    let (peer, answer) = UnixStream::pair().unwrap();
+    let server = std::thread::spawn(move || {
+        serve_flight_call(Arc::new(worker), |socket| socket, &Arc::new(answer), None, captured)
+    });
+    let mut flight = FlightWire::new(peer);
+    flight.send_task(&Task::Prepare { sql: String::from("SELECT 1") }).unwrap();
+    let (client, _) = Client::connect_work(socket).unwrap();
     let id = client.history(history()).unwrap();
     let mut wide_prefix = prefix();
     wide_prefix.resize(1 << 20, 0);
@@ -243,8 +264,39 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
     let request = (request, 0_u8);
     assert!(request.encoded_size() < MAX_REQUEST_BYTES);
     assert_eq!(call_wire::<(), _>(&mut client.wire.lock(), &request), Err(Failure::Limit));
-    assert_eq!(server.join().unwrap(), Err(Failure::Limit));
+    let status = crate::flight::failure_status(flight.next_answer().unwrap_err());
+    assert_eq!(status.code(), Code::ResourceExhausted);
+    server.join().unwrap().unwrap();
     assert_eq!(Arc::strong_count(&store), baseline);
+}
+
+#[test]
+fn point_batches_preserve_order_across_the_frame_limit() {
+    let (_directory, store) = populated();
+    let (socket, server) = socket_pair(store);
+    let requests = crate::probe::tests::Watch::requests(&socket);
+    let client = Client::connect(socket).unwrap().unwrap();
+    let wide = vec![7; MAX_REQUEST_BYTES / 2];
+    let key = key();
+    let pairs = [(Some(wide.as_slice()), LAST), (Some(&wide), LAST), (Some(&key), LAST)];
+    let fetch = |owner| {
+        crate::history::as_of_pairs(&client, &entry(), &pairs, Provenance::Applied, owner, None)
+    };
+    let tight = Arc::new(Budget::try_new(MAX_REQUEST_BYTES).unwrap());
+    let mut denied = tight.charge(0).unwrap();
+    let refusal = fetch(&mut denied).unwrap_err();
+    assert_eq!(Status::from(crate::error::wording(&refusal)).code(), Code::ResourceExhausted);
+    assert_eq!(requests.passes(), 0);
+    assert_eq!(tight.remaining(), tight.limit());
+
+    let budget = Arc::new(Budget::try_new(2 * MAX_REQUEST_BYTES).unwrap());
+    let mut owner = budget.charge(0).unwrap();
+    let rows = fetch(&mut owner).unwrap();
+    let [None, None, Some(row)] = rows.as_slice() else { panic!("out of order: {rows:?}") };
+    assert_eq!(owner.bytes(), size_of_val(rows.as_slice()) + row.capacity());
+    assert_eq!(requests.passes(), 2);
+    drop(client);
+    server.join().unwrap().unwrap();
 }
 
 #[test]
@@ -375,3 +427,26 @@ fn stateless_scan_and_state_drop_views_between_requests() {
 }
 
 mod state;
+
+#[test]
+fn stored_layout_charges_the_tag_table_to_the_reply() {
+    let header = (None::<bool>, "", 0_u8, 0_u8);
+    let bytes = (header, 1_u8).encode();
+    let layout = Stored::read(&bytes, &mut Charge::default()).unwrap();
+    let reply = (0..=1_u32, [Some(layout), None]).encode();
+    let budget = Arc::new(Budget::try_new(128).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    let result: Answer<Outers> = charged_reply(&reply, &mut charge);
+    assert!(matches!(result, Err(Failure::Limit)), "{result:?}");
+
+    let budget = Arc::new(Budget::try_new(4096).unwrap());
+    let mut owner = budget.charge(0).unwrap();
+    let retained = {
+        let (_, layouts): <Outers as Reply>::Value = charged_reply(&reply, &mut owner).unwrap();
+        layouts[0].clone().unwrap()
+    };
+    assert!(owner.bytes() > 128);
+    assert_eq!(budget.remaining(), budget.limit() - owner.bytes());
+    drop((retained, owner));
+    assert_eq!(budget.remaining(), budget.limit());
+}

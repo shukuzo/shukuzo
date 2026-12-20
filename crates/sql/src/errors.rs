@@ -47,13 +47,7 @@ pub(crate) struct Errors {
 
 impl Errors {
     pub(crate) fn new(client: &Arc<Client>, point: ResolutionPoint, charge: Charge) -> Self {
-        Self {
-            client: Arc::clone(client),
-            ss58: crate::tables::format(client),
-            point,
-            cached: None,
-            charge,
-        }
+        Self { client: Arc::clone(client), ss58: client.format(), point, cached: None, charge }
     }
 
     pub(crate) fn as_resolver(&mut self) -> &mut dyn ErrorResolver {

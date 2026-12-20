@@ -60,8 +60,7 @@ fn batches() {
                     let header = finalized.header();
                     let preparing = prepare::Backend::new(Arc::clone(&held.store));
                     let (changes, prepared) = prepare(&preparing, header, writes);
-                    let _preparing = preparing.lock();
-                    let _published = preparing.publish(&header.hash(), prepared);
+                    let _published_guard = preparing.lock().publish(&header.hash(), prepared);
                     let _import = held.store.import_lock().write();
                     import(&*held.store, header.clone(), changes, NewBlockState::Best);
                 }
@@ -146,8 +145,7 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
         || {
             let (held, preparing, changes, prepared) = followed_inputs.next().unwrap();
             {
-                let _preparing = preparing.lock();
-                let _published = preparing.publish(&header.hash(), prepared);
+                let _published_guard = preparing.lock().publish(&header.hash(), prepared);
                 let _import = held.store.import_lock().write();
                 import(&*held.store, header.clone(), changes, NewBlockState::Best);
             }

@@ -605,7 +605,7 @@ impl Input {
         }
         if let Some(direct) = direct {
             let shape = fold.finish(start, &mut scratch).map_err(error::external("events"))?;
-            let ss58 = crate::tables::format(&statement.client);
+            let ss58 = statement.client.format();
             let (selection, _owner) =
                 shape.finish(FieldMode::Public).map_err(error::external("events"))?;
             input.record = Some((selection.with_ss58(ss58), direct));

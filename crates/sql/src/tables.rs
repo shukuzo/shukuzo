@@ -39,32 +39,16 @@ use shukuzo_store::code::declared::Kind;
 use shukuzo_store::import::Occurrence;
 use sp_core::storage::well_known_keys;
 
-use crate::boundary::{self, Client};
+use crate::boundary::Client;
 use crate::relation::{self, Fixed, UpperBound};
 use crate::session::Relations;
-use crate::{block, call, calls, error, events, history, lookup, runtime, status, storage, table};
-
-/// The length of a runtime code hash, in bytes.
-const CODE_HASH_BYTES: usize = 32;
+use crate::{block, call, calls, error, events, history, lookup, status, storage, table};
 
 /// Genesis supplies initial storage. The first block to execute is its successor.
 const FIRST_EXECUTED_BLOCK: u32 = 1;
 
 /// Table functions registered on every session.
 pub(crate) const FUNCTIONS: [&str; 2] = ["events", crate::index::NAME];
-
-/// The head's execution code: its hash and declared pallet/storage entry names.
-#[derive(Debug, parity_scale_codec::Decode, parity_scale_codec::Encode)]
-pub struct HeadCode {
-    /// Hash of the code that executed this head.
-    pub hash: [u8; CODE_HASH_BYTES],
-    /// Pallets and their declared storage entries.
-    pub pallets: Vec<(String, Vec<String>)>,
-}
-
-pub(crate) fn format(client: &Client) -> Option<shukuzo_core::ss58::Format> {
-    crate::ss58::format(client.open().ss58_format.map(sp_core::crypto::Ss58AddressFormat::from))
-}
 
 /// A statement and the publication that supplies its relations.
 pub(crate) struct Statement {
@@ -83,50 +67,40 @@ impl fmt::Debug for Statement {
     }
 }
 
-/// The declaration client bound for one statement over a catalogue's pallet schemas.
-pub(crate) struct CatalogSource {
-    client: parking_lot::Mutex<Option<Arc<Client>>>,
-}
-
-impl fmt::Debug for CatalogSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CatalogSource").finish_non_exhaustive()
-    }
-}
-
-impl CatalogSource {
-    pub(crate) fn bind(&self, client: Arc<Client>) {
-        *self.client.lock() = Some(client);
-    }
-}
-
 /// A pallet's declared relations: their fields, for declarations and planning alike.
 #[derive(Clone, Copy)]
 pub(crate) enum Catalog {
     Chain,
     Changes,
+    Arm(ArmCatalog),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArmCatalog {
     Calls,
     Events,
 }
 
 impl Catalog {
-    pub(crate) fn arm(reference: &TableReference) -> Option<Self> {
+    pub(crate) fn arm(reference: &TableReference) -> Option<ArmCatalog> {
         let name = reference.catalog()?;
-        [Self::Calls, Self::Events].into_iter().find(|catalog| catalog.name() == name)
+        [ArmCatalog::Calls, ArmCatalog::Events]
+            .into_iter()
+            .find(|&catalog| Self::Arm(catalog).name() == name)
     }
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Chain => "chain",
             Self::Changes => "changes",
-            Self::Calls => "calls",
-            Self::Events => "events",
+            Self::Arm(ArmCatalog::Calls) => "calls",
+            Self::Arm(ArmCatalog::Events) => "events",
         }
     }
 }
 
 struct PalletSchema {
-    source: Arc<CatalogSource>,
+    versions: Arc<crate::session::planner::VersionPlanner>,
     pallet: Arc<str>,
     members: Arc<BTreeSet<String>>,
     catalog: Catalog,
@@ -289,32 +263,6 @@ impl TableFunctionImpl for TableFunction {
     }
 }
 
-/// Records `name`, refused when another object of the catalog already has it.
-fn reserve(names: &mut BTreeSet<TableReference>, name: &TableReference) -> Result<()> {
-    if !names.insert(name.clone()) {
-        return Err(DataFusionError::Plan(format!("SQL object {name} is declared more than once")));
-    }
-    Ok(())
-}
-
-/// Validates that the head's execution code declares no duplicate or reserved pallet/entry names.
-pub(crate) fn check_head_code(open: &boundary::Open, default_schema: &str) -> Result<()> {
-    let reserved =
-        [TableReference::bare(default_schema), TableReference::bare("information_schema")];
-    let mut head = BTreeSet::from(reserved);
-    let pallets = match &open.code {
-        Ok(Some(code)) => code.pallets.as_slice(),
-        Ok(None) | Err(_) => &[],
-    };
-    for (pallet, entries) in pallets {
-        reserve(&mut head, &TableReference::bare(pallet.as_str()))?;
-        for entry in entries {
-            reserve(&mut head, &TableReference::partial(pallet.as_str(), entry.as_str()))?;
-        }
-    }
-    Ok(())
-}
-
 fn extrinsics_schema(client: &Client, block: u32, charge: &mut Charge) -> Result<SchemaRef> {
     let fields = storage::envelope_fields(client, block, charge)?;
     Ok(block::time::fields(&table::body_fields(&fields)))
@@ -366,15 +314,11 @@ pub(crate) fn declare(
     default_catalog: &str,
     default_schema: &str,
     client: &Client,
-) -> Result<(MemoryCatalogProviderList, call::Functions, Arc<CatalogSource>)> {
-    let source = Arc::new(CatalogSource { client: parking_lot::Mutex::new(None) });
+    versions: &Arc<crate::session::planner::VersionPlanner>,
+) -> Result<(MemoryCatalogProviderList, call::Functions)> {
     let fixed = fixed_schema(client)?;
     let schemas = MemoryCatalogProvider::new();
     let _ = schemas.register_schema(default_schema, Arc::new(fixed))?;
-    check_head_code(client.open(), default_schema)?;
-    let reserved =
-        [TableReference::bare(default_schema), TableReference::bare("information_schema")];
-    let mut names = BTreeSet::from(reserved);
     let changes = MemoryCatalogProvider::new();
     let mut functions = call::Functions::default();
     let last = client.open().head.number;
@@ -383,12 +327,16 @@ pub(crate) fn declare(
         client.declared_names(Kind::Storage, state..=state).map_err(error::remote("tables"))?;
     for (pallet, members) in declared {
         let pallet: Arc<str> = Arc::from(pallet);
-        reserve(&mut names, &TableReference::bare(Arc::clone(&pallet)))?;
+        if pallet.as_ref() == "information_schema" || pallet.as_ref() == default_schema {
+            return Err(DataFusionError::Plan(format!(
+                "SQL object {pallet} is declared more than once"
+            )));
+        }
         functions.declare(call::Function::Entry, &pallet, &members);
         let members = Arc::new(members);
         for (catalog, family) in [(&schemas, Catalog::Chain), (&changes, Catalog::Changes)] {
             let schema = PalletSchema {
-                source: Arc::clone(&source),
+                versions: Arc::clone(versions),
                 pallet: Arc::clone(&pallet),
                 members: Arc::clone(&members),
                 catalog: family,
@@ -401,7 +349,10 @@ pub(crate) fn declare(
     let catalogs = MemoryCatalogProviderList::new();
     let _ = catalogs.register_catalog(String::from(default_catalog), Arc::new(schemas));
     let _ = catalogs.register_catalog(String::from(Catalog::Changes.name()), Arc::new(changes));
-    for (kind, family) in [(Kind::Call, Catalog::Calls), (Kind::Event, Catalog::Events)] {
+    for (kind, family) in [
+        (Kind::Call, Catalog::Arm(ArmCatalog::Calls)),
+        (Kind::Event, Catalog::Arm(ArmCatalog::Events)),
+    ] {
         let catalog = MemoryCatalogProvider::new();
         for (pallet, members) in
             client.declared_names(kind, state..=state).map_err(error::remote("tables"))?
@@ -410,7 +361,7 @@ pub(crate) fn declare(
                 continue;
             }
             let schema = PalletSchema {
-                source: Arc::clone(&source),
+                versions: Arc::clone(versions),
                 pallet: Arc::from(pallet.as_str()),
                 members: Arc::new(members),
                 catalog: family,
@@ -420,7 +371,7 @@ pub(crate) fn declare(
         }
         let _ = catalogs.register_catalog(String::from(family.name()), Arc::new(catalog));
     }
-    Ok((catalogs, functions, source))
+    Ok((catalogs, functions))
 }
 
 impl PalletSchema {
@@ -434,28 +385,29 @@ impl PalletSchema {
         let pallet = Arc::clone(&self.pallet);
         let entry = match self.catalog {
             Catalog::Chain => TableReference::partial(pallet, name),
-            Catalog::Changes | Catalog::Calls | Catalog::Events => {
+            Catalog::Changes | Catalog::Arm(_) => {
                 TableReference::full(self.catalog.name(), pallet, name)
             }
         };
-        let Some(client) = self.source.client.lock().clone() else {
+        let Some(statement) = self.versions.statement() else {
             return Err(DataFusionError::Internal(String::from(
-                "catalog schema read without a bound statement client",
+                "catalogue has no bound statement",
             )));
         };
+        let client = &statement.client;
         let (_, [execution, _]) = client.open().declaration_key;
         let head = storage::Rows::first_block(execution.expect("a listed name has a runtime"));
         let mut charge = Charge::default();
-        if let Catalog::Calls | Catalog::Events = self.catalog {
+        if let Catalog::Arm(family) = self.catalog {
             let arm = calls::Arm { name: entry, at: head };
-            let table = arm_table(&client, self.catalog, &arm, None, &mut charge)?;
+            let table = arm_table(client, family, &arm, None, &mut charge)?;
             let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
             return Ok(Some(table));
         }
-        let history = storage::Declared::load(client, &entry, head)?;
+        let history = storage::Declared::load(Arc::clone(client), &entry, head)?;
         let (chain, own) = history.point(&entry, head, &mut charge)?;
         if matches!(self.catalog, Catalog::Changes) {
-            let fields = storage::chain_shape(&entry, head, &chain)?.fields();
+            let fields = storage::shape(&entry, 0..=head, &chain)?.fields();
             let table: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
                 ScanKind::Changes { upper: None },
                 block::time::fields(&fields),
@@ -463,7 +415,7 @@ impl PalletSchema {
             let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
             return Ok(Some(table));
         }
-        let aligned = storage::point_shape(&entry, &chain, head)?;
+        let aligned = storage::shape(&entry, head..=head, &chain)?;
         let fields = block::time::fields(&aligned.fields());
         let constraints = point_constraints(&own);
         let uncached: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
@@ -482,21 +434,20 @@ impl PalletSchema {
 
 fn arm_table(
     client: &Client,
-    catalog: Catalog,
+    catalog: ArmCatalog,
     arm: &calls::Arm,
     upper: Option<u32>,
     charge: &mut Charge,
 ) -> Result<Arc<dyn TableProvider>> {
     let (kind, fields) = match catalog {
-        Catalog::Events => {
+        ArmCatalog::Events => {
             let fields = events::fields(client, arm.at, Some(arm), charge)?;
             (ScanKind::Events { upper }, block::time::fields(&fields))
         }
-        Catalog::Calls => {
+        ArmCatalog::Calls => {
             let fields = calls::fields(client, arm.at, Some(arm), charge)?;
             (ScanKind::Calls { upper }, fields)
         }
-        Catalog::Changes | Catalog::Chain => unreachable!("a storage name does not name an arm"),
     };
     Ok(Arc::new(CatalogScan::new(kind, fields)))
 }
@@ -562,13 +513,13 @@ impl Statement {
         let (chain, own) =
             self.storage_declarations(name, block)?.point(name, block, &mut charge)?;
         if name.catalog() == Some(Catalog::Changes.name()) {
-            let fields = storage::chain_shape(name, block, &chain)?.fields();
+            let fields = storage::shape(name, 0..=block, &chain)?.fields();
             return Ok(Arc::new(CatalogScan::new(
                 ScanKind::Changes { upper: Some(block) },
                 block::time::fields(&fields),
             )));
         }
-        let aligned = storage::point_shape(name, &chain, block)?;
+        let aligned = storage::shape(name, block..=block, &chain)?;
         let fields = block::time::fields(&aligned.fields());
         let constraints = point_constraints(&own);
         Ok(Arc::new(CatalogScan::new(
@@ -582,7 +533,7 @@ impl Statement {
 
     pub(crate) fn arm_provider(
         &self,
-        catalog: Catalog,
+        catalog: ArmCatalog,
         name: TableReference,
         at: u32,
     ) -> Result<Arc<dyn TableProvider>> {
@@ -1088,7 +1039,7 @@ fn collect_child_scans(
         }
         LogicalPlan::Sort(sort) => {
             let exprs: Vec<&Expr> = sort.expr.iter().map(|item| &item.expr).collect();
-            let merged = uses_with_expr_refs(parent_uses, &exprs);
+            let merged = uses_with_exprs(parent_uses, exprs);
             collect_scans(state, statement, &sort.input, merged.as_ref(), parent_filters, collected)
         }
         LogicalPlan::Limit(limit) => {
@@ -1103,15 +1054,10 @@ fn collect_child_scans(
     }
 }
 
-fn uses_with_exprs(parent: Option<&ColumnUses>, exprs: &[Expr]) -> Option<ColumnUses> {
-    let mut merged = parent.cloned()?;
-    for expr in exprs {
-        collect_expr_uses(expr, &mut merged);
-    }
-    Some(merged)
-}
-
-fn uses_with_expr_refs(parent: Option<&ColumnUses>, exprs: &[&Expr]) -> Option<ColumnUses> {
+fn uses_with_exprs<'expr, Expressions: IntoIterator<Item = &'expr Expr>>(
+    parent: Option<&ColumnUses>,
+    exprs: Expressions,
+) -> Option<ColumnUses> {
     let mut merged = parent.cloned()?;
     for expr in exprs {
         collect_expr_uses(expr, &mut merged);
@@ -1319,7 +1265,7 @@ fn plan_scan(
             let mut charge = Charge::default();
             let (chain, _) =
                 statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
-            let fields = storage::chain_shape(name, at, &chain)?.fields();
+            let fields = storage::shape(name, 0..=at, &chain)?.fields();
             return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
         }
         return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
@@ -1339,8 +1285,18 @@ fn plan_scan(
         ScanKind::Changes { upper } => {
             plan_changes_scan(statement, name, *upper, &filters, projection)
         }
-        ScanKind::Lookup { function: _, value: _, blocks: _ } => {
-            plan_lookup_scan(statement, &catalog_scan.kind, &filters)
+        ScanKind::Lookup { function, value, blocks } => {
+            let events = *function == "events";
+            let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
+            let blocks =
+                relation::block_bounds(filters.filters, "block", blocks.clone(), UpperBound::Clamp);
+            let blocks = select_blocks(statement, blocks, filters.times)?;
+            Ok(PlannedScan::Lookup(Box::new(PlannedLookup {
+                events,
+                entry,
+                value: value.clone(),
+                blocks,
+            })))
         }
     }
 }
@@ -1378,22 +1334,6 @@ fn plan_events_scan(
         return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
     }
     Ok(PlannedScan::Events { blocks, arm, fields: events::RecordFields::Aligned })
-}
-
-fn plan_lookup_scan(
-    statement: &Statement,
-    kind: &ScanKind,
-    filters: &ScanFilters<'_>,
-) -> Result<PlannedScan> {
-    let ScanKind::Lookup { function, value, blocks } = kind else {
-        unreachable!("plan_lookup_scan only handles Lookup scans");
-    };
-    let events = *function == "events";
-    let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
-    let blocks =
-        relation::block_bounds(filters.filters, "block", blocks.clone(), UpperBound::Clamp);
-    let blocks = select_blocks(statement, blocks, filters.times)?;
-    Ok(PlannedScan::Lookup(Box::new(PlannedLookup { events, entry, value: value.clone(), blocks })))
 }
 
 fn plan_blocks_scan(
@@ -1474,12 +1414,20 @@ fn plan_extrinsics_scan(
             signer: None,
         })));
     }
-    let calls = if is_call {
-        let arm = Catalog::arm(name).map(|_| calls::Arm { name: name.clone(), at: cap });
-        let read = calls::Read::try_new(statement, arm.as_ref(), &blocks)?;
-        Some(Arc::new(read))
-    } else {
+    let calls = if !is_call {
         None
+    } else if Catalog::arm(name).is_some() {
+        let arm = calls::Arm { name: name.clone(), at: cap };
+        let runs = calls::Runs::open(
+            &statement.client,
+            Kind::Call,
+            &arm,
+            &blocks,
+            &mut Charge::default(),
+        )?;
+        Some(calls::Read::Arm(Arc::new(runs)))
+    } else {
+        Some(calls::Read::All)
     };
     let (aligned, source) = storage::bodies(
         statement,
@@ -1487,7 +1435,7 @@ fn plan_extrinsics_scan(
         &blocks,
         &projection,
         if is_call { None } else { written },
-        calls.as_deref(),
+        calls.as_ref(),
     )?;
     let relation = history::Relation::AlignedBodies { aligned: Arc::new(aligned), source, calls };
     let signer = address.filter(|_| {
@@ -1516,7 +1464,7 @@ fn plan_point_scan(
             let mut charge = Charge::default();
             let (chain, own) =
                 statement.storage_declarations(name, last)?.point(name, last, &mut charge)?;
-            let aligned = storage::point_shape(name, &chain, last)?;
+            let aligned = storage::shape(name, last..=last, &chain)?;
             Point { block: None, own, aligned }
         }
     };
@@ -1672,13 +1620,11 @@ fn build_fixed(
 ) -> Result<Arc<dyn TableProvider>> {
     let head = statement.client.open().head.number;
     let blocks = 0..=head;
-    let table: Arc<dyn TableProvider> = match fixed {
-        Fixed::Runtimes => Arc::new(runtime::table(Arc::clone(&statement.client))?),
-        Fixed::Metadata => Arc::new(crate::metadata::Metadata {
-            name: name.clone(),
-            client: Arc::clone(&statement.client),
-        }),
-    };
+    let client = Arc::clone(&statement.client);
+    let table = Arc::new(match fixed {
+        Fixed::Metadata => crate::metadata::Table::Metadata { client, name: name.clone() },
+        Fixed::Runtimes => crate::metadata::Table::Runtimes(client),
+    });
     let plan =
         LogicalPlanBuilder::scan("input", datasource::provider_as_source(table), None)?.build()?;
     Ok(Arc::new(status::table(statement, plan, Some(code_entries()), blocks)?))
@@ -1704,8 +1650,7 @@ fn build_blocks(
 fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewTable> {
     if changes.blocks.is_empty() {
         let fields =
-            storage::chain_shape(&changes.name, *changes.from_range.end(), &changes.chain)?
-                .fields();
+            storage::shape(&changes.name, 0..=*changes.from_range.end(), &changes.chain)?.fields();
         return Ok(ViewTable::new(table::empty(fields)?, None));
     }
     let aligned = storage::align(
@@ -1750,7 +1695,7 @@ fn signer_postings(
     blocks: &RangeInclusive<u32>,
     signer: &(String, ScalarValue),
 ) -> Result<Vec<(RangeInclusive<u32>, Option<lookup::Request>)>> {
-    let Some(format) = format(&statement.client) else { return Ok(Vec::new()) };
+    let Some(format) = statement.client.format() else { return Ok(Vec::new()) };
     let Some(Some(text)) = signer.1.try_as_str() else { return Ok(Vec::new()) };
     let Ok(bytes) = format.decode(text) else { return Ok(Vec::new()) };
     let literal = ScalarValue::FixedSizeBinary(32, Some(Vec::from(bytes.as_slice())));

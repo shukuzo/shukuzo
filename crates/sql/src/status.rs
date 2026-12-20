@@ -1,6 +1,5 @@
 //! The schema metadata key that carries a relation's status.
 
-use core::fmt::Write as _;
 use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -47,16 +46,16 @@ pub(crate) fn table(
     Ok(ViewTable::new(plan, None))
 }
 
-/// The positions of the inputs `plan` scans.
-fn scanned(inputs: &[Input], plan: &LogicalPlan) -> Result<Vec<usize>> {
-    let mut selected = Vec::new();
+/// The inputs `plan` scans.
+fn scanned<'inputs>(inputs: &'inputs [Input], plan: &LogicalPlan) -> Result<Vec<&'inputs Input>> {
+    let mut selected: Vec<&Input> = Vec::new();
     let _ = plan.apply_with_subqueries(|plan| {
         let LogicalPlan::TableScan(scan) = plan else { return Ok(TreeNodeRecursion::Continue) };
-        for (index, input) in inputs.iter().enumerate() {
-            if !selected.contains(&index)
+        for input in inputs {
+            if !selected.iter().any(|&seen| core::ptr::eq(seen, input))
                 && input.sources.iter().any(|source| Arc::ptr_eq(source, &scan.source))
             {
-                selected.push(index);
+                selected.push(input);
             }
         }
         Ok(TreeNodeRecursion::Continue)
@@ -69,8 +68,7 @@ pub(crate) fn read(statement: &Statement, plan: &LogicalPlan) -> Result<Vec<Valu
     let inputs = statement.inputs.lock();
     let mut values = Vec::new();
     let mut seen: Vec<(&RangeInclusive<u32>, Option<&BTreeSet<Entry>>)> = Vec::new();
-    for index in scanned(&inputs, plan)? {
-        let input = inputs.get(index).expect("a scanned position names an input of the statement");
+    for input in scanned(&inputs, plan)? {
         let key = (&input.blocks, input.entries.as_ref());
         if seen.contains(&key) {
             continue;
@@ -96,12 +94,7 @@ pub(crate) fn attach(fields: &Schema, status: &Value) -> SchemaRef {
 }
 
 pub(crate) fn value(open: &Open, inputs: &[Value]) -> Value {
-    let tables_code_hash = open
-        .code
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map(|code| format!("{:x}", sp_core::H256::from(code.hash)));
+    let tables_code_hash = open.code.map(hex::encode);
     json!({
         "head": {"number": open.head.number, "hash": format!("{:x}", open.head.hash()), "tables_code_hash": tables_code_hash},
         "genesis_hash": format!("{:x}", open.identity.0),
@@ -112,13 +105,5 @@ pub(crate) fn value(open: &Open, inputs: &[Value]) -> Value {
 }
 
 fn entries(values: &BTreeSet<Entry>) -> Vec<String> {
-    let mut encoded = Vec::new();
-    for entry in values {
-        let mut text = String::new();
-        for byte in entry.encode() {
-            write!(text, "{byte:02x}").expect("writing to a string does not fail");
-        }
-        encoded.push(text);
-    }
-    encoded
+    values.iter().map(|entry| hex::encode(entry.encode())).collect()
 }

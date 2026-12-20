@@ -1750,6 +1750,10 @@ fn spawn_shared_page_chain(
         None,
         supervised(Arc::downgrade(store), "shared-page-chain", async move {
             let mut committed = watched_store.changed().ok();
+            if let Some(page) = &writer {
+                let update = chain_update(&client, &consensus);
+                chain_events.publish_current(page, &update);
+            }
             // Bound: appends one chain event per import or finalization and publishes chain
             // snapshots until the notification streams close.
             loop {

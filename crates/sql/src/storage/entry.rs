@@ -2,9 +2,9 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, UInt32Array};
+use bytes::Bytes;
 use datafusion::common::{DataFusionError, Result, TableReference};
 use datafusion::logical_expr::ColumnarValue;
-use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
@@ -14,7 +14,7 @@ use shukuzo_store::{StoreError, code, file, schema};
 use crate::session::control::StatementControl;
 use crate::storage::declared::selection;
 use crate::storage::{Aligned, Declaration, Declared, KeyPart, KeyUse};
-use crate::{boundary, error, errors, lookup};
+use crate::{error, errors, lookup};
 
 /// One entry, typed at the session block, with the history that encodes its keys and values.
 pub(crate) struct Reader<'query> {
@@ -62,7 +62,7 @@ impl Reader<'_> {
         let mut work = charge.split(0);
         let requests = self.requests(blocks, &mut work)?;
         let client = self.history.client();
-        let format = crate::tables::format(client);
+        let format = client.format();
         let domain = self.columns.domain("value").expect("an entry returns its value");
         let layout = domain.selection().with_ss58(format);
         let mut runs = Vec::new();
@@ -165,80 +165,38 @@ impl Reader<'_> {
         let Entry::Main(prefix) = &declared.entry else {
             unreachable!("pallet storage is in the main trie")
         };
-        let format = crate::tables::format(self.history.client());
+        let format = self.history.client().format();
         let mut parts = Vec::new();
         work.reserve(&mut parts, keys.len()).map_err(lookup::memory)?;
         // reason: the signature has one input for every declared hasher.
         for (root, (hasher, key)) in declared.storage().hashers().zip(keys).enumerate() {
             parts.push(KeyPart::bind(declared, root, hasher, key, KeyUse::Argument, &mut work)?);
         }
-        let scalar = keys.iter().all(|key| matches!(key, ColumnarValue::Scalar(_)));
-        // The frame length and request tag precede the entry, SCALE vector and provenance.
-        let limit = boundary::MAX_REQUEST_BYTES
-            - size_of::<u32>()
-            - size_of::<u8>()
-            - declared.entry.encoded_size()
-            - Provenance::Applied.encoded_size();
-        let mut pending = requests;
-        let mut pairs: Vec<(Option<Vec<u8>>, u32)> = Vec::new();
-        let mut held = work.split(0);
-        let mut bytes = 0;
-        for request in requests {
-            let mut owner = work.split(0);
-            let key = if scalar && let Some((key, _)) = pairs.first() {
-                if let Some(encoded) = key {
-                    owner.grow(encoded.len()).map_err(lookup::memory)?;
+        let shared = if keys.iter().all(|key| matches!(key, ColumnarValue::Scalar(_))) {
+            Some(encoded_key(prefix.bytes(), &parts, 0, format, &mut work)?.map(Bytes::from))
+        } else {
+            None
+        };
+        let mut pending = requests.iter();
+        let (rows, reads) = self.history.client().point_pairs(
+            &declared.entry,
+            |batch| {
+                let Some(request) = pending.next() else { return Ok(None) };
+                let key = match &shared {
+                    Some(key) => key.clone(),
+                    None => encoded_key(prefix.bytes(), &parts, request.index, format, batch)?
+                        .map(Bytes::from),
+                };
+                if key.is_some() {
+                    let slot = values.get_mut(request.index).expect("one slot per input row");
+                    *slot = Some(Slot { run, block: request.block, stored: None });
                 }
-                key.clone()
-            } else {
-                encoded_key(prefix.bytes(), &parts, request.index, format, &mut owner)?
-            };
-            let size = key.encoded_size() + size_of::<u32>();
-            let count =
-                u32::try_from(pairs.len() + 1).expect("a frame holds fewer than u32::MAX pairs");
-            if size + Compact::<u32>(1).encoded_size() > limit {
-                return Err(error::remote("point")(boundary::Failure::Oversized));
-            }
-            if bytes + size + Compact(count).encoded_size() > limit {
-                let (group, rest) =
-                    pending.split_at_checked(pairs.len()).expect("each pair has a request");
-                self.fetch(&declared.entry, group, pairs, values, charge)?;
-                pending = rest;
-                pairs = Vec::new();
-                held = work.split(0);
-                bytes = 0;
-            }
-            if pairs.is_empty() {
-                held.reserve(&mut pairs, pending.len().min(limit / size))
-                    .map_err(lookup::memory)?;
-            } else if pairs.len() == pairs.capacity() {
-                let growth = pairs.len().min(pending.len() - pairs.len());
-                held.reserve(&mut pairs, growth).map_err(lookup::memory)?;
-            }
-            bytes += size;
-            held.absorb(owner);
-            if key.is_some() {
-                let slot = values.get_mut(request.index).expect("one slot per input row");
-                *slot = Some(Slot { run, block: request.block, stored: None });
-            }
-            pairs.push((key, request.block));
-        }
-        self.fetch(&declared.entry, pending, pairs, values, charge)
-    }
-
-    fn fetch(
-        &self,
-        entry: &Entry,
-        requests: &[Request],
-        pairs: Vec<(Option<Vec<u8>>, u32)>,
-        values: &mut [Option<Slot>],
-        charge: &mut Charge,
-    ) -> Result<()> {
-        let (rows, reads) = self
-            .history
-            .client()
-            .point_pairs(entry.clone(), pairs, Provenance::Applied)
-            .map_err(error::remote("point"))?;
+                Ok(Some((key, request.block)))
+            },
+            Provenance::Applied,
+            charge,
+        )?;
+        let temporary = size_of_val(rows.as_slice()) + size_of_val(reads.as_slice());
         let mut bytes: u64 = 0;
         for read in reads {
             bytes = bytes.saturating_add(read.bytes);
@@ -247,13 +205,11 @@ impl Reader<'_> {
         self.control.record_blocks(rows.iter().flatten().map(|row| row.block));
         // reason: each request has one pair and the store returns one slot per pair in order.
         for (request, stored) in requests.iter().zip(rows) {
-            if let Some(row) = &stored {
-                charge.grow(row.capacity()).map_err(lookup::memory)?;
-            }
             if let Some(slot) = values.get_mut(request.index).expect("one slot per input row") {
                 slot.stored = stored;
             }
         }
+        charge.shrink(temporary);
         Ok(())
     }
 
@@ -271,6 +227,7 @@ impl Reader<'_> {
             &[&storage.root.value],
             &storage.definitions,
             "declarations",
+            charge,
         )?;
         let binding = shukuzo_core::decode::program::declared::Binding {
             tree: &storage.root.value,

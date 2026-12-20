@@ -183,14 +183,9 @@ pub(crate) fn order(
     let schema = properties.eq_properties.schema();
     let Some((index, _)) = schema.fields().find("timestamp") else { return Ok(properties) };
     let _ = from(client)?;
-    match client.shorter_durations(blocks.clone()) {
-        Ok(false) => {}
-        Ok(true) => return Ok(properties),
-        // Unavailable durations prevent proof of order. Only a scan reaching them must fail.
-        Err(Failure::Status { code, message: _ }) if code == i32::from(tonic::Code::NotFound) => {
-            return Ok(properties);
-        }
-        Err(failure) => return Err(timestamp(failure)),
+    // Unavailable durations prevent proof of order. Only a scan reaching them must fail.
+    if client.shorter_durations(blocks.clone()).map_err(timestamp)? != Some(false) {
+        return Ok(properties);
     }
     let mut orders = properties.eq_properties.clone();
     let time = PhysicalSortExpr::new(

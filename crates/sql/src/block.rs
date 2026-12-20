@@ -827,7 +827,7 @@ pub(crate) fn narrowed_bounds(
     blocks: RangeInclusive<u32>,
 ) -> Option<RangeInclusive<u32>> {
     let (span, _) = relation::block_span(filter, name)?;
-    Some(relation::clamp_blocks(&span, blocks))
+    Some(relation::bounded(&span, blocks, relation::UpperBound::Clamp))
 }
 
 /// The count of numbers in a range that holds one.

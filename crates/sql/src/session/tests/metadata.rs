@@ -16,9 +16,9 @@ fn at_block(store: &Arc<Store>, head: u32) -> SessionContext {
     let context = SessionContext::new();
     let view = store.read_view();
     let at = view.finalized(Some(&sp_runtime::generic::BlockId::Number(head))).unwrap().unwrap();
-    let provider = crate::metadata::Metadata {
-        name: datafusion::common::TableReference::bare("metadata"),
+    let provider = crate::metadata::Table::Metadata {
         client: crate::boundary::tests::connect(view, &at).unwrap(),
+        name: datafusion::common::TableReference::bare("metadata"),
     };
     let _ = context.register_table("metadata", Arc::new(provider)).unwrap();
     context

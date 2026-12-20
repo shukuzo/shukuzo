@@ -1,7 +1,6 @@
 //! A query session inside one worker at one finalized block.
 
 use core::ops::ControlFlow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -14,7 +13,7 @@ use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::execution::{SessionState, SessionStateDefaults, TaskContext};
+use datafusion::execution::{SessionState, SessionStateDefaults};
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::{AggregateUDF, LogicalPlan};
 use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
@@ -28,7 +27,6 @@ use datafusion::sql::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use futures::future::Either;
 use futures::{StreamExt as _, TryFutureExt as _};
-use shukuzo_core::memory::Charge;
 use shukuzo_executor::Worker;
 use shukuzo_store::code::declared::{Held, Kind};
 
@@ -53,7 +51,7 @@ mod requirements;
 pub(crate) mod tests;
 
 /// Maximum distinct build keys pushed as an IN-list dynamic filter into probe scans.
-const JOIN_INLIST_MAX_VALUES: usize = 8192;
+const JOIN_INLIST_MAX_VALUES: usize = 8_192;
 /// Maximum byte budget for build-side IN-list dynamic filters pushed into probe scans.
 const JOIN_INLIST_MAX_BYTES: usize = 512 * 1024;
 
@@ -73,15 +71,24 @@ pub(crate) struct Declared {
     pub key: (u64, [Option<u32>; 2]),
     pub catalogs: Arc<dyn CatalogProviderList>,
     pub functions: Arc<Functions>,
-    pub source: Arc<tables::CatalogSource>,
+    pub versions: Arc<planner::VersionPlanner>,
 }
 
 impl Declared {
     pub(crate) fn load(client: &Client) -> Result<Self, DataFusionError> {
         let key = client.open().declaration_key;
-        let (catalogs, functions, source) =
-            tables::declare(DEFAULT_CATALOG, DEFAULT_SCHEMA, client)?;
-        Ok(Self { key, catalogs: Arc::new(catalogs), functions: Arc::new(functions), source })
+        let versions = Arc::new(planner::VersionPlanner::default());
+        let (catalogs, functions) =
+            tables::declare(DEFAULT_CATALOG, DEFAULT_SCHEMA, client, &versions)?;
+        Ok(Self { key, catalogs: Arc::new(catalogs), functions: Arc::new(functions), versions })
+    }
+
+    pub(crate) fn bind_catalog(&self, client: &Arc<Client>) {
+        self.versions.bind(Arc::new(tables::Statement::new(
+            Arc::clone(client),
+            ParamValues::List(Vec::new()),
+            Relations::Declared,
+        )));
     }
 }
 
@@ -130,7 +137,7 @@ pub(crate) fn template(
     if let Some(sum) = aggregates.iter_mut().find(|function| function.name() == "sum") {
         *sum = Arc::new(AggregateUDF::new_from_impl(arithmetic::IntegerSum::new(Arc::clone(sum))));
     }
-    let format = ss58_format.map(sp_core::crypto::Ss58AddressFormat::from);
+    let format = ss58::format(ss58_format);
     let mut scalars = SessionStateDefaults::default_scalar_functions();
     scalars.push(Arc::new(ss58::encode(format)));
     scalars.push(Arc::new(ss58::decode(format)));
@@ -226,7 +233,7 @@ impl Session {
         declared: Arc<Declared>,
         client: Arc<Client>,
     ) -> Result<Self, DataFusionError> {
-        let versions = Arc::new(planner::VersionPlanner::default());
+        let versions = Arc::clone(&declared.versions);
         let mut state = template
             .clone()
             .with_runtime_env(Arc::clone(runtime))
@@ -234,7 +241,6 @@ impl Session {
             .build();
         let control = Arc::new(StatementControl::default());
         state.config_mut().set_extension(Arc::clone(&control));
-        state.config_mut().set_extension(Arc::clone(&versions));
         state.register_relation_planner(versions)?;
         state.register_catalog_list(Arc::clone(&declared.catalogs));
         Ok(Self { state, control, executor, information_schema: false, declared, client })
@@ -242,23 +248,6 @@ impl Session {
 
     pub(crate) const fn control(&self) -> &Arc<StatementControl> {
         &self.control
-    }
-
-    pub(crate) fn task_context(&self) -> Arc<TaskContext> {
-        if self.information_schema {
-            return self.state.task_ctx();
-        }
-        // reason: planned expressions hold their UDFs. Only information_schema reads registry maps.
-        Arc::new(TaskContext::new(
-            None,
-            String::from(self.state.session_id()),
-            self.state.config().clone(),
-            HashMap::default(),
-            HashMap::default(),
-            HashMap::default(),
-            HashMap::default(),
-            Arc::clone(self.state.runtime_env()),
-        ))
     }
 
     pub(crate) async fn stream(
@@ -296,9 +285,7 @@ impl Session {
             .await?
             .expect("only an unbound statement can defer planning");
         let inputs = status::read(&statement, &plan)?;
-        // reason: providers hold what they read; status was the statement's last reader.
-        drop(statement);
-        let context = self.task_context();
+        let context = self.state.task_ctx();
         let physical = execution::physical_plan(&self.state, &plan).await?;
         let status = status::value(self.client.open(), &inputs);
         let schema = physical.schema();
@@ -329,8 +316,7 @@ impl Session {
             Some(values) => Parameters::Bound(values),
             None => Parameters::Unbound(&mut fields),
         };
-        let Some((plan, _statement)) = self.prepare_inner(sql, mode, Relations::Declared).await?
-        else {
+        let Some((plan, _)) = self.prepare_inner(sql, mode, Relations::Declared).await? else {
             return Ok(None);
         };
         let schema = if fields.count == 0 {
@@ -410,14 +396,9 @@ impl Session {
             planning_config.options_mut().catalog.information_schema = self.information_schema;
         }
         *self.state.config_mut() = planning_config;
-        let versions = self
-            .state
-            .config()
-            .get_extension::<planner::VersionPlanner>()
-            .expect("each session registers a version planner");
-        let bound = versions.bind(Arc::clone(&prepared));
+        // One fork serves one statement, including lazy schema reads during execution.
+        self.declared.versions.bind(Arc::clone(&prepared));
         let planned = planner::plan(&self.state, statement, count).await;
-        drop(bound);
         *self.state.config_mut() = original_config;
         let discover =
             if self.information_schema { Some((&self.state, listing.as_ref())) } else { None };
@@ -440,18 +421,10 @@ fn missing_call(
     member: &str,
 ) -> Result<DataFusionError, DataFusionError> {
     let head = prepared.client.open().head.number;
-    let mut charge = Charge::default();
     let name = TableReference::partial(owner, member);
     let mut spans = Vec::new();
     for kind in [Kind::Storage, Kind::Api, Kind::View] {
-        let rows = crate::storage::Rows::declarations(
-            &prepared.client,
-            kind,
-            owner,
-            member,
-            head,
-            &mut charge,
-        )?;
+        let rows = crate::storage::Rows::declarations(&prepared.client, kind, owner, member, head)?;
         if kind == Kind::Storage
             && matches!(rows.typed(&(head..=head)).next(), None | Some((_, _, Held::Untyped(None))))
         {
@@ -510,7 +483,7 @@ pub(crate) fn statement(
             let index = parser.parser.index();
             let parsed_tokens = parser.parser.into_tokens();
             if let Some(malformed) = malformed_version(&parsed_tokens, index, head) {
-                return Err(DataFusionError::External(Box::new(malformed)));
+                return Err(malformed);
             }
             return Err(error);
         }
@@ -530,7 +503,7 @@ pub(crate) fn statement(
 }
 
 /// Recognizes a parse error immediately after `VERSION AS OF`, using the same parse's tokens.
-fn malformed_version(tokens: &[TokenWithSpan], index: usize, head: u32) -> Option<SqlError> {
+fn malformed_version(tokens: &[TokenWithSpan], index: usize, head: u32) -> Option<DataFusionError> {
     let significant: Vec<&Token> = tokens
         .iter()
         .filter(|token| !matches!(token.token, Token::Whitespace(_)))
@@ -559,7 +532,7 @@ fn malformed_version(tokens: &[TokenWithSpan], index: usize, head: u32) -> Optio
     } else {
         format!("{first}")
     };
-    Some(SqlError::MalformedVersion { written, head })
+    Some(planner::invalid_block_version(written, head))
 }
 
 fn is_version_as_of(tokens: &[&Token]) -> bool {

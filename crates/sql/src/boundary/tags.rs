@@ -1,5 +1,5 @@
+use bytes::Bytes;
 use parity_scale_codec::{Decode, Encode};
-use prost::bytes::Bytes;
 use shukuzo_store::import::Occurrence;
 
 /// Refusals whose block determines the reader's next step retain it on the wire.

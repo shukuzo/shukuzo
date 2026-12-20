@@ -15,7 +15,6 @@ use datafusion::logical_expr::{
 };
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator};
 use shukuzo_core::ss58::{self, DecodeError, Format};
-use sp_core::crypto::Ss58AddressFormat;
 
 use crate::session::arithmetic;
 
@@ -53,8 +52,8 @@ fn shaped(output: ArrayRef, shape: Shape) -> Result<ColumnarValue> {
     })
 }
 
-pub(crate) fn format(format: Option<Ss58AddressFormat>) -> Option<Format> {
-    format.map(|format| Format::bind(format.prefix()).expect("the chain validates its SS58 format"))
+pub(crate) fn format(format: Option<u16>) -> Option<Format> {
+    format.map(|format| Format::bind(format).expect("the chain validates its SS58 format"))
 }
 
 fn required(value: Option<Format>) -> Result<Format> {
@@ -66,8 +65,7 @@ fn required(value: Option<Format>) -> Result<Format> {
     Ok(format)
 }
 
-pub(crate) fn encode(prefix: Option<Ss58AddressFormat>) -> ScalarUDF {
-    let format = format(prefix);
+pub(crate) fn encode(format: Option<Format>) -> ScalarUDF {
     ScalarUDF::from(SimpleScalarUDF::new_with_signature(
         "ss58",
         Signature::one_of(
@@ -107,8 +105,7 @@ pub(crate) fn encode(prefix: Option<Ss58AddressFormat>) -> ScalarUDF {
     ))
 }
 
-pub(crate) fn decode(prefix: Option<Ss58AddressFormat>) -> ScalarUDF {
-    let format = format(prefix);
+pub(crate) fn decode(format: Option<Format>) -> ScalarUDF {
     ScalarUDF::from(SimpleScalarUDF::new_with_signature(
         "from_ss58",
         Signature::one_of(

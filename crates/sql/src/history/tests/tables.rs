@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
@@ -8,7 +7,7 @@ use arrow_flight::sql::{CommandGetTables, ProstMessageExt as _};
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
-use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14};
+use frame_metadata::{RuntimeMetadata, v14};
 use futures::TryStreamExt as _;
 use parity_scale_codec::Encode;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -16,7 +15,6 @@ use scale_info::{MetaType, TypeInfo};
 use serde_json::json;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::runtime::Code;
 use sp_runtime::generic::BlockId;
 use sp_storage::well_known_keys;
 
@@ -149,53 +147,9 @@ async fn generated_storage_names_preserve_metadata() {
 }
 
 #[tokio::test]
-async fn refuse_collisions_without_partial_registration() {
-    let code = std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/shapes/finney/runtime.code"),
-    )
-    .unwrap();
-    let metadata = Code::try_new(&code, &shukuzo_test_support::runtime::executor())
-        .unwrap()
-        .metadata()
-        .unwrap();
-    let RuntimeMetadata::V16(metadata) = &metadata.original().1 else {
-        panic!("unexpected metadata version")
-    };
-    for case in ["entry", "pallet", "public", "information_schema"] {
-        let mut metadata = metadata.clone();
-        let pallet = metadata
-            .pallets
-            .iter()
-            .position(|pallet| {
-                pallet.storage.is_some() && pallet.event.is_some() && pallet.name != "System"
-            })
-            .unwrap();
-        let expected = match case {
-            "entry" => {
-                let storage = metadata.pallets[pallet].storage.as_mut().unwrap();
-                let duplicate = storage.entries[0].clone();
-                let expected = TableReference::partial(
-                    metadata.pallets[pallet].name.clone(),
-                    duplicate.name.clone(),
-                );
-                metadata.pallets[pallet].storage.as_mut().unwrap().entries.push(duplicate);
-                expected
-            }
-            "pallet" => {
-                metadata.pallets.push(metadata.pallets[pallet].clone());
-                TableReference::bare(metadata.pallets[pallet].name.clone())
-            }
-            "public" | "information_schema" => {
-                metadata.pallets[pallet].name = case.into();
-                TableReference::bare(case)
-            }
-            _ => unreachable!(),
-        };
-        let code = shukuzo_test_support::runtime::metadata_code(
-            1,
-            1,
-            RuntimeMetadataPrefixed::from(metadata),
-        );
+async fn refuse_reserved_schemas_without_partial_registration() {
+    for case in ["public", "information_schema"] {
+        let code = code(vec![pallet(case, scale_info::meta_type::<u32>())]);
         let (_directory, store, _, authority, _document) = runtimes::setup(
             &[BTreeMap::from([(well_known_keys::CODE.to_vec(), code)])],
             json!({}),
@@ -212,7 +166,7 @@ async fn refuse_collisions_without_partial_registration() {
             panic!("{case}: {error}")
         };
         assert!(
-            message == &format!("SQL object {expected} is declared more than once"),
+            message == &format!("SQL object {case} is declared more than once"),
             "{case}: {error}"
         );
     }

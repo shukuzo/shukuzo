@@ -9926,6 +9926,7 @@ dependencies = [
  "arrow",
  "arrow-flight",
  "arrow-json",
+ "bytes",
  "chrono",
  "datafusion",
  "either",

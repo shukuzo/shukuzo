@@ -8,7 +8,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode as _};
 use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, ScalarValue};
 use datafusion::logical_expr::expr::BinaryExpr;
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::{Expr, Operator};
+use datafusion::logical_expr::{Expr, Operator, utils};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use sp_core::H256;
 
@@ -267,20 +267,26 @@ fn block_comparison(expr: &BinaryExpr, name: &str) -> Option<(Span<i128>, Exact)
     Some((Span { low, high }, exact))
 }
 
-/// Clamps an `i128` block span into `blocks`, returning an empty range when disjoint.
-pub(crate) fn clamp_blocks(span: &Span<i128>, blocks: RangeInclusive<u32>) -> RangeInclusive<u32> {
+pub(crate) fn bounded(
+    span: &Span<i128>,
+    blocks: RangeInclusive<u32>,
+    upper: UpperBound,
+) -> RangeInclusive<u32> {
+    let start = i128::from(*blocks.start());
+    let end = i128::from(*blocks.end());
     let first = match span.low {
-        Bound::Unbounded => 0_i128,
+        Bound::Unbounded => start,
         Bound::Included(value) => value,
         Bound::Excluded(value) => value.saturating_add(1),
-    };
+    }
+    .max(start);
+    let ceiling = if upper == UpperBound::Clamp { end } else { i128::from(u32::MAX) };
     let last = match span.high {
-        Bound::Unbounded => i128::from(u32::MAX),
+        Bound::Unbounded => end.max(first),
         Bound::Included(value) => value,
         Bound::Excluded(value) => value.saturating_sub(1),
-    };
-    let first = first.max(i128::from(*blocks.start()));
-    let last = last.min(i128::from(*blocks.end()));
+    }
+    .min(ceiling);
     if first > last {
         return RangeInclusive::new(1, 0);
     }
@@ -317,29 +323,22 @@ pub(crate) fn block_bounds(
         }
     }
     let Some(span) = combined else { return base };
-    if upper == UpperBound::Clamp {
-        return clamp_blocks(&span, base);
-    }
-    let first = match span.low {
-        Bound::Unbounded => i128::from(*base.start()),
-        Bound::Included(value) => value.max(i128::from(*base.start())),
-        Bound::Excluded(value) => value.saturating_add(1).max(i128::from(*base.start())),
-    };
-    let last = match span.high {
-        Bound::Unbounded => i128::from(*base.end()).max(first),
-        Bound::Included(value) => value,
-        Bound::Excluded(value) => value.saturating_sub(1),
-    };
-    if first > last || first > i128::from(u32::MAX) {
-        return RangeInclusive::new(1, 0);
-    }
-    let first = u32::try_from(first).expect("first bound fits in u32");
-    let last = u32::try_from(last.min(i128::from(u32::MAX))).expect("last bound fits in u32");
-    first..=last
+    bounded(&span, base, upper)
 }
 
-/// The width of a block hash in bytes.
-const HASH_BYTES: usize = 32;
+fn equalities(filter: &Expr) -> impl Iterator<Item = &BinaryExpr> {
+    utils::split_conjunction(filter).into_iter().filter_map(equality)
+}
+
+fn equality(part: &Expr) -> Option<&BinaryExpr> {
+    if let Expr::BinaryExpr(binary) = part
+        && binary.op == Operator::Eq
+    {
+        Some(binary)
+    } else {
+        None
+    }
+}
 
 /// Extracts a 32-byte block hash equality `name = <literal>` from `filter`, with exactness.
 #[expect(
@@ -347,18 +346,12 @@ const HASH_BYTES: usize = 32;
     reason = "other scalar variants stay with DataFusion evaluation"
 )]
 pub(crate) fn hash_equality(filter: &Expr, name: &str) -> Option<(H256, Exact)> {
-    let mut stack = vec![(filter, Exact::Yes)];
-    // Bound: each pop inspects one conjunct node in the finite expression tree.
-    while let Some((current, exact)) = stack.pop() {
-        let Expr::BinaryExpr(expr) = current else { continue };
-        if expr.op == Operator::And {
-            stack.push((&expr.right, Exact::Hull));
-            stack.push((&expr.left, Exact::Hull));
-            continue;
-        }
-        if expr.op != Operator::Eq {
-            continue;
-        }
+    let exact = if matches!(filter, Expr::BinaryExpr(binary) if binary.op == Operator::Eq) {
+        Exact::Yes
+    } else {
+        Exact::Hull
+    };
+    for expr in equalities(filter) {
         let other = if column(&expr.left, name) {
             &expr.right
         } else if column(&expr.right, name) {
@@ -374,7 +367,7 @@ pub(crate) fn hash_equality(filter: &Expr, name: &str) -> Option<(H256, Exact)> 
             | ScalarValue::LargeBinary(Some(bytes)) => bytes.as_slice(),
             _ => continue,
         };
-        if let Ok(fixed) = <[u8; HASH_BYTES]>::try_from(bytes) {
+        if let Ok(fixed) = <[u8; crate::boundary::HASH_BYTES]>::try_from(bytes) {
             return Some((H256(fixed), exact));
         }
     }
@@ -690,18 +683,7 @@ pub(crate) fn key_equalities(filters: &[Expr]) -> Vec<(usize, ScalarValue)> {
 }
 
 fn collect_key_equalities(filter: &Expr, output: &mut Vec<(usize, ScalarValue)>) {
-    let mut stack = vec![filter];
-    // Bound: each pop inspects one conjunct node in the finite expression tree.
-    while let Some(current) = stack.pop() {
-        let Expr::BinaryExpr(expr) = current else { continue };
-        if expr.op == Operator::And {
-            stack.push(&expr.right);
-            stack.push(&expr.left);
-            continue;
-        }
-        if expr.op != Operator::Eq {
-            continue;
-        }
+    for expr in equalities(filter) {
         let found = match key_column_literal(&expr.left, &expr.right) {
             Some(pair) => Some(pair),
             None => key_column_literal(&expr.right, &expr.left),
@@ -757,18 +739,7 @@ pub(crate) fn address_equality(filters: &[Expr]) -> Option<(String, ScalarValue)
 }
 
 fn find_address_equality(filter: &Expr) -> Option<(String, ScalarValue)> {
-    let mut stack = vec![filter];
-    // Bound: each pop inspects one conjunct node in the finite expression tree.
-    while let Some(current) = stack.pop() {
-        let Expr::BinaryExpr(expr) = current else { continue };
-        if expr.op == Operator::And {
-            stack.push(&expr.right);
-            stack.push(&expr.left);
-            continue;
-        }
-        if expr.op != Operator::Eq {
-            continue;
-        }
+    for expr in equalities(filter) {
         if let Some(found) = address_side(&expr.left, &expr.right) {
             return Some(found);
         }

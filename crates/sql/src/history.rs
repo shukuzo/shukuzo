@@ -151,18 +151,8 @@ pub(crate) fn as_of_pairs(
     admit: &mut Charge,
     control: Option<&StatementControl>,
 ) -> Result<Vec<Option<file::Row>>> {
-    let mut keys = Vec::with_capacity(pairs.len());
-    for &(key, block) in pairs {
-        keys.push((key.map(Vec::from), block));
-    }
-    let (rows, reads) = client
-        .point_pairs(entry.clone(), keys, provenance)
-        .map_err(|error| error.into_error().context("point"))?;
-    let mut held = rows.capacity() * size_of::<Option<file::Row>>();
-    for row in rows.iter().flatten() {
-        held += row.capacity();
-    }
-    admit.grow(held).map_err(StoreError::from).map_err(error::external("point"))?;
+    let (rows, reads) = client.point_pairs(entry, point_keys(pairs), provenance, admit)?;
+    let temporary = size_of_val(reads.as_slice());
     if let Some(control) = control {
         let mut bytes: u64 = 0;
         for read in reads {
@@ -171,7 +161,21 @@ pub(crate) fn as_of_pairs(
         control.add_bytes_fetched(bytes);
         control.record_blocks(rows.iter().flatten().map(|row| row.block));
     }
+    admit.shrink(temporary);
     Ok(rows)
+}
+
+fn point_keys(
+    pairs: &[(Option<&[u8]>, u32)],
+) -> impl FnMut(&mut Charge) -> Result<Option<(Option<bytes::Bytes>, u32)>> {
+    let mut pairs = pairs.iter();
+    move |charge| {
+        let Some(&(key, block)) = pairs.next() else { return Ok(None) };
+        if let Some(key) = key {
+            charge.grow(key.len()).map_err(StoreError::from).map_err(error::external("point"))?;
+        }
+        Ok(Some((key.map(bytes::Bytes::copy_from_slice), block)))
+    }
 }
 
 pub(crate) fn row_limit(bound: NonZeroUsize) -> NonZeroU32 {
@@ -283,7 +287,7 @@ pub(crate) enum Relation {
     AlignedBodies {
         aligned: Arc<crate::storage::Aligned>,
         source: crate::storage::BodySource,
-        calls: Option<Arc<crate::calls::Read>>,
+        calls: Option<crate::calls::Read>,
     },
 }
 
@@ -319,7 +323,7 @@ pub(crate) fn point(
         Some(prefix) => prefix,
         None => Vec::from(entry_prefix(&entry)),
     };
-    let ss58 = crate::tables::format(&statement.client);
+    let ss58 = statement.client.format();
     let _ = statement
         .client
         .require_point(entry.clone(), block)
@@ -364,10 +368,10 @@ fn point_schema(
     };
     let aligned = match aligned {
         Some(aligned) => aligned,
-        None => crate::storage::point_shape(
+        None => crate::storage::shape(
             &datafusion::common::TableReference::bare("point"),
+            block..=block,
             core::slice::from_ref(&declared),
-            block,
         )?,
     };
     let fields = aligned.fields();
@@ -407,7 +411,7 @@ pub(crate) fn read(
         Relation::BodyPositions => None,
         Relation::Calls { name, schema: _ } => Some(bodies(
             crate::storage::BodySource::new(&statement.client, name, None),
-            Some(Arc::new(crate::calls::Read::default())),
+            Some(crate::calls::Read::All),
             None,
         )),
         Relation::AlignedBodies { aligned, source, calls } => {
@@ -430,7 +434,7 @@ pub(crate) fn read(
 
 fn bodies(
     source: crate::storage::BodySource,
-    calls: Option<Arc<crate::calls::Read>>,
+    calls: Option<crate::calls::Read>,
     aligned: Option<Arc<crate::storage::Aligned>>,
 ) -> Arc<Typed> {
     Arc::new(Typed {
@@ -448,7 +452,7 @@ fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result
         inputs,
         schema: Arc::clone(schema),
         selection: None,
-        ss58: crate::tables::format(&statement.client),
+        ss58: statement.client.format(),
         client: Arc::clone(&statement.client),
     });
     LogicalPlanBuilder::scan("history", datafusion::datasource::provider_as_source(source), None)?
@@ -522,7 +526,7 @@ impl Typed {
 #[derive(Clone)]
 enum Declared {
     Storage(Arc<crate::storage::Declaration>),
-    Bodies { source: crate::storage::BodySource, calls: Option<Arc<crate::calls::Read>> },
+    Bodies { source: crate::storage::BodySource, calls: Option<crate::calls::Read> },
 }
 
 impl fmt::Debug for HistoryTable {
@@ -1390,11 +1394,12 @@ impl Input {
     }
 
     fn calls(&self) -> Option<&crate::calls::Runs> {
-        let Declared::Bodies { source: _, calls: Some(read) } = &self.typed.as_ref()?.declared
+        let Declared::Bodies { source: _, calls: Some(crate::calls::Read::Arm(runs)) } =
+            &self.typed.as_ref()?.declared
         else {
             return None;
         };
-        read.runs()
+        Some(runs)
     }
 
     /// Keep the incompatible part as its own input. A limit can end before it is opened.

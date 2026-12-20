@@ -108,6 +108,7 @@ impl Recipe {
                     &trees,
                     &entry.definitions,
                     "declarations",
+                    &mut charge,
                 )?;
                 let outer = loaded.each_ref().map(Option::as_ref);
                 let options = StorageOptions {
@@ -148,7 +149,7 @@ impl Recipe {
             Declared::Bodies { source, calls } => {
                 let body = source.open(block)?;
                 let blocks = body.blocks.clone();
-                let projection = compile_body(&body, calls.as_deref(), block, decoding, charge)?;
+                let projection = compile_body(&body, calls.as_ref(), block, decoding, charge)?;
                 Ok(Self::Body { blocks, projection })
             }
         }
@@ -397,6 +398,7 @@ fn compile_body(
         &trees,
         &envelope.definitions,
         operation,
+        &mut charge,
     )?;
     let calls = if let Some(read) = read {
         let [Some(call), event] = &loaded else {

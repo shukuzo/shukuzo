@@ -223,7 +223,7 @@ impl Bootstrapped {
         };
         let prepared = scope.finish().unwrap();
         drop(state);
-        let published = preparation.publish(&hash, prepared);
+        let published = preparing.publish(&hash, prepared);
         {
             let _import = self.store.import_lock().write();
             let mut operation = self.store.begin_operation().unwrap();
@@ -235,7 +235,7 @@ impl Bootstrapped {
             operation.set_block_data(header, Some(body), None, None, NewBlockState::Best).unwrap();
             self.store.commit_operation(operation).unwrap();
         }
-        drop((published, preparing));
+        drop(published);
         (hash, justification)
     }
 

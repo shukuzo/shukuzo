@@ -17,9 +17,9 @@ use arrow_flight::{
     Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
     HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
+use bytes::{Buf as _, Bytes};
 use futures::{Stream, stream};
 use prost::Message as _;
-use prost::bytes::{Buf as _, Bytes};
 use shukuzo_core::block::Block;
 use shukuzo_store::{Store, StoreError};
 pub use shukuzo_workers::pool::Refusal;
@@ -159,10 +159,6 @@ pub trait StatementBackend: Send + Sync {
 /// The Flight SQL service: answers SQL and prepared statements over a local or remote backend.
 #[derive(Clone)]
 pub struct Server {
-    inner: Arc<Inner>,
-}
-
-struct Inner {
     backend: Arc<dyn StatementBackend>,
     metrics: Option<Arc<Metrics>>,
 }
@@ -176,11 +172,11 @@ impl core::fmt::Debug for Server {
 impl Server {
     /// Serves Flight SQL over one [`StatementBackend`] (the serving child's boundary transport).
     pub fn from_backend(backend: Arc<dyn StatementBackend>, metrics: Option<Metrics>) -> Self {
-        Self { inner: Arc::new(Inner { backend, metrics: metrics.map(Arc::new) }) }
+        Self { backend, metrics: metrics.map(Arc::new) }
     }
 
     fn timer(&self, operation: fn(&Metrics) -> &Histogram) -> Option<HistogramTimer> {
-        self.inner.metrics.as_deref().map(|metrics| operation(metrics).start_timer())
+        self.metrics.as_deref().map(|metrics| operation(metrics).start_timer())
     }
 
     async fn create_statement(&self, request: &Request<Action>) -> Result<Vec<u8>, Status> {
@@ -192,8 +188,7 @@ impl Server {
         };
         read_only(statement.transaction_id.as_ref())?;
         let sql = statement.query;
-        let terminal =
-            self.inner.run_single(at.as_ref(), Task::Prepare { sql: sql.clone() }).await?;
+        let terminal = self.run_single(at.as_ref(), Task::Prepare { sql: sql.clone() }).await?;
         let Terminal::Prepared { dataset, parameters } = terminal else {
             return Err(Status::internal("unexpected worker answer for CreatePreparedStatement"));
         };
@@ -212,9 +207,7 @@ impl Server {
         }
         Ok(body)
     }
-}
 
-impl Inner {
     async fn run_single(
         &self,
         at: Option<&BlockId<Block>>,
@@ -293,7 +286,15 @@ pub fn failure_status(error: boundary::Failure) -> Status {
 
 /// Builds the final `OK` gRPC status carrying the `shukuzo-cost` trailer.
 pub fn trailers_status(blocks: u64, bytes: u64, peak: Option<u64>) -> Status {
-    trailers(&Cost { blocks, bytes, peak })
+    let json = serde_json::to_vec(&(blocks, bytes, peak))
+        .expect("unsigned integers and null are JSON values");
+    let mut status = Status::ok("");
+    let _ = status.metadata_mut().insert(
+        COST,
+        MetadataValue::try_from(Bytes::from(json))
+            .expect("a JSON array of unsigned integers or null is printable ASCII"),
+    );
+    status
 }
 
 fn query(request: &Request<FlightDescriptor>) -> Result<QueryPayload, Status> {
@@ -406,10 +407,10 @@ fn fetch(request: &Ticket) -> Result<(Option<BlockId<Block>>, QueryPayload), Sta
     let Some((&length, rest)) = bytes.split_first() else {
         return Err(Status::invalid_argument("expected a result ticket"));
     };
-    let at = match length {
+    let at = match usize::from(length) {
         0 => None,
-        32 => {
-            let Some((hash, _)) = rest.split_first_chunk::<32>() else {
+        boundary::HASH_BYTES => {
+            let Some((hash, _)) = rest.split_first_chunk::<{ boundary::HASH_BYTES }>() else {
                 return Err(Status::invalid_argument("expected a result ticket"));
             };
             Some(BlockId::Hash(H256::from(*hash)))
@@ -453,12 +454,11 @@ impl FlightService for Server {
         let query = query(&request)?;
         let descriptor = request.into_inner();
         let (terminal, head) = self
-            .inner
             .backend
             .run_single_with_head(
                 at.as_ref(),
                 Task::Describe { query: query.clone() },
-                self.inner.metrics.clone(),
+                self.metrics.clone(),
             )
             .await?;
         let Terminal::Schema(schema) = terminal else {
@@ -483,7 +483,7 @@ impl FlightService for Server {
         let at = at(request.metadata())?;
         descriptor(request.get_ref())?;
         let query = query(&request)?;
-        let terminal = self.inner.run_single(at.as_ref(), Task::Describe { query }).await?;
+        let terminal = self.run_single(at.as_ref(), Task::Describe { query }).await?;
         let Terminal::Schema(schema) = terminal else {
             return Err(Status::internal("unexpected worker answer for GetSchema"));
         };
@@ -501,10 +501,10 @@ impl FlightService for Server {
         } else {
             None
         };
-        let stream = self.inner.backend.execute(
+        let stream = self.backend.execute(
             at.as_ref(),
             query,
-            self.inner.metrics.clone(),
+            self.metrics.clone(),
             (call_timer, statement_timer),
         );
         Ok(Response::new(stream))
@@ -661,20 +661,6 @@ fn invalid(error: &dyn core::fmt::Display) -> Status {
 }
 
 const COST: &str = "shukuzo-cost";
-
-/// Tonic sends a stream's final `Err(status)` as trailers, including for OK.
-fn trailers(cost: &Cost) -> Status {
-    let Cost { blocks, bytes, peak } = cost;
-    let json = serde_json::to_vec(&(blocks, bytes, peak))
-        .expect("unsigned integers and null are JSON values");
-    let mut status = Status::ok("");
-    let _ = status.metadata_mut().insert(
-        COST,
-        MetadataValue::try_from(Bytes::from(json))
-            .expect("a JSON array of unsigned integers or null is printable ASCII"),
-    );
-    status
-}
 
 /// Reads the SQL trailer's JSON array of blocks read, bytes fetched and peak bytes held.
 pub fn cost_line(trailers: Option<&tonic::metadata::MetadataMap>) -> Result<String, FlightError> {

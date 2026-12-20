@@ -64,7 +64,7 @@ pub(crate) fn lookup(
         return Ok(Lookup::Scan);
     }
     let mut charge = Charge::default();
-    let ss58 = crate::tables::format(&statement.client);
+    let ss58 = statement.client.format();
     let mut key = Vec::new();
     for (root, &hasher) in hashers.iter().take(included).enumerate() {
         let (_, value) = parts
@@ -268,26 +268,12 @@ pub(crate) fn align(
     Ok(Arc::new(aligned))
 }
 
-/// The columns of a read of `name` at `block`, folding backwards through `block`.
-pub(crate) fn point_shape(
+pub(crate) fn shape(
     name: &TableReference,
-    chain: &[Arc<Declaration>],
-    block: u32,
-) -> Result<Arc<Aligned>> {
-    let span = block..=block;
-    let columns = alignment::columns(name, &span, chain, &Projection::default())?;
-    Ok(Arc::new(columns))
-}
-
-/// The columns of `name` through `last`, folding backwards from `last`.
-pub(crate) fn chain_shape(
-    name: &TableReference,
-    last: u32,
+    blocks: RangeInclusive<u32>,
     chain: &[Arc<Declaration>],
 ) -> Result<Arc<Aligned>> {
-    let blocks = 0..=last;
-    let aligned = alignment::columns(name, &blocks, chain, &Projection::default())?;
-    Ok(Arc::new(aligned))
+    Ok(Arc::new(alignment::columns(name, &blocks, chain, &Projection::default())?))
 }
 
 pub(crate) fn table(

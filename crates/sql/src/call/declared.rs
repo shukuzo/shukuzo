@@ -99,7 +99,6 @@ impl Methods {
             request.entry.schema().expect("a method has an owner"),
             request.entry.table(),
             head,
-            &mut workspace,
         )?;
         let mut signatures = Vec::new();
         let mut unread = None;
@@ -155,7 +154,7 @@ impl Methods {
         }
         let name = (method, Arc::clone(&request.name));
         let method = method.method(&request.entry);
-        let format = crate::tables::format(&client);
+        let format = client.format();
         Ok(Self { client, signatures, inputs, domain, name, method, format, unread, incompatible })
     }
 
@@ -179,6 +178,7 @@ impl Methods {
                 &[tree],
                 definitions,
                 "call declarations",
+                charge,
             )?;
             let binding =
                 Binding { tree, definitions, outer: loaded.each_ref().map(Option::as_ref) };

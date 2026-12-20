@@ -228,7 +228,7 @@ impl flight::StatementBackend for WorkerBackend {
                 return Err(Status::unavailable("query worker pool is closed"));
             };
             let publication = backend.capture(at.as_ref(), &call.request).await?;
-            let head = publication.head_hash();
+            let (_, head) = publication.head();
             let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
                 .map_err(|error| Status::internal(format!("{error}")))?;
             let worker_sock = Arc::clone(&call.request);

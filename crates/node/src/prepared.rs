@@ -309,15 +309,12 @@ impl BlockImport<Block> for Import {
             Err(failure) => Err(sp_consensus::Error::ClientImport(format!("{failure}"))),
         }
     }
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "one prepared result stays owned until GRANDPA and the Client return; queue, warp and authoring imports run on blocking workers"
-    )]
+    /// Queue, warp and authoring run on blocking workers and serialize through the inner import.
     async fn import_block(
         &self,
         mut block: BlockImportParams<Block>,
     ) -> Result<ImportResult, Self::Error> {
-        let _preparing_guard = self.context.backend.lock();
+        let permit = self.context.backend.lock();
         if let (
             StateAction::ApplyChanges(sc_consensus::StorageChanges::Import(_)),
             Source::Warp(target),
@@ -330,7 +327,7 @@ impl BlockImport<Block> for Import {
                     "the state of {found:?} cannot import block {hash:?}"
                 )));
             }
-            let _handed_guard = self.context.backend.hand_target(&hash, target.clone());
+            let _handed_guard = permit.hand_target(&hash, target.clone());
             return self.inner.import_block(block).await;
         }
         let proposal = self.proposed(&block)?;
@@ -382,7 +379,7 @@ impl BlockImport<Block> for Import {
                 StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(changes));
             result
         };
-        let _published_guard = self.context.backend.publish(&hash, result);
+        let _published_guard = permit.publish(&hash, result);
         self.inner.import_block(block).await
     }
 }

@@ -116,22 +116,12 @@ fn project(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
 pub(crate) struct VersionPlanner(parking_lot::Mutex<Option<Arc<Statement>>>);
 
 impl VersionPlanner {
-    pub(crate) fn bind(&self, statement: Arc<Statement>) -> BoundStatement<'_> {
+    pub(crate) fn bind(&self, statement: Arc<Statement>) {
         *self.0.lock() = Some(statement);
-        BoundStatement(self)
     }
 
-    fn statement(&self) -> Option<Arc<Statement>> {
+    pub(crate) fn statement(&self) -> Option<Arc<Statement>> {
         self.0.lock().clone()
-    }
-}
-
-#[clippy::has_significant_drop]
-pub(crate) struct BoundStatement<'session>(&'session VersionPlanner);
-
-impl Drop for BoundStatement<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.0.lock().take();
     }
 }
 
@@ -555,7 +545,7 @@ fn block_version(
     }
 }
 
-fn invalid_block_version(written: String, head: u32) -> DataFusionError {
+pub(crate) fn invalid_block_version(written: String, head: u32) -> DataFusionError {
     DataFusionError::External(Box::new(error::SqlError::MalformedVersion { written, head }))
 }
 
@@ -593,10 +583,10 @@ fn at_time(
     let Some(instant) = time::value_nanos(value) else {
         return Err(invalid_time_version(expression));
     };
-    let blocks = statement
-        .client
-        .resolve(vec![(instant, format!("{written} {expression}"))])
-        .map_err(crate::boundary::Failure::into_error)?;
+    let blocks = statement.client.resolve(
+        core::iter::once(Ok((instant, format!("{written} {expression}")))),
+        crate::boundary::Failure::into_error,
+    )?;
     let [block] = blocks.as_slice() else {
         return Err(crate::boundary::Failure::Malformed.into_error());
     };

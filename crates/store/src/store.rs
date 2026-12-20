@@ -1316,10 +1316,10 @@ pub(crate) struct Core {
     pub pruning: Pruning,
     /// Every held block's versions, the tree's and the generations' alike.
     pub held: Arc<crate::state::NonCanonicalOverlay>,
-    /// Before GRANDPA's authority set and the SDK import lock. Held through one prepared import.
+    /// Before GRANDPA's authority set and the SDK import lock. Held through one import.
     pub preparing: Mutex<()>,
     /// Leaf; a publication guard clears this before preparing is released.
-    pub prepared: Mutex<Option<(H256, crate::prepare::Handoff)>>,
+    pub prepared: crate::prepare::Slot,
     /// The points of this store's work where its tests run their faults.
     pub faults: crate::Faults,
     /// Leaf, taken before any other guard except `preparing`: the blocks reads lease, and the
@@ -4238,7 +4238,7 @@ impl Store {
             pruning,
             held,
             preparing: Mutex::new(()),
-            prepared: Mutex::new(None),
+            prepared: crate::prepare::Slot::default(),
             faults: crate::Faults::default(),
             leases: Arc::default(),
             shared,

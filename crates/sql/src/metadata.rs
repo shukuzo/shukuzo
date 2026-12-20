@@ -58,9 +58,9 @@ pub(crate) fn fields() -> SchemaRef {
 }
 
 #[derive(Debug)]
-pub(crate) struct Metadata {
-    pub name: TableReference,
-    pub client: Arc<Client>,
+pub(crate) enum Table {
+    Metadata { client: Arc<Client>, name: TableReference },
+    Runtimes(Arc<Client>),
 }
 
 fn kind_span(filter: &Expr) -> Option<(relation::Span<&str>, Exact)> {
@@ -71,9 +71,12 @@ fn kind_span(filter: &Expr) -> Option<(relation::Span<&str>, Exact)> {
 }
 
 #[tonic::async_trait]
-impl TableProvider for Metadata {
+impl TableProvider for Table {
     fn schema(&self) -> SchemaRef {
-        fields()
+        match self {
+            Self::Metadata { client: _, name: _ } => fields(),
+            Self::Runtimes(_) => crate::runtime::fields(),
+        }
     }
 
     fn table_type(&self) -> TableType {
@@ -86,7 +89,11 @@ impl TableProvider for Metadata {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         let mut pushdown = Vec::with_capacity(filters.len());
         for filter in filters {
-            let exact = match kind_span(filter) {
+            let kind = match self {
+                Self::Metadata { client: _, name: _ } => kind_span(filter),
+                Self::Runtimes(_) => None,
+            };
+            let exact = match kind {
                 Some((_, exact)) => Some(exact),
                 None => match relation::block_span(filter, "first_block") {
                     Some((_, exact)) => Some(exact),
@@ -110,8 +117,27 @@ impl TableProvider for Metadata {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = match projection {
-            Some(indices) => Arc::new(fields().project(indices)?),
-            None => fields(),
+            Some(indices) => Arc::new(self.schema().project(indices)?),
+            None => self.schema(),
+        };
+        let (client, start) = match self {
+            Self::Runtimes(client) => {
+                let state =
+                    client.open().starting_state.clone().map_err(error::remote("runtimes"))?;
+                (Arc::clone(client), if state == 0 { 0 } else { state.saturating_add(1) })
+            }
+            Self::Metadata { client, name: _ } => (Arc::clone(client), 0),
+        };
+        let blocks = start..=client.open().head.number;
+        let first =
+            relation::block_bounds(filters, "first_block", blocks.clone(), UpperBound::Clamp);
+        let last = relation::block_bounds(filters, "last_block", blocks.clone(), UpperBound::Clamp);
+        if first.is_empty() || last.is_empty() {
+            return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema)));
+        }
+        let Self::Metadata { client: _, name } = self else {
+            let scan = crate::runtime::Scan { client, blocks: blocks.clone(), first, last, schema };
+            return Ok(Arc::new(Reader::runtimes(scan, blocks, limit)));
         };
         let mut kinds = Vec::from(KINDS);
         for filter in filters {
@@ -120,22 +146,8 @@ impl TableProvider for Metadata {
                 kinds.retain(|(_, label)| RangeBounds::<&str>::contains(&bounds, label));
             }
         }
-        let head = self.client.open().head.number;
-        let blocks = 0..=head;
-        let scan = Scan {
-            name: self.name.clone(),
-            client: Arc::clone(&self.client),
-            schema,
-            kinds,
-            first: relation::block_bounds(
-                filters,
-                "first_block",
-                blocks.clone(),
-                UpperBound::Clamp,
-            ),
-            last: relation::block_bounds(filters, "last_block", blocks, UpperBound::Clamp),
-        };
-        Ok(Arc::new(Reader::new(Fixed::Metadata, 0..=head, Arc::new(scan), limit)))
+        let scan = Scan { name: name.clone(), client, schema, kinds, first, last };
+        Ok(Arc::new(Reader::new(Fixed::Metadata, blocks, Arc::new(scan), limit)))
     }
 }
 
@@ -290,10 +302,11 @@ impl Scan {
         // Bound: each round advances every pending value past its next outer change.
         while rows.iter().any(|row| row.step.is_some()) {
             let requests: Vec<_> = rows.iter().filter_map(Pending::request).collect();
+            let mut reply = charge.split(0);
             let replies = if requests.is_empty() {
                 Vec::new()
             } else {
-                self.client.layouts(id, requests).map_err(error::remote("metadata"))?
+                self.client.layouts(id, requests, &mut reply).map_err(error::remote("metadata"))?
             };
             let mut layouts = replies.into_iter();
             for row in &mut rows {
@@ -322,7 +335,7 @@ struct Row<'declaration> {
     blocks: RangeInclusive<u32>,
 }
 
-fn column<T: ArrayBuilder>(batch: &mut StructBuilder, index: usize) -> &mut T {
+pub(crate) fn column<T: ArrayBuilder>(batch: &mut StructBuilder, index: usize) -> &mut T {
     batch.field_builder(index).expect("the builder has the projected field's type")
 }
 
@@ -580,7 +593,7 @@ impl Row<'_> {
         let (selection, _owner) = Shape::bound_reserved("value", binding.tree, charge)
             .and_then(|shape| shape.finish(FieldMode::Public))
             .map_err(error::external("metadata"))?;
-        let format = crate::tables::format(client);
+        let format = client.format();
         let program = Program::declared(binding, &selection.with_ss58(format), charge)
             .map_err(error::external("metadata"))?;
         let mut errors =

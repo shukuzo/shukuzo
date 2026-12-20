@@ -19,6 +19,7 @@ use arrow_flight::sql::{
     SqlSupportedTransaction, XdbcDataType, XdbcDatetimeSubcode,
 };
 use arrow_flight::{FlightData, SchemaAsIpc, SchemaResult};
+use bytes::Bytes;
 use datafusion::catalog::information_schema::InformationSchemaProvider;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
@@ -28,7 +29,6 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use flatbuffers::VerifierOptions;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use prost::Message as _;
-use prost::bytes::Bytes;
 use shukuzo_executor::Worker;
 use shukuzo_wasm_form::FormFile;
 use tonic::{Code, Status};
@@ -38,9 +38,7 @@ use crate::error::Refusal;
 use crate::session::control::Cost;
 use crate::session::planner::ParameterFields;
 use crate::session::{self, Declared, Session};
-use crate::{flight, status, tables};
-
-const HASH_BYTES: usize = 32;
+use crate::{flight, status};
 
 /// Failure returned when loading a zygote or serving a worker call.
 #[derive(Debug)]
@@ -116,7 +114,9 @@ pub fn load(socket: UnixStream) -> Result<Loaded, WorkerError> {
 }
 
 fn load_with<
-    F: FnOnce(Option<(&[u8; HASH_BYTES], FormFile)>) -> Result<Worker, sc_executor::error::WasmError>,
+    F: FnOnce(
+        Option<(&[u8; crate::boundary::HASH_BYTES], FormFile)>,
+    ) -> Result<Worker, sc_executor::error::WasmError>,
 >(
     socket: UnixStream,
     build_worker: F,
@@ -186,14 +186,9 @@ fn select_declared(loaded: &Loaded, client: &Arc<Client>) -> Result<Arc<Declared
     if let Some(existing) = &loaded.declared
         && existing.key == client.open().declaration_key
     {
-        tables::check_head_code(client.open(), session::DEFAULT_SCHEMA)
-            .map_err(|error| sql_error(&error))?;
-        existing.source.bind(Arc::clone(client));
         return Ok(Arc::clone(existing));
     }
-    let fresh = Arc::new(Declared::load(client).map_err(|error| sql_error(&error))?);
-    fresh.source.bind(Arc::clone(client));
-    Ok(fresh)
+    Declared::load(client).map(Arc::new).map_err(|error| sql_error(&error))
 }
 
 fn open_session(
@@ -246,7 +241,7 @@ fn run_describe(
         }
         QueryPayload::Discovery(raw) => {
             let cmd = decode_command(&raw)?;
-            let batch = rt.block_on(discovery(cmd, &declared))?;
+            let batch = rt.block_on(discovery(cmd, &declared, client))?;
             schema_bytes(&batch.schema())?
         }
     };
@@ -261,6 +256,26 @@ fn send_flight_data(client: &Client, data: &FlightData) -> Result<(), Status> {
         )));
     }
     client.send_flight_data(data).map_err(|error| sql_error(&error.into_error()))
+}
+
+fn send_batches<
+    Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static,
+>(
+    client: &Client,
+    rt: &tokio::runtime::Runtime,
+    schema: arrow::datatypes::SchemaRef,
+    batches: Batches,
+) -> Result<(), Status> {
+    let mut encoded = FlightDataEncoderBuilder::new()
+        .with_options(IpcWriteOptions::default())
+        .with_schema(schema)
+        .with_dictionary_handling(DictionaryHandling::Resend)
+        .build(batches);
+    // Bound: one IPC message per pass until the finite statement stream ends.
+    while let Some(item) = rt.block_on(encoded.next()) {
+        send_flight_data(client, &item.map_err(Status::from)?)?;
+    }
+    Ok(())
 }
 
 fn run_execute(
@@ -278,38 +293,23 @@ fn run_execute(
             let batches =
                 rt.block_on(session.stream(&sql, bound)).map_err(|error| sql_error(&error))?;
             let schema = batches.schema();
-            let mut encoded = FlightDataEncoderBuilder::new()
-                .with_options(IpcWriteOptions::default())
-                .with_schema(schema)
-                .with_dictionary_handling(DictionaryHandling::Resend)
-                .build(batches.map_err(|error| FlightError::from(sql_error(&error))))
-                .map_err(Status::from);
-            // Bound: emits each Flight IPC message from the finite statement stream.
-            while let Some(item) = rt.block_on(encoded.next()) {
-                let data = item?;
-                send_flight_data(client, &data)?;
-            }
+            send_batches(
+                client,
+                rt,
+                schema,
+                batches.map_err(|error| FlightError::from(sql_error(&error))),
+            )?;
             let Cost { blocks, bytes, peak } = Cost::measured(&control);
             Ok(Terminal::Cost { blocks, bytes, peak })
         }
         QueryPayload::Discovery(raw) => {
             let cmd = decode_command(&raw)?;
-            let batch = rt.block_on(discovery(cmd, &declared))?;
+            let batch = rt.block_on(discovery(cmd, &declared, client))?;
             let schema = status::attach(&batch.schema(), &status::value(client.open(), &[]));
             let batch = batch
                 .with_schema(Arc::clone(&schema))
                 .map_err(|error| Status::internal(format!("{error}")))?;
-            let mut encoded = FlightDataEncoderBuilder::new()
-                .with_options(IpcWriteOptions::default())
-                .with_schema(schema)
-                .with_dictionary_handling(DictionaryHandling::Resend)
-                .build(stream::iter([Ok(batch)]))
-                .map_err(Status::from);
-            // Bound: emits the schema and single batch of one discovery answer.
-            while let Some(item) = rt.block_on(encoded.next()) {
-                let data = item?;
-                send_flight_data(client, &data)?;
-            }
+            send_batches(client, rt, schema, stream::iter([Ok(batch)]))?;
             Ok(Terminal::Done)
         }
     }
@@ -453,7 +453,11 @@ fn decode_parameter_batch(row: &FlightData, schema: Schema) -> Result<RecordBatc
         .map_err(|error| invalid(&error))
 }
 
-async fn discovery(command: Command, declared: &Declared) -> Result<RecordBatch, Status> {
+async fn discovery(
+    command: Command,
+    declared: &Declared,
+    client: &Arc<Client>,
+) -> Result<RecordBatch, Status> {
     let batch = {
         #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
         match command {
@@ -490,7 +494,10 @@ async fn discovery(command: Command, declared: &Declared) -> Result<RecordBatch,
             listing @ (Command::CommandGetCatalogs(_)
             | Command::CommandGetPrimaryKeys(_)
             | Command::CommandGetDbSchemas(_)
-            | Command::CommandGetTables(_)) => catalog(&declared.catalogs, listing).await?,
+            | Command::CommandGetTables(_)) => {
+                declared.bind_catalog(client);
+                catalog(&declared.catalogs, listing).await?
+            }
             other => return Err(Status::from(Refusal::unanswered(other.type_url()))),
         }
     };

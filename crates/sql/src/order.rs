@@ -32,11 +32,7 @@ pub(crate) fn properties(schema: &SchemaRef, columns: &[&str]) -> PlanProperties
 /// A limit already chose rows from one end of the scan. Neither a new fetch nor a sort can
 /// change that choice.
 pub(crate) fn fetch(held: Option<usize>, requested: Option<usize>) -> Option<usize> {
-    match (held, requested) {
-        (Some(left), Some(right)) => Some(left.min(right)),
-        (Some(bound), None) | (None, Some(bound)) => Some(bound),
-        (None, None) => None,
-    }
+    held.into_iter().chain(requested).min()
 }
 
 pub(crate) fn pushdown<F: FnOnce(Direction, Arc<PlanProperties>) -> Arc<dyn ExecutionPlan>>(

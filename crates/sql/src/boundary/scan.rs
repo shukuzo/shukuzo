@@ -3,13 +3,13 @@
 use core::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
-use parity_scale_codec::{Decode, Encode, EncodeLike, Input, Output};
+use parity_scale_codec::{Decode, Encode, Input, Output};
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
-use shukuzo_store::{ReadView, StoreError, file};
+use shukuzo_store::{ReadView, file};
 
 use crate::boundary::{
     Answer, BlockBodies, BlockHeaders, Blocks, Count, Failure, NextPostings, Reads, Visit,
@@ -21,18 +21,16 @@ pub(crate) fn size(rows: NonZeroU32) -> NonZeroUsize {
 
 /// A native key, block and optional (hashed, bytes) value. A deletion has no value.
 #[derive(Debug, Decode, Encode)]
-pub struct Version<Bytes> {
+pub struct Version {
     /// Storage key.
-    pub key: Bytes,
+    pub key: Vec<u8>,
     /// Block of the write.
     pub block: u32,
     /// Whether the value is hashed, and its bytes.
-    pub value: Option<(bool, Bytes)>,
+    pub value: Option<(bool, Vec<u8>)>,
 }
 
-impl EncodeLike<Version<Vec<u8>>> for Version<&[u8]> {}
-
-const _: () = assert!(size_of::<Version<Vec<u8>>>() <= 64, "one version fits a cache line");
+const _: () = assert!(size_of::<Version>() <= 64, "one version fits a cache line");
 
 /// A sequence whose length is known only when the store finishes its pass.
 #[derive(Debug)]
@@ -63,16 +61,14 @@ impl<T: Encode> Encode for Batch<T> {
 
 /// The scan position after a delivery.
 #[derive(Debug, Decode, Encode)]
-pub struct Progress<Files> {
+pub struct Progress {
     /// Newly retained rows including any pending input.
     pub read: u64,
-    /// File counters through this delivery.
-    pub reads: Files,
+    /// File counters for this delivery.
+    pub reads: Reads,
     /// Whether the cursor delivered a batch.
     pub continued: bool,
 }
-
-impl EncodeLike<Progress<Reads>> for Progress<&[import::cursor::FileReads]> {}
 
 /// Stateless chronological scan position holding no open file cursor or pinned view between pages.
 pub(crate) struct Scan {
@@ -82,7 +78,6 @@ pub(crate) struct Scan {
     direction: Direction,
     prefix: Option<Vec<u8>>,
     position: Option<import::cursor::Position>,
-    reads: Reads,
     retained: Charge,
     source: Charge,
 }
@@ -103,10 +98,28 @@ impl Scan {
             direction,
             prefix,
             position: None,
-            reads: Vec::new(),
             retained: charge.split(0),
             source: charge,
         }
+    }
+
+    pub(crate) fn open(
+        &self,
+        view: &ReadView,
+        head: &Finalized,
+        budget: &Arc<Budget>,
+    ) -> Result<import::cursor::Rows, Failure> {
+        let history = view.history(head, &self.inputs, Some(budget))?;
+        let mut cursor =
+            history.scan(&file::Kind::Storage(self.storage.clone()), self.blocks.clone())?;
+        cursor.select_reverse(self.direction)?;
+        if let Some(prefix) = &self.prefix {
+            cursor.restrict_prefix(prefix.clone())?;
+        }
+        if let Some(position) = self.position.clone() {
+            cursor.resume(position)?;
+        }
+        Ok(cursor)
     }
 
     pub(crate) fn visit(
@@ -120,19 +133,10 @@ impl Scan {
         if self.position.as_ref().is_some_and(import::cursor::Position::is_done) {
             return Ok((
                 Batch(Vec::new()),
-                Progress { read: 0, reads: self.reads.clone(), continued: false },
+                Progress { read: 0, reads: Vec::new(), continued: false },
             ));
         }
-        let history = view.history(head, &self.inputs, Some(budget))?;
-        let mut cursor =
-            history.scan(&file::Kind::Storage(self.storage.clone()), self.blocks.clone())?;
-        cursor.select_reverse(self.direction)?;
-        if let Some(prefix) = &self.prefix {
-            cursor.restrict_prefix(prefix.clone())?;
-        }
-        if let Some(position) = self.position.clone() {
-            cursor.resume(position)?;
-        }
+        let mut cursor = self.open(view, head, budget)?;
         let pass_charge = Mutex::new(budget.charge(0)?);
         let mut output_charge = budget.charge(0)?;
         let mut versions = Vec::new();
@@ -168,13 +172,10 @@ impl Scan {
                 Ok(())
             },
         )?;
-        self.record_reads(cursor.counters());
-        let next = cursor.into_position();
-        drop(history);
         drop(pass_charge);
         charge.absorb(output_charge);
-        self.update_position(next)?;
-        Ok((Batch(versions), Progress { read, reads: self.reads.clone(), continued }))
+        let reads = self.finish(cursor, charge)?;
+        Ok((Batch(versions), Progress { read, reads, continued }))
     }
 
     pub(crate) fn count(
@@ -186,18 +187,9 @@ impl Scan {
         charge: &mut Charge,
     ) -> Answer<Count> {
         if self.position.as_ref().is_some_and(import::cursor::Position::is_done) {
-            return Ok((None, self.reads.clone()));
+            return Ok((None, Vec::new()));
         }
-        let history = view.history(head, &self.inputs, Some(budget))?;
-        let mut cursor =
-            history.scan(&file::Kind::Storage(self.storage.clone()), self.blocks.clone())?;
-        cursor.select_reverse(self.direction)?;
-        if let Some(prefix) = &self.prefix {
-            cursor.restrict_prefix(prefix.clone())?;
-        }
-        if let Some(position) = self.position.clone() {
-            cursor.resume(position)?;
-        }
+        let mut cursor = self.open(view, head, budget)?;
         let pass_charge = Mutex::new(budget.charge(0)?);
         let count = cursor.count_storage(
             charge,
@@ -205,36 +197,24 @@ impl Scan {
             Some(&|| self.source.active()),
             size(limit),
         )?;
-        self.record_reads(cursor.counters());
-        let next = cursor.into_position();
-        drop(history);
         drop(pass_charge);
-        self.update_position(next)?;
+        let reads = self.finish(cursor, charge)?;
         let count = count.map(|rows| u64::try_from(rows).expect("row count fits u64"));
-        Ok((count, self.reads.clone()))
+        Ok((count, reads))
     }
 
-    fn record_reads(&mut self, counters: &[import::cursor::FileReads]) {
-        for counter in counters {
-            if let Some(existing) = self.reads.iter_mut().find(|row| row.file == counter.file) {
-                existing.bytes += counter.bytes;
-                existing.payloads += counter.payloads;
-                existing.metadata += counter.metadata;
-                existing.cached += counter.cached;
-            } else {
-                self.reads.push(*counter);
-            }
-        }
-    }
-
-    fn update_position(&mut self, next: import::cursor::Position) -> Result<(), Failure> {
-        let bytes = next
-            .bytes()
-            .checked_add(self.reads.capacity() * size_of::<import::cursor::FileReads>())
-            .ok_or(StoreError::SizeOverflow)?;
-        self.retained.resize(bytes)?;
+    fn finish(
+        &mut self,
+        cursor: import::cursor::Rows,
+        charge: &mut Charge,
+    ) -> Result<Reads, Failure> {
+        let mut reads = Vec::new();
+        charge.reserve(&mut reads, cursor.counters().len())?;
+        reads.extend_from_slice(cursor.counters());
+        let next = cursor.into_position();
+        self.retained.resize(next.bytes())?;
         self.position = Some(next);
-        Ok(())
+        Ok(reads)
     }
 }
 
@@ -242,7 +222,6 @@ struct PostingSeek {
     prefix: Vec<u8>,
     direction: Direction,
     position: Option<import::CandidatePosition>,
-    counted_bytes: u64,
     charge: Charge,
 }
 
@@ -269,7 +248,6 @@ impl Postings {
         &self,
         view: &ReadView,
         head: &Finalized,
-        blocks: Blocks,
         direction: Direction,
         budget: &Arc<Budget>,
     ) -> Result<import::Index, Failure> {
@@ -277,7 +255,7 @@ impl Postings {
             head,
             self.entry.clone(),
             self.occurrence,
-            blocks,
+            self.blocks.clone(),
             direction,
             budget,
         )?;
@@ -292,10 +270,7 @@ impl Postings {
         block: u32,
         charge: &mut Charge,
     ) -> Result<import::LookupDeclarations, Failure> {
-        let index = self.open(view, head, self.blocks.clone(), self.direction, budget)?;
-        let declarations = index.declarations(block, charge)?;
-        drop(index);
-        Ok(declarations)
+        Ok(self.open(view, head, self.direction, budget)?.declarations(block, charge)?)
     }
 
     pub(crate) fn source_names(
@@ -306,10 +281,7 @@ impl Postings {
         block: u32,
         charge: &mut Charge,
     ) -> Result<(Blocks, Arc<shukuzo_store::code::declared::Definition>), Failure> {
-        let index = self.open(view, head, self.blocks.clone(), self.direction, budget)?;
-        let names = index.source_names(block, charge)?;
-        drop(index);
-        Ok(names)
+        Ok(self.open(view, head, self.direction, budget)?.source_names(block, charge)?)
     }
 
     pub(crate) fn seek(
@@ -319,8 +291,7 @@ impl Postings {
         budget: &Arc<Budget>,
     ) -> Result<(), Failure> {
         let charge = budget.charge(prefix.capacity())?;
-        self.seek =
-            Some(PostingSeek { prefix, direction, position: None, counted_bytes: 0, charge });
+        self.seek = Some(PostingSeek { prefix, direction, position: None, charge });
         Ok(())
     }
 
@@ -332,18 +303,12 @@ impl Postings {
         limit: NonZeroU32,
         charge: &mut Charge,
     ) -> Answer<NextPostings> {
-        let Some(seek) = self.seek.as_mut() else { return Err(Failure::InvalidHandle) };
-        if seek.position.as_ref().is_some_and(import::CandidatePosition::is_done) {
-            return Ok((Batch(Vec::new()), seek.counted_bytes));
+        let Some(current) = &self.seek else { return Err(Failure::InvalidHandle) };
+        if current.position.as_ref().is_some_and(import::CandidatePosition::is_done) {
+            return Ok((Batch(Vec::new()), 0));
         }
-        let (index, _) = view.prepare_lookup(
-            head,
-            self.entry.clone(),
-            self.occurrence,
-            self.blocks.clone(),
-            seek.direction,
-            budget,
-        )?;
+        let index = self.open(view, head, current.direction, budget)?;
+        let seek = self.seek.as_mut().expect("the cursor has a seek position");
         let mut cursor = index.cursor_in(
             self.blocks.clone(),
             &seek.prefix,
@@ -368,12 +333,12 @@ impl Postings {
             charge.reserve(&mut rows, 1)?;
             rows.push((row, continues));
         }
-        seek.counted_bytes = seek.counted_bytes.saturating_add(cursor.read_bytes());
+        let bytes_read = cursor.read_bytes();
         let next = cursor.into_position();
         drop(index);
         seek.charge.resize(seek.prefix.capacity() + next.bytes())?;
         seek.position = Some(next);
-        Ok((Batch(rows), seek.counted_bytes))
+        Ok((Batch(rows), bytes_read))
     }
 }
 

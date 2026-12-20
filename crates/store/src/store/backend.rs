@@ -1128,30 +1128,15 @@ impl Store {
         let state = match (changes, parent) {
             (Some((main, child)), Some(parent)) => {
                 let (version, extrinsics) = parent.execution_version()?;
-                let prepared = {
-                    let mut slot = self.core.prepared.lock();
-                    match &*slot {
-                        Some((key, crate::prepare::Handoff::Prepared(_))) if *key == hash => {
-                            slot.take()
-                        }
-                        Some(_) | None => None,
-                    }
-                };
-                if prepared.is_some() {
-                    self.core.report(&crate::sync::Event::ResultReleased);
-                }
-                let built = match prepared {
-                    Some((_, crate::prepare::Handoff::Prepared(result))) => {
+                let built = match self.core.prepared.take(&hash) {
+                    Some(result) => {
+                        self.core.report(&crate::sync::Event::ResultReleased);
                         // reason: the prepared update owns the rows its root was computed over.
                         drop((transaction, main, child));
                         // reason: the prepared execution stands in for the SDK client's, which
                         // refuses a block whose root differs from its header's as this error.
                         Materialized::prepared(parent, header.clone(), &hash, result)
                             .map_err(client_refusal)
-                    }
-                    // reason: the take above accepts only a prepared result.
-                    Some((_, crate::prepare::Handoff::Target(_))) => {
-                        unreachable!("a block import took a target's state")
                     }
                     None => {
                         drop(transaction);
@@ -1475,34 +1460,23 @@ impl Store {
         // reason: an imported state is final. A warp sync's target is finalized by the
         // warp proof the SDK verified, whose last fragment is the target's justification,
         // which the peer that served the block need not store.
-        let warped = self
-            .warp
-            .lock()
-            .take()
-            .filter(|warped| warped.authorities.head().is_some_and(|tip| tip.hash() == *hash));
-        match warped {
-            Some(crate::store::Warped { authorities, history: kept }) => {
-                let Some(target) = authorities.head().cloned() else {
-                    return Err(StoreError::InvalidBlock { hash: *hash });
-                };
-                let policy = self.chain().authority_set();
-                let verified = AuthoritySet::from_warp(&policy, authorities);
-                Ok(VerifiedImport { kept, target, authorities: verified, change: None })
-            }
-            None => {
-                let mut authorities = self.authority_set();
-                let headers = core::slice::from_ref(header);
-                let (target, change) =
-                    crate::finality::enacted(&mut authorities, header.number, |authorities| {
-                        authorities.advance(headers, justification)
-                    })?;
-                let Some(target) = target else {
-                    return Err(StoreError::InvalidBlock { hash: *hash });
-                };
-                let kept = crate::store::WarpHistory::default();
-                Ok(VerifiedImport { kept, target, authorities, change })
-            }
+        let warped = self.warp.lock().take();
+        if let Some(crate::store::Warped { authorities, history: kept }) = warped
+            && let Some(target) = authorities.head().filter(|tip| tip.hash() == *hash).cloned()
+        {
+            let policy = self.chain().authority_set();
+            let verified = AuthoritySet::from_warp(&policy, authorities);
+            return Ok(VerifiedImport { kept, target, authorities: verified, change: None });
         }
+        let mut authorities = self.authority_set();
+        let headers = core::slice::from_ref(header);
+        let (target, change) =
+            crate::finality::enacted(&mut authorities, header.number, |authorities| {
+                authorities.advance(headers, justification)
+            })?;
+        let Some(target) = target else { return Err(StoreError::InvalidBlock { hash: *hash }) };
+        let kept = crate::store::WarpHistory::default();
+        Ok(VerifiedImport { kept, target, authorities, change })
     }
 
     /// Imports an operation's block: genesis bootstraps or is held, a block over replacing state
@@ -1721,10 +1695,7 @@ impl backend::Backend<Block> for Store {
     fn begin_operation(&self) -> sp_blockchain::Result<BlockImportOperation> {
         // reason: `Backend::begin_operation` returns an empty operation, as `sc-client-db`'s,
         // naming the reception its import's preparation handed over, which `reset_storage` reads.
-        let received = match &*self.core.prepared.lock() {
-            Some((hash, crate::prepare::Handoff::Target(target))) => Some((*hash, target.clone())),
-            Some((_, crate::prepare::Handoff::Prepared(_))) | None => None,
-        };
+        let received = self.core.prepared.target();
         Ok(BlockImportOperation { received, ..BlockImportOperation::default() })
     }
 
@@ -2714,7 +2685,7 @@ pub(crate) mod tests {
             let (mut main, mut children, _, transaction, _, transaction_index) =
                 changes.into_inner();
             let preparing = crate::prepare::Backend::new(Arc::clone(&store));
-            let _lock = preparing.lock();
+            let permit = preparing.lock();
             let prepared = if prepared_input {
                 let scope = preparing.scope();
                 let parent = preparing
@@ -2781,7 +2752,10 @@ pub(crate) mod tests {
                 extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
                 digest: Default::default(),
             };
-            let _published = prepared.map(|result| preparing.publish(&header.hash(), result));
+            let _published_guard;
+            if let Some(result) = prepared {
+                _published_guard = permit.publish(&header.hash(), result);
+            }
             let mut operation = store.begin_operation().unwrap();
             store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
             operation.update_db_storage(transaction).unwrap();
@@ -2831,7 +2805,7 @@ pub(crate) mod tests {
                 let store = chain.open(directory.path(), None);
                 let parent = chain.headers[0].hash();
                 let preparing = crate::prepare::Backend::new(Arc::clone(&store));
-                let _lock = preparing.lock();
+                let permit = preparing.lock();
                 let scope = preparing.scope();
                 let state = preparing.state_at(parent, TrieCacheContext::Untrusted).unwrap();
                 let delta = vec![(b"key".to_vec(), Some(vec![2; 64]))];
@@ -2884,7 +2858,7 @@ pub(crate) mod tests {
                     digest: Default::default(),
                 };
                 let result = scope.finish().unwrap();
-                let _published = preparing.publish(&header.hash(), result);
+                let _published_guard = permit.publish(&header.hash(), result);
                 let mut operation = store.begin_operation().unwrap();
                 store.begin_state_operation(&mut operation, parent).unwrap();
                 operation.update_db_storage(transaction).unwrap();
