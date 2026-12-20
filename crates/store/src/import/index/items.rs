@@ -217,6 +217,10 @@ impl Cursor {
         Ok(Self { row, blocks, family, at, end, earlier, last: None, position: 0, more: false })
     }
 
+    pub(crate) fn key(&self) -> &[u8] {
+        self.row.key()
+    }
+
     pub(crate) const fn continues(&self) -> bool {
         self.more
     }
@@ -224,6 +228,7 @@ impl Cursor {
     pub(crate) fn next(
         &mut self,
         published: &crate::store::Committed,
+        head: u32,
         logical: &Entry,
         names: &mut Option<Sources>,
         charge: &mut shukuzo_core::memory::Charge,
@@ -261,7 +266,14 @@ impl Cursor {
                 continue;
             }
             let state = blocks::source_block(block, presence).ok_or(StoreError::MalformedRecord)?;
-            let source = source(published, logical, self.family, state, slot, names, charge)?;
+            let source = source(
+                published,
+                head,
+                logical,
+                ItemSource { family: self.family, state, slot },
+                names,
+                charge,
+            )?;
             let length = suffix.iter().map(|part| part.len()).sum::<usize>();
             let len = Compact(u32::try_from(length).ok().ok_or(StoreError::SizeOverflow)?);
             let size = self.row.key().len()
@@ -302,32 +314,43 @@ fn decode_key<'row>(
     Ok([before, member, after])
 }
 
-fn source<'names>(
-    published: &crate::store::Committed,
-    logical: &'names Entry,
+#[derive(Clone, Copy)]
+struct ItemSource {
     family: Occurrence,
     state: u32,
     slot: usize,
+}
+
+fn source<'names>(
+    published: &crate::store::Committed,
+    head: u32,
+    logical: &'names Entry,
+    item: ItemSource,
     names: &'names mut Option<Sources>,
     charge: &shukuzo_core::memory::Charge,
 ) -> Result<&'names Entry, StoreError> {
-    if matches!(family, Occurrence::Calls | Occurrence::Hashes | Occurrence::EventNames) {
+    if matches!(item.family, Occurrence::Calls | Occurrence::Hashes | Occurrence::EventNames) {
         return Ok(logical);
     }
-    if family == Occurrence::Signers {
+    if item.family == Occurrence::Signers {
         return Ok(&Entry::Extrinsics);
     }
-    if names.as_ref().is_none_or(|current| !current.blocks.contains(&state)) {
+    if names.as_ref().is_none_or(|current| !current.blocks.contains(&item.state)) {
         *names = Some(crate::import::index::prepare::lookup_items(
             published,
+            head,
             logical,
-            state,
+            item.state,
             crate::import::charge(charge.budget(), 0)?,
         )?);
     }
     let selected = names.as_ref().ok_or(StoreError::RecordMismatch)?;
-    if family == Occurrence::Events { selected.event.as_ref() } else { selected.keys.get(slot) }
-        .ok_or(StoreError::RecordMismatch)
+    if item.family == Occurrence::Events {
+        selected.event.as_ref()
+    } else {
+        selected.keys.get(item.slot)
+    }
+    .ok_or(StoreError::RecordMismatch)
 }
 
 fn flush(

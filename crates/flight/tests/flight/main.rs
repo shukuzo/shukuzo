@@ -1,6 +1,8 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::io;
+use std::os::fd::AsFd as _;
+use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -8,19 +10,25 @@ use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandGetTableTypes, CommandStatementQuery, ProstMessageExt as _};
-use arrow_flight::{FlightData, FlightDescriptor, FlightInfo};
+use arrow_flight::{FlightData, FlightDescriptor};
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
+use shukuzo_node::boundary::wire::{self, FlightEnding, FlightExecReply, FlightExit};
+use shukuzo_node::boundary::{BoundaryClient, BoundaryPool};
 use shukuzo_node::sockets;
-use shukuzo_sql::boundary::ReadGate;
+use shukuzo_sql::boundary::{
+    AnswerFrame, Delivered, Failure, FlightFrame, Publication, ReadGate, Task,
+};
 use shukuzo_sql::flight::{self, DeclarationKey, Metrics, Server};
 use shukuzo_store::Store;
+use shukuzo_store::frame::{self, Frames};
 use shukuzo_test_support::{runtime, spec};
 use shukuzo_workers::pool::{Limits, Supervisor, channel};
 use substrate_prometheus_endpoint::Registry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
@@ -28,7 +36,6 @@ static ALLOCATOR: Allocator = Allocator;
 const ROWS: usize = 4096;
 const WINDOW: u32 = 4096;
 const HTTP2_WINDOW: usize = 65_535;
-const AGE: Duration = Duration::from_secs(600);
 
 #[expect(
     clippy::print_stderr,
@@ -55,7 +62,7 @@ fn main() -> ExitCode {
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     runtime.block_on(async {
-        connection_age_drains_a_query_already_in_flight().await;
+        serve_boundary_streams_real_worker_over_boundary_lease().await;
         unread_flight_output_releases_its_statement().await;
         first_complete_message_keeps_a_stream_open().await;
         answered_streams_keep_the_connection_for_a_later_request().await;
@@ -118,14 +125,11 @@ async fn server_over(
 async fn start(
     server: Server,
     first_request: Duration,
-    age: Duration,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        shukuzo_flight::flight::serve(vec![listener], server, first_request, age, 16 << 20)
-            .await
-            .unwrap();
+        shukuzo_flight::flight::serve_serving(vec![listener], server, first_request).await.unwrap();
     });
     (address, task)
 }
@@ -292,64 +296,165 @@ async fn closed(socket: &mut TcpStream) {
     .expect("the Flight socket outlived its first-request deadline");
 }
 
-async fn connection_age_drains_a_query_already_in_flight() {
+async fn serve_boundary_streams_real_worker_over_boundary_lease() {
     let (_directory, store) = store();
-    let (server, supervisor) = server_over(store, None).await;
-    let age = Duration::from_secs(5);
-    assert!(age < sockets::KEEPALIVE);
-    let (address, task) = start(server, sockets::FIRST_REQUEST, age).await;
-    let mut socket = open(address).await;
-    let settings = [4_u16.to_be_bytes().as_slice(), &WINDOW.to_be_bytes()].concat();
-    write_frame(&mut socket, 4, 0, 0, &settings).await;
-    let descriptor = series(ROWS);
-    call(&mut socket, "GetFlightInfo", 1, &descriptor).await;
-    let planned = shukuzo_test_utils::wait::completed(
-        "Flight returns the SQL query ticket",
-        response(&mut socket, Vec::new()),
+    let cpus = core::num::NonZeroUsize::new(2).unwrap();
+    let reads = ReadGate::new(cpus);
+    let blocking = tokio::runtime::Handle::current();
+    let limits = Limits {
+        query_memory: 2 << 30,
+        query_bytes: flight::QUERY_BYTES,
+        stack_bytes: flight::STACK_BYTES,
+        call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+        cpus,
+        pre_fork: 2,
+    };
+    let key: DeclarationKey = flight::declaration_key(&store).unwrap();
+    let (pool, supervisor): (_, Supervisor<DeclarationKey>) = channel(&limits, key).unwrap();
+    let loader =
+        flight::DeclarationLoader::new(Arc::clone(&store), reads.clone(), blocking.clone());
+    let (_started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
+    let supervisor_task = tokio::spawn(async move {
+        let _ = running.run(|key| loader.load(key), |_| {}, &mut io::sink()).await;
+    });
+
+    let (fast_client, _fast_server) = UnixStream::pair().unwrap();
+    let (control_client, _control_server) = UnixStream::pair().unwrap();
+    let (flight_client, flight_server) = UnixStream::pair().unwrap();
+    let boundary_pool = BoundaryPool::try_new(
+        vec![fast_client],
+        vec![control_client],
+        vec![flight_client],
+        Arc::new(|_| {}),
     )
-    .await;
-    let [info]: [FlightInfo; 1] = messages::<FlightInfo>(&planned).try_into().unwrap();
-    let ticket = info.endpoint.first().unwrap().ticket.as_ref().unwrap();
-    call(&mut socket, "DoGet", 3, ticket).await;
-    let mut received = shukuzo_test_utils::wait::completed("DoGet starts streaming", async {
-        loop {
-            let (kind, flags, bytes) = read_frame(&mut socket).await.unwrap();
-            acknowledge(&mut socket, kind, flags, &bytes).await;
-            assert!(kind != 1 || flags & 1 == 0, "DoGet ended before streaming");
-            if kind == 0 {
-                assert_ne!(bytes.as_slice(), b"", "the first DoGet DATA frame");
-                assert_eq!(flags & 1, 0, "DoGet ended before the connection aged");
-                return bytes;
+    .unwrap();
+    let boundary = BoundaryClient::new(Arc::new(boundary_pool));
+
+    // Minimal N-side Flight lease relay connecting BoundaryPool to real workers::Pool + serve_call.
+    let node_store = Arc::clone(&store);
+    let node_pool = pool.clone();
+    let node_reads = reads.clone();
+    let node_blocking = blocking.clone();
+    let node_relay = tokio::task::spawn_blocking(move || {
+        let socket = Arc::new(flight_server);
+        let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
+        for _ in 0..2 {
+            let Some(wire::Request::FlightExec(exec)) =
+                shukuzo_node::boundary::read_request(&socket, &mut Default::default()).unwrap()
+            else {
+                panic!("expected FlightExec");
+            };
+            let call = node_blocking.block_on(node_pool.acquire()).unwrap();
+            let forms = shukuzo_sql::boundary::forms_for(
+                &node_store,
+                &call.request,
+                shukuzo_workers::pool::Request::socket,
+            );
+            let publication = Publication::capture(
+                node_store.read_view(),
+                exec.head.as_ref(),
+                forms,
+                node_reads.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let head = publication.head();
+            let (relay_node, relay_serving) = UnixStream::pair().unwrap();
+            shukuzo_node::boundary::reply_flight_open(
+                &mut frames,
+                Ok((&FlightExecReply { head }, relay_serving.as_fd())),
+            )
+            .unwrap();
+            drop(relay_serving);
+            let relay_node = Arc::new(relay_node);
+            let task = frame::read_request::<Task>(
+                &relay_node,
+                shukuzo_sql::boundary::MAX_REQUEST_BYTES,
+                &mut Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let mut relay_frames = Frames::new(Arc::clone(&relay_node), |sock| sock);
+            let (tx, mut rx) = mpsc::channel(1);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+            let worker_sock = Arc::clone(&call.request);
+            let serve_handle = node_blocking.spawn_blocking(move || {
+                let _ = shukuzo_sql::boundary::serve_call(
+                    worker_sock,
+                    shukuzo_workers::pool::Request::socket,
+                    publication,
+                    &task,
+                    &tx,
+                    &ready_rx,
+                );
+            });
+            while let Some(item) = node_blocking.block_on(rx.recv()) {
+                match item {
+                    Delivered::FlightData { data, charge } => {
+                        let frame = AnswerFrame::FlightData(FlightFrame::from_flight_data(&data));
+                        drop(data);
+                        drop(charge);
+                        let _ = ready_tx.try_send(());
+                        relay_frames.reply::<AnswerFrame, Failure>(Ok(&frame)).unwrap();
+                    }
+                    Delivered::End(terminal) => {
+                        relay_frames
+                            .reply::<AnswerFrame, Failure>(Ok(&AnswerFrame::End(terminal)))
+                            .unwrap();
+                        break;
+                    }
+                }
             }
+            drop(ready_tx);
+            drop(relay_frames);
+            drop(relay_node);
+            node_blocking.block_on(serve_handle).unwrap();
+            let _ = node_blocking.block_on(call.status);
+            shukuzo_node::boundary::reply_flight_ending(
+                &mut frames,
+                &FlightEnding { exit: FlightExit::Exited(0), refusal: None },
+            )
+            .unwrap();
         }
-    })
-    .await;
-    shukuzo_test_utils::wait::completed("the aging Flight connection sends GOAWAY", async {
-        loop {
-            let (kind, flags, bytes) = read_frame(&mut socket).await.unwrap();
-            acknowledge(&mut socket, kind, flags, &bytes).await;
-            assert!(!matches!(kind, 0 | 1) || flags & 1 == 0, "DoGet ended before GOAWAY");
-            if kind == 0 {
-                received.extend_from_slice(&bytes);
-            }
-            if kind == 7 {
-                assert_eq!(bytes.get(4..8).unwrap(), &[0; 4]);
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(received.len() <= WINDOW as usize);
-    write_frame(&mut socket, 8, 0, 3, &(64_u32 << 10).to_be_bytes()).await;
-    let received = shukuzo_test_utils::wait::completed(
-        "the in-flight DoGet completes after GOAWAY",
-        response(&mut socket, received),
-    )
-    .await;
-    assert_eq!(row_count(&received).await, ROWS);
-    task.abort();
-    let _ = task.await;
-    let _ = supervisor.await;
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        shukuzo_flight::flight::serve_boundary(
+            vec![listener],
+            boundary,
+            1,
+            Some(flight::STACK_BYTES),
+            None,
+            sockets::FIRST_REQUEST,
+        )
+        .await
+        .unwrap();
+    });
+
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = FlightServiceClient::new(channel);
+    let info = client.get_flight_info(series(ROWS)).await.unwrap().into_inner();
+    let ticket = info.endpoint.first().unwrap().ticket.clone().unwrap();
+    let stream = client.do_get(ticket).await.unwrap().into_inner();
+    let batches = FlightRecordBatchStream::new_from_flight_data(stream.map_err(Into::into));
+    let total = batches
+        .try_fold(0_usize, |rows, batch| core::future::ready(Ok(rows + batch.num_rows())))
+        .await
+        .unwrap();
+    assert_eq!(total, ROWS);
+
+    drop(client);
+    serving.abort();
+    let _ = serving.await;
+    node_relay.await.unwrap();
+    drop(pool);
+    let _ = supervisor_task.await;
 }
 
 async fn unread_flight_output_releases_its_statement() {
@@ -367,7 +472,7 @@ async fn unread_flight_output_releases_its_statement() {
             .get_sample_count()
     };
     let (server, supervisor) = server_over(store, Some(metrics)).await;
-    let (address, task) = start(server, sockets::FIRST_REQUEST, AGE).await;
+    let (address, task) = start(server, sockets::FIRST_REQUEST).await;
     let mut socket = open(address).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
         .unwrap()
@@ -414,7 +519,7 @@ async fn first_complete_message_keeps_a_stream_open() {
     let descriptor = FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
     let expected =
         server.get_schema(tonic::Request::new(descriptor.clone())).await.unwrap().into_inner();
-    let (address, task) = start(server, first_request, AGE).await;
+    let (address, task) = start(server, first_request).await;
     for method in ["GetSchema", "DoPut", "ListActions", "Handshake", "DoExchange"] {
         let mut socket = open(address).await;
         headers(&mut socket, method, 1).await;
@@ -480,7 +585,7 @@ async fn answered_streams_keep_the_connection_for_a_later_request() {
     let descriptor = FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
     let expected =
         server.get_schema(tonic::Request::new(descriptor.clone())).await.unwrap().into_inner();
-    let (address, task) = start(server, Duration::from_millis(500), AGE).await;
+    let (address, task) = start(server, Duration::from_millis(500)).await;
     for method in ["Handshake", "DoExchange", "Unknown"] {
         let mut socket = open(address).await;
         headers(&mut socket, method, 1).await;

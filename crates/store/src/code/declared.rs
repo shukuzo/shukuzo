@@ -19,7 +19,7 @@ pub use definition::{Arm, Constant, Definition, Domain, Hashers, Method, Referen
 use parity_scale_codec::{Decode, Encode};
 pub use reader::{
     DefinitionRun, Definitions, ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, EventRecord,
-    Resolved, Retained, Row, UnreadError, ValueUse,
+    Resolved, Resume, Retained, Row, UnreadError, ValueUse,
 };
 use redb::{ReadableTable as _, TableDefinition, WriteTransaction};
 pub use shukuzo_core::extrinsic::Envelope;

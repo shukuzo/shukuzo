@@ -48,7 +48,7 @@ pub(crate) fn files(
 ) -> impl Iterator<Item = (&crate::file::Storage, core::ops::RangeInclusive<u32>)> {
     assert_eq!(index.blocks, blocks);
     let mut cursor = CoverageCursor::new(blocks, Direction::Forward);
-    core::iter::from_fn(move || cursor.next(index)).map_while(|piece| match piece {
+    core::iter::from_fn(move || cursor.next(index)).map_while(|(piece, _)| match piece {
         Piece::File { kind: crate::file::Kind::Storage(kind), kept: _, blocks } => {
             Some((kind, blocks))
         }
@@ -407,6 +407,7 @@ fn native_prepared(
     let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
     let sources = crate::import::index::prepare::lookup_items(
         &index.published,
+        index.head,
         &index.entry,
         3,
         Charge::default(),
@@ -516,7 +517,10 @@ fn member_range_seeks_at_most_three_pages() {
                         Direction::Reverse => range.end() - offset,
                     };
                     assert_eq!(row.block, expected);
-                    let Some(crate::import::index::prepare::Reading::File(file)) = &cursor.current
+                    let Some(crate::import::index::prepare::Reading::File {
+                        rows: file,
+                        domain_first: _,
+                    }) = &cursor.current
                     else {
                         panic!("the member is filed")
                     };
@@ -572,7 +576,9 @@ fn prepared_prefix_rows_materialize_without_searching_later_runs() {
     let (row, _held) = rows.advance(&index, &admit).unwrap().unwrap();
     assert_eq!(row.key(), first);
     assert_eq!(row.block, 3);
-    let Some(crate::import::index::prepare::Reading::File(file)) = &rows.current else {
+    let Some(crate::import::index::prepare::Reading::File { rows: file, domain_first: _ }) =
+        &rows.current
+    else {
         panic!("the member is filed")
     };
     assert_eq!(file.reads().unit_decodes + file.reads().cache_hits, 1);
@@ -631,6 +637,7 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     let remaining = budget.remaining();
     let names = crate::import::index::prepare::lookup_items(
         &index.published,
+        index.head,
         &index.entry,
         2,
         budget.charge(0).unwrap(),
@@ -964,4 +971,187 @@ fn open_tail_missing_index_rows_falls_back_to_source_check() {
         matches!(refusal, Some(crate::StoreError::MissingHistory { block: 256 })),
         "{refusal:?}"
     );
+}
+
+fn open_tail_postings_store() -> Captured {
+    let code = crate::import::tests::kept::runtime_for(
+        false,
+        &[
+            ("Written", scale_info::meta_type::<AccountId32>()),
+            ("Second", scale_info::meta_type::<AccountId32>()),
+            ("Third", scale_info::meta_type::<AccountId32>()),
+        ],
+    );
+    let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
+    )]);
+    chain.headers[0].number = 1;
+    chain.blocks_per_file = 32;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let mut parent = chain.headers[0].clone();
+    let maps = ["Written", "Second", "Third"];
+    for number in 2..=32_u32 {
+        let mut writes = Vec::new();
+        for acct in [account(number), account(100 + number)] {
+            for map in maps {
+                let key =
+                    [storage::encode_storage_key_prefix("Kept", map).as_slice(), acct.as_slice()]
+                        .concat();
+                writes.push((key, Some(number.encode())));
+            }
+        }
+        if matches!(number, 5 | 10 | 20 | 30 | 31) {
+            let value = if matches!(number, 5 | 20 | 31) { None } else { Some(number.encode()) };
+            for map in maps {
+                let shared = [
+                    storage::encode_storage_key_prefix("Kept", map).as_slice(),
+                    account(3).as_slice(),
+                ]
+                .concat();
+                writes.push((shared, value.clone()));
+            }
+        }
+        let (mut header, mut block_writes) =
+            chain.child(&store, &parent, (writes[0].0.as_slice(), number.encode()), &[]);
+        block_writes.extend(writes.into_iter().skip(1));
+        header.state_root = store
+            .state_at(parent.hash(), TrieCacheContext::Untrusted)
+            .unwrap()
+            .storage_root(
+                block_writes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                sp_storage::StateVersion::V1,
+            )
+            .0;
+        crate::store::tests::import(
+            &store,
+            &header,
+            block_writes,
+            Vec::new(),
+            NewBlockState::Final,
+        )
+        .unwrap();
+        parent = header;
+    }
+    let head = store.finalized(None).unwrap().unwrap();
+    let entry = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
+    Captured { directory, store, head, entry, blocks: 3..=31, budget }
+}
+
+#[test]
+fn postings_resume_across_open_tail_drain_has_no_duplicates_or_drops() {
+    let exact = account(3).encode();
+    for (prefix, direction) in [
+        (&[][..], Direction::Forward),
+        (&[][..], Direction::Reverse),
+        (exact.as_slice(), Direction::Forward),
+        (exact.as_slice(), Direction::Reverse),
+    ] {
+        let Captured { directory: _dir, store, head, entry, blocks, budget } =
+            open_tail_postings_store();
+
+        // Collect ground-truth rows while all blocks live in the open tail.
+        let view = store.read_view();
+        let (index, refusal) = view
+            .prepare_lookup(
+                &head,
+                entry.clone(),
+                Occurrence::Keys,
+                blocks.clone(),
+                direction,
+                &budget,
+            )
+            .unwrap();
+        assert!(refusal.is_none(), "{refusal:?}");
+        assert_eq!(
+            files(&index, blocks.clone()).count(),
+            0,
+            "expected open-tail index before drain"
+        );
+        let mut admit = budget.charge(0).unwrap();
+        let mut full_cursor =
+            index.cursor_in(blocks.clone(), prefix, direction, 512, &admit).unwrap();
+        let mut expected = Vec::new();
+        while let Some(item) = full_cursor.advance(&index, &admit) {
+            let (row, charge) = item.unwrap();
+            admit.absorb(charge);
+            expected.push((row.key().to_vec(), row.block, row.payload().to_vec()));
+        }
+        drop(full_cursor);
+        drop(admit);
+        drop(index);
+        drop(view);
+        assert!(expected.len() >= 12, "expected multiple multi-item blocks of postings rows");
+
+        // Page 1 reads two of three items for the first key in the first block, proving mid-block
+        // continuation across the subsequent open-tail drain.
+        let mut collected = Vec::new();
+        let mut position = {
+            let view = store.read_view();
+            let (index, refusal) = view
+                .prepare_lookup(
+                    &head,
+                    entry.clone(),
+                    Occurrence::Keys,
+                    blocks.clone(),
+                    direction,
+                    &budget,
+                )
+                .unwrap();
+            assert!(refusal.is_none(), "{refusal:?}");
+            let mut admit = budget.charge(0).unwrap();
+            let mut cursor = index.cursor_in(blocks.clone(), prefix, direction, 2, &admit).unwrap();
+            for _ in 0..2 {
+                let (row, charge) = cursor.advance(&index, &admit).unwrap().unwrap();
+                admit.absorb(charge);
+                collected.push((row.key().to_vec(), row.block, row.payload().to_vec()));
+            }
+            assert!(cursor.continues(), "page 1 must split mid-block inside a multi-item posting");
+            cursor.into_position()
+        };
+        assert!(!position.is_done());
+
+        store.close_all().unwrap();
+
+        // Resume across the now-closed index file in 2-row pages with a fresh view every page.
+        let mut saw_closed = false;
+        while !position.is_done() {
+            let view = store.read_view();
+            let (index, refusal) = view
+                .prepare_lookup(
+                    &head,
+                    entry.clone(),
+                    Occurrence::Keys,
+                    blocks.clone(),
+                    direction,
+                    &budget,
+                )
+                .unwrap();
+            assert!(refusal.is_none(), "{refusal:?}");
+            if files(&index, blocks.clone()).count() > 0 {
+                saw_closed = true;
+            }
+            let mut admit = budget.charge(0).unwrap();
+            let mut cursor = index.cursor_in(blocks.clone(), prefix, direction, 2, &admit).unwrap();
+            cursor.resume(position).unwrap();
+            let mut took = 0_usize;
+            while took < 2 {
+                let Some(item) = cursor.advance(&index, &admit) else {
+                    break;
+                };
+                let (row, charge) = item.unwrap();
+                admit.absorb(charge);
+                collected.push((row.key().to_vec(), row.block, row.payload().to_vec()));
+                took += 1;
+            }
+            position = cursor.into_position();
+        }
+        assert!(saw_closed, "expected closed index file after store.close_all()");
+        assert_eq!(collected.len(), expected.len(), "duplicate or dropped rows on {direction:?}");
+        let expected_set: BTreeSet<_> = expected.into_iter().collect();
+        let collected_set: BTreeSet<_> = collected.into_iter().collect();
+        assert_eq!(collected_set, expected_set);
+    }
 }

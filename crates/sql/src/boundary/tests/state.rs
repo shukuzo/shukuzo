@@ -16,8 +16,8 @@ use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs};
 use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 
 use crate::boundary::{
-    self, Calls, Client, Failure, Frames, Handle, Node, ReadGate, Request, StateGet, StateNode,
-    StateOpen, StatePage, Wire, tests,
+    self, Calls, Client, Failure, Frames, Handle, Node, Pass, ReadGate, Request, StateGet,
+    StateNode, StateOpen, StatePage, Wire, tests,
 };
 use crate::probe::tests::Watch;
 
@@ -290,16 +290,17 @@ fn malformed_state_bodies_end_the_connection() {
             prefix: tests::root(),
         }),
     ] {
-        let bytes = request.encode();
+        let bytes = boundary::WorkerFrame::Request(request).encode();
         let truncated = [1, bytes.len() / 2, bytes.len() - 1, bytes.len() + 1].map(|length| {
             let mut body = bytes.clone();
             body.resize(length, 255);
             body
         });
         let arbitrary = (0..16_u8).map(|seed| {
-            let mut body = sp_core::hashing::blake2_256(&[bytes[0], seed]);
+            let mut body = sp_core::hashing::blake2_256(&[bytes[1], seed]);
             body[0] = bytes[0];
-            body[5] |= 2; // Every state request starts with a u32 and an option.
+            body[1] = bytes[1];
+            body[6] |= 2; // Every state request starts with a u32 and an option.
             body.to_vec()
         });
         for body in truncated.into_iter().chain(arbitrary) {
@@ -325,13 +326,9 @@ fn capture_and_passes_refuse_growth_before_filling_the_call() {
                 Ok(())
             })
             .unwrap();
-            let mut node = Node::<Vec<u8>>::try_new(
-                tests::publication(store.read_view()),
-                budget,
-                Arc::default(),
-                Arc::default(),
-            )
-            .unwrap();
+            let mut node =
+                Node::try_new(tests::publication(store.read_view()), budget, Arc::default())
+                    .unwrap();
             let baseline = node.budget.remaining();
             let mut charge = node.budget.charge(0).unwrap();
             let open = StateOpen { block: 4092, have: None };
@@ -354,9 +351,7 @@ fn capture_and_passes_refuse_growth_before_filling_the_call() {
                         start: Vec::new(),
                         bytes: u32::MAX,
                     };
-                    let sent = node.state_page(page, &mut charge);
-                    assert_eq!(node.output.lock().is_empty(), !success);
-                    sent.map(drop)
+                    node.state_page(page, &mut charge).map(drop)
                 } else {
                     let root =
                         StateNode { handle, child: None, hash: opened.root, prefix: tests::root() };
@@ -382,9 +377,9 @@ fn capture_and_passes_refuse_growth_before_filling_the_call() {
 #[test]
 fn a_waiting_reader_gets_the_only_permit_between_frames() {
     let gate = ReadGate::new(core::num::NonZeroUsize::MIN);
-    let pass = boundary::state::Pass::default();
+    let pass = Pass::default();
     pass.begin(&gate);
-    let reader = std::thread::spawn(move || boundary::state::Pass::default().begin(&gate));
+    let reader = std::thread::spawn(move || Pass::default().begin(&gate));
     wait::until(
         "the waiting reader finishes",
         wait::ANSWER,
@@ -403,35 +398,33 @@ fn streaming_a_large_row_returns_the_permit_for_every_write() {
     let gate = ReadGate::new(core::num::NonZeroUsize::MIN);
     publication.reads = gate.clone();
     let (worker, socket) = UnixStream::pair().unwrap();
-    let frames = Frames::new(Arc::new((socket, gate)), |pair| {
-        let pass = boundary::state::Pass::default();
+    let mut frames = Frames::new(Arc::new((socket, gate)), |pair| {
+        let pass = Pass::default();
         pass.begin(&pair.1);
         &pair.0
     });
     let pass = frames.pass();
-    let mut node = Node::try_new(
-        publication,
-        Budget::try_new(boundary::CALL_BYTES).unwrap(),
-        Arc::new(parking_lot::Mutex::new(frames)),
-        pass,
-    )
-    .unwrap();
+    let mut node =
+        Node::try_new(publication, Budget::try_new(boundary::CALL_BYTES).unwrap(), pass).unwrap();
     let mut charge = node.budget.charge(0).unwrap();
     let handle =
         node.state_open(StateOpen { block: tests::LAST, have: None }, &mut charge).unwrap().handle;
     let reader = std::thread::spawn(move || {
         let mut wire = Wire::new(worker);
-        assert_eq!(wire.answer::<Option<Vec<u8>>>().unwrap(), Some(tests::large()));
-        let (rows, complete) = wire.answer::<(boundary::Page, bool)>().unwrap();
+        assert_eq!(
+            boundary::read_answer::<Option<Vec<u8>>>(&mut wire).unwrap(),
+            Some(tests::large())
+        );
+        let (rows, complete) = boundary::read_answer::<(boundary::Page, bool)>(&mut wire).unwrap();
         assert_eq!(rows.0, [(b"large".to_vec(), tests::large())]);
         assert!(complete);
     });
     let key = b"large".to_vec();
     Request::StateGet(StateGet { handle, child: None, key: key.clone() })
-        .dispatch(&mut node, &mut charge)
+        .dispatch(&mut node, &mut frames, &mut charge)
         .unwrap();
     Request::StatePage(StatePage { handle, child: None, prefix: key, start: Vec::new(), bytes: 0 })
-        .dispatch(&mut node, &mut charge)
+        .dispatch(&mut node, &mut frames, &mut charge)
         .unwrap();
     reader.join().unwrap();
 }
@@ -440,13 +433,8 @@ fn streaming_a_large_row_returns_the_permit_for_every_write() {
 fn a_cancelled_rebuild_stops_between_frames() {
     let (_directory, store) = with_child(1024);
     let budget = Budget::try_new(boundary::CALL_BYTES).unwrap();
-    let mut node = Node::<Vec<u8>>::try_new(
-        tests::publication(store.read_view()),
-        budget,
-        Arc::default(),
-        Arc::default(),
-    )
-    .unwrap();
+    let mut node =
+        Node::try_new(tests::publication(store.read_view()), budget, Arc::default()).unwrap();
     let open = StateOpen { block: 4092, have: None };
     let mut charge = node.budget.charge(0).unwrap();
     let opened = node.state_open(open, &mut charge).unwrap();
@@ -477,7 +465,8 @@ fn a_truncated_form_transfer_is_refused() {
 
     let (socket, sender) = UnixStream::pair().unwrap();
     let sender = Arc::new(sender);
-    Frames::new(sender.clone(), |socket| socket).reply(&Ok(&opened)).unwrap();
+    let mut frames = Frames::new(sender.clone(), |socket| socket);
+    boundary::send_reply(&mut frames, &Ok(&opened)).unwrap();
     let rights = [opened.form.as_ref().unwrap().as_fd(); 8];
     #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
     let mut space = [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
@@ -494,5 +483,8 @@ fn a_truncated_form_transfer_is_refused() {
         1
     );
     let request = StateOpen { block: tests::FIRST, have: None };
-    assert!(matches!(Wire::new(socket).open(request), Err(Failure::Malformed)));
+    assert!(matches!(
+        boundary::open_state(&mut Wire::new(socket), request),
+        Err(Failure::Malformed)
+    ));
 }

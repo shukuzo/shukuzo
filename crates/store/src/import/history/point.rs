@@ -3681,6 +3681,7 @@ pub(crate) fn as_of_rows(
     entry: Entry,
     block: u32,
     prefix: Vec<u8>,
+    after: Option<&[u8]>,
     max_rows: usize,
     max_bytes: usize,
     provenance: Provenance,
@@ -3701,6 +3702,10 @@ pub(crate) fn as_of_rows(
     let seed = Seed::state(&published.published, &entry, block, provenance);
     let limit = Limit { rows: max_rows, bytes: max_bytes };
     let chain = core.chain.genesis_hash();
+    let from = match after {
+        Some(key) => Bound::Excluded(Vec::from(key)),
+        None => Bound::Unbounded,
+    };
     let historical = if can_use_historical_flat(&published.published, block) {
         Some(Box::new(HistoricalRows {
             core: Arc::clone(&core),
@@ -3708,7 +3713,7 @@ pub(crate) fn as_of_rows(
             entry: entry.clone(),
             block,
             prefix: prefix.clone(),
-            from: Bound::Unbounded,
+            from: from.clone(),
             limit,
             provenance,
             seed,
@@ -3727,6 +3732,9 @@ pub(crate) fn as_of_rows(
         publication,
         seed,
     );
+    if let Some(key) = after {
+        rows.seek(&Bound::Excluded(key), &Bound::Unbounded)?;
+    }
     rows.historical = historical;
     Ok(rows)
 }
@@ -6579,9 +6587,10 @@ pub(crate) mod tests {
         let stream = view
             .as_of_rows(
                 &head,
-                entry,
+                entry.clone(),
                 D1_BEFORE_SECOND,
                 Entry::of(&key0).bytes().to_vec(),
+                None,
                 2,
                 D1_BATCH_BYTES,
                 Provenance::Reported,
@@ -6597,7 +6606,31 @@ pub(crate) mod tests {
         }
         assert_eq!(
             found,
-            vec![(key0, D1_FIRST_WRITE, b"v0-70".to_vec()), (key1, 63, b"v1-seed".to_vec())]
+            vec![
+                (key0.clone(), D1_FIRST_WRITE, b"v0-70".to_vec()),
+                (key1.clone(), 63, b"v1-seed".to_vec())
+            ]
         );
+        let resumed = view
+            .as_of_rows(
+                &head,
+                entry,
+                D1_BEFORE_SECOND,
+                Entry::of(&key0).bytes().to_vec(),
+                Some(&key0),
+                2,
+                D1_BATCH_BYTES,
+                Provenance::Reported,
+                shukuzo_core::memory::Charge::default(),
+            )
+            .unwrap();
+        let mut tail = Vec::new();
+        for (batch, _) in resumed {
+            for row in batch.unwrap() {
+                let bytes = file::storage(row.payload()).unwrap().unwrap().bytes.to_vec();
+                tail.push((row.key().to_vec(), row.block, bytes));
+            }
+        }
+        assert_eq!(tail, vec![(key1, 63, b"v1-seed".to_vec())]);
     }
 }

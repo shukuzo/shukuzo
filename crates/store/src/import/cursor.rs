@@ -95,6 +95,31 @@ struct Resume {
     bytes: usize,
 }
 
+/// Stateless logical position of a [`Rows`] cursor across pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Position(CursorMark);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CursorMark {
+    Done,
+    At { first: u32, after: Option<(u32, Vec<u8>)> },
+}
+
+impl Position {
+    /// Whether the cursor has passed the end of its block range.
+    pub const fn is_done(&self) -> bool {
+        matches!(self.0, CursorMark::Done)
+    }
+
+    /// Heap bytes retained by the position key.
+    pub fn bytes(&self) -> usize {
+        match &self.0 {
+            CursorMark::At { first: _, after: Some((_, key)) } => key.capacity(),
+            CursorMark::Done | CursorMark::At { first: _, after: None } => 0,
+        }
+    }
+}
+
 /// Chronological changes read through a captured or moving publication.
 pub struct Rows {
     core: Arc<crate::store::Core>,
@@ -263,6 +288,20 @@ impl Rows {
         self.retained().checked_add(position).ok_or(StoreError::SizeOverflow)
     }
 
+    /// The last `(block, key)` delivered in the active block or source, if any.
+    pub fn after(&self) -> Option<(u32, &[u8])> {
+        self.after.as_ref().map(|(block, key)| (*block, key.as_slice()))
+    }
+
+    /// Captures the cursor's stateless logical position for resuming on a fresh reader.
+    pub fn position(&self) -> Position {
+        if self.done || !self.blocks.contains(&self.first) {
+            Position(CursorMark::Done)
+        } else {
+            Position(CursorMark::At { first: self.first, after: self.after.clone() })
+        }
+    }
+
     /// Reads every call through `published` instead of the current publication: an execution
     /// reads its parent state through its own, which holds its records that no installed
     /// publication names yet. A generation the drain clears meanwhile moves it to the current
@@ -285,6 +324,30 @@ impl Rows {
         }
         self.direction = direction;
         self.first = self.initial();
+        self.file = None;
+        Ok(())
+    }
+
+    /// Positions a fresh cursor at a previously captured [`Position`] before its first read.
+    pub fn resume(&mut self, position: Position) -> Result<(), StoreError> {
+        if self.after.is_some() || self.first != self.initial() || self.done {
+            return Err(StoreError::InvalidCursor);
+        }
+        match position.0 {
+            CursorMark::Done => self.done = true,
+            CursorMark::At { first, after } => {
+                if !self.blocks.contains(&first) {
+                    return Err(StoreError::InvalidCursor);
+                }
+                if let Some((block, _)) = &after
+                    && !self.blocks.contains(block)
+                {
+                    return Err(StoreError::InvalidCursor);
+                }
+                self.first = first;
+                self.after = after;
+            }
+        }
         self.file = None;
         Ok(())
     }
@@ -356,6 +419,15 @@ impl Rows {
         let visit = Visit { rows, consumer: Consumer::Count(&mut count) };
         let visited = self.step(workspace, output, active, visit)?;
         Ok(if visited { Some(count) } else { None })
+    }
+
+    /// Consumes the cursor and returns its stateless logical position without cloning the key.
+    pub fn into_position(mut self) -> Position {
+        if self.done || !self.blocks.contains(&self.first) {
+            Position(CursorMark::Done)
+        } else {
+            Position(CursorMark::At { first: self.first, after: self.after.take() })
+        }
     }
 
     fn initial(&self) -> u32 {
@@ -558,9 +630,13 @@ impl Rows {
         }
     }
 
-    fn pass(&mut self, call: &mut Call<'_>, blocks: &RangeInclusive<u32>) -> Turn {
+    fn advance_past(&mut self, call: &mut Call<'_>, blocks: &RangeInclusive<u32>) {
         self.keep_position(call);
         self.advance(self.boundary(blocks));
+    }
+
+    fn pass(&mut self, call: &mut Call<'_>, blocks: &RangeInclusive<u32>) -> Turn {
+        self.advance_past(call, blocks);
         Turn::Again
     }
 
@@ -829,7 +905,10 @@ impl Rows {
         };
         cursor.rows.visit(rows.get(), exact, *receive)?;
         self.record_file_reads(cursor);
-        if let Some((block, key)) = cursor.rows.take_scanned() {
+        if cursor.rows.is_exhausted() {
+            let _ = cursor.rows.take_scanned();
+            self.advance_past(call, &cursor.position.blocks);
+        } else if let Some((block, key)) = cursor.rows.take_scanned() {
             self.keep_position(call);
             self.scanned(block, key);
         }
@@ -2208,6 +2287,87 @@ mod tests {
                 if split { 2 } else { 1 },
                 "each located native unit is decoded once across resumed store calls"
             );
+        }
+    }
+
+    #[test]
+    fn stateless_position_resumes_across_pages_and_drops_views_between_pages() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let prefix = [83_u8; 32];
+        let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned())));
+        let mut changes = Vec::new();
+        let mut expected = Vec::new();
+        for block in 1_u32..=24 {
+            for slot in 0_u32..3 {
+                let mut key = Vec::from(prefix);
+                key.extend_from_slice(&block.to_be_bytes());
+                key.extend_from_slice(&slot.to_be_bytes());
+                let value = [block as u8, slot as u8];
+                changes.push(
+                    crate::close::tests::change(
+                        crate::generation::KeyRef::Storage { child: None, key: &key },
+                        block,
+                        Some(StorageBytes::inline(&value)),
+                    )
+                    .unwrap(),
+                );
+                expected.push((block, key, value.to_vec()));
+            }
+        }
+        crate::close::tests::segment_rows(&store, changes).unwrap();
+        let target = core::num::NonZeroUsize::new(5).unwrap();
+        let baseline_published = Arc::strong_count(&store.core().published.load_full());
+
+        for direction in [Direction::Forward, Direction::Reverse] {
+            let mut position: Option<crate::import::cursor::Position> = None;
+            let mut found = Vec::new();
+            let mut pages = 0_usize;
+            loop {
+                let published = store.core().published.load_full();
+                let mut rows = Rows::try_new(
+                    Arc::clone(store.core()),
+                    &store.chain().genesis_hash(),
+                    kind.clone(),
+                    1..=24,
+                    crate::store::Hold::Captured(1),
+                )
+                .unwrap();
+                rows.capture_through(published);
+                rows.select_reverse(direction).unwrap();
+                if let Some(resume) = position.take() {
+                    rows.resume(resume).unwrap();
+                }
+                let page = rows
+                    .copied(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None, target)
+                    .unwrap();
+                let next_position = rows.into_position();
+                assert_eq!(
+                    Arc::strong_count(&store.core().published.load_full()),
+                    baseline_published,
+                    "no publication remains pinned between stateless pages"
+                );
+                let Some(page) = page else {
+                    assert!(next_position.is_done());
+                    break;
+                };
+                pages += 1;
+                for row in page {
+                    let bytes =
+                        crate::file::storage(row.payload()).unwrap().unwrap().bytes.to_vec();
+                    found.push((row.block, row.key().to_vec(), bytes));
+                }
+                position = Some(next_position);
+            }
+            assert!(pages > 5, "expected multiple stateless pages");
+            let mut want = expected.clone();
+            if direction == Direction::Reverse {
+                want.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+            }
+            assert_eq!(found, want);
         }
     }
 }

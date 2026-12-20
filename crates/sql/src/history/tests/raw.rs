@@ -373,9 +373,9 @@ fn ledger() -> Vec<u8> {
     }])
 }
 
-/// A changes plan reads the changes of its first block. The capture keeps its answer when
-/// removal advances the first kept block. Later plans refuse below that floor, including after
-/// reopen, and a read from the first kept block returns its earlier rows.
+/// A changes plan reads the changes of its first block. Because statements hold no store view
+/// between requests, advancing the kept floor causes open and later plans below that floor to
+/// refuse loudly, including after reopen, while reads from the first kept block return their rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn table_changes_below_the_kept_floor_refuses() {
     let runtime = ledger();
@@ -411,13 +411,11 @@ async fn table_changes_below_the_kept_floor_refuses() {
     // reason: each block from 4097 rewrites key 100, and 4099 deletes the four others.
     assert_eq!(below.num_rows(), 8);
     let kept = run_after(&session, &changes(4098), || {}).await.unwrap();
-    assert_eq!(
+    refused(
         run_after(&session, &changes(4097), || {
             store.record_first_kept_test(4098).unwrap();
         })
-        .await
-        .unwrap(),
-        below,
+        .await,
     );
     session = tests::session(&store, 64 << 20).await;
     refused(run_after(&session, &changes(4097), || {}).await);

@@ -546,13 +546,43 @@ pub struct Definitions {
     through: u32,
 }
 
+/// Stateless resume key for [`Definitions::try_new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resume<'key> {
+    /// Pallet name of the last delivered run.
+    pub pallet: &'key str,
+    /// Member name of the last delivered run.
+    pub member: &'key str,
+    /// Inclusive end state of the last delivered run.
+    pub end: u32,
+}
+
 impl Definitions {
     /// Reads the named declarations through a source state without resolving their children.
-    pub fn try_new(view: &ReadView, kind: Kind, through: u32) -> Result<Self, StoreError> {
+    /// When `after` is `Some`, seeks directly past that run in the table.
+    pub fn try_new(
+        view: &ReadView,
+        kind: Kind,
+        through: u32,
+        after: Option<&Resume<'_>>,
+    ) -> Result<Self, StoreError> {
         let table = view.committed().read.open_table(code::declared::DECLARATIONS)?;
-        let first = ((kind.tag(), ""), ("", 0));
         let end = ((kind.tag() + 1, ""), ("", 0));
-        let rows = table.range(first..end)?.enumerate().peekable();
+        let rows = match after {
+            Some(Resume { pallet, member, end: state }) => {
+                let bound = if *state >= through { u32::MAX } else { *state };
+                table.range((
+                    core::ops::Bound::Excluded(((kind.tag(), *pallet), (*member, bound))),
+                    core::ops::Bound::Excluded(end),
+                ))?
+            }
+            None => {
+                let first = ((kind.tag(), ""), ("", 0));
+                table.range(first..end)?
+            }
+        }
+        .enumerate()
+        .peekable();
         Ok(Self { table, rows, through })
     }
 

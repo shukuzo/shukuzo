@@ -169,7 +169,7 @@ pub fn serve(loaded: Loaded, socket: UnixStream) -> Result<(), WorkerError> {
             message: format!("query worker panicked: {}", crate::error::wording(&error)),
         },
     };
-    match client.send_terminal(&terminal) {
+    match client.send_terminal(terminal) {
         Ok(()) | Err(Failure::Closed) => Ok(()),
         Err(error) => Err(WorkerError::from(error)),
     }

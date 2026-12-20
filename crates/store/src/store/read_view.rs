@@ -27,6 +27,7 @@ pub struct ReadView {
     published: Arc<Committed>,
     pin_floor: Option<u32>,
     prepared: Option<Arc<store::Lease>>,
+    limit: Option<(u32, H256)>,
 }
 
 impl fmt::Debug for ReadView {
@@ -46,6 +47,7 @@ impl ReadView {
             published: store.core.published.load_full(),
             pin_floor: store.pin_floor(),
             prepared: None,
+            limit: None,
         }
     }
 
@@ -64,9 +66,14 @@ impl ReadView {
         self.pin_floor
     }
 
-    /// The finalized number and hash in this publication.
+    /// The finalized number and hash in this publication, capped at any statement head limit.
     pub fn head(&self) -> Option<(u32, H256)> {
-        self.published.published.finalized().map(|head| (head.number(), head.hash()))
+        let head = self.published.published.finalized()?;
+        let current = (head.number(), head.hash());
+        match self.limit {
+            Some(limit) if current.0 > limit.0 => Some(limit),
+            Some(_) | None => Some(current),
+        }
     }
 
     /// The slot file and code runs through this publication's finalized head.
@@ -100,7 +107,7 @@ impl ReadView {
         let store = &self.store;
         let published = &self.published;
         let authorities = Arc::clone(&published.published.authorities);
-        let head = published.published.finalized().map(|head| head.number());
+        let head = self.head().map(|(head, _)| head);
         // reason: KEY_LOOKUP keeps every authenticated header, including closed blocks.
         let number = match at {
             None => head,
@@ -213,7 +220,7 @@ impl ReadView {
         if blocks.is_empty() {
             return Ok(());
         }
-        let (head, _) = self.head().ok_or(StoreError::MissingHead)?;
+        let head = self.head().ok_or(StoreError::MissingHead)?.0;
         crate::code::declared::reader::runtimes(&self.published.read, blocks, head, charge, visit)
     }
 
@@ -223,7 +230,7 @@ impl ReadView {
         block: u32,
         charge: &mut Charge,
     ) -> Result<Option<crate::code::declared::Run>, StoreError> {
-        let (head, _) = self.head().ok_or(StoreError::MissingHead)?;
+        let head = self.head().ok_or(StoreError::MissingHead)?.0;
         crate::code::declared::reader::post_state_runtime(&self.published.read, block, head, charge)
     }
 
@@ -232,7 +239,8 @@ impl ReadView {
         &self,
         block: u32,
     ) -> Result<(RangeInclusive<u32>, crate::code::declared::Runtime), StoreError> {
-        selected_runtime(&self.published, block)
+        let head = self.head().ok_or(StoreError::MissingHead)?.0;
+        selected_runtime_through(&self.published, block, head)
     }
 
     /// Resolves the storage entry typing `block` and only its required outer declarations.
@@ -643,12 +651,12 @@ impl ReadView {
         )
     }
 
-    /// Streams all live rows of `entry` under `prefix` at `block` in key order, bounded by
-    /// `max_rows` and `max_bytes`. Historical blocks resolve through flat state and open at most
-    /// one range file at a time.
+    /// Streams all live rows of `entry` under `prefix` at `block` in key order, optionally
+    /// resuming strictly after `after`, bounded by `max_rows` and `max_bytes`. Historical blocks
+    /// resolve through flat state and open at most one range file at a time.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the stream accepts the head, entry, block, prefix, batch bounds, provenance and memory charge"
+        reason = "the stream accepts the head, entry, block, prefix, resume key, batch bounds, provenance and memory charge"
     )]
     pub fn as_of_rows(
         &self,
@@ -656,6 +664,7 @@ impl ReadView {
         entry: Entry,
         block: u32,
         prefix: Vec<u8>,
+        after: Option<&[u8]>,
         max_rows: usize,
         max_bytes: usize,
         provenance: availability::Provenance,
@@ -668,6 +677,7 @@ impl ReadView {
             entry,
             block,
             prefix,
+            after,
             max_rows,
             max_bytes,
             provenance,
@@ -691,6 +701,13 @@ impl ReadView {
             self.prepared = Some(Arc::new(self.store.core.lease(first)));
         }
         Ok(())
+    }
+
+    /// Caps finalized head queries on this view at `head`, matching an earlier statement head
+    /// without pinning the earlier publication.
+    pub const fn capped(mut self, head: &(u32, H256)) -> Self {
+        self.limit = Some(*head);
+        self
     }
 
     fn header_source(&self, number: u32) -> Result<Option<finality::Source<'_>>, StoreError> {
@@ -722,12 +739,11 @@ impl ReadView {
     }
 }
 
-pub(crate) fn selected_runtime(
+pub(crate) fn selected_runtime_through(
     published: &Committed,
     block: u32,
+    head: u32,
 ) -> Result<(RangeInclusive<u32>, crate::code::declared::Runtime), StoreError> {
-    let head =
-        published.published.finalized().map(|head| head.number()).ok_or(StoreError::MissingHead)?;
     let mut selected = None;
     crate::code::declared::reader::visit(
         &published.read,

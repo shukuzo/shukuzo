@@ -13,7 +13,7 @@ use crate::import::index::domain::TypeDomain;
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{LookupEncoding, Rows};
 use crate::store::{Committed, Core};
-use crate::{ReadView, Store, StoreError, availability};
+use crate::{ReadView, StoreError, availability};
 
 // The single-row batch's Vec reserves four slots for this row type.
 const ROW_SLOTS: usize = 4;
@@ -23,6 +23,7 @@ const ROW_SLOTS: usize = 4;
 pub struct Index {
     core: Arc<Core>,
     published: Arc<Committed>,
+    head: u32,
     entry: Entry,
     blocks: RangeInclusive<u32>,
     coverage: Coverage,
@@ -63,6 +64,7 @@ enum Piece<'index> {
 struct CoverageCursor {
     from: Option<u32>,
     blocks: RangeInclusive<u32>,
+    pending: Option<RangeInclusive<u32>>,
     direction: Direction,
 }
 
@@ -72,10 +74,32 @@ impl CoverageCursor {
             Direction::Forward => *blocks.start(),
             Direction::Reverse => *blocks.end(),
         };
-        Self { from: Some(from), blocks, direction }
+        Self { from: Some(from), blocks, pending: None, direction }
     }
 
-    fn next<'index>(&mut self, index: &'index Index) -> Option<Piece<'index>> {
+    fn with_pending(
+        piece: RangeInclusive<u32>,
+        pending: Option<RangeInclusive<u32>>,
+        direction: Direction,
+    ) -> Self {
+        let mut cursor = Self::new(piece, direction);
+        cursor.pending = pending;
+        cursor
+    }
+
+    fn next<'index>(&mut self, index: &'index Index) -> Option<(Piece<'index>, bool)> {
+        let switched = if self.from.is_none()
+            && let Some(next_blocks) = self.pending.take()
+        {
+            self.from = Some(match self.direction {
+                Direction::Forward => *next_blocks.start(),
+                Direction::Reverse => *next_blocks.end(),
+            });
+            self.blocks = next_blocks;
+            true
+        } else {
+            false
+        };
         let from = self.from?;
         let coverage = &index.coverage;
         let (piece, blocks) = if coverage.filed(from) {
@@ -100,7 +124,7 @@ impl CoverageCursor {
             Direction::Reverse => blocks.start().checked_sub(1),
         };
         self.from = next.filter(|next| self.blocks.contains(next));
-        Some(piece)
+        Some((piece, switched))
     }
 }
 
@@ -122,7 +146,7 @@ impl Index {
         block: u32,
         charge: &mut Charge,
     ) -> Result<(RangeInclusive<u32>, Arc<declared::Definition>), StoreError> {
-        index_definition(&self.published, &self.entry, block, charge)
+        index_definition(&self.published, self.head, &self.entry, block, charge)
     }
 
     /// The encoder of the run in force at `block`, with its predecessor on a key boundary.
@@ -156,6 +180,7 @@ impl Index {
         let charge = self.workspace(admission, prefix.len())?;
         Ok(Candidates {
             prefix: Vec::from(prefix),
+            outer_blocks: blocks.clone(),
             files: CoverageCursor::new(blocks, direction),
             current: None,
             previous: None,
@@ -165,6 +190,9 @@ impl Index {
             working: None,
             left: limit,
             completed_bytes: 0,
+            last_delivered: None,
+            resume: None,
+            done: false,
             charge,
         })
     }
@@ -187,9 +215,74 @@ struct Workspace {
     prepared: Option<Charge>,
 }
 
+/// Stateless logical position of a [`Candidates`] cursor, invariant across open-tail drains into
+/// closed index files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidatePosition(CandidateMark);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CandidateMark {
+    Done,
+    Start {
+        blocks: RangeInclusive<u32>,
+    },
+    After {
+        piece: RangeInclusive<u32>,
+        after_piece: Option<RangeInclusive<u32>>,
+        member: Vec<u8>,
+        block: u32,
+        in_block: usize,
+        continues: bool,
+    },
+}
+
+impl CandidatePosition {
+    /// Whether the posting cursor has reached the end of its block range.
+    pub const fn is_done(&self) -> bool {
+        matches!(self.0, CandidateMark::Done)
+    }
+
+    /// Heap bytes retained by the resume member key.
+    pub fn bytes(&self) -> usize {
+        match &self.0 {
+            CandidateMark::After {
+                piece: _,
+                after_piece: _,
+                member,
+                block: _,
+                in_block: _,
+                continues: _,
+            } => member.capacity(),
+            CandidateMark::Done | CandidateMark::Start { blocks: _ } => 0,
+        }
+    }
+
+    const fn exhausted() -> Self {
+        Self(CandidateMark::Done)
+    }
+}
+
+struct LastDelivered {
+    piece: RangeInclusive<u32>,
+    member: Vec<u8>,
+    block: u32,
+    in_block: usize,
+    continues: bool,
+}
+
+struct ResumePoint {
+    member: Vec<u8>,
+    block: u32,
+    skip_remaining: usize,
+    delivered_before: usize,
+    continues: bool,
+    single_block: bool,
+}
+
 /// Owned cursor state for a prefix scan over an [`Index`].
 pub struct Candidates {
     prefix: Vec<u8>,
+    outer_blocks: RangeInclusive<u32>,
     files: CoverageCursor,
     current: Option<Reading>,
     previous: Option<Arc<crate::pin::CheckedRegion>>,
@@ -199,8 +292,17 @@ pub struct Candidates {
     working: Option<Workspace>,
     left: usize,
     completed_bytes: u64,
+    last_delivered: Option<LastDelivered>,
+    resume: Option<ResumePoint>,
+    done: bool,
     #[expect(dead_code, reason = "holds the prefix scan reservations until the scan drops")]
     charge: Workspace,
+}
+
+enum OpenStart {
+    Prefix,
+    Included(Vec<u8>),
+    Excluded(Vec<u8>),
 }
 
 /// The piece a [`Candidates`] reads: a file's rows under the prefix, or the open rows from the
@@ -210,8 +312,8 @@ pub struct Candidates {
     reason = "a candidate list holds one reading at a time, so boxing the file cursor would save no space and add an allocation per file"
 )]
 enum Reading {
-    File(file::raw::paged::rows::KeyRows<'static>),
-    Open { tail: usize, after: Option<Vec<u8>> },
+    File { rows: file::raw::paged::rows::KeyRows<'static>, domain_first: u32 },
+    Open { tail: usize, start: OpenStart },
 }
 
 impl fmt::Debug for Candidates {
@@ -227,8 +329,8 @@ impl Candidates {
     /// Total storage bytes requested from closed index files by this cursor so far.
     pub fn read_bytes(&self) -> u64 {
         let active = match &self.current {
-            Some(Reading::File(rows)) => rows.reads().requested_bytes,
-            Some(Reading::Open { tail: _, after: _ }) | None => 0,
+            Some(Reading::File { rows, domain_first: _ }) => rows.reads().requested_bytes,
+            Some(Reading::Open { tail: _, start: _ }) | None => 0,
         };
         self.completed_bytes.saturating_add(active)
     }
@@ -236,6 +338,45 @@ impl Candidates {
     /// Whether the selected member has another occurrence in the block just returned.
     pub fn continues(&self) -> bool {
         self.items.as_ref().is_some_and(|(cursor, _)| cursor.continues())
+    }
+
+    /// Positions a fresh cursor at a previously captured [`CandidatePosition`] before its first
+    /// read.
+    pub fn resume(&mut self, position: CandidatePosition) -> Result<(), StoreError> {
+        let started = self.current.is_some() || self.items.is_some();
+        if started || self.last_delivered.is_some() || self.done {
+            return Err(StoreError::InvalidCursor);
+        }
+        match position.0 {
+            CandidateMark::Done => {
+                self.done = true;
+                self.files.from = None;
+            }
+            CandidateMark::Start { blocks } => {
+                if !self.in_outer(&blocks) {
+                    return Err(StoreError::InvalidCursor);
+                }
+                self.files = CoverageCursor::new(blocks, self.files.direction);
+            }
+            CandidateMark::After { piece, after_piece, member, block, in_block, continues } => {
+                if !self.in_outer(&piece)
+                    || after_piece.as_ref().is_some_and(|after| !self.in_outer(after))
+                {
+                    return Err(StoreError::InvalidCursor);
+                }
+                let single_block = piece.start() == piece.end();
+                self.files = CoverageCursor::with_pending(piece, after_piece, self.files.direction);
+                self.resume = Some(ResumePoint {
+                    member,
+                    block,
+                    skip_remaining: in_block,
+                    delivered_before: in_block,
+                    continues,
+                    single_block,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Advances the cursor by one row with its reservation.
@@ -246,16 +387,59 @@ impl Candidates {
     ) -> Option<Result<(file::Row, Charge), StoreError>> {
         let row = self.read(index, admission);
         if !matches!(row, Ok(Some(_))) {
+            if matches!(row, Ok(None)) {
+                self.done = true;
+            }
             self.files.from = None;
             self.previous = None;
             self.items = None;
-            if let Some(Reading::File(rows)) = self.current.take() {
+            if let Some(Reading::File { rows, domain_first: _ }) = self.current.take() {
                 self.completed_bytes =
                     self.completed_bytes.saturating_add(rows.reads().requested_bytes);
             }
             self.working = None;
         }
         row.transpose()
+    }
+
+    /// Consumes the cursor and returns its stateless logical position for resuming on a fresh
+    /// reader, invariant across open-tail drains into closed index files.
+    pub fn into_position(self) -> CandidatePosition {
+        if self.done {
+            return CandidatePosition::exhausted();
+        }
+        let Some(last) = self.last_delivered else {
+            return CandidatePosition(CandidateMark::Start { blocks: self.outer_blocks });
+        };
+        if !self.prefix.is_empty() {
+            return exact_position(&self.outer_blocks, self.files.direction, &last);
+        }
+        let after_piece = match self.files.direction {
+            Direction::Forward => last
+                .piece
+                .end()
+                .checked_add(1)
+                .filter(|block| block <= self.outer_blocks.end())
+                .map(|block| block..=*self.outer_blocks.end()),
+            Direction::Reverse => last
+                .piece
+                .start()
+                .checked_sub(1)
+                .filter(|block| block >= self.outer_blocks.start())
+                .map(|block| *self.outer_blocks.start()..=block),
+        };
+        CandidatePosition(CandidateMark::After {
+            piece: last.piece,
+            after_piece,
+            member: last.member,
+            block: last.block,
+            in_block: last.in_block,
+            continues: last.continues,
+        })
+    }
+
+    fn in_outer(&self, range: &RangeInclusive<u32>) -> bool {
+        range.start() >= self.outer_blocks.start() && range.end() <= self.outer_blocks.end()
     }
 
     /// Reads the row `rows` sized as `required`, charging its output.
@@ -282,7 +466,7 @@ impl Candidates {
         index: &Index,
         admission: &Charge,
         tail: usize,
-        after: Option<&[u8]>,
+        start: &OpenStart,
     ) -> Result<Option<(file::Row, Charge)>, StoreError> {
         let coverage = &index.coverage;
         // reason: the open piece names this block of the captured tail.
@@ -294,15 +478,16 @@ impl Candidates {
             return Err(StoreError::InvalidSource);
         };
         let exact = !self.prefix.is_empty();
-        let start = match after {
-            Some(last) => Bound::Excluded(last),
-            None => Bound::Included(self.prefix.as_slice()),
+        let lower = match start {
+            OpenStart::Prefix => Bound::Included(self.prefix.as_slice()),
+            OpenStart::Included(key) => Bound::Included(key.as_slice()),
+            OpenStart::Excluded(key) => Bound::Excluded(key.as_slice()),
         };
         #[expect(
             clippy::disallowed_methods,
             reason = "the upper bound is unbounded for every start"
         )]
-        let Some((key, items)) = members.range::<[u8], _>((start, Bound::Unbounded)).next() else {
+        let Some((key, items)) = members.range::<[u8], _>((lower, Bound::Unbounded)).next() else {
             return Ok(None);
         };
         if !key.starts_with(&self.prefix) || (exact && key.len() != self.prefix.len()) {
@@ -312,7 +497,7 @@ impl Candidates {
         let value = shukuzo_core::merkle::StorageBytes::inline(items.as_slice());
         let row = file::raw::storage(key, block.number(), Some(value), usize::MAX)?;
         if !exact {
-            self.current = Some(Reading::Open { tail, after: Some(key.clone()) });
+            self.current = Some(Reading::Open { tail, start: OpenStart::Excluded(key.clone()) });
         }
         Ok(Some((row, held.output)))
     }
@@ -321,6 +506,7 @@ impl Candidates {
         pin: &crate::pin::Pin<'_>,
         previous: Option<&crate::pin::CheckedRegion>,
         member: &[u8],
+        resume_member: Option<&[u8]>,
         versions: &RangeInclusive<u32>,
         direction: Direction,
     ) -> Result<(Arc<crate::pin::CheckedRegion>, file::raw::Reads, bool), StoreError> {
@@ -334,7 +520,7 @@ impl Candidates {
                 target = file::packed::Region::position(member, *at)?;
                 Bound::Included(target.as_slice())
             }
-            None => Bound::Included(member),
+            None => Bound::Included(resume_member.unwrap_or(member)),
         };
         let (region, opening) = pin.part(&bound)?;
         let more = if member.is_empty() {
@@ -350,55 +536,93 @@ impl Candidates {
         Ok((region, opening, more))
     }
 
-    fn open_piece(&mut self, index: &Index, admission: &Charge) -> Result<bool, StoreError> {
-        match self.files.next(index) {
-            None => Ok(false),
-            Some(Piece::Open { tail_index, blocks }) => {
-                self.piece = Some(blocks);
-                self.current = Some(Reading::Open { tail: tail_index, after: None });
-                Ok(true)
-            }
-            Some(Piece::File { kind, kept, blocks }) => {
-                let previous = self.previous.take();
-                let pin = kept.held(&index.core.chain.genesis_hash(), kind).owned();
-                let finding = crate::pin::finding_bytes(kind, &kept.record().range)?;
-                let _finding_guard = index.workspace(admission, finding)?;
-                let domain = file::domain(kind, &kept.record().range);
-                let (member, versions) =
-                    crate::import::index::bounds(&self.prefix, &blocks, domain);
-                let direction = self.files.direction;
-                let (region, opening, more) =
-                    Self::locate(&pin, previous.as_deref(), &member, &versions, direction)?;
-                let workspace = pin.region_bytes(&region)?;
-                let bytes =
-                    workspace.checked_add(self.prefix.len()).ok_or(StoreError::SizeOverflow)?;
-                let mut working = index.workspace(admission, bytes)?;
-                let pages = pin.into_region(&region, opening, workspace)?;
-                let rows = if !member.is_empty() {
-                    let mut rows = file::raw::paged::rows::KeyRows::new(pages, versions, None);
-                    rows.seek_versions(member, direction);
-                    rows
+    fn open_file_piece(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+        kind: &file::Kind,
+        kept: &crate::pin::Kept,
+        blocks: RangeInclusive<u32>,
+    ) -> Result<(), StoreError> {
+        let previous = self.previous.take();
+        let pin = kept.held(&index.core.chain.genesis_hash(), kind).owned();
+        let finding = crate::pin::finding_bytes(kind, &kept.record().range)?;
+        let _finding_guard = index.workspace(admission, finding)?;
+        let domain = file::domain(kind, &kept.record().range);
+        let (member, versions) = crate::import::index::bounds(&self.prefix, &blocks, domain);
+        let direction = self.files.direction;
+        let resume_member = self
+            .resume
+            .as_ref()
+            .filter(|_| member.is_empty())
+            .map(|resume| resume.member.as_slice());
+        let (region, opening, more) =
+            Self::locate(&pin, previous.as_deref(), &member, resume_member, &versions, direction)?;
+        let workspace = pin.region_bytes(&region)?;
+        let bytes = workspace.checked_add(self.prefix.len()).ok_or(StoreError::SizeOverflow)?;
+        let mut working = index.workspace(admission, bytes)?;
+        let pages = pin.into_region(&region, opening, workspace)?;
+        let rows = if !member.is_empty() {
+            let mut rows = file::raw::paged::rows::KeyRows::new(pages, versions, None);
+            rows.seek_versions(member, direction);
+            rows
+        } else {
+            let mut rows = file::raw::paged::rows::KeyRows::new(pages, versions, Some(member));
+            if previous.is_none()
+                && let Some(resume) = &self.resume
+            {
+                let bound = if resume.single_block && !resume.continues {
+                    Bound::Excluded(resume.member.clone())
                 } else {
-                    file::raw::paged::rows::KeyRows::new(pages, versions, Some(member))
+                    Bound::Included(resume.member.clone())
                 };
-                let cursor = rows.key_scan_bytes()?.saturating_sub(workspace);
-                working.output.grow(cursor)?;
-                if let Some(prepared) = &mut working.prepared {
-                    prepared.grow(cursor)?;
-                }
-                if more {
-                    self.files.from = Some(match self.files.direction {
-                        Direction::Forward => *blocks.start(),
-                        Direction::Reverse => *blocks.end(),
-                    });
-                    self.previous = Some(region);
-                }
+                rows.seek_key(bound);
+            }
+            rows
+        };
+        let cursor = rows.key_scan_bytes()?.saturating_sub(workspace);
+        working.output.grow(cursor)?;
+        if let Some(prepared) = &mut working.prepared {
+            prepared.grow(cursor)?;
+        }
+        if more {
+            self.files.from = Some(match self.files.direction {
+                Direction::Forward => *blocks.start(),
+                Direction::Reverse => *blocks.end(),
+            });
+            self.previous = Some(region);
+        }
+        self.piece = Some(blocks);
+        self.current = Some(Reading::File { rows, domain_first: domain.first });
+        self.working = Some(working);
+        Ok(())
+    }
+
+    fn open_piece(&mut self, index: &Index, admission: &Charge) -> Result<bool, StoreError> {
+        let Some((piece, switched)) = self.files.next(index) else { return Ok(false) };
+        if switched {
+            self.resume = None;
+        }
+        match piece {
+            Piece::Open { tail_index, blocks } => {
+                let start = match &self.resume {
+                    Some(resume) if self.prefix.is_empty() => {
+                        if resume.continues {
+                            OpenStart::Included(resume.member.clone())
+                        } else {
+                            OpenStart::Excluded(resume.member.clone())
+                        }
+                    }
+                    Some(_) | None => OpenStart::Prefix,
+                };
                 self.piece = Some(blocks);
-                self.current = Some(Reading::File(rows));
-                self.working = Some(working);
-                Ok(true)
+                self.current = Some(Reading::Open { tail: tail_index, start });
+            }
+            Piece::File { kind, kept, blocks } => {
+                self.open_file_piece(index, admission, kind, kept, blocks)?;
             }
         }
+        Ok(true)
     }
 
     fn read_file(
@@ -406,18 +630,124 @@ impl Candidates {
         index: &Index,
         admission: &Charge,
         mut rows: file::raw::paged::rows::KeyRows<'static>,
+        domain_first: u32,
     ) -> Result<Option<(file::Row, Charge)>, StoreError> {
         let selected = rows.required().and_then(|required| {
             required.map(|bytes| Self::selected(index, admission, &mut rows, bytes)).transpose()
         });
         if matches!(selected, Ok(Some(_))) {
-            self.current = Some(Reading::File(rows));
+            self.current = Some(Reading::File { rows, domain_first });
         } else {
             self.completed_bytes =
                 self.completed_bytes.saturating_add(rows.reads().requested_bytes);
             self.working = None;
         }
         selected
+    }
+
+    fn skip_file_segment(&mut self, domain_first: u32, row: &file::Row) -> bool {
+        let Some(resume) = &self.resume else { return false };
+        if !self.prefix.is_empty() || resume.single_block || row.key() != resume.member.as_slice() {
+            return false;
+        }
+        let target = crate::import::index::batch::anchor(domain_first, resume.block);
+        if row.block < target {
+            return true;
+        }
+        if row.block > target {
+            self.resume = None;
+        }
+        false
+    }
+
+    fn should_skip_resumed(&mut self, member: &[u8], block: u32) -> (bool, usize) {
+        let Some(resume) = self.resume.as_mut() else { return (false, 0) };
+        let passed_key = self.prefix.is_empty() && member > resume.member.as_slice();
+        let passed_exact_block = !self.prefix.is_empty() && block != resume.block;
+        if passed_key || passed_exact_block {
+            self.resume = None;
+            return (false, 0);
+        }
+        let before = match self.files.direction {
+            Direction::Forward => block < resume.block,
+            Direction::Reverse => block > resume.block,
+        };
+        if before {
+            return (true, 0);
+        }
+        if block == resume.block {
+            if !resume.continues {
+                return (true, 0);
+            }
+            if resume.skip_remaining > 0 {
+                resume.skip_remaining -= 1;
+                return (true, 0);
+            }
+            let base = resume.delivered_before;
+            self.resume = None;
+            return (false, base);
+        }
+        self.resume = None;
+        (false, 0)
+    }
+
+    fn record_delivered(&mut self, item: DeliveredItem<'_>) {
+        if let Some(last) = &mut self.last_delivered
+            && last.piece == item.piece
+            && last.member.as_slice() == item.member
+            && last.block == item.block
+        {
+            last.in_block += 1;
+            last.continues = item.continues;
+            return;
+        }
+        self.last_delivered = Some(LastDelivered {
+            piece: item.piece,
+            member: Vec::from(item.member),
+            block: item.block,
+            in_block: item.base_in_block + 1,
+            continues: item.continues,
+        });
+    }
+
+    fn next_decoded_item(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+    ) -> Result<Option<(file::Row, Charge)>, StoreError> {
+        // Bound: consumes decoded items from the active posting until one passes resume or finishes.
+        loop {
+            crate::import::check_batch(admission, self.left)?;
+            let Some((cursor, _held)) = &mut self.items else { return Ok(None) };
+            let mut output = index.workspace(admission, 0)?;
+            let Some(row) = cursor.next(
+                &index.published,
+                index.head,
+                &index.entry,
+                &mut self.names,
+                &mut output.output,
+            )?
+            else {
+                self.items = None;
+                return Ok(None);
+            };
+            let member = Vec::from(cursor.key());
+            let continues = cursor.continues();
+            let (skip, base_in_block) = self.should_skip_resumed(&member, row.block);
+            if skip {
+                continue;
+            }
+            let piece = self.piece.clone().expect("the row belongs to an open piece");
+            self.record_delivered(DeliveredItem {
+                piece,
+                member: &member,
+                block: row.block,
+                continues,
+                base_in_block,
+            });
+            self.left = self.left.checked_sub(1).ok_or(StoreError::TooManyRows)?;
+            return Ok(Some((row, output.output)));
+        }
     }
 
     fn read(
@@ -428,28 +758,25 @@ impl Candidates {
         // Bound: each pass consumes one row from the active piece or opens one of the finite pieces.
         loop {
             crate::import::check_batch(admission, self.left)?;
-            if let Some((cursor, _held)) = &mut self.items {
-                let mut output = index.workspace(admission, 0)?;
-                let decoded = cursor.next(
-                    &index.published,
-                    &index.entry,
-                    &mut self.names,
-                    &mut output.output,
-                )?;
-                if let Some(row) = decoded {
-                    self.left = self.left.checked_sub(1).ok_or(StoreError::TooManyRows)?;
-                    return Ok(Some((row, output.output)));
-                }
-                self.items = None;
+            let delivered = self.next_decoded_item(index, admission)?;
+            if let Some(delivered) = delivered {
+                return Ok(Some(delivered));
             }
             let found = match self.current.take() {
-                Some(Reading::File(rows)) => self.read_file(index, admission, rows)?,
-                Some(Reading::Open { tail, after }) => {
-                    self.read_open(index, admission, tail, after.as_deref())?
-                }
+                Some(Reading::File { rows, domain_first }) => self
+                    .read_file(index, admission, rows, domain_first)?
+                    .map(|(row, held)| (row, held, Some(domain_first))),
+                Some(Reading::Open { tail, start }) => self
+                    .read_open(index, admission, tail, &start)?
+                    .map(|(row, held)| (row, held, None)),
                 None => None,
             };
-            if let Some((row, mut held)) = found {
+            if let Some((row, mut held, domain_first)) = found {
+                if let Some(first) = domain_first
+                    && self.skip_file_segment(first, &row)
+                {
+                    continue;
+                }
                 let blocks = self.piece.as_ref().expect("the row belongs to an open piece");
                 self.items = Some((
                     crate::import::index::items::Cursor::try_new(
@@ -471,6 +798,47 @@ impl Candidates {
     }
 }
 
+struct DeliveredItem<'key> {
+    piece: RangeInclusive<u32>,
+    member: &'key [u8],
+    block: u32,
+    continues: bool,
+    base_in_block: usize,
+}
+
+fn exact_position(
+    outer_blocks: &RangeInclusive<u32>,
+    direction: Direction,
+    last: &LastDelivered,
+) -> CandidatePosition {
+    if last.continues {
+        let piece = match direction {
+            Direction::Forward => last.block..=*outer_blocks.end(),
+            Direction::Reverse => *outer_blocks.start()..=last.block,
+        };
+        return CandidatePosition(CandidateMark::After {
+            piece,
+            after_piece: None,
+            member: Vec::new(),
+            block: last.block,
+            in_block: last.in_block,
+            continues: true,
+        });
+    }
+    let next = match direction {
+        Direction::Forward => last.block.checked_add(1),
+        Direction::Reverse => last.block.checked_sub(1),
+    };
+    let Some(next) = next.filter(|block| outer_blocks.contains(block)) else {
+        return CandidatePosition::exhausted();
+    };
+    let piece = match direction {
+        Direction::Forward => next..=*outer_blocks.end(),
+        Direction::Reverse => *outer_blocks.start()..=next,
+    };
+    CandidatePosition(CandidateMark::Start { blocks: piece })
+}
+
 pub(crate) fn prepare(
     view: &ReadView,
     head: &Finalized,
@@ -485,11 +853,11 @@ pub(crate) fn prepare(
     }
     availability::requested(&blocks, head)?;
     let published = view.committed();
+    let capped_head = view.head().ok_or(StoreError::MissingHead)?.0;
     published.published.kept_from(*blocks.start())?;
     let mut charge = budget
         .charge(availability::entry_bytes(&entry)? + size_of::<Index>() + 2 * size_of::<usize>())?;
-    let mut refusal =
-        lookup_typed(view, published, &entry, occurrence, &mut blocks, direction, budget)?;
+    let mut refusal = lookup_typed(view, &entry, occurrence, &mut blocks, direction, budget)?;
     let open = published
         .published
         .drained()
@@ -514,15 +882,8 @@ pub(crate) fn prepare(
     let stop = cover(published, &mut coverage, &blocks, direction, &mut charge)?;
     if let Some((block, mut error)) = stop {
         if matches!(error, StoreError::MissingIndexRows { index: _, block: _ })
-            && let Err(cause) = require_lookup_input(
-                view.store(),
-                published,
-                head,
-                &entry,
-                occurrence,
-                block,
-                budget,
-            )
+            && let Err(cause) =
+                require_lookup_input(view, head, capped_head, &entry, occurrence, block, budget)
         {
             error = cause;
         }
@@ -537,6 +898,7 @@ pub(crate) fn prepare(
         Index {
             core: Arc::clone(view.store().core()),
             published: Arc::clone(published),
+            head: capped_head,
             entry,
             blocks,
             coverage,
@@ -572,12 +934,14 @@ fn with_point<
 
 fn index_definition(
     published: &Committed,
+    head: u32,
     entry: &Entry,
     block: u32,
     charge: &mut Charge,
 ) -> Result<(RangeInclusive<u32>, Arc<declared::Definition>), StoreError> {
     let Entry::Index(path) = entry else { return Err(StoreError::InvalidSource) };
-    let (range, runtime) = crate::store::read_view::selected_runtime(published, block)?;
+    let (range, runtime) =
+        crate::store::read_view::selected_runtime_through(published, block, head)?;
     if !matches!(runtime, declared::Runtime::Read(_)) {
         return Err(StoreError::MissingMetadata { block });
     }
@@ -608,11 +972,12 @@ fn index_definition(
 
 pub(crate) fn lookup_items(
     published: &Committed,
+    head: u32,
     entry: &Entry,
     block: u32,
     mut charge: Charge,
 ) -> Result<crate::import::index::items::Sources, StoreError> {
-    let (range, definition) = index_definition(published, entry, block, &mut charge)?;
+    let (range, definition) = index_definition(published, head, entry, block, &mut charge)?;
     let declared::Definition::Index(domain) = definition.as_ref() else {
         unreachable!("an index row declares a domain");
     };
@@ -765,7 +1130,7 @@ fn source_present(held: &declared::Held, occurrence: Occurrence) -> bool {
 }
 
 fn check_sources(
-    published: &Committed,
+    view: &ReadView,
     source_rows: &[(u32, declared::Held)],
     span: &RangeInclusive<u32>,
     occurrence: Occurrence,
@@ -773,13 +1138,16 @@ fn check_sources(
     unindexed: &mut Option<RangeInclusive<u32>>,
     scratch: &mut Charge,
 ) -> Result<(), StoreError> {
+    let published = view.committed();
+    let head = view.head().ok_or(StoreError::MissingHead)?.0;
     for (position, (_, held)) in source_rows.iter().enumerate() {
         let Some(part) = span_in(source_rows, position, span) else { continue };
         if source_present(held, occurrence) {
             continue;
         }
         if occurrence == Occurrence::Events {
-            let (_, runtime) = crate::store::read_view::selected_runtime(published, *part.start())?;
+            let (_, runtime) =
+                crate::store::read_view::selected_runtime_through(published, *part.start(), head)?;
             let declared::Runtime::Read(hash) = runtime else {
                 return Err(StoreError::MissingMetadata { block: *part.start() });
             };
@@ -796,7 +1164,7 @@ fn check_sources(
 }
 
 fn find_unindexed(
-    published: &Committed,
+    view: &ReadView,
     index_rows: &[(u32, declared::Held)],
     source_rows: &[(u32, declared::Held)],
     bounds: [&RangeInclusive<u32>; 2],
@@ -824,7 +1192,7 @@ fn find_unindexed(
             }
             declared::Held::Typed { declared: Some(_), retained: _ } => {
                 check_sources(
-                    published,
+                    view,
                     source_rows,
                     &span,
                     occurrence,
@@ -840,13 +1208,13 @@ fn find_unindexed(
 
 fn lookup_typed(
     view: &ReadView,
-    published: &Committed,
     entry: &Entry,
     occurrence: Occurrence,
     blocks: &mut RangeInclusive<u32>,
     direction: Direction,
     budget: &Arc<Budget>,
 ) -> Result<Option<StoreError>, StoreError> {
+    let published = view.committed();
     if occurrence == Occurrence::Hashes {
         return Ok(None);
     }
@@ -886,7 +1254,7 @@ fn lookup_typed(
     };
     let error_bounds = parent_start..=end;
     let Some(gap) = find_unindexed(
-        published,
+        view,
         &index_rows,
         &source_rows,
         [blocks, &error_bounds],
@@ -1014,14 +1382,16 @@ pub(crate) fn encoding_run(
 }
 
 fn require_lookup_input(
-    store: &Store,
-    published: &Arc<Committed>,
+    view: &ReadView,
     head: &Finalized,
+    capped_head: u32,
     entry: &Entry,
     occurrence: Occurrence,
     block: u32,
     budget: &Arc<Budget>,
 ) -> Result<(), StoreError> {
+    let store = view.store();
+    let published = view.committed();
     let mut charge = crate::import::charge(Some(budget), 0)?;
     if matches!(entry, Entry::Extrinsics) || occurrence == Occurrence::Signers {
         if !availability::holds_body(store, &published.published, block)
@@ -1032,7 +1402,8 @@ fn require_lookup_input(
         if matches!(entry, Entry::Extrinsics) {
             return Ok(());
         }
-        let (_, runtime) = crate::store::read_view::selected_runtime(published, block)?;
+        let (_, runtime) =
+            crate::store::read_view::selected_runtime_through(published, block, capped_head)?;
         let declared::Runtime::Read(hash) = runtime else {
             return Err(StoreError::MissingMetadata { block });
         };
@@ -1051,7 +1422,7 @@ fn require_lookup_input(
     let inputs = if matches!(entry, Entry::Main(_)) {
         core::slice::from_ref(entry)
     } else {
-        sources = lookup_items(published, entry, block, charge.split(0))?;
+        sources = lookup_items(published, capped_head, entry, block, charge.split(0))?;
         if occurrence == Occurrence::Events {
             sources.event.as_slice()
         } else {

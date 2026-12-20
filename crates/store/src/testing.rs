@@ -228,7 +228,8 @@ pub fn occurrences(
         crate::generation::Direction::Forward,
         &mut charge,
     )?;
-    while let Some(item) = cursor.next(view.committed(), logical, &mut names, &mut charge)? {
+    let head = view.head().ok_or(StoreError::MissingHead)?.0;
+    while let Some(item) = cursor.next(view.committed(), head, logical, &mut names, &mut charge)? {
         rows.push(item);
     }
     Ok(rows)

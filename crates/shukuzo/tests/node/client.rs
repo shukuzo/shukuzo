@@ -1175,12 +1175,12 @@ async fn runtime_call_set_follows_upgrades() {
     let _ = query(&store, &format!("EXPLAIN {call}")).await.unwrap();
 }
 
-/// A call plans only at a block whose state the store keeps, and keeps that state for its scan,
-/// as `chainHead_v1` pins a block: under `--state-pruning 2`, retained state below the window
-/// answers, and a call planned at the window's first block still answers after the head advances
-/// and file removal runs, until the call is dropped.
+/// A Flight statement holds no store view between requests and never pins a block: under
+/// `--state-pruning 2`, retained state answers, and once the head advances and pruning runs while
+/// a Flight stream is paused, the pruned block's state and retired changes files are freed
+/// immediately and reads past the pruning window fail loudly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn calls_pin_their_block() {
+async fn calls_do_not_pin_their_block() {
     let counter = b"counter".as_slice();
     let (code, version, state_root) = support::subtensor();
     let (version, state_root) = (*version, *state_root);
@@ -1279,8 +1279,8 @@ async fn calls_pin_their_block() {
         import(header);
     }
     assert_eq!(store.head(), Some((33, headers[33].hash())));
-    let pinned = headers[2].hash();
-    assert!(store.have_state_at(pinned, 2));
+    let pruned = headers[2].hash();
+    assert!(!store.have_state_at(pruned, 2), "an open Flight call must not pin block 2");
     let changes = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(counter).into_owned())));
     let old_changes = || {
         store
@@ -1290,33 +1290,33 @@ async fn calls_pin_their_block() {
             .filter(|shukuzo_store::testing::KeptFile { kind, from: _, file: _ }| *kind == changes)
             .count()
     };
-    assert_ne!(old_changes(), 0, "the call keeps its changes files");
+    assert_eq!(old_changes(), 0, "an open Flight call must not retain retired changes files");
     let mut decoder = arrow_flight::decode::FlightDataDecoder::new(futures::TryStreamExt::map_err(
         futures::StreamExt::chain(futures::stream::once(async move { Ok(first_frame) }), reader),
         |status| arrow_flight::error::FlightError::Tonic(Box::new(status)),
     ));
-    let mut batches = Vec::new();
-    loop {
-        match futures::TryStreamExt::try_next(&mut decoder).await {
-            Ok(Some(item)) => {
-                if let arrow_flight::decode::DecodedPayload::RecordBatch(batch) = item.payload {
-                    batches.push(batch);
-                }
-            }
-            Ok(None) => break,
-            Err(error) => {
-                let status = tonic::Status::from(error);
-                assert_eq!(status.code(), tonic::Code::Ok, "{status}");
-                break;
-            }
-        }
+    let mut refused = None;
+    while let Some(item) = futures::TryStreamExt::try_next(&mut decoder)
+        .await
+        .map_err(|error| {
+            refused = Some(tonic::Status::from(error));
+        })
+        .ok()
+        .flatten()
+    {
+        assert!(
+            matches!(item.payload, arrow_flight::decode::DecodedPayload::Schema(_)),
+            "expected only the schema frame before hitting pruned block 2"
+        );
     }
     drop(decoder);
     server.shutdown().await;
-    assert_eq!(text(&batches[0], 0), "447");
-    let removal = store.prune().unwrap();
-    assert_eq!(old_changes(), 0, "pruning returned {removal:?}");
-    assert!(!store.have_state_at(pinned, 2));
+    let status = refused.expect("reading past the pruning window must fail loudly");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+    assert!(status.message().contains("block 2"), "{status}");
+    let discarded = query(&store, &call(2)).await.unwrap_err();
+    assert!(discarded.to_string().contains('2'), "{discarded}");
+    assert!(!store.have_state_at(pruned, 2));
 }
 
 const CHILD: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_BASE";

@@ -187,26 +187,18 @@ async fn prepared_tables_end_with_statement() {
         .unwrap();
     tests::runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     assert_eq!(tests::close(&store), Some(4095..=4095));
-    let _ = store.prune().unwrap();
-    assert!(path.exists(), "a running statement keeps its input");
-    assert!(captured.upgrade().is_some(), "the prepared scan holds its publication");
-    let batches =
-        datafusion::physical_plan::collect(physical, session.state().task_ctx()).await.unwrap();
-    let rows: Vec<_> = batches
-        .iter()
-        .flat_map(|batch| {
-            (0..batch.num_rows()).map(move |row| {
-                (
-                    batch.column(0).as_primitive::<UInt32Type>().value(row),
-                    batch.column(1).as_primitive::<UInt32Type>().value(row),
-                )
-            })
-        })
-        .collect();
-    let expected: [(u32, u32); 0] = [];
-    assert_eq!(rows, expected);
-    assert!(captured.upgrade().is_none(), "a completed scan releases its publication");
+    // Statements hold no store view between requests, so pruning advances immediately and a read
+    // of a pruned block fails loudly.
     assert_eq!(store.prune().unwrap(), Some(4095));
+    assert!(path.exists(), "the predecessor snapshot stays for parent replay");
+    assert!(captured.upgrade().is_some(), "the prepared scan stays live until dropped");
+    let error =
+        datafusion::physical_plan::collect(physical, session.state().task_ctx()).await.unwrap_err();
+    assert!(
+        shukuzo_core::error::report(&error).contains("4094"),
+        "pruned block read must report the missing block: {error}"
+    );
+    assert!(captured.upgrade().is_none(), "a finished scan releases its handle");
     assert_matches!(
         store.changes(&older, 4094),
         Err(shukuzo_store::StoreError::MissingHistory { block: 4094 })

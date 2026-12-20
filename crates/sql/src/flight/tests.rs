@@ -55,9 +55,8 @@ pub(crate) async fn run_task(
     let publication = Publication::capture(store.read_view(), at.as_ref(), forms, reads)
         .unwrap()
         .expect("test store has a finalized head");
-    let (tx, mut rx) = mpsc::channel(4);
+    let (tx, mut rx) = mpsc::channel(1);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-    let _ = ready_tx.try_send(());
     let worker_handle = std::thread::spawn(move || {
         worker::serve(loaded, call_worker).unwrap();
     });

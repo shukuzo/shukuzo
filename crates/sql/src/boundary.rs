@@ -1,15 +1,17 @@
-//! One statement, one socket. The node owns the publication and all cursors derived from it.
+//! One statement, one socket. The node serves bounded stateless requests without pinning views.
 
 use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
+use arrow_flight::FlightData;
 use datafusion::common::DataFusionError;
 use frame_metadata::RuntimeMetadata;
-use parity_scale_codec::{Compact, Decode, Encode, EncodeLike, Output};
+use parity_scale_codec::{Decode, Encode};
 use parking_lot::Mutex;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::decode::program::walk::Stored;
@@ -19,9 +21,10 @@ use shukuzo_store::availability::Provenance;
 use shukuzo_store::code::declared::{self, Kind};
 use shukuzo_store::file::{self, Row};
 use shukuzo_store::finality::Finalized;
+use shukuzo_store::frame::{self, FrameError, Frames, Pass, Wire};
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::runtime::RecordedVersion;
-use shukuzo_store::{BlockTrie, Clock, ReadView, Store, StoreError};
+use shukuzo_store::{Clock, ReadView, Store, StoreError};
 use sp_core::H256;
 use sp_runtime::generic::BlockId;
 use tonic::{Code, Status};
@@ -30,21 +33,17 @@ pub use crate::tables::HeadCode;
 
 mod remote;
 pub mod scan;
-mod sink;
 mod state;
 pub use remote::{Calls, Cursor, Remote};
 pub use state::{Forms, Opened, ReadGate};
 
 #[cfg(test)]
 pub(crate) mod tests;
-mod wire;
 
 use scan::{Batch, Postings, Progress, Scan, Version};
-use sink::{Sink, Stream, Streamed};
-use wire::{Frames, Incoming, Wire};
 
 /// One frame, including the length and continuation flags.
-pub const FRAME_BYTES: usize = import::PASS_BYTES;
+pub const FRAME_BYTES: usize = frame::FRAME_BYTES;
 /// Largest request, including its length.
 pub const MAX_REQUEST_BYTES: usize = 4 << 20;
 /// Socket buffers, page tables, one wire frame, and up to three encoded result messages in flight
@@ -55,6 +54,8 @@ const TRANSPORT_BYTES: usize = (2 << 20) + FRAME_BYTES + 3 * crate::flight::MAX_
 const READER_BYTES: usize = 30 << 20;
 /// One call's node and kernel allowance: transport + one charged result message + store readers.
 pub const CALL_BYTES: usize = TRANSPORT_BYTES + crate::flight::MAX_RESULT_BYTES + READER_BYTES;
+/// Maximum SCALE-encoded worker-to-node call frame carrying up to one `MAX_RESULT_BYTES` batch.
+const MAX_CALL_FRAME_BYTES: usize = crate::flight::MAX_RESULT_BYTES + (1 << 10);
 
 type Blocks = RangeInclusive<u32>;
 type Reads = Vec<import::cursor::FileReads>;
@@ -72,11 +73,23 @@ type Page = Batch<(Vec<u8>, Vec<u8>)>;
     reason = "the SCALE derive casts variant indices to bytes and converts their tags"
 )]
 mod tags;
-pub use tags::{Failure, QueryPayload, Task, Terminal};
+pub use tags::{AnswerFrame, Failure, FlightFrame, QueryPayload, Task, Terminal};
 
 /// A reader's handle, local to one statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
 pub struct Handle(u32);
+
+impl From<FrameError> for Failure {
+    fn from(error: FrameError) -> Self {
+        match error {
+            FrameError::Closed => Self::Closed,
+            FrameError::Io(io_error) => Self::from(io_error),
+            FrameError::Limit => Self::Limit,
+            FrameError::Malformed => Self::Malformed,
+            FrameError::Oversized => Self::Oversized,
+        }
+    }
+}
 
 impl From<StoreError> for Failure {
     fn from(error: StoreError) -> Self {
@@ -256,7 +269,7 @@ pub enum Delivered {
     /// One encoded Arrow IPC message, holding its charge in `CALL_BYTES` until the next poll.
     FlightData {
         /// Encoded Arrow Flight payload.
-        data: Box<arrow_flight::FlightData>,
+        data: Box<FlightData>,
         /// Call-memory charge held until the stream is polled for the next message or dropped.
         charge: Charge,
     },
@@ -273,6 +286,146 @@ impl core::fmt::Debug for Delivered {
     }
 }
 
+impl FlightFrame {
+    /// Shares one `FlightData` message's buffers into its wire frame without copying payloads.
+    pub fn from_flight_data(data: &FlightData) -> Self {
+        Self {
+            data_header: data.data_header.clone(),
+            data_body: data.data_body.clone(),
+            app_metadata: data.app_metadata.clone(),
+        }
+    }
+
+    /// Converts this wire frame back into a `FlightData` message, rejecting results past
+    /// `MAX_RESULT_BYTES`.
+    pub fn into_flight_data(self) -> Result<Box<FlightData>, Failure> {
+        let data = Box::new(FlightData {
+            flight_descriptor: None,
+            data_header: self.data_header,
+            app_metadata: self.app_metadata,
+            data_body: self.data_body,
+        });
+        if prost::Message::encoded_len(&*data) > crate::flight::MAX_RESULT_BYTES {
+            return Err(Failure::Status {
+                code: i32::from(Code::ResourceExhausted),
+                message: format!(
+                    "Flight result message exceeds {} bytes.",
+                    crate::flight::MAX_RESULT_BYTES
+                ),
+            });
+        }
+        Ok(data)
+    }
+}
+
+/// Framed statement socket over `shukuzo_store::frame::Wire` for sending a [`Task`] and reading
+/// [`AnswerFrame`] replies.
+#[derive(Debug)]
+pub struct FlightWire(Wire);
+
+impl FlightWire {
+    /// Wraps one connected Flight worker socket.
+    pub const fn new(socket: UnixStream) -> Self {
+        Self(Wire::new(socket))
+    }
+
+    /// Sends one SCALE-encoded [`Task`] through `Wire::send_raw`.
+    pub fn send_task(&mut self, task: &Task) -> Result<(), Failure> {
+        send_sized(&mut self.0, task, MAX_REQUEST_BYTES)
+    }
+
+    /// Reads the next SCALE-encoded [`AnswerFrame`] through `Wire::read_raw`, returning `None` on
+    /// clean peer EOF.
+    pub fn next_answer(&mut self) -> Result<Option<AnswerFrame>, Failure> {
+        match self.0.read_raw() {
+            Ok(Ok(bytes)) => Ok(Some(frame::decode_reply(&bytes)?)),
+            Ok(Err(error_bytes)) => Err(frame::decode_error::<Failure>(&error_bytes)?),
+            Err(FrameError::Closed) => Ok(None),
+            Err(error) => Err(Failure::from(error)),
+        }
+    }
+}
+
+fn read_answer<T: Decode>(wire: &mut Wire) -> Result<T, Failure> {
+    match wire.read_raw()? {
+        Ok(bytes) => Ok(frame::decode_reply(&bytes)?),
+        Err(error_bytes) => Err(frame::decode_error::<Failure>(&error_bytes)?),
+    }
+}
+
+fn send_sized<R: Encode>(wire: &mut Wire, request: &R, max_bytes: usize) -> Result<(), Failure> {
+    let encoded = request.encode();
+    if frame::check_request_len(encoded.len(), max_bytes).is_err() {
+        // reason: the peer socket may already be closed; returning Oversized ends the call either way.
+        wire.socket().shutdown(std::net::Shutdown::Both).unwrap_or(());
+        return Err(Failure::Oversized);
+    }
+    wire.send_raw(&encoded, max_bytes)?;
+    Ok(())
+}
+
+fn call_wire<T: Decode, R: Encode>(wire: &mut Wire, request: &R) -> Result<T, Failure> {
+    send_sized(wire, request, MAX_REQUEST_BYTES)?;
+    crate::probe::count(crate::probe::Site::Request { socket: wire.socket() }, 1);
+    read_answer(wire)
+}
+
+fn open_state(wire: &mut Wire, request: StateOpen) -> Result<Opened, Failure> {
+    let have = request.have;
+    let mut opened: Opened = call_wire(wire, &WorkerFrame::Request(Request::StateOpen(request)))?;
+    if have == Some(opened.hash) {
+        return Ok(opened);
+    }
+    opened.form = Some(std::fs::File::from(wire.receive_descriptor()?));
+    Ok(opened)
+}
+
+fn open_state_client(client: &Client, request: StateOpen) -> Result<Opened, Failure> {
+    open_state(&mut client.wire.lock(), request)
+}
+
+fn call_client<T: Decode>(client: &Client, request: Request) -> Result<T, Failure> {
+    let mut wire = client.wire.lock();
+    call_wire(&mut wire, &WorkerFrame::Request(request))
+}
+
+fn send_reply<S, T: Encode>(
+    frames: &mut Frames<S>,
+    result: &Result<T, Failure>,
+) -> Result<(), Failure> {
+    match result {
+        Ok(value) => {
+            frames.reply::<T, Failure>(Ok(value))?;
+            Ok(())
+        }
+        Err(Failure::Closed) => Err(Failure::Closed),
+        Err(Failure::InvalidHandle) => Err(Failure::InvalidHandle),
+        Err(error) => {
+            frames.reply::<T, Failure>(Err(error))?;
+            if matches!(error, Failure::Limit) {
+                return Err(Failure::Limit);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn send_open_reply<S>(
+    frames: &mut Frames<S>,
+    result: &Result<Opened, Failure>,
+) -> Result<(), Failure> {
+    match result {
+        Ok(opened) => {
+            frames.reply_with_fd::<Opened, Failure>(
+                Ok(opened),
+                opened.form.as_ref().map(|file| file.as_fd()),
+            )?;
+            Ok(())
+        }
+        Err(_) => send_reply(frames, result),
+    }
+}
+
 /// The worker's end of one statement.
 #[derive(Debug)]
 pub struct Client {
@@ -284,15 +437,16 @@ impl Client {
     /// Reads the opening message. An empty publication has no head.
     pub fn connect(socket: UnixStream) -> Result<Option<Self>, Failure> {
         let mut wire = Wire::new(socket);
-        Ok(wire.answer::<Option<Open>>()?.map(|open| Self { open, wire: Mutex::new(wire) }))
+        Ok(read_answer::<Option<Open>>(&mut wire)?
+            .map(|open| Self { open, wire: Mutex::new(wire) }))
     }
 
     /// Reads the zygote declaration initialization, plus any pre-compiled head form fd.
     pub(crate) fn connect_declaration(socket: UnixStream) -> Result<DeclarationInit, Failure> {
         let mut wire = Wire::new(socket);
-        let init: Init = wire.answer()?;
+        let init: Init = read_answer(&mut wire)?;
         let head_form = match init.head_form_hash {
-            Some(hash) => Some((hash, wire.receive_fd()?)),
+            Some(hash) => Some((hash, std::fs::File::from(wire.receive_descriptor()?))),
             None => None,
         };
         let client = init.open.map(|open| Self { open, wire: Mutex::new(wire) });
@@ -302,7 +456,7 @@ impl Client {
     /// Reads the statement assignment for one forked worker call.
     pub(crate) fn connect_work(socket: UnixStream) -> Result<(Self, Task), Failure> {
         let mut wire = Wire::new(socket);
-        let work: Work = wire.answer()?;
+        let work: Work = read_answer(&mut wire)?;
         Ok((Self { open: work.open, wire: Mutex::new(wire) }, work.task))
     }
 
@@ -311,14 +465,20 @@ impl Client {
         &self.open
     }
 
-    /// Sends one encoded `FlightData` message to the node.
-    pub(crate) fn send_flight_data(&self, data: &arrow_flight::FlightData) -> Result<(), Failure> {
-        self.wire.lock().send_flight_data(data)
+    /// Sends one encoded `FlightData` message to the node and awaits backpressure credit.
+    pub(crate) fn send_flight_data(&self, data: &FlightData) -> Result<(), Failure> {
+        let mut wire = self.wire.lock();
+        let frame =
+            WorkerFrame::Answer(AnswerFrame::FlightData(FlightFrame::from_flight_data(data)));
+        send_sized(&mut wire, &frame, MAX_CALL_FRAME_BYTES)?;
+        read_answer(&mut wire)
     }
 
     /// Sends the final answer frame of a statement call to the node.
-    pub(crate) fn send_terminal(&self, terminal: &Terminal) -> Result<(), Failure> {
-        self.wire.lock().send_terminal(terminal)
+    pub(crate) fn send_terminal(&self, terminal: Terminal) -> Result<(), Failure> {
+        let mut wire = self.wire.lock();
+        let frame = WorkerFrame::Answer(AnswerFrame::End(terminal));
+        send_sized(&mut wire, &frame, MAX_CALL_FRAME_BYTES)
     }
 }
 
@@ -379,33 +539,54 @@ fn execution_code(view: &ReadView, head: &Finalized) -> Result<Option<HeadCode>,
     }
 }
 
+struct PointCursor {
+    entry: Entry,
+    block: u32,
+    prefix: Vec<u8>,
+    rows: NonZeroU32,
+    provenance: Provenance,
+    after: Option<Vec<u8>>,
+    done: bool,
+    retained: Charge,
+}
+
+struct DefinitionsCursor {
+    kind: Kind,
+    through: u32,
+    after: Option<(String, String, u32)>,
+    done: bool,
+    retained: Charge,
+}
+
 enum Capture {
-    History(Box<import::History>),
-    Rows(Box<import::Rows<Row>>),
-    Definitions(Box<declared::Definitions>),
+    History(Vec<Requested>),
+    Rows(Box<PointCursor>),
+    Definitions(Box<DefinitionsCursor>),
     Scan(Box<Scan>),
     Postings(Box<Postings>),
 }
 
-struct Node<Dest> {
-    output: Arc<Mutex<Dest>>,
-    pass: Arc<state::Pass>,
+struct Node {
+    pass: Arc<Pass>,
     clock: Result<Clock, Failure>,
-    view: ReadView,
+    store: Arc<Store>,
     head: Finalized,
+    latest: (u32, H256),
     forms: Arc<Forms>,
     reads: ReadGate,
-    state: Option<(Handle, Box<BlockTrie>, Charge)>,
+    state: Option<(Handle, u32)>,
     budget: Arc<Budget>,
     next: u32,
     captures: BTreeMap<Handle, (Capture, Charge)>,
 }
 
-/// The node computes a head's facts once. Only its encoded opening message crosses the socket.
+/// The node computes a head's facts once and drops its [`ReadView`] before serving requests.
 #[derive(Clone)]
 pub struct Publication {
-    view: ReadView,
+    store: Arc<Store>,
     head: Finalized,
+    latest: (u32, H256),
+    clock: Result<Arc<Clock>, Failure>,
     open: Arc<Open>,
     forms: Arc<Forms>,
     reads: ReadGate,
@@ -418,7 +599,7 @@ impl core::fmt::Debug for Publication {
 }
 
 impl Publication {
-    /// Captures one finalized head and the catalogue revision it belongs to.
+    /// Captures one finalized head's opening facts and drops `view` so no store publication is pinned.
     pub fn capture(
         view: ReadView,
         requested: Option<&BlockId<Block>>,
@@ -426,8 +607,11 @@ impl Publication {
         reads: ReadGate,
     ) -> Result<Option<Self>, Failure> {
         let Some(at) = view.finalized(requested)? else { return Ok(None) };
-        let chain = view.store().chain();
+        let store = Arc::clone(view.store());
+        let chain = store.chain();
         let head = at.header();
+        let latest = view.head().ok_or(StoreError::MissingHead)?;
+        let clock = view.clock().map_err(Failure::from);
         let code = match execution_code(&view, &at) {
             Ok(code) => Ok(code),
             Err(failure) => {
@@ -438,13 +622,13 @@ impl Publication {
         let open = Open {
             head: head.clone(),
             code,
-            latest: view.head().ok_or(StoreError::MissingHead)?,
+            latest,
             revision: view.revision(),
             declaration_key: view.declaration_key(head.number)?,
             lowest: view.lowest_number(),
             first: view.first_history_point().map_err(Failure::from),
             starting_state: view.starting_state().map_err(Failure::from),
-            clock: view.clock().map(|clock| clock.blocks()).map_err(Failure::from),
+            clock: clock.as_ref().map(|clock| clock.blocks()).map_err(Clone::clone),
             writes: view.write_ranges(&at),
             identity: chain.identity(head.number),
             hard_forks: chain.hard_forks(),
@@ -455,12 +639,18 @@ impl Publication {
             token_symbol: chain.token_symbol().map(String::from),
             token_decimals: chain.token_decimals(),
         };
-        Ok(Some(Self { view, head: at, open: Arc::new(open), forms, reads }))
+        drop(view);
+        Ok(Some(Self { store, head: at, latest, clock, open: Arc::new(open), forms, reads }))
     }
 
-    /// Hash of the pinned finalized head block.
+    /// Hash of the selected finalized head block.
     pub fn head_hash(&self) -> H256 {
         self.head.hash()
+    }
+
+    /// Number and hash of the selected finalized head block.
+    pub fn head(&self) -> (u32, H256) {
+        (self.head.header().number, self.head.hash())
     }
 }
 
@@ -504,18 +694,21 @@ pub fn serve_declaration(
     let publication = match Publication::capture(store.read_view(), None, forms, reads) {
         Ok(publication) => publication,
         Err(error) => {
-            drop(frames.reply(&Err::<(), _>(error.clone())));
+            drop(send_reply(&mut frames, &Err::<(), _>(error.clone())));
             return Err(error);
         }
     };
     let Some(publication) = publication else {
-        return frames.reply(&Ok(InitRef { ss58_format, open: None, head_form_hash: None }));
+        return send_reply(
+            &mut frames,
+            &Ok(InitRef { ss58_format, open: None, head_form_hash: None }),
+        );
     };
     let head_form = match &publication.open.code {
         Ok(Some(code)) => match wait_worker_form(store, &code.hash, &socket) {
             Ok(file) => Some((code.hash, file)),
             Err(failure) => {
-                drop(frames.reply(&Err::<(), _>(failure.clone())));
+                drop(send_reply(&mut frames, &Err::<(), _>(failure.clone())));
                 return Err(failure);
             }
         },
@@ -525,43 +718,44 @@ pub fn serve_declaration(
     let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));
     let open = Arc::clone(&publication.open);
     let pass = frames.pass();
-    let output = Arc::new(Mutex::new(frames));
-    let mut node = match Node::try_new(publication, budget, Arc::clone(&output), pass) {
+    let mut node = match Node::try_new(publication, budget, pass) {
         Ok(node) => node,
         Err(error) => {
-            drop(output.lock().reply(&Err::<(), _>(error.clone())));
+            drop(send_reply(&mut frames, &Err::<(), _>(error.clone())));
             return Err(error);
         }
     };
-    {
-        let mut locked = output.lock();
-        locked.reply(&Ok(InitRef {
+    frames.reply_with_fd::<_, Failure>(
+        Ok(&InitRef {
             ss58_format,
             open: Some(open.as_ref()),
             head_form_hash: head_form.as_ref().map(|(hash, _)| *hash),
-        }))?;
-        if let Some((_, file)) = &head_form {
-            locked.send_fd(file)?;
-        }
-    }
+        }),
+        head_form.as_ref().map(|(_, file)| file.as_fd()),
+    )?;
     drop(head_form);
     // Bound: one declaration request per iteration until the zygote closes its socket.
     loop {
         let mut charge = node.budget.charge(0)?;
-        let request = match wire::request::<Request>(&reader, &mut charge) {
-            Ok(Some(request)) => request,
-            Ok(None) => return Ok(()),
-            Err(Failure::Limit) => return node.output.lock().reply(&Err::<(), _>(Failure::Limit)),
-            Err(error) => return Err(error),
-        };
-        request.dispatch(&mut node, &mut charge)?;
+        let request =
+            match frame::read_request::<WorkerFrame>(&reader, MAX_REQUEST_BYTES, &mut charge) {
+                Ok(Some(WorkerFrame::Request(request))) => request,
+                Ok(Some(WorkerFrame::Answer(_))) => return Err(Failure::Malformed),
+                Ok(None) => return Ok(()),
+                Err(FrameError::Limit) => {
+                    return send_reply(&mut frames, &Err::<(), _>(Failure::Limit));
+                }
+                Err(error) => return Err(Failure::from(error)),
+            };
+        request.dispatch(&mut node, &mut frames, &mut charge)?;
     }
 }
 
 /// Serves one worker call: sends `task`, answers store requests, and forwards Flight answers.
 ///
-/// Waits on `ready` before charging and reading each `FlightData` frame so at most one result
-/// message is charged in `CALL_BYTES` at a time.
+/// Charges and delivers one `FlightData` frame, waits on `ready` for the consumer to release its
+/// charge, then acknowledges the worker so at most one result message is charged in `CALL_BYTES`
+/// at a time.
 pub fn serve_call<S: Send + Sync + 'static>(
     socket: Arc<S>,
     stream: fn(&S) -> &UnixStream,
@@ -570,21 +764,20 @@ pub fn serve_call<S: Send + Sync + 'static>(
     deliver: &tokio::sync::mpsc::Sender<Delivered>,
     ready: &std::sync::mpsc::Receiver<()>,
 ) -> Result<(), Failure> {
-    let frames = Frames::new(Arc::clone(&socket), stream);
+    let mut frames = Frames::new(Arc::clone(&socket), stream);
     let reader = Arc::clone(&socket);
     let budget =
         frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(stream(&socket)));
     let open = Arc::clone(&publication.open);
     let pass = frames.pass();
-    let output = Arc::new(Mutex::new(frames));
-    let mut node = match Node::try_new(publication, budget, Arc::clone(&output), pass) {
+    let mut node = match Node::try_new(publication, budget, pass) {
         Ok(node) => node,
         Err(error) => {
             send_failure(deliver, error);
             return Ok(());
         }
     };
-    output.lock().reply(&Ok(WorkRef { open: open.as_ref(), task }))?;
+    send_reply(&mut frames, &Ok(WorkRef { open: open.as_ref(), task }))?;
     // Bound: one store request or answer frame per iteration until EOF, terminal frame, or cancel.
     loop {
         let mut charge = match node.budget.charge(0) {
@@ -594,30 +787,43 @@ pub fn serve_call<S: Send + Sync + 'static>(
                 return Ok(());
             }
         };
-        match wire::next_incoming::<Request>(stream(&reader), &node.budget, &mut charge, ready) {
-            Ok(None) | Err(Failure::Closed) => return Ok(()),
-            Ok(Some(Incoming::Request(request))) => {
-                if !dispatch_call_request(request, &mut node, &mut charge, deliver) {
+        match frame::read_request::<WorkerFrame>(stream(&reader), MAX_CALL_FRAME_BYTES, &mut charge)
+        {
+            Ok(None) | Err(FrameError::Closed) => return Ok(()),
+            Ok(Some(WorkerFrame::Request(request))) => {
+                if !dispatch_call_request(request, &mut node, &mut frames, &mut charge, deliver) {
                     return Ok(());
                 }
             }
-            Ok(Some(Incoming::FlightData { data, charge: msg_charge })) => {
-                if deliver
-                    .blocking_send(Delivered::FlightData { data, charge: msg_charge })
-                    .is_err()
+            Ok(Some(WorkerFrame::Answer(AnswerFrame::FlightData(frame)))) => {
+                let data = match frame.into_flight_data() {
+                    Ok(data) => data,
+                    Err(error) => {
+                        send_failure(deliver, error);
+                        return Ok(());
+                    }
+                };
+                if deliver.blocking_send(Delivered::FlightData { data, charge }).is_err()
+                    || ready.recv().is_err()
                 {
                     return Ok(());
                 }
+                if send_reply(&mut frames, &Ok(())).is_err() {
+                    return Ok(());
+                }
             }
-            Ok(Some(Incoming::End(terminal))) => {
-                drop(deliver.blocking_send(Delivered::End(terminal)));
+            Ok(Some(WorkerFrame::Answer(AnswerFrame::End(terminal)))) => {
+                // reason: the receiver may have already dropped on client disconnect.
+                deliver.blocking_send(Delivered::End(terminal)).unwrap_or(());
                 return Ok(());
             }
             Err(error) => {
-                if matches!(error, Failure::Limit) {
-                    drop(node.output.lock().reply(&Err::<(), _>(Failure::Limit)));
+                let failure = Failure::from(error);
+                if matches!(failure, Failure::Limit) {
+                    // reason: best-effort Limit reply before closing the call on exhaustion.
+                    send_reply(&mut frames, &Err::<(), _>(Failure::Limit)).unwrap_or(());
                 }
-                send_failure(deliver, error);
+                send_failure(deliver, failure);
                 return Ok(());
             }
         }
@@ -626,11 +832,12 @@ pub fn serve_call<S: Send + Sync + 'static>(
 
 fn dispatch_call_request<S: Send + Sync + 'static>(
     request: Request,
-    node: &mut Node<Frames<S>>,
+    node: &mut Node,
+    frames: &mut Frames<S>,
     charge: &mut Charge,
     deliver: &tokio::sync::mpsc::Sender<Delivered>,
 ) -> bool {
-    let Err(error) = request.dispatch(node, charge) else { return true };
+    let Err(error) = request.dispatch(node, frames, charge) else { return true };
     if !matches!(error, Failure::Closed) {
         send_failure(deliver, error);
     }
@@ -645,35 +852,43 @@ fn send_failure(deliver: &tokio::sync::mpsc::Sender<Delivered>, error: Failure) 
     })));
 }
 
-/// Serves one call. Returning releases its view, cursors, leases and state together.
+/// Serves one call. Every store request drops its view and cursors before writing reply frames.
 pub fn serve<S: Send + Sync + 'static>(
     socket: Arc<S>,
     stream: fn(&S) -> &UnixStream,
     publication: Option<Publication>,
 ) -> Result<(), Failure> {
     let mut frames = Frames::new(Arc::clone(&socket), stream);
-    let Some(publication) = publication else { return frames.reply(&Ok(None::<Open>)) };
+    let Some(publication) = publication else {
+        return send_reply(&mut frames, &Ok(None::<Open>));
+    };
     let reader = Arc::clone(&socket);
     let budget =
         frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(stream(&socket)));
     let open = Arc::clone(&publication.open);
     let pass = frames.pass();
-    let output = Arc::new(Mutex::new(frames));
-    let mut node = match Node::try_new(publication, budget, Arc::clone(&output), pass) {
+    let mut node = match Node::try_new(publication, budget, pass) {
         Ok(node) => node,
-        Err(error) => return output.lock().reply(&Err::<(), _>(error)),
+        Err(error) => return send_reply(&mut frames, &Err::<(), _>(error)),
     };
-    output.lock().reply(&Ok(Some(open.as_ref())))?;
+    send_reply(&mut frames, &Ok(Some(open.as_ref())))?;
     // Bound: one request per iteration, until the worker closes its socket.
     loop {
         let mut charge = node.budget.charge(0)?;
-        let request = match wire::request::<Request>(stream(&reader), &mut charge) {
-            Ok(Some(request)) => request,
+        let request = match frame::read_request::<WorkerFrame>(
+            stream(&reader),
+            MAX_REQUEST_BYTES,
+            &mut charge,
+        ) {
+            Ok(Some(WorkerFrame::Request(request))) => request,
+            Ok(Some(WorkerFrame::Answer(_))) => return Err(Failure::Malformed),
             Ok(None) => return Ok(()),
-            Err(Failure::Limit) => return node.output.lock().reply(&Err::<(), _>(Failure::Limit)),
-            Err(error) => return Err(error),
+            Err(FrameError::Limit) => {
+                return send_reply(&mut frames, &Err::<(), _>(Failure::Limit));
+            }
+            Err(error) => return Err(Failure::from(error)),
         };
-        request.dispatch(&mut node, &mut charge)?;
+        request.dispatch(&mut node, &mut frames, &mut charge)?;
     }
 }
 
@@ -689,8 +904,6 @@ pub struct NameRun<Name, Reason> {
     /// The declared value or the reason it could not be read.
     pub value: Result<declared::Definition, Reason>,
 }
-
-impl EncodeLike<NameRun<String, declared::Unread>> for NameRun<&str, &declared::Unread> {}
 
 /// A value whose outer declarations a reader needs.
 #[derive(Debug, Decode, Encode)]
@@ -721,10 +934,10 @@ type Answer<T> = Result<<T as Reply>::Value, Failure>;
 
 /// Each row declares a request, its client method and reply.
 macro_rules! requests {
-    (@call StateOpen $client:ident, $args:ident) => { $client.wire.lock().open($args) };
-    (@call $other:ident $client:ident, $args:ident) => { $client.wire.lock().call(&Request::$other($args)) };
-    (@reply StateOpen $node:ident, $reply:ident) => { $node.output.lock().open(&$reply) };
-    (@reply $other:ident $node:ident, $reply:ident) => { $node.output.lock().reply(&$reply) };
+    (@call StateOpen $client:ident, $args:ident) => { open_state_client($client, $args) };
+    (@call $other:ident $client:ident, $args:ident) => { call_client($client, Request::$other($args)) };
+    (@reply StateOpen $frames:ident, $reply:ident) => { send_open_reply($frames, &$reply) };
+    (@reply $other:ident $frames:ident, $reply:ident) => { send_reply($frames, &$reply) };
     ($($variant:ident $([$($derive:ident),*])? $name:ident ($($arg:ident: $ty:ty),*) -> $reply:ty;)*) => {
         $(#[derive($($($derive,)*)? Decode, Encode)] pub(crate) struct $variant { $($arg: $ty),* }
         impl Reply for $variant { type Value = $reply; })*
@@ -740,8 +953,14 @@ macro_rules! requests {
 
             #[derive(Decode, Encode)]
             pub(crate) enum Request { $($variant(crate::boundary::$variant)),* }
+
+            #[derive(Decode, Encode)]
+            pub(crate) enum WorkerFrame {
+                Request(Request),
+                Answer(crate::boundary::AnswerFrame),
+            }
         }
-        use requests::Request;
+        use requests::{Request, WorkerFrame};
         impl Client {
             $(#[doc = concat!("Reads `", stringify!($name), "` from this statement's publication.")]
             pub fn $name(&self, $($arg: $ty),*) -> Result<$reply, Failure> {
@@ -750,11 +969,16 @@ macro_rules! requests {
             })*
         }
         impl Request {
-            fn dispatch<S: Send + Sync + 'static>(self, node: &mut Node<Frames<S>>, charge: &mut Charge) -> Result<(), Failure> {
+            fn dispatch<S: Send + Sync + 'static>(
+                self,
+                node: &mut Node,
+                frames: &mut Frames<S>,
+                charge: &mut Charge,
+            ) -> Result<(), Failure> {
                 match self { $(Self::$variant(args) => {
-                    node.output.lock().begin(&node.reads);
+                    frames.begin(&node.reads);
                     let reply = node.$name(args, charge);
-                    requests!(@reply $variant node, reply)
+                    requests!(@reply $variant frames, reply)
                 }),* }
             }
         }
@@ -814,26 +1038,25 @@ requests! {
     Release [Clone, Copy] release(id: Handle) -> ();
 }
 
-impl<Dest: Output + Send + 'static> Node<Dest> {
+impl Node {
     fn try_new(
         publication: Publication,
         mut budget: Budget,
-        output: Arc<Mutex<Dest>>,
-        pass: Arc<state::Pass>,
+        pass: Arc<Pass>,
     ) -> Result<Self, Failure> {
         budget.spend(TRANSPORT_BYTES + size_of::<Self>())?;
         let budget = Arc::new(budget);
-        let Publication { view, head, forms, reads, open: _ } = publication;
-        let clock = match view.clock() {
+        let Publication { store, head, latest, clock, forms, reads, open: _ } = publication;
+        let clock = match clock {
             Ok(clock) => Ok(clock.reader(budget.charge(0)?)),
-            Err(error) => Err(Failure::from(error)),
+            Err(error) => Err(error),
         };
         Ok(Self {
-            output,
             pass,
             clock,
-            view,
+            store,
             head,
+            latest,
             forms,
             reads,
             state: None,
@@ -843,54 +1066,49 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         })
     }
 
+    fn view(&self) -> ReadView {
+        self.store.read_view().capped(&self.latest)
+    }
+
     fn clock(&self) -> Result<&Clock, Failure> {
         self.clock.as_ref().map_err(Clone::clone)
     }
 
-    fn batch<
-        R: Reply<Value: Stream<Start = Compact<u32>, Tail = ()>>,
-        V: EncodeLike<<R::Value as Stream>::Item>,
-        T,
-        Read: FnMut(T) -> Result<V, Failure>,
-    >(
-        &self,
-        inputs: Vec<T>,
-        charge: &Charge,
-        mut read: Read,
-    ) -> Streamed<R> {
-        let output = &mut *self.output.lock();
-        let mut sink = Sink::<R, _>::new(output);
-        sink.start(&sink::count(inputs.len()));
-        for (position, input) in inputs.into_iter().enumerate() {
+    fn numbers(&self, request: Numbers, charge: &mut Charge) -> Answer<Numbers> {
+        let view = self.view();
+        let mut results = Vec::new();
+        charge.reserve(&mut results, request.hashes.len())?;
+        for (position, hash) in request.hashes.into_iter().enumerate() {
             import::check_batch(charge, position)?;
-            sink.row(read(input)?);
+            results.push(view.finalized_number(&hash)?);
         }
-        Ok(sink.finish(&()))
+        drop(view);
+        Ok(results)
     }
 
-    fn numbers(&self, request: Numbers, charge: &Charge) -> Streamed<Numbers> {
-        self.batch(request.hashes, charge, |hash| Ok(self.view.finalized_number(&hash)?))
-    }
-
-    fn finalized(&self, request: Headers, charge: &Charge) -> Streamed<Headers> {
-        let output = &mut *self.output.lock();
-        let mut sink = Sink::<Headers, _>::new(output);
-        sink.start(&sink::count(request.blocks.len()));
+    fn finalized(&self, request: Headers, charge: &mut Charge) -> Answer<Headers> {
+        let view = self.view();
+        let mut results = Vec::new();
+        charge.reserve(&mut results, request.blocks.len())?;
         for (position, block) in request.blocks.into_iter().enumerate() {
             import::check_batch(charge, position)?;
-            let at = self.view.finalized(Some(&BlockId::Number(block)))?;
-            sink.row(at.as_ref().map(Finalized::header));
+            let at = view.finalized(Some(&BlockId::Number(block)))?;
+            let header = at.map(|finalized| finalized.header().clone());
+            if let Some(header) = &header {
+                charge.grow(header.encoded_size())?;
+            }
+            results.push(header);
         }
-        Ok(sink.finish(&()))
+        drop(view);
+        Ok(results)
     }
 
-    fn require_state_range(
-        &mut self,
-        request: RequireState,
-        _charge: &Charge,
-    ) -> Answer<RequireState> {
+    fn require_state_range(&self, request: RequireState, _charge: &Charge) -> Answer<RequireState> {
         let RequireState { blocks } = request;
-        Ok(self.view.hold_state_range(&self.head, &blocks)?)
+        let view = self.view();
+        let result = view.require_state_range(&self.head, &blocks);
+        drop(view);
+        Ok(result?)
     }
 
     fn require_time(&self, request: RequireTime, _charge: &Charge) -> Answer<RequireTime> {
@@ -908,20 +1126,28 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         Ok(shorter)
     }
 
-    fn gather(&self, request: Gather, _charge: &Charge) -> Streamed<Gather> {
-        let output = &mut *self.output.lock();
+    fn gather(&self, request: Gather, charge: &mut Charge) -> Answer<Gather> {
         let Gather { blocks } = request;
-        let mut sink = Sink::<Gather, _>::new(output);
-        sink.start(&sink::count(blocks.len()));
-        self.clock()?.gather(&blocks, |time| sink.row(time))?;
-        Ok(sink.finish(&()))
+        let mut times = Vec::new();
+        charge.reserve(&mut times, blocks.len())?;
+        self.clock()?.gather(&blocks, |time| times.push(time))?;
+        Ok(times)
     }
 
-    fn resolve(&self, request: Resolve, charge: &Charge) -> Streamed<Resolve> {
+    fn resolve(&self, request: Resolve, charge: &mut Charge) -> Answer<Resolve> {
         let clock = self.clock()?;
-        self.batch(request.instants, charge, |(time, written)| {
-            Ok(crate::block::time::resolve(clock, self.head.header().number, time, &written)?)
-        })
+        let mut resolved = Vec::new();
+        charge.reserve(&mut resolved, request.instants.len())?;
+        for (position, (time, written)) in request.instants.into_iter().enumerate() {
+            import::check_batch(charge, position)?;
+            resolved.push(crate::block::time::resolve(
+                clock,
+                self.head.header().number,
+                time,
+                &written,
+            )?);
+        }
+        Ok(resolved)
     }
 
     fn first_time(&self, request: First, _charge: &Charge) -> Answer<First> {
@@ -931,94 +1157,132 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
 
     fn declared_names(&self, request: DeclaredNames, charge: &mut Charge) -> Answer<DeclaredNames> {
         let DeclaredNames { kind, states } = request;
-        Ok(self.view.names(kind, states, charge)?)
+        let view = self.view();
+        let names = view.names(kind, states, charge)?;
+        drop(view);
+        Ok(names)
     }
 
     fn declarations(&self, request: Declared, charge: &mut Charge) -> Answer<Declared> {
         let Declared { kind, pallet, member, through } = request;
-        Ok(self.view.declarations(kind, &pallet, &member, through, charge)?)
+        let view = self.view();
+        let rows = view.declarations(kind, &pallet, &member, through, charge)?;
+        drop(view);
+        Ok(rows)
     }
 
     fn declaration_runs(&self, request: Runs, charge: &mut Charge) -> Answer<Runs> {
         let Runs { kind, pallet, member, blocks } = request;
         if kind == Kind::Extension {
-            crate::probe::count(crate::probe::Site::BodyRead { store: self.view.store() }, 1);
+            crate::probe::count(crate::probe::Site::BodyRead { store: &self.store }, 1);
         }
-        Ok(self.view.declaration_runs(kind, &pallet, &member, &blocks, charge)?)
+        let view = self.view();
+        let rows = view.declaration_runs(kind, &pallet, &member, &blocks, charge)?;
+        drop(view);
+        Ok(rows)
     }
 
     fn timeline(&self, request: Timeline, charge: &mut Charge) -> Answer<Timeline> {
         let Timeline { kind, pallet, member, blocks } = request;
-        Ok(self.view.timeline(kind, &pallet, &member, &blocks, charge)?)
+        let view = self.view();
+        let rows = view.timeline(kind, &pallet, &member, &blocks, charge)?;
+        drop(view);
+        Ok(rows)
     }
 
     fn runtime_runs(&self, request: Runtimes, charge: &mut Charge) -> Answer<Runtimes> {
         let Runtimes { blocks } = request;
-        Ok(self.view.runtime_runs(&blocks, charge)?)
+        let view = self.view();
+        let runs = view.runtime_runs(&blocks, charge)?;
+        drop(view);
+        Ok(runs)
     }
 
     fn post_state_runtime(&self, request: PostState, charge: &mut Charge) -> Answer<PostState> {
         let PostState { block } = request;
-        Ok(self.view.post_state_runtime(block, charge)?)
+        let view = self.view();
+        let run = view.post_state_runtime(block, charge)?;
+        drop(view);
+        Ok(run)
     }
 
     fn selection(&self, request: Selection, _charge: &Charge) -> Answer<Selection> {
         let Selection { block } = request;
-        Ok(self.view.selection(block)?)
+        let view = self.view();
+        let selected = view.selection(block)?;
+        drop(view);
+        Ok(selected)
     }
 
     fn storage_at(&self, request: Storage, charge: &mut Charge) -> Answer<Storage> {
         let Storage { name, block } = request;
-        Ok(self.view.storage_at(&name, block, charge)?)
+        let view = self.view();
+        let resolved = view.storage_at(&name, block, charge)?;
+        drop(view);
+        Ok(resolved)
     }
 
     fn outers_at(&self, request: Outers, charge: &mut Charge) -> Answer<Outers> {
         let Outers { state, needed } = request;
-        let (states, loaded) = self.view.outers(state, needed, charge)?;
+        let view = self.view();
+        let (states, loaded) = view.outers(state, needed, charge)?;
+        drop(view);
         let count = loaded.iter().flatten().count();
         if count > 0 {
-            crate::probe::count(crate::probe::Site::OuterRead { store: self.view.store() }, count);
+            crate::probe::count(crate::probe::Site::OuterRead { store: &self.store }, count);
         }
         Ok((states, loaded))
     }
 
     fn errors_at(&self, request: Errors, charge: &mut Charge) -> Answer<Errors> {
         let Errors { state } = request;
-        Ok(self.view.errors_at(state, charge)?)
+        let view = self.view();
+        let errors = view.errors_at(state, charge)?;
+        drop(view);
+        Ok(errors)
     }
 
     fn executed_codes(&self, request: Executed, charge: &mut Charge) -> Answer<Executed> {
         let Executed { states, blocks } = request;
-        let source = self.view.code_history(
+        let view = self.view();
+        let source = view.code_history(
             &self.head,
             states,
             sp_core::traits::CallContext::Offchain,
             Some(&self.budget),
         )?;
-        Ok(declared::executed_codes(&self.view, &source, &blocks, charge)?)
+        let executed = declared::executed_codes(&view, &source, &blocks, charge)?;
+        drop(source);
+        drop(view);
+        Ok(executed)
     }
 
-    fn records(&self, request: RecordBatch, charge: &mut Charge) -> Streamed<RecordBatch> {
+    fn records(&self, request: RecordBatch, charge: &mut Charge) -> Answer<RecordBatch> {
         let RecordBatch { hashes, metadata } = request;
-        let output = &mut *self.output.lock();
-        let mut sink = Sink::<RecordBatch, _>::new(output);
-        sink.start(&sink::count(hashes.len()));
+        let view = self.view();
+        let mut rows = Vec::new();
+        charge.reserve(&mut rows, hashes.len())?;
         for (position, hash) in hashes.into_iter().enumerate() {
             import::check_batch(charge, position)?;
             let mut held = charge.split(0);
             let (version, bytes) = shukuzo_store::runtime::record(
-                &self.view,
+                &view,
                 &hash,
                 if metadata { Some(&mut held) } else { None },
             )?;
-            sink.row((RecordedVersion(version), bytes));
+            charge.absorb(held);
+            rows.push((RecordedVersion(version), bytes));
         }
-        Ok(sink.finish(&()))
+        drop(view);
+        Ok(rows)
     }
 
     fn require_point(&self, request: Point, _charge: &Charge) -> Answer<Point> {
         let Point { entry, block } = request;
-        Ok(self.view.require_point(&self.head, &entry, block)?.capture_start())
+        let view = self.view();
+        let start = view.require_point(&self.head, &entry, block)?.capture_start();
+        drop(view);
+        Ok(start)
     }
 
     fn point_pairs(&self, request: Pairs, charge: &mut Charge) -> Answer<Pairs> {
@@ -1026,34 +1290,54 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         let mut refs = Vec::new();
         charge.reserve(&mut refs, pairs.len())?;
         refs.extend(pairs.iter().map(|(key, block)| (key.as_deref(), *block)));
-        Ok(self.view.point_pairs(&self.head, &entry, &refs, provenance, charge)?)
+        let view = self.view();
+        let result = view.point_pairs(&self.head, &entry, &refs, provenance, charge)?;
+        drop(view);
+        Ok(result)
     }
 
     fn key_write_ranges(&self, request: Writes, charge: &mut Charge) -> Answer<Writes> {
         let Writes { entry, key, blocks } = request;
-        Ok(self.view.key_write_ranges(&self.head, &entry, &key, &blocks, charge)?)
+        let view = self.view();
+        let ranges = view.key_write_ranges(&self.head, &entry, &key, &blocks, charge)?;
+        drop(view);
+        Ok(ranges)
     }
 
-    fn bodies(&mut self, request: BlockBodies, charge: &mut Charge) -> Streamed<BlockBodies> {
+    fn bodies(&mut self, request: BlockBodies, charge: &mut Charge) -> Answer<BlockBodies> {
         let BlockBodies { id, blocks } = request;
-        let Capture::History(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
+        let inputs = self.history_inputs(id)?;
+        let view = self.view();
+        let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
         let source = capture.blocks();
-        scan::bodies(&source, blocks, charge, &mut *self.output.lock())
+        let result = scan::bodies(&source, blocks, charge)?;
+        drop(source);
+        drop(capture);
+        drop(view);
+        Ok(result)
     }
 
     fn indexed_from(&self, request: Indexed, _charge: &Charge) -> Answer<Indexed> {
         let Indexed { entry, occurrence, first } = request;
-        Ok(import::indexed_from(&self.view, &self.head, &entry, occurrence, first)?)
+        let view = self.view();
+        let found = import::indexed_from(&view, &self.head, &entry, occurrence, first)?;
+        drop(view);
+        Ok(found)
     }
 
     fn index_span(&self, request: IndexSpan, _charge: &Charge) -> Answer<IndexSpan> {
         let IndexSpan { entry, occurrence, block } = request;
-        Ok(self.view.index_span(&entry, occurrence, block)?)
+        let view = self.view();
+        let span = view.index_span(&entry, occurrence, block)?;
+        drop(view);
+        Ok(span)
     }
 
     fn kept_extent(&self, request: Extent, _charge: &Charge) -> Answer<Extent> {
         let Extent { entry, blocks, direction } = request;
-        let (span, error) = self.view.kept_extent(&self.head, &entry, blocks, direction)?;
+        let view = self.view();
+        let (span, error) = view.kept_extent(&self.head, &entry, blocks, direction)?;
+        drop(view);
         Ok((span, error.map(Failure::from)))
     }
 
@@ -1063,7 +1347,10 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         charge: &mut Charge,
     ) -> Answer<EncodingRun> {
         let EncodingRun { entry, occurrence, block } = request;
-        Ok(self.view.lookup_encoding_run(&self.head, &entry, occurrence, block, charge)?)
+        let view = self.view();
+        let run = view.lookup_encoding_run(&self.head, &entry, occurrence, block, charge)?;
+        drop(view);
+        Ok(run)
     }
 
     fn handle(&mut self) -> Result<Handle, Failure> {
@@ -1085,130 +1372,272 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         Ok(capture)
     }
 
+    fn history_inputs(&mut self, id: Handle) -> Result<Vec<Requested>, Failure> {
+        let Capture::History(inputs) = self.get(id)? else { return Err(Failure::InvalidHandle) };
+        Ok(inputs.clone())
+    }
+
     fn definitions(
         &mut self,
         request: StartDefinitions,
         _charge: &Charge,
     ) -> Answer<StartDefinitions> {
         let StartDefinitions { kind, through } = request;
-        self.keep(declared::Definitions::try_new(&self.view, kind, through)?, Capture::Definitions)
+        let view = self.view();
+        let validated = declared::Definitions::try_new(&view, kind, through, None)?;
+        drop(validated);
+        drop(view);
+        let retained = self.budget.charge(0)?;
+        self.keep(
+            DefinitionsCursor { kind, through, after: None, done: false, retained },
+            Capture::Definitions,
+        )
     }
 
     fn next_definitions(
         &mut self,
         request: NextDefinitions,
         charge: &mut Charge,
-    ) -> Streamed<NextDefinitions> {
+    ) -> Answer<NextDefinitions> {
         let NextDefinitions { id, limit } = request;
-        let output = Arc::clone(&self.output);
-        let Capture::Definitions(rows) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        let output = &mut *output.lock();
-        let mut sink = Sink::<NextDefinitions, _>::new(output);
-        for _ in 0..limit.get() {
+        let view = self.view();
+        let Capture::Definitions(cursor) = self.get(id)? else {
+            return Err(Failure::InvalidHandle);
+        };
+        if cursor.done {
+            drop(view);
+            return Ok(Batch(Vec::new()));
+        }
+        let after = cursor.after.as_ref().map(|(pallet, member, end)| declared::Resume {
+            pallet: pallet.as_str(),
+            member: member.as_str(),
+            end: *end,
+        });
+        let mut reader =
+            declared::Definitions::try_new(&view, cursor.kind, cursor.through, after.as_ref())?;
+        let mut rows = Vec::new();
+        let max_rows = usize::try_from(limit.get()).expect("definition page fits usize");
+        // Bound: consumes at most `max_rows` runs starting strictly after `cursor.after`.
+        for _ in 0..max_rows {
             let mut held = charge.split(0);
-            let Some(run) = rows.next_run(&mut held)? else { break };
+            let Some(run) = reader.next_run(&mut held)? else {
+                cursor.done = true;
+                break;
+            };
             let (pallet, member) = run.name();
             let value = match run.reason() {
-                Some(reason) => Err(reason),
+                Some(reason) => Err(reason.clone()),
                 None => Ok(run.definition(&mut held)?),
             };
-            sink.row(NameRun { pallet, member, states: run.states().clone(), value });
+            charge.reserve(&mut rows, 1)?;
+            charge.grow(pallet.len() + member.len())?;
+            charge.absorb(held);
+            rows.push(NameRun {
+                pallet: String::from(pallet),
+                member: String::from(member),
+                states: run.states().clone(),
+                value,
+            });
         }
-        Ok(sink.finish(&()))
+        if let Some(last) = rows.last() {
+            cursor.retained.resize(last.pallet.len() + last.member.len())?;
+            cursor.after = Some((last.pallet.clone(), last.member.clone(), *last.states.end()));
+        }
+        drop(reader);
+        drop(view);
+        Ok(Batch(rows))
     }
 
-    fn layouts(&mut self, request: Layouts, charge: &mut Charge) -> Streamed<Layouts> {
+    fn layouts(&mut self, request: Layouts, charge: &mut Charge) -> Answer<Layouts> {
         let Layouts { id, values } = request;
-        let output = Arc::clone(&self.output);
-        let Capture::Definitions(rows) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        let output = &mut *output.lock();
-        let mut sink = Sink::<Layouts, _>::new(output);
-        sink.start(&sink::count(values.len()));
+        let view = self.view();
+        let Capture::Definitions(cursor) = self.get(id)? else {
+            return Err(Failure::InvalidHandle);
+        };
+        let reader = declared::Definitions::try_new(&view, cursor.kind, cursor.through, None)?;
+        let mut rows = Vec::new();
+        charge.reserve(&mut rows, values.len())?;
         for (position, LayoutRequest { needed, states, usage }) in values.into_iter().enumerate() {
             import::check_batch(charge, position)?;
             let mut held = charge.split(0);
-            sink.row(&rows.layout(needed, &states, usage, &mut held)?);
+            let layout = reader.layout(needed, &states, usage, &mut held)?;
+            charge.absorb(held);
+            rows.push(layout);
         }
-        Ok(sink.finish(&()))
+        drop(reader);
+        drop(view);
+        Ok(rows)
     }
 
-    fn as_of_rows(&mut self, request: AsOf, charge: &mut Charge) -> Answer<AsOf> {
+    fn as_of_rows(&mut self, request: AsOf, _charge: &Charge) -> Answer<AsOf> {
         let AsOf { entry, block, prefix, rows, provenance } = request;
-        let mut owner = charge.split(0);
-        owner.grow(2 * (entry.encoded_size() + prefix.len()))?;
-        let cursor = self.view.as_of_rows(
+        let mut retained = self.budget.charge(0)?;
+        retained.grow(2 * (entry.encoded_size() + prefix.len()))?;
+        let view = self.view();
+        let validated = view.as_of_rows(
             &self.head,
-            entry,
+            entry.clone(),
             block,
-            prefix,
+            prefix.clone(),
+            None,
             scan::size(rows).get(),
             crate::table::BATCH_BYTES,
             provenance,
-            owner,
+            self.budget.charge(0)?,
         )?;
-        self.keep(cursor, Capture::Rows)
+        drop(validated);
+        drop(view);
+        self.keep(
+            PointCursor {
+                entry,
+                block,
+                prefix,
+                rows,
+                provenance,
+                after: None,
+                done: false,
+                retained,
+            },
+            Capture::Rows,
+        )
     }
 
-    fn next_point(&mut self, request: NextPoint, _charge: &Charge) -> Answer<NextPoint> {
+    fn next_point(&mut self, request: NextPoint, charge: &mut Charge) -> Answer<NextPoint> {
         let NextPoint { id } = request;
-        let Capture::Rows(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        let Some((rows, reads)) = capture.next() else { return Ok(None) };
-        Ok(Some((rows?, reads)))
+        let view = self.view();
+        let head = self.head.clone();
+        let Capture::Rows(point) = self.get(id)? else { return Err(Failure::InvalidHandle) };
+        if point.done {
+            drop(view);
+            return Ok(None);
+        }
+        let mut cursor = view.as_of_rows(
+            &head,
+            point.entry.clone(),
+            point.block,
+            point.prefix.clone(),
+            point.after.as_deref(),
+            scan::size(point.rows).get(),
+            crate::table::BATCH_BYTES,
+            point.provenance,
+            charge.split(0),
+        )?;
+        let next = cursor.next();
+        drop(cursor);
+        drop(view);
+        let Some((rows, reads)) = next else {
+            point.done = true;
+            return Ok(None);
+        };
+        let rows = rows?;
+        if let Some(last) = rows.last() {
+            let key = Vec::from(last.key());
+            point
+                .retained
+                .resize(2 * (point.entry.encoded_size() + point.prefix.len()) + key.capacity())?;
+            point.after = Some(key);
+        } else {
+            point.done = true;
+        }
+        Ok(Some((rows, reads)))
     }
 
     fn history(&mut self, request: StartHistory, _charge: &Charge) -> Answer<StartHistory> {
         let StartHistory { inputs } = request;
-        self.keep(self.view.history(&self.head, &inputs, Some(&self.budget))?, Capture::History)
+        let view = self.view();
+        let validated = view.history(&self.head, &inputs, Some(&self.budget))?;
+        drop(validated);
+        drop(view);
+        let id = self.handle()?;
+        let entry = shukuzo_store::availability::tree_bytes::<(Handle, Capture, Charge)>(1)?;
+        let charge = self.budget.charge(inputs.encoded_size() + entry)?;
+        let _ = self.captures.insert(id, (Capture::History(inputs), charge));
+        Ok(id)
     }
 
-    fn kept(&mut self, request: Kept, _charge: &Charge) -> Streamed<Kept> {
-        let output = Arc::clone(&self.output);
+    fn kept(&mut self, request: Kept, charge: &mut Charge) -> Answer<Kept> {
         let Kept { id, entry, blocks } = request;
-        let Capture::History(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        let output = &mut *output.lock();
-        let mut sink = Sink::<Kept, _>::new(output);
-        capture.visit_kept(&entry, blocks, |range| sink.row(&range))?;
-        Ok(sink.finish(&()))
+        let inputs = self.history_inputs(id)?;
+        let view = self.view();
+        let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
+        let mut ranges = Vec::new();
+        let mut allocation: Result<(), Failure> = Ok(());
+        capture.visit_kept(&entry, blocks, |range| {
+            if allocation.is_ok() {
+                match charge.reserve(&mut ranges, 1) {
+                    Ok(()) => ranges.push(range),
+                    Err(error) => allocation = Err(Failure::from(error)),
+                }
+            }
+        })?;
+        drop(capture);
+        drop(view);
+        allocation?;
+        Ok(Batch(ranges))
     }
 
     fn require(&mut self, request: Require, _charge: &Charge) -> Answer<Require> {
         let Require { id, entries, blocks } = request;
-        let Capture::History(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        Ok(capture.require(&entries, blocks, None)?)
+        let inputs = self.history_inputs(id)?;
+        let view = self.view();
+        let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
+        let result = capture.require(&entries, blocks, None);
+        drop(capture);
+        drop(view);
+        Ok(result?)
     }
 
-    fn scan(&mut self, request: StartScan, charge: &mut Charge) -> Answer<StartScan> {
+    fn scan(&mut self, request: StartScan, _charge: &Charge) -> Answer<StartScan> {
         let StartScan { id, storage, blocks, direction, prefix } = request;
-        let Capture::History(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        let mut owner = charge.split(0);
-        owner.grow(storage.encoded_size() + prefix.encoded_size())?;
-        let mut cursor = capture.scan(&file::Kind::Storage(storage), blocks)?;
+        let inputs = self.history_inputs(id)?;
+        let mut owner = self.budget.charge(0)?;
+        owner.grow(storage.encoded_size() + prefix.encoded_size() + inputs.encoded_size())?;
+        let view = self.view();
+        let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
+        let mut cursor = capture.scan(&file::Kind::Storage(storage.clone()), blocks.clone())?;
         cursor.select_reverse(direction)?;
-        if let Some(prefix) = prefix {
-            cursor.restrict_prefix(prefix)?;
+        if let Some(prefix) = &prefix {
+            cursor.restrict_prefix(prefix.clone())?;
         }
-        self.keep(Scan::new(cursor, owner), Capture::Scan)
+        drop(cursor);
+        drop(capture);
+        drop(view);
+        self.keep(Scan::new(inputs, storage, blocks, direction, prefix, owner), Capture::Scan)
     }
 
-    fn visit(&mut self, request: Visit, charge: &mut Charge) -> Streamed<Visit> {
-        let output = Arc::clone(&self.output);
+    fn visit(&mut self, request: Visit, charge: &mut Charge) -> Answer<Visit> {
         let Visit { id, rows } = request;
+        let view = self.view();
+        let head = self.head.clone();
+        let budget = Arc::clone(&self.budget);
         let Capture::Scan(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.visit(rows, charge, &mut *output.lock())
+        let result = capture.visit(&view, &head, &budget, rows, charge)?;
+        drop(view);
+        Ok(result)
     }
 
-    fn count_storage(&mut self, request: Count, charge: &mut Charge) -> Streamed<Count> {
-        let output = Arc::clone(&self.output);
+    fn count_storage(&mut self, request: Count, charge: &mut Charge) -> Answer<Count> {
         let Count { id, rows } = request;
+        let view = self.view();
+        let head = self.head.clone();
+        let budget = Arc::clone(&self.budget);
         let Capture::Scan(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.count(rows, charge, &mut *output.lock())
+        let result = capture.count(&view, &head, &budget, rows, charge)?;
+        drop(view);
+        Ok(result)
     }
 
-    fn headers(&mut self, request: BlockHeaders, charge: &Charge) -> Streamed<BlockHeaders> {
-        let output = Arc::clone(&self.output);
+    fn headers(&mut self, request: BlockHeaders, charge: &mut Charge) -> Answer<BlockHeaders> {
         let BlockHeaders { id, ranges, direction } = request;
-        let Capture::History(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        scan::headers(&capture.blocks(), ranges, direction, charge, &mut *output.lock())
+        let inputs = self.history_inputs(id)?;
+        let view = self.view();
+        let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
+        let blocks = capture.blocks();
+        let result = scan::headers(&blocks, ranges, direction, charge)?;
+        drop(blocks);
+        drop(capture);
+        drop(view);
+        Ok(result)
     }
 
     fn prepare_lookup(
@@ -1217,17 +1646,23 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
         _charge: &Charge,
     ) -> Answer<PrepareLookup> {
         let PrepareLookup { entry, occurrence, blocks, direction } = request;
-        let (index, refusal) = self.view.prepare_lookup(
+        let view = self.view();
+        let (index, refusal) = view.prepare_lookup(
             &self.head,
-            entry,
+            entry.clone(),
             occurrence,
             blocks,
             direction,
             &self.budget,
         )?;
         let span = index.blocks();
+        drop(index);
+        drop(view);
         Ok(Lookup {
-            id: self.keep(Postings::new(index), Capture::Postings)?,
+            id: self.keep(
+                Postings::new(entry, occurrence, span.clone(), direction),
+                Capture::Postings,
+            )?,
             blocks: span,
             refusal: refusal.map(Failure::from),
         })
@@ -1235,27 +1670,62 @@ impl<Dest: Output + Send + 'static> Node<Dest> {
 
     fn encoding(&mut self, request: Encoding, charge: &mut Charge) -> Answer<Encoding> {
         let Encoding { id, block } = request;
+        let view = self.view();
+        let head = self.head.clone();
+        let budget = Arc::clone(&self.budget);
         let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        Ok(capture.index().declarations(block, charge)?)
+        let result = capture.declarations(&view, &head, &budget, block, charge)?;
+        drop(view);
+        Ok(result)
     }
 
     fn source_names(&mut self, request: Sources, charge: &mut Charge) -> Answer<Sources> {
         let Sources { id, block } = request;
+        let view = self.view();
+        let head = self.head.clone();
+        let budget = Arc::clone(&self.budget);
         let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        Ok(capture.index().source_names(block, charge)?)
+        let result = capture.source_names(&view, &head, &budget, block, charge)?;
+        drop(view);
+        Ok(result)
     }
 
-    fn seek(&mut self, request: Seek, charge: &Charge) -> Answer<Seek> {
+    fn seek(&mut self, request: Seek, _charge: &Charge) -> Answer<Seek> {
         let Seek { id, prefix, direction } = request;
+        let budget = Arc::clone(&self.budget);
         let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.seek(&prefix, direction, charge)
+        capture.seek(prefix, direction, &budget)
     }
 
-    fn postings(&mut self, request: NextPostings, charge: &Charge) -> Streamed<NextPostings> {
-        let output = Arc::clone(&self.output);
+    fn postings(&mut self, request: NextPostings, charge: &mut Charge) -> Answer<NextPostings> {
         let NextPostings { id, rows } = request;
+        let view = self.view();
+        let head = self.head.clone();
+        let budget = Arc::clone(&self.budget);
         let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.next(rows, charge, &mut *output.lock())
+        let result = capture.next(&view, &head, &budget, rows, charge)?;
+        drop(view);
+        Ok(result)
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the generated dispatch moves each decoded request into its handler"
+    )]
+    fn state_open(&mut self, request: StateOpen, charge: &mut Charge) -> Answer<StateOpen> {
+        state::open(self, &request, charge)
+    }
+
+    fn state_get(&self, request: StateGet, charge: &mut Charge) -> Answer<StateGet> {
+        state::get(self, request, charge)
+    }
+
+    fn state_page(&self, request: StatePage, charge: &mut Charge) -> Answer<StatePage> {
+        state::page(self, request, charge)
+    }
+
+    fn state_node(&self, request: StateNode, charge: &mut Charge) -> Answer<StateNode> {
+        state::node(self, request, charge)
     }
 
     fn release(&mut self, request: Release, _charge: &Charge) -> Answer<Release> {

@@ -187,7 +187,13 @@ fn malformed_requests_release_all_captures() {
         let client = Client::connect(socket).unwrap().unwrap();
         let _ = client.history(history()).unwrap();
         assert!(Arc::strong_count(&store) > baseline);
-        let _ = client.wire.lock().call::<(), _>(&invalid).unwrap_err();
+        let encoded = invalid.encode();
+        let size = u32::try_from(encoded.len()).unwrap();
+        let mut wire = client.wire.lock();
+        let _ = wire.socket().write_all(&size.to_le_bytes());
+        let _ = wire.socket().write_all(&encoded);
+        let _ = read_answer::<()>(&mut wire).unwrap_err();
+        drop(wire);
         assert_eq!(server.join().unwrap(), Err(expected));
         assert_eq!(Arc::strong_count(&store), baseline);
     }
@@ -198,9 +204,13 @@ fn a_short_prefix_and_a_broken_pipe_both_end_the_call() {
     let (mut worker, server) = UnixStream::pair().unwrap();
     worker.write_all(&[0]).unwrap();
     drop(worker);
-    assert_eq!(wire::request::<u8>(&server, &mut Charge::default()), Err(Failure::Closed));
+    assert_eq!(
+        frame::read_request::<u8>(&server, MAX_REQUEST_BYTES, &mut Charge::default())
+            .map_err(Failure::from),
+        Err(Failure::Closed)
+    );
     let mut frames = Frames::new(Arc::new(server), |socket| socket);
-    assert_eq!(frames.reply(&Ok(())), Err(Failure::Closed));
+    assert_eq!(send_reply(&mut frames, &Ok(())), Err(Failure::Closed));
 }
 
 #[test]
@@ -210,21 +220,29 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
     let (socket, server) = pair(store.read_view());
     let client = Client::connect(socket).unwrap().unwrap();
     let id = client.history(history()).unwrap();
-    for _ in 0..32 {
+    let mut wide_prefix = prefix();
+    wide_prefix.resize(1 << 20, 0);
+    for _ in 0..16 {
         let scan = client
-            .scan(id, file::Storage::Changes(entry()), blocks(), Direction::Forward, None)
+            .scan(
+                id,
+                file::Storage::Changes(entry()),
+                blocks(),
+                Direction::Forward,
+                Some(wide_prefix.clone()),
+            )
             .unwrap();
         let _ = client.visit(scan, NonZeroU32::MIN).unwrap();
     }
-    let request = Request::Pairs(Pairs {
+    let request = WorkerFrame::Request(Request::Pairs(Pairs {
         entry: entry(),
         pairs: vec![(None, FIRST); 800_000],
         provenance: Provenance::Applied,
-    });
+    }));
     // The trailing byte would be malformed if the decoder ever reached it.
     let request = (request, 0_u8);
     assert!(request.encoded_size() < MAX_REQUEST_BYTES);
-    assert_eq!(client.wire.lock().call::<(), _>(&request), Err(Failure::Limit));
+    assert_eq!(call_wire::<(), _>(&mut client.wire.lock(), &request), Err(Failure::Limit));
     assert_eq!(server.join().unwrap(), Err(Failure::Limit));
     assert_eq!(Arc::strong_count(&store), baseline);
 }
@@ -265,7 +283,7 @@ pub(crate) fn prefix() -> Vec<u8> {
 }
 
 #[test]
-fn ten_thousand_scans_exhaust_only_their_own_call() {
+fn hundred_thousand_scans_exhaust_only_their_own_call() {
     let (_directory, store, _, _) = crate::history::tests::store(8, None);
     let (other_socket, other_server) = pair(store.read_view());
     let other = Client::connect(other_socket).unwrap().unwrap();
@@ -273,7 +291,7 @@ fn ten_thousand_scans_exhaust_only_their_own_call() {
     let (socket, server) = pair(store.read_view());
     let client = Client::connect(socket).unwrap().unwrap();
     let id = client.history(history()).unwrap();
-    let error = (0..10_000)
+    let error = (0..100_000)
         .try_for_each(|_| {
             let scan = client.scan(
                 id,
@@ -318,6 +336,40 @@ fn a_body_larger_than_a_frame_arrives_whole() {
     let (bodies, _) = client.bodies(id, vec![FIRST]).unwrap();
     assert_eq!(bodies.len(), 1);
     assert_eq!(bodies[0].as_deref(), Some(&[bytes][..]));
+    drop(client);
+    server.join().unwrap().unwrap();
+}
+
+#[test]
+fn stateless_scan_and_state_drop_views_between_requests() {
+    let (_directory, store, _, _) = crate::history::tests::store(32, None);
+    let view = store.read_view();
+    let (socket, server) = pair(view);
+    let client = Client::connect(socket).unwrap().unwrap();
+    let after_connect = Arc::strong_count(&store);
+    let id = client.history(history()).unwrap();
+    let scan = client
+        .scan(id, file::Storage::Changes(entry()), FIRST..=LAST, Direction::Forward, None)
+        .unwrap();
+    let opened = client.state_open(LAST, None).unwrap();
+    assert_eq!(Arc::strong_count(&store), after_connect);
+    let mut rows = Vec::new();
+    let mut pages = 0_usize;
+    loop {
+        let (batch, progress) = client.visit(scan, NonZeroU32::new(7).unwrap()).unwrap();
+        if !progress.continued {
+            break;
+        }
+        pages += 1;
+        rows.extend(batch.0.into_iter().map(|version| (version.block, version.key)));
+        let code = client
+            .state_get(opened.handle, None, sp_storage::well_known_keys::CODE.to_vec())
+            .unwrap();
+        assert!(code.is_some());
+        assert_eq!(Arc::strong_count(&store), after_connect);
+    }
+    assert!(pages > 4, "scan must span multiple stateless pages");
+    assert_eq!(rows.len(), 64);
     drop(client);
     server.join().unwrap().unwrap();
 }

@@ -1564,7 +1564,7 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     let initial = receiver.head();
     let revision = receiver.revision();
     let during = head.session(None, 64 << 20).unwrap().unwrap();
-    let mut stream = during.stream(sql, Vec::new()).await.unwrap();
+    let stream = during.stream(sql, Vec::new()).await.unwrap();
     assert_eq!(receiver.revision(), revision);
     let _ = shukuzo_store::close::testing::copy_test(
         &sender,
@@ -1576,10 +1576,20 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     .unwrap();
     assert_eq!(receiver.head(), initial);
     assert!(receiver.revision() > revision);
-    let missing_during = stream.try_next().await.unwrap_err();
-    assert!(
-        shukuzo_core::error::report(&missing_during).contains("block 4093"),
-        "{missing_during}"
+    // Each worker request opens a fresh view capped at the statement's head without pinning the
+    // earlier publication, so the newly backfilled block is visible while head stays at `initial`.
+    let during_batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(during_batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    let during_batch = during_batches.iter().find(|batch| batch.num_rows() != 0).unwrap();
+    assert_eq!(during_batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 0);
+    assert_eq!(during_batch.column(1).as_primitive::<UInt32Type>().values(), &[1]);
+    assert_eq!(
+        during_batch.column(2).as_string::<i32>().iter().next(),
+        Some(Some("ExtrinsicSuccess"))
+    );
+    assert_eq!(
+        during_batch.column(3).as_primitive::<Decimal256Type>().values(),
+        &[i256::from_i128(7)]
     );
 
     let after = head.session(None, 64 << 20).unwrap().unwrap();

@@ -1,4 +1,5 @@
 use parity_scale_codec::{Decode, Encode};
+use prost::bytes::Bytes;
 use shukuzo_store::import::Occurrence;
 
 /// Refusals whose block determines the reader's next step retain it on the wire.
@@ -104,4 +105,24 @@ pub enum Terminal {
         /// Arrow IPC parameter schema bytes (empty when deferred).
         parameters: Vec<u8>,
     },
+}
+
+/// SCALE-encoded Arrow IPC Flight message carried over `shukuzo_store::frame`.
+#[derive(Debug, Decode, Encode)]
+pub struct FlightFrame {
+    /// Arrow IPC message header bytes.
+    pub data_header: Bytes,
+    /// Arrow IPC message body bytes.
+    pub data_body: Bytes,
+    /// Optional Arrow IPC application metadata bytes.
+    pub app_metadata: Bytes,
+}
+
+/// One framed answer (`FlightData` or [`Terminal`]) streamed over a Flight socket.
+#[derive(Debug, Decode, Encode)]
+pub enum AnswerFrame {
+    /// One encoded Arrow IPC Flight payload.
+    FlightData(FlightFrame),
+    /// Final answer ending the statement cleanly or with a worker-side refusal.
+    End(Terminal),
 }

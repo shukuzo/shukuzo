@@ -938,6 +938,11 @@ impl<'file> BlockRows<'file> {
         scan_bytes(&self.pages, self.bound)
     }
 
+    /// True once the last pass of this file has delivered every row in its block range.
+    pub(crate) const fn is_exhausted(&self) -> bool {
+        self.chrono.started && self.chrono.last && self.chrono.minor == self.chrono.order.len()
+    }
+
     pub(crate) fn take_scanned(&mut self) -> Option<(u32, Vec<u8>)> {
         self.scanned.take()
     }

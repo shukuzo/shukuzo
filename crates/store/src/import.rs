@@ -82,7 +82,7 @@ pub use crate::import::history::point::Rows;
 pub use crate::import::history::{History, LookupMetadata, Requested, indexed_from, keys_after};
 pub use crate::import::index::LookupEncoding;
 pub use crate::import::index::identity::Occurrence;
-pub use crate::import::index::prepare::{Candidates, Index, LookupDeclarations};
+pub use crate::import::index::prepare::{CandidatePosition, Candidates, Index, LookupDeclarations};
 
 /// A storage row.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
