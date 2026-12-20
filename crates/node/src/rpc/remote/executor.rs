@@ -7,21 +7,24 @@ use std::collections::btree_map::Entry;
 use std::fs::File;
 use std::sync::Arc;
 
+use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::Decode as _;
 use parking_lot::{Condvar, Mutex};
 use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_client_api::{Backend as _, CallExecutor};
+use sc_executor::error::WasmError;
 use sc_executor::{RuntimeVersion, RuntimeVersionOf};
 use schnellru::{ByLength, LruMap};
+use serde_json::value::RawValue;
 use shukuzo_core::block::Block;
-use shukuzo_executor::{Linked, Worker};
+use shukuzo_executor::{Failure, Linked, Worker};
 use shukuzo_store::runtime::{self, RecordedVersion};
 use shukuzo_wasm_form::FormFile;
 use sp_api::ProofRecorder;
-use sp_core::H256;
 use sp_core::traits::{
     CallContext, CodeExecutor, Externalities, FetchRuntimeCode, ReadRuntimeVersion, RuntimeCode,
 };
+use sp_core::{Bytes, H256, OpaqueMetadata};
 use sp_externalities::Extensions;
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::BlakeTwo256;
@@ -33,16 +36,25 @@ use crate::boundary::wire::{self, StateCodeRequest, StateFormRequest, WireError}
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 
 /// Trusted converter wrapping a read-only `SCM_RIGHTS` form file descriptor into a `FormFile`.
-pub type FormReceiver = Arc<dyn Fn(File) -> FormFile + Send + Sync>;
+pub type FormReceiver = Arc<dyn Fn(&[u8; wire::CODE_HASH_BYTES], File) -> FormFile + Send + Sync>;
 
-/// Resolved linked runtime form, version, and state root for a block.
+/// Resolved linked runtime form, code hash, version, and state root for a block.
 pub struct ResolvedCode {
     /// Linked compiler-less runtime form ready to invoke.
     pub linked: Arc<Linked>,
+    /// BLAKE2-256 content hash of the runtime code blob.
+    pub code_hash: [u8; wire::CODE_HASH_BYTES],
     /// Recorded runtime version at the block.
     pub version: RecordedVersion,
     /// Committed state root of the block.
     pub root: H256,
+}
+
+#[derive(Clone)]
+struct CachedMetadata {
+    opaque: Arc<[u8]>,
+    serialized: Option<Arc<RawValue>>,
+    decoded: Option<Arc<RuntimeMetadataPrefixed>>,
 }
 
 impl fmt::Debug for ResolvedCode {
@@ -162,10 +174,7 @@ impl CodeExecutor for LinkedExecutor {
         data: &[u8],
         _context: CallContext,
     ) -> (Result<Vec<u8>, Self::Error>, bool) {
-        let outcome = self
-            .worker
-            .call(&self.linked, ext, method, data)
-            .map_err(shukuzo_executor::Failure::sdk);
+        let outcome = self.worker.call(&self.linked, ext, method, data).map_err(Failure::sdk);
         (outcome, false)
     }
 }
@@ -186,6 +195,7 @@ pub struct RemoteCallExecutor {
     worker: Arc<Worker>,
     receive_form: FormReceiver,
     forms: Mutex<LruMap<[u8; wire::CODE_HASH_BYTES], Arc<Linked>, ByLength>>,
+    metadata: Mutex<LruMap<[u8; wire::CODE_HASH_BYTES], CachedMetadata, ByLength>>,
     in_flight: Mutex<BTreeMap<[u8; wire::CODE_HASH_BYTES], Arc<FormLoad>>>,
     forms_seq: Mutex<u64>,
     forms_ready: Condvar,
@@ -193,6 +203,17 @@ pub struct RemoteCallExecutor {
 }
 
 impl RemoteCallExecutor {
+    /// Creates a compiler-less in-process worker and remote call executor over `backend`.
+    pub fn try_new(
+        backend: Arc<RemoteBackend>,
+        receive_form: FormReceiver,
+    ) -> Result<Self, WasmError> {
+        let worker = Arc::new(Worker::in_process(None)?);
+        let version_reader: Arc<dyn ReadRuntimeVersion> = Arc::<Worker>::clone(&worker);
+        let execution_extensions = ExecutionExtensions::new(None, version_reader);
+        Ok(Self::new(backend, worker, receive_form, execution_extensions))
+    }
+
     /// Creates a remote call executor sharing `worker`, bounded to `shukuzo_store::runtime::RUNTIMES` linked forms.
     pub fn new(
         backend: Arc<RemoteBackend>,
@@ -206,11 +227,17 @@ impl RemoteCallExecutor {
             worker,
             receive_form,
             forms: Mutex::new(LruMap::new(ByLength::new(runtime::RUNTIMES))),
+            metadata: Mutex::new(LruMap::new(ByLength::new(runtime::RUNTIMES))),
             in_flight: Mutex::new(BTreeMap::new()),
             forms_seq: Mutex::new(initial_seq),
             forms_ready: Condvar::new(),
             execution_extensions,
         }
+    }
+
+    /// Borrows the compiler-less Wasmtime worker shared by this executor.
+    pub const fn worker(&self) -> &Arc<Worker> {
+        &self.worker
     }
 
     /// Returns the number of dynamically linked runtime forms currently cached (excluding `worker.head()`).
@@ -243,13 +270,83 @@ impl RemoteCallExecutor {
         {
             return Ok(ResolvedCode {
                 linked: Arc::clone(linked),
+                code_hash: code.code_hash,
                 version: code.version,
                 root: code.root,
             });
         }
 
         let linked = self.load_form(&code.code_hash)?;
-        Ok(ResolvedCode { linked, version: code.version, root: code.root })
+        Ok(ResolvedCode {
+            linked,
+            code_hash: code.code_hash,
+            version: code.version,
+            root: code.root,
+        })
+    }
+
+    /// Returns the JSON-serialized `state_getMetadata` payload for `at_hash`, cached per `code_hash`.
+    pub fn serialized_metadata(
+        &self,
+        at_hash: &H256,
+    ) -> Result<Arc<RawValue>, Box<sp_blockchain::Error>> {
+        let resolved = self.resolve_code(at_hash)?;
+        let cached = self
+            .metadata
+            .lock()
+            .get(&resolved.code_hash)
+            .and_then(|entry| entry.serialized.clone());
+        if let Some(serialized) = cached {
+            return Ok(serialized);
+        }
+        let opaque = self.opaque_metadata(at_hash, &resolved)?;
+        let raw = serde_json::value::to_raw_value(&Bytes(Vec::from(&*opaque)))
+            .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))?;
+        let serialized: Arc<RawValue> = Arc::from(raw);
+        let mut cache = self.metadata.lock();
+        if let Some(entry) = cache.get(&resolved.code_hash) {
+            if let Some(existing) = &entry.serialized {
+                return Ok(Arc::clone(existing));
+            }
+            entry.serialized = Some(Arc::clone(&serialized));
+        } else {
+            let _ = cache.insert(
+                resolved.code_hash,
+                CachedMetadata { opaque, serialized: Some(Arc::clone(&serialized)), decoded: None },
+            );
+        }
+        Ok(serialized)
+    }
+
+    /// Returns the decoded `RuntimeMetadataPrefixed` for `at_hash`, cached per `code_hash`.
+    pub fn decoded_metadata(
+        &self,
+        at_hash: &H256,
+        resolved: &ResolvedCode,
+    ) -> Result<Arc<RuntimeMetadataPrefixed>, Box<sp_blockchain::Error>> {
+        let cached =
+            self.metadata.lock().get(&resolved.code_hash).and_then(|entry| entry.decoded.clone());
+        if let Some(decoded) = cached {
+            return Ok(decoded);
+        }
+        let opaque = self.opaque_metadata(at_hash, resolved)?;
+        let prefixed = Arc::new(
+            RuntimeMetadataPrefixed::decode(&mut &*opaque)
+                .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))?,
+        );
+        let mut cache = self.metadata.lock();
+        if let Some(entry) = cache.get(&resolved.code_hash) {
+            if let Some(existing) = &entry.decoded {
+                return Ok(Arc::clone(existing));
+            }
+            entry.decoded = Some(Arc::clone(&prefixed));
+        } else {
+            let _ = cache.insert(
+                resolved.code_hash,
+                CachedMetadata { opaque, serialized: None, decoded: Some(Arc::clone(&prefixed)) },
+            );
+        }
+        Ok(prefixed)
     }
 
     /// Runs `method` at `at_hash` on the compiler-less worker, returning `Ok(None)` when unexported.
@@ -259,12 +356,12 @@ impl RemoteCallExecutor {
         method: &str,
         call_data: &[u8],
     ) -> Result<Option<Vec<u8>>, Box<sp_blockchain::Error>> {
+        let mut extensions = self.extensions_for(at_hash)?;
         let (state, exec) = self.prepare_call(at_hash)?;
         if !exec.linked.exports(method) {
             return Ok(None);
         }
         let mut changes = OverlayedChanges::default();
-        let mut extensions = self.extensions_for(at_hash)?;
         let runtime_code = prelinked_runtime_code();
         StateMachine::new(
             &state,
@@ -285,6 +382,60 @@ impl RemoteCallExecutor {
     /// Borrows the underlying `RemoteBackend`.
     pub const fn backend(&self) -> &Arc<RemoteBackend> {
         &self.backend
+    }
+
+    pub(crate) fn extensions_for(
+        &self,
+        at_hash: &H256,
+    ) -> Result<Extensions, Box<sp_blockchain::Error>> {
+        let number = match sp_blockchain::HeaderBackend::number(self.backend.blockchain(), *at_hash)
+        {
+            Ok(Some(number)) => number,
+            Ok(None) => {
+                return Err(Box::new(sp_blockchain::Error::UnknownBlock(format!(
+                    "Expect block number from id: {}",
+                    BlockId::<Block>::Hash(*at_hash)
+                ))));
+            }
+            Err(error) => return Err(Box::new(error)),
+        };
+        Ok(self.execution_extensions.extensions(*at_hash, number))
+    }
+
+    fn opaque_metadata(
+        &self,
+        at_hash: &H256,
+        resolved: &ResolvedCode,
+    ) -> Result<Arc<[u8]>, Box<sp_blockchain::Error>> {
+        let cached =
+            self.metadata.lock().get(&resolved.code_hash).map(|entry| Arc::clone(&entry.opaque));
+        if let Some(opaque) = cached {
+            return Ok(opaque);
+        }
+        let state = RemoteTrie::new(self.backend.boundary().clone(), at_hash, &resolved.root);
+        let exec = LinkedExecutor {
+            worker: Arc::clone(&self.worker),
+            linked: Arc::clone(&resolved.linked),
+        };
+        let mut changes = OverlayedChanges::default();
+        let mut extensions = self.extensions_for(at_hash)?;
+        let runtime_code = prelinked_runtime_code();
+        let raw = StateMachine::new(
+            &state,
+            &mut changes,
+            &exec,
+            "Metadata_metadata",
+            &[],
+            &mut extensions,
+            &runtime_code,
+            CallContext::Offchain,
+        )
+        .set_parent_hash(*at_hash)
+        .execute()
+        .map_err(|error| Box::new(map_execution_error(&state, error)))?;
+        let opaque = OpaqueMetadata::decode(&mut raw.as_slice())
+            .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))?;
+        Ok(Arc::<[u8]>::from(opaque.as_slice()))
     }
 
     fn load_form(
@@ -345,7 +496,7 @@ impl RemoteCallExecutor {
             let seen_seq = self.backend.blockchain().snapshot().forms_seq;
             match self.backend.boundary().call_with_fd(StateFormRequest { code_hash: *code_hash }) {
                 Ok(((), passed)) => {
-                    let form = (self.receive_form)(File::from(passed));
+                    let form = (self.receive_form)(code_hash, File::from(passed));
                     let linked = self.worker.link(form).map_err(|error| {
                         Box::new(sp_blockchain::Error::Backend(format!("{error}")))
                     })?;
@@ -378,18 +529,6 @@ impl RemoteCallExecutor {
         let state = RemoteTrie::new(self.backend.boundary().clone(), at_hash, &resolved.root);
         let exec = LinkedExecutor { worker: Arc::clone(&self.worker), linked: resolved.linked };
         Ok((state, exec))
-    }
-
-    fn extensions_for(&self, at_hash: &H256) -> Result<Extensions, Box<sp_blockchain::Error>> {
-        let number = match sp_blockchain::HeaderBackend::number(self.backend.blockchain(), *at_hash)
-        {
-            Ok(Some(number)) => number,
-            Ok(None) => {
-                return Err(Box::new(sp_blockchain::Error::UnknownBlock(format!("{at_hash:?}"))));
-            }
-            Err(error) => return Err(Box::new(error)),
-        };
-        Ok(self.execution_extensions.extensions(*at_hash, number))
     }
 }
 
@@ -434,9 +573,9 @@ impl CallExecutor<Block> for RemoteCallExecutor {
         call_data: &[u8],
         context: CallContext,
     ) -> Result<Vec<u8>, sp_blockchain::Error> {
+        let mut extensions = self.extensions_for(&at_hash).map_err(|error| *error)?;
         let (state, exec) = self.prepare_call(&at_hash).map_err(|error| *error)?;
         let mut changes = OverlayedChanges::default();
-        let mut extensions = self.extensions_for(&at_hash).map_err(|error| *error)?;
         let runtime_code = prelinked_runtime_code();
         StateMachine::new(
             &state,

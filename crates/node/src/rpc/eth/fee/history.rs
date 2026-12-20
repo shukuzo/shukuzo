@@ -123,8 +123,15 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
         }) {
             return Err(invalid("reward percentiles must be ordered numbers in [0,100]"));
         }
-        let native = crate::rpc::eth::block::optional(&calls, &request.newest_block)?
-            .ok_or(EthError::MissingHeader)?;
+        let newest = request.newest_block;
+        let native = calls
+            .read(move |calls| {
+                let Some(native) = crate::rpc::eth::block::optional(&calls, &newest)? else {
+                    return Err(RpcError::from(EthError::MissingHeader));
+                };
+                Ok(native)
+            })
+            .await?;
         history(&calls, &ext, &native, request.block_count, request.reward_percentiles).await
     })?;
     let _ = module.register_async_method("eth_maxPriorityFeePerGas", async |_, calls, ext| {
@@ -134,17 +141,23 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
 }
 
 async fn priority(calls: &RuntimeCalls, ext: &Extensions, native: &H256) -> Result<U256, RpcError> {
-    let (_, count) = interval(calls, native, PRIORITY_BLOCKS)?;
+    let target = *native;
+    let (_, count) = calls.read(move |calls| interval(&calls, &target, PRIORITY_BLOCKS)).await?;
     let mut at = *native;
     let mut minimum = U256::MAX;
     for _ in 0..count {
-        let header = header(calls, &at)?;
+        let block_hash = at;
+        let header = calls.read(move |calls| header(&calls, &block_hash)).await?;
         let prices = fee::producing(calls, ext, &header).await?;
         if !prices.charges_tip {
             return Ok(U256::zero());
         }
-        let block = current_block(calls, &at)?;
-        let rewards = weights(calls, &at, &block, &prices)?;
+        let rewards = calls
+            .read(move |calls| {
+                let block = current_block(&calls, &block_hash)?;
+                weights(&calls, &block_hash, &block, &prices)
+            })
+            .await?;
         minimum = minimum.min(percentile(&rewards, PRIORITY_PERCENTILE));
         if minimum.is_zero() {
             return Ok(minimum);
@@ -183,7 +196,8 @@ async fn history(
     count: u32,
     points: Option<Vec<f64>>,
 ) -> Result<History, RpcError> {
-    let (first, count) = interval(calls, native, count)?;
+    let target = *native;
+    let (first, count) = calls.read(move |calls| interval(&calls, &target, count)).await?;
     let count = usize::try_from(count).expect("the bounded history count fits usize");
     let maximum = match ext.get::<Response>() {
         Some(response) => response.maximum(),
@@ -204,40 +218,47 @@ async fn history(
     });
     let mut at = *native;
     for index in (0..count).rev() {
-        let header = header(calls, &at)?;
+        let block_hash = at;
+        let header = calls.read(move |calls| header(&calls, &block_hash)).await?;
         let prices = fee::producing(calls, ext, &header).await?;
-        let block = if reward.is_some() && prices.charges_tip {
-            Some(current_block(calls, &at)?)
-        } else {
-            None
-        };
-        let (used, limit) = match &block {
-            Some(block) => (block.header.gas_used, block.header.gas_limit),
-            None => {
-                let stored = stored::header(calls, &at)?
-                    .ok_or(EthError::Internal("Ethereum block is unavailable"))?;
-                (stored.gas_used, stored.gas_limit)
-            }
-        };
-        if limit.is_zero() || used > limit {
-            return Err(RpcError::from(EthError::Internal("invalid Ethereum block gas ratio")));
-        }
-        fees.push(prices.base);
+        let want_weights = reward.is_some() && prices.charges_tip;
+        let base_fee = prices.base;
+        let (used, limit, block_weights) = calls
+            .read(move |calls| {
+                let block =
+                    if want_weights { Some(current_block(&calls, &block_hash)?) } else { None };
+                let (used, limit) = match &block {
+                    Some(block) => (block.header.gas_used, block.header.gas_limit),
+                    None => {
+                        let stored = stored::header(&calls, &block_hash)?
+                            .ok_or(EthError::Internal("Ethereum block is unavailable"))?;
+                        (stored.gas_used, stored.gas_limit)
+                    }
+                };
+                if limit.is_zero() || used > limit {
+                    return Err(RpcError::from(EthError::Internal(
+                        "invalid Ethereum block gas ratio",
+                    )));
+                }
+                let block_weights = match &block {
+                    Some(block) => Some(weights(&calls, &block_hash, block, &prices)?),
+                    None => None,
+                };
+                Ok((used, limit, block_weights))
+            })
+            .await?;
+        fees.push(base_fee);
         ratios.push(float(&used) / float(&limit));
-        if let (Some(reward), Some(block)) = (&mut reward, &block) {
-            let weights = weights(calls, &at, block, &prices)?;
-            if !weights.is_empty() {
-                reward.weighted.push((index, weights));
-            }
+        if let (Some(reward), Some(block_weights)) = (&mut reward, block_weights)
+            && !block_weights.is_empty()
+        {
+            reward.weighted.push((index, block_weights));
         }
         at = header.parent_hash;
     }
     fees.reverse();
     ratios.reverse();
-    let newest =
-        crate::rpc::eth::read::capture(calls, native, crate::rpc::eth::block::VERSION_FAILED)
-            .map_err(fee::unavailable)?;
-    fees.push(fee::quote(calls, ext, &newest).await?);
+    fees.push(fee::quote(calls, ext, native).await?);
     Ok(History {
         oldest_block: U256::from(first),
         base_fee_per_gas: fees,

@@ -37,7 +37,7 @@ use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionSource, TransactionTag, TransactionValidityError,
 };
 use substrate_prometheus_endpoint::{Counter, PrometheusError, Registry, U64};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::boundary::wire::{
     InvalidityKind, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
@@ -258,10 +258,6 @@ impl Snapshot {
     pub(crate) fn status(&self) -> Option<&PoolStatus> {
         self.ready.as_ref().map(|ready| ready.status())
     }
-
-    pub(crate) fn transactions(&self) -> impl Iterator<Item = &Arc<Valid>> {
-        self.ready.iter().flat_map(|ready| ready.transactions()).chain(&self.future)
-    }
 }
 
 /// The transactions one caller reported, for the pool's task to take out.
@@ -284,27 +280,6 @@ struct Published {
     ready_revision: u64,
     former: forks::FormerReady,
     sinks: Vec<Sender<H256>>,
-    promotions: Option<broadcast::Sender<(H256, Arc<Valid>)>>,
-}
-
-impl Published {
-    fn promote(&mut self, hashes: &[H256]) {
-        let Some(promotions) = &self.promotions else { return };
-        for hash in hashes {
-            let entry = self.snapshot.ready.as_ref().and_then(|ready| {
-                ready.find(hash).map(|(transaction, _)| (ready.at(), Arc::clone(transaction)))
-            });
-            let Some(entry) = entry else {
-                // A reader must resubscribe if any promotion lacks its original payload.
-                self.promotions = None;
-                return;
-            };
-            if promotions.send(entry).is_err() {
-                self.promotions = None;
-                return;
-            }
-        }
-    }
 }
 
 /// What the pool's task publishes for the answers that do not wait for it.
@@ -362,7 +337,6 @@ impl Shared {
             let previous = mem::replace(&mut published.snapshot, snapshot);
             if !announced.is_empty() {
                 published.sinks.retain_mut(|sink| announce(sink, announced));
-                published.promote(announced);
             }
             (
                 ready_revision,
@@ -567,7 +541,6 @@ impl TransactionPool {
             ready_revision: 0,
             former: forks::FormerReady::EMPTY,
             sinks: Vec::new(),
-            promotions: None,
         });
         let hasher = *store.hasher();
         let status_log = Arc::new(StatusLog::new(hasher, &limits.ready));
@@ -578,14 +551,6 @@ impl TransactionPool {
         let worker = Worker::try_new(chain, received, events, Arc::clone(&shared), metrics)?;
         let bytes = Arc::clone(worker.bytes());
         Ok((Self { hasher, commands, maintenance, shared, bytes, submitted }, worker))
-    }
-
-    /// The native block and its ready and queued transactions, taken from one publication.
-    pub fn inventory(&self) -> Option<(H256, Vec<Arc<Valid>>)> {
-        let snapshot = self.snapshot();
-        let ready = snapshot.ready.as_ref()?;
-        let transactions = ready.transactions().chain(&snapshot.future).map(Arc::clone).collect();
-        Some((ready.at(), transactions))
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
@@ -700,34 +665,6 @@ impl TransactionPool {
         self.shared.status_log.clear_watched(generation);
     }
 
-    /// Ready promotions carry their transaction through removal. A slow reader receives
-    /// the broadcast channel's lag error when the retained events no longer cover its cursor.
-    pub fn subscribe_ready(&self) -> broadcast::Receiver<(H256, Arc<Valid>)> {
-        self.shared
-            .published
-            .lock()
-            .promotions
-            .get_or_insert_with(|| broadcast::Sender::new(ANNOUNCEMENTS))
-            .subscribe()
-    }
-
-    /// A pending block needs a ready view at its exact parent. A failed or dropped request
-    /// cannot establish that the pool has no transactions.
-    pub(crate) async fn ready_for_block(&self, at: &H256) -> Option<Arc<Ready>> {
-        self.awaited(at).await
-    }
-
-    /// A parked pool has no published view and no ready candidates. The caller's parent
-    /// still distinguishes its empty views across best blocks.
-    pub(crate) fn pending_revision(&self, ready: &Arc<Ready>) -> Option<u64> {
-        let published = self.shared.published.lock();
-        let current = match &published.snapshot.ready {
-            Some(current) => Arc::ptr_eq(current, ready),
-            None => ready.transactions().len() == 0,
-        };
-        if current { Some(published.ready_revision) } else { None }
-    }
-
     fn incoming(&self, data: OpaqueExtrinsic) -> Result<Incoming, Error> {
         if let Some(submitted) = &self.submitted {
             submitted.inc();
@@ -805,15 +742,11 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
 
     async fn submit_and_watch(
         &self,
-        at: H256,
-        source: TransactionSource,
-        xt: OpaqueExtrinsic,
+        _at: H256,
+        _source: TransactionSource,
+        _xt: OpaqueExtrinsic,
     ) -> Result<Pin<Box<TransactionStatusStream<H256, H256>>>, SdkError> {
-        let reply = self
-            .submit_boundary(&at, source, xt, WatchMode::Watched { generation: u64::MAX })
-            .await
-            .map_err(|error| *error)?;
-        Ok(self.shared.status_log.watch_stream(&reply.hash, reply.start_index))
+        Err(SdkError::RuntimeApi(String::from("transaction watching is served over the boundary")))
     }
 
     async fn ready_at(&self, at: H256) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {

@@ -1041,10 +1041,13 @@ async fn tables_match_with_and_without_schema() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cumulative_parameter_limits_preserve_the_previous_binding() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, _) = store(directory.path());
+    let (uri, task) =
+        tokio::time::timeout(wait::START, start(store, 64 << 20, Duration::from_secs(60)))
+            .await
+            .unwrap();
     tokio::time::timeout(wait::ANSWER, async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, _) = store(directory.path());
-        let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
         let mut client = client(&uri, &task).await;
         let error = prepare(&mut client, "SELECT $1".into(), &task).await.unwrap_err();
         let FlightError::Tonic(status) = error else { panic!("{error}") };
@@ -1172,10 +1175,13 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_cancellation_leaves_tickets_usable() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, _) = store(directory.path());
+    let sql =
+        tokio::time::timeout(wait::START, crate::setup::SqlServer::start(store, 1 << 30, None))
+            .await
+            .unwrap();
     tokio::time::timeout(wait::ANSWER, async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, _) = store(directory.path());
-        let sql = crate::setup::SqlServer::start(store, 1 << 30, None).await;
         let server = sql.server();
         let command =
             CommandStatementQuery { query: "SELECT 7 AS value".into(), transaction_id: None };
@@ -1225,10 +1231,13 @@ fn checked<T>(result: Result<T, Status>, transactional: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, _) = store(directory.path());
+    let sql =
+        tokio::time::timeout(wait::START, crate::setup::SqlServer::start(store, 1 << 30, None))
+            .await
+            .unwrap();
     tokio::time::timeout(wait::ANSWER, async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, _) = store(directory.path());
-        let sql = crate::setup::SqlServer::start(store, 1 << 30, None).await;
         let server = sql.server();
         for transaction_id in
             [None, Some(bytes::Bytes::new()), Some(bytes::Bytes::from_static(&[1, 2, 3])), None]

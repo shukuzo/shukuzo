@@ -141,7 +141,8 @@ async fn payment_queries_preserve_decode_and_runtime_errors() {
         for (encoded, at) in [(vec![4, 128], best), (extrinsics[0].clone(), H256::repeat_byte(99))]
         {
             let error = node
-                .client
+                .rpc
+                .remote_client()
                 .executor()
                 .call(at, api, &arguments(&encoded), CallContext::Offchain)
                 .unwrap_err();

@@ -47,13 +47,51 @@ fn aura_keys_missing_under_babe_are_copied_without_overwriting() {
 }
 
 async fn request(keys: &Arc<Keys>, policy: DenyUnsafe, params: Value) -> Value {
+    let (fast_n, fast_c) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (ctrl_n, ctrl_c) = std::os::unix::net::UnixStream::pair().unwrap();
+    let keys_for_server = Arc::clone(keys);
+    let unsafe_gate = match policy {
+        DenyUnsafe::Yes => crate::boundary::UnsafeGate::Deny,
+        DenyUnsafe::No => crate::boundary::UnsafeGate::Allow,
+    };
+    let server = std::thread::spawn(move || {
+        let ctrl = Arc::new(ctrl_n);
+        let mut frames = shukuzo_store::frame::Frames::new(Arc::clone(&ctrl), |sock| sock);
+        let budget =
+            Arc::new(shukuzo_core::memory::Budget::try_new(crate::boundary::CALL_BYTES).unwrap());
+        let mut charge = budget.charge(0).unwrap();
+        if let Ok(Some(crate::boundary::wire::Request::PqGenerateKeys(op))) =
+            crate::boundary::read_request(&ctrl, &mut charge)
+        {
+            let reply = if let Err(denied) =
+                unsafe_gate.check(&crate::boundary::wire::Request::PqGenerateKeys(op.clone()))
+            {
+                Err(denied)
+            } else {
+                crate::boundary::server::handle_pq_generate_keys(
+                    &op,
+                    Some(keys_for_server.as_ref()),
+                )
+            };
+            let _ = crate::boundary::reply_op(&op, &mut frames, reply.as_ref());
+        }
+        drop(fast_n);
+    });
+    let on_fatal: crate::boundary::OnFatal = Arc::new(|_| {});
+    let pool = Arc::new(
+        crate::boundary::BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], Vec::new(), on_fatal)
+            .unwrap(),
+    );
+    let boundary = crate::boundary::BoundaryClient::new(pool);
     let mut module = jsonrpsee::RpcModule::new(());
-    crate::rpc::pq_author::register(&mut module, Arc::clone(keys)).unwrap();
+    crate::rpc::pq_author::register(&mut module, boundary).unwrap();
     let _ = module.extensions_mut().insert(policy);
     let call = json!({
         "jsonrpc": "2.0", "id": 1, "method": "author_generatePqConsensusKeys", "params": params,
     });
     let (answer, _) = module.raw_json_request(&call.to_string(), 1).await.unwrap();
+    drop(module);
+    server.join().unwrap();
     serde_json::from_str(&answer).unwrap()
 }
 

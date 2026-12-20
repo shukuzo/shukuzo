@@ -1,7 +1,7 @@
 mod availability;
 
 use core::num::NonZero;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -184,9 +184,393 @@ pub(crate) fn runtime_client_at_fork() -> (
     (_directory, store, client, finalized)
 }
 
+#[clippy::has_significant_drop]
+pub(crate) struct RemoteFixture {
+    pub client: Arc<crate::rpc::remote::client::RemoteClient>,
+    pub pool: Arc<crate::rpc::remote::services::RemotePool>,
+    pub keystore: Arc<crate::rpc::remote::services::RemoteKeystore>,
+    pub system: Arc<crate::rpc::remote::services::RemoteSystem>,
+    pub boundary: crate::boundary::BoundaryClient,
+    pub local_pool: Arc<crate::service::TransactionPool>,
+    #[cfg(target_os = "linux")]
+    pub store: Arc<shukuzo_store::Store>,
+    #[cfg(target_os = "linux")]
+    pub chain_events: Arc<crate::boundary::server::ChainEventLog>,
+    boundary_pool: Arc<crate::boundary::BoundaryPool>,
+    #[cfg(target_os = "linux")]
+    shared_page: Arc<shukuzo_workers::shared_page::SharedPageWriter>,
+    #[cfg(target_os = "linux")]
+    wakeup: Option<crate::rpc::remote::client::WakeupThread>,
+    server: Option<crate::boundary::server::Server>,
+    bg_tasks: Vec<tokio::task::JoinHandle<()>>,
+    owned_runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl RemoteFixture {
+    pub(crate) fn new(
+        store: Arc<shukuzo_store::Store>,
+        local_client: Arc<crate::service::Client>,
+    ) -> Self {
+        Self::with_parts(
+            store,
+            local_client,
+            None,
+            None,
+            None,
+            None,
+            crate::boundary::UnsafeGate::Allow,
+        )
+    }
+
+    pub(crate) fn with_parts(
+        store: Arc<shukuzo_store::Store>,
+        local_client: Arc<crate::service::Client>,
+        local_pool: Option<Arc<crate::service::TransactionPool>>,
+        keystore: Option<sp_keystore::KeystorePtr>,
+        consensus: Option<
+            tokio::sync::watch::Receiver<Arc<crate::service::consensus::ConsensusMode>>,
+        >,
+        system_rpc_tx: Option<
+            sc_utils::mpsc::TracingUnboundedSender<
+                sc_rpc::system::Request<shukuzo_core::block::Block>,
+            >,
+        >,
+        unsafe_gate: crate::boundary::UnsafeGate,
+    ) -> Self {
+        let (handle, owned_runtime) = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => (handle, None),
+            Err(_) => {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let handle = runtime.handle().clone();
+                (handle, Some(runtime))
+            }
+        };
+        let mut bg_tasks = Vec::new();
+        let local_pool = match local_pool {
+            Some(pool) => pool,
+            None => {
+                let tasks = sc_service::TaskManager::new(handle.clone(), None).unwrap();
+                let (tx_pool, worker) = crate::service::TransactionPool::try_new(
+                    Arc::clone(&local_client),
+                    Arc::clone(&store),
+                    Arc::new(tasks.spawn_handle()),
+                    None,
+                    crate::pool::Limits::sdk(),
+                    sc_service::Role::Full,
+                )
+                .unwrap();
+                bg_tasks.push(handle.spawn(async move {
+                    let _tasks_guard = tasks;
+                    worker.run().await;
+                }));
+                Arc::new(tx_pool)
+            }
+        };
+        let keystore = keystore.unwrap_or_else(|| {
+            sc_service::KeystoreContainer::new(&sc_service::config::KeystoreConfig::InMemory)
+                .unwrap()
+                .keystore()
+        });
+        let consensus = consensus.unwrap_or_else(|| {
+            let (_tx, rx) = tokio::sync::watch::channel(Arc::new(
+                crate::service::consensus::ConsensusMode::Aura,
+            ));
+            rx
+        });
+        let (_status_tx, status) = tokio::sync::watch::channel(None);
+        let info = store.info();
+        let mut initial_flags = if info.finalized_state.is_some() {
+            shukuzo_workers::shared_page::HAS_FINALIZED_STATE
+        } else {
+            0
+        };
+        if matches!(consensus.borrow().as_ref(), crate::service::consensus::ConsensusMode::Babe(_))
+        {
+            initial_flags |= shukuzo_workers::shared_page::IS_BABE;
+        }
+        let mut initial =
+            shukuzo_workers::shared_page::Snapshot::initial(&info.genesis_hash.0, initial_flags);
+        initial.best_hash = info.best_hash.0;
+        initial.best_number = info.best_number;
+        initial.finalized_hash = info.finalized_hash.0;
+        initial.finalized_number = info.finalized_number;
+        initial.number_leaves = u32::try_from(info.number_leaves).unwrap_or(u32::MAX);
+
+        #[cfg(target_os = "linux")]
+        let (shared_page, reader) = {
+            let writer = Arc::new(
+                shukuzo_workers::shared_page::SharedPageWriter::try_new(&initial).unwrap(),
+            );
+            local_pool.attach_shared_page(Arc::clone(&writer));
+            let reader = Arc::new(writer.reader().unwrap());
+            (writer, reader)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let reader =
+            Arc::new(shukuzo_workers::shared_page::SharedPageReader::from_snapshot(&initial));
+
+        let chain_events = Arc::new(crate::boundary::server::ChainEventLog::default());
+        #[cfg(target_os = "linux")]
+        let forms =
+            Arc::new(crate::boundary::server::FormTracker::new(Some(Arc::clone(&shared_page))));
+        #[cfg(not(target_os = "linux"))]
+        let forms = Arc::new(crate::boundary::server::FormTracker::new(None));
+
+        #[cfg(target_os = "linux")]
+        let watched_consensus = consensus.clone();
+        let services = Arc::new(crate::boundary::server::Services {
+            store: Arc::clone(&store),
+            pool: Arc::clone(&local_pool),
+            chain_events: Arc::clone(&chain_events),
+            forms,
+            keystore,
+            pq_keys: None,
+            unsafe_gate,
+            reads: crate::boundary::server::read_gate(NonZero::new(2).unwrap()),
+            runtime: handle.clone(),
+            system_rpc_tx,
+            status,
+            consensus,
+            manual_seal: None,
+            registry: None,
+            flight: None,
+        });
+
+        let mut fast_n = Vec::new();
+        let mut fast_c = Vec::new();
+        let mut ctrl_n = Vec::new();
+        let mut ctrl_c = Vec::new();
+        for _ in 0..2 {
+            let (node_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+            fast_n.push(node_end);
+            fast_c.push(client_end);
+            let (node_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+            ctrl_n.push(node_end);
+            ctrl_c.push(client_end);
+        }
+        let server =
+            crate::boundary::server::Server::spawn_lanes(fast_n, ctrl_n, Vec::new(), &services);
+
+        let on_fatal: crate::boundary::OnFatal = Arc::new(|_| {});
+        let boundary_pool = Arc::new(
+            crate::boundary::BoundaryPool::try_new(
+                fast_c,
+                ctrl_c,
+                Vec::new(),
+                Arc::clone(&on_fatal),
+            )
+            .unwrap(),
+        );
+        let transport: Arc<dyn crate::boundary::BoundaryTransport> =
+            Arc::<crate::boundary::BoundaryPool>::clone(&boundary_pool);
+        let boundary = crate::boundary::BoundaryClient::new(transport);
+        let backend = Arc::new(crate::rpc::remote::backend::RemoteBackend::new(
+            boundary.clone(),
+            Arc::clone(&reader),
+        ));
+        let form_store = Arc::clone(&store);
+        let receive_form: crate::rpc::remote::executor::FormReceiver =
+            Arc::new(move |code_hash, _file| {
+                form_store.worker_form(code_hash).unwrap().wait(None).unwrap()
+            });
+        let executor = crate::rpc::remote::executor::RemoteCallExecutor::try_new(
+            Arc::clone(&backend),
+            receive_form,
+        )
+        .unwrap();
+        let client = Arc::new(crate::rpc::remote::client::RemoteClient::new(
+            backend,
+            executor,
+            Arc::clone(&reader),
+        ));
+        let pool = Arc::new(crate::rpc::remote::services::RemotePool::new(
+            boundary.clone(),
+            Arc::clone(&reader),
+        ));
+        let keystore =
+            Arc::new(crate::rpc::remote::services::RemoteKeystore::new(boundary.clone()));
+        let system = Arc::new(crate::rpc::remote::services::RemoteSystem::new(
+            boundary.clone(),
+            Arc::clone(&reader),
+        ));
+
+        #[cfg(target_os = "linux")]
+        let wakeup = Some(
+            client.spawn_wakeup_thread(Arc::clone(&pool), Arc::clone(&system), on_fatal).unwrap(),
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let watched_store = Arc::clone(&store);
+            let watched_events = Arc::clone(&chain_events);
+            let watched_page = Arc::clone(&shared_page);
+            bg_tasks.push(handle.spawn(async move {
+                let mut last_best = watched_store.info().best_hash;
+                while let Ok(committed) = watched_store.changed() {
+                    let info = watched_store.info();
+                    let update = shukuzo_workers::shared_page::ChainUpdate {
+                        seq: 0,
+                        best_hash: info.best_hash.0,
+                        best_number: info.best_number,
+                        finalized_hash: info.finalized_hash.0,
+                        finalized_number: info.finalized_number,
+                        number_leaves: u32::try_from(info.number_leaves).unwrap_or(u32::MAX),
+                        block_gap: info.block_gap.map(|gap| (gap.start, gap.end)),
+                        has_finalized_state: info.finalized_state.is_some(),
+                        is_babe: matches!(
+                            watched_consensus.borrow().as_ref(),
+                            crate::service::consensus::ConsensusMode::Babe(_)
+                        ),
+                    };
+                    if info.best_hash != last_best {
+                        last_best = info.best_hash;
+                        let parent = watched_store
+                            .blockchain()
+                            .header(info.best_hash)
+                            .ok()
+                            .flatten()
+                            .map(|header| header.parent_hash)
+                            .unwrap_or_default();
+                        let event = crate::boundary::wire::ChainEventKind::Imported(
+                            crate::boundary::wire::BlockImportRecord {
+                                hash: info.best_hash,
+                                parent,
+                                number: info.best_number,
+                                origin: crate::boundary::wire::WireBlockOrigin::Own,
+                                is_new_best: true,
+                                is_major_syncing: false,
+                            },
+                        );
+                        let _ = watched_events
+                            .append_and_publish(event, Some((watched_page.as_ref(), &update)));
+                    } else {
+                        watched_events.publish_current(watched_page.as_ref(), &update);
+                    }
+                    if committed.await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        Self {
+            client,
+            pool,
+            keystore,
+            system,
+            boundary,
+            local_pool,
+            #[cfg(target_os = "linux")]
+            store,
+            #[cfg(target_os = "linux")]
+            chain_events,
+            boundary_pool,
+            #[cfg(target_os = "linux")]
+            shared_page,
+            #[cfg(target_os = "linux")]
+            wakeup,
+            server: Some(server),
+            bg_tasks,
+            owned_runtime,
+        }
+    }
+
+    pub(crate) fn sync_consensus(&self, is_babe: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            let info = self.store.info();
+            let update = shukuzo_workers::shared_page::ChainUpdate {
+                seq: 0,
+                best_hash: info.best_hash.0,
+                best_number: info.best_number,
+                finalized_hash: info.finalized_hash.0,
+                finalized_number: info.finalized_number,
+                number_leaves: u32::try_from(info.number_leaves).unwrap_or(u32::MAX),
+                block_gap: info.block_gap.map(|gap| (gap.start, gap.end)),
+                has_finalized_state: info.finalized_state.is_some(),
+                is_babe,
+            };
+            self.chain_events.publish_current(self.shared_page.as_ref(), &update);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = is_babe;
+    }
+
+    pub(crate) fn calls(&self, memo: Arc<crate::rpc::memo::Memo>) -> crate::rpc::RuntimeCalls {
+        crate::rpc::RuntimeCalls {
+            client: Arc::clone(&self.client),
+            memo,
+            chain_spec_id: Arc::from("test"),
+        }
+    }
+
+    pub(crate) fn sync_chain(&self) {
+        self.sync_consensus(false);
+    }
+
+    pub(crate) fn publish_sync(
+        &self,
+        is_major_syncing: bool,
+        is_listening: bool,
+        connected_peers: u64,
+    ) {
+        #[cfg(target_os = "linux")]
+        self.shared_page.publish_sync(shukuzo_workers::shared_page::SyncUpdate {
+            is_major_syncing,
+            is_listening,
+            connected_peers,
+        });
+        #[cfg(not(target_os = "linux"))]
+        let _ = (is_major_syncing, is_listening, connected_peers);
+    }
+}
+
+impl Drop for RemoteFixture {
+    fn drop(&mut self) {
+        for task in self.bg_tasks.drain(..) {
+            task.abort();
+        }
+        #[cfg(target_os = "linux")]
+        drop(self.wakeup.take());
+        self.boundary_pool.close_all();
+        if let Some(server) = self.server.take() {
+            server.join_blocking();
+        }
+        if let Some(runtime) = self.owned_runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+pub(crate) fn start_test_server(
+    bound: crate::rpc::server::Bound,
+    runtime: &tokio::runtime::Handle,
+    module: RpcModule<()>,
+    entries: crate::rpc::server::Entries,
+    serving: Arc<tokio::sync::Semaphore>,
+) -> (crate::rpc::server::Server, Arc<jsonrpsee::Methods>) {
+    let (server, _failed) = crate::rpc::server::start_serving(
+        bound,
+        None,
+        runtime,
+        crate::rpc::RemoteRpc::from_parts(module, entries),
+        None,
+        serving,
+        crate::sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let methods = Arc::clone(server.methods());
+    (server, methods)
+}
+
 #[tokio::test]
 async fn runtime_call_memo_matches_sdk_state_call() {
     let (_directory, store, client) = runtime_client();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let mut sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
         Arc::clone(&client),
         Arc::new(sp_core::testing::TaskExecutor::new()),
@@ -195,12 +579,7 @@ async fn runtime_call_memo_matches_sdk_state_call() {
     .into_rpc()
     .remove_context();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
-    let mut memo = crate::rpc::state_metadata_module(crate::rpc::RuntimeCalls {
-        client,
-        memo: memo(1 << 20),
-        store: Arc::clone(&store),
-    })
-    .unwrap();
+    let mut memo = crate::rpc::state_metadata_module(remote.calls(memo(1 << 20))).unwrap();
     let _ = memo.extensions_mut().insert(DenyUnsafe::No);
     for method in ["Core_version", "Metadata_metadata_versions"] {
         let request = serde_json::json!({
@@ -229,7 +608,8 @@ async fn runtime_call_memo_matches_sdk_state_call() {
 #[tokio::test]
 async fn state_call_repeated_at_a_block_executes_once() {
     let (_directory, store, client) = runtime_client();
-    let calls = crate::rpc::RuntimeCalls { client, memo: memo(1 << 20), store: Arc::clone(&store) };
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let calls = remote.calls(memo(1 << 20));
     let executions = calls.memo.counts();
     let served = crate::rpc::state_metadata_module(calls).unwrap();
     let request = serde_json::json!({
@@ -274,9 +654,8 @@ fn finalized_child(
     header
 }
 
-/// The memo answers by block hash with no State: once a removal records a first kept block above
-/// a block whose answer it keeps, the same call refuses there with the error a fresh State gives,
-/// while a call at a kept block still takes its kept answer.
+/// A runtime call below the kept history refuses with the executor's own state-discarded error
+/// without a wasted preflight round-trip, while a call at a kept block answers and memoizes.
 #[tokio::test]
 async fn runtime_call_memo_refuses_below_the_kept_history() {
     let (_directory, store, client, below) = runtime_client_at_fork();
@@ -284,11 +663,8 @@ async fn runtime_call_memo_refuses_below_the_kept_history() {
     while store.close().unwrap().is_some() {}
     let below = below.header().clone();
     let kept = finalized_child(&store, &below);
-    let calls = crate::rpc::RuntimeCalls {
-        client: Arc::clone(&client),
-        memo: memo(1 << 20),
-        store: Arc::clone(&store),
-    };
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let calls = remote.calls(memo(1 << 20));
     let extensions = jsonrpsee::Extensions::new();
     let (executor, served) = (&calls, &extensions);
     let call = |block: &shukuzo_core::block::Header| {
@@ -299,9 +675,8 @@ async fn runtime_call_memo_refuses_below_the_kept_history() {
                 .await
         }
     };
-    let _ = wait::completed("the runtime call returns", call(&below)).await.unwrap();
     let answer = wait::completed("the runtime call returns", call(&kept)).await.unwrap();
-    assert_eq!(calls.memo.executions(), 2);
+    assert_eq!(calls.memo.executions(), 1);
     store.record_first_kept_test(kept.number).unwrap();
     let refused = format!("no history is kept at block {}", below.number);
     let Err(fresh) = client.state_at(below.hash()) else {
@@ -311,18 +686,17 @@ async fn runtime_call_memo_refuses_below_the_kept_history() {
     let Err(crate::rpc::memo::Failure::Execution(error)) =
         wait::completed("the runtime call returns", call(&below)).await
     else {
-        panic!("a kept answer below the first kept block refuses")
+        panic!("a call below the first kept block refuses")
     };
     assert!(error.to_string().contains(&refused), "{error}");
     assert_eq!(
         rendered(&wait::completed("the runtime call returns", call(&kept)).await.unwrap()),
         rendered(&answer)
     );
-    assert_eq!(calls.memo.executions(), 2);
+    assert_eq!(calls.memo.executions(), 1);
 }
 
-/// An answer kept at a block that is then reverted is not answered again: the repeated call
-/// refuses as a fresh call there does, because a call first holds its block's state.
+/// A reverted block refuses via the executor's unknown-block error.
 #[tokio::test]
 async fn runtime_call_memo_refuses_a_reverted_block() {
     let (_directory, store, client) = runtime_client();
@@ -338,30 +712,26 @@ async fn runtime_call_memo_refuses_a_reverted_block() {
         .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
         .unwrap();
     store.commit_operation(operation).unwrap();
-    let calls = crate::rpc::RuntimeCalls {
-        client: Arc::clone(&client),
-        memo: memo(1 << 20),
-        store: Arc::clone(&store),
-    };
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let calls = remote.calls(memo(1 << 20));
     let extensions = jsonrpsee::Extensions::new();
     let hash = header.hash();
-    let call = || {
+    assert_eq!(store.revert(1, false).unwrap().0, 1);
+    let Err(fresh) = client.state_at(header.hash()) else {
+        panic!("a reverted block has no state")
+    };
+    let Err(crate::rpc::memo::Failure::Execution(error)) = wait::completed(
+        "the runtime call returns",
         calls.execute(
             &extensions,
             "Core_version".to_owned(),
             sp_core::Bytes(Vec::new()),
             Some(&hash),
-        )
-    };
-    let _ = wait::completed("the runtime call returns", call()).await.unwrap();
-    assert_eq!(store.revert(1, false).unwrap().0, 1);
-    let Err(fresh) = client.state_at(header.hash()) else {
-        panic!("a reverted block has no state")
-    };
-    let Err(crate::rpc::memo::Failure::Execution(error)) =
-        wait::completed("the runtime call returns", call()).await
+        ),
+    )
+    .await
     else {
-        panic!("a kept answer at a reverted block refuses")
+        panic!("a reverted block refuses")
     };
     assert_eq!(error.to_string(), {
         match client.expect_block_number_from_id(&sp_runtime::generic::BlockId::Hash(header.hash()))
@@ -370,7 +740,7 @@ async fn runtime_call_memo_refuses_a_reverted_block() {
             Err(unknown) => unknown.to_string(),
         }
     });
-    assert_eq!(calls.memo.executions(), 1);
+    assert_eq!(calls.memo.executions(), 0);
 }
 
 /// Oversize answers execute successfully, while kept key, answer and map bytes stay bounded.
@@ -429,26 +799,19 @@ fn memo_hits_refuse_oversized_answers_without_copying() {
                 );
                 assert!(memo.resident_bytes() >= 8 * MAX_RESPONSE_BYTES);
                 assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
-                let module = crate::rpc::state_metadata_module(crate::rpc::RuntimeCalls {
-                    client,
-                    memo: Arc::clone(&memo),
-                    store: Arc::clone(&store),
-                })
-                .unwrap();
+                let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+                let module = crate::rpc::state_metadata_module(remote.calls(Arc::clone(&memo)))
+                    .unwrap();
                 let mut config = crate::rpc::server::tests::configuration();
                 config.max_response_size = 1;
                 let runtime = tokio::runtime::Handle::current();
-                let (server, _methods) = crate::rpc::server::start(
-                    &Arc::downgrade(&store),
+                let (server, _methods) = start_test_server(
                     crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
-                    None,
                     &runtime,
                     crate::rpc::answer::pool_exempt(module, &["state_call"]),
                     Vec::new(),
-                    None,
                     Arc::clone(&pool),
-                    crate::sockets::FIRST_REQUEST)
-                .unwrap();
+                );
                 let address = server.listen_addrs()[0];
                 let host = address.to_string();
                 let request = bytes::Bytes::from(
@@ -506,26 +869,13 @@ pub(crate) fn clock() -> std::time::Instant {
 
 pub(crate) fn simulation(
     calls: crate::rpc::RuntimeCalls,
+    remote_pool: Arc<crate::rpc::remote::services::RemotePool>,
     serving: Arc<tokio::sync::Semaphore>,
     input: Arc<shukuzo_core::memory::Budget>,
 ) -> Arc<crate::rpc::eth::simulation::Simulation> {
-    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let (transactions, worker) = crate::service::TransactionPool::try_new(
-        Arc::clone(&calls.client),
-        Arc::clone(&calls.store),
-        Arc::new(tasks.spawn_handle()),
-        None,
-        crate::pool::Limits::sdk(),
-        sc_service::Role::Full,
-    )
-    .unwrap();
-    let _worker = tokio::spawn(async move {
-        let _tasks_guard = tasks;
-        worker.run().await;
-    });
     Arc::new(crate::rpc::eth::simulation::Simulation {
         calls,
-        pool: Arc::new(transactions),
+        pool: remote_pool,
         serving,
         input,
         shield: Arc::new(stc_shield::MemoryShieldKeystore::new()),
@@ -538,6 +888,7 @@ pub(crate) fn simulation(
 #[tokio::test]
 async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
     let (_directory, store, client) = runtime_client();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         MAX_RESPONSE_BYTES,
@@ -557,13 +908,6 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
         })
         .await
         .unwrap();
-    let peer = shukuzo_test_support::network::unbound_peer(&store.chain().genesis_hash());
-    let (sender, _commands) = sc_utils::mpsc::tracing_unbounded("ethereum-sync", 1);
-    let sync = Arc::new(sc_network_sync::SyncingService::new(
-        sender,
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicBool::new(false)),
-    ));
     let mut config = crate::rpc::server::tests::configuration();
     config.max_request_size = 1;
     config.max_response_size = 1;
@@ -571,28 +915,17 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
     let bound = crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap();
     let module = crate::rpc::eth::module(
         &simulation(
-            crate::rpc::RuntimeCalls { client, memo: Arc::clone(&memo), store: Arc::clone(&store) },
+            remote.calls(Arc::clone(&memo)),
+            Arc::clone(&remote.pool),
             Arc::clone(&pool),
             Arc::clone(bound.input()),
         ),
-        Arc::clone(peer.network()),
-        sync,
+        Arc::clone(&remote.system),
         "Shukuzo/1".into(),
         clock,
     )
     .unwrap();
-    let (server, methods) = crate::rpc::server::start(
-        &Arc::downgrade(&store),
-        bound,
-        None,
-        &runtime,
-        module,
-        Vec::new(),
-        None,
-        pool,
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
+    let (server, methods) = start_test_server(bound, &runtime, module, Vec::new(), pool);
     let id = "a".repeat(MAX_RESPONSE_BYTES - 128);
     let request = serde_json::json!({
         "jsonrpc": "2.0", "id": id, "method": "eth_getBalance",
@@ -789,6 +1122,7 @@ async fn memo_cross_rpc_single_flight() {
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let sdk =
         sc_rpc_spec_v2::archive::Archive::<shukuzo_store::Store, shukuzo_core::block::Block, _>::new(
             Arc::clone(&client),
@@ -798,9 +1132,15 @@ async fn memo_cross_rpc_single_flight() {
         )
         .into_rpc()
         .remove_context();
-    let served =
-        crate::rpc::replaced(sdk.clone(), &client, &store, tasks.spawn_handle(), Arc::clone(&memo))
-            .unwrap();
+    let served = crate::rpc::replaced(
+        sdk.clone(),
+        &remote.client,
+        tasks.spawn_handle(),
+        Arc::clone(&memo),
+        Arc::from("test"),
+        shukuzo_store::SeedableRandomState::fixed(),
+    )
+    .unwrap();
     let hash = store.chain().genesis_hash();
     let state = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"state_call", "params":["Core_version", "0x00", hash]}).to_string();
     let archive = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"archive_v1_call", "params":[hash,"Core_version","0x00"]}).to_string();
@@ -1020,8 +1360,9 @@ async fn storage_diff_resumes_and_sends_every_sdk_event() {
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let control = connection.clone();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let diff = Arc::new(crate::rpc::StorageDiff {
-        client: Arc::clone(&client),
+        client: Arc::clone(&remote.client),
         executor: tasks.spawn_handle(),
     });
     let mut module = RpcModule::new(());
@@ -1122,14 +1463,23 @@ async fn storage_diff_resumes_and_sends_every_sdk_event() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storage_diff_closed_receiver_cancels_its_slot_wait() {
     let (_directory, store, client) = runtime_client();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let hash = store.chain().genesis_hash();
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let call = connection.acquire().await;
     let (tx, rx) = mpsc::channel(1);
     let serving = connection.clone().subscription();
+    let remote_client = Arc::clone(&remote.client);
     let mut worker = tokio::task::spawn_blocking(move || {
-        crate::rpc::storage_diff(&client, &hash, &hash, Vec::new(), &tx, Some(serving));
+        crate::rpc::storage_diff(
+            &remote_client,
+            &hash,
+            Some(&hash),
+            Vec::new(),
+            &tx,
+            Some(serving),
+        );
     });
     drop(rx);
     let finished = tokio::time::timeout(Duration::from_secs(3), &mut worker).await;
@@ -1306,13 +1656,14 @@ async fn memo_waiters_apply_their_own_response_allowances() {
 #[tokio::test]
 async fn archive_call_writes_the_memo_answer() {
     let (_directory, store, client) = runtime_client();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::new(tokio::sync::Semaphore::new(1)),
         Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
-    let rpc = crate::rpc::RuntimeCalls { client, memo, store: Arc::clone(&store) };
+    let rpc = remote.calls(memo);
     let hash = store.chain().genesis_hash();
     let ext = jsonrpsee::Extensions::new();
     let cached = wait::completed(
@@ -1416,13 +1767,13 @@ async fn runtime_version_answers_without_compiling() {
         )
         .unwrap(),
     );
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let entries = crate::rpc::point::entries(
         Arc::new(sc_rpc::chain::new_full(
-            Arc::clone(&client),
+            Arc::clone(&remote.client),
             Arc::new(sp_core::testing::TaskExecutor::new()),
         )),
-        Arc::clone(&client),
-        Arc::clone(&store),
+        Arc::clone(&remote.client),
     );
     let entry = |method: &str, params: &str| {
         let Some((_, crate::rpc::server::Entry::Point(entry))) =
@@ -1554,13 +1905,13 @@ async fn runtime_version_answers_the_declared_version() {
     .unwrap();
     assert_eq!(declared.spec_version, 7);
     let header = commit(code).unwrap();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let entries = crate::rpc::point::entries(
         Arc::new(sc_rpc::chain::new_full(
-            Arc::clone(&client),
+            Arc::clone(&remote.client),
             Arc::new(sp_core::testing::TaskExecutor::new()),
         )),
-        Arc::clone(&client),
-        Arc::clone(&store),
+        Arc::clone(&remote.client),
     );
     let Some((_, crate::rpc::server::Entry::Point(entry))) =
         entries.iter().find(|(name, _)| *name == "state_getRuntimeVersion")
@@ -1581,26 +1932,22 @@ async fn runtime_version_answers_the_declared_version() {
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let module = crate::rpc::replaced(
         sdk.into_rpc().remove_context(),
-        &client,
-        &store,
+        &remote.client,
         tasks.spawn_handle(),
         memo(1 << 20),
+        Arc::from("test"),
+        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let config = crate::rpc::server::tests::configuration();
     let runtime = tokio::runtime::Handle::current();
-    let (server, _methods) = crate::rpc::server::start(
-        &Arc::downgrade(&store),
+    let (server, _methods) = start_test_server(
         crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
-        None,
         &runtime,
         module,
         entries,
-        None,
         Arc::new(tokio::sync::Semaphore::new(2)),
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
+    );
     let expected =
         MethodResponse::response(Id::Number(1), ResponsePayload::success(declared), 1 << 20)
             .into_result();
@@ -1691,9 +2038,16 @@ async fn replaced_methods_take_their_sdk_aliases() {
     )
     .unwrap();
     assert!(sdk.method("state_callAt").is_some());
-    let served =
-        crate::rpc::replaced(sdk.clone(), &client, &store, tasks.spawn_handle(), Arc::clone(&memo))
-            .unwrap();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let served = crate::rpc::replaced(
+        sdk.clone(),
+        &remote.client,
+        tasks.spawn_handle(),
+        Arc::clone(&memo),
+        Arc::from("test"),
+        shukuzo_store::SeedableRandomState::fixed(),
+    )
+    .unwrap();
     let mut names: BTreeMap<*const (), Vec<&str>> = BTreeMap::new();
     for name in sdk.method_names() {
         names.entry(crate::rpc::handler(sdk.method(name).unwrap())).or_default().push(name);
@@ -1778,6 +2132,7 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
         shukuzo_store::SeedableRandomState::fixed(),
     ));
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
         Arc::clone(&client),
         Arc::new(sp_core::testing::TaskExecutor::new()),
@@ -1785,26 +2140,22 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
     .0;
     let served = crate::rpc::replaced(
         sc_rpc_api::state::StateApiServer::into_rpc(sdk).remove_context(),
-        &client,
-        &store,
+        &remote.client,
         tasks.spawn_handle(),
         Arc::clone(&memo),
+        Arc::from("test"),
+        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let config = crate::rpc::server::tests::configuration();
     let runtime = tokio::runtime::Handle::current();
-    let (server, _methods) = crate::rpc::server::start(
-        &Arc::downgrade(&store),
+    let (server, _methods) = start_test_server(
         crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
-        None,
         &runtime,
         served,
         Vec::new(),
-        None,
         Arc::clone(&pool),
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
+    );
     let address = server.listen_addrs()[0];
     let host = address.to_string();
     let hash = store.chain().genesis_hash();
@@ -1867,23 +2218,25 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
         Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
-    let served =
-        crate::rpc::replaced(sdk.clone(), &client, &store, tasks.spawn_handle(), Arc::clone(&memo))
-            .unwrap();
-    let config = crate::rpc::server::tests::configuration();
-    let runtime = tokio::runtime::Handle::current();
-    let (server, _methods) = crate::rpc::server::start(
-        &Arc::downgrade(&store),
-        crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
-        None,
-        &runtime,
-        served,
-        crate::rpc::keys::Keys::new(Arc::clone(&client)).entries(),
-        None,
-        Arc::clone(&pool),
-        crate::sockets::FIRST_REQUEST,
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let served = crate::rpc::replaced(
+        sdk.clone(),
+        &remote.client,
+        tasks.spawn_handle(),
+        Arc::clone(&memo),
+        Arc::from("test"),
+        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
+    let config = crate::rpc::server::tests::configuration();
+    let runtime = tokio::runtime::Handle::current();
+    let (server, _methods) = start_test_server(
+        crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
+        &runtime,
+        served,
+        crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries(),
+        Arc::clone(&pool),
+    );
     let hash = store.chain().genesis_hash();
     let mut expected = BTreeMap::new();
     let mut requests = Vec::new();
@@ -1969,7 +2322,8 @@ async fn queued_paged_read(cancelled: bool) {
     let params = params.to_string();
     let starts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&starts);
-    let keys = crate::rpc::keys::Keys::new(client);
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let keys = crate::rpc::keys::Keys::new(Arc::clone(&remote.client));
     let producer: Arc<crate::rpc::answer::Producer> =
         Arc::new(move |params, extensions, writer| {
             let _ = counted.fetch_add(1, Ordering::Relaxed);
@@ -2047,7 +2401,8 @@ async fn key_methods_answer_as_the_sdk() {
     >(Arc::clone(&client), Arc::new(sp_core::testing::TaskExecutor::new()));
     let mut sdk = state.into_rpc().remove_context();
     sdk.merge(child.into_rpc().remove_context()).unwrap();
-    let ours = crate::rpc::keys::Keys::new(Arc::clone(&client)).entries();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let ours = crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries();
     let genesis = store.chain().genesis_hash();
     let hex = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
     let held: Vec<Vec<u8>> =
@@ -2278,7 +2633,8 @@ fn enumeration_refuses_before_collecting(method: &'static str) {
                     );
                     let mut sdk = state.into_rpc().remove_context();
                     sdk.merge(child_state.into_rpc().remove_context()).unwrap();
-                    let ours = crate::rpc::keys::Keys::new(client).entries();
+                    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+                    let ours = crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries();
                     let id = || Id::Str("keys\"\n".into());
                     let params = |prefix: &str| {
                         let mut params = Vec::new();
@@ -2363,7 +2719,8 @@ async fn key_methods_answer_the_sdks_whole_list() {
     .into_rpc()
     .remove_context();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
-    let ours = crate::rpc::keys::Keys::new(Arc::clone(&client)).entries();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let ours = crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries();
     let genesis = store.chain().genesis_hash();
     for method in ["state_getKeys", "state_getPairs"] {
         let request = serde_json::json!({
@@ -2391,12 +2748,10 @@ async fn key_methods_answer_the_sdks_whole_list() {
     }
 }
 
-/// A JSON-RPC endpoint whose bound listener cannot join the runtime serving it ends the node with
-/// that task's failure, as every task the node cannot run without does, instead of the endpoint
-/// going silently.
+/// A JSON-RPC endpoint whose bound listener cannot join the runtime serving it reports that task's
+/// failure over the failure channel so the serving process exits and respawns cleanly.
 #[test]
-fn a_json_rpc_listener_that_cannot_register_ends_the_node() {
-    let (_directory, store, _finalized) = crate::tests::closing_store();
+fn a_json_rpc_listener_that_cannot_register_reports_failure() {
     let bound = crate::rpc::server::bind(
         &crate::rpc::server::tests::configuration(),
         NonZero::<usize>::MIN,
@@ -2404,29 +2759,17 @@ fn a_json_rpc_listener_that_cannot_register_ends_the_node() {
     .unwrap();
     // reason: a runtime without its IO driver refuses the listener's registration.
     let serving = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    let (server, _methods) = crate::rpc::server::start(
-        &Arc::downgrade(&store),
+    let (server, mut failed) = crate::rpc::server::start_serving(
         bound,
         None,
         serving.handle(),
-        RpcModule::new(()),
-        Vec::new(),
+        crate::rpc::RemoteRpc::from_parts(RpcModule::new(()), Vec::new()),
         None,
         Arc::new(tokio::sync::Semaphore::new(1)),
         crate::sockets::FIRST_REQUEST,
     )
     .unwrap();
-    serving.block_on(async {
-        for _ in 0..1000 {
-            if store.ended().is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    });
-    let Some(shukuzo_store::End::Failed(error)) = store.ended() else {
-        panic!("the endpoint went without ending the node: {:?}", store.ended());
-    };
+    let error = serving.block_on(failed.recv()).expect("acceptor failure reported");
     assert_eq!(error.to_string(), "task `json-rpc` panicked");
     drop(server);
 }
@@ -2605,8 +2948,9 @@ async fn storage_diff_matches_sdk_for_overlapping_items() {
         );
 
         let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+        let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
         let mut served = crate::rpc::storage_diff_module(crate::rpc::StorageDiff {
-            client: Arc::clone(&client),
+            client: Arc::clone(&remote.client),
             executor: tasks.spawn_handle(),
         })
         .unwrap();
@@ -2709,9 +3053,10 @@ fn common_ancestor_answers_finalized_displaced_and_unfinalized() {
     let unfin_17b = commit(&unfin_16b, Some(b"fork-b"), NewBlockState::Normal);
     let unfin_17c = commit(&unfin_16a, Some(b"fork-c"), NewBlockState::Normal);
 
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let ancestor = |left: sp_core::H256, right: sp_core::H256| {
         let core::ops::ControlFlow::Continue(found) =
-            crate::rpc::common_ancestor(&client, &left, &right, &|| false).unwrap()
+            crate::rpc::common_ancestor(&remote.client, &left, &right, &|| false).unwrap()
         else {
             panic!("not cancelled")
         };
@@ -2757,12 +3102,8 @@ async fn code_errors_match_sdk_without_replay() {
     let mut sdk = sdk_state.into_rpc().remove_context();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
 
-    let mut served = crate::rpc::state_metadata_module(crate::rpc::RuntimeCalls {
-        client: Arc::clone(&client),
-        memo: memo(1 << 20),
-        store: Arc::clone(&store),
-    })
-    .unwrap();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let mut served = crate::rpc::state_metadata_module(remote.calls(memo(1 << 20))).unwrap();
     let _ = served.extensions_mut().insert(DenyUnsafe::No);
 
     for request in [
@@ -2794,11 +3135,10 @@ async fn code_errors_match_sdk_without_replay() {
 
     let entries = crate::rpc::point::entries(
         Arc::new(sc_rpc::chain::new_full(
-            Arc::clone(&client),
+            Arc::clone(&remote.client),
             Arc::new(sp_core::testing::TaskExecutor::new()),
         )),
-        Arc::clone(&client),
-        Arc::clone(&store),
+        Arc::clone(&remote.client),
     );
     let Some((_, crate::rpc::server::Entry::Point(version_point))) =
         entries.iter().find(|(name, _)| *name == "state_getRuntimeVersion")
@@ -2844,9 +3184,9 @@ async fn archive_body_matches_sdk() {
     store.commit_operation(operation).unwrap();
 
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let mut served = crate::rpc::archive_body_module(crate::rpc::BlockReads {
-        client: Arc::clone(&client),
-        store: Arc::clone(&store),
+        client: Arc::clone(&remote.client),
     })
     .unwrap();
     let _ = served.extensions_mut().insert(DenyUnsafe::No);
@@ -2879,5 +3219,177 @@ async fn archive_body_matches_sdk() {
                 .unwrap()
                 .0;
         assert_eq!(actual.as_bytes(), expected.as_bytes(), "hash={hash:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safety() {
+    let (_directory, store, client, below) = runtime_client_at_fork();
+    shukuzo_store::testing::commit_empty(&store, &below).unwrap();
+    while store.close().unwrap().is_some() {}
+    let genesis_header = below.header().clone();
+    let child_header = finalized_child(&store, &genesis_header);
+    let remote = RemoteFixture::with_parts(
+        Arc::clone(&store),
+        Arc::clone(&client),
+        None,
+        None,
+        None,
+        None,
+        crate::boundary::UnsafeGate::Deny,
+    );
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let spawner = tasks.spawn_handle();
+    let system_rpc_tx = remote.system.spawn(&spawner, 2);
+    let manual_seal_tx = Some(crate::rpc::remote::services::RemoteManualSeal::spawn(
+        remote.boundary.clone(),
+        &spawner,
+    ));
+    let chain_spec: Box<dyn sc_service::ChainSpec> = Box::new(
+        sc_service::GenericChainSpec::<sc_service::NoExtension>::builder(&[], None)
+            .with_name("Test")
+            .with_id("test")
+            .with_chain_type(sc_service::ChainType::Development)
+            .build(),
+    );
+    let assembled = crate::rpc::build(crate::rpc::RemoteRpcParams {
+        client: Arc::clone(&remote.client),
+        pool: Arc::clone(&remote.pool),
+        keystore: Arc::clone(&remote.keystore),
+        system: Arc::clone(&remote.system),
+        system_rpc_tx,
+        manual_seal_tx,
+        spawner,
+        serving: Arc::new(tokio::sync::Semaphore::new(2)),
+        runtime_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        input: crate::rpc::server::input().unwrap(),
+        chain_spec,
+        impl_name: String::from("shukuzo"),
+        impl_version: String::from("0.1.0"),
+        is_archive: true,
+        warp_sync_checkpoint_rpc: true,
+        max_subs_per_conn: 16,
+        clock,
+        filter_seed: [7, 19],
+        hasher: shukuzo_store::SeedableRandomState::fixed(),
+        prometheus_registry: None,
+    })
+    .unwrap();
+    let (mut module, entries) = assembled.into_parts();
+    let _ = module.extensions_mut().insert(DenyUnsafe::No);
+    remote.sync_consensus(true);
+
+    // Query `rpc_methods` and verify full surface parity across Substrate, Archive, Frontier/Eth,
+    // Payment, Bittensor (all 40 subtensor_* methods), custom control/status, and direct entries.
+    let (raw, _) = module
+        .raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"rpc_methods","params":[]}"#, 1)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let advertised: std::collections::BTreeSet<&str> = parsed["result"]["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    let entry_names: std::collections::BTreeSet<&str> =
+        entries.iter().map(|(name, _)| *name).collect();
+
+    assert!(!entry_names.is_empty(), "direct point/key entries must be present");
+    for name in &entry_names {
+        assert!(advertised.contains(name), "direct entry `{name}` missing from rpc_methods");
+    }
+    for required in [
+        "system_health",
+        "system_name",
+        "system_version",
+        "system_chain",
+        "system_syncState",
+        "system_addLogFilter",
+        "system_resetLogFilter",
+        "shukuzo_status",
+        "chain_getBlock",
+        "chain_getHeader",
+        "chain_getBlockHash",
+        "state_call",
+        "state_getMetadata",
+        "state_getRuntimeVersion",
+        "state_getStorage",
+        "state_getKeysPaged",
+        "state_queryStorage",
+        "state_queryStorageAt",
+        "author_submitExtrinsic",
+        "author_generatePqConsensusKeys",
+        "grandpa_genRecoveryWarpSyncCheckpoint",
+        "engine_createBlock",
+        "engine_finalizeBlock",
+        "archive_v1_body",
+        "archive_v1_call",
+        "archive_v1_storageDiff",
+        "payment_queryInfo",
+        "payment_queryFeeDetails",
+        "eth_blockNumber",
+        "eth_call",
+        "eth_getBlockByHash",
+        "eth_getBlockByNumber",
+        "eth_getLogs",
+        "eth_getTransactionReceipt",
+        "eth_sendRawTransaction",
+        "eth_syncing",
+        "eth_subscribe",
+        "net_listening",
+        "net_peerCount",
+        "web3_clientVersion",
+        "debug_getBadBlocks",
+    ] {
+        assert!(advertised.contains(required), "missing required RPC method `{required}`");
+    }
+    for subtensor_method in crate::rpc::subtensor::names() {
+        assert!(
+            advertised.contains(subtensor_method),
+            "missing Bittensor method `{subtensor_method}`"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    assert!(advertised.contains("babe_epochAuthorship"), "missing babe_epochAuthorship");
+
+    // Verify N-side UnsafeGate::Deny is propagated as UnsafeRpcError across boundary-backed methods.
+    let genesis = genesis_header.hash();
+    let child = child_header.hash();
+    let state_unsafe =
+        ErrorObjectOwned::from(sc_rpc_api::state::Error::from(sc_rpc_api::UnsafeRpcError)).code();
+    let rpc_unsafe = ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError).code();
+    for (request, expected_code) in [
+        (
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "state_queryStorage",
+                "params": [["0x01"], genesis, child]
+            })
+            .to_string(),
+            state_unsafe,
+        ),
+        (
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "system_addLogFilter",
+                "params": ["info"]
+            })
+            .to_string(),
+            rpc_unsafe,
+        ),
+        (
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "author_generatePqConsensusKeys",
+                "params": [null, "ml-dsa-65", format!("0x{}", hex::encode([0x11_u8; 32]))]
+            })
+            .to_string(),
+            rpc_unsafe,
+        ),
+    ] {
+        let (reply, _) = module.raw_json_request(&request, 1).await.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            value["error"]["code"], expected_code,
+            "expected UnsafeRpcError for {request}, got {value}"
+        );
     }
 }

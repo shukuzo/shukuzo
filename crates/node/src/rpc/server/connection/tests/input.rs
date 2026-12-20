@@ -957,13 +957,14 @@ async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
     #[expect(clippy::disallowed_types, reason = "the listener callbacks count entries and answers")]
     let (entered, completed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let release = Arc::new(Semaphore::new(0));
-    let (server, _methods) = crate::rpc::server::start(
-        &std::sync::Weak::new(),
+    let (server, _failed) = crate::rpc::server::start_serving(
         bound,
         None,
         &tokio::runtime::Handle::current(),
-        checking_module(&root, &entered, &completed, &release),
-        Vec::new(),
+        crate::rpc::RemoteRpc::from_parts(
+            checking_module(&root, &entered, &completed, &release),
+            Vec::new(),
+        ),
         None,
         Arc::new(Semaphore::new(2)),
         crate::sockets::FIRST_REQUEST,

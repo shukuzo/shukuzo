@@ -335,15 +335,10 @@ fn start(prepared: Prepared, document: &[u8], head: u32, active: &Arc<()>) -> Ru
     let Prepared { runtime, config, mut signals, directory } = prepared;
     let _entered = runtime.enter();
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
-    let service::Started { task_manager: tasks, network, rpc, shutdown } =
-        service::start(listeners, config, partial, &service::Moment::now(), None)
-            .map_err(|failure| failure.error)
-            .unwrap();
-    assert_ne!(rpc.listen_addresses(), []);
-    let address = rpc.listen_addresses()[0].to_string();
-    let parts: Vec<_> = address.split('/').collect();
-    let [_, "ip4", ip, "tcp", port] = parts[..] else { panic!("{address}") };
-    let authority = format!("{ip}:{port}");
+    let (service::Started { task_manager: tasks, network, shutdown }, rpc) =
+        crate::start_rpc(listeners, config, partial, &store);
+    assert_ne!(rpc.server().listen_addrs(), []);
+    let authority = rpc.authority();
     let answered = runtime.block_on(readiness(&mut signals, READINESS, async {
         let socket = tokio::net::TcpStream::connect(&authority).await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))

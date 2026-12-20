@@ -1,4 +1,3 @@
-use core::pin::Pin;
 use core::{error, future, iter, mem};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -10,7 +9,7 @@ use parking_lot::Mutex;
 use sc_client_api::backend::Backend as _;
 use sc_client_api::{BlockBackend as _, HeaderBackend as _};
 use sc_service::Role;
-use sc_transaction_pool_api::{ChainEvent, PoolStatus, TransactionStatus, TransactionStatusStream};
+use sc_transaction_pool_api::{ChainEvent, PoolStatus, TransactionStatus};
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_store::{SeedableRandomState, Store};
@@ -26,7 +25,7 @@ use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{
     Counter, Histogram, HistogramOpts, PrometheusError, Registry, U64,
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 
 use crate::boundary::wire::{
     PoolReadyReply, PoolStatusesReply, PoolSubmitReply, ReadyPromotion, TxStatus, TxStatusOutcome,
@@ -464,7 +463,6 @@ struct StatusRecords {
     ready_log_bytes: usize,
     records: HashMap<H256, WatchedTx, SeedableRandomState>,
     shared_page: Option<Arc<SharedPageWriter>>,
-    closed: bool,
 }
 
 impl StatusRecords {
@@ -602,7 +600,6 @@ fn tx_status_bytes(status: &TxStatus) -> usize {
 /// terminal status, and are dropped wholesale when the serving process disconnects.
 pub(crate) struct StatusLog {
     state: Mutex<StatusRecords>,
-    changed: Notify,
 }
 
 impl StatusLog {
@@ -624,9 +621,7 @@ impl StatusLog {
                 ready_log_bytes: 0,
                 records: HashMap::with_hasher(hasher),
                 shared_page: None,
-                closed: false,
             }),
-            changed: Notify::new(),
         }
     }
 
@@ -662,8 +657,6 @@ impl StatusLog {
     pub(crate) fn clear_watched(&self, generation: u64) {
         let mut state = self.state.lock();
         state.records.retain(|_, watched| watched.generation > generation);
-        drop(state);
-        self.changed.notify_waiters();
     }
 
     pub(crate) fn broadcast(&self, peers: HashMap<H256, Vec<String>>) {
@@ -677,8 +670,6 @@ impl StatusLog {
         }
         if state.status_seq != before {
             state.publish_shared_page();
-            drop(state);
-            self.changed.notify_waiters();
         }
     }
 
@@ -786,76 +777,6 @@ impl StatusLog {
         let seq = if has_more { last_seq } else { latest_seq };
         Ok(PoolReadyReply { seq, earliest_seq, entries, has_more })
     }
-
-    pub(crate) fn watch_stream(
-        self: &Arc<Self>,
-        hash: &H256,
-        start_index: u64,
-    ) -> Pin<Box<TransactionStatusStream<H256, H256>>> {
-        let initial = WatchCursor {
-            log: Arc::clone(self),
-            hash: *hash,
-            next_index: start_index,
-            done: false,
-        };
-        Box::pin(futures::stream::unfold(initial, async move |mut watch| {
-            if watch.done {
-                return None;
-            }
-            // Bound: each pass reads the next status transition or awaits an append until terminal
-            // delivery, record eviction, or pool worker shutdown.
-            let status = loop {
-                let notified = watch.log.changed.notified();
-                tokio::pin!(notified);
-                let _ = notified.as_mut().enable();
-                match watch.log.next_for_watch(&watch.hash, &mut watch.next_index) {
-                    WatchStep::Emit(status) => break status,
-                    WatchStep::Ended => {
-                        watch.done = true;
-                        return None;
-                    }
-                    WatchStep::Pending => {}
-                }
-                notified.await;
-            };
-            watch.done = status.is_terminal();
-            Some((TransactionStatus::from(status), watch))
-        }))
-    }
-
-    fn next_for_watch(&self, hash: &H256, next_index: &mut u64) -> WatchStep {
-        let mut state = self.state.lock();
-        let closed = state.closed;
-        let Some(watched) = state.records.get_mut(hash) else { return WatchStep::Ended };
-        watched.trim_before(*next_index);
-        if *next_index < watched.start_index {
-            return WatchStep::Ended;
-        }
-        let offset = usize::try_from(*next_index - watched.start_index).unwrap_or(usize::MAX);
-        if let Some(status) = watched.statuses.get(offset).cloned() {
-            *next_index = next_index.saturating_add(1);
-            watched.trim_before(*next_index);
-            if status.is_terminal() && *next_index >= watched.end_index() && watched.terminal {
-                let _ = state.records.remove(hash);
-            }
-            return WatchStep::Emit(status);
-        }
-        if watched.terminal || closed {
-            if *next_index >= watched.end_index() {
-                let _ = state.records.remove(hash);
-            }
-            WatchStep::Ended
-        } else {
-            WatchStep::Pending
-        }
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        drop(state);
-        self.changed.notify_waiters();
-    }
 }
 
 enum PollRecord {
@@ -954,49 +875,15 @@ fn poll_watched_tx(
     })
 }
 
-#[clippy::has_significant_drop]
-struct WatchCursor {
-    log: Arc<StatusLog>,
-    hash: H256,
-    next_index: u64,
-    done: bool,
-}
-
-impl Drop for WatchCursor {
-    fn drop(&mut self) {
-        if !self.done {
-            let mut state = self.log.state.lock();
-            if let Some(watched) = state.records.get(&self.hash)
-                && watched.generation == u64::MAX
-            {
-                let _ = state.records.remove(&self.hash);
-            }
-        }
-    }
-}
-
-enum WatchStep {
-    Pending,
-    Ended,
-    Emit(TxStatus),
-}
-
 #[derive(Clone, Copy)]
 enum SubmissionOutcome {
     Admitted,
     Refused,
 }
 
-#[clippy::has_significant_drop]
 struct Watchers {
     log: Arc<StatusLog>,
     included: Vec<Included>,
-}
-
-impl Drop for Watchers {
-    fn drop(&mut self) {
-        self.log.close();
-    }
 }
 
 impl Watchers {
@@ -1033,8 +920,6 @@ impl Watchers {
         }
         if state.status_seq != before {
             state.publish_shared_page();
-            drop(state);
-            self.log.changed.notify_waiters();
         }
         (start_index, announced)
     }
@@ -1045,9 +930,8 @@ impl Watchers {
         let changed = state.end(hash, status);
         if changed {
             state.publish_shared_page();
-            drop(state);
-            self.log.changed.notify_waiters();
         }
+        drop(state);
         self.included.retain(|record| record.transaction != *hash);
     }
 
@@ -1065,8 +949,6 @@ impl Watchers {
         }
         if state.status_seq != before {
             state.publish_shared_page();
-            drop(state);
-            self.log.changed.notify_waiters();
         }
     }
 
@@ -1084,11 +966,8 @@ impl Watchers {
         }
         if state.status_seq != before {
             state.publish_shared_page();
-            drop(state);
-            self.log.changed.notify_waiters();
-        } else {
-            drop(state);
         }
+        drop(state);
         self.included.retain(|record| status(record).is_none());
         left
     }
@@ -1125,8 +1004,6 @@ impl Watchers {
         }
         if state.status_seq != before {
             state.publish_shared_page();
-            drop(state);
-            self.log.changed.notify_waiters();
         }
     }
 

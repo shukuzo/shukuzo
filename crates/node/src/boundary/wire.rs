@@ -13,6 +13,7 @@ use shukuzo_store::runtime::RecordedVersion;
 use sp_consensus::BlockOrigin;
 use sp_consensus_babe::AuthorityId;
 use sp_core::H256;
+use sp_core::crypto::Zeroize as _;
 use sp_runtime::Justifications;
 use sp_runtime::generic::BlockId;
 use sp_runtime::transaction_validity::{
@@ -226,6 +227,14 @@ impl Request {
             | Self::ManualSealCreateBlock(_)
             | Self::ManualSealFinalizeBlock(_) => false,
         }
+    }
+
+    /// Returns `true` when this request carries secret key material whose wire bytes must be zeroized.
+    pub const fn contains_secret(&self) -> bool {
+        matches!(
+            self,
+            Self::KeystoreGenerateNew(_) | Self::KeystoreInsert(_) | Self::PqGenerateKeys(_)
+        )
     }
 }
 
@@ -1117,6 +1126,8 @@ pub enum WireBlockchainError {
     Backend(String),
     /// State was invalid or unavailable.
     InvalidState,
+    /// Runtime `:code` entry is missing in the block's state.
+    MissingCode,
     /// Block header was missing.
     MissingHeader(String),
     /// Requested block does not exist.
@@ -1134,6 +1145,7 @@ impl WireBlockchainError {
             }
             Self::Backend(message) => sp_blockchain::Error::Backend(message),
             Self::InvalidState => sp_blockchain::Error::InvalidState,
+            Self::MissingCode => sp_blockchain::Error::RuntimeCode("`:code` hash not found"),
             Self::MissingHeader(message) => sp_blockchain::Error::MissingHeader(message),
             Self::UnknownBlock(message) => sp_blockchain::Error::UnknownBlock(message),
             Self::VersionInvalid(message) => sp_blockchain::Error::VersionInvalid(message),
@@ -1146,6 +1158,7 @@ impl fmt::Display for WireBlockchainError {
         match self {
             Self::Application(message) | Self::Backend(message) => f.write_str(message),
             Self::InvalidState => f.write_str("invalid state"),
+            Self::MissingCode => f.write_str("Runtime code error: `:code` hash not found"),
             Self::MissingHeader(message) => write!(f, "missing header: {message}"),
             Self::UnknownBlock(message) => write!(f, "unknown block: {message}"),
             Self::VersionInvalid(message) => write!(f, "invalid runtime version: {message}"),
@@ -1649,6 +1662,7 @@ impl Operation for KeystoreRawKeysRequest {
 }
 
 /// Request to generate a new keypair for `(scheme, key_type)` (unsafe-gated).
+#[clippy::has_significant_drop]
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct KeystoreGenerateNewRequest {
     /// Cryptographic key scheme.
@@ -1665,6 +1679,12 @@ impl Operation for KeystoreGenerateNewRequest {
 
     fn into_request(self) -> Request {
         Request::KeystoreGenerateNew(self)
+    }
+}
+
+impl Drop for KeystoreGenerateNewRequest {
+    fn drop(&mut self) {
+        self.seed.zeroize();
     }
 }
 
@@ -1693,6 +1713,7 @@ impl Operation for KeystoreSignRequest {
 }
 
 /// Request to insert one `(key_type, suri, public)` key into the node's keystore (unsafe-gated).
+#[clippy::has_significant_drop]
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct KeystoreInsertRequest {
     /// 4-byte Substrate `KeyTypeId`.
@@ -1709,6 +1730,12 @@ impl Operation for KeystoreInsertRequest {
 
     fn into_request(self) -> Request {
         Request::KeystoreInsert(self)
+    }
+}
+
+impl Drop for KeystoreInsertRequest {
+    fn drop(&mut self) {
+        self.suri.zeroize();
     }
 }
 
@@ -1770,6 +1797,7 @@ impl fmt::Display for KeystoreError {
 impl core::error::Error for KeystoreError {}
 
 /// Request for `PqGenerateKeys`.
+#[clippy::has_significant_drop]
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct PqGenerateKeysRequest {
     /// Optional secret URI.
@@ -1786,6 +1814,12 @@ impl Operation for PqGenerateKeysRequest {
 
     fn into_request(self) -> Request {
         Request::PqGenerateKeys(self)
+    }
+}
+
+impl Drop for PqGenerateKeysRequest {
+    fn drop(&mut self) {
+        self.suri.zeroize();
     }
 }
 

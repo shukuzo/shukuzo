@@ -7,6 +7,40 @@ use crate::rpc::eth::receipt::{Log, LogInclusion, fields};
 use crate::rpc::eth::{EthError, fee, stored, transaction};
 use crate::rpc::{RpcError, RuntimeCalls};
 
+struct LoadedReceipts {
+    block: ethereum::BlockV3,
+    receipts: Vec<ethereum::ReceiptV4>,
+    statuses: Vec<transaction::Status>,
+    count: usize,
+}
+
+fn load_receipts(
+    calls: &RuntimeCalls,
+    native_hash: &H256,
+    only_owned: Option<&(usize, H256)>,
+) -> Result<Option<LoadedReceipts>, RpcError> {
+    let Some(block) = stored::block(calls, native_hash)? else { return Ok(None) };
+    let transaction_count = block.transactions.len();
+    let receipts = stored::receipts(calls, native_hash)?;
+    if receipts.len() != transaction_count {
+        return Err(RpcError::from(EthError::Internal(
+            "Ethereum receipt count does not match the committed block",
+        )));
+    }
+    let count =
+        selected_count(&block.transactions, only_owned.map(|(index, hash)| (*index, hash)))?;
+    if count == 0 {
+        return Ok(Some(LoadedReceipts { block, receipts, statuses: Vec::new(), count: 0 }));
+    }
+    let statuses = stored::statuses(calls, native_hash)?;
+    if statuses.len() != transaction_count {
+        return Err(RpcError::from(EthError::Internal(
+            "Ethereum status count does not match the committed block",
+        )));
+    }
+    Ok(Some(LoadedReceipts { block, receipts, statuses, count }))
+}
+
 /// Formats either every included receipt or the single requested occurrence. Prefixes
 /// still include all receipts before the selected one, even where their logs are omitted.
 pub(crate) async fn at(
@@ -15,23 +49,13 @@ pub(crate) async fn at(
     native: &H256,
     only: Option<(usize, &H256)>,
 ) -> Result<Option<Vec<Value>>, RpcError> {
-    let Some(block) = stored::block(calls, native)? else { return Ok(None) };
-    let transaction_count = block.transactions.len();
-    let receipts = stored::receipts(calls, native)?;
-    if receipts.len() != transaction_count {
-        return Err(RpcError::from(EthError::Internal(
-            "Ethereum receipt count does not match the committed block",
-        )));
-    }
-    let count = selected_count(&block.transactions, only)?;
+    let native_hash = *native;
+    let only_owned = only.map(|(index, hash)| (index, *hash));
+    let loaded =
+        calls.read(move |calls| load_receipts(&calls, &native_hash, only_owned.as_ref())).await?;
+    let Some(LoadedReceipts { block, receipts, statuses, count }) = loaded else { return Ok(None) };
     if count == 0 {
         return Ok(Some(Vec::new()));
-    }
-    let statuses = stored::statuses(calls, native)?;
-    if statuses.len() != transaction_count {
-        return Err(RpcError::from(EthError::Internal(
-            "Ethereum status count does not match the committed block",
-        )));
     }
     let prices = fee::at(calls, extensions, native).await?;
     let block_hash = block.header.hash();

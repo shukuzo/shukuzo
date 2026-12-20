@@ -115,6 +115,7 @@ pub(crate) fn import_storage_at(
         .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
         .unwrap();
     node.store.commit_operation(operation).unwrap();
+    node.remote.sync_chain();
     header
 }
 
@@ -427,18 +428,13 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
         "eth_getCode",
         "eth_getStorageAt",
     ];
-    let (server, methods) = crate::rpc::server::start(
-        &Arc::downgrade(&node.store),
+    let (server, methods) = crate::rpc::tests::start_test_server(
         crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap(),
-        None,
         &handle,
         crate::rpc::answer::pool_exempt(node.module.clone(), &names),
         Vec::new(),
-        None,
         Arc::clone(&node.pool),
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
+    );
     let address = server.listen_addrs()[0];
     for (index, (rpc, api, params, arguments)) in [
         ("eth_chainId", "EthereumRuntimeRPCApi_chain_id", json!([]), Vec::new()),

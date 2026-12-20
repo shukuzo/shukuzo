@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use jsonrpsee::types::Params;
 use parity_scale_codec::{Encode as _, Output};
+use sc_client_api::{CallExecutor as _, ExecutorProvider as _};
 use sc_rpc_api::chain::ChainApiServer;
 use sc_rpc_api::state::Error;
 use serde::Deserialize;
 use shukuzo_core::block::{Block, Header};
-use shukuzo_store::Store;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_core::storage::StorageKey;
@@ -23,18 +23,19 @@ use sp_rpc::list::ListOrValue;
 use sp_rpc::number::NumberOrHex;
 use sp_runtime::generic::DigestItem;
 
+use crate::boundary::BoundaryError;
+use crate::boundary::wire::StateGetRequest;
+use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::server::{Entries, Entry, Point};
 use crate::rpc::{HashParams, RpcError};
-use crate::service::Client;
 
-/// The entries over the SDK's chain implementation, `client`'s best block and `store`.
+/// The entries over the SDK's chain implementation and `RemoteClient` over the boundary.
 pub(crate) fn entries(
-    chain: Arc<sc_rpc::chain::Chain<Block, Client>>,
-    client: Arc<Client>,
-    store: Arc<Store>,
+    chain: Arc<sc_rpc::chain::Chain<Block, RemoteClient>>,
+    client: Arc<RemoteClient>,
 ) -> Entries {
     let block_hash = block_hash(Arc::clone(&chain));
-    let storage = storage(Arc::clone(&client), store);
+    let storage = storage(Arc::clone(&client));
     let runtime_version = runtime_version(client);
     vec![
         ("chain_getHeader", Entry::Point(header(chain))),
@@ -48,17 +49,13 @@ pub(crate) fn entries(
 }
 
 /// The version of the code selected as in the SDK's code provider (`code_provider.rs:96-133`).
-fn runtime_version(client: Arc<Client>) -> Point {
+fn runtime_version(client: Arc<RemoteClient>) -> Point {
     Arc::new(move |params, output, _| {
         let hash = match hash(&params)? {
             Some(hash) => hash,
             None => client.info().best_hash,
         };
-        // reason: the SDK renders its runtime API's unknown-block error (`client.rs:1678-1680`).
-        let state = client.state_at(hash).map_err(crate::rpc::client_error)?;
-        let version = state
-            .runtime_version()
-            .map_err(|fault| crate::rpc::client_error(crate::rpc::code_error(fault)))?;
+        let version = client.executor().runtime_version(hash).map_err(crate::rpc::client_error)?;
         serde_json::to_writer(output, &version).map_err(|error| {
             crate::rpc::client_error(sp_blockchain::Error::Backend(shukuzo_core::error::report(
                 &error,
@@ -68,7 +65,7 @@ fn runtime_version(client: Arc<Client>) -> Point {
 }
 
 /// `chain_getHeader` over `chain`.
-fn header(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Point {
+fn header(chain: Arc<sc_rpc::chain::Chain<Block, RemoteClient>>) -> Point {
     Arc::new(move |params, output, _| {
         match ChainApiServer::header(&*chain, hash(&params)?)? {
             Some(found) => header_json(&found, output),
@@ -100,7 +97,7 @@ struct StorageParams {
 /// `chain_getBlockHash` over `chain`. A list of numbers is one lookup per element, bounded only
 /// by the request size, so the server runs such a call on the blocking pool
 /// (`server::call::listed`), as the SDK's blocking registration runs every call.
-fn block_hash(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Point {
+fn block_hash(chain: Arc<sc_rpc::chain::Chain<Block, RemoteClient>>) -> Point {
     Arc::new(move |params, output, limit| {
         let number = crate::rpc::parameters(&params, |sequence| {
             Ok(BlockHashParams { hash: sequence.optional_next().map_err(Box::new)? })
@@ -130,8 +127,8 @@ fn block_list(hashes: Vec<Option<H256>>, limit: usize, output: &mut Vec<u8>) {
 }
 
 /// `state_getStorage` as sc-rpc's `FullState::storage` answers it (`state_full.rs:246-254`):
-/// the value at the block named, or at `client`'s best, read from `store`.
-fn storage(client: Arc<Client>, store: Arc<Store>) -> Point {
+/// the value at the block named, or at `client`'s best, read over the boundary.
+fn storage(client: Arc<RemoteClient>) -> Point {
     Arc::new(move |params, output, limit| {
         let StorageParams { key, hash } = crate::rpc::parameters(&params, |sequence| {
             Ok(StorageParams {
@@ -143,9 +140,16 @@ fn storage(client: Arc<Client>, store: Arc<Store>) -> Point {
             Some(hash) => hash,
             None => client.info().best_hash,
         };
-        match store.value(&hash, &key.0).map_err(|error| {
-            crate::rpc::state_error(Error::Client(Box::new(sp_blockchain::Error::from(error))))
-        })? {
+        let value = client
+            .backend()
+            .boundary()
+            .call(StateGetRequest { block: hash, child: None, key: key.0 })
+            .map_err(|error| {
+                crate::rpc::state_error(Error::Client(Box::new(
+                    BoundaryError::into_blockchain_error(error),
+                )))
+            })?;
+        match value {
             Some(value) => {
                 // reason: reserve the exact hex string and closing brace so pushing them never
                 // doubles a multi-megabyte storage answer's buffer before it is charged.

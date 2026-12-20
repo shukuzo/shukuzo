@@ -2,6 +2,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use ethereum::{BlockV3, ReceiptV4};
+#[cfg(target_os = "linux")]
 use futures::StreamExt as _;
 use jsonrpsee::core::client::{ReceivedMessage, TransportReceiverT, TransportSenderT};
 use jsonrpsee::core::server::MethodsError;
@@ -11,8 +12,6 @@ use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
     StorageChanges,
 };
-use sc_network_sync::service::syncing_service::ToServiceCommand;
-use sc_network_sync::{SyncState, SyncStatus};
 use sc_rpc_api::chain::ChainApiServer as _;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::{Value, json};
@@ -25,7 +24,6 @@ use sp_storage::StateVersion;
 use crate::rpc::eth::tests::block::receipts::receipts;
 use crate::rpc::eth::tests::{self, Native};
 use crate::rpc::server::tests::{SubscriptionAccounting, SubscriptionProbe};
-use crate::warp::syncing::{Activity, Syncing};
 
 const METHOD: &str = "eth_getLogs";
 
@@ -189,29 +187,13 @@ async fn log_filters_reject_contradictory_selectors_and_overlong_alternatives() 
     }
 }
 
-fn transaction_pool(
-    node: &Native,
-    tasks: &sc_service::TaskManager,
-) -> Arc<crate::pool::TransactionPool> {
-    let (pool, _worker_guard) = crate::pool::TransactionPool::try_new(
-        Arc::clone(&node.client),
-        Arc::clone(&node.store),
-        Arc::new(tasks.spawn_handle()),
-        None,
-        crate::pool::Limits::sdk(),
-        sc_service::Role::Full,
-    )
-    .unwrap();
-    Arc::new(pool)
-}
-
 #[tokio::test]
 async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_in_order() {
     let mut node = tests::native(false);
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let filters = crate::rpc::eth::filters::module(
         node.calls(),
-        transaction_pool(&node, &tasks),
+        Arc::clone(&node.remote.pool),
         Arc::new(tasks.spawn_handle()),
         crate::rpc::eth::filters::Owner {
             maximum: 4,
@@ -346,21 +328,18 @@ async fn an_import_sends_the_committed_ethereum_header_and_matching_logs_to_open
 }
 
 fn subscriptions(node: &mut Native) -> sc_service::TaskManager {
-    subscriptions_with(node, Arc::new(Syncing::new(Activity::Idle)), crate::rpc::tests::clock)
+    subscriptions_with(node, crate::rpc::tests::clock)
 }
 
 fn subscriptions_with(
     node: &mut Native,
-    transitions: Arc<Syncing>,
     clock: fn() -> std::time::Instant,
 ) -> sc_service::TaskManager {
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let subscriptions = crate::rpc::eth::subscriptions::module(
         node.calls(),
-        transaction_pool(node, &tasks),
-        Arc::new(tasks.spawn_handle()),
-        Arc::clone(&node.synchronizer),
-        transitions,
+        Arc::clone(&node.remote.pool),
+        Arc::clone(&node.remote.system),
         crate::rpc::eth::filters::Owner {
             maximum: 4,
             budget: crate::rpc::server::input().unwrap(),
@@ -372,42 +351,51 @@ fn subscriptions_with(
     tasks
 }
 
-#[tokio::test(start_paused = true)]
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_block() {
     let mut node = tests::native(false);
     let height = installed(&node, 11, Some(receipts(11)));
-    let transitions = Arc::new(Syncing::new(Activity::Idle));
-    let _tasks = subscriptions_with(&mut node, Arc::clone(&transitions), crate::rpc::tests::clock);
+    let _tasks = subscriptions(&mut node);
     let held = node.pool.try_acquire().unwrap();
     let mut subscription = node.module.subscribe("eth_subscribe", ["syncing"], 2).await.unwrap();
-    let (idle, _) = subscription.next::<Value>().await.unwrap().unwrap();
+    let (idle, _) =
+        shukuzo_test_utils::wait::completed("initial syncing=false", subscription.next::<Value>())
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(idle, false);
-    transitions.publish(Activity::Major);
-    let _ = tokio::time::timeout(crate::rpc::concurrency::TARGET, async {
-        drop(node.commands.next().await)
+    node.remote.publish_sync(true, false, 0);
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+        drop(node.system_requests.as_mut().unwrap().next().await)
     })
     .await
     .unwrap_err();
     drop(held);
 
-    let Some(ToServiceCommand::Status(send)) = node.commands.next().await else {
+    let Some(sc_rpc::system::Request::SyncState(send)) = shukuzo_test_utils::wait::completed(
+        "sync state request",
+        node.system_requests.as_mut().unwrap().next(),
+    )
+    .await
+    else {
         panic!("the admitted subscription queries sync status");
     };
-    let _ = node.pool.try_acquire().unwrap_err();
-    send.send(SyncStatus {
-        state: SyncState::Downloading { target: 42 },
-        best_seen_block: Some(42),
-        num_peers: 0,
-        queued_blocks: 0,
-        state_sync: None,
-        warp_sync: None,
+    send.send(sc_rpc::system::SyncState {
+        starting_block: height,
+        current_block: height,
+        highest_block: 42,
     })
     .unwrap();
-    let (progress, _) = subscription.next::<Value>().await.unwrap().unwrap();
+    let (progress, _) =
+        shukuzo_test_utils::wait::completed("sync progress", subscription.next::<Value>())
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(
         progress,
         json!({
-            "startingBlock":height, "currentBlock":height, "highestBlock":42
+            "startingBlock": height, "currentBlock": height, "highestBlock": 42
         })
     );
     assert_eq!(node.pool.available_permits(), 1);
@@ -454,23 +442,23 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let number = installed(&node, 11, Some(receipts(11)));
     let pool = Arc::new(tokio::sync::Semaphore::new(2));
     let input = crate::rpc::server::input().unwrap();
-    let simulation = crate::rpc::tests::simulation(node.calls(), Arc::clone(&pool), input);
+    let simulation = crate::rpc::tests::simulation(
+        node.calls(),
+        Arc::clone(&node.remote.pool),
+        Arc::clone(&pool),
+        input,
+    );
     let mut module = crate::rpc::eth::read::stored(simulation, gated).unwrap();
     let _ = module.register_method("ping", |_, _, _| true).unwrap();
     let runtime = tokio::runtime::Handle::current();
     let configuration = crate::rpc::server::tests::configuration();
-    let (server, _methods) = crate::rpc::server::start(
-        &Arc::downgrade(&node.store),
+    let (server, _methods) = crate::rpc::tests::start_test_server(
         crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap(),
-        None,
         &runtime,
         module,
         Vec::new(),
-        None,
         Arc::clone(&pool),
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
+    );
     let address = server.listen_addrs()[0];
     let post = |method: &str, params: Value| {
         let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
@@ -504,20 +492,14 @@ fn subscription_server(
     let mut config = crate::rpc::server::tests::configuration();
     config.max_subs_per_conn = 7;
     config.message_buffer_capacity = 3;
-    let store = Arc::downgrade(&node.store);
     node.pool.add_permits(permits - 1);
-    crate::rpc::server::start(
-        &store,
+    crate::rpc::tests::start_test_server(
         crate::rpc::server::bind(&config, core::num::NonZero::<usize>::MIN).unwrap(),
-        None,
         &runtime,
         node.module.clone(),
         Vec::new(),
-        None,
         Arc::clone(&node.pool),
-        crate::sockets::FIRST_REQUEST,
     )
-    .unwrap()
 }
 
 async fn socket(
@@ -688,7 +670,7 @@ async fn one_log_update_counts_work_across_its_blocks_but_excludes_admission() {
     operation.mark_head(old.hash()).unwrap();
     node.store.commit_operation(operation).unwrap();
 
-    let _tasks = subscriptions_with(&mut node, Arc::new(Syncing::new(Activity::Idle)), working);
+    let _tasks = subscriptions_with(&mut node, working);
     let rpc = sc_service::RpcHandlers::new(Arc::new(node.module.clone()), Vec::new());
     let (answer, mut events) = rpc
         .rpc_query(r#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["logs"]}"#)

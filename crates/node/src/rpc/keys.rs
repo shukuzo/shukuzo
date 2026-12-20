@@ -12,20 +12,20 @@ use std::sync::Arc;
 use jsonrpsee::Extensions;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
-use sc_client_api::HeaderBackend as _;
+use sc_client_api::backend::TrieCacheContext;
+use sc_client_api::{Backend as _, HeaderBackend as _};
 use sc_rpc_api::state::Error;
 use serde::Deserialize;
-use shukuzo_store::BlockTrie;
 use sp_core::H256;
 use sp_core::storage::StorageKey;
-use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::{Backend, IterArgs};
+use sp_state_machine::{Backend as _, IterArgs};
 use sp_storage::{ChildInfo, ChildType, PrefixedStorageKey};
 
 use crate::rpc::RpcError;
 use crate::rpc::answer::{Producer, Writer};
+use crate::rpc::remote::backend::RemoteTrie;
+use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::server::{Entries, Entry};
-use crate::service::Client;
 
 /// The SDK's `STORAGE_KEYS_PAGED_MAX_COUNT` (`substrate/client/rpc/src/state/mod.rs:45`).
 pub(crate) const PAGE: u32 = 1000;
@@ -41,7 +41,7 @@ pub(crate) enum Method {
 
 /// The key-enumeration methods over `client`'s states.
 pub(crate) struct Keys {
-    client: Arc<Client>,
+    client: Arc<RemoteClient>,
 }
 
 #[derive(Deserialize)]
@@ -208,10 +208,6 @@ fn client_error(error: sp_blockchain::Error) -> RpcError {
     crate::rpc::state_error(Error::Client(Box::new(error)))
 }
 
-fn backend_error(error: <BlockTrie as Backend<BlakeTwo256>>::Error) -> RpcError {
-    client_error(sp_blockchain::Error::from_state(Box::new(error)))
-}
-
 /// The SDK child state's child of `key` (`substrate/client/rpc/src/state/state_full.rs:518-524`).
 fn child(key: &PrefixedStorageKey) -> Result<ChildInfo, RpcError> {
     match ChildType::from_prefixed_key(key) {
@@ -228,7 +224,7 @@ fn paged(count: u32) -> Result<u32, RpcError> {
 }
 
 impl Keys {
-    pub(crate) const fn new(client: Arc<Client>) -> Self {
+    pub(crate) const fn new(client: Arc<RemoteClient>) -> Self {
         Self { client }
     }
 
@@ -253,8 +249,8 @@ impl Keys {
         writer.append(b"[")?;
         match method {
             Method::Pairs => {
-                for (index, pair) in state.pairs(args).map_err(backend_error)?.enumerate() {
-                    let (key, value) = pair.map_err(backend_error)?;
+                for (index, pair) in state.pairs(args).map_err(client_error)?.enumerate() {
+                    let (key, value) = pair.map_err(client_error)?;
                     if index > 0 {
                         writer.append(b",")?;
                     }
@@ -270,9 +266,9 @@ impl Keys {
                     Some(count) => usize::try_from(count).unwrap_or(usize::MAX),
                     None => usize::MAX,
                 };
-                for (index, key) in state.keys(args).map_err(backend_error)?.take(count).enumerate()
+                for (index, key) in state.keys(args).map_err(client_error)?.take(count).enumerate()
                 {
-                    let key = key.map_err(backend_error)?;
+                    let key = key.map_err(client_error)?;
                     if index > 0 {
                         writer.append(b",")?;
                     }
@@ -303,11 +299,11 @@ impl Keys {
         entries
     }
 
-    fn state(&self, hash: Option<&H256>) -> Result<BlockTrie, RpcError> {
+    fn state(&self, hash: Option<&H256>) -> Result<RemoteTrie, RpcError> {
         let block = match hash {
             Some(hash) => *hash,
             None => self.client.info().best_hash,
         };
-        self.client.state_at(block).map_err(client_error)
+        self.client.backend().state_at(block, TrieCacheContext::Untrusted).map_err(client_error)
     }
 }

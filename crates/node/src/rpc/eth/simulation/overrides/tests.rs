@@ -121,8 +121,12 @@ fn input_limit() -> usize {
 
 async fn measure_override(node: &Native, text: String, rows: usize, body: usize, limit: usize) {
     let (input, reserved_peak) = crate::rpc::eth::tests::measured_input(limit);
-    let simulation =
-        crate::rpc::tests::simulation(node.calls(), Arc::clone(&node.pool), Arc::clone(&input));
+    let simulation = crate::rpc::tests::simulation(
+        node.calls(),
+        Arc::clone(&node.remote.pool),
+        Arc::clone(&node.pool),
+        Arc::clone(&input),
+    );
     simulation
         .with_state(&Extensions::new(), None, move |state| {
             let _transport = input.charge(body).unwrap();

@@ -37,7 +37,7 @@ use substrate_prometheus_endpoint::Registry;
 use crate::node::Mortal as _;
 
 struct Node {
-    rpc: sc_service::RpcHandlers,
+    rpc: crate::rpc::ServingRpc,
     client: Arc<service::Client>,
     pool: Arc<service::TransactionPool>,
     import: service::consensus::Consensus,
@@ -59,16 +59,15 @@ impl Node {
         let client = Arc::clone(&partial.parts.client);
         let pool = Arc::clone(&partial.parts.transaction_pool);
         let import = partial.parts.consensus.clone();
-        let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-            service::start(
+        let (service::Started { task_manager: tasks, network: _, shutdown: _ }, rpc) =
+            crate::rpc::start_serving_node(
                 crate::rpc::rpc_listeners(&config, command.run()),
                 config,
+                command.run(),
                 partial,
                 &service::Moment::now(),
                 None,
-            )
-            .map_err(|failure| failure.error)
-            .unwrap();
+            );
         Self { rpc, client, pool, import, store, tasks }
     }
 

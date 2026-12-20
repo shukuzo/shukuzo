@@ -222,15 +222,22 @@ pub(crate) async fn admit_runtime(
     }
 }
 
-/// Admits the synchronous reads a subscription performs between waiting for events and
-/// executing a separately admitted runtime call.
-pub(crate) async fn subscription_read<T, F: FnOnce() -> Result<T, RpcError>>(
+/// Admits and offloads the blocking boundary reads a subscription performs between waiting for
+/// events and executing a separately admitted runtime call.
+pub(crate) async fn subscription_read<
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, RpcError> + Send + 'static,
+>(
     extensions: &Extensions,
     read: F,
 ) -> Result<T, RpcError> {
-    let Some(subscription) = extensions.get::<Arc<Subscription>>() else { return read() };
-    let _guard = subscription.admit().await;
-    read()
+    let _guard = match extensions.get::<Arc<Subscription>>() {
+        Some(subscription) => Some(subscription.admit().await),
+        None => None,
+    };
+    crate::blocking::run(read)
+        .await
+        .map_err(|cause| RpcError::Call(crate::rpc::memo::Failure::Join(Arc::new(cause))))?
 }
 
 #[cfg(test)]

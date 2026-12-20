@@ -20,7 +20,7 @@ use sc_network::{
     DhtEvent, Event, IfDisconnected, KademliaKey, Litep2pNetworkBackend, NetworkDHTProvider as _,
     NetworkEventStream as _, NetworkStateInfo as _, PeerId,
 };
-use sc_service::{Configuration, RpcHandlers};
+use sc_service::Configuration;
 use serde_json::json;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_node::execution::state::{Peers, Ran, Reception};
@@ -103,7 +103,7 @@ fn input(headers: &[Header]) -> Vec<u8> {
 struct Node {
     running: Running,
     network: Arc<dyn NetworkService>,
-    rpc: RpcHandlers,
+    rpc: crate::rpc::ServingRpc,
     client: Arc<Client>,
     store: Arc<Store>,
 }

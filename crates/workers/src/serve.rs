@@ -22,6 +22,7 @@ use rustix::net::{
 use rustix::process::Resource;
 use rustix::process::{self, Pid};
 use rustix::stdio;
+use shukuzo_wasm_form::FormFile;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
@@ -114,17 +115,33 @@ pub struct Inherited {
     pub payload: Vec<u8>,
 }
 
+const CODE_HASH_BYTES: usize = 32;
+
+/// Trusted callback wrapping a sealed compiled runtime form file descriptor received from the node.
+pub type FormReceiver = Arc<dyn Fn(&[u8; CODE_HASH_BYTES], File) -> FormFile + Send + Sync>;
+
 /// One-shot readiness handle signaled by the serving child once its setup succeeds.
 ///
 /// Dropping `Ready` without calling [`Ready::signal`] closes the bootstrap pipe before the ready
 /// byte is sent, so supervision waits for the child's real exit status and returns the startup
 /// error instead of respawning in a loop.
-pub struct Ready(UnixStream);
+pub struct Ready {
+    bootstrap: UnixStream,
+    form_receiver: FormReceiver,
+}
 
 impl Ready {
+    /// Returns a `FormFile` receiver trusted for descriptors sent by the node over the boundary.
+    ///
+    /// Callable only inside a spawned serving child holding [`Ready`]; every file descriptor
+    /// delivered by the node for `StateForm` is an owned, read-only, immutable compiled form.
+    pub fn form_receiver(&self) -> FormReceiver {
+        Arc::clone(&self.form_receiver)
+    }
+
     /// Signals to the supervisor that setup completed and the serving child is ready to serve.
     pub fn signal(mut self) -> io::Result<()> {
-        self.0.write_all(&[READY_BYTE])
+        self.bootstrap.write_all(&[READY_BYTE])
     }
 }
 
@@ -386,7 +403,13 @@ pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
     };
 
     isolate_and_arm(header.parent, grants)?;
-    let ready = Ready(bootstrap);
+    let form_receiver: FormReceiver = Arc::new(|_code_hash, file| {
+        // SAFETY: `Ready` is only constructed inside `serve::run` for a serving child whose
+        // boundary sockets connect exclusively to the trusted node process, and the node sends
+        // only sealed compiled runtime form descriptors for `StateForm`.
+        unsafe { FormFile::received(file) }
+    });
+    let ready = Ready { bootstrap, form_receiver };
 
     Ok(serve(
         Inherited { rpc, flight, prometheus, fast, control, flight_sockets, shared_page, payload },
@@ -461,6 +484,12 @@ async fn read_ready(startup: &mut Readiness) -> io::Result<Option<u8>> {
     if read == 0 { Ok(None) } else { Ok(Some(ack[0])) }
 }
 
+async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
+    match stop.wait_for(|stopped| *stopped).await {
+        Ok(_) | Err(_) => {}
+    }
+}
+
 async fn handle_grant_message(
     child: &mut Child,
     grants: &tokio::net::UnixStream,
@@ -474,7 +503,7 @@ async fn handle_grant_message(
             tokio::select! {
                 granted = hold.up(first, second) => Some(granted),
                 status = child.wait() => return Ok(GrantStep::Done(DriveOutcome::Exited(status?))),
-                _ = stop.wait_for(|stopped| *stopped) => {
+                () = wait_stopped(stop) => {
                     stop_child(child).await;
                     return Ok(GrantStep::Done(DriveOutcome::Stopped));
                 }
@@ -562,7 +591,7 @@ async fn drive_generation<F: FnMut(BoundaryEnds)>(
         };
         let waiting_ready = matches!(spawned.startup, Readiness::Waiting(_));
         let event = tokio::select! {
-            _ = stop.wait_for(|stopped| *stopped) => DriveEvent::Stopped,
+            () = wait_stopped(stop) => DriveEvent::Stopped,
             status = spawned.child.wait() => DriveEvent::Exited(status),
             ready = read_ready(&mut spawned.startup), if waiting_ready => DriveEvent::Ready(ready),
             read = spawned.grants.read(rest), if grants_open => DriveEvent::Read(read),
@@ -781,7 +810,7 @@ pub async fn supervise<F: FnMut(BoundaryEnds), W: Write + Send>(
         }
         let hold = tokio::select! {
             reserved = pool.reserve_initial() => reserved?,
-            _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
+            () = wait_stopped(&mut stop) => return Ok(()),
         };
         let mut spawned =
             spawn_generation(&pool, shared_page.as_ref(), &config, parent_pid).await?;

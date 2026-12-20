@@ -2925,7 +2925,7 @@ struct Following {
     client: Arc<Client>,
     store: Arc<Store>,
     network: Arc<dyn NetworkService>,
-    rpc: sc_service::RpcHandlers,
+    rpc: crate::rpc::ServingRpc,
     metrics: Registry,
     tasks: Running,
     closed: shukuzo_store::Closed,

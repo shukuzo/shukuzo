@@ -10189,6 +10189,7 @@ dependencies = [
  "libc",
  "rustix 1.1.6",
  "shukuzo-allocator",
+ "shukuzo-wasm-form",
  "signal-hook",
  "tempfile",
  "tokio",

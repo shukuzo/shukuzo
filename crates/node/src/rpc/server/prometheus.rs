@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
 use core::{error, fmt};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
@@ -115,19 +115,60 @@ impl From<core::str::Utf8Error> for ScrapeError {
     }
 }
 
-fn remote_family_names(remote: &[u8]) -> Result<BTreeSet<&str>, ScrapeError> {
-    let text = core::str::from_utf8(remote)?;
-    let mut names = BTreeSet::new();
+fn header_family_name(line: &str) -> Option<&str> {
+    let rest = match line.strip_prefix("# HELP ") {
+        Some(rest) => Some(rest),
+        None => line.strip_prefix("# TYPE "),
+    };
+    rest.and_then(|value| value.split_ascii_whitespace().next())
+}
+
+fn series_key(line: &str) -> Option<&str> {
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    line.split_ascii_whitespace().next()
+}
+
+fn family_sample_lines(
+    family: &prometheus::proto::MetricFamily,
+    existing_series: &BTreeSet<&str>,
+) -> Result<Vec<u8>, ScrapeError> {
+    let mut encoded = Vec::new();
+    TextEncoder::new().encode(core::slice::from_ref(family), &mut encoded)?;
+    let text = core::str::from_utf8(&encoded)?;
+    let mut samples = Vec::new();
     for line in text.lines() {
-        let rest = match line.strip_prefix("# HELP ") {
-            Some(rest) => Some(rest),
-            None => line.strip_prefix("# TYPE "),
-        };
-        if let Some(name) = rest.and_then(|value| value.split_ascii_whitespace().next()) {
-            let _ = names.insert(name);
+        if let Some(series) = series_key(line)
+            && !existing_series.contains(series)
+        {
+            samples.extend_from_slice(line.as_bytes());
+            samples.push(b'\n');
         }
     }
-    Ok(names)
+    Ok(samples)
+}
+
+fn append_merged_remote(remote: &str, shared: &mut BTreeMap<String, Vec<u8>>, bytes: &mut Vec<u8>) {
+    let mut current: Option<&str> = None;
+    for line in remote.lines() {
+        if let Some(name) = header_family_name(line) {
+            if let Some(previous) = current
+                && previous != name
+                && let Some(extra) = shared.remove(previous)
+            {
+                bytes.extend_from_slice(&extra);
+            }
+            current = Some(name);
+        }
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    if let Some(previous) = current
+        && let Some(extra) = shared.remove(previous)
+    {
+        bytes.extend_from_slice(&extra);
+    }
 }
 
 fn encode_metrics(
@@ -135,23 +176,39 @@ fn encode_metrics(
     boundary: Option<&BoundaryClient>,
     bytes: &mut Vec<u8>,
 ) -> Result<(), ScrapeError> {
-    let remote = match boundary {
+    let remote_bytes = match boundary {
         Some(client) => client.call(MetricsGatherRequest)?,
         None => Vec::new(),
     };
-    let existing = remote_family_names(&remote)?;
-    if !remote.is_empty() {
-        bytes.extend_from_slice(&remote);
-        if !bytes.ends_with(b"\n") {
-            bytes.push(b'\n');
+    let remote = core::str::from_utf8(&remote_bytes)?;
+    let mut remote_families = BTreeSet::new();
+    let mut remote_series = BTreeSet::new();
+    for line in remote.lines() {
+        if let Some(name) = header_family_name(line) {
+            let _ = remote_families.insert(name);
+        } else if let Some(series) = series_key(line) {
+            let _ = remote_series.insert(series);
         }
     }
-    let local: Vec<_> = registry
-        .gather()
-        .into_iter()
-        .filter(|family| !existing.contains(family.get_name()))
-        .collect();
-    TextEncoder::new().encode(&local, bytes)?;
+    let mut shared: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut local_only = Vec::new();
+    for family in registry.gather() {
+        if remote_families.contains(family.get_name()) {
+            let samples = family_sample_lines(&family, &remote_series)?;
+            if !samples.is_empty() {
+                shared
+                    .entry(String::from(family.get_name()))
+                    .or_insert(Vec::new())
+                    .extend_from_slice(&samples);
+            }
+        } else {
+            local_only.push(family);
+        }
+    }
+    if !remote.is_empty() {
+        append_merged_remote(remote, &mut shared, bytes);
+    }
+    TextEncoder::new().encode(&local_only, bytes)?;
     Ok(())
 }
 
@@ -242,15 +299,6 @@ async fn drive<Connection: Future<Output = Result<(), BoxError>>>(
             }
         }
     }
-}
-
-pub(crate) async fn serve(
-    listener: std::net::TcpListener,
-    registry: Registry,
-    first_request: Duration,
-    serving: Arc<Semaphore>,
-) -> Result<(), BoxError> {
-    serve_remote(listener, registry, None, first_request, serving).await
 }
 
 /// Serves Prometheus metrics over an inherited listener, merging remote node exposition gathered

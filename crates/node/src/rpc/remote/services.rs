@@ -7,17 +7,20 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use futures::channel::mpsc::{self, UnboundedSender};
 use futures::channel::oneshot;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_consensus_manual_seal::rpc::{CreatedBlock, EngineCommand};
 use sc_rpc::system::{self, Health, NodeRole, PeerInfo, SyncState};
+use sc_rpc_api::UnsafeRpcError;
 use sc_transaction_pool_api::{
     ChainEvent, ImportNotificationStream, InPoolTransaction, MaintainedTransactionPool, PoolStatus,
     ReadyTransactions, TransactionPool, TransactionStatus, TransactionStatusStreamFor,
     TxInvalidityReportMap,
 };
+use sc_utils::mpsc::TracingUnboundedReceiver;
 use shukuzo_core::block::Block;
 use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::SharedPageReader;
@@ -30,7 +33,7 @@ use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionPriority, TransactionSource, TransactionTag,
     TransactionValidityError,
 };
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, Semaphore, broadcast, watch};
 
 use crate::boundary::wire::{
     InvalidityKind, KeyScheme, KeystoreGenerateNewRequest, KeystoreHasKeysRequest,
@@ -41,11 +44,11 @@ use crate::boundary::wire::{
     SystemAddLogFilterRequest, SystemAddReservedPeerRequest, SystemError,
     SystemLocalListenAddressesRequest, SystemLocalPeerIdRequest, SystemNetworkStateRequest,
     SystemNodeRolesRequest, SystemPeersRequest, SystemRemoveReservedPeerRequest,
-    SystemReservedPeersRequest, SystemResetLogFilterRequest, SystemSyncStateRequest,
-    TxStatusOutcome, TxStatusRecord, WireError, WireTransactionSource,
+    SystemReservedPeersRequest, SystemResetLogFilterRequest, SystemSyncStateReply,
+    SystemSyncStateRequest, TxStatusOutcome, TxStatusRecord, WireError, WireTransactionSource,
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
-use crate::pool;
+use crate::{blocking, pool};
 
 /// Byte length of a prehashed ECDSA signing digest.
 const PREHASH_BYTES: usize = 32;
@@ -69,11 +72,13 @@ impl ReadyEvent {
     }
 }
 
-/// Validated native block hash and transactions captured from one pool publication.
+/// Validated native block hash, ready revision, and transactions captured from one pool publication.
 #[derive(Debug, Clone)]
 pub struct PoolInventory {
-    /// Native block hash at which the ready transactions were validated.
+    /// Native block hash at which the transactions were validated.
     pub at: H256,
+    /// Monotonic pool ready-queue revision for this publication.
+    pub ready_revision: u64,
     /// Ordered transactions from that publication.
     pub transactions: Vec<Arc<RemoteTransaction>>,
 }
@@ -256,6 +261,11 @@ impl RemotePool {
         self.watcher_notify.notified().await;
     }
 
+    /// Returns ready transactions in execution order from the latest pool publication.
+    pub fn ready_transactions(&self) -> Result<Vec<Arc<RemoteTransaction>>, BoundaryError> {
+        Ok(self.try_cached_snapshot()?.ready.clone())
+    }
+
     /// Returns the native block hash and all ready + future transactions from one pool publication,
     /// or `None` when the pool is parked.
     pub fn inventory(&self) -> Result<Option<PoolInventory>, BoundaryError> {
@@ -264,11 +274,12 @@ impl RemotePool {
         let mut transactions = Vec::with_capacity(snapshot.ready.len() + snapshot.future.len());
         transactions.extend(snapshot.ready.iter().cloned());
         transactions.extend(snapshot.future.iter().cloned().map(Arc::new));
-        Ok(Some(PoolInventory { at, transactions }))
+        Ok(Some(PoolInventory { at, ready_revision: snapshot.ready_revision, transactions }))
     }
 
     /// Waits locally on the shared page until the pool maintains `at` (or `timeout` elapses),
-    /// then reads a non-waiting `PoolSnapshot` and returns ready transactions only if validated at `at`.
+    /// then reads a non-waiting `PoolSnapshot` and returns ready transactions only if validated at `at`
+    /// (or an empty inventory when the pool is parked with zero transactions).
     pub async fn ready_for_block(
         &self,
         at: &H256,
@@ -276,11 +287,21 @@ impl RemotePool {
     ) -> Result<Option<PoolInventory>, BoundaryError> {
         self.wait_for_maintained(at, timeout).await;
         let snapshot = self.cached_snapshot_async().await?;
-        let Some(validated_at) = snapshot.at else { return Ok(None) };
-        if validated_at != *at {
-            return Ok(None);
+        match snapshot.at {
+            Some(validated_at) if validated_at == *at => Ok(Some(PoolInventory {
+                at: validated_at,
+                ready_revision: snapshot.ready_revision,
+                transactions: snapshot.ready.clone(),
+            })),
+            None if snapshot.ready.is_empty() && snapshot.future.is_empty() => {
+                Ok(Some(PoolInventory {
+                    at: *at,
+                    ready_revision: snapshot.ready_revision,
+                    transactions: Vec::new(),
+                }))
+            }
+            Some(_) | None => Ok(None),
         }
-        Ok(Some(PoolInventory { at: validated_at, transactions: snapshot.ready.clone() }))
     }
 
     /// Polls per-transaction `PoolStatuses` records for all watched transactions, deduplicating
@@ -359,6 +380,9 @@ impl RemotePool {
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
             let snap = self.shared_page.snapshot();
+            if snap.pool_maintained().is_none() && snap.ready == 0 && snap.future == 0 {
+                return;
+            }
             if let Some((_, maintained)) = snap.pool_maintained()
                 && (maintained == at.0 || maintained == snap.best_hash)
             {
@@ -452,7 +476,7 @@ impl RemotePool {
         Op::Reply: Send + 'static,
     {
         let client = self.client.clone();
-        tokio::task::spawn_blocking(move || client.call(op))
+        blocking::run(move || client.call(op))
             .await
             .map_err(|_join| BoundaryError::Frame(FrameError::Closed))?
     }
@@ -1070,12 +1094,15 @@ impl Keystore for RemoteKeystore {
 pub struct RemoteSystem {
     client: BoundaryClient,
     shared_page: Arc<SharedPageReader>,
+    sync_tx: Arc<watch::Sender<bool>>,
 }
 
 impl RemoteSystem {
     /// Creates a remote system forwarder over `client` and `shared_page`.
-    pub const fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {
-        Self { client, shared_page }
+    pub fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {
+        let initial = shared_page.snapshot().is_major_syncing();
+        let (sync_tx, _rx) = watch::channel(initial);
+        Self { client, shared_page, sync_tx: Arc::new(sync_tx) }
     }
 
     /// Reads `system_health` directly from the shared status page with zero boundary IPC.
@@ -1089,60 +1116,111 @@ impl RemoteSystem {
         }
     }
 
-    /// Reads raw JSON bytes of `sc_informant::rpc::Response` from the node.
-    pub fn node_status_json(&self) -> Result<Vec<u8>, BoundaryError> {
-        self.client.call(NodeStatusRequest)
+    /// Returns whether the node is currently performing a major sync directly from the shared page.
+    pub fn is_major_syncing(&self) -> bool {
+        self.shared_page.snapshot().is_major_syncing()
     }
 
-    /// Offloads `node_status_json` onto Tokio's blocking pool so async workers never block on IPC.
-    pub async fn node_status_json_async(&self) -> Result<Vec<u8>, BoundaryError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.node_status_json())
-            .await
-            .map_err(|_join| BoundaryError::Frame(FrameError::Closed))?
+    /// Returns whether the node is currently listening on at least one address directly from the shared page.
+    pub fn is_listening(&self) -> bool {
+        self.shared_page.snapshot().is_listening()
+    }
+
+    /// Returns the live connected peer count directly from the shared page.
+    pub fn connected_peers(&self) -> u64 {
+        self.shared_page.snapshot().connected_peers
+    }
+
+    /// Subscribes to major-sync transitions driven by the shared-page wakeup loop.
+    pub fn subscribe_syncing(&self) -> watch::Receiver<bool> {
+        self.sync_tx.subscribe()
+    }
+
+    /// Publishes an updated major-sync state when it differs from the current watched value.
+    pub fn notify_sync_update(&self, snapshot: &shukuzo_workers::shared_page::Snapshot) {
+        let is_major_syncing = snapshot.is_major_syncing();
+        let _ = self.sync_tx.send_if_modified(|current| {
+            let changed = *current != is_major_syncing;
+            *current = is_major_syncing;
+            changed
+        });
+    }
+
+    /// Reads the node's current sync progress (`starting_block`, `current_block`, `highest_block`).
+    pub async fn sync_state(&self) -> Result<SystemSyncStateReply, BoundaryError> {
+        self.call_blocking(SystemSyncStateRequest).await
+    }
+
+    /// Reads raw JSON bytes of `sc_informant::rpc::Response` from the node.
+    pub async fn node_status_json(&self) -> Result<Vec<u8>, BoundaryError> {
+        self.call_blocking(NodeStatusRequest).await
     }
 
     /// Streams Prometheus exposition text bytes from the node's registry.
-    pub fn metrics_gather(&self) -> Result<Vec<u8>, BoundaryError> {
-        self.client.call(MetricsGatherRequest)
-    }
-
-    /// Offloads `metrics_gather` onto Tokio's blocking pool so async workers never block on IPC.
-    pub async fn metrics_gather_async(&self) -> Result<Vec<u8>, BoundaryError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.metrics_gather())
-            .await
-            .map_err(|_join| BoundaryError::Frame(FrameError::Closed))?
+    pub async fn metrics_gather(&self) -> Result<Vec<u8>, BoundaryError> {
+        self.call_blocking(MetricsGatherRequest).await
     }
 
     /// Forwards `system_addLogFilter` directives to the node (unsafe-gated).
-    pub fn add_log_filter(&self, directives: String) -> Result<(), BoundaryError> {
-        self.client.call(SystemAddLogFilterRequest { directives })
-    }
-
-    /// Offloads `add_log_filter` onto Tokio's blocking pool so async workers never block on IPC.
-    pub async fn add_log_filter_async(&self, directives: String) -> Result<(), BoundaryError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.add_log_filter(directives))
-            .await
-            .map_err(|_join| BoundaryError::Frame(FrameError::Closed))?
+    pub async fn add_log_filter(&self, directives: String) -> Result<(), BoundaryError> {
+        self.call_blocking(SystemAddLogFilterRequest { directives }).await
     }
 
     /// Forwards `system_resetLogFilter` to the node (unsafe-gated).
-    pub fn reset_log_filter(&self) -> Result<(), BoundaryError> {
-        self.client.call(SystemResetLogFilterRequest)
+    pub async fn reset_log_filter(&self) -> Result<(), BoundaryError> {
+        self.call_blocking(SystemResetLogFilterRequest).await
     }
 
-    /// Offloads `reset_log_filter` onto Tokio's blocking pool so async workers never block on IPC.
-    pub async fn reset_log_filter_async(&self) -> Result<(), BoundaryError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.reset_log_filter())
-            .await
-            .map_err(|_join| BoundaryError::Frame(FrameError::Closed))?
+    /// Spawns [`RemoteSystem::run`] on `spawner` and returns the channel feeding SDK `system_*` RPCs.
+    pub fn spawn(
+        self: &Arc<Self>,
+        spawner: &sc_service::SpawnTaskHandle,
+        max_concurrency: usize,
+    ) -> sc_utils::mpsc::TracingUnboundedSender<system::Request<Block>> {
+        let (tx, rx) = sc_utils::mpsc::tracing_unbounded("serving_system_rpc", 10_000);
+        let runner = Arc::clone(self);
+        spawner.spawn("remote-system", None, async move {
+            runner.run(rx, max_concurrency).await;
+        });
+        tx
+    }
+
+    /// Drains `sc_rpc::system::Request<Block>` messages, answering `Health` inline from the shared
+    /// page and bounding blocking boundary IPC concurrency to `max_in_flight`.
+    pub async fn run(
+        self: &Arc<Self>,
+        mut rx: TracingUnboundedReceiver<system::Request<Block>>,
+        max_in_flight: usize,
+    ) {
+        let permits = Arc::new(Semaphore::new(max_in_flight.max(1)));
+        // Bound: exits once every `sc_rpc::system::System` sender drops.
+        while let Some(request) = rx.next().await {
+            if let system::Request::Health(sender) = request {
+                deliver(sender, self.health());
+                continue;
+            }
+            let Ok(permit) = Arc::clone(&permits).acquire_owned().await else { break };
+            let this = Arc::clone(self);
+            drop(tokio::spawn(async move {
+                let _permit_guard = permit;
+                match blocking::run(move || this.handle_request(request)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(target: "rpc", %error, "remote system RPC request failed");
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "rpc", %error, "remote system RPC blocking task canceled");
+                    }
+                }
+            }));
+        }
     }
 
     /// Handles one `sc_rpc::system::Request<Block>` over the shared page or boundary socket (blocking).
-    pub fn handle_request(&self, request: system::Request<Block>) -> Result<(), BoundaryError> {
+    pub(crate) fn handle_request(
+        &self,
+        request: system::Request<Block>,
+    ) -> Result<(), BoundaryError> {
         match request {
             system::Request::Health(sender) => {
                 deliver(sender, self.health());
@@ -1184,13 +1262,15 @@ impl RemoteSystem {
         Ok(())
     }
 
-    /// Offloads `handle_request` onto Tokio's blocking pool so async workers never block on IPC.
-    pub async fn handle_request_async(
+    async fn call_blocking<Op: Operation + Send + 'static>(
         &self,
-        request: system::Request<Block>,
-    ) -> Result<(), BoundaryError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.handle_request(request))
+        op: Op,
+    ) -> Result<Op::Reply, BoundaryError>
+    where
+        Op::Reply: Send + 'static,
+    {
+        let client = self.client.clone();
+        blocking::run(move || client.call(op))
             .await
             .map_err(|_join| BoundaryError::Frame(FrameError::Closed))?
     }
@@ -1204,6 +1284,9 @@ impl RemoteSystem {
             Ok(()) => Ok(()),
             Err(BoundaryError::Remote(WireError::System(SystemError::InvalidAddress(message)))) => {
                 Err(system::error::Error::MalformattedPeerArg(message))
+            }
+            Err(BoundaryError::Remote(WireError::UnsafeDenied)) => {
+                Err(system::error::Error::UnsafeRpcCalled(UnsafeRpcError))
             }
             Err(other) => Err(system::error::Error::Internal(format!("{other}"))),
         };
@@ -1229,8 +1312,31 @@ impl RemoteManualSeal {
         Self { client }
     }
 
+    /// Spawns [`RemoteManualSeal::run`] on `spawner` and returns the manual-seal command sink.
+    pub fn spawn(
+        client: BoundaryClient,
+        spawner: &sc_service::SpawnTaskHandle,
+    ) -> mpsc::Sender<EngineCommand<H256>> {
+        let (tx, rx) = mpsc::channel(1024);
+        let runner = Arc::new(Self::new(client));
+        spawner.spawn("remote-manual-seal", None, async move {
+            runner.run(rx).await;
+        });
+        tx
+    }
+
+    /// Drains manual-seal RPC engine commands sequentially, offloading each boundary call.
+    pub async fn run(self: &Arc<Self>, mut rx: mpsc::Receiver<EngineCommand<H256>>) {
+        // Bound: exits once every manual-seal RPC sender drops.
+        while let Some(command) = rx.next().await {
+            let this = Arc::clone(self);
+            // reason: joining fails only on runtime shutdown when the reply channel is already closing.
+            blocking::run(move || this.handle_command(command)).await.unwrap_or(());
+        }
+    }
+
     /// Forwards one `EngineCommand<H256>` to the node, preserving stock JSON-RPC error codes.
-    pub fn handle_command(&self, command: EngineCommand<H256>) {
+    pub(crate) fn handle_command(&self, command: EngineCommand<H256>) {
         match command {
             EngineCommand::SealNewBlock { create_empty, finalize, parent_hash, sender } => {
                 let result = self
@@ -1252,13 +1358,6 @@ impl RemoteManualSeal {
                 }
             }
         }
-    }
-
-    /// Offloads `handle_command` onto Tokio's blocking pool so async workers never block on IPC.
-    pub async fn handle_command_async(&self, command: EngineCommand<H256>) {
-        let this = self.clone();
-        // reason: joining fails only on runtime shutdown when the reply channel is already closing.
-        tokio::task::spawn_blocking(move || this.handle_command(command)).await.unwrap_or(());
     }
 }
 

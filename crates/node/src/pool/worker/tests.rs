@@ -1,12 +1,12 @@
 use core::pin::Pin;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt as _};
 use jsonrpsee::types::ErrorObjectOwned;
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Decode as _, Encode as _};
 use sc_rpc_api::author;
 use sc_service::Role;
 use sc_transaction_pool::PoolLimit;
@@ -16,6 +16,7 @@ use sc_transaction_pool_api::{
     ReadyTransactions, TransactionPool as _, TransactionStatus, TransactionStatusStream,
     TxInvalidityReportMap,
 };
+use shukuzo_core::memory::Budget;
 use shukuzo_test_support::generated::development;
 use shukuzo_test_utils::wait;
 use sp_core::H256;
@@ -30,6 +31,8 @@ use substrate_prometheus_endpoint::Registry;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::boundary::wire::TxStatusOutcome;
+use crate::pool::WatchMode;
 use crate::pool::forks::Status;
 use crate::pool::tests::sdk;
 use crate::pool::validation::tests::Node;
@@ -51,10 +54,55 @@ async fn best(pool: &TransactionPool, hash: H256) {
     within(pool.maintain(ChainEvent::NewBestBlock { hash, tree_route: None })).await;
 }
 
-async fn watch(pool: &TransactionPool, at: H256, id: u32) -> Watch {
-    within(pool.submit_and_watch(at, TransactionSource::External, development::extrinsic(id)))
-        .await
-        .unwrap()
+async fn watch(pool: &Arc<TransactionPool>, at: H256, id: u32) -> Watch {
+    let reply = within(pool.submit_boundary(
+        &at,
+        TransactionSource::External,
+        development::extrinsic(id),
+        WatchMode::Watched { generation: 1 },
+    ))
+    .await
+    .unwrap();
+    let initial = (Arc::clone(pool), reply.hash, reply.start_index, VecDeque::new(), false);
+    Box::pin(futures::stream::unfold(
+        initial,
+        async move |(pool, hash, mut next_index, mut buffered, mut done)| {
+            if let Some(status) = buffered.pop_front() {
+                return Some((status, (pool, hash, next_index, buffered, done)));
+            }
+            if done {
+                return None;
+            }
+            let budget = Arc::new(Budget::try_new(crate::boundary::CALL_BYTES).unwrap());
+            let next_status = loop {
+                let mut charge = budget.charge(0).unwrap();
+                let polled = pool.poll_statuses(&[(hash, next_index)], &mut charge).unwrap();
+                if let Some(record) = polled.records.into_iter().next() {
+                    match record.outcome {
+                        TxStatusOutcome::Missing => {
+                            return None;
+                        }
+                        TxStatusOutcome::Entries { start_index, statuses } => {
+                            next_index =
+                                start_index.saturating_add(u64::try_from(statuses.len()).unwrap());
+                            if statuses.last().is_some_and(|status| status.is_terminal()) {
+                                done = true;
+                            }
+                            buffered.extend(statuses.into_iter().map(TransactionStatus::from));
+                            if let Some(status) = buffered.pop_front() {
+                                break status;
+                            }
+                        }
+                    }
+                }
+                if pool.commands.is_closed() {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            Some((next_status, (pool, hash, next_index, buffered, done)))
+        },
+    ))
 }
 
 async fn submit(pool: &TransactionPool, at: H256, id: u32) -> Result<H256, Error> {
@@ -293,23 +341,28 @@ async fn ready_events_retain_the_promoted_extrinsic_after_it_leaves_the_pool() {
         (38, sdk::validity(5, &[10], &[20])),
     ]);
     let pool = node.pool();
-    let mut events = pool.subscribe_ready();
+    let budget = Arc::new(Budget::try_new(crate::boundary::CALL_BYTES).unwrap());
     assert_eq!(submit(&pool, base, 38).await.unwrap(), hash(38));
-    let (at, pending) = pool.inventory().unwrap();
-    assert_eq!(at, base);
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].data().as_ref(), &development::extrinsic(38));
-    assert_eq!(events.try_recv().unwrap_err(), tokio::sync::broadcast::error::TryRecvError::Empty);
-    drop(pending);
+    let mut charge = budget.charge(0).unwrap();
+    let snapshot = pool.snapshot_reply(&mut charge).unwrap();
+    assert_eq!(snapshot.at, Some(base));
+    assert_eq!(snapshot.ready.len(), 0);
+    assert_eq!(snapshot.future.len(), 1);
+    let queued = OpaqueExtrinsic::decode(&mut snapshot.future[0].extrinsic.as_slice()).unwrap();
+    assert_eq!(queued, development::extrinsic(38));
+    let before = pool.poll_ready(0, &mut charge).unwrap();
+    assert_eq!(before.entries.len(), 0);
     let block = node.block(base, vec![development::extrinsic(37)]);
     best(&pool, block).await;
     let included = node.block(block, vec![development::extrinsic(38)]);
     best(&pool, included).await;
     assert!(pool.ready_transaction(&hash(38)).is_none());
-    let (at, promoted) = within(events.recv()).await.unwrap();
-    assert_eq!(at, block);
-    assert_eq!(promoted.data().as_ref(), &development::extrinsic(38));
-    drop((promoted, events, pool));
+    let after = pool.poll_ready(before.seq, &mut charge).unwrap();
+    assert_eq!(after.entries.len(), 1);
+    assert_eq!(after.entries[0].at, block);
+    let promoted = OpaqueExtrinsic::decode(&mut after.entries[0].extrinsic.as_slice()).unwrap();
+    assert_eq!(promoted, development::extrinsic(38));
+    drop(pool);
     node.shutdown().await;
 }
 
@@ -1352,7 +1405,7 @@ async fn conclude_ends_superseded_queued_background_validation_without_leaking_p
             &base,
             crate::pool::forks::Submission::Checked(TransactionSource::External),
             incoming,
-            crate::pool::WatchMode::Unwatched,
+            WatchMode::Unwatched,
         )
         .await;
     assert_eq!(answered.result.unwrap().hash, hash(37));
@@ -1425,7 +1478,7 @@ async fn pool_submission_waits_for_a_validation_permit_and_succeeds() {
             &base,
             crate::pool::forks::Submission::Checked(TransactionSource::External),
             initial,
-            crate::pool::WatchMode::Unwatched,
+            WatchMode::Unwatched,
         )
         .await;
     assert_eq!(answered.result.unwrap().hash, hash(37));
@@ -1455,7 +1508,7 @@ async fn pool_submission_waits_for_a_validation_permit_and_succeeds() {
         at: base,
         source: TransactionSource::External,
         transaction: waiting,
-        watch: crate::pool::WatchMode::Unwatched,
+        watch: WatchMode::Unwatched,
         reply,
     }))
     .await

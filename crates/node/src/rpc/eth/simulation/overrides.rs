@@ -158,13 +158,13 @@ fn append_key(result: &mut Vec<u8>, key: &[u8]) {
 }
 
 fn stored(state: &mut Execution<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, RpcError> {
-    let (captured, changes, charge) = state.override_state();
+    let (base, changes, charge) = state.override_state();
     if let Some(value) = changes.storage(key) {
         let Some(value) = value else { return Ok(None) };
         charge.grow(value.len()).map_err(EthError::OverrideMemory)?;
         return Ok(Some(Vec::from(value)));
     }
-    captured.state.storage(key).map_err(runtime::error)
+    base.storage(key).map_err(runtime::error)
 }
 
 fn apply_account(
@@ -218,8 +218,8 @@ fn clear_storage(state: &mut Execution<'_>, prefix: &[u8]) -> Result<(), RpcErro
     let _ = state.changes().clear_prefix(prefix);
     let mut range = IterArgs::default();
     range.prefix = Some(prefix);
-    let (captured, changes, charge) = state.override_state();
-    let mut keys = captured.state.keys(range).map_err(runtime::error)?;
+    let (base, changes, charge) = state.override_state();
+    let mut keys = base.keys(range).map_err(runtime::error)?;
     let tombstone = overlay_row_bytes(changes.changes()) + STORAGE_KEY_BYTES;
     // Bound: Scan one key at a time until the prefix or budget runs out.
     loop {
@@ -323,8 +323,8 @@ fn account(
 ) -> Result<(), RpcError> {
     let (original_balance, original_nonce) = account_basic(state, address)?;
     let legacy = backing_account(address);
-    let metadata = state.selection().code().metadata().map_err(runtime::error)?;
-    let runtime = &metadata.original().1;
+    let metadata = state.metadata()?;
+    let runtime = &metadata.1;
     let Some(info) = storage(runtime, "System", "Account")? else {
         return Err(runtime::error("missing System.Account metadata"));
     };

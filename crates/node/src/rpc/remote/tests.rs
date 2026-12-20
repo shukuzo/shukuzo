@@ -790,7 +790,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     let executor = Arc::new(RemoteCallExecutor::new(
         Arc::clone(&backend),
         Arc::clone(&worker),
-        Arc::new(move |_file| {
+        Arc::new(move |_hash, _file| {
             historical_slot
                 .lock()
                 .take()
@@ -803,7 +803,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         RemoteCallExecutor::new(
             Arc::clone(&backend),
             worker,
-            Arc::new(|_file| panic!("unused in client")),
+            Arc::new(|_hash, _file| panic!("unused in client")),
             sc_client_api::execution_extensions::ExecutionExtensions::new(
                 None,
                 Arc::new(
@@ -1156,7 +1156,7 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
         transport,
         reader,
         worker,
-        Arc::new(|_file| panic!("unused form receiver")),
+        Arc::new(|_hash, _file| panic!("unused form receiver")),
     );
 
     // 1st miss uses StateGet and caches; 2nd miss under same 32-byte prefix promotes to StatePage.
@@ -1300,7 +1300,7 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
         transport,
         reader,
         worker,
-        Arc::new(move |_file| {
+        Arc::new(move |_hash, _file| {
             v2_slot.lock().take().expect("upgraded form receiver runs at most once")
         }),
     );
@@ -1512,19 +1512,20 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     initial.best_hash = hash_zero.0;
     initial.finalized_hash = hash_zero.0;
     let reader = make_reader(&initial);
-    let (_backend, client, pool) = build_client_bundle(
+    let (backend, client, pool) = build_client_bundle(
         transport,
-        reader,
+        Arc::clone(&reader),
         worker,
-        Arc::new(|_file| panic!("unused form receiver")),
+        Arc::new(|_hash, _file| panic!("unused form receiver")),
     );
+    let system = RemoteSystem::new(backend.boundary().clone(), reader);
     let mut tracker = ChainTracker::from_snapshot(&initial);
 
     // Unsubscribed chain_seq advance makes 0 ChainEvents and 0 BlockChanges IPCs.
     let mut snap_unsubscribed = initial;
     snap_unsubscribed.chain_seq = 1;
     client
-        .dispatch_snapshot(&mut tracker, &snap_unsubscribed, &pool, WakeSource::SharedPage)
+        .dispatch_snapshot(&mut tracker, &snap_unsubscribed, &pool, &system, WakeSource::SharedPage)
         .unwrap();
     // reason: verifying zero ChainEvents IPCs when no subscriber exists.
     assert_eq!(chain_event_calls.load(Ordering::Relaxed), 0);
@@ -1540,7 +1541,9 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     snap_active.pool_seq = 1;
     snap_active.status_seq = 1;
     snap_active.forms_seq = 2;
-    client.dispatch_snapshot(&mut tracker, &snap_active, &pool, WakeSource::SharedPage).unwrap();
+    client
+        .dispatch_snapshot(&mut tracker, &snap_active, &pool, &system, WakeSource::SharedPage)
+        .unwrap();
     // reason: verifying PoolReady ran once.
     assert_eq!(pool_ready_calls.load(Ordering::Relaxed), 1);
     // reason: verifying BlockChanges pulled for both live imported blocks.
@@ -1566,7 +1569,9 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let mut snap_missing = snap_active;
     snap_missing.chain_seq = 5;
     snap_missing.finalized_hash = hash_two.0;
-    client.dispatch_snapshot(&mut tracker, &snap_missing, &pool, WakeSource::SharedPage).unwrap();
+    client
+        .dispatch_snapshot(&mut tracker, &snap_missing, &pool, &system, WakeSource::SharedPage)
+        .unwrap();
     assert!(runtime.block_on(imports.next()).is_none());
     assert!(runtime.block_on(finalities.next()).is_none());
     assert!(runtime.block_on(storage_stream.next()).is_none());
@@ -1575,7 +1580,9 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let mut retracted_finalities = client.finality_notification_stream();
     let mut snap_retracted = snap_missing;
     snap_retracted.chain_seq = 6;
-    client.dispatch_snapshot(&mut tracker, &snap_retracted, &pool, WakeSource::SharedPage).unwrap();
+    client
+        .dispatch_snapshot(&mut tracker, &snap_retracted, &pool, &system, WakeSource::SharedPage)
+        .unwrap();
     assert!(runtime.block_on(retracted_finalities.next()).is_none());
 
     // Lag (since_chain_seq + 1 < earliest_seq) closes all active chain and storage streams cleanly.
@@ -1583,7 +1590,9 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let mut lag_storage = client.storage_changes_notification_stream(None, None).unwrap();
     let mut snap_lagged = snap_retracted;
     snap_lagged.chain_seq = 100;
-    client.dispatch_snapshot(&mut tracker, &snap_lagged, &pool, WakeSource::SharedPage).unwrap();
+    client
+        .dispatch_snapshot(&mut tracker, &snap_lagged, &pool, &system, WakeSource::SharedPage)
+        .unwrap();
     assert!(runtime.block_on(lag_imports.next()).is_none());
     assert!(runtime.block_on(lag_storage.next()).is_none());
 }
@@ -1636,7 +1645,7 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
             } else {
                 bad_hash
             };
-            Ok((PoolSubmitReply { hash }.encode(), None))
+            Ok((PoolSubmitReply { hash, start_index: 0 }.encode(), None))
         }
         Request::PoolStatuses(statuses_request) => {
             let records = statuses_request
@@ -1671,25 +1680,45 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
         shared_page::SharedPageWriter::try_new(&Snapshot::initial(&H256::zero().0, 0)).unwrap();
     let reader = Arc::new(writer.reader().unwrap());
     let worker = Arc::new(shukuzo_executor::Worker::in_process(Some((&v1_hash, v1_form))).unwrap());
-    let (_backend, client, pool) = build_client_bundle(
+    let (backend, client, pool) = build_client_bundle(
         transport,
-        reader,
+        Arc::clone(&reader),
         worker,
-        Arc::new(move |_file| v2_slot.lock().take().expect("form receiver runs once")),
+        Arc::new(move |_hash, _file| v2_slot.lock().take().expect("form receiver runs once")),
     );
+    let system = Arc::new(RemoteSystem::new(backend.boundary().clone(), reader));
+    let mut sync_watch = system.subscribe_syncing();
+    assert!(!*sync_watch.borrow_and_update());
 
     let fatal_seen = Arc::new((Mutex::new(None::<String>), parking_lot::Condvar::new()));
     let fatal_signal = Arc::clone(&fatal_seen);
-    let on_fatal: Arc<dyn Fn(&BoundaryError) + Send + Sync> = Arc::new(move |error| {
+    let on_fatal: crate::boundary::OnFatal = Arc::new(move |error| {
         *fatal_signal.0.lock() = Some(format!("{error:?}"));
         let _ = fatal_signal.1.notify_all();
     });
-    let wakeup_thread = client.spawn_wakeup_thread(Arc::clone(&pool), on_fatal).unwrap();
+    let wakeup_thread =
+        client.spawn_wakeup_thread(Arc::clone(&pool), Arc::clone(&system), on_fatal).unwrap();
+
+    // Shared-page sync_seq advances drive RemoteSystem's watch channel live without polling.
+    writer.publish_sync(shared_page::SyncUpdate {
+        is_major_syncing: true,
+        is_listening: true,
+        connected_peers: 1,
+    });
+    let single_worker =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    single_worker.block_on(sync_watch.changed()).unwrap();
+    assert!(*sync_watch.borrow_and_update());
+    writer.publish_sync(shared_page::SyncUpdate {
+        is_major_syncing: false,
+        is_listening: true,
+        connected_peers: 1,
+    });
+    single_worker.block_on(sync_watch.changed()).unwrap();
+    assert!(!*sync_watch.borrow_and_update());
 
     // Even when a single-worker Tokio runtime blocks synchronously in FormPending, the dedicated
     // wakeup OS thread drains eventfd and calls notify_forms_ready without deadlocking.
-    let single_worker =
-        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let client_for_call = Arc::clone(&client);
     let resolver = single_worker.spawn(async move {
         sc_client_api::ExecutorProvider::executor(&*client_for_call)

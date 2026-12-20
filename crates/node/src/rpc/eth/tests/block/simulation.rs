@@ -5,7 +5,7 @@ use ethereum::{BlockV3, PartialHeader, TransactionAction, TransactionV3};
 use evm_core::{ExitReason, ExitSucceed};
 use jsonrpsee::RpcModule;
 use parity_scale_codec::Encode as _;
-use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _, TransactionPool as _};
+use sc_transaction_pool_api::TransactionPool as _;
 use serde_json::{Value, json};
 use shukuzo_core::memory::Budget;
 use shukuzo_test_support::runtime;
@@ -30,7 +30,12 @@ fn ethereum_call(slots: u8) -> (RpcModule<()>, MeasuredInput, Native) {
 
 fn call_on(slots: u8, input: Arc<Budget>) -> (RpcModule<()>, Native) {
     let node = tests::native(false);
-    let simulation = crate::rpc::tests::simulation(node.calls(), Arc::clone(&node.pool), input);
+    let simulation = crate::rpc::tests::simulation(
+        node.calls(),
+        Arc::clone(&node.remote.pool),
+        Arc::clone(&node.pool),
+        input,
+    );
     let gas = U256::from(21_000);
     let expected = (
         H160::zero(),
@@ -102,18 +107,13 @@ async fn call_admits_a_slot_override_at_the_http_request_limit() {
     let runtime = tokio::runtime::Handle::current();
     let bound = crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap();
     let (rpc, node) = call_on(0, Arc::clone(bound.input()));
-    let (server, _methods) = crate::rpc::server::start(
-        &Arc::downgrade(&node.store),
+    let (server, _methods) = crate::rpc::tests::start_test_server(
         bound,
-        None,
         &runtime,
         rpc,
         Vec::new(),
-        None,
         Arc::clone(&node.pool),
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
+    );
     let address = server.listen_addrs()[0];
     let (request, _, _) = tests::override_request_at_limit();
     let reply = shukuzo_test_utils::wait::completed(
@@ -220,6 +220,7 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
     let node = tests::native(false);
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
+        Arc::clone(&node.remote.pool),
         Arc::clone(&node.pool),
         Arc::new(Budget::try_new(1 << 20).unwrap()),
     );
@@ -280,10 +281,7 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
         ),
     );
     let best = read::import_storage(&node, vec![(well_known_keys::CODE.to_vec(), Some(code))]);
-    simulation
-        .pool
-        .maintain(ChainEvent::NewBestBlock { hash: best.hash(), tree_route: None })
-        .await;
+    node.maintain_best(best.hash()).await;
     let hash = simulation.pool.hash_of(&extrinsic);
     let admitted =
         simulation.pool.submit_one(best.hash(), TransactionSource::Local, extrinsic).await.unwrap();
@@ -310,6 +308,7 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
     let node = tests::native(false);
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
+        Arc::clone(&node.remote.pool),
         Arc::clone(&node.pool),
         Arc::new(Budget::try_new(1 << 20).unwrap()),
     );
@@ -374,7 +373,7 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
     let code = runtime::module(&exports);
     let best =
         read::import_storage(&node, vec![(well_known_keys::CODE.to_vec(), Some(code))]).hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+    node.maintain_best(best).await;
     let admitted =
         simulation.pool.submit_one(best, TransactionSource::Local, extrinsic).await.unwrap();
     assert_eq!(
@@ -422,6 +421,7 @@ async fn a_pending_block_requires_serving_capacity_before_running() {
     let node = tests::native(false);
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
+        Arc::clone(&node.remote.pool),
         Arc::clone(&node.pool),
         Arc::new(Budget::try_new(1 << 20).unwrap()),
     );

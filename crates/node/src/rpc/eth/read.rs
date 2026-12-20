@@ -15,7 +15,7 @@ use sp_runtime::generic::BlockId;
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
 use crate::rpc::eth::{self, EthError, block, transaction};
-use crate::rpc::{self, Captured, RpcError, RuntimeCalls, memo};
+use crate::rpc::{self, RpcError, RuntimeCalls, memo};
 
 #[derive(Deserialize)]
 struct TransactionByNumberParams {
@@ -150,16 +150,17 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
                     index: seq.next().map_err(Box::new)?,
                 })
             })?;
-            let Some(native) = block::by_hash(&calls, &named.hash)? else { return Ok(None) };
-            transaction::at(
-                &calls,
-                &ext,
-                &native,
-                block::digest_at(&calls, &native)?,
-                named.index.get(),
-                None,
-            )
-            .await
+            let found = calls
+                .read(move |calls| {
+                    let Some(native) = block::by_hash(&calls, &named.hash)? else {
+                        return Ok(None);
+                    };
+                    let digest = block::digest_at(&calls, &native)?;
+                    Ok(Some((native, digest)))
+                })
+                .await?;
+            let Some((native, digest)) = found else { return Ok(None) };
+            transaction::at(&calls, &ext, &native, digest, named.index.get(), None).await
         },
     )?;
     let _ = module.register_async_method(
@@ -301,10 +302,9 @@ async fn pending_nonce(
         .with_state(ext, None, move |state| {
             let (_balance, mut nonce): (U256, U256) =
                 state.execute("EthereumRuntimeRPCApi_account_basic", account.as_bytes())?;
-            let snapshot = pool.snapshot();
-            let Some(ready) = snapshot.ready() else { return Ok(nonce) };
+            let ready = pool.ready_transactions().map_err(eth::runtime::error)?;
             let mut tag = (account, nonce).encode();
-            for transaction in ready.transactions() {
+            for transaction in &ready {
                 if transaction.provides().first() == Some(&tag) {
                     nonce = nonce.saturating_add(U256::one());
                     tag.clear();
@@ -386,9 +386,17 @@ async fn query<R: DecodeAll>(
     selector: Option<&BlockNumberOrHash>,
     message: &'static str,
 ) -> Result<R, RpcError> {
-    let found = calls.client.block_hash_from_id(&block(calls, selector)?).map_err(|source| {
-        EthError::Read { message: "Fetch block hash failed", source: Box::new(source) }
-    })?;
+    let selector = selector.copied();
+    let found = calls
+        .read(move |calls| {
+            calls.client.block_hash_from_id(&block(&calls, selector.as_ref())?).map_err(|source| {
+                RpcError::from(EthError::Read {
+                    message: "Fetch block hash failed",
+                    source: Box::new(source),
+                })
+            })
+        })
+        .await?;
     let Some(at) = found else { return Err(RpcError::from(EthError::MissingHeader)) };
     let answer = calls
         .execute(extensions, String::from(function), Bytes(arguments), Some(&at))
@@ -397,22 +405,12 @@ async fn query<R: DecodeAll>(
     decode_bytes(function, &answer, message)
 }
 
-/// The state of block `at` that each runtime call of one request answers from; a refusal is
-/// the error of the request's first call, whose `message` it carries.
-pub(crate) fn capture(
-    calls: &RuntimeCalls,
-    at: &H256,
-    message: &'static str,
-) -> Result<Captured, RpcError> {
-    calls.captured(Some(at)).map_err(|cause| failure(cause, message))
-}
-
 pub(crate) async fn call<R: DecodeAll>(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     function: &'static str,
     arguments: Vec<u8>,
-    at: &Captured,
+    at: &H256,
     message: &'static str,
 ) -> Result<R, RpcError> {
     let answer = calls

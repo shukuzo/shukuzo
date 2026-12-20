@@ -7,7 +7,6 @@ use jsonrpsee::core::client::{Client, ClientT as _};
 use jsonrpsee::core::params::{ArrayParams, ObjectParams};
 use jsonrpsee::core::traits::ToRpcParams;
 use sc_client_api::backend::LocalBackend;
-use sc_service::RpcHandlers;
 use serde::Serialize;
 use serde_json::{Value, json};
 use shukuzo_core::block::Block;
@@ -48,7 +47,7 @@ pub(crate) fn chain(
 pub(crate) struct Calls<'a> {
     pub runtime: &'a Runtime,
     pub built: &'a network::Serving,
-    pub rpc: &'a RpcHandlers,
+    pub rpc: &'a crate::ServingRpc,
     pub websocket: &'a Client,
     pub authority: &'a str,
 }
@@ -59,7 +58,7 @@ impl Calls<'_> {
     }
 
     pub(crate) fn local(&self, request: &str) -> String {
-        self.wait(self.rpc.rpc_query(request)).unwrap().0
+        self.wait(self.rpc.server().methods().raw_json_request(request, 1)).unwrap().0
     }
 
     pub(crate) fn wait<T>(&self, operation: impl Future<Output = T>) -> T {
@@ -256,19 +255,9 @@ fn run_with<F: FnOnce() -> network::Serving>(prepare: F, operation: impl FnOnce(
     let partial =
         service::new_partial(&config, Arc::clone(&built.store), built.storage.clone()).unwrap();
     built.client = Arc::clone(&partial.parts.client);
-    let service::Started { task_manager: tasks, network, rpc, shutdown } = service::start(
-        crate::rpc_listeners(&config),
-        config,
-        partial,
-        &service::Moment::now(),
-        None,
-    )
-    .map_err(|failure| failure.error)
-    .unwrap();
-    let address = rpc.listen_addresses()[0].to_string();
-    let parts: Vec<_> = address.split('/').collect();
-    let [_, "ip4", ip, "tcp", port] = parts[..] else { panic!("{address}") };
-    let authority = format!("{ip}:{port}");
+    let (service::Started { task_manager: tasks, network, shutdown }, rpc) =
+        crate::start_rpc(crate::rpc_listeners(&config), config, partial, &built.store);
+    let authority = rpc.authority();
     let websocket = runtime.block_on(async {
         let (sender, receiver) =
             jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()

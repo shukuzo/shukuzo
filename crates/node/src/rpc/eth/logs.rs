@@ -195,17 +195,33 @@ impl Output {
         &mut self,
         calls: &RuntimeCalls,
         extensions: &Extensions,
-        filter: &Filter,
+        filter: &Arc<Filter>,
         native: &H256,
         presence: LogInclusion,
     ) -> Result<H256, RpcError> {
-        let parent = crate::rpc::concurrency::subscription_read(extensions, || {
-            self.block(calls, extensions, filter, native, presence)
+        let calls = calls.clone();
+        let filter = Arc::clone(filter);
+        let target = *native;
+        let response = limit(extensions);
+        let subscription = extensions.get::<Arc<Subscription>>().cloned();
+        let placeholder = Self::started(self.clock, &Filter::ALL);
+        let mut output = core::mem::replace(self, placeholder);
+        let (updated, parent) = crate::rpc::concurrency::subscription_read(extensions, move || {
+            let parent = output.block_with(
+                &calls,
+                response,
+                subscription.as_ref(),
+                &filter,
+                &target,
+                presence,
+            )?;
+            Ok((output, parent))
         })
         .await?;
-        let subscription = extensions.get::<Arc<Subscription>>();
-        if subscription.is_some() {
-            timed(self.start + wait_time(subscription), (self.clock)())?;
+        *self = updated;
+        let current_subscription = extensions.get::<Arc<Subscription>>();
+        if current_subscription.is_some() {
+            timed(self.start + wait_time(current_subscription), (self.clock)())?;
         }
         Ok(parent)
     }
@@ -224,9 +240,21 @@ impl Output {
         presence: LogInclusion,
     ) -> Result<H256, RpcError> {
         let response = limit(extensions);
+        let subscription = extensions.get::<Arc<Subscription>>();
+        self.block_with(calls, response, subscription, filter, native, presence)
+    }
+
+    fn block_with(
+        &mut self,
+        calls: &RuntimeCalls,
+        response: ResponseLimit,
+        subscription: Option<&Arc<Subscription>>,
+        filter: &Filter,
+        native: &H256,
+        presence: LogInclusion,
+    ) -> Result<H256, RpcError> {
         let maximum = response.maximum();
         let Self { rows, bytes, start, clock, bloom } = self;
-        let subscription = extensions.get::<Arc<Subscription>>();
         let mut adjusted = None;
         let header = calls.client.header(*native).map_err(read)?.ok_or(EthError::MissingHeader)?;
         receipt::logs(calls, native, &header, bloom, |log| {

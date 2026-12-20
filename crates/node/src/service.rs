@@ -25,7 +25,6 @@ use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
 use sc_consensus::{BasicQueue, ImportQueue as _, LongestChain};
 use sc_consensus_grandpa::{GrandpaParams, LinkHalf, SharedVoterState, VotingRulesBuilder};
-use sc_consensus_manual_seal::rpc::{ManualSeal, ManualSealApiServer as _};
 use sc_executor::error::WasmError;
 use sc_network::config::{
     FullNetworkConfiguration, NetworkConfiguration, NodeKeyConfig, Secret, ed25519,
@@ -43,8 +42,7 @@ use sc_network_sync::strategy::warp::{WarpSync, WarpSyncProvider};
 use sc_service::config::{ExecutorConfiguration, SyncMode};
 use sc_service::{
     BuildGenesisBlock, BuildNetworkAdvancedParams, ClientConfig, Configuration, KeystoreContainer,
-    LocalCallExecutor, RpcHandlers, SpawnEssentialTaskHandle, SpawnTaskHandle, SpawnTasksParams,
-    TaskManager, WarpSyncConfig,
+    LocalCallExecutor, SpawnEssentialTaskHandle, SpawnTaskHandle, TaskManager, WarpSyncConfig,
 };
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use shukuzo_core::block::Block;
@@ -872,14 +870,8 @@ fn voter_keystore(
 /// GRANDPA's voter, with the authority keystore when voting. The closing, warp, block-backfill
 /// and informant tasks end the store with their errors (`Store::end`). The store's pruning
 /// selects the SDK's JSON-RPC set.
-enum RpcMode {
-    Boundary { p2p_flag: Option<&'static str>, read_width: core::num::NonZeroUsize },
-    Legacy(Box<Listeners>),
-}
-
 struct Full {
     network: Arc<dyn NetworkService>,
-    rpc: Option<RpcHandlers>,
     shutdown: Shutdown,
     boundary: Boundary,
 }
@@ -890,10 +882,11 @@ struct Full {
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "`build_network_advanced` returns the transaction handler's controller, whose crate the node does not depend on, so its type cannot be named and the network build, the tasks that follow it and `spawn_tasks` that takes the controller stay in one scope"
+    reason = "`build_network_advanced` returns the transaction handler's controller, whose crate the node does not depend on, so its type cannot be named and the network build and the tasks that follow it stay in one scope"
 )]
 fn new_full(
-    rpc_mode: RpcMode,
+    p2p_flag: Option<&'static str>,
+    read_width: core::num::NonZeroUsize,
     mut config: Configuration,
     parts: Parts,
     task_manager: &mut TaskManager,
@@ -918,10 +911,6 @@ fn new_full(
     let registry = config.prometheus_registry().cloned();
     let spawn: &dyn SpawnNamed = &task_manager.spawn_handle();
     let essential: &dyn SpawnEssentialNamed = &task_manager.spawn_essential_handle();
-    let p2p_flag = match &rpc_mode {
-        RpcMode::Boundary { p2p_flag, read_width: _ } => *p2p_flag,
-        RpcMode::Legacy(listeners) => listeners.p2p_flag(),
-    };
     if p2p_flag.is_none() {
         config.network.listen_addresses.clear();
     }
@@ -1075,20 +1064,12 @@ fn new_full(
     let backfill_start = store.lowest_number();
     let (backfill_waiting, waiting) = tokio::sync::watch::channel(None);
     let (backfill_counts, counts) = tokio::sync::watch::channel(crate::backfill::Counts::default());
-    let read_width = match &rpc_mode {
-        RpcMode::Boundary { p2p_flag: _, read_width } => *read_width,
-        RpcMode::Legacy(listeners) => listeners.width(),
-    };
     let reads = crate::boundary::server::read_gate(read_width);
     let unsafe_gate = crate::boundary::server::unsafe_gate_for(&config.rpc);
     let peer_policy = if net_config.network_config.boot_nodes.is_empty() {
         PeerPolicy::Standalone
     } else {
         PeerPolicy::ExpectPeers
-    };
-    let legacy_listeners = match rpc_mode {
-        RpcMode::Boundary { p2p_flag: _, read_width: _ } => None,
-        RpcMode::Legacy(listeners) => Some(listeners.release()),
     };
     let (network, system_rpc_tx, tx_handler_controller, sync_service) =
         sc_service::build_network_advanced(BuildNetworkAdvancedParams {
@@ -1410,63 +1391,26 @@ fn new_full(
         shared_page,
     };
     let voter_keys = voter_keystore(&config, &keystore);
-    let rpc = match legacy_listeners {
-        None => {
-            spawn.spawn(
-                "on-transaction-imported",
-                Some("transaction-pool"),
-                sc_service::propagate_transaction_notifications(
-                    Arc::clone(&transaction_pool),
-                    tx_handler_controller,
-                    None,
-                )
-                .boxed(),
-            );
-            if let Some(prometheus) = config.prometheus_registry() {
-                crate::informant::metrics::register(
-                    prometheus,
-                    status,
-                    config.role,
-                    &config.network.node_name,
-                    &config.impl_version,
-                )?;
-            }
-            task_manager.keep_alive(config.base_path);
-            None
-        }
-        Some(listeners) => {
-            let rpc_builder = Box::new(move |_| {
-                let mut module = jsonrpsee::RpcModule::new(());
-                crate::rpc::pq_author::register(&mut module, Arc::clone(&keys))?;
-                if let Some(sink) = &manual {
-                    module
-                        .merge(ManualSeal::new(sink.clone()).into_rpc())
-                        .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
-                }
-                Ok(module)
-            });
-            Some(crate::rpc::spawn_tasks(
-                SpawnTasksParams {
-                    config,
-                    client,
-                    backend: Arc::clone(&store),
-                    task_manager,
-                    keystore: Arc::clone(&keystore),
-                    transaction_pool: Arc::clone(&transaction_pool),
-                    rpc_builder,
-                    network: Arc::clone(&network),
-                    system_rpc_tx,
-                    tx_handler_controller,
-                    sync_service: Arc::clone(&sync_service),
-                    telemetry: None,
-                },
-                listeners,
-                &status,
-                &consensus,
-                sync_transitions,
-            )?)
-        }
-    };
+    spawn.spawn(
+        "on-transaction-imported",
+        Some("transaction-pool"),
+        sc_service::propagate_transaction_notifications(
+            Arc::clone(&transaction_pool),
+            tx_handler_controller,
+            None,
+        )
+        .boxed(),
+    );
+    if let Some(prometheus) = config.prometheus_registry() {
+        crate::informant::metrics::register(
+            prometheus,
+            status,
+            config.role,
+            &config.network.node_name,
+            &config.impl_version,
+        )?;
+    }
+    task_manager.keep_alive(config.base_path);
     let voter = if sealing.is_some() {
         core::future::pending().boxed()
     } else {
@@ -1497,7 +1441,7 @@ fn new_full(
     // reason: a commit ending a file range waits for closing; the listener is registered
     // before closing probes, so neither an import nor a completed drain can lose its wake.
     spawn_closing(task_manager, store);
-    Ok(Full { network, rpc, shutdown, boundary })
+    Ok(Full { network, shutdown, boundary })
 }
 
 /// The peers SDK warp sync waits for when none are configured, its crate-private default
@@ -1552,78 +1496,33 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
     }
 }
 
-/// `new_full` on litep2p, the SDK's default network backend (`NetworkBackendType`).
-///
-/// Subtensor's `build_full` selects it unless `--network-backend libp2p` names the other
-/// (`node/src/service.rs:701-731`). The shutdown function takes the manager on a stop; its
-/// returned future waits for the voter and then the sync engine to drop before cancelling the
-/// network. A failed start returns the manager with its error, so the failure is reported before
-/// its tasks end.
-/// `reserve` starts listening for JSON-RPC and Prometheus before the store opens.
+/// Starts the node without opening any client JSON-RPC or Prometheus sockets in the node process,
+/// returning the node task handles and the boundary context handed to the serving supervisor.
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own `sc_service::Error`, which Subtensor's `new_full` returns"
 )]
 pub fn start(
-    listeners: Listeners,
-    config: Configuration,
-    service: Service,
-    process_start: &Moment,
-    sealing: Option<crate::cli::Sealing>,
-) -> Result<Started, StartFailure> {
-    let Service { mut task_manager, parts } = service;
-    let started = new_full(
-        RpcMode::Legacy(Box::new(listeners)),
-        config,
-        parts,
-        &mut task_manager,
-        process_start,
-        sealing,
-    );
-    match started {
-        Ok(Full { network, rpc, shutdown, boundary: _ }) => Ok(Started {
-            task_manager,
-            network,
-            rpc: rpc.expect("legacy start always spawns RpcHandlers"),
-            shutdown,
-        }),
-        Err(error) => Err(StartFailure { error, task_manager }),
-    }
-}
-
-/// Starts the node in boundary mode without opening any client RPC or Prometheus sockets in the
-/// node process, returning the node task handles and the stateless boundary context.
-#[expect(
-    clippy::result_large_err,
-    reason = "the SDK's own `sc_service::Error`, which Subtensor's `new_full` returns"
-)]
-pub fn start_with_boundary(
     p2p_flag: Option<&'static str>,
     read_width: core::num::NonZeroUsize,
     config: Configuration,
     service: Service,
     process_start: &Moment,
     sealing: Option<crate::cli::Sealing>,
-) -> Result<(StartedBoundary, Boundary), StartFailure> {
+) -> Result<(Started, Boundary), StartFailure> {
     let Service { mut task_manager, parts } = service;
-    let started = new_full(
-        RpcMode::Boundary { p2p_flag, read_width },
-        config,
-        parts,
-        &mut task_manager,
-        process_start,
-        sealing,
-    );
+    let started =
+        new_full(p2p_flag, read_width, config, parts, &mut task_manager, process_start, sealing);
     match started {
-        Ok(Full { network, rpc: _, shutdown, boundary }) => {
-            Ok((StartedBoundary { task_manager, network, shutdown }, boundary))
+        Ok(Full { network, shutdown, boundary }) => {
+            Ok((Started { task_manager, network, shutdown }, boundary))
         }
         Err(error) => Err(StartFailure { error, task_manager }),
     }
 }
 
-/// Started boundary-mode node handles holding no client RPC or Prometheus sockets.
-pub struct StartedBoundary {
+/// A started node's tasks, network, and shutdown handle (client serving runs over `Boundary`).
+pub struct Started {
     pub task_manager: TaskManager,
     pub network: Arc<dyn NetworkService>,
     pub shutdown: Shutdown,
@@ -1643,6 +1542,11 @@ impl BoundaryServer {
     /// Waits for every spawned boundary handler task to exit after peer sockets close.
     pub async fn join(self) {
         self.0.join().await;
+    }
+
+    /// Synchronously joins blocking boundary lane threads after peer sockets close.
+    pub fn join_blocking(self) {
+        self.0.join_blocking();
     }
 }
 
@@ -1939,14 +1843,6 @@ fn spawn_shared_page_sync(
         })
         .boxed(),
     );
-}
-
-/// A started node's tasks, network, JSON-RPC handlers and shutdown.
-pub struct Started {
-    pub task_manager: TaskManager,
-    pub network: Arc<dyn NetworkService>,
-    pub rpc: RpcHandlers,
-    pub shutdown: Shutdown,
 }
 
 /// A failed start's error, with the tasks the start had begun.

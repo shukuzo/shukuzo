@@ -28,6 +28,10 @@ pub const PER_CORE: usize = 32;
 
 /// Maximum live workers admitted for `cpus`.
 pub fn max_workers(cpus: NonZero<usize>) -> io::Result<usize> {
+    cpu_worker_cap(cpus)
+}
+
+fn cpu_worker_cap(cpus: NonZero<usize>) -> io::Result<usize> {
     let Some(limit) = cpus.get().checked_mul(PER_CORE) else {
         return Err(Error::other("worker limit overflow"));
     };
@@ -95,7 +99,7 @@ impl Limits {
         if self.query_memory == 0 {
             return Ok(0);
         }
-        let cpu_cap = max_workers(self.cpus)?;
+        let cpu_cap = cpu_worker_cap(self.cpus)?;
         let Some((slot, _)) =
             slot_and_minimum(self.query_bytes, self.stack_bytes, self.call_bytes, 0)
         else {
@@ -1654,16 +1658,18 @@ impl<K> Running<K> {
                 self.supervisor.binary.as_deref(),
             );
             tokio::pin!(start);
-            // Bound: polls preemption requests while waiting for the new zygote to start so the
-            // serving process cannot deadlock against `Parent::start`.
-            parent = loop {
+            // Bound: handles preemption messages until the single `Parent::start` future finishes.
+            loop {
                 tokio::select! {
-                    started = &mut start => break started?,
+                    started = &mut start => {
+                        parent = started?;
+                        break;
+                    }
                     Some(request) = self.supervisor.preempt.recv() => {
                         forward_preempt(&mut retiring_preempt, request).await;
                     }
                 }
-            };
+            }
             let started =
                 Started::new(&self.supervisor.memory, &parent, self.supervisor.max_workers);
             on_started(&started);

@@ -49,20 +49,9 @@ pub(crate) fn run() {
     // reason: the chain spec's bootnodes would connect to Finney.
     config.network.boot_nodes = Vec::new();
     let partial = service::new_partial(&config, Arc::clone(&built.store), genesis).unwrap();
-    let service::Started { task_manager: tasks, network: _network, rpc, shutdown: _shutdown } =
-        service::start(
-            crate::rpc_listeners(&config),
-            config,
-            partial,
-            &service::Moment::now(),
-            None,
-        )
-        .map_err(|failure| failure.error)
-        .unwrap();
-    let address = rpc.listen_addresses()[0].to_string();
-    let parts: Vec<_> = address.split('/').collect();
-    let [_, "ip4", ip, "tcp", port] = parts[..] else { panic!("{address}") };
-    let authority = format!("{ip}:{port}");
+    let (service::Started { task_manager: tasks, network: _network, shutdown: _shutdown }, rpc) =
+        crate::start_rpc(crate::rpc_listeners(&config), config, partial, &built.store);
+    let authority = rpc.authority();
     let client = runtime.block_on(websocket(&authority));
     let mut http = runtime.block_on(connect(&authority));
 

@@ -14,6 +14,7 @@ bench = false
 libc.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "mm", "net", "param", "process", "std", "stdio"] }
 shukuzo-allocator.workspace = true
+shukuzo-wasm-form.workspace = true
 signal-hook.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync"] }
 

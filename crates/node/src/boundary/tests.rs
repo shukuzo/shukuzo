@@ -1257,3 +1257,39 @@ fn dropping_pending_flight_drains_admit_before_reuse() {
     drop(client);
     server.join().unwrap();
 }
+
+#[test]
+fn corrupt_reply_decode_invokes_on_fatal_and_closes_lanes() {
+    let (fast_c, fast_s) = UnixStream::pair().unwrap();
+    let (ctrl_c, _ctrl_s) = UnixStream::pair().unwrap();
+    let fatal_count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&fatal_count);
+    let on_fatal: OnFatal = Arc::new(move |error| {
+        assert!(matches!(error, BoundaryError::Frame(FrameError::Malformed)));
+        let _ = seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let pool =
+        Arc::new(BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], Vec::new(), on_fatal).unwrap());
+    let client = BoundaryClient::new(pool);
+
+    let server = thread::spawn(move || {
+        let mut charge = call_charge();
+        let fast_s = Arc::new(fast_s);
+        let request = boundary::read_request(&fast_s, &mut charge).unwrap();
+        assert!(matches!(request, Some(Request::StateGet(_))));
+        let mut frames = Frames::new(Arc::clone(&fast_s), |sock| sock);
+        // Write valid framing carrying corrupt SCALE bytes for `Option<Vec<u8>>` (tag `0xFF`).
+        frames.write(&[0xFF_u8]);
+        frames.finish_streamed::<WireError>(Ok(())).unwrap();
+    });
+
+    let failure = client
+        .call(StateGetRequest { block: H256::zero(), child: None, key: vec![1] })
+        .unwrap_err();
+    assert!(matches!(failure, BoundaryError::Frame(FrameError::Malformed)));
+    assert_eq!(fatal_count.load(Ordering::SeqCst), 1);
+
+    let closed = client.call(SystemLocalPeerIdRequest).unwrap_err();
+    assert!(matches!(closed, BoundaryError::Frame(FrameError::Closed)));
+    server.join().unwrap();
+}

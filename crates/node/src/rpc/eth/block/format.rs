@@ -3,20 +3,19 @@ use std::sync::Arc;
 use either::Either;
 use ethereum::{BlockV3, TransactionV3};
 use jsonrpsee::Extensions;
-use parity_scale_codec::{Compact, DecodeAll as _, Encode as _};
+use parity_scale_codec::{Compact, Encode as _};
 use sc_transaction_pool_api::InPoolTransaction as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sp_blockchain::HeaderBackend as _;
-use sp_core::traits::CallContext;
 use sp_core::{H256, U256};
-use sp_state_machine::OverlayedChanges;
 
-use crate::pool::Snapshot;
 use crate::rpc::eth::block::digest;
+use crate::rpc::eth::runtime::Execution;
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::transaction::Status;
 use crate::rpc::eth::{EthError, fee, stored};
+use crate::rpc::remote::services::PoolInventory;
 use crate::rpc::{RpcError, RuntimeCalls, memo};
 
 #[derive(Clone, Copy, Deserialize)]
@@ -40,10 +39,14 @@ pub(crate) async fn included(
     complete: Option<digest::Block>,
     detail: Transactions,
 ) -> Result<Option<Value>, RpcError> {
+    let native_hash = *native;
     let block = match complete {
         Some(Either::Right(block)) => block,
         Some(Either::Left(_)) | None => {
-            let Some(block) = stored::block(calls, native)? else { return Ok(None) };
+            let Some(block) = calls.read(move |calls| stored::block(&calls, &native_hash)).await?
+            else {
+                return Ok(None);
+            };
             block
         }
     };
@@ -51,7 +54,7 @@ pub(crate) async fn included(
     let mut answer = fields(&block, &block_hash);
     let prices = fee::at(calls, extensions, native).await?;
     let transactions = if matches!(detail, Transactions::Full) && !block.transactions.is_empty() {
-        let statuses = stored::statuses(calls, native)?;
+        let statuses = calls.read(move |calls| stored::statuses(&calls, &native_hash)).await?;
         if statuses.len() != block.transactions.len() {
             return Err(RpcError::from(EthError::Internal(
                 "Ethereum status count does not match the committed block",
@@ -100,72 +103,53 @@ pub(crate) async fn speculative(
     let permits = simulation.permits(extensions).await?;
     let calls = simulation.calls.clone();
     let pool = Arc::clone(&simulation.pool);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::run(move || {
         let _permits_guard = permits;
         let best = calls.client.info().best_hash;
-        let snapshot = pool.snapshot();
-        pending_at(&calls, &best, &snapshot, detail)
+        let inventory = pool.inventory().map_err(crate::rpc::eth::runtime::error)?;
+        pending_at(&calls, &best, inventory.as_ref(), detail)
     })
     .await
     .map_err(|cause| RpcError::Call(memo::Failure::Join(Arc::new(cause))))?
 }
 
-const CAPTURE_FAILED: &str = "Fetch pending Ethereum state failed";
-const BLOCK_FAILED: &str = "Fetch pending Ethereum block failed";
 const PENDING_BLOCK: &str = "EthereumRuntimeRPCApi_pending_block";
+
 fn pending_at(
     calls: &RuntimeCalls,
     best: &H256,
-    pool: &Snapshot,
+    inventory: Option<&PoolInventory>,
     detail: Transactions,
 ) -> Result<Option<Value>, RpcError> {
-    let at = crate::rpc::eth::read::capture(calls, best, CAPTURE_FAILED)?;
-    let state = &at.state;
-    let selection =
-        state.execution_code(CallContext::Offchain).map_err(|source| EthError::Call {
-            message: CAPTURE_FAILED,
-            source: Arc::new(sp_blockchain::Error::from(source)),
-        })?;
-    let (count, bytes) = pool
-        .status()
-        .map(|status| (status.ready + status.future, status.ready_bytes + status.future_bytes))
-        .unwrap_or((0, 0));
-    let Ok(count) = u32::try_from(count) else {
+    let mut state = Execution::try_new(calls, best)?;
+    let txs = inventory.map(|inv| inv.transactions.as_slice()).unwrap_or(&[]);
+    let Ok(count) = u32::try_from(txs.len()) else {
         return Err(RpcError::from(EthError::Internal(
             "Pending Ethereum block has too many extrinsics",
         )));
     };
     let count = Compact(count);
-    let mut input = Vec::with_capacity(count.encoded_size() + bytes);
+    let mut input = Vec::with_capacity(count.encoded_size());
     count.encode_to(&mut input);
-    for transaction in pool.transactions() {
+    for transaction in txs {
         transaction.data().encode_to(&mut input);
     }
-    let mut changes = OverlayedChanges::default();
-    let executor = calls.store.chain().executor();
-    let block = crate::rpc::call_at(
-        &calls.client,
-        executor,
-        state,
-        &selection,
-        &(PENDING_BLOCK, &input),
-        &mut changes,
-    )
-    .map_err(|source| EthError::Call { message: BLOCK_FAILED, source: Arc::from(source) })?;
     let (block, statuses): (Option<BlockV3>, Option<Vec<Status>>) =
-        crate::rpc::eth::read::decode_bytes(PENDING_BLOCK, &block, BLOCK_FAILED)?;
-    let quote = crate::rpc::call_at(
-        &calls.client,
-        executor,
-        state,
-        &selection,
-        &("EthereumRuntimeRPCApi_gas_price", &[]),
-        &mut changes,
-    )
-    .ok()
-    .and_then(|encoded_quote| U256::decode_all(&mut encoded_quote.as_slice()).ok());
+        state.execute(PENDING_BLOCK, &input).map_err(pending_block_error)?;
+    let quote: Option<U256> = state.execute("EthereumRuntimeRPCApi_gas_price", &[]).ok();
     let (Some(block), Some(statuses)) = (block, statuses) else { return Ok(None) };
     Ok(Some(pending_fields(&block, statuses, quote.as_ref(), detail)?))
+}
+
+fn pending_block_error(failure: RpcError) -> RpcError {
+    if let RpcError::Refuse(object) = failure {
+        crate::rpc::eth::runtime::error(format!(
+            "Fetch pending Ethereum block failed: {}",
+            object.message()
+        ))
+    } else {
+        failure
+    }
 }
 
 fn pending_fields(

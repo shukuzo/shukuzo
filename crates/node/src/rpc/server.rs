@@ -11,13 +11,14 @@ use std::sync::{Arc, Weak};
 
 use forwarded_header_value::ForwardedStanza;
 use futures::FutureExt as _;
+use jsonrpsee::Methods;
 use jsonrpsee::core::BoxError;
 use jsonrpsee::core::traits::IdProvider;
-use jsonrpsee::{Methods, RpcModule};
 use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_server::{IpNetwork, RpcEndpoint, SubscriptionIdProvider};
 use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
+use sc_service::{ChainSpec, ChainType, GenericChainSpec, NoExtension, Properties};
 use shukuzo_core::memory::Budget;
 use shukuzo_store::StoreError;
 use substrate_prometheus_endpoint::Registry;
@@ -301,7 +302,9 @@ impl Server {
         &self.addresses
     }
 
-    pub(crate) fn methods(&self) -> &Arc<Methods> {
+    /// Live method table served by this server.
+    #[must_use]
+    pub fn methods(&self) -> &Arc<Methods> {
         &self.methods
     }
 }
@@ -335,6 +338,7 @@ struct Thread {
 /// The node's bound RPC endpoints and the one input allowance they share with the method table.
 pub struct Bound {
     width: NonZero<usize>,
+    addresses: Vec<SocketAddr>,
     endpoints: Vec<EndpointListener>,
     input: Arc<Budget>,
 }
@@ -346,8 +350,22 @@ impl Bound {
         self.width
     }
 
-    pub(crate) fn input(&self) -> &Arc<Budget> {
+    /// Bound socket addresses for every reserved endpoint, including assigned ephemeral ports.
+    #[must_use]
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+
+    /// Input memory allowance shared between the JSON-RPC server and Ethereum request overrides.
+    #[must_use]
+    pub fn input(&self) -> &Arc<Budget> {
         &self.input
+    }
+
+    /// Consumes the bound wrapper, returning its underlying TCP listeners for inheritance.
+    #[must_use]
+    pub fn into_listeners(self) -> Vec<std::net::TcpListener> {
+        self.endpoints.into_iter().map(|item| item.listener).collect()
     }
 }
 
@@ -359,8 +377,28 @@ const BATCH_DISABLED: u8 = 0;
 const BATCH_BOUNDED: u8 = 1;
 const BATCH_UNBOUNDED: u8 = 2;
 
+const CHAIN_TYPE_DEVELOPMENT: u8 = 0;
+const CHAIN_TYPE_LOCAL: u8 = 1;
+const CHAIN_TYPE_LIVE: u8 = 2;
+const CHAIN_TYPE_CUSTOM: u8 = 3;
+
+const SERVING_FLAG_TRUST_PROXY_HEADERS: u8 = 1 << 0;
+const SERVING_FLAG_ARCHIVE: u8 = 1 << 1;
+const SERVING_FLAG_WARP_SYNC_CHECKPOINT_RPC: u8 = 1 << 2;
+const SERVING_FLAG_MANUAL_SEAL: u8 = 1 << 3;
+const SERVING_FLAG_LOG_COLORED: u8 = 1 << 4;
+
+/// ANSI color policy forwarded from the node's logging configuration into the serving child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogColor {
+    /// Emit ANSI escape sequences when stderr is a terminal and `NO_COLOR` is unset.
+    Colored,
+    /// Emit plain text without ANSI escape sequences.
+    Plain,
+}
+
 #[derive(Decode, Encode)]
-struct WireRpcConfiguration {
+struct WireServingConfiguration {
     methods: u8,
     max_connections: u32,
     cors: Option<Vec<String>>,
@@ -373,48 +411,232 @@ struct WireRpcConfiguration {
     batch_limit: u32,
     rate_limit: Option<u32>,
     rate_limit_whitelisted_ips: Vec<String>,
-    rate_limit_trust_proxy_headers: bool,
+    flags: u8,
+    impl_name: String,
+    impl_version: String,
+    chain_id: String,
+    chain_name: String,
+    chain_type_tag: u8,
+    chain_type_custom: Option<String>,
+    chain_properties: Vec<u8>,
+    offchain_runtime_slots: u32,
+    filter_seed: [u64; 2],
+    hasher_seed: u64,
+    log_directives: Vec<String>,
 }
 
-/// Serializes the node's operator-configured `RpcConfiguration` for the serving-child bootstrap
-/// payload so `N` remains the single home of every RPC policy flag.
-#[must_use]
-pub fn encode_configuration(config: &RpcConfiguration) -> Vec<u8> {
-    let methods = match config.methods {
-        sc_service::config::RpcMethods::Auto => RPC_METHODS_AUTO,
-        sc_service::config::RpcMethods::Safe => RPC_METHODS_SAFE,
-        sc_service::config::RpcMethods::Unsafe => RPC_METHODS_UNSAFE,
-    };
-    let (batch_mode, batch_limit) = match config.batch_config {
-        RpcBatchRequestConfig::Disabled => (BATCH_DISABLED, 0),
-        RpcBatchRequestConfig::Limit(limit) => (BATCH_BOUNDED, limit),
-        RpcBatchRequestConfig::Unlimited => (BATCH_UNBOUNDED, 0),
-    };
-    WireRpcConfiguration {
-        methods,
-        max_connections: config.max_connections,
-        cors: config.cors.clone(),
-        max_request_size: config.max_request_size,
-        max_response_size: config.max_response_size,
-        max_subs_per_conn: config.max_subs_per_conn,
-        port: config.port,
-        message_buffer_capacity: config.message_buffer_capacity,
-        batch_mode,
-        batch_limit,
-        rate_limit: config.rate_limit.map(NonZeroU32::get),
-        rate_limit_whitelisted_ips: config
-            .rate_limit_whitelisted_ips
-            .iter()
-            .map(|network| format!("{network}"))
-            .collect(),
-        rate_limit_trust_proxy_headers: config.rate_limit_trust_proxy_headers,
+/// Static node configuration encoded into the serving-child bootstrap payload so `N` remains the
+/// single home of every RPC, chain-identity, and runtime policy parameter.
+#[derive(Debug)]
+pub struct ServingConfiguration {
+    /// Operator-configured JSON-RPC listener limits and CORS/unsafe policies.
+    pub rpc: RpcConfiguration,
+    /// Client implementation name (`system_name` and `web3_clientVersion`).
+    pub impl_name: String,
+    /// Client implementation version (`system_version` and `web3_clientVersion`).
+    pub impl_version: String,
+    /// Chain specification identifier (`chain_spec.id()`).
+    pub chain_id: String,
+    /// Chain specification display name (`system_chain`).
+    pub chain_name: String,
+    /// Chain type (`system_chainType`).
+    pub chain_type: ChainType,
+    /// JSON-encoded chain properties map (`system_properties`).
+    pub chain_properties: Vec<u8>,
+    /// Whether archive state and blocks are retained (enables `archive_v1_*`).
+    pub is_archive: bool,
+    /// Whether `grandpa_genRecoveryWarpSyncCheckpoint` is mounted.
+    pub warp_sync_checkpoint_rpc: bool,
+    /// Whether `--sealing` manual-seal RPC methods are mounted.
+    pub manual_seal: bool,
+    /// Maximum concurrent off-chain runtime calls (`executor.max_runtime_instances`).
+    pub offchain_runtime_slots: u32,
+    /// Per-process seed obfuscating Ethereum filter identifiers.
+    pub filter_seed: [u64; 2],
+    /// Per-process seed for the memo hash table.
+    pub hasher_seed: u64,
+    /// Explicit `--log` directives forwarded to the serving child's tracing filter.
+    pub log_directives: Vec<String>,
+    /// ANSI color policy forwarded to the serving child's tracing formatter.
+    pub log_color: LogColor,
+}
+
+impl ServingConfiguration {
+    /// Captures the node's static RPC, chain-identity, pruning, and runtime policy settings for
+    /// delivery to the serving child.
+    pub fn try_from_node(
+        config: &sc_service::Configuration,
+        run: &crate::cli::Run,
+        log: &crate::cli::Log,
+        store: &shukuzo_store::Store,
+        filter_seed: [u64; 2],
+        hasher_seed: u64,
+    ) -> Result<Self, BoxError> {
+        let chain_properties = serde_json::to_vec(&config.chain_spec.properties())?;
+        let pruning = store.pruning();
+        let is_archive = pruning.states.is_none() && pruning.blocks.is_none();
+        let offchain_runtime_slots =
+            u32::try_from(config.executor.max_runtime_instances).unwrap_or(1);
+        let log_directives =
+            log.directives.iter().map(|directive| format!("{directive}")).collect();
+        let log_color = if log.colored { LogColor::Colored } else { LogColor::Plain };
+        Ok(Self {
+            rpc: RpcConfiguration {
+                addr: None,
+                methods: config.rpc.methods,
+                max_connections: config.rpc.max_connections,
+                cors: config.rpc.cors.clone(),
+                max_request_size: config.rpc.max_request_size,
+                max_response_size: config.rpc.max_response_size,
+                id_provider: None,
+                max_subs_per_conn: config.rpc.max_subs_per_conn,
+                port: config.rpc.port,
+                message_buffer_capacity: config.rpc.message_buffer_capacity,
+                batch_config: config.rpc.batch_config,
+                rate_limit: config.rpc.rate_limit,
+                rate_limit_whitelisted_ips: config.rpc.rate_limit_whitelisted_ips.clone(),
+                rate_limit_trust_proxy_headers: config.rpc.rate_limit_trust_proxy_headers,
+            },
+            impl_name: config.impl_name.clone(),
+            impl_version: config.impl_version.clone(),
+            chain_id: String::from(config.chain_spec.id()),
+            chain_name: String::from(config.chain_spec.name()),
+            chain_type: config.chain_spec.chain_type(),
+            chain_properties,
+            is_archive,
+            warp_sync_checkpoint_rpc: run.warp_sync_checkpoint_rpc.is_some(),
+            manual_seal: run.sealing.is_some(),
+            offchain_runtime_slots,
+            filter_seed,
+            hasher_seed,
+            log_directives,
+            log_color,
+        })
     }
-    .encode()
+
+    /// Decodes the node's bootstrap serving configuration inside the serving child.
+    pub fn decode(mut bytes: &[u8]) -> Result<Self, BoxError> {
+        let wire = WireServingConfiguration::decode_all(&mut bytes)?;
+        let rpc = decode_rpc_configuration(&wire)?;
+        let chain_type = decode_chain_type(wire.chain_type_tag, wire.chain_type_custom)?;
+        let log_color = if (wire.flags & SERVING_FLAG_LOG_COLORED) != 0 {
+            LogColor::Colored
+        } else {
+            LogColor::Plain
+        };
+        Ok(Self {
+            rpc,
+            impl_name: wire.impl_name,
+            impl_version: wire.impl_version,
+            chain_id: wire.chain_id,
+            chain_name: wire.chain_name,
+            chain_type,
+            chain_properties: wire.chain_properties,
+            is_archive: (wire.flags & SERVING_FLAG_ARCHIVE) != 0,
+            warp_sync_checkpoint_rpc: (wire.flags & SERVING_FLAG_WARP_SYNC_CHECKPOINT_RPC) != 0,
+            manual_seal: (wire.flags & SERVING_FLAG_MANUAL_SEAL) != 0,
+            offchain_runtime_slots: wire.offchain_runtime_slots,
+            filter_seed: wire.filter_seed,
+            hasher_seed: wire.hasher_seed,
+            log_directives: wire.log_directives,
+            log_color,
+        })
+    }
+
+    /// Serializes this bootstrap configuration for delivery over the serving-child bootstrap pipe.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let methods = match self.rpc.methods {
+            sc_service::config::RpcMethods::Auto => RPC_METHODS_AUTO,
+            sc_service::config::RpcMethods::Safe => RPC_METHODS_SAFE,
+            sc_service::config::RpcMethods::Unsafe => RPC_METHODS_UNSAFE,
+        };
+        let (batch_mode, batch_limit) = match self.rpc.batch_config {
+            RpcBatchRequestConfig::Disabled => (BATCH_DISABLED, 0),
+            RpcBatchRequestConfig::Limit(limit) => (BATCH_BOUNDED, limit),
+            RpcBatchRequestConfig::Unlimited => (BATCH_UNBOUNDED, 0),
+        };
+        let (chain_type_tag, chain_type_custom) = match &self.chain_type {
+            ChainType::Development => (CHAIN_TYPE_DEVELOPMENT, None),
+            ChainType::Local => (CHAIN_TYPE_LOCAL, None),
+            ChainType::Live => (CHAIN_TYPE_LIVE, None),
+            ChainType::Custom(name) => (CHAIN_TYPE_CUSTOM, Some(name.clone())),
+        };
+        let mut flags: u8 = 0;
+        if self.rpc.rate_limit_trust_proxy_headers {
+            flags |= SERVING_FLAG_TRUST_PROXY_HEADERS;
+        }
+        if self.is_archive {
+            flags |= SERVING_FLAG_ARCHIVE;
+        }
+        if self.warp_sync_checkpoint_rpc {
+            flags |= SERVING_FLAG_WARP_SYNC_CHECKPOINT_RPC;
+        }
+        if self.manual_seal {
+            flags |= SERVING_FLAG_MANUAL_SEAL;
+        }
+        if matches!(self.log_color, LogColor::Colored) {
+            flags |= SERVING_FLAG_LOG_COLORED;
+        }
+        WireServingConfiguration {
+            methods,
+            max_connections: self.rpc.max_connections,
+            cors: self.rpc.cors.clone(),
+            max_request_size: self.rpc.max_request_size,
+            max_response_size: self.rpc.max_response_size,
+            max_subs_per_conn: self.rpc.max_subs_per_conn,
+            port: self.rpc.port,
+            message_buffer_capacity: self.rpc.message_buffer_capacity,
+            batch_mode,
+            batch_limit,
+            rate_limit: self.rpc.rate_limit.map(NonZeroU32::get),
+            rate_limit_whitelisted_ips: self
+                .rpc
+                .rate_limit_whitelisted_ips
+                .iter()
+                .map(|network| format!("{network}"))
+                .collect(),
+            flags,
+            impl_name: self.impl_name.clone(),
+            impl_version: self.impl_version.clone(),
+            chain_id: self.chain_id.clone(),
+            chain_name: self.chain_name.clone(),
+            chain_type_tag,
+            chain_type_custom,
+            chain_properties: self.chain_properties.clone(),
+            offchain_runtime_slots: self.offchain_runtime_slots,
+            filter_seed: self.filter_seed,
+            hasher_seed: self.hasher_seed,
+            log_directives: self.log_directives.clone(),
+        }
+        .encode()
+    }
+
+    /// Reconstructs the node's logging configuration for the serving child.
+    pub fn log(&self) -> Result<crate::cli::Log, BoxError> {
+        let mut directives = Vec::with_capacity(self.log_directives.len());
+        for directive in &self.log_directives {
+            directives.push(directive.parse()?);
+        }
+        Ok(crate::cli::Log { directives, colored: matches!(self.log_color, LogColor::Colored) })
+    }
+
+    /// Reconstructs a lightweight `ChainSpec` carrying only chain identity and properties without
+    /// genesis storage bytes.
+    pub fn chain_spec(&self) -> Result<Box<dyn ChainSpec>, BoxError> {
+        let properties: Properties = serde_json::from_slice(&self.chain_properties)?;
+        Ok(Box::new(
+            GenericChainSpec::<NoExtension>::builder(&[], None)
+                .with_name(&self.chain_name)
+                .with_id(&self.chain_id)
+                .with_chain_type(self.chain_type.clone())
+                .with_properties(properties)
+                .build(),
+        ))
+    }
 }
 
-/// Decodes the node's bootstrap `RpcConfiguration` payload inside the serving child.
-pub fn decode_configuration(mut bytes: &[u8]) -> Result<RpcConfiguration, BoxError> {
-    let wire = WireRpcConfiguration::decode_all(&mut bytes)?;
+fn decode_rpc_configuration(wire: &WireServingConfiguration) -> Result<RpcConfiguration, BoxError> {
     let methods = match wire.methods {
         RPC_METHODS_AUTO => sc_service::config::RpcMethods::Auto,
         RPC_METHODS_SAFE => sc_service::config::RpcMethods::Safe,
@@ -427,7 +649,9 @@ pub fn decode_configuration(mut bytes: &[u8]) -> Result<RpcConfiguration, BoxErr
         BATCH_DISABLED => RpcBatchRequestConfig::Disabled,
         BATCH_BOUNDED => RpcBatchRequestConfig::Limit(wire.batch_limit),
         BATCH_UNBOUNDED => RpcBatchRequestConfig::Unlimited,
-        _ => return Err(BoxError::from(parity_scale_codec::Error::from("invalid RPC batch tag"))),
+        _ => {
+            return Err(BoxError::from(parity_scale_codec::Error::from("invalid RPC batch tag")));
+        }
     };
     let rate_limit = match wire.rate_limit {
         Some(limit) => {
@@ -439,14 +663,14 @@ pub fn decode_configuration(mut bytes: &[u8]) -> Result<RpcConfiguration, BoxErr
         None => None,
     };
     let mut whitelist = Vec::with_capacity(wire.rate_limit_whitelisted_ips.len());
-    for entry in wire.rate_limit_whitelisted_ips {
+    for entry in &wire.rate_limit_whitelisted_ips {
         whitelist.push(entry.parse::<IpNetwork>()?);
     }
     Ok(RpcConfiguration {
         addr: None,
         methods,
         max_connections: wire.max_connections,
-        cors: wire.cors,
+        cors: wire.cors.clone(),
         max_request_size: wire.max_request_size,
         max_response_size: wire.max_response_size,
         id_provider: None,
@@ -456,14 +680,25 @@ pub fn decode_configuration(mut bytes: &[u8]) -> Result<RpcConfiguration, BoxErr
         batch_config,
         rate_limit,
         rate_limit_whitelisted_ips: whitelist,
-        rate_limit_trust_proxy_headers: wire.rate_limit_trust_proxy_headers,
+        rate_limit_trust_proxy_headers: (wire.flags & SERVING_FLAG_TRUST_PROXY_HEADERS) != 0,
     })
 }
 
-/// Returns an empty JSON-RPC module for serving child listeners before remote method tables mount.
-#[must_use]
-pub fn empty_module() -> RpcModule<()> {
-    RpcModule::new(())
+fn decode_chain_type(tag: u8, custom: Option<String>) -> Result<ChainType, BoxError> {
+    match tag {
+        CHAIN_TYPE_DEVELOPMENT => Ok(ChainType::Development),
+        CHAIN_TYPE_LOCAL => Ok(ChainType::Local),
+        CHAIN_TYPE_LIVE => Ok(ChainType::Live),
+        CHAIN_TYPE_CUSTOM => {
+            let Some(name) = custom else {
+                return Err(BoxError::from(parity_scale_codec::Error::from(
+                    "missing custom chain type name",
+                )));
+            };
+            Ok(ChainType::Custom(name))
+        }
+        _ => Err(BoxError::from(parity_scale_codec::Error::from("invalid chain type tag"))),
+    }
 }
 
 /// One JSON-RPC endpoint and its listener.
@@ -535,9 +770,11 @@ pub fn try_from_listeners(
     cpus: NonZero<usize>,
 ) -> Result<Bound, BoxError> {
     let mut bound = Vec::with_capacity(listeners.len());
+    let mut addresses = Vec::with_capacity(listeners.len());
     for listener in listeners {
         let address = listener.local_addr()?;
         let endpoint = endpoint_for(config, &address);
+        addresses.push(address);
         bound.push(EndpointListener { endpoint, listener, address });
     }
     if bound.is_empty() {
@@ -548,47 +785,22 @@ pub fn try_from_listeners(
         )));
     }
     let width = crate::rpc::serving_width(cpus);
-    Ok(Bound { width, endpoints: bound, input: input()? })
+    Ok(Bound { width, addresses, endpoints: bound, input: input()? })
 }
 
-/// Starts serving `bound` endpoints without holding any `Store` reference, reporting any acceptor
-/// failure over the returned channel so a serving process can exit and respawn cleanly.
+/// Starts serving `bound` endpoints over the assembled serving-process JSON-RPC surface, reporting
+/// any acceptor failure over the returned channel so a serving process can exit and respawn cleanly.
 pub fn start_serving(
     bound: Bound,
     registry: Option<&Registry>,
     runtime: &tokio::runtime::Handle,
-    module: RpcModule<()>,
+    rpc: crate::rpc::RemoteRpc,
     id_provider: Option<Box<dyn SubscriptionIdProvider>>,
     serving: Arc<Semaphore>,
     first_request: Duration,
 ) -> Result<(Server, mpsc::Receiver<BoxError>), BoxError> {
-    start_serving_with_entries(
-        bound,
-        registry,
-        runtime,
-        module,
-        Vec::new(),
-        id_provider,
-        serving,
-        first_request,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the bound endpoints, runtime, module, entries, and serving pool"
-)]
-pub(crate) fn start_serving_with_entries(
-    bound: Bound,
-    registry: Option<&Registry>,
-    runtime: &tokio::runtime::Handle,
-    mut module: RpcModule<()>,
-    entries: Entries,
-    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
-    serving: Arc<Semaphore>,
-    first_request: Duration,
-) -> Result<(Server, mpsc::Receiver<BoxError>), BoxError> {
-    let Bound { width, endpoints, input } = bound;
+    let Bound { width, addresses: _, endpoints, input } = bound;
+    let (mut module, entries) = rpc.into_parts();
     for listener in &endpoints {
         let maximum =
             widen(listener.endpoint.max_payload_in_mb) * widen(MEGABYTE) + framing::HEAD_BYTES;
@@ -604,6 +816,9 @@ pub(crate) fn start_serving_with_entries(
         Some(pool_exempt) => pool_exempt,
         None => crate::rpc::answer::PoolExempt::default(),
     };
+    for (name, _) in &entries {
+        let _ = module.remove_method(name);
+    }
     let methods = Arc::new(Methods::from(module));
     let metrics = match registry {
         Some(registry) => Some(Arc::new(metrics::Metrics::try_new(
@@ -641,51 +856,6 @@ pub(crate) fn start_serving_with_entries(
         serve_endpoint(&shared, &methods, &threads, &stopping, &failed_tx, item, sockets)?;
     }
     Ok((Server { addresses, stop: Stopped(Arc::new(stop)), methods }, failed_rx))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the bound endpoints, the node's runtime and module, and the serving pool"
-)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "the supervised endpoints must not keep the store alive past its owner"
-)]
-pub(crate) fn start(
-    store: &Weak<shukuzo_store::Store>,
-    bound: Bound,
-    registry: Option<&Registry>,
-    runtime: &tokio::runtime::Handle,
-    module: RpcModule<()>,
-    entries: Entries,
-    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
-    serving: Arc<Semaphore>,
-    first_request: Duration,
-) -> Result<(Server, Arc<Methods>), BoxError> {
-    let (server, mut failed) = start_serving_with_entries(
-        bound,
-        registry,
-        runtime,
-        module,
-        entries,
-        id_provider,
-        serving,
-        first_request,
-    )?;
-    let methods = Arc::clone(server.methods());
-    #[expect(
-        clippy::disallowed_types,
-        reason = "bridges legacy in-node callers until RPC module wiring merges"
-    )]
-    let store = Weak::clone(store);
-    drop(runtime.spawn(async move {
-        if let Some(error) = failed.recv().await
-            && let Some(store) = store.upgrade()
-        {
-            let _ = store.end(shukuzo_store::End::Failed(Arc::from(error)));
-        }
-    }));
-    Ok((server, methods))
 }
 
 /// The largest answer, in whole MiB, whose completion for requests of up to `request` MiB takes no

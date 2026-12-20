@@ -44,7 +44,7 @@ impl<'de> Deserialize<'de> for H64 {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) enum BlockNumberOrHash {
     Number(u64),
     Hash {

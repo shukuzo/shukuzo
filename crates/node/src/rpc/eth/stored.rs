@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use ethereum::{BlockV3, ReceiptV4};
 use parity_scale_codec::{Decode as _, DecodeAll};
+use sc_client_api::{CallExecutor as _, ExecutorProvider as _};
 use sp_core::H256;
-use sp_core::traits::CallContext;
 
+use crate::boundary::wire::StateGetRequest;
 use crate::rpc::eth::EthError;
 use crate::rpc::eth::transaction::Status;
-use crate::rpc::{Captured, RpcError, RuntimeCalls};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 const BLOCK_FAILED: &str = "Fetch Ethereum block failed";
 
@@ -77,36 +78,44 @@ pub(crate) fn value(
     native: &H256,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, RpcError> {
-    calls.store.value(native, key).map_err(|source| {
-        RpcError::from(EthError::Call {
-            message: crate::rpc::eth::block::VERSION_FAILED,
-            source: Arc::new(sp_blockchain::Error::from(source)),
+    calls
+        .client
+        .backend()
+        .boundary()
+        .call(StateGetRequest { block: *native, child: None, key: Vec::from(key) })
+        .map_err(|source| {
+            RpcError::from(EthError::Call {
+                message: crate::rpc::eth::block::VERSION_FAILED,
+                source: Arc::new(source.into_blockchain_error()),
+            })
         })
-    })
 }
 
 /// A block without a stored Ethereum value answers none only where its runtime has the
 /// Ethereum API, as the runtime's own read of the value does.
 fn absent(calls: &RuntimeCalls, native: &H256) -> Result<(), RpcError> {
-    api(&crate::rpc::eth::read::capture(calls, native, crate::rpc::eth::block::VERSION_FAILED)?)
-        .map(drop)
+    api(calls, native).map(drop)
 }
 
 /// The Ethereum API version of the runtime that answers calls on `at`.
-pub(crate) fn api(at: &Captured) -> Result<u32, RpcError> {
-    let version = api_version(at, crate::rpc::eth::API, crate::rpc::eth::block::VERSION_FAILED)?;
+pub(crate) fn api(calls: &RuntimeCalls, at: &H256) -> Result<u32, RpcError> {
+    let version =
+        api_version(calls, at, crate::rpc::eth::API, crate::rpc::eth::block::VERSION_FAILED)?;
     Ok(version.ok_or(EthError::Internal("Ethereum runtime API is unavailable"))?)
 }
 
 /// The version of runtime API `id` that the code answering calls on `at` declares; `message`
 /// names a failed code selection.
 pub(crate) fn api_version(
-    at: &Captured,
+    calls: &RuntimeCalls,
+    at: &H256,
     id: sp_version::ApiId,
     message: &'static str,
 ) -> Result<Option<u32>, RpcError> {
-    let selection = at.state.execution_code(CallContext::Offchain).map_err(|source| {
-        EthError::Call { message, source: Arc::new(sp_blockchain::Error::from(source)) }
-    })?;
-    Ok(selection.code().version().api_version(&id))
+    let version = calls
+        .client
+        .executor()
+        .runtime_version(*at)
+        .map_err(|source| EthError::Call { message, source: Arc::new(source) })?;
+    Ok(version.api_version(&id))
 }

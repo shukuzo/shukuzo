@@ -37,14 +37,14 @@ struct Entry {
 
 /// A filter's fixed predicate beside its delivery progress, which polls take in turn.
 pub(crate) struct Lease {
-    filter: Option<Filter>,
+    filter: Option<Arc<Filter>>,
     progress: tokio::sync::Mutex<Progress>,
     #[expect(dead_code, reason = "the lease holds its input budget until it drops")]
     charge: Charge,
 }
 
 impl Lease {
-    pub(crate) fn filter(&self) -> Option<&Filter> {
+    pub(crate) fn filter(&self) -> Option<&Arc<Filter>> {
         self.filter.as_ref()
     }
 
@@ -107,7 +107,7 @@ impl Registry {
                 owner: client,
                 touched: Instant::now(),
                 lease: Arc::new(Lease {
-                    filter,
+                    filter: filter.map(Arc::new),
                     progress: tokio::sync::Mutex::new(progress),
                     charge,
                 }),

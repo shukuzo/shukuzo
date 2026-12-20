@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use sc_service::{Configuration, RpcHandlers, TaskManager};
+use sc_service::{Configuration, TaskManager};
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
 use shukuzo_store::genesis::Rooted;
@@ -177,20 +177,20 @@ impl Running {
     ) -> (
         Self,
         Arc<dyn sc_network::service::traits::NetworkService>,
-        RpcHandlers,
+        crate::rpc::ServingRpc,
         service::consensus::Shutdown,
     ) {
         let chain: Chain = service.parts.client.clone();
         let store = Arc::clone(&service.parts.backend);
-        let service::Started { task_manager: tasks, network, rpc, shutdown } = service::start(
-            crate::rpc::rpc_listeners(&config, &cli::Run::DEFAULT),
-            config,
-            service,
-            &service::Moment::now(),
-            None,
-        )
-        .map_err(|failure| failure.error)
-        .unwrap();
+        let (service::Started { task_manager: tasks, network, shutdown }, rpc) =
+            crate::rpc::start_serving_node(
+                crate::rpc::rpc_listeners(&config, &cli::Run::DEFAULT),
+                config,
+                &cli::Run::DEFAULT,
+                service,
+                &service::Moment::now(),
+                None,
+            );
         (Self { tasks, store, chain }, network, rpc, shutdown)
     }
 

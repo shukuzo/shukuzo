@@ -4,7 +4,7 @@ use std::sync::Arc;
 use frame_metadata::v14::{PalletConstantMetadata, PalletMetadata};
 use jsonrpsee::{Extensions, RpcModule};
 use parity_scale_codec::Encode as _;
-use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _, TransactionPool as _};
+use sc_transaction_pool_api::TransactionPool as _;
 use serde_json::{Value, json};
 use shukuzo_test_support::runtime;
 use sp_core::H256;
@@ -28,7 +28,7 @@ async fn a_canceled_pending_block_waiter_does_not_own_the_replaced_publication()
     let node = tests::native(false);
     let simulation = node.simulation();
     let best = import_parent(&node, &simulation, 6_000).await;
-    let old = Arc::downgrade(&simulation.pool.snapshot());
+    let old = Arc::downgrade(&node.remote.local_pool.snapshot());
     let _permit_guard = simulation.serving.try_acquire().unwrap();
     let mut extensions = Extensions::new();
     let _ = extensions.insert(Connection::new(Arc::clone(&simulation.serving), 1));
@@ -73,6 +73,7 @@ async fn a_paused_connection_yields_the_pending_prefix_to_another_connection() {
     let best = import_parent(&node, &simulation, 6_000).await;
     let transaction = shukuzo_test_support::generated::development::extrinsic(37);
     let _ = simulation.pool.submit_one(best, TransactionSource::Local, transaction).await.unwrap();
+    let _ = simulation.pool.ready_for_block(&best, None).await.unwrap();
     let (pause, watch) = tokio::sync::watch::channel(false);
     let mut first = pending_module(&simulation, || WALL);
     let connection = Connection::new(Arc::clone(&node.pool), 1).with_pause(Some(watch));
@@ -102,6 +103,7 @@ async fn a_pending_prefix_waiter_leaves_the_other_serving_permit_free() {
     let best = import_parent(&node, &simulation, 6_000).await;
     let transaction = shukuzo_test_support::generated::development::extrinsic(37);
     let _ = simulation.pool.submit_one(best, TransactionSource::Local, transaction).await.unwrap();
+    let _ = simulation.pool.ready_for_block(&best, None).await.unwrap();
     let mut rpc = pending_module(&simulation, || WALL);
     let connection = Connection::new(Arc::clone(&node.pool), 2);
     let _ = rpc.extensions_mut().insert(connection.clone());
@@ -223,7 +225,7 @@ async fn pending_balance(rpc: &RpcModule<()>) -> Value {
     tests::result(rpc, "eth_getBalance", json!([sp_core::H160::zero(), "pending"])).await
 }
 
-async fn import_parent(node: &Native, simulation: &Simulation, timestamp: u64) -> H256 {
+async fn import_parent(node: &Native, _simulation: &Simulation, timestamp: u64) -> H256 {
     let mut key = sp_core::hashing::twox_128(b"Timestamp").to_vec();
     key.extend(sp_core::hashing::twox_128(b"Now"));
     let best = tests::read::import_storage(
@@ -234,7 +236,7 @@ async fn import_parent(node: &Native, simulation: &Simulation, timestamp: u64) -
         ],
     )
     .hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+    node.maintain_best(best).await;
     best
 }
 

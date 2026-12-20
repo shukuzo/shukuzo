@@ -141,28 +141,25 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
     );
     let port = SocketAddr::from(([127, 0, 0, 1], 0));
     config.prometheus_config = Some(PrometheusConfig { port, registry });
-    let listeners = crate::rpc::reserve(
-        &config,
-        &run,
-        crate::rpc::tests::clock,
-        [7, 19],
-        core::num::NonZero::<usize>::MIN,
-    )
-    .unwrap()
-    .release();
-    let (listener, registry) = listeners.prometheus.unwrap();
+    let (serving, _) =
+        crate::rpc::reserve(&config, &run, core::num::NonZero::<usize>::MIN).unwrap().release();
+    let crate::rpc::ChildListeners { rpc: rpc_listeners, prometheus: listener, registry } =
+        serving.into_child_listeners();
+    let listener = listener.unwrap();
+    let registry = registry.unwrap();
     let address = listener.local_addr().unwrap();
     let _ = tasks.spawn(async move {
-        crate::rpc::server::prometheus::serve(
+        crate::rpc::server::prometheus::serve_remote(
             listener,
             registry,
+            None,
             first_request,
             std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         )
         .await
         .unwrap();
     });
-    drop(listeners.rpc);
+    drop(rpc_listeners);
     Endpoints { directory, reference, address, tasks }
 }
 

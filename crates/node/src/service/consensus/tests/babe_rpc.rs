@@ -18,20 +18,43 @@ use sp_keystore::Keystore as _;
 use crate::service::Service;
 use crate::service::consensus::Consensus;
 
-pub(crate) fn module(partial: &Service, store: &Arc<Store>) -> RpcModule<()> {
-    let mut module = crate::rpc::babe::module(
-        Arc::clone(&partial.parts.client),
+pub(crate) struct BabeRpc {
+    module: RpcModule<()>,
+    remote: crate::rpc::tests::RemoteFixture,
+}
+
+impl core::ops::Deref for BabeRpc {
+    type Target = RpcModule<()>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.module
+    }
+}
+
+pub(crate) fn module(partial: &Service, store: &Arc<Store>) -> BabeRpc {
+    let remote = crate::rpc::tests::RemoteFixture::with_parts(
         Arc::clone(store),
-        partial.parts.keystore_container.keystore(),
-        partial.parts.consensus.state(),
+        Arc::clone(&partial.parts.client),
+        Some(Arc::clone(&partial.parts.transaction_pool)),
+        Some(partial.parts.keystore_container.keystore()),
+        Some(partial.parts.consensus.state()),
+        None,
+        crate::boundary::UnsafeGate::Allow,
+    );
+    let mut module = crate::rpc::babe::module(
+        Arc::clone(&remote.client),
         Arc::new(tokio::sync::Semaphore::new(2)),
         Arc::new(tokio::sync::Semaphore::new(7)),
     );
     let _ = module.extensions_mut().insert(sc_rpc_api::DenyUnsafe::No);
-    module
+    BabeRpc { module, remote }
 }
 
-pub(crate) async fn unchanged(module: &RpcModule<()>, consensus: &Consensus) -> Value {
+pub(crate) async fn unchanged(module: &BabeRpc, consensus: &Consensus) -> Value {
+    module.remote.sync_consensus(matches!(
+        consensus.state().borrow().as_ref(),
+        crate::service::consensus::ConsensusMode::Babe(_)
+    ));
     let before = crate::service::engines::tests::constructions(&consensus.engines);
     let request =
         json!({"jsonrpc":"2.0","id":1,"method":"babe_epochAuthorship","params":[]}).to_string();

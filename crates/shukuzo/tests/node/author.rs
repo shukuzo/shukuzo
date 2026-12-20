@@ -260,15 +260,15 @@ async fn a_warp_authority_starts_before_genesis_state_and_keeps_its_worker_key()
         assert!(partial.parts.client.info().finalized_state.is_none());
         let keystore = partial.parts.keystore_container.keystore();
         assert_eq!(keystore.sr25519_public_keys(key), keys);
-        let service::Started { task_manager, shutdown, network: _, rpc: _ } = service::start(
-            crate::rpc::rpc_listeners(&config, command.run()),
-            config,
-            partial,
-            &service::Moment::now(),
-            None,
-        )
-        .map_err(|failure| failure.error)
-        .unwrap();
+        let listeners = crate::rpc::rpc_listeners(&config, command.run());
+        let width = listeners.width();
+        let (serving_listeners, p2p_flag) = listeners.release();
+        drop(serving_listeners);
+        let (service::Started { task_manager, shutdown, network: _ }, boundary) =
+            service::start(p2p_flag, width, config, partial, &service::Moment::now(), None)
+                .map_err(|failure| failure.error)
+                .unwrap();
+        drop(boundary);
         if keys.is_empty() {
             keys = keystore.sr25519_public_keys(key);
             assert_eq!(keys.len(), 1);

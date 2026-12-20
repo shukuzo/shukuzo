@@ -30,17 +30,18 @@ use sp_blockchain::{BlockStatus, CachedHeaderMetadata, HeaderMetadata, Info};
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
 use sp_externalities::Extensions;
-#[cfg(target_os = "linux")]
-use sp_runtime::generic::BlockId;
-use sp_runtime::generic::SignedBlock;
+use sp_runtime::generic::{BlockId, SignedBlock};
 use sp_runtime::{Justifications, OpaqueExtrinsic};
 use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, KeyValueStates, KeyValueStorageLevel, StorageProof};
 use sp_storage::{ChildInfo, StorageData, StorageKey};
 use sp_trie::{CompactProof, MerkleValue};
 use sp_version::RuntimeVersion;
+use tokio::sync::broadcast;
 
 use crate::boundary::BoundaryError;
+#[cfg(target_os = "linux")]
+use crate::boundary::OnFatal;
 use crate::boundary::wire::{
     BlockChangesCursor, BlockChangesRequest, StateAvailability, StateGetRequest, StateHashRequest,
 };
@@ -52,7 +53,7 @@ use crate::boundary::wire::{
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 use crate::rpc::remote::executor::RemoteCallExecutor;
 #[cfg(target_os = "linux")]
-use crate::rpc::remote::services::RemotePool;
+use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 use crate::service::runtime_apis::RuntimeApi;
 
 struct ChildMutations {
@@ -91,6 +92,9 @@ pub(crate) enum WakeSource {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct DomainFlags(u8);
 
+/// Capacity of the best-head broadcast channel driving Ethereum `newHeads` and `logs` subscriptions.
+const BEST_HEAD_ANNOUNCEMENTS: usize = 64;
+
 #[cfg(target_os = "linux")]
 impl DomainFlags {
     const FORMS: u8 = 1 << 0;
@@ -98,6 +102,7 @@ impl DomainFlags {
     const CHAIN: u8 = 1 << 2;
     const POOL_READY: u8 = 1 << 3;
     const POOL_STATUSES: u8 = 1 << 4;
+    const SYNC: u8 = 1 << 5;
 
     const fn contains(self, flag: u8) -> bool {
         (self.0 & flag) == flag
@@ -113,6 +118,7 @@ pub(crate) struct ChainTracker {
     chain_seq: u64,
     pool_seq: u64,
     status_seq: u64,
+    sync_seq: u64,
     ready_revision: u64,
     pool_maintained: Option<(u32, H256)>,
     forms_seq: u64,
@@ -127,6 +133,7 @@ impl ChainTracker {
             chain_seq: snapshot.chain_seq,
             pool_seq: snapshot.pool_seq,
             status_seq: snapshot.status_seq,
+            sync_seq: snapshot.sync_seq,
             ready_revision: snapshot.ready_revision,
             pool_maintained: snapshot
                 .pool_maintained()
@@ -203,6 +210,7 @@ pub struct RemoteClient {
     import_sinks: Mutex<Vec<TracingUnboundedSender<BlockImportNotification<Block>>>>,
     every_import_sinks: Mutex<Vec<TracingUnboundedSender<BlockImportNotification<Block>>>>,
     finality_sinks: Mutex<Vec<TracingUnboundedSender<FinalityNotification<Block>>>>,
+    best_head_tx: Mutex<broadcast::Sender<(u32, H256)>>,
 }
 
 impl RemoteClient {
@@ -214,6 +222,7 @@ impl RemoteClient {
     ) -> Self {
         let (unpin_tx, _unpin_rx) =
             mpsc::tracing_unbounded("remote-import-unpin", NOTIFICATION_WARNING_THRESHOLD);
+        let (best_head_tx, _) = broadcast::channel(BEST_HEAD_ANNOUNCEMENTS);
         Self {
             backend,
             executor,
@@ -223,7 +232,15 @@ impl RemoteClient {
             import_sinks: Mutex::new(Vec::new()),
             every_import_sinks: Mutex::new(Vec::new()),
             finality_sinks: Mutex::new(Vec::new()),
+            best_head_tx: Mutex::new(best_head_tx),
         }
+    }
+
+    /// Subscribes to best-head `(number, hash)` updates and returns the current best head.
+    pub fn subscribe_best_heads(&self) -> ((u32, H256), broadcast::Receiver<(u32, H256)>) {
+        let receiver = self.best_head_tx.lock().subscribe();
+        let snap = self.shared_page.snapshot();
+        ((snap.best_number, H256(snap.best_hash)), receiver)
     }
 
     /// Returns a reference to the read-only remote backend.
@@ -261,6 +278,7 @@ impl RemoteClient {
             self.trigger_block_changes(&hash)?;
         }
 
+        let number = header.number;
         let notification = BlockImportNotification::new(
             hash,
             origin,
@@ -272,6 +290,10 @@ impl RemoteClient {
         broadcast_notification(&self.every_import_sinks, &notification);
         if sync == ImportSync::Live {
             broadcast_notification(&self.import_sinks, &notification);
+        }
+        if head_role == HeadRole::NewBest {
+            // reason: no active best-head subscriber is normal when no Ethereum subscription is open.
+            self.best_head_tx.lock().send((number, hash)).map(|_| ()).unwrap_or(());
         }
         Ok(())
     }
@@ -292,7 +314,8 @@ impl RemoteClient {
     pub fn spawn_wakeup_thread(
         self: &Arc<Self>,
         pool: Arc<RemotePool>,
-        on_fatal: Arc<dyn Fn(&BoundaryError) + Send + Sync>,
+        system: Arc<RemoteSystem>,
+        on_fatal: OnFatal,
     ) -> Result<WakeupThread, BoundaryError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -306,8 +329,9 @@ impl RemoteClient {
         )]
         let handle = std::thread::Builder::new()
             .name(String::from("remote-wakeup"))
+            .stack_size(crate::rpc::server::RPC_THREAD_STACK_BYTES)
             .spawn(move || {
-                runtime.block_on(run_wakeup_loop(client, pool, on_fatal, shutdown_receiver))
+                runtime.block_on(run_wakeup_loop(client, pool, system, on_fatal, shutdown_receiver))
             })
             .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         Ok(WakeupThread { shutdown: Some(shutdown_sender), handle: Some(handle) })
@@ -319,10 +343,15 @@ impl RemoteClient {
         tracker: &mut ChainTracker,
         snapshot: &Snapshot,
         pool: &RemotePool,
+        system: &RemoteSystem,
         source: WakeSource,
     ) -> Result<(), BoundaryError> {
         let pending = pending_domains(tracker, snapshot, source);
 
+        if pending.contains(DomainFlags::SYNC) {
+            system.notify_sync_update(snapshot);
+            tracker.sync_seq = snapshot.sync_seq;
+        }
         if pending.contains(DomainFlags::FORMS) {
             self.executor.notify_forms_ready(snapshot.forms_seq);
             tracker.forms_seq = snapshot.forms_seq;
@@ -350,7 +379,10 @@ impl RemoteClient {
 
     #[cfg(target_os = "linux")]
     fn has_chain_subscribers(&self) -> bool {
-        if !self.import_sinks.lock().is_empty() || !self.every_import_sinks.lock().is_empty() {
+        if !self.import_sinks.lock().is_empty()
+            || !self.every_import_sinks.lock().is_empty()
+            || self.best_head_tx.lock().receiver_count() > 0
+        {
             return true;
         }
         !self.finality_sinks.lock().is_empty() || self.has_storage_subscribers()
@@ -361,6 +393,8 @@ impl RemoteClient {
         self.import_sinks.lock().clear();
         self.every_import_sinks.lock().clear();
         self.finality_sinks.lock().clear();
+        let (fresh, _) = broadcast::channel(BEST_HEAD_ANNOUNCEMENTS);
+        *self.best_head_tx.lock() = fresh;
         *self.storage_notifications.write() = StorageNotifications::new(None);
     }
 
@@ -549,6 +583,9 @@ fn pending_domains(tracker: &ChainTracker, snapshot: &Snapshot, source: WakeSour
     let mut flags = DomainFlags::default();
     let chain = snapshot.chain_seq != tracker.chain_seq;
     let maintained = snapshot.pool_maintained().map(|(number, hash)| (number, H256::from(hash)));
+    if snapshot.sync_seq != tracker.sync_seq {
+        flags.set(DomainFlags::SYNC);
+    }
     if snapshot.forms_seq != tracker.forms_seq {
         flags.set(DomainFlags::FORMS);
     }
@@ -594,10 +631,11 @@ enum WakeReason {
 async fn run_wakeup_loop(
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
-    on_fatal: Arc<dyn Fn(&BoundaryError) + Send + Sync>,
+    system: Arc<RemoteSystem>,
+    on_fatal: OnFatal,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), BoundaryError> {
-    match run_wakeup_inner(&client, &pool, &mut shutdown).await {
+    match run_wakeup_inner(&client, &pool, &system, &mut shutdown).await {
         Ok(()) => Ok(()),
         Err(error) => {
             on_fatal(&error);
@@ -614,6 +652,7 @@ async fn run_wakeup_loop(
 async fn run_wakeup_inner(
     client: &RemoteClient,
     pool: &RemotePool,
+    system: &RemoteSystem,
     shutdown: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), BoundaryError> {
     #[expect(
@@ -627,12 +666,14 @@ async fn run_wakeup_inner(
     .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
 
     let initial = client.shared_page.snapshot();
+    system.notify_sync_update(&initial);
     let mut tracker = ChainTracker::from_snapshot(&initial);
     drain_wakeup_fd(&client.shared_page)?;
     client.dispatch_snapshot(
         &mut tracker,
         &client.shared_page.snapshot(),
         pool,
+        system,
         WakeSource::SharedPage,
     )?;
 
@@ -646,6 +687,7 @@ async fn run_wakeup_inner(
                     &mut tracker,
                     &client.shared_page.snapshot(),
                     pool,
+                    system,
                     WakeSource::SharedPage,
                 )?;
             }
@@ -654,6 +696,7 @@ async fn run_wakeup_inner(
                     &mut tracker,
                     &client.shared_page.snapshot(),
                     pool,
+                    system,
                     WakeSource::Watcher,
                 )?;
             }
@@ -722,6 +765,14 @@ impl ProvideRuntimeApi<Block> for RemoteClient {
     }
 }
 
+fn map_api_error(error: sp_blockchain::Error) -> ApiError {
+    if let sp_blockchain::Error::UnknownBlock(message) = error {
+        ApiError::UnknownBlock(message)
+    } else {
+        ApiError::Application(Box::new(error))
+    }
+}
+
 impl CallApiAt<Block> for RemoteClient {
     type StateBackend = RemoteTrie;
 
@@ -736,28 +787,23 @@ impl CallApiAt<Block> for RemoteClient {
                 params.call_context,
                 params.extensions,
             )
-            .map_err(|error| ApiError::Application(Box::new(error)))
+            .map_err(map_api_error)
     }
 
     fn runtime_version_at(&self, at_hash: H256) -> Result<RuntimeVersion, ApiError> {
-        self.executor
-            .runtime_version(at_hash)
-            .map_err(|error| ApiError::Application(Box::new(error)))
+        self.executor.runtime_version(at_hash).map_err(map_api_error)
     }
 
     fn state_at(&self, at: H256) -> Result<Self::StateBackend, ApiError> {
-        self.backend
-            .state_at(at, TrieCacheContext::Untrusted)
-            .map_err(|error| ApiError::Application(Box::new(error)))
+        self.backend.state_at(at, TrieCacheContext::Untrusted).map_err(map_api_error)
     }
 
     fn initialize_extensions(&self, at: H256, extensions: &mut Extensions) -> Result<(), ApiError> {
-        let Some(number) =
-            self.number(at).map_err(|error| ApiError::Application(Box::new(error)))?
-        else {
-            return Err(ApiError::Application(Box::new(sp_blockchain::Error::UnknownBlock(
-                format!("{at:?}"),
-            ))));
+        let Some(number) = self.number(at).map_err(map_api_error)? else {
+            return Err(ApiError::UnknownBlock(format!(
+                "Expect block number from id: {}",
+                BlockId::<Block>::Hash(at)
+            )));
         };
         extensions.merge(self.executor.execution_extensions().extensions(at, number));
         Ok(())

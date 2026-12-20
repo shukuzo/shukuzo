@@ -6,6 +6,7 @@ use core::task::Poll;
 
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
+use jsonrpsee::RpcModule;
 use jsonrpsee::core::client::{
     ClientBuilder, ClientT as _, ReceivedMessage, SubscriptionClientT as _,
     TransportReceiverT as _, TransportSenderT as _,
@@ -64,6 +65,34 @@ impl Server {
     pub(crate) fn handle(&self) -> &Stopped {
         &self.stop
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches the server startup parameters exercised by HTTP/WS transport tests"
+)]
+fn start(
+    _store: &Weak<shukuzo_store::Store>,
+    bound: Bound,
+    registry: Option<&Registry>,
+    runtime: &tokio::runtime::Handle,
+    module: RpcModule<()>,
+    entries: Entries,
+    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
+    serving: Arc<Semaphore>,
+    first_request: Duration,
+) -> Result<(Server, Arc<Methods>), BoxError> {
+    let (server, _failed) = start_serving(
+        bound,
+        registry,
+        runtime,
+        crate::rpc::RemoteRpc::from_parts(module, entries),
+        id_provider,
+        serving,
+        first_request,
+    )?;
+    let methods = Arc::clone(server.methods());
+    Ok((server, methods))
 }
 
 #[tokio::test]
@@ -692,9 +721,17 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
                 |_, _, _| json!({"peers": 0, "isSyncing": false, "shouldHavePeers": false}),
             )
             .unwrap();
-        let (_published, consensus) =
-            watch::channel(Arc::new(crate::service::consensus::ConsensusMode::Aura));
-        crate::rpc::discovery(&mut module, core::iter::empty(), consensus).unwrap();
+        let initial = shukuzo_workers::shared_page::Snapshot::initial(&[0; 32], 0);
+        #[cfg(target_os = "linux")]
+        let (_writer, shared_page) = {
+            let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(&initial).unwrap();
+            let reader = Arc::new(writer.reader().unwrap());
+            (writer, reader)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let shared_page =
+            Arc::new(shukuzo_workers::shared_page::SharedPageReader::from_snapshot(&initial));
+        crate::rpc::discovery(&mut module, core::iter::empty(), shared_page).unwrap();
         module
     };
     // reason: the default endpoints refuse an occupied port as every listener does.
@@ -1727,7 +1764,7 @@ async fn start_serving_adopts_inherited_listeners_without_store() {
         bound,
         None,
         &tokio::runtime::Handle::current(),
-        module,
+        crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
         None,
         Arc::new(Semaphore::new(2)),
         sockets::FIRST_REQUEST,
@@ -1746,38 +1783,73 @@ async fn start_serving_adopts_inherited_listeners_without_store() {
 
 #[test]
 fn bootstrap_configuration_round_trips_operator_flags() {
-    let original = RpcConfiguration {
-        addr: None,
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_connections: 7,
-        cors: Some(vec![String::from("http://allowed.example")]),
-        max_request_size: 15,
-        max_response_size: 20,
-        id_provider: None,
-        max_subs_per_conn: 1024,
-        port: 9944,
-        message_buffer_capacity: 64,
-        batch_config: RpcBatchRequestConfig::Limit(4),
-        rate_limit: Some(NonZeroU32::new(12).unwrap()),
-        rate_limit_whitelisted_ips: vec!["10.0.0.0/8".parse::<IpNetwork>().unwrap()],
-        rate_limit_trust_proxy_headers: true,
+    let original = ServingConfiguration {
+        rpc: RpcConfiguration {
+            addr: None,
+            methods: sc_rpc_server::RpcMethods::Safe,
+            max_connections: 7,
+            cors: Some(vec![String::from("http://allowed.example")]),
+            max_request_size: 15,
+            max_response_size: 20,
+            id_provider: None,
+            max_subs_per_conn: 1024,
+            port: 9944,
+            message_buffer_capacity: 64,
+            batch_config: RpcBatchRequestConfig::Limit(4),
+            rate_limit: Some(NonZeroU32::new(12).unwrap()),
+            rate_limit_whitelisted_ips: vec!["10.0.0.0/8".parse::<IpNetwork>().unwrap()],
+            rate_limit_trust_proxy_headers: true,
+        },
+        impl_name: String::from("shukuzo"),
+        impl_version: String::from("0.1.0"),
+        chain_id: String::from("finney"),
+        chain_name: String::from("Finney"),
+        chain_type: ChainType::Custom(String::from("Bittensor")),
+        chain_properties: br#"{"tokenDecimals":9,"tokenSymbol":"TAO"}"#.to_vec(),
+        is_archive: true,
+        warp_sync_checkpoint_rpc: true,
+        manual_seal: true,
+        offchain_runtime_slots: 8,
+        filter_seed: [7, 19],
+        hasher_seed: 99,
+        log_directives: vec![String::from("shukuzo_node::listener=debug")],
+        log_color: LogColor::Colored,
     };
-    let encoded = encode_configuration(&original);
-    let decoded = decode_configuration(&encoded).unwrap();
-    assert!(matches!(decoded.methods, sc_rpc_server::RpcMethods::Safe));
-    assert_eq!(decoded.max_connections, original.max_connections);
-    assert_eq!(decoded.cors, original.cors);
-    assert_eq!(decoded.max_request_size, original.max_request_size);
-    assert_eq!(decoded.max_response_size, original.max_response_size);
-    assert_eq!(decoded.max_subs_per_conn, original.max_subs_per_conn);
-    assert_eq!(decoded.port, original.port);
-    assert_eq!(decoded.message_buffer_capacity, original.message_buffer_capacity);
-    assert!(matches!(decoded.batch_config, RpcBatchRequestConfig::Limit(4)));
-    assert_eq!(decoded.rate_limit, original.rate_limit);
-    assert_eq!(decoded.rate_limit_whitelisted_ips, original.rate_limit_whitelisted_ips);
-    assert_eq!(decoded.rate_limit_trust_proxy_headers, original.rate_limit_trust_proxy_headers);
-    let _ = decode_configuration(&[]).unwrap_err();
+    let encoded = original.encode();
+    let decoded = ServingConfiguration::decode(&encoded).unwrap();
+    assert!(matches!(decoded.rpc.methods, sc_rpc_server::RpcMethods::Safe));
+    assert_eq!(decoded.rpc.max_connections, original.rpc.max_connections);
+    assert_eq!(decoded.rpc.cors, original.rpc.cors);
+    assert_eq!(decoded.rpc.max_request_size, original.rpc.max_request_size);
+    assert_eq!(decoded.rpc.max_response_size, original.rpc.max_response_size);
+    assert_eq!(decoded.rpc.max_subs_per_conn, original.rpc.max_subs_per_conn);
+    assert_eq!(decoded.rpc.port, original.rpc.port);
+    assert_eq!(decoded.rpc.message_buffer_capacity, original.rpc.message_buffer_capacity);
+    assert!(matches!(decoded.rpc.batch_config, RpcBatchRequestConfig::Limit(4)));
+    assert_eq!(decoded.rpc.rate_limit, original.rpc.rate_limit);
+    assert_eq!(decoded.rpc.rate_limit_whitelisted_ips, original.rpc.rate_limit_whitelisted_ips);
+    assert_eq!(
+        decoded.rpc.rate_limit_trust_proxy_headers,
+        original.rpc.rate_limit_trust_proxy_headers
+    );
+    assert_eq!(decoded.impl_name, original.impl_name);
+    assert_eq!(decoded.impl_version, original.impl_version);
+    assert_eq!(decoded.chain_id, original.chain_id);
+    assert_eq!(decoded.chain_name, original.chain_name);
+    assert_eq!(decoded.chain_type, original.chain_type);
+    assert_eq!(decoded.chain_properties, original.chain_properties);
+    assert_eq!(decoded.is_archive, original.is_archive);
+    assert_eq!(decoded.warp_sync_checkpoint_rpc, original.warp_sync_checkpoint_rpc);
+    assert_eq!(decoded.manual_seal, original.manual_seal);
+    assert_eq!(decoded.offchain_runtime_slots, original.offchain_runtime_slots);
+    assert_eq!(decoded.filter_seed, original.filter_seed);
+    assert_eq!(decoded.hasher_seed, original.hasher_seed);
+    let spec = decoded.chain_spec().unwrap();
+    assert_eq!(spec.id(), "finney");
+    assert_eq!(spec.name(), "Finney");
+    assert_eq!(spec.chain_type(), ChainType::Custom(String::from("Bittensor")));
+    let _ = ServingConfiguration::decode(&[]).unwrap_err();
     let mut trailing = encoded;
     trailing.push(0);
-    let _ = decode_configuration(&trailing).unwrap_err();
+    let _ = ServingConfiguration::decode(&trailing).unwrap_err();
 }

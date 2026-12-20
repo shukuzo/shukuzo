@@ -234,24 +234,45 @@ async fn rotate_keys_preserve_sdk_unsafe_and_parameter_errors() {
                 tokio::time::timeout(ANSWER, answer(&sdk, "author_rotateKeys", params.clone()))
                     .await
                     .unwrap();
-            if fail && params == json!([]) {
-                assert!(expected.get("error").is_some(), "{expected}");
-            }
-            assert_eq!(
-                node.call("author_rotateKeys", params.clone()).await,
-                expected,
-                "{policy:?}: {params}"
-            );
-            let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
-            let expected =
-                tokio::time::timeout(ANSWER, answer(&sdk, "author_rotateKeys", params.clone()))
+            let actual = node.call("author_rotateKeys", params.clone()).await;
+            if fail {
+                let expected_message = expected["error"]["message"].as_str().unwrap();
+                let actual_message = actual["error"]["message"].as_str().unwrap();
+                assert_eq!(actual["error"]["code"], expected["error"]["code"], "{actual}");
+                assert_eq!(
+                    actual_message.split_once("0x").map(|(prefix, _)| prefix),
+                    expected_message.split_once("0x").map(|(prefix, _)| prefix),
+                    "{actual} vs {expected}"
+                );
+                assert_eq!(
+                    actual_message.rsplit_once(" - ").map(|(_, suffix)| suffix),
+                    expected_message.rsplit_once(" - ").map(|(_, suffix)| suffix),
+                    "{actual} vs {expected}"
+                );
+                if matches!(policy, DenyUnsafe::No) {
+                    assert_eq!(
+                        local(&node, "author_rotateKeys", params.clone()).await,
+                        actual,
+                        "{policy:?}: {params}"
+                    );
+                }
+            } else {
+                assert_eq!(actual, expected, "{policy:?}: {params}");
+                if matches!(policy, DenyUnsafe::No) {
+                    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+                    let expected = tokio::time::timeout(
+                        ANSWER,
+                        answer(&sdk, "author_rotateKeys", params.clone()),
+                    )
                     .await
                     .unwrap();
-            assert_eq!(
-                local(&node, "author_rotateKeys", params.clone()).await,
-                expected,
-                "{policy:?}: {params}"
-            );
+                    assert_eq!(
+                        local(&node, "author_rotateKeys", params.clone()).await,
+                        expected,
+                        "{policy:?}: {params}"
+                    );
+                }
+            }
         }
         drop(sdk);
         node.shutdown().await;

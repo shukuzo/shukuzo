@@ -1,4 +1,6 @@
 //! The initialized state used by pending calls and account reads.
+use std::sync::Arc;
+
 use frame_decode::constants::ConstantTypeInfo as _;
 use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -11,22 +13,24 @@ use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::Header as _;
 use sp_runtime::{ApplyExtrinsicResult, Digest, ExtrinsicInclusionMode, OpaqueExtrinsic};
 
-use crate::pool::Ready;
 use crate::rpc::RpcError;
 use crate::rpc::eth::EthError;
 use crate::rpc::eth::runtime::Execution;
+use crate::rpc::remote::services::RemoteTransaction;
 use crate::service::engines;
 
 const CORE_WITH_INCLUSION_MODE: u32 = 5;
+
 pub(crate) fn apply(
     state: &mut Execution<'_>,
+    parent_header: &Header,
     timing: &Timing,
-    ready: &Ready,
+    ready: &[Arc<RemoteTransaction>],
     shield: stp_shield::ShieldKeystorePtr,
 ) -> Result<(), RpcError> {
     let (digest, data) = timing.inherents(shield)?;
-    let (parent_number, parent) = state.selection().at();
-    let Some(number) = parent_number.checked_add(1) else {
+    let parent = parent_header.hash();
+    let Some(number) = parent_header.number.checked_add(1) else {
         return Err(crate::rpc::eth::runtime::error("pending block number overflows"));
     };
     let header =
@@ -48,7 +52,7 @@ pub(crate) fn apply(
         apply_one(state, ext)?;
     }
     if matches!(inclusion, ExtrinsicInclusionMode::AllExtrinsics) {
-        for tx in ready.transactions() {
+        for tx in ready {
             apply_one(state, tx.data())?;
         }
     }
@@ -121,12 +125,7 @@ pub(crate) fn timing(
             None => return Err(RpcError::from(EthError::PendingState)),
         }
     } else if state.api(b"AuraApi").is_some() {
-        state
-            .selection()
-            .code()
-            .aura_slot_duration()
-            .map_err(crate::rpc::eth::runtime::error)?
-            .as_millis()
+        state.execute::<u64>("AuraApi_slot_duration", &[])?
     } else {
         return Err(RpcError::from(EthError::PendingState));
     };
@@ -141,9 +140,9 @@ pub(crate) fn timing(
     Ok(Timing { babe, slot, timestamp, reusable })
 }
 
-fn earliest_timestamp(state: &Execution<'_>) -> Result<u64, RpcError> {
-    let metadata = state.selection().code().metadata().map_err(crate::rpc::eth::runtime::error)?;
-    let metadata = &metadata.original().1;
+fn earliest_timestamp(state: &mut Execution<'_>) -> Result<u64, RpcError> {
+    let metadata = state.metadata()?;
+    let metadata = &metadata.1;
     let constant = match metadata {
         RuntimeMetadata::V14(version) => version.constant_info("Timestamp", "MinimumPeriod"),
         RuntimeMetadata::V15(version) => version.constant_info("Timestamp", "MinimumPeriod"),
@@ -168,8 +167,13 @@ fn earliest_timestamp(state: &Execution<'_>) -> Result<u64, RpcError> {
     .map_err(crate::rpc::eth::runtime::error)?;
     let mut constant_bytes = constant.bytes;
     let minimum = u64::decode_all(&mut constant_bytes).map_err(crate::rpc::eth::runtime::error)?;
-    let parent =
-        engines::timestamp(&state.captured().state).map_err(crate::rpc::eth::runtime::error)?;
+    let key = [sp_core::hashing::twox_128(b"Timestamp"), sp_core::hashing::twox_128(b"Now")];
+    let parent = match state.storage(key.as_flattened())? {
+        Some(bytes) => {
+            u64::decode_all(&mut bytes.as_slice()).map_err(crate::rpc::eth::runtime::error)?
+        }
+        None => 0,
+    };
     // reason: the sum is only compared with a slot start, which a saturated sum exceeds as the
     // true sum would.
     Ok(parent.saturating_add(minimum))

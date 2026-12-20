@@ -315,6 +315,10 @@ async fn runtime_methods_under_exhausted_offchain_slots_never_freeze_serving_thr
         )
         .await;
     assert_eq!(removed["result"], json!([]), "{removed}");
+    let mut rpc_slot_permits = Vec::new();
+    while let Ok(permit) = Arc::clone(node.rpc.runtime_slots()).try_acquire_owned() {
+        rpc_slot_permits.push(permit);
+    }
     let mut blocked = Vec::new();
     for _ in 0..4 {
         let nonce_socket = send_request(address, &nonce_body).await;
@@ -351,6 +355,7 @@ async fn runtime_methods_under_exhausted_offchain_slots_never_freeze_serving_thr
         "runtime calls must still be waiting on the off-chain slots"
     );
 
+    drop(rpc_slot_permits);
     {
         let (lock, condvar) = &*release;
         *lock.lock() = true;

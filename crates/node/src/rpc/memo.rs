@@ -413,6 +413,10 @@ impl Memo {
         Either::Right(self.answer_waiting(key, entry, response, prepare))
     }
 
+    pub(crate) fn contains(&self, key: &Key) -> bool {
+        self.entries.lock().kept(key).is_some()
+    }
+
     pub(crate) fn serving(&self) -> &Arc<Semaphore> {
         &self.pool
     }
@@ -546,7 +550,9 @@ impl Memo {
             // reason: the abort that cancelled the job was made after the phase became abandoned.
             let outcome = match work.await {
                 Ok(Some(executed)) => {
-                    running.memo.count(crate::probe::Site::Executed, 1);
+                    if counts_as_execution(&executed) {
+                        running.memo.count(crate::probe::Site::Executed, 1);
+                    }
                     match executed {
                         Ok(answer) => {
                             let answer = running
@@ -586,6 +592,14 @@ impl Memo {
 enum Entry {
     Kept(bytes::Bytes),
     Waiting { receiver: watch::Receiver<Publication>, producer: Option<Running> },
+}
+
+fn counts_as_execution(executed: &Result<bytes::Bytes, Box<sp_blockchain::Error>>) -> bool {
+    executed.is_ok()
+        || matches!(
+            executed.as_ref().err().map(Box::as_ref),
+            Some(sp_blockchain::Error::Execution(_))
+        )
 }
 
 fn admit(response: Option<Output<'_>>, answer: &bytes::Bytes) -> Result<(), Failure> {

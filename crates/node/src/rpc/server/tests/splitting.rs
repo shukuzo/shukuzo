@@ -30,18 +30,11 @@ async fn changes_no_answer() {
                 .map_err(|error| crate::rpc::RpcError::Refuse(Box::new(error)))
         })
         .unwrap();
-    #[expect(
-        clippy::disallowed_types,
-        reason = "start takes a weak store handle; this server has no store"
-    )]
-    let store = std::sync::Weak::new();
-    let served = server::start(
-        &store,
+    let served = server::start_serving(
         server::bind(&config, core::num::NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
-        module,
-        Vec::new(),
+        crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
         None,
         Arc::new(tokio::sync::Semaphore::new(4)),
         crate::sockets::FIRST_REQUEST,

@@ -4,6 +4,7 @@ use jsonrpsee::Extensions;
 use parity_scale_codec::Decode;
 use serde_json::Value;
 use shukuzo_store::ethereum::{Scope, Target};
+use sp_blockchain::HeaderBackend as _;
 use sp_core::{H160, H256, U256};
 
 use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
@@ -39,7 +40,9 @@ pub(crate) async fn by_number(
     selector: &BlockNumberOrHash,
     index: Index,
 ) -> Result<Option<Value>, RpcError> {
-    let (block_hash, complete) = crate::rpc::eth::block::selected(calls, selector)?;
+    let target = *selector;
+    let (block_hash, complete) =
+        calls.read(move |calls| crate::rpc::eth::block::selected(&calls, &target)).await?;
     at(calls, extensions, &block_hash, complete, index.get(), None).await
 }
 
@@ -49,16 +52,16 @@ pub(crate) async fn by_hash(
     extensions: &Extensions,
     hash: &H256,
 ) -> Result<Option<Value>, RpcError> {
-    let Some((native, index)) = occurrence(calls, hash)? else { return Ok(None) };
-    let answer = at(
-        calls,
-        extensions,
-        &native,
-        crate::rpc::eth::block::digest_at(calls, &native)?,
-        index,
-        Some(hash),
-    )
-    .await?;
+    let tx_hash = *hash;
+    let found = calls
+        .read(move |calls| {
+            let Some((native, index)) = occurrence(&calls, &tx_hash)? else { return Ok(None) };
+            let digest = crate::rpc::eth::block::digest_at(&calls, &native)?;
+            Ok(Some((native, index, digest)))
+        })
+        .await?;
+    let Some((native, index, digest)) = found else { return Ok(None) };
+    let answer = at(calls, extensions, &native, digest, index, Some(hash)).await?;
     let answer = answer
         .ok_or(EthError::Internal("Ethereum occurrence is missing its included transaction"))?;
     Ok(Some(answer))
@@ -72,9 +75,12 @@ pub(crate) async fn at(
     index: usize,
     expected: Option<&H256>,
 ) -> Result<Option<Value>, RpcError> {
+    let target = *block_hash;
     let block = match complete {
         Some(Either::Right(block)) => Some(block),
-        Some(Either::Left(_)) | None => stored::block(calls, block_hash)?,
+        Some(Either::Left(_)) | None => {
+            calls.read(move |calls| stored::block(&calls, &target)).await?
+        }
     };
     let Some(block) = block else { return Ok(None) };
     let transaction = block.transactions.get(index);
@@ -86,7 +92,7 @@ pub(crate) async fn at(
             crate::rpc::eth::fee::at(calls, extensions, block_hash).await?.charged(transaction)
         }
     };
-    let statuses = stored::statuses(calls, block_hash)?;
+    let statuses = calls.read(move |calls| stored::statuses(&calls, &target)).await?;
     let status = statuses
         .get(index)
         .ok_or(EthError::Internal("Ethereum transaction status is unavailable"))?;

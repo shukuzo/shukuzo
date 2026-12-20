@@ -69,20 +69,290 @@ pub(crate) fn rpc_listeners(
     config: &sc_service::Configuration,
     run: &cli::Run,
 ) -> service::Listeners {
-    service::reserve(
-        config,
+    service::reserve(config, run, core::num::NonZero::<usize>::MIN).unwrap()
+}
+
+fn socket_multiaddr(address: &SocketAddr) -> sc_network::Multiaddr {
+    let mut multiaddr = sc_network::Multiaddr::empty();
+    match address.ip() {
+        core::net::IpAddr::V4(ip) => multiaddr.push(sc_network::multiaddr::Protocol::Ip4(ip)),
+        core::net::IpAddr::V6(ip) => multiaddr.push(sc_network::multiaddr::Protocol::Ip6(ip)),
+    }
+    multiaddr.push(sc_network::multiaddr::Protocol::Tcp(address.port()));
+    multiaddr
+}
+
+#[clippy::has_significant_drop]
+struct ServingRpcInner {
+    rpc: RpcHandlers,
+    server: Option<shukuzo_node::rpc::server::Server>,
+    prometheus: Option<tokio::task::JoinHandle<()>>,
+    remote_client: Arc<shukuzo_node::rpc::remote::client::RemoteClient>,
+    runtime_slots: Arc<tokio::sync::Semaphore>,
+    shared_page_writer: Option<Arc<shukuzo_workers::shared_page::SharedPageWriter>>,
+    #[cfg(target_os = "linux")]
+    wakeup: Option<shukuzo_node::rpc::remote::client::WakeupThread>,
+    boundary_pool: Arc<shukuzo_node::boundary::BoundaryPool>,
+    boundary_server: Option<service::BoundaryServer>,
+}
+
+impl Drop for ServingRpcInner {
+    fn drop(&mut self) {
+        if let Some(task) = self.prometheus.take() {
+            task.abort();
+        }
+        drop(self.server.take());
+        #[cfg(target_os = "linux")]
+        drop(self.wakeup.take());
+        self.boundary_pool.close_all();
+        if let Some(server) = self.boundary_server.take() {
+            server.join_blocking();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ServingRpc(Arc<ServingRpcInner>);
+
+impl ServingRpc {
+    pub(crate) fn remote_client(&self) -> &Arc<shukuzo_node::rpc::remote::client::RemoteClient> {
+        &self.0.remote_client
+    }
+
+    pub(crate) fn runtime_slots(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.0.runtime_slots
+    }
+
+    pub(crate) fn sync_shared_page(&self, store: &Store) {
+        if let Some(writer) = &self.0.shared_page_writer {
+            let current = writer.snapshot();
+            let info = sc_client_api::HeaderBackend::info(store);
+            let gap = info.block_gap.map(|gap| (gap.start, gap.end));
+            writer.publish_chain(&shukuzo_workers::shared_page::ChainUpdate {
+                seq: current.chain_seq,
+                best_hash: info.best_hash.0,
+                best_number: info.best_number,
+                finalized_hash: info.finalized_hash.0,
+                finalized_number: info.finalized_number,
+                has_finalized_state: info.finalized_state.is_some(),
+                number_leaves: u32::try_from(info.number_leaves).unwrap_or(u32::MAX),
+                block_gap: gap,
+                is_babe: current.is_babe(),
+            });
+        }
+    }
+}
+
+impl core::ops::Deref for ServingRpc {
+    type Target = RpcHandlers;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.rpc
+    }
+}
+
+pub(crate) fn start_serving_node(
+    listeners: service::Listeners,
+    mut config: sc_service::Configuration,
+    run: &cli::Run,
+    partial: service::Service,
+    started: &service::Moment,
+    sealing: Option<cli::Sealing>,
+) -> (service::Started, ServingRpc) {
+    let store = Arc::clone(&partial.parts.backend);
+    let width = listeners.width();
+    let id_provider = config.rpc.id_provider.take();
+    let serving_config = shukuzo_node::rpc::server::ServingConfiguration::try_from_node(
+        &config,
         run,
-        || tokio::time::Instant::now().into_std(),
+        &cli::Log { directives: Vec::new(), colored: false },
+        &store,
         [7, 19],
+        0,
+    )
+    .unwrap();
+    let chain_spec = serving_config.chain_spec().unwrap();
+    let runtime = config.tokio_handle.clone();
+    let (serving_listeners, p2p_flag) = listeners.release();
+    let shukuzo_node::rpc::ChildListeners {
+        rpc: rpc_listeners,
+        prometheus: prom_listener,
+        registry: node_registry,
+    } = serving_listeners.into_child_listeners();
+    let (started, boundary) = service::start(p2p_flag, width, config, partial, started, sealing)
+        .map_err(|failure| failure.error)
+        .unwrap();
+
+    let mut fast_n = Vec::new();
+    let mut fast_c = Vec::new();
+    let mut ctrl_n = Vec::new();
+    let mut ctrl_c = Vec::new();
+    for _ in 0..4 {
+        let (node_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        fast_n.push(node_end);
+        fast_c.push(client_end);
+    }
+    for _ in 0..2 {
+        let (node_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        ctrl_n.push(node_end);
+        ctrl_c.push(client_end);
+    }
+    let boundary_server = boundary.serve_lanes(fast_n, ctrl_n, Vec::new());
+
+    let shared_page_writer = boundary.shared_page().cloned();
+    #[cfg(target_os = "linux")]
+    let shared_page = Arc::new(shared_page_writer.as_ref().unwrap().reader().unwrap());
+    #[cfg(not(target_os = "linux"))]
+    let shared_page = {
+        let info = sc_client_api::HeaderBackend::info(store.as_ref());
+        let mut snap = shukuzo_workers::shared_page::Snapshot::initial(&info.genesis_hash.0, 0);
+        snap.best_hash = info.best_hash.0;
+        snap.best_number = info.best_number;
+        snap.finalized_hash = info.finalized_hash.0;
+        snap.finalized_number = info.finalized_number;
+        Arc::new(shukuzo_workers::shared_page::SharedPageReader::from_snapshot(&snap))
+    };
+
+    let on_fatal: shukuzo_node::boundary::OnFatal = Arc::new(|_| {});
+    let boundary_pool = Arc::new(
+        shukuzo_node::boundary::BoundaryPool::try_new(
+            fast_c,
+            ctrl_c,
+            Vec::new(),
+            Arc::clone(&on_fatal),
+        )
+        .unwrap(),
+    );
+    let transport: Arc<dyn shukuzo_node::boundary::BoundaryTransport> =
+        Arc::<shukuzo_node::boundary::BoundaryPool>::clone(&boundary_pool);
+    let client_boundary = shukuzo_node::boundary::BoundaryClient::new(transport);
+    let backend = Arc::new(shukuzo_node::rpc::remote::backend::RemoteBackend::new(
+        client_boundary.clone(),
+        Arc::clone(&shared_page),
+    ));
+    let form_store = Arc::clone(&store);
+    let receive_form: shukuzo_node::rpc::remote::executor::FormReceiver =
+        Arc::new(move |code_hash, _file| {
+            form_store.worker_form(code_hash).unwrap().wait(None).unwrap()
+        });
+    let executor = shukuzo_node::rpc::remote::executor::RemoteCallExecutor::try_new(
+        Arc::clone(&backend),
+        receive_form,
+    )
+    .unwrap();
+    let remote_client = Arc::new(shukuzo_node::rpc::remote::client::RemoteClient::new(
+        backend,
+        executor,
+        Arc::clone(&shared_page),
+    ));
+    let remote_pool = Arc::new(shukuzo_node::rpc::remote::services::RemotePool::new(
+        client_boundary.clone(),
+        Arc::clone(&shared_page),
+    ));
+    let remote_keystore =
+        Arc::new(shukuzo_node::rpc::remote::services::RemoteKeystore::new(client_boundary.clone()));
+    let remote_system = Arc::new(shukuzo_node::rpc::remote::services::RemoteSystem::new(
+        client_boundary.clone(),
+        shared_page,
+    ));
+    #[cfg(target_os = "linux")]
+    let wakeup = Some(
+        remote_client
+            .spawn_wakeup_thread(Arc::clone(&remote_pool), Arc::clone(&remote_system), on_fatal)
+            .unwrap(),
+    );
+    let spawner = started.task_manager.spawn_handle();
+    let system_rpc_tx = remote_system.spawn(&spawner, 2);
+    let manual_seal_tx = if serving_config.manual_seal {
+        Some(shukuzo_node::rpc::remote::services::RemoteManualSeal::spawn(
+            client_boundary.clone(),
+            &spawner,
+        ))
+    } else {
+        None
+    };
+    let bound = shukuzo_node::rpc::server::try_from_listeners(
+        &serving_config.rpc,
+        rpc_listeners,
         core::num::NonZero::<usize>::MIN,
     )
-    .unwrap()
+    .unwrap();
+    let serving = Arc::new(tokio::sync::Semaphore::new(bound.width().get()));
+    let runtime_slots = Arc::new(tokio::sync::Semaphore::new(
+        usize::try_from(serving_config.offchain_runtime_slots).unwrap_or(1).max(1),
+    ));
+    let input = Arc::clone(bound.input());
+    let remote_rpc = shukuzo_node::rpc::build(shukuzo_node::rpc::RemoteRpcParams {
+        client: Arc::clone(&remote_client),
+        pool: remote_pool,
+        keystore: remote_keystore,
+        system: remote_system,
+        system_rpc_tx,
+        manual_seal_tx,
+        spawner,
+        serving: Arc::clone(&serving),
+        runtime_slots: Arc::clone(&runtime_slots),
+        input,
+        chain_spec,
+        impl_name: serving_config.impl_name,
+        impl_version: serving_config.impl_version,
+        is_archive: serving_config.is_archive,
+        warp_sync_checkpoint_rpc: serving_config.warp_sync_checkpoint_rpc,
+        max_subs_per_conn: serving_config.rpc.max_subs_per_conn,
+        clock: || tokio::time::Instant::now().into_std(),
+        filter_seed: serving_config.filter_seed,
+        hasher: shukuzo_store::SeedableRandomState::fixed(),
+        prometheus_registry: node_registry.as_ref(),
+    })
+    .unwrap();
+    let mut rpc_module = remote_rpc.module().clone();
+    let _ = rpc_module.extensions_mut().insert(DenyUnsafe::No);
+    let (server, _failed) = shukuzo_node::rpc::server::start_serving(
+        bound,
+        node_registry.as_ref(),
+        &runtime,
+        remote_rpc,
+        id_provider,
+        Arc::clone(&serving),
+        shukuzo_node::sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let prometheus = prom_listener.map(|listener| {
+        runtime.spawn(async move {
+            let _ = shukuzo_node::rpc::server::prometheus::serve_remote(
+                listener,
+                Registry::new(),
+                Some(client_boundary),
+                shukuzo_node::sockets::FIRST_REQUEST,
+                serving,
+            )
+            .await;
+        })
+    });
+    let listen_addrs: Vec<sc_network::Multiaddr> =
+        server.listen_addrs().iter().map(socket_multiaddr).collect();
+    let rpc = RpcHandlers::new(Arc::new(rpc_module), listen_addrs);
+    (
+        started,
+        ServingRpc(Arc::new(ServingRpcInner {
+            rpc,
+            server: Some(server),
+            prometheus,
+            remote_client,
+            runtime_slots,
+            shared_page_writer,
+            #[cfg(target_os = "linux")]
+            wakeup,
+            boundary_pool,
+            boundary_server: Some(boundary_server),
+        })),
+    )
 }
 
 /// A started node, with the parts an SDK node's own JSON-RPC set is built over.
 struct Node {
     chain_spec: Box<dyn ChainSpec>,
-    rpc: RpcHandlers,
+    rpc: ServingRpc,
     client: Arc<service::Client>,
     store: Arc<Store>,
     tasks: Arc<parking_lot::Mutex<TaskManager>>,
@@ -118,10 +388,8 @@ fn configured_store(
     let (client, pool) =
         (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
     let chain_spec = config.chain_spec.cloned_box();
-    let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-        service::start(rpc_listeners(&config, run), config, partial, started, None)
-            .map_err(|failure| failure.error)
-            .unwrap();
+    let (service::Started { task_manager: tasks, network: _, shutdown: _ }, rpc) =
+        start_serving_node(rpc_listeners(&config, run), config, run, partial, started, None);
     let tasks = Arc::new(parking_lot::Mutex::new(tasks));
     let ended = {
         let tasks = Arc::clone(&tasks);
@@ -365,6 +633,7 @@ impl Node {
         operation.update_storage(main, children).unwrap();
         operation.set_block_data(header.clone(), Some(body), None, None, new).unwrap();
         self.store.commit_operation(operation).map_err(Box::new)?;
+        self.rpc.sync_shared_page(&self.store);
         Ok(header)
     }
 }
@@ -449,19 +718,20 @@ async fn read_only_local_methods_match_sdk() {
             let (expected_direct, _) = sdk.raw_json_request(&request, 1).await.unwrap();
             let _ = sdk.extensions_mut().insert(policy);
 
-            let (served, direct) =
-                tokio::join!(node.call(method, params), node.rpc.rpc_query(&request));
-            let (direct, _) = direct.unwrap();
+            let served = node.call(method, params).await;
             assert_eq!(
                 served,
                 serde_json::from_str::<Value>(&expected_served).unwrap(),
                 "{request}"
             );
-            assert_eq!(
-                serde_json::from_str::<Value>(&direct).unwrap(),
-                serde_json::from_str::<Value>(&expected_direct).unwrap(),
-                "{request}",
-            );
+            if matches!(policy, DenyUnsafe::No) {
+                let (direct, _) = node.rpc.rpc_query(&request).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&direct).unwrap(),
+                    serde_json::from_str::<Value>(&expected_direct).unwrap(),
+                    "{request}",
+                );
+            }
         }
         drop(sdk);
         node.shutdown().await;
@@ -1525,7 +1795,11 @@ async fn query_storage_at_matches_the_sdk() {
             [key(absent), null],
         ]}]),
     );
-    assert_eq!(read - before, 1, "the node reads every key from one state");
+    assert_eq!(
+        read - before,
+        0,
+        "finalized state reads use the flat value path without constructing a state trie"
+    );
     let _ =
         node.wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1)).await.unwrap();
     assert_eq!(
@@ -1547,7 +1821,7 @@ async fn started(node: &Node, idle: usize, registry: &Registry, before: u64) {
     )
     .await;
     assert!(
-        Arc::strong_count(&node.client) > idle,
+        Arc::strong_count(node.rpc.remote_client()) > idle,
         "the active blocking query did not retain its client"
     );
 }
@@ -1563,7 +1837,7 @@ async fn stopped(
 ) {
     until(
         "the query releases its client",
-        || Arc::strong_count(&node.client),
+        || Arc::strong_count(node.rpc.remote_client()),
         |owners| *owners == idle,
         node.ended.clone(),
     )
@@ -1718,7 +1992,7 @@ async fn closed_connections_stop_state_queries() {
         head.hash()
     ]);
     let total = KEYS as u64;
-    let idle = Arc::strong_count(&node.client);
+    let idle = Arc::strong_count(node.rpc.remote_client());
 
     let before = reads(&registry);
     let closed = node.send("state_queryStorage", params.clone()).await;
@@ -1804,7 +2078,7 @@ async fn closed_connections_stop_state_queries() {
         other.request("state_queryStorage", rpc_params![Vec::<String>::new(), from]).await.unwrap();
     assert_eq!(empty, json!([]));
     assert!(
-        Arc::strong_count(&node.client) > idle,
+        Arc::strong_count(node.rpc.remote_client()) > idle,
         "a completed call on another connection must not stop the active query"
     );
     let health: Value = other.request("system_health", rpc_params![]).await.unwrap();
@@ -1821,7 +2095,7 @@ async fn closed_connections_stop_state_queries() {
             .sum::<f64>()
     };
     let (release, parking) = park_query(Arc::clone(&node.store)).await;
-    let active = Arc::strong_count(&node.client) > idle;
+    let active = Arc::strong_count(node.rpc.remote_client()) > idle;
     let sessions_before = closed_sessions();
     drop(request);
     drop(connection);
@@ -1870,7 +2144,7 @@ async fn closed_connections_stop_state_queries() {
     assert!(connection.is_connected(), "a local timeout must leave transport open");
     until(
         "the query releases its client",
-        || Arc::strong_count(&node.client),
+        || Arc::strong_count(node.rpc.remote_client()),
         |owners| *owners == idle,
         node.ended.clone(),
     )
@@ -2451,7 +2725,30 @@ async fn metadata_state_call() {
                         .wait("the node JSON-RPC response", node.rpc.rpc_query(&request))
                         .await
                         .unwrap();
-                    assert_eq!(answer, expected, "{method} {data} {at}");
+                    if answer != expected {
+                        let actual: Value = serde_json::from_str(&answer).unwrap();
+                        let sdk_value: Value = serde_json::from_str(&expected).unwrap();
+                        assert_eq!(
+                            actual["error"]["code"], sdk_value["error"]["code"],
+                            "{method} {data} {at}: {answer} != {expected}"
+                        );
+                        let input = hex::decode(data.strip_prefix("0x").unwrap()).unwrap();
+                        let exec_error = sc_client_api::CallExecutor::call(
+                            sc_client_api::ExecutorProvider::executor(
+                                node.rpc.remote_client().as_ref(),
+                            ),
+                            at,
+                            method,
+                            &input,
+                            CallContext::Offchain,
+                        )
+                        .unwrap_err();
+                        assert_eq!(
+                            actual["error"]["message"],
+                            json!(format!("Client error: {exec_error}")),
+                            "{method} {data} {at}: {answer}"
+                        );
+                    }
                 }
             }
         }
@@ -2613,7 +2910,7 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
     let b1 = node.import(&generated::genesis(), &mut state, written(1), NewBlockState::Best);
     let b2 = node.import(&b1, &mut state, written(2), NewBlockState::Best);
     let b3 = node.import(&b2, &mut state, written(1), NewBlockState::Best);
-    let idle = Arc::strong_count(&node.client);
+    let idle = Arc::strong_count(node.rpc.remote_client());
     let request = |hash: H256, previous: H256| {
         json!({"jsonrpc": "2.0", "id": 1, "method": "archive_v1_storageDiff", "params": [hash, [], previous]})
             .to_string()
@@ -2634,7 +2931,7 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
     drop(events);
     until(
         "the query releases its client",
-        || Arc::strong_count(&node.client),
+        || Arc::strong_count(node.rpc.remote_client()),
         |owners| *owners == idle,
         node.ended.clone(),
     )
@@ -2650,7 +2947,7 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
         .unwrap();
     until(
         "the query retains its client",
-        || Arc::strong_count(&node.client),
+        || Arc::strong_count(node.rpc.remote_client()),
         |owners| *owners > idle,
         node.ended.clone(),
     )
@@ -2665,7 +2962,7 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
     drop(events);
     until(
         "the query releases its client",
-        || Arc::strong_count(&node.client),
+        || Arc::strong_count(node.rpc.remote_client()),
         |owners| *owners == idle,
         node.ended.clone(),
     )

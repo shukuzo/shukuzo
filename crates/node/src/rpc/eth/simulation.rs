@@ -14,15 +14,14 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, U256};
 use sp_state_machine::{Backend as _, OverlayedChanges};
 
-use crate::pool::Ready;
 use crate::rpc::concurrency::{Connection, Permits};
 use crate::rpc::eth::pending;
 use crate::rpc::eth::read::block;
 use crate::rpc::eth::runtime::{self, Execution};
 use crate::rpc::eth::wire::{BlockNumberOrHash, TransactionRequest};
 use crate::rpc::memo::{PendingKey, PendingPrefix};
+use crate::rpc::remote::services::{PoolInventory, RemotePool};
 use crate::rpc::{RpcError, RuntimeCalls};
-use crate::service::TransactionPool;
 
 mod abi;
 mod overrides;
@@ -53,7 +52,7 @@ fn with_data(message: String, data: Vec<u8>) -> RpcError {
 
 pub(crate) struct Simulation {
     pub calls: RuntimeCalls,
-    pub pool: Arc<TransactionPool>,
+    pub pool: Arc<RemotePool>,
     pub serving: Arc<tokio::sync::Semaphore>,
     pub input: Arc<Budget>,
     pub shield: stp_shield::ShieldKeystorePtr,
@@ -138,24 +137,18 @@ impl Simulation {
         let hash = if is_pending {
             self.calls.client.info().best_hash
         } else {
-            self.calls
-                .client
-                .block_hash_from_id(&block(&self.calls, selector)?)
-                .map_err(runtime::error)?
-                .ok_or(crate::rpc::eth::EthError::MissingHeader)?
+            self.resolve_block_hash(selector).await?
         };
-        let captured =
-            crate::rpc::eth::read::capture(&self.calls, &hash, "fetch simulation state failed")?;
         let (ready, key) = if is_pending {
-            let Some(ready) = self.pool.ready_for_block(&hash).await else {
+            let Some(ready) =
+                self.pool.ready_for_block(&hash, None).await.map_err(runtime::error)?
+            else {
                 return Err(runtime::error(format!(
                     "pending transaction view unavailable at {hash:#x}"
                 )));
             };
             let key = if self.calls.client.info().best_hash == hash {
-                self.pool
-                    .pending_revision(&ready)
-                    .map(|revision| PendingKey { parent: hash, revision })
+                Some(PendingKey { parent: hash, revision: ready.ready_revision })
             } else {
                 None
             };
@@ -186,9 +179,9 @@ impl Simulation {
             connection.ready().await;
         };
         let calls = self.calls.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run(move || {
             let _permits_guard = (slot, runtime, weight);
-            let mut state = Execution::try_new(&calls, captured)?;
+            let mut state = Execution::try_new(&calls, &hash)?;
             if let Some((ready, timestamp, shield)) = ready {
                 prepare_pending(&mut state, &calls, prefix, &ready, timestamp, shield)?;
             }
@@ -196,6 +189,25 @@ impl Simulation {
         })
         .await
         .map_err(|cause| RpcError::Call(crate::rpc::memo::Failure::Join(Arc::new(cause))))?
+    }
+
+    async fn resolve_block_hash(
+        &self,
+        selector: Option<&BlockNumberOrHash>,
+    ) -> Result<sp_core::H256, RpcError> {
+        let selector = selector.copied();
+        self.calls
+            .read(move |calls| {
+                let Some(hash) = calls
+                    .client
+                    .block_hash_from_id(&block(&calls, selector.as_ref())?)
+                    .map_err(runtime::error)?
+                else {
+                    return Err(RpcError::from(crate::rpc::eth::EthError::MissingHeader));
+                };
+                Ok(hash)
+            })
+            .await
     }
 
     fn try_runtime(&self) -> Result<tokio::sync::OwnedSemaphorePermit, RpcError> {
@@ -217,13 +229,13 @@ fn prepare_pending(
     state: &mut Execution<'_>,
     calls: &RuntimeCalls,
     prefix: Option<PendingPrefix>,
-    ready: &Ready,
+    ready: &PoolInventory,
     timestamp: u64,
     shield: stp_shield::ShieldKeystorePtr,
 ) -> Result<(), RpcError> {
     let parent_header = calls
         .client
-        .header(state.captured().block)
+        .header(state.block())
         .map_err(|source| crate::rpc::eth::EthError::Read {
             message: "Fetch pending parent header failed",
             source: Box::new(source),
@@ -242,7 +254,7 @@ fn prepare_pending(
         (None, _) | (_, None) => None,
     };
     calls.memo.count_pending();
-    pending::apply(state, &timing, ready, shield)?;
+    pending::apply(state, &parent_header, &timing, &ready.transactions, shield)?;
     if let Some((slot, mut target)) = publish {
         *target = Some((slot, state.changes().clone()));
     }
@@ -271,7 +283,7 @@ fn gas_limit(block: Option<Vec<u8>>) -> Result<U256, RpcError> {
 const MULTIPLIER: u64 = 10;
 /// The initial allowance and the block maximum, both bounded by any requested gas.
 fn gas_allowances(
-    state: &mut Execution<'_>,
+    state: &Execution<'_>,
     request: &TransactionRequest,
     limit: &U256,
 ) -> Result<(U256, U256), RpcError> {
@@ -286,7 +298,7 @@ fn gas_allowances(
         }
         return Ok((gas, gas));
     }
-    let supported = state.exports("EthereumRuntimeRPCApi_gas_limit_multiplier_support")?;
+    let supported = state.exports("EthereumRuntimeRPCApi_gas_limit_multiplier_support");
     let allowance = if supported { maximum } else { *limit };
     Ok((allowance, maximum))
 }
@@ -296,8 +308,7 @@ fn estimate(state: &mut Execution<'_>, request: &TransactionRequest) -> Result<U
     let version = version(state)?;
     let limit = gas_limit(
         state
-            .captured()
-            .state
+            .base_state()
             .storage(&shukuzo_core::block::ethereum::CURRENT_BLOCK)
             .map_err(runtime::error)?,
     )?;

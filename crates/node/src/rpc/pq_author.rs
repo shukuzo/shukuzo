@@ -1,15 +1,13 @@
 //! Subtensor's `node/src/pq_author_rpc.rs` and `node/src/pq_keystore.rs` at c105acbefb (Apache-2.0).
 
-use std::sync::Arc;
-
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{Extensions, RpcModule};
-use parity_scale_codec::Encode as _;
 use serde::Deserialize;
 use sp_core::Bytes;
 use sp_core::crypto::{AccountId32, ExposeSecret as _, SecretString, Ss58Codec as _};
 
-use crate::service::keystore::{Keys, Role};
+use crate::boundary::wire::{PqGenerateKeysRequest, WireError};
+use crate::boundary::{BoundaryClient, BoundaryError};
 
 #[derive(Deserialize)]
 struct Arguments {
@@ -25,11 +23,11 @@ struct Arguments {
 )]
 pub(crate) fn register<Context: Send + Sync + 'static>(
     module: &mut RpcModule<Context>,
-    keys: Arc<Keys>,
+    boundary: BoundaryClient,
 ) -> Result<(), sc_service::Error> {
     let _ = module
         .register_blocking_method("author_generatePqConsensusKeys", move |params, _, extensions| {
-            generate(&keys, &params, &extensions).map_err(|error| *error)
+            generate(&boundary, &params, &extensions).map_err(|error| *error)
         })
         .map_err(crate::rpc::application)?;
     Ok(())
@@ -65,7 +63,7 @@ fn payout(account: &str) -> Result<AccountId32, Box<ErrorObjectOwned>> {
 }
 
 fn generate(
-    keys: &Keys,
+    boundary: &BoundaryClient,
     params: &Params<'_>,
     extensions: &Extensions,
 ) -> Result<Bytes, Box<ErrorObjectOwned>> {
@@ -77,40 +75,37 @@ fn generate(
         })
     })?;
     sc_rpc_api::check_if_safe(extensions).map_err(ErrorObjectOwned::from)?;
-    let suri = args.suri.as_ref().map(|value| value.expose_secret().as_str());
     let name = args.scheme.as_deref().unwrap_or("ml-dsa-44");
-    let Some(algorithm) =
+    let Some(&(scheme, _)) =
         crate::service::keystore::SCHEMES.iter().find(|(_, label)| *label == name)
     else {
         return Err(Box::new(error("unsupported PQ consensus scheme")));
     };
     let account = payout(&args.account)?;
-    if let Some(base) = suri {
+    if let Some(secret) = &args.suri {
         #[expect(
             clippy::disallowed_methods,
             reason = "Subtensor rejects all Unicode whitespace in a blank secret URI"
         )]
-        if base.trim().is_empty() {
+        if secret.expose_secret().trim().is_empty() {
             return Err(Box::new(error(
                 "secret URI cannot be empty; omit suri to generate random keys",
             )));
         }
     }
-    let aura = keys
-        .generate(Role::Aura, algorithm, suri)
-        .map_err(|source| error(format!("generate Aura key: {source}")))?;
-    let grandpa = keys.generate(Role::Grandpa, algorithm, suri).map_err(error)?;
-    if aura == grandpa {
-        return Err(Box::new(error("derived Aura and GRANDPA keys must be distinct")));
-    }
-    let Some(aura_proof) = keys.proof(Role::Aura, &aura, account.as_ref()).map_err(error)? else {
-        return Err(Box::new(error("generated Aura key is unavailable")));
+    let request = PqGenerateKeysRequest {
+        suri: args.suri.as_ref().map(|secret| String::from(secret.expose_secret().as_str())),
+        scheme,
+        account: <[u8; crate::boundary::wire::ACCOUNT_BYTES]>::from(account),
     };
-    let Some(grandpa_proof) =
-        keys.proof(Role::Grandpa, &grandpa, account.as_ref()).map_err(error)?
-    else {
-        return Err(Box::new(error("generated GRANDPA key is unavailable")));
-    };
-    // plainstyle-allow(wide-tuple): Subtensor defines this SCALE tuple as the RPC result.
-    Ok(Bytes((aura, grandpa, aura_proof, grandpa_proof).encode()))
+    let encoded = boundary.call(request).map_err(|failure| match failure {
+        BoundaryError::Remote(WireError::UnsafeDenied) => {
+            Box::new(ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError))
+        }
+        BoundaryError::Frame(_)
+        | BoundaryError::ReadOnly
+        | BoundaryError::Remote(_)
+        | BoundaryError::Unsupported => Box::new(error(failure)),
+    })?;
+    Ok(Bytes(encoded))
 }

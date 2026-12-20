@@ -352,14 +352,19 @@ async fn babe_authorship_preserves_sdk_policy_in_babe_mode() {
         for params in [json!([]), json!({}), json!([1])] {
             let actual = started.call("babe_epochAuthorship", params.clone()).await;
             assert_eq!(actual, sdk.answer(params.clone()).await, "{flag}");
-            let _ = sdk.module.extensions_mut().insert(DenyUnsafe::No);
-            let request = json!({
-                "jsonrpc": "2.0", "id": 1, "method": "babe_epochAuthorship", "params": params,
-            })
-            .to_string();
-            let (local, _) = started.node.rpc.rpc_query(&request).await.unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&local).unwrap(), sdk.answer(params).await);
-            let _ = sdk.module.extensions_mut().insert(policy);
+            if matches!(policy, DenyUnsafe::No) {
+                let _ = sdk.module.extensions_mut().insert(DenyUnsafe::No);
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "babe_epochAuthorship", "params": params,
+                })
+                .to_string();
+                let (local, _) = started.node.rpc.rpc_query(&request).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&local).unwrap(),
+                    sdk.answer(params).await
+                );
+                let _ = sdk.module.extensions_mut().insert(policy);
+            }
         }
         let methods = started.call("rpc_methods", json!([])).await;
         assert!(

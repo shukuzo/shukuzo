@@ -61,6 +61,8 @@ fn decode(mut encoded: &[u8], tag: u32) -> Vec<u8> {
 struct Pair {
     client: Arc<Client>,
     store: Arc<shukuzo_store::Store>,
+    #[expect(dead_code, reason = "keeps the loopback serving RPC server alive for the light test")]
+    rpc: crate::rpc::ServingRpc,
     running: Running,
     sdk: sync::SdkNode,
     address: MultiaddrWithPeerId,
@@ -157,7 +159,7 @@ impl Pair {
         )
         .await;
 
-        Self { client, store, running, sdk, address, rpc_address, protocol, legacy, fork_id }
+        Self { client, store, rpc, running, sdk, address, rpc_address, protocol, legacy, fork_id }
     }
 
     async fn request(&mut self, request: Vec<u8>) -> Result<Vec<u8>, RequestFailure> {

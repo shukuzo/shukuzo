@@ -4,9 +4,7 @@ use std::sync::Arc;
 use evm_core::{ExitError, ExitReason, ExitRevert, ExitSucceed};
 use frame_metadata::v14::{PalletConstantMetadata, PalletMetadata};
 use parity_scale_codec::Encode as _;
-use sc_transaction_pool_api::{
-    ChainEvent, InPoolTransaction as _, MaintainedTransactionPool as _, TransactionPool as _,
-};
+use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _};
 use serde_json::{Value, json};
 use shukuzo_test_support::generated::development;
 use shukuzo_test_support::{levels, runtime};
@@ -19,7 +17,6 @@ use sp_state_machine::StorageCollection;
 
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::tests::{self, Native, read};
-use crate::warp::syncing::{Activity, Syncing};
 
 #[tokio::test]
 async fn pending_nonce_advances_only_matching_first_ready_tags() {
@@ -68,7 +65,7 @@ async fn pending_nonce_advances_only_matching_first_ready_tags() {
         )
     });
     let best = read::import(&node, runtime::checking(&exports, &validate)).hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+    node.maintain_best(best).await;
     let ordered =
         calls.each_ref().map(|(transaction, _, _, _)| simulation.pool.hash_of(transaction));
     for (transaction, _, _, _) in calls {
@@ -212,7 +209,7 @@ async fn pending_runtime(
     let simulation = node.simulation();
     let changes = execution_runtime(version, best_gas, pending_gas, false, &[]);
     let best = read::import_storage(&node, changes).hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+    node.maintain_best(best).await;
     submit(&simulation, best, development::extrinsic(37)).await;
     assert_eq!(simulation.pool.status().ready, 1);
     let rpc = simulation.module().unwrap();
@@ -383,7 +380,7 @@ async fn pending_applies_a_dependent_after_rolling_back_its_invalid_provider() {
         let best =
             read::import_storage(&node, execution_runtime(6, 60_000, 40_000, true, inherents))
                 .hash();
-        simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+        node.maintain_best(best).await;
         if !inherent {
             let [provider, dependent] = extrinsics;
             assert_eq!(provider.encode()[2], 37);
@@ -698,7 +695,7 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
         ));
     }
     let best = read::import(&node, runtime::checking(&exports(6, 2, &[]), &calls)).hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+    node.maintain_best(best).await;
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let filters = crate::rpc::eth::filters::module(
         node.calls(),
@@ -713,8 +710,18 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
     )
     .unwrap();
     let id = tests::result(&filters, "eth_newPendingTransactionFilter", json!([])).await;
+    let mut promoted = simulation.pool.subscribe_ready();
+    let expected_count = waiting.len();
     for transaction in waiting {
         submit(&simulation, best, transaction).await;
+    }
+    for _ in 0..expected_count {
+        let _ = shukuzo_test_utils::wait::completed(
+            "pending promotion reaches filter",
+            promoted.recv(),
+        )
+        .await
+        .unwrap();
     }
     let hashes: Vec<_> = found.iter().map(ethereum::TransactionV3::hash).collect();
     assert_eq!(tests::result(&filters, "eth_getFilterChanges", json!([id])).await, json!(hashes));
@@ -740,14 +747,11 @@ async fn pending_transaction_subscribers_share_one_filter_execution() {
         ),
     ];
     let best = read::import(&node, runtime::checking(&exports(6, 2, &[]), &calls)).hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
-    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    node.maintain_best(best).await;
     let module = crate::rpc::eth::subscriptions::module(
         node.calls(),
         Arc::clone(&simulation.pool),
-        Arc::new(tasks.spawn_handle()),
-        Arc::clone(&node.synchronizer),
-        Arc::new(Syncing::new(Activity::Idle)),
+        Arc::clone(&node.remote.system),
         crate::rpc::eth::filters::Owner {
             maximum: 4,
             budget: crate::rpc::server::input().unwrap(),

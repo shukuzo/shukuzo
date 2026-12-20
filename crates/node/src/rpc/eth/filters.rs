@@ -7,7 +7,6 @@ use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{Extensions, RpcModule};
 pub(crate) use registry::Owner;
 use route::Head;
-use sc_transaction_pool_api::InPoolTransaction as _;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use shukuzo_core::memory::{Budget, Charge};
@@ -21,8 +20,8 @@ use crate::rpc::eth::logs::{self, Filter};
 use crate::rpc::eth::receipt::LogInclusion;
 use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
 use crate::rpc::eth::{EthError, block, submit};
+use crate::rpc::remote::services::{ReadyEvent, RemotePool};
 use crate::rpc::{RpcError, RuntimeCalls};
-use crate::service::{TransactionPool, Valid};
 
 mod registry;
 pub(crate) mod route;
@@ -34,8 +33,8 @@ pub(crate) enum Progress {
         previous: Option<Head>,
     },
     Pending {
-        events: broadcast::Receiver<(H256, Arc<Valid>)>,
-        waiting: Vec<(H256, Arc<Valid>)>,
+        events: broadcast::Receiver<ReadyEvent>,
+        waiting: Vec<ReadyEvent>,
         charge: Charge,
         lost: bool,
     },
@@ -60,7 +59,7 @@ fn id(params: &Params<'_>) -> Result<usize, RpcError> {
 
 struct Filters {
     calls: RuntimeCalls,
-    pool: Arc<TransactionPool>,
+    pool: Arc<RemotePool>,
     leases: Arc<registry::Registry>,
     local: Owner,
     clock: fn() -> Instant,
@@ -68,7 +67,7 @@ struct Filters {
 
 pub(crate) fn module(
     calls: RuntimeCalls,
-    pool: Arc<TransactionPool>,
+    pool: Arc<RemotePool>,
     spawner: sc_rpc::SubscriptionTaskExecutor,
     local: Owner,
     clock: fn() -> Instant,
@@ -179,7 +178,7 @@ impl Filters {
 async fn changes(
     calls: &RuntimeCalls,
     ext: &Extensions,
-    filter: Option<&Filter>,
+    filter: Option<&Arc<Filter>>,
     progress: &mut Progress,
     clock: fn() -> Instant,
 ) -> Result<Box<RawValue>, RpcError> {
@@ -191,14 +190,13 @@ async fn changes(
         (Progress::Chain { created, previous, delivered: _ }, None) => {
             let maximum = logs::limit(ext).maximum();
             let best = Head::best(calls);
-            let route = route::to(
-                calls,
-                previous.as_ref(),
-                &best,
-                if previous.is_none() { *created } else { 0 },
-                maximum,
-                clock,
-            )?;
+            let last_head = *previous;
+            let floor = if last_head.is_none() { *created } else { 0 };
+            let route = calls
+                .read(move |calls| {
+                    route::to(&calls, last_head.as_ref(), &best, floor, maximum, clock)
+                })
+                .await?;
             let mut hashes = Vec::new();
             for head in route.enacted {
                 push_hash(
@@ -239,8 +237,8 @@ fn encode<S: serde::Serialize>(ext: &Extensions, result: &S) -> Result<Box<RawVa
 async fn pending(
     calls: &RuntimeCalls,
     ext: &Extensions,
-    events: &mut broadcast::Receiver<(H256, Arc<Valid>)>,
-    waiting: &mut Vec<(H256, Arc<Valid>)>,
+    events: &mut broadcast::Receiver<ReadyEvent>,
+    waiting: &mut Vec<ReadyEvent>,
     lost: &mut bool,
     charge: &mut Charge,
     maximum: usize,
@@ -277,12 +275,10 @@ async fn pending(
     }
     let mut hashes = Vec::new();
     // The filter maps each extrinsic alone, so one call per block keeps the arrival order.
-    for group in waiting.chunk_by(|(left, _), (right, _)| left == right) {
-        let Some((native, _)) = group.first() else { continue };
-        let at = crate::rpc::eth::read::capture(calls, native, block::VERSION_FAILED)?;
-        let extrinsics: Vec<_> =
-            group.iter().map(|(_, admitted)| admitted.data().as_ref()).collect();
-        for transaction in submit::filtered(calls, ext, &at, &extrinsics).await? {
+    for group in waiting.chunk_by(|left, right| left.at == right.at) {
+        let Some(first) = group.first() else { continue };
+        let extrinsics: Vec<_> = group.iter().map(|event| event.extrinsic.as_ref()).collect();
+        for transaction in submit::filtered(calls, ext, &first.at, &extrinsics).await? {
             push_hash(&mut hashes, &transaction.hash(), maximum)?;
         }
     }
@@ -297,49 +293,57 @@ async fn log_changes(
     created: u32,
     previous: &mut Option<Head>,
     delivered: &mut Option<u32>,
-    filter: &Filter,
+    filter: &Arc<Filter>,
     clock: fn() -> Instant,
 ) -> Result<Box<RawValue>, RpcError> {
-    let tip = calls.client.info();
-    let best = Head { number: tip.best_number, hash: tip.best_hash };
-    let floor = match filter.lower_bound() {
-        None | Some(BlockNumberOrHash::Earliest) => 0,
-        Some(
-            BlockNumberOrHash::Latest
-            | BlockNumberOrHash::Pending
-            | BlockNumberOrHash::Finalized
-            | BlockNumberOrHash::Safe,
-        ) => created,
-        Some(bound) => logs::bound(calls, &tip, Some(bound))?.0,
-    };
-    let floor = if previous.is_none() { floor.max(created) } else { floor };
-    let (height, selected_hash) = logs::bound(calls, &tip, filter.upper_bound())?;
-    let number = if selected_hash.is_some() { height } else { height.min(best.number) };
-    let upper = if let Some(hash) = selected_hash {
-        Head { number, hash }
-    } else if number == best.number {
-        best
-    } else {
-        let hash = calls
-            .client
-            .hash(number)
-            .map_err(|source| EthError::Read {
-                message: "Fetch filter upper bound failed",
-                source: Box::new(source),
-            })?
-            .ok_or(EthError::MissingHeader)?;
-        Head { number, hash }
-    };
-    let exact = if let Some(ethereum_hash) = filter.block_hash() {
-        Some(
-            block::occurrence(calls, Target::Block, ethereum_hash, Scope::Retained)?
-                .map(|(native, _)| native),
-        )
-    } else {
-        None
-    };
-    let route =
-        route::to(calls, previous.as_ref(), &upper, floor, logs::limit(ext).maximum(), clock)?;
+    let maximum = logs::limit(ext).maximum();
+    let last_head = *previous;
+    let filter_for_route = Arc::clone(filter);
+    let (upper, exact, route) = calls
+        .read(move |calls| {
+            let tip = calls.client.info();
+            let best = Head { number: tip.best_number, hash: tip.best_hash };
+            let floor = match filter_for_route.lower_bound() {
+                None | Some(BlockNumberOrHash::Earliest) => 0,
+                Some(
+                    BlockNumberOrHash::Latest
+                    | BlockNumberOrHash::Pending
+                    | BlockNumberOrHash::Finalized
+                    | BlockNumberOrHash::Safe,
+                ) => created,
+                Some(bound) => logs::bound(&calls, &tip, Some(bound))?.0,
+            };
+            let floor = if last_head.is_none() { floor.max(created) } else { floor };
+            let (height, selected_hash) =
+                logs::bound(&calls, &tip, filter_for_route.upper_bound())?;
+            let number = if selected_hash.is_some() { height } else { height.min(best.number) };
+            let upper = if let Some(hash) = selected_hash {
+                Head { number, hash }
+            } else if number == best.number {
+                best
+            } else {
+                let hash = calls
+                    .client
+                    .hash(number)
+                    .map_err(|source| EthError::Read {
+                        message: "Fetch filter upper bound failed",
+                        source: Box::new(source),
+                    })?
+                    .ok_or(EthError::MissingHeader)?;
+                Head { number, hash }
+            };
+            let exact = if let Some(ethereum_hash) = filter_for_route.block_hash() {
+                Some(
+                    block::occurrence(&calls, Target::Block, ethereum_hash, Scope::Retained)?
+                        .map(|(native, _)| native),
+                )
+            } else {
+                None
+            };
+            let route = route::to(&calls, last_head.as_ref(), &upper, floor, maximum, clock)?;
+            Ok((upper, exact, route))
+        })
+        .await?;
     let next_floor = route.delivered(*delivered);
     let mut output = logs::Output::started(clock, filter);
     for (presence, heads) in

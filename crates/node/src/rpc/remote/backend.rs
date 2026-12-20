@@ -689,6 +689,12 @@ impl HeaderBackend<Block> for RemoteBlockchain {
     }
 
     fn hash(&self, number: u32) -> sp_blockchain::Result<Option<H256>> {
+        if number == 0 {
+            let genesis = H256(self.shared_page.snapshot().genesis_hash);
+            if !genesis.is_zero() {
+                return Ok(Some(genesis));
+            }
+        }
         let hashes = self
             .client
             .call(BlockHashesRequest { numbers: vec![number] })
@@ -709,7 +715,9 @@ impl HeaderMetadata<Block> for RemoteBlockchain {
             return Ok(meta);
         }
         let Some(header) = self.header(hash)? else {
-            return Err(sp_blockchain::Error::UnknownBlock(format!("{hash:?}")));
+            return Err(sp_blockchain::Error::UnknownBlock(format!(
+                "Header was not found in the database: {hash:?}"
+            )));
         };
         let meta = CachedHeaderMetadata::from(&header);
         let _ = self.metadata.lock().insert(hash, meta.clone());
@@ -889,7 +897,9 @@ impl backend::Backend<Block> for RemoteBackend {
                     .into_blockchain_error())
             }
             StateAvailability::Missing => Err(BoundaryError::Remote(WireError::Blockchain(
-                WireBlockchainError::UnknownBlock(format!("{hash:?}")),
+                WireBlockchainError::UnknownBlock(format!(
+                    "Header was not found in the database: {hash:?}"
+                )),
             ))
             .into_blockchain_error()),
         }
@@ -919,7 +929,9 @@ impl backend::Backend<Block> for RemoteBackend {
                     .into_blockchain_error())
             }
             StateAvailability::Missing => Err(BoundaryError::Remote(WireError::Blockchain(
-                WireBlockchainError::UnknownBlock(format!("{hash:?}")),
+                WireBlockchainError::UnknownBlock(format!(
+                    "Header was not found in the database: {hash:?}"
+                )),
             ))
             .into_blockchain_error()),
         }

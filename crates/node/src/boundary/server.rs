@@ -573,6 +573,16 @@ impl Server {
         // reason: shutdown joins detached thread joiner; cancellation leaves no remaining peer socket.
         .unwrap_or(());
     }
+
+    pub(crate) fn join_blocking(self) {
+        for task in self.flight_tasks {
+            task.abort();
+        }
+        for handle in self.threads {
+            // reason: boundary server shutdown joins detached worker threads and ignores any panicked worker.
+            handle.join().unwrap_or(());
+        }
+    }
 }
 
 /// Serves one Fast- or Control-lane boundary socket statelessly until EOF or framing failure.
@@ -1049,7 +1059,9 @@ fn dispatch(
 }
 
 fn unknown_block(hash: &H256) -> WireError {
-    WireError::Blockchain(WireBlockchainError::UnknownBlock(format!("{hash:?}")))
+    WireError::Blockchain(WireBlockchainError::UnknownBlock(format!(
+        "Header was not found in the database: {hash:?}"
+    )))
 }
 
 fn resolve_block_hash(store: &Store, block: &BlockId<Block>) -> Result<H256, WireError> {
@@ -1077,11 +1089,11 @@ fn has_block_header(store: &Store, hash: &H256) -> bool {
 }
 
 fn map_state_error(store: &Store, hash: &H256, error: sp_blockchain::Error) -> WireError {
-    if matches!(error, sp_blockchain::Error::UnknownBlock(_)) {
+    if let sp_blockchain::Error::UnknownBlock(message) = error {
         if has_block_header(store, hash) {
             return WireError::StateDiscarded { hash: *hash };
         }
-        return unknown_block(hash);
+        return WireError::Blockchain(WireBlockchainError::UnknownBlock(message));
     }
     map_blockchain_wire_error(error)
 }
@@ -1097,7 +1109,7 @@ fn map_store_error(error: StoreError) -> WireError {
     ) {
         return WireError::Limit;
     }
-    WireError::Blockchain(WireBlockchainError::Backend(format!("{error}")))
+    map_blockchain_wire_error(sp_blockchain::Error::from(error))
 }
 
 fn map_memory_error(_error: MemoryError) -> WireError {
@@ -1117,6 +1129,9 @@ fn map_blockchain_error(error: sp_blockchain::Error) -> WireBlockchainError {
     if let sp_blockchain::Error::UnknownBlock(message) = error {
         return WireBlockchainError::UnknownBlock(message);
     }
+    if matches!(error, sp_blockchain::Error::RuntimeCode(_)) {
+        return WireBlockchainError::MissingCode;
+    }
     if let sp_blockchain::Error::VersionInvalid(message) = error {
         return WireBlockchainError::VersionInvalid(message);
     }
@@ -1127,6 +1142,22 @@ fn map_blockchain_wire_error(error: sp_blockchain::Error) -> WireError {
     WireError::Blockchain(map_blockchain_error(error))
 }
 
+fn map_code_error(fault: StoreError) -> WireError {
+    if matches!(fault, StoreError::MissingCodeEntry { block: _ }) {
+        return WireError::Blockchain(WireBlockchainError::MissingCode);
+    }
+    if let StoreError::CallRuntime(error) = fault {
+        return WireError::Blockchain(WireBlockchainError::VersionInvalid(format!("{error}")));
+    }
+    if let StoreError::Unpreparable(code) = fault {
+        return WireError::Blockchain(WireBlockchainError::VersionInvalid(format!(
+            "{}",
+            shukuzo_executor::Failure::Unpreparable(code).sdk()
+        )));
+    }
+    map_store_error(fault)
+}
+
 fn handle_state_code(
     op: &StateCodeRequest,
     store: &Store,
@@ -1135,7 +1166,7 @@ fn handle_state_code(
     let hash = resolve_block_hash(store, &op.block)?;
     let trie = open_state(store, &hash)?;
     let root = *trie.root();
-    let selected = trie.code(CallContext::Offchain).map_err(map_store_error)?;
+    let selected = trie.execution_code(CallContext::Offchain).map_err(map_code_error)?;
     let code = selected.code();
     let code_hash = code.hash();
     charge.grow(code.version().encoded_size()).map_err(map_memory_error)?;
@@ -1974,7 +2005,7 @@ struct PqGeneratedKeys<Public, Proof> {
     grandpa_proof: Proof,
 }
 
-fn handle_pq_generate_keys(
+pub(crate) fn handle_pq_generate_keys(
     op: &PqGenerateKeysRequest,
     keys: Option<&Keys>,
 ) -> Result<Vec<u8>, WireError> {
@@ -1994,7 +2025,9 @@ fn handle_pq_generate_keys(
         ))));
     };
     let suri = op.suri.as_deref();
-    let aura = keys.generate(Role::Aura, algorithm, suri).map_err(map_keystore_error)?;
+    let aura = keys.generate(Role::Aura, algorithm, suri).map_err(|source| {
+        WireError::Keystore(KeystoreError::InvalidInput(format!("generate Aura key: {source}")))
+    })?;
     let grandpa = keys.generate(Role::Grandpa, algorithm, suri).map_err(map_keystore_error)?;
     if aura == grandpa {
         return Err(WireError::Keystore(KeystoreError::InvalidInput(String::from(
@@ -2004,12 +2037,16 @@ fn handle_pq_generate_keys(
     let Some(aura_proof) =
         keys.proof(Role::Aura, &aura, &op.account).map_err(map_keystore_error)?
     else {
-        return Err(WireError::Keystore(KeystoreError::Unavailable));
+        return Err(WireError::Keystore(KeystoreError::InvalidInput(String::from(
+            "generated Aura key is unavailable",
+        ))));
     };
     let Some(grandpa_proof) =
         keys.proof(Role::Grandpa, &grandpa, &op.account).map_err(map_keystore_error)?
     else {
-        return Err(WireError::Keystore(KeystoreError::Unavailable));
+        return Err(WireError::Keystore(KeystoreError::InvalidInput(String::from(
+            "generated GRANDPA key is unavailable",
+        ))));
     };
     Ok(PqGeneratedKeys { aura, grandpa, aura_proof, grandpa_proof }.encode())
 }

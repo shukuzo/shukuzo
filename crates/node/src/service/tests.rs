@@ -996,12 +996,21 @@ async fn proposal(peer_first: bool) {
     }
     let value = 37_u32;
     let call = generated::development::extrinsic(value);
+    let remote = crate::rpc::tests::RemoteFixture::with_parts(
+        Arc::clone(store),
+        Arc::clone(&parts.client),
+        Some(Arc::clone(pool)),
+        None,
+        None,
+        None,
+        crate::boundary::UnsafeGate::Allow,
+    );
     let spawn = || Arc::new(service.task_manager.spawn_handle());
     let mut rpc =
         ChainHead::new(Arc::clone(&parts.client), Arc::clone(store), spawn(), Default::default())
             .into_rpc();
     rpc.merge(
-        TransactionBroadcast::new(Arc::clone(&parts.client), Arc::clone(pool), spawn(), 1)
+        TransactionBroadcast::new(Arc::clone(&remote.client), Arc::clone(&remote.pool), spawn(), 1)
             .into_rpc(),
     )
     .unwrap();
@@ -1076,7 +1085,7 @@ async fn proposal(peer_first: bool) {
     rpc.call::<_, ()>("chainHead_v1_unpin", (&id, [hash, sibling.hash(), tip.hash()]))
         .await
         .unwrap();
-    drop((heads, rpc));
+    drop((heads, rpc, remote));
     assert!(handoff.try_lock().unwrap().is_none());
     assert_eq!(counts().root_results_held, 0);
     assert_eq!(counts().active_preparations, 0);

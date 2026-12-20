@@ -8,10 +8,11 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::{Condvar, Mutex};
 use shukuzo_core::memory::Charge;
 use shukuzo_store::frame::{self, FrameError, Frames, Wire};
+use sp_core::crypto::Zeroize as _;
 
 #[expect(
     clippy::as_conversions,
@@ -135,7 +136,7 @@ impl BoundaryError {
         match self {
             Self::Remote(wire::WireError::Blockchain(error)) => error.into_sdk_error(),
             Self::Remote(wire::WireError::StateDiscarded { hash }) => {
-                sp_blockchain::Error::Backend(format!("State already discarded for {hash:#x}"))
+                sp_blockchain::Error::UnknownBlock(format!("State already discarded for {hash:?}"))
             }
             Self::Frame(error) => sp_blockchain::Error::Backend(format!("{error}")),
             Self::ReadOnly => sp_blockchain::Error::Backend(String::from("read-only backend")),
@@ -241,9 +242,9 @@ pub fn reply_flight_ending<S: Write>(
     frames.finish_streamed::<wire::WireError>(Ok(()))
 }
 
-/// Hook invoked by `BoundaryPool` when a trusted local boundary wire fails, so the serving process
+/// Hook invoked when a trusted local boundary wire or shared page fails, so the serving process
 /// terminates cleanly for supervisor respawn instead of running as a degraded zombie.
-pub type OnFatal = Arc<dyn Fn(&FrameError) + Send + Sync>;
+pub type OnFatal = Arc<dyn Fn(&BoundaryError) + Send + Sync>;
 
 struct CancelToken {
     socket: UnixStream,
@@ -294,10 +295,10 @@ pub trait FlightLeaseHandle: Send {
     fn cancel_handle(&self) -> FlightCancel;
 
     /// Reads Reply 2 (`FlightEnding`) after the worker stream has closed and returns the socket cleanly.
-    fn finish(self: Box<Self>) -> Result<Vec<u8>, BoundaryError>;
+    fn finish(self: Box<Self>) -> Result<wire::FlightEnding, BoundaryError>;
 
     /// Writes `FLIGHT_CANCEL_PREFIX` once, reads Reply 2 (`FlightEnding`), and returns the socket cleanly.
-    fn cancel(self: Box<Self>) -> Result<Vec<u8>, BoundaryError>;
+    fn cancel(self: Box<Self>) -> Result<wire::FlightEnding, BoundaryError>;
 }
 
 /// Admitted Reply 1 head, worker stream descriptor, cancel handle, and live lease for Reply 2.
@@ -343,6 +344,9 @@ pub trait BoundaryTransport: Send + Sync {
         &self,
         encoded_request: &[u8],
     ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError>;
+
+    /// Marks the boundary transport fatally broken (for example after a corrupt reply frame).
+    fn notify_fatal(&self, _error: &BoundaryError) {}
 }
 
 #[derive(Clone, Copy)]
@@ -460,8 +464,9 @@ impl Lane {
 
     fn fail(&self, error: FrameError) -> BoundaryError {
         self.close_all();
-        (self.on_fatal)(&error);
-        BoundaryError::Frame(error)
+        let boundary_error = BoundaryError::Frame(error);
+        (self.on_fatal)(&boundary_error);
+        boundary_error
     }
 }
 
@@ -590,7 +595,10 @@ struct PooledFlightLease {
 }
 
 impl PooledFlightLease {
-    fn read_ending(mut lease: Lease, cancel: &FlightCancel) -> Result<Vec<u8>, BoundaryError> {
+    fn read_ending(
+        mut lease: Lease,
+        cancel: &FlightCancel,
+    ) -> Result<wire::FlightEnding, BoundaryError> {
         let raw = match lease.wire_mut().read_raw() {
             Ok(raw) => raw,
             Err(error) => {
@@ -599,11 +607,17 @@ impl PooledFlightLease {
             }
         };
         match raw {
-            Ok(bytes) => {
-                cancel.disarm();
-                lease.release();
-                Ok(bytes)
-            }
+            Ok(bytes) => match frame::decode_reply(&bytes) {
+                Ok(ending) => {
+                    cancel.disarm();
+                    lease.release();
+                    Ok(ending)
+                }
+                Err(error) => {
+                    cancel.disarm();
+                    Err(lease.fail(error))
+                }
+            },
             Err(error_bytes) => match frame::decode_error(&error_bytes) {
                 Ok(remote) => {
                     cancel.disarm();
@@ -624,12 +638,12 @@ impl FlightLeaseHandle for PooledFlightLease {
         self.cancel.clone()
     }
 
-    fn finish(mut self: Box<Self>) -> Result<Vec<u8>, BoundaryError> {
+    fn finish(mut self: Box<Self>) -> Result<wire::FlightEnding, BoundaryError> {
         let lease = self.lease.take().expect("flight lease holds wire until finish or cancel");
         Self::read_ending(lease, &self.cancel)
     }
 
-    fn cancel(mut self: Box<Self>) -> Result<Vec<u8>, BoundaryError> {
+    fn cancel(mut self: Box<Self>) -> Result<wire::FlightEnding, BoundaryError> {
         self.cancel.cancel();
         let lease = self.lease.take().expect("flight lease holds wire until finish or cancel");
         Self::read_ending(lease, &self.cancel)
@@ -675,6 +689,15 @@ impl BoundaryPool {
             control: Lane::try_new(control, on_fatal)?,
             flight: flight_lane,
         })
+    }
+
+    /// Closes every idle socket across all lanes without invoking `on_fatal`.
+    pub fn close_all(&self) {
+        self.fast.close_all();
+        self.control.close_all();
+        if let Some(flight) = &self.flight {
+            flight.close_all();
+        }
     }
 
     fn select_call_lane(&self, lane: CallLane) -> &Arc<Lane> {
@@ -769,6 +792,15 @@ impl BoundaryTransport for BoundaryPool {
         let cancel = FlightCancel::from_socket(cancel_socket);
         Ok(Box::new(PooledPendingFlight { lease: Some(lease), cancel }))
     }
+
+    fn notify_fatal(&self, error: &BoundaryError) {
+        self.fast.close_all();
+        self.control.close_all();
+        if let Some(flight) = &self.flight {
+            flight.close_all();
+        }
+        (self.fast.on_fatal)(error);
+    }
 }
 
 /// Queued Flight SQL statement whose `FlightExec` request has been written to a Flight-lane socket.
@@ -844,16 +876,14 @@ impl FlightLease {
     pub fn finish(mut self) -> Result<wire::FlightEnding, BoundaryError> {
         let _ = self.worker.take();
         let handle = self.handle.take().expect("flight lease holds handle until finish or cancel");
-        let bytes = handle.finish()?;
-        Ok(frame::decode_reply(&bytes)?)
+        handle.finish()
     }
 
     /// Cancels the running worker via `FLIGHT_CANCEL_PREFIX` and reads Reply 2 (`FlightEnding`).
     pub fn cancel(mut self) -> Result<wire::FlightEnding, BoundaryError> {
         let _ = self.worker.take();
         let handle = self.handle.take().expect("flight lease holds handle until finish or cancel");
-        let bytes = handle.cancel()?;
-        Ok(frame::decode_reply(&bytes)?)
+        handle.cancel()
     }
 }
 
@@ -898,9 +928,16 @@ impl BoundaryClient {
     /// }
     /// ```
     pub fn call<Op: wire::Operation>(&self, op: Op) -> Result<Op::Reply, BoundaryError> {
-        let encoded = op.into_request().encode();
-        let bytes = self.transport.exchange(&encoded, Op::LANE)?;
-        Ok(frame::decode_reply(&bytes)?)
+        let request = op.into_request();
+        let secret = request.contains_secret();
+        let mut encoded = request.encode();
+        drop(request);
+        let exchanged = self.transport.exchange(&encoded, Op::LANE);
+        if secret {
+            encoded.zeroize();
+        }
+        let bytes = exchanged?;
+        self.decode_reply(&bytes)
     }
 
     /// Executes one non-leased descriptor operation (`StateFormRequest`), always returning an `OwnedFd` on `Ok`.
@@ -910,7 +947,8 @@ impl BoundaryClient {
     ) -> Result<(Op::Reply, OwnedFd), BoundaryError> {
         let encoded = op.into_request().encode();
         let (bytes, fd) = self.transport.exchange_with_fd(&encoded, Op::LANE)?;
-        Ok((frame::decode_reply(&bytes)?, fd))
+        let reply = self.decode_reply(&bytes)?;
+        Ok((reply, fd))
     }
 
     /// Writes `FlightExec` onto a Flight-lane socket and immediately returns a cancellable
@@ -922,6 +960,17 @@ impl BoundaryClient {
         let encoded = wire::Request::FlightExec(*op).encode();
         let handle = self.transport.open_flight(&encoded)?;
         Ok(PendingFlight { handle })
+    }
+
+    fn decode_reply<Reply: Decode>(&self, bytes: &[u8]) -> Result<Reply, BoundaryError> {
+        match frame::decode_reply(bytes) {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                let fatal = BoundaryError::Frame(error);
+                self.transport.notify_fatal(&fatal);
+                Err(fatal)
+            }
+        }
     }
 }
 

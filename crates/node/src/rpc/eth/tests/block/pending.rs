@@ -1,7 +1,7 @@
 use ethereum::{BlockV3, EnvelopedDecodable as _, PartialHeader, TransactionV3};
 use jsonrpsee::RpcModule;
 use parity_scale_codec::Encode as _;
-use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _, TransactionPool as _};
+use sc_transaction_pool_api::TransactionPool as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use shukuzo_test_support::runtime;
@@ -144,7 +144,7 @@ async fn load(vector: &Value) -> (Native, RpcModule<()>) {
         ),
     );
     let best = best.hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+    node.maintain_best(best).await;
     let hash = simulation.pool.hash_of(&extrinsic);
     assert_eq!(
         simulation.pool.submit_one(best, TransactionSource::Local, extrinsic).await.unwrap(),
@@ -210,7 +210,7 @@ async fn block_passes_all_ready_extrinsics_before_the_futures() {
 
     let code = runtime::checking(&exports, &calls);
     let best = tests::read::import(&node, code).hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+    node.maintain_best(best).await;
     for extrinsic in future.into_iter().chain(ready) {
         let hash = simulation.pool.hash_of(&extrinsic);
         assert_eq!(

@@ -17,8 +17,8 @@ use sp_runtime::transaction_validity::{InvalidTransaction, TransactionSource};
 use crate::rpc::eth::read::{self, HashParams};
 use crate::rpc::eth::wire::Bytes;
 use crate::rpc::eth::{EthError, transaction};
-use crate::rpc::{Captured, RpcError, RuntimeCalls};
-use crate::service::TransactionPool;
+use crate::rpc::remote::services::RemotePool;
+use crate::rpc::{RpcError, RuntimeCalls};
 
 #[derive(Deserialize)]
 struct RawTransaction {
@@ -28,7 +28,7 @@ struct RawTransaction {
 /// Submits signed Ethereum envelopes through the same pool as native extrinsics.
 pub(crate) fn module(
     runtime_calls: RuntimeCalls,
-    transaction_pool: Arc<TransactionPool>,
+    transaction_pool: Arc<RemotePool>,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new((runtime_calls, transaction_pool));
     let _ =
@@ -41,9 +41,7 @@ pub(crate) fn module(
             let (calls, pool) = context.as_ref();
             let best = calls.client.info().best_hash;
             let message = "cannot access `ConvertTransactionRuntimeApi`";
-            let at = read::capture(calls, &best, message)?;
-            let native = convert(calls, &ext, &at, transaction, message).await?;
-            drop(at);
+            let native = convert(calls, &ext, &best, transaction, message).await?;
             let _ = pool
                 .submit_one(best, TransactionSource::Local, native)
                 .await
@@ -79,33 +77,39 @@ pub(crate) fn module(
 /// The ready and queued Ethereum transactions at one native pool publication.
 async fn transactions(
     calls: &RuntimeCalls,
-    pool: &TransactionPool,
+    pool: &Arc<RemotePool>,
     ext: &Extensions,
 ) -> Result<Vec<TransactionV3>, RpcError> {
-    let Some((hash, transactions)) = pool.inventory() else { return Ok(Vec::new()) };
-    let at = read::capture(calls, &hash, crate::rpc::eth::block::VERSION_FAILED)?;
+    let pool = Arc::clone(pool);
+    let Some(inventory) =
+        calls.read(move |_calls| pool.inventory().map_err(crate::rpc::eth::runtime::error)).await?
+    else {
+        return Ok(Vec::new());
+    };
     let native: Vec<_> =
-        transactions.iter().map(|transaction| transaction.data().as_ref()).collect();
-    filtered(calls, ext, &at, &native).await
+        inventory.transactions.iter().map(|transaction| transaction.data().as_ref()).collect();
+    filtered(calls, ext, &inventory.at, &native).await
 }
 
 /// Extracts signed Ethereum envelopes using the runtime that validated these native extrinsics.
 pub(crate) async fn filtered(
     calls: &RuntimeCalls,
     extensions: &Extensions,
-    at: &Captured,
+    at: &H256,
     extrinsics: &[&OpaqueExtrinsic],
 ) -> Result<Vec<TransactionV3>, RpcError> {
     let method = "EthereumRuntimeRPCApi_extrinsic_filter";
     let message = "Runtime call failed";
-    match crate::rpc::eth::stored::api(at)? {
+    let target = *at;
+    let version = calls.read(move |calls| crate::rpc::eth::stored::api(&calls, &target)).await?;
+    match version {
         1 => {
             let legacy: Vec<LegacyTransaction> =
                 read::call(calls, extensions, method, extrinsics.encode(), at, message).await?;
             Ok(legacy.into_iter().map(TransactionV3::Legacy).collect())
         }
         2..=6 => read::call(calls, extensions, method, extrinsics.encode(), at, message).await,
-        version => Err(RpcError::from(EthError::UnavailableApi { version })),
+        other => Err(RpcError::from(EthError::UnavailableApi { version: other })),
     }
 }
 
@@ -113,15 +117,21 @@ pub(crate) async fn filtered(
 async fn convert(
     calls: &RuntimeCalls,
     ext: &Extensions,
-    at: &Captured,
+    at: &H256,
     transaction: TransactionV3,
     message: &'static str,
 ) -> Result<OpaqueExtrinsic, RpcError> {
-    let version = crate::rpc::eth::stored::api_version(
-        at,
-        sp_core::hashing::blake2_64(b"ConvertTransactionRuntimeApi"),
-        message,
-    )?;
+    let target = *at;
+    let version = calls
+        .read(move |calls| {
+            crate::rpc::eth::stored::api_version(
+                &calls,
+                &target,
+                sp_core::hashing::blake2_64(b"ConvertTransactionRuntimeApi"),
+                message,
+            )
+        })
+        .await?;
     let arguments = match version {
         Some(2) => Encode::encode(&transaction),
         Some(1) => match transaction {

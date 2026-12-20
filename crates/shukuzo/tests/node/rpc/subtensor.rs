@@ -328,7 +328,8 @@ async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
     }
     let check = async |node: &Node, case: &Case, at: H256, selector: Option<Value>| {
         let error = node
-            .client
+            .rpc
+            .remote_client()
             .executor()
             .call(at, case.api, &case.input, CallContext::Offchain)
             .unwrap_err();

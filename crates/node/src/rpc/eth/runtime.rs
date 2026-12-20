@@ -1,16 +1,18 @@
 use core::fmt::Display;
-use std::borrow::Cow;
+use std::sync::Arc;
 
+use frame_metadata::RuntimeMetadataPrefixed;
 use jsonrpsee::types::ErrorObjectOwned;
 use parity_scale_codec::DecodeAll;
 use sc_client_api::ExecutorProvider as _;
 use shukuzo_core::memory::Charge;
-use shukuzo_store::code::Selection;
-use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
+use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, Ext, OverlayedChanges};
 
-use crate::rpc::{Captured, RpcError, RuntimeCalls};
+use crate::rpc::remote::backend::RemoteTrie;
+use crate::rpc::remote::executor::ResolvedCode;
+use crate::rpc::{RpcError, RuntimeCalls};
 
 pub(crate) fn error<Message: Display>(message: Message) -> RpcError {
     RpcError::Refuse(Box::new(ErrorObjectOwned::owned(-32603, format!("{message}"), None::<()>)))
@@ -20,39 +22,54 @@ pub(crate) fn error<Message: Display>(message: Message) -> RpcError {
 /// extrinsics. The database is never a destination for this overlay.
 pub(crate) struct Execution<'calls> {
     calls: &'calls RuntimeCalls,
-    captured: Captured,
+    block: H256,
+    state: RemoteTrie,
+    resolved: ResolvedCode,
     changes: OverlayedChanges<BlakeTwo256>,
     // Keep the charge through the drop of the overlay that owns the allocation.
     override_input: Option<Charge>,
-    selection: Selection,
 }
 
 impl<'calls> Execution<'calls> {
-    pub(crate) fn try_new(
-        calls: &'calls RuntimeCalls,
-        captured: Captured,
-    ) -> Result<Self, RpcError> {
-        let selection = captured.state.execution_code(CallContext::Offchain).map_err(error)?;
+    pub(crate) fn try_new(calls: &'calls RuntimeCalls, block: &H256) -> Result<Self, RpcError> {
+        let resolved =
+            calls.client.executor().resolve_code(block).map_err(|source| error(*source))?;
+        let state =
+            RemoteTrie::new(calls.client.backend().boundary().clone(), block, &resolved.root);
         Ok(Self {
             calls,
-            captured,
+            block: *block,
+            state,
+            resolved,
             changes: OverlayedChanges::default(),
             override_input: None,
-            selection,
         })
     }
 
-    pub(crate) fn captured(&self) -> &Captured {
-        &self.captured
+    pub(crate) const fn block(&self) -> H256 {
+        self.block
     }
 
-    pub(crate) fn selection(&self) -> &Selection {
-        &self.selection
+    pub(crate) const fn base_state(&self) -> &RemoteTrie {
+        &self.state
     }
 
     pub(crate) fn api(&self, name: &[u8]) -> Option<u32> {
         let id = sp_core::hashing::blake2_64(name);
-        self.selection.code().version().api_version(&id)
+        self.resolved.version.0.api_version(&id)
+    }
+
+    pub(crate) fn metadata(&self) -> Result<Arc<RuntimeMetadataPrefixed>, RpcError> {
+        self.calls
+            .client
+            .executor()
+            .decoded_metadata(&self.block, &self.resolved)
+            .map_err(|source| error(*source))
+    }
+
+    /// Whether the selected module exports `method`, read from the linked form.
+    pub(crate) fn exports(&self, method: &str) -> bool {
+        self.resolved.linked.exports(method)
     }
 
     pub(crate) fn changes(&mut self) -> &mut OverlayedChanges<BlakeTwo256> {
@@ -70,9 +87,9 @@ impl<'calls> Execution<'calls> {
     /// Borrows the parent for iteration while charging and writing to the overlay.
     pub(crate) fn override_state(
         &mut self,
-    ) -> (&Captured, &mut OverlayedChanges<BlakeTwo256>, &mut Charge) {
+    ) -> (&RemoteTrie, &mut OverlayedChanges<BlakeTwo256>, &mut Charge) {
         let charge = self.override_input.as_mut().expect("overrides own their input reservation");
-        (&self.captured, &mut self.changes, charge)
+        (&self.state, &mut self.changes, charge)
     }
 
     pub(crate) fn execute<T: DecodeAll>(
@@ -92,60 +109,44 @@ impl<'calls> Execution<'calls> {
         method: &str,
         input: &[u8],
     ) -> Result<Option<T>, RpcError> {
-        let block = self.captured.block;
-        let mut extensions =
-            self.calls.client.execution_extensions().extensions(block, self.selection.at().0);
-        let code = self.selection.code();
-        let runtime = RuntimeCode {
-            code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(code.blob())),
-            hash: Vec::from(code.hash()),
-            heap_pages: None,
-        };
+        if !self.resolved.linked.exports(method) {
+            return Ok(None);
+        }
+        let mut extensions = self
+            .calls
+            .client
+            .executor()
+            .extensions_for(&self.block)
+            .map_err(|source| error(*source))?;
         self.changes.enter_runtime().expect("one host entry into the runtime");
-        let result = self.calls.store.chain().executor().call_if_present(
+        let result = self.calls.client.executor().worker().call(
+            &self.resolved.linked,
             // Frontier's client records a proof here only so the EVM runner can charge PoV gas,
             // proof size times GasLimitPovSizeRatio. Subtensor's runtimes set that ratio to 0,
             // so no result depends on a recorder.
-            &mut Ext::new(&mut self.changes, &*self.captured.state, Some(&mut extensions)),
-            &runtime,
+            &mut Ext::new(&mut self.changes, &self.state, Some(&mut extensions)),
             method,
             input,
-            self.selection.context(),
         );
         self.changes.exit_runtime().expect("the host exits the runtime it entered");
-        result
-            .map_err(error)?
-            .map(|bytes| T::decode_all(&mut bytes.as_slice()).map_err(error))
-            .transpose()
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                if let Some(blockchain_error) = self.state.take_blockchain_error() {
+                    return Err(error(blockchain_error));
+                }
+                return Err(error(failure.sdk()));
+            }
+        };
+        T::decode_all(&mut bytes.as_slice()).map(Some).map_err(error)
     }
 
     /// `key`'s value as the request's runtime calls read it: the overlay's write, else the state's.
     pub(crate) fn storage(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, RpcError> {
         match self.changes.storage(key) {
             Some(value) => Ok(value.map(Vec::from)),
-            None => self.captured.state.storage(key).map_err(error),
+            None => self.state.storage(key).map_err(error),
         }
-    }
-
-    /// Whether the selected module exports `method`, read from the compiled module.
-    pub(crate) fn exports(&mut self, method: &str) -> Result<bool, RpcError> {
-        let code = self.selection.code();
-        let runtime = RuntimeCode {
-            code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(code.blob())),
-            hash: Vec::from(code.hash()),
-            heap_pages: None,
-        };
-        self.calls
-            .store
-            .chain()
-            .executor()
-            .exports(
-                &mut Ext::new(&mut self.changes, &*self.captured.state, None),
-                &runtime,
-                method,
-                self.selection.context(),
-            )
-            .map_err(error)
     }
 
     /// An estimate probes several gas limits, each from the same unmodified initial state.

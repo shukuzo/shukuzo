@@ -1,13 +1,14 @@
 //! Finney execution prices from the authenticated producing state.
 use ethereum::TransactionV3;
 use jsonrpsee::Extensions;
+use sc_client_api::{CallExecutor as _, ExecutorProvider as _};
 use shukuzo_core::block::Header;
-use sp_core::traits::CallContext;
+use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
 
 use crate::rpc::eth::EthError;
 use crate::rpc::eth::runtime::error;
-use crate::rpc::{Captured, RpcError, RuntimeCalls};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 pub(crate) mod history;
 
@@ -56,7 +57,15 @@ pub(crate) async fn at(
     ext: &Extensions,
     native: &H256,
 ) -> Result<Prices, RpcError> {
-    let header = calls.client.header(*native).map_err(error)?.ok_or(EthError::MissingHeader)?;
+    let target = *native;
+    let header = calls
+        .read(move |calls| {
+            let Some(header) = calls.client.header(target).map_err(error)? else {
+                return Err(RpcError::from(EthError::MissingHeader));
+            };
+            Ok(header)
+        })
+        .await?;
     producing(calls, ext, &header).await
 }
 
@@ -67,23 +76,30 @@ pub(crate) async fn producing(
     header: &Header,
 ) -> Result<Prices, RpcError> {
     let parent = if header.number == 0 { header.hash() } else { header.parent_hash };
-    let at =
-        crate::rpc::eth::read::capture(calls, &parent, "Fetch fee execution predecessor failed")
-            .map_err(unavailable)?;
-    let selection = at.state.code(CallContext::Onchain).map_err(error).map_err(unavailable)?;
-    let version = selection.code().version();
-    if version.api_version(&sp_core::hashing::blake2_64(b"EthereumRuntimeRPCApi")).is_none() {
-        return Err(unavailable(RpcError::from(EthError::Internal(
-            "Ethereum runtime API is unavailable",
-        ))));
-    }
-    Ok(Prices::new(&quote(calls, ext, &at).await?, version.spec_version))
+    let spec_version = calls
+        .read(move |calls| {
+            let version = calls
+                .client
+                .executor()
+                .runtime_version(parent)
+                .map_err(error)
+                .map_err(unavailable)?;
+            if version.api_version(&sp_core::hashing::blake2_64(b"EthereumRuntimeRPCApi")).is_none()
+            {
+                return Err(unavailable(RpcError::from(EthError::Internal(
+                    "Ethereum runtime API is unavailable",
+                ))));
+            }
+            Ok(version.spec_version)
+        })
+        .await?;
+    Ok(Prices::new(&quote(calls, ext, &parent).await?, spec_version))
 }
 
 pub(crate) async fn quote(
     calls: &RuntimeCalls,
     ext: &Extensions,
-    at: &Captured,
+    at: &H256,
 ) -> Result<U256, RpcError> {
     crate::rpc::eth::read::call(
         calls,

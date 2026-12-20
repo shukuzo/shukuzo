@@ -209,16 +209,17 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     assert!(!shukuzo_store::testing::archive_history_complete(&store).unwrap());
     drop(last);
     let executor = task_manager.spawn_handle();
+    let remote = crate::rpc::tests::RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let mut replaced = crate::rpc::storage_diff_module(StorageDiff {
-        client: Arc::clone(&client),
+        client: Arc::clone(&remote.client),
         executor: executor.clone(),
     })
     .unwrap();
     replaced
         .merge(
             crate::rpc::query_storage_module(QueryStorage {
-                client: Arc::clone(&client),
-                store: Arc::clone(&store),
+                client: Arc::clone(&remote.client),
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
             })
             .unwrap(),
         )

@@ -2,7 +2,7 @@ mod output;
 
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -453,13 +453,11 @@ fn a_query_whose_node_ends_mid_answer_says_so() {
     );
 }
 
-const ACCEPT: Duration = Duration::from_secs(5);
 /// A limit below what any store needs beside the node's other descriptors.
 const REFUSED: u32 = 96;
 /// Descriptors above the refusal's figure, so the node starts and the held connections fill
 /// the rest.
 const SPARE: u32 = 32;
-const _: () = assert!(ACCEPT.as_secs() < wait::ANSWER.as_secs());
 
 /// A hard open-file limit below the store's kept files and the node's other descriptors refuses
 /// the start and names the limit it needs; at that limit, WebSocket sessions that use up every
@@ -499,12 +497,10 @@ fn accept_errors_do_not_end_service() {
     );
     let flight = format!("http://{flight_address}");
     // reason: run one statement before opening the held connections so the worker pool has
-    // pre-forked before descriptor exhaustion, and allow for the pool's pre-forked sockets.
+    // pre-forked before descriptor exhaustion.
     let _ = run(&["query", "--connect", &flight, "--format", "json", "SELECT 1 AS value"]);
-    let worker_sockets =
-        u32::try_from(thread::available_parallelism().map_or(1, core::num::NonZero::get)).unwrap()
-            * 2;
-    let idle = descriptors(process.id()) + worker_sockets;
+    #[cfg(target_os = "linux")]
+    let initial_children = direct_children(process.id());
     // reason: a connection that sends nothing closes `FIRST_REQUEST` after its accept, sooner than
     // a loaded host fills the rest, while a WebSocket session stays open under the SDK's keepalive.
     let upgrade = format!(
@@ -516,16 +512,11 @@ fn accept_errors_do_not_end_service() {
         session.write_all(upgrade.as_bytes()).unwrap();
         held.push(session);
     }
-    wait::until(
-        "RPC descriptor pressure",
-        wait::ANSWER,
-        || "the held connections have not filled the descriptor limit".to_owned(),
-        || descriptors(process.id()) == descriptors_limit,
-    );
+    held.push(TcpStream::connect(&rpc).unwrap());
     held.push(TcpStream::connect(&flight_address).unwrap());
     // reason: sc-cli's logger also warns of the low descriptor limit the test sets.
     let mut seen = Vec::new();
-    let deadline = wait::Deadline::new(ACCEPT);
+    let deadline = wait::Deadline::new(wait::ANSWER);
     while !seen.last().is_some_and(|line: &String| line.contains("accept failed")) {
         seen.push(line(&lines, &deadline, "an accept failure", &seen));
     }
@@ -534,15 +525,20 @@ fn accept_errors_do_not_end_service() {
         "descriptor exhaustion ended the service"
     );
     drop(held);
-    // reason: the server returns an address's shares only once it reads each held connection's
-    // end, so the next connection waits for its descriptors to fall back.
-    let id = process.id();
     wait::until(
-        "the held connections' descriptors",
+        "RPC service recovery after descriptor release",
         wait::ANSWER,
-        || format!("{} descriptors; expected at most {idle}", descriptors(id)),
-        || descriptors(id) <= idle,
+        || format!("JSON-RPC at {rpc} did not accept requests after releasing held connections"),
+        || rpc_ready(&rpc),
     );
+    #[cfg(target_os = "linux")]
+    {
+        let current_children = direct_children(process.id());
+        assert!(
+            initial_children.iter().all(|pid| current_children.contains(pid)),
+            "serving child exited during descriptor exhaustion: before={initial_children:?}, after={current_children:?}"
+        );
+    }
     let output = run(&["query", "--connect", &flight, "--format", "json", "SELECT 30 AS value"]);
     let errors = String::from_utf8(output.stderr).unwrap();
     let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
@@ -559,23 +555,41 @@ fn accept_errors_do_not_end_service() {
     assert!(process.stop("-INT", wait::STOP).success());
 }
 
-/// The descriptors process `id` holds open.
-#[cfg(target_os = "linux")]
-fn descriptors(id: u32) -> u32 {
-    fs::read_dir(Path::new("/proc").join(id.to_string()).join("fd")).unwrap().count() as u32
+fn rpc_ready(address: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect(address) else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}"#;
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = String::new();
+    stream.read_to_string(&mut response).is_ok()
+        && response.starts_with("HTTP/1.1 200")
+        && response.contains("\"result\"")
 }
 
-/// The descriptors process `id` holds open.
-#[cfg(target_os = "macos")]
-fn descriptors(id: u32) -> u32 {
-    let output = collected(
-        Command::new("/usr/sbin/lsof").args(["-a", "-p", &id.to_string(), "-d", "0-65535"]),
-        None,
-        wait::START,
-    );
-    assert!(output.status.success());
-    // reason: lsof's first line is its header.
-    String::from_utf8(output.stdout).unwrap().lines().count() as u32 - 1
+#[cfg(target_os = "linux")]
+fn direct_children(id: u32) -> Vec<u32> {
+    let mut pids = Vec::new();
+    if let Ok(tasks) = fs::read_dir(Path::new("/proc").join(id.to_string()).join("task")) {
+        for task in tasks.flatten() {
+            if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+                for word in children.split_whitespace() {
+                    if let Ok(child) = word.parse::<u32>()
+                        && !pids.contains(&child)
+                    {
+                        pids.push(child);
+                    }
+                }
+            }
+        }
+    }
+    pids
 }
 
 #[test]

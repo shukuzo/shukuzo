@@ -7,6 +7,7 @@ use shukuzo_store::ethereum::{Lookup, Scope, Target};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, H256, U256};
 
+use crate::boundary::wire::EthLookupRequest;
 use crate::rpc::concurrency::Connection;
 use crate::rpc::eth::read::block;
 use crate::rpc::eth::wire::BlockNumberOrHash;
@@ -137,12 +138,14 @@ pub(crate) fn occurrence(
     hash: &H256,
     scope: Scope,
 ) -> Result<Option<(H256, Option<u32>)>, EthError> {
-    let answer =
-        shukuzo_store::ethereum::lookup(&calls.store, target, hash, scope).map_err(|error| {
-            EthError::Read {
-                message: "Fetch Ethereum occurrence failed",
-                source: Box::new(sp_blockchain::Error::from(error)),
-            }
+    let answer = calls
+        .client
+        .backend()
+        .boundary()
+        .call(EthLookupRequest { target, hash: *hash, scope })
+        .map_err(|error| EthError::Read {
+            message: "Fetch Ethereum occurrence failed",
+            source: Box::new(error.into_blockchain_error()),
         })?;
     match answer {
         Lookup::Found { native, position } => Ok(Some((native, position))),
@@ -179,8 +182,10 @@ pub(crate) async fn ethereum_hash(
         Some(connection) => Some(connection.acquire().await),
         None => None,
     };
-    crate::rpc::concurrency::subscription_read(extensions, || {
-        let Some(header) = calls.client.header(*native).map_err(|source| EthError::Read {
+    let calls = calls.clone();
+    let target = *native;
+    crate::rpc::concurrency::subscription_read(extensions, move || {
+        let Some(header) = calls.client.header(target).map_err(|source| EthError::Read {
             message: "Fetch native header failed",
             source: Box::new(source),
         })?
@@ -190,7 +195,7 @@ pub(crate) async fn ethereum_hash(
         match shukuzo_core::block::ethereum::log(&header.digest).map_err(EthError::DecodeDigest)? {
             Some(Log::Hashes { block, transactions: _ } | Log::Hash(block)) => Ok(block),
             Some(Log::Block(block)) => Ok(block.header.hash()),
-            Some(Log::PreBlock(_)) | None => Ok(stored_header(calls, native)?.hash()),
+            Some(Log::PreBlock(_)) | None => Ok(stored_header(&calls, &target)?.hash()),
         }
     })
     .await
@@ -206,10 +211,12 @@ pub(crate) async fn header(
     extensions: &Extensions,
     native: &H256,
 ) -> Result<serde_json::Value, RpcError> {
-    crate::rpc::concurrency::subscription_read(extensions, || {
-        let header = match digest_at(calls, native)? {
+    let calls = calls.clone();
+    let target = *native;
+    crate::rpc::concurrency::subscription_read(extensions, move || {
+        let header = match digest_at(&calls, &target)? {
             Some(Either::Right(block)) => block.header,
-            Some(Either::Left(_)) | None => stored_header(calls, native)?,
+            Some(Either::Left(_)) | None => stored_header(&calls, &target)?,
         };
         let encoded = rlp::encode(&header);
         Ok(header_json(&header, &H256::from(sp_core::keccak_256(&encoded)), encoded.len()))

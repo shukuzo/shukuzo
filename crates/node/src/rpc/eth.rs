@@ -3,18 +3,15 @@ use std::sync::Arc;
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
-use sc_network::NetworkPeers;
-use sc_network::service::traits::NetworkService;
-use sc_network_sync::SyncingService;
 use serde::{Deserialize, Serialize, Serializer};
 use shukuzo_core::block::Block;
 use sp_blockchain::HeaderBackend as _;
-use sp_consensus::SyncOracle as _;
 use sp_core::{H160, H256, U256};
 
 use crate::rpc::eth::wire::{BlockNumberOrHash, Bytes, Index, TransactionRequest};
+use crate::rpc::remote::client::RemoteClient;
+use crate::rpc::remote::services::RemoteSystem;
 use crate::rpc::{self, RpcError};
-use crate::service::Client;
 
 mod block;
 mod fee;
@@ -301,20 +298,9 @@ fn register_uncles(module: &mut RpcModule<()>) -> Result<(), RegisterMethodError
     Ok(())
 }
 
-fn peers_module(
-    context: Arc<dyn NetworkPeers + Send + Sync>,
-) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new(context);
-    let _ = module.register_method("net_peerCount", |_, peers, _| {
-        Ok::<String, RpcError>(format!("0x{:x}", peers.sync_num_connected()))
-    })?;
-    Ok(module.remove_context())
-}
-
 struct Native {
-    client: Arc<Client>,
-    network: Arc<dyn NetworkService>,
-    sync: Arc<SyncingService<Block>>,
+    client: Arc<RemoteClient>,
+    system: Arc<RemoteSystem>,
     version: String,
 }
 
@@ -350,8 +336,11 @@ fn native_module(context: Native) -> Result<RpcModule<()>, RegisterMethodError> 
     let _ = module.register_method("eth_blockNumber", |_, native, _| {
         Ok::<U256, RpcError>(U256::from(native.client.info().best_number))
     })?;
+    let _ = module.register_method("net_peerCount", |_, native, _| {
+        Ok::<String, RpcError>(format!("0x{:x}", native.system.connected_peers()))
+    })?;
     let _ = module.register_method("net_listening", |_, native, _| {
-        Ok::<bool, RpcError>(!native.network.listen_addresses().is_empty())
+        Ok::<bool, RpcError>(native.system.is_listening())
     })?;
     let _ = module.register_method("web3_clientVersion", |_, native, _| {
         Ok::<String, RpcError>(native.version.clone())
@@ -361,18 +350,16 @@ fn native_module(context: Native) -> Result<RpcModule<()>, RegisterMethodError> 
 
 impl Native {
     async fn syncing(&self) -> Result<SyncStatus, RpcError> {
-        if !self.sync.is_major_syncing() {
+        if !self.system.is_major_syncing() {
             return Ok(SyncStatus::None);
         }
-        let current = self.client.info().best_number;
-        let Ok(status) = self.sync.status().await else {
+        let Ok(status) = self.system.sync_state().await else {
             return Err(RpcError::from(EthError::Internal("fetch best_seen_block failed")));
         };
-        let highest = status.best_seen_block.unwrap_or(current);
         Ok(SyncStatus::Info(Box::new(SyncProgress {
-            starting_block: U256::zero(),
-            current_block: U256::from(current),
-            highest_block: U256::from(highest),
+            starting_block: U256::from(status.starting_block),
+            current_block: U256::from(status.current_block),
+            highest_block: U256::from(status.highest_block),
             warp_chunks_amount: None,
             warp_chunks_processed: None,
         })))
@@ -382,8 +369,7 @@ impl Native {
 /// A merge must carry the module's pool-exempt methods (`crate::rpc::replace`).
 pub(crate) fn module(
     context: &Arc<simulation::Simulation>,
-    network: Arc<dyn NetworkService>,
-    sync: Arc<SyncingService<Block>>,
+    system: Arc<RemoteSystem>,
     version: String,
     clock: fn() -> std::time::Instant,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
@@ -395,9 +381,7 @@ pub(crate) fn module(
     let mut module = rpc::answer::pool_exempt(module, &pool_exempt);
     module.merge(read::stored(Arc::clone(context), clock)?)?;
     module.merge(stateless_module()?)?;
-    let peers: Arc<dyn NetworkPeers + Send + Sync> = Arc::<dyn NetworkService>::clone(&network);
-    module.merge(peers_module(peers)?)?;
-    module.merge(native_module(Native { client, network, sync, version })?)?;
+    module.merge(native_module(Native { client, system, version })?)?;
     Ok(module)
 }
 

@@ -2821,12 +2821,14 @@ pub(crate) mod tests {
 
     #[test]
     fn block_hash_list_stops_at_the_response_limit() {
-        let (_directory, store, client, _finalized) = crate::rpc::tests::runtime_client_at_fork();
+        let (_directory, store, local_client, _finalized) =
+            crate::rpc::tests::runtime_client_at_fork();
+        let remote = crate::rpc::tests::RemoteFixture::new(store, local_client);
         let chain = Arc::new(sc_rpc::chain::new_full(
-            Arc::clone(&client),
+            Arc::clone(&remote.client),
             Arc::new(sp_core::testing::TaskExecutor::new()),
         ));
-        let entries = crate::rpc::point::entries(chain, client, store);
+        let entries = crate::rpc::point::entries(chain, Arc::clone(&remote.client));
         let Some((_, Entry::Point(point))) =
             entries.iter().find(|(name, _)| *name == "chain_getBlockHash")
         else {
@@ -2860,12 +2862,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn oversized_block_hash_list_reaches_the_client_as_oversized() {
-        let (_directory, store, client, _finalized) = crate::rpc::tests::runtime_client_at_fork();
+        let (_directory, store, local_client, _finalized) =
+            crate::rpc::tests::runtime_client_at_fork();
+        let remote = crate::rpc::tests::RemoteFixture::new(store, local_client);
         let chain = Arc::new(sc_rpc::chain::new_full(
-            Arc::clone(&client),
+            Arc::clone(&remote.client),
             Arc::new(sp_core::testing::TaskExecutor::new()),
         ));
-        let entries = crate::rpc::point::entries(chain, client, store);
+        let entries = crate::rpc::point::entries(chain, Arc::clone(&remote.client));
         let mut calls = calls(jsonrpsee::RpcModule::new(()), entries, SMALL_MAXIMUM);
         calls.answers =
             Arc::new(Budget::try_new(crate::rpc::answer::SMALL_BYTES + SMALL_MAXIMUM).unwrap());

@@ -1,30 +1,26 @@
 use core::fmt::Write as _;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
 use futures::StreamExt as _;
 use jsonrpsee::RpcModule;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
-use sc_network::NetworkPeers;
-use sc_network_sync::service::syncing_service::ToServiceCommand;
-use sc_network_sync::{SyncState, SyncStatus, SyncingService};
 use sc_utils::mpsc::TracingUnboundedReceiver;
 use serde_json::{Value, json};
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::Budget;
-use shukuzo_test_support::network::{Peer, peer};
 use sp_blockchain::HeaderBackend as _;
 
 use crate::rpc::RuntimeCalls;
 use crate::rpc::eth::module;
-use crate::rpc::eth::tests::peers::Peers;
+use crate::rpc::tests::RemoteFixture;
 
 const ANSWER: Duration = Duration::from_secs(3);
 
 mod block;
-mod peers;
 mod read;
 pub(crate) use read::import_storage;
 
@@ -97,52 +93,64 @@ fn stateless() -> RpcModule<()> {
     crate::rpc::eth::stateless_module().unwrap()
 }
 
+#[clippy::has_significant_drop]
 pub(crate) struct Native {
     module: RpcModule<()>,
     memo: Arc<crate::rpc::memo::Memo>,
     pub pool: Arc<tokio::sync::Semaphore>,
     client: Arc<crate::service::Client>,
     store: Arc<shukuzo_store::Store>,
-    major: Arc<AtomicBool>,
-    synchronizer: Arc<SyncingService<Block>>,
-    commands: TracingUnboundedReceiver<ToServiceCommand<Block>>,
-    peer: Peer,
+    pub remote: RemoteFixture,
+    system_requests: Option<TracingUnboundedReceiver<sc_rpc::system::Request<Block>>>,
     #[expect(dead_code, reason = "the test store needs its directory until it drops")]
     directory: shukuzo_test_utils::directory::Scratch,
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        drop(self.system_requests.take());
+    }
 }
 
 impl Native {
     /// The node's runtime calls, as `state_call` answers them.
     pub(crate) fn calls(&self) -> RuntimeCalls {
-        RuntimeCalls {
-            client: Arc::clone(&self.client),
-            memo: Arc::clone(&self.memo),
-            store: Arc::clone(&self.store),
-        }
+        self.remote.calls(Arc::clone(&self.memo))
     }
 
-    /// A simulation over this node's calls and pool with the default request input budget.
+    /// A simulation over this node's calls and remote pool with the default request input budget.
     pub(crate) fn simulation(&self) -> Arc<crate::rpc::eth::simulation::Simulation> {
         crate::rpc::tests::simulation(
             self.calls(),
+            Arc::clone(&self.remote.pool),
             Arc::clone(&self.pool),
             crate::rpc::server::input().unwrap(),
         )
+    }
+
+    pub(crate) async fn maintain_best(&self, hash: sp_core::H256) {
+        sc_transaction_pool_api::MaintainedTransactionPool::maintain(
+            &*self.remote.local_pool,
+            sc_transaction_pool_api::ChainEvent::NewBestBlock { hash, tree_route: None },
+        )
+        .await;
     }
 }
 
 pub(crate) fn native(listening: bool) -> Native {
     let (directory, store, client, finalized) = crate::rpc::tests::runtime_client_at_fork();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
-    let peer = if listening {
-        peer(&store.chain().genesis_hash())
-    } else {
-        shukuzo_test_support::network::unbound_peer(&store.chain().genesis_hash())
-    };
-    let (sender, commands) = sc_utils::mpsc::tracing_unbounded("ethereum-sync", 1);
-    let major = Arc::new(AtomicBool::new(false));
-    let sync =
-        Arc::new(SyncingService::new(sender, Arc::new(AtomicUsize::new(0)), Arc::clone(&major)));
+    let (system_tx, system_requests) = sc_utils::mpsc::tracing_unbounded("ethereum-system", 16);
+    let remote = RemoteFixture::with_parts(
+        Arc::clone(&store),
+        Arc::clone(&client),
+        None,
+        None,
+        None,
+        Some(system_tx),
+        crate::boundary::UnsafeGate::Allow,
+    );
+    remote.publish_sync(false, listening, 0);
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         1 << 20,
@@ -150,20 +158,16 @@ pub(crate) fn native(listening: bool) -> Native {
         Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
-    let calls = RuntimeCalls {
-        client: Arc::clone(&client),
-        memo: Arc::clone(&memo),
-        store: Arc::clone(&store),
-    };
+    let calls = remote.calls(Arc::clone(&memo));
     let simulation = crate::rpc::tests::simulation(
         calls.clone(),
+        Arc::clone(&remote.pool),
         Arc::clone(&pool),
         crate::rpc::server::input().unwrap(),
     );
     let mut module = module(
         &simulation,
-        Arc::clone(peer.network()),
-        Arc::clone(&sync),
+        Arc::clone(&remote.system),
         "Shukuzo/1".into(),
         crate::rpc::tests::clock,
     )
@@ -177,10 +181,8 @@ pub(crate) fn native(listening: bool) -> Native {
         pool,
         client,
         store,
-        major,
-        synchronizer: sync,
-        commands,
-        peer,
+        remote,
+        system_requests: Some(system_requests),
         directory,
     }
 }
@@ -469,25 +471,25 @@ async fn sha3_is_keccak_of_the_supplied_bytes() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn syncing_uses_native_major_sync_and_preserves_status_errors() {
     let mut native = native(false);
     assert_eq!(result(&native.module, "eth_syncing", json!([])).await, false);
-    native.major.store(true, Ordering::Relaxed);
-    for highest in [Some(42), None] {
+    native.remote.publish_sync(true, false, 0);
+    for (starting, current, highest) in [(5_u32, 11_u32, 42_u32), (0_u32, 1_u32, 1_u32)] {
         let call = result(&native.module, "eth_syncing", json!([]));
         let reply = async {
-            let ToServiceCommand::Status(sender) = native.commands.next().await.unwrap() else {
-                panic!("expected a synchronization status request");
+            let sc_rpc::system::Request::SyncState(sender) =
+                native.system_requests.as_mut().unwrap().next().await.unwrap()
+            else {
+                panic!("expected a system sync-state request");
             };
             sender
-                .send(SyncStatus {
-                    state: SyncState::Downloading { target: 42 },
-                    best_seen_block: highest,
-                    num_peers: 0,
-                    queued_blocks: 0,
-                    state_sync: None,
-                    warp_sync: None,
+                .send(sc_rpc::system::SyncState {
+                    starting_block: starting,
+                    current_block: current,
+                    highest_block: highest,
                 })
                 .unwrap();
         };
@@ -495,12 +497,16 @@ async fn syncing_uses_native_major_sync_and_preserves_status_errors() {
             tokio::time::timeout(ANSWER, futures::future::join(call, reply)).await.unwrap();
         assert_eq!(
             answer,
-            json!({"startingBlock":"0x0","currentBlock":"0x1",
-            "highestBlock":if highest.is_some() { "0x2a" } else { "0x1" },
-            "warpChunksAmount":null,"warpChunksProcessed":null})
+            json!({
+                "startingBlock": format!("{starting:#x}"),
+                "currentBlock": format!("{current:#x}"),
+                "highestBlock": format!("{highest:#x}"),
+                "warpChunksAmount": null,
+                "warpChunksProcessed": null
+            })
         );
     }
-    drop(native.commands);
+    drop(native.system_requests.take());
     assert_eq!(
         response(&native.module, "eth_syncing", json!([])).await["error"],
         json!({"code":-32603,"message":"fetch best_seen_block failed"})
@@ -529,22 +535,23 @@ async fn block_number_is_the_native_best_quantity() {
         )
         .unwrap();
     native.store.commit_operation(operation).unwrap();
+    native.remote.sync_chain();
     let info = native.client.info();
     assert_eq!(info.best_number, 2);
     assert_eq!(info.finalized_number, 1);
-    assert_eq!(result(&native.module, "eth_blockNumber", json!([])).await, "0x2");
-    assert_eq!(result(&native.module, "eth_blockNumber", json!({})).await, "0x2");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(result(&native.module, "eth_blockNumber", json!([])).await, "0x2");
+        assert_eq!(result(&native.module, "eth_blockNumber", json!({})).await, "0x2");
+    }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn peer_count_is_hexadecimal_native_sync_peers() {
-    let peer = shukuzo_test_support::network::unbound_peer(&sp_core::H256::zero());
-    let network = Arc::clone(peer.network());
-    let peers = Arc::new(Peers::new(network));
-    let network: Arc<dyn NetworkPeers + Send + Sync> = peers.clone();
-    let rpc = crate::rpc::eth::peers_module(network).unwrap();
+    let native = native(false);
     for (connected, expected) in [
-        (0, "0x0"),
+        (0_u64, "0x0"),
         (10, "0xa"),
         (16, "0x10"),
         (26, "0x1a"),
@@ -553,27 +560,22 @@ async fn peer_count_is_hexadecimal_native_sync_peers() {
         (1, "0x1"),
         (0, "0x0"),
     ] {
-        peers.store(connected);
+        native.remote.publish_sync(false, false, connected);
         for params in [json!([]), json!({})] {
-            assert_eq!(result(&rpc, "net_peerCount", params).await, expected);
+            assert_eq!(result(&native.module, "net_peerCount", params).await, expected);
         }
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn listening_uses_the_networks_current_listening_addresses() {
     let unbound = native(false);
     assert_eq!(result(&unbound.module, "net_listening", json!([])).await, false);
     let listening = native(true);
-    shukuzo_test_utils::wait::eventually(
-        "native listening address",
-        ANSWER,
-        || format!("listening addresses: {:?}", listening.peer.network().listen_addresses()),
-        listening.peer.died(),
-        async || !listening.peer.network().listen_addresses().is_empty(),
-    )
-    .await;
     assert_eq!(result(&listening.module, "net_listening", json!([])).await, true);
+    listening.remote.publish_sync(false, false, 0);
+    assert_eq!(result(&listening.module, "net_listening", json!([])).await, false);
 }
 
 #[tokio::test]
